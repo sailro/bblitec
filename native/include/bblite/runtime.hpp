@@ -6523,9 +6523,15 @@ struct Engine {
     std::uint64_t ui_record_revision = 0;
     std::uint64_t ui_text_revision = 0;
     std::uint64_t ui_canvas_revision = 0;
-    /** Packaged images decoded for Canvas2D draws, by asset path, while a draw keeps them. */
-    std::unordered_map<std::string, std::weak_ptr<const UiElementRecord::CanvasBitmap>>
-        ui_canvas_bitmaps;
+    /** Per-engine image cache: live Canvas2D/SVG bitmaps and bounded retained dimensions. */
+    struct UiImageCacheEntry {
+        std::weak_ptr<const UiElementRecord::CanvasBitmap> bitmap;
+        int width = 0;
+        int height = 0;
+        bool has_dimensions = false;
+    };
+    std::unordered_map<std::string, UiImageCacheEntry> ui_image_cache;
+    std::size_t ui_image_dimension_entries = 0;
     std::uint64_t ui_style_revision = 0;
     /** A raw UI revision or a mutation without a complete record set requires a full copy. */
     bool ui_only_records_changed_since(std::uint64_t revision, std::uint64_t records) const {

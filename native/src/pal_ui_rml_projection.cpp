@@ -82,7 +82,7 @@ std::string UiRmlRuntime::projected_element_attribute(const UiElementRecord& rec
         if (!record.image_request || !record.image_request->bitmap)
             return {};
         auto& images = render_interface.blob_images;
-        retire_expired_bitmaps(images);
+        std::erase_if(images, [](const auto& entry) { return entry.second.expired(); });
         images[value] = record.image_request->bitmap;
     }
 #endif

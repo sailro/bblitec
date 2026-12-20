@@ -386,23 +386,61 @@ inline void replace_all(std::string& text, std::string_view needle, std::string_
 std::string inline_svg_images(std::string markup);
 
 #if BBLITE_HAS_IMAGE_DECODER
-inline void retire_expired_bitmaps(decltype(Engine::ui_canvas_bitmaps)& images) {
-    std::erase_if(images, [](const auto& entry) { return entry.second.expired(); });
+constexpr std::size_t ui_image_dimension_max_entries = 2048;
+constexpr std::size_t ui_image_dimension_max_key_bytes = 4096;
+
+inline void retire_expired_image_entries(Engine& engine) {
+    std::erase_if(engine.ui_image_cache, [](const auto& entry) {
+        return entry.second.bitmap.expired() && !entry.second.has_dimensions;
+    });
+}
+
+inline bool can_cache_image_dimensions(const Engine& engine, const std::string& source) noexcept {
+    return source.size() <= ui_image_dimension_max_key_bytes &&
+           engine.ui_image_dimension_entries < ui_image_dimension_max_entries;
+}
+
+inline void cache_image_dimensions(Engine& engine, const std::string& source,
+                                   Engine::UiImageCacheEntry& entry, int width, int height) {
+    if (entry.has_dimensions || !can_cache_image_dimensions(engine, source))
+        return;
+    entry.width = width;
+    entry.height = height;
+    entry.has_dimensions = true;
+    ++engine.ui_image_dimension_entries;
 }
 
 /** Packaged images share premultiplied pixels only while a draw retains them. */
 template <class Read>
 std::shared_ptr<const UiElementRecord::CanvasBitmap>
 ui_image_bitmap(Engine& engine, const std::string& source, Read read) {
-    auto& images = engine.ui_canvas_bitmaps;
+    auto& images = engine.ui_image_cache;
     if (const auto found = images.find(source); found != images.end())
-        if (auto bitmap = found->second.lock())
+        if (auto bitmap = found->second.bitmap.lock())
             return bitmap;
     auto bitmap = pal::canvas_bitmap(pal::decode_image(read()));
     // A data URL can carry an entire image in its key. Retire expired keys on a miss.
-    retire_expired_bitmaps(images);
-    images.insert_or_assign(source, bitmap);
+    retire_expired_image_entries(engine);
+    auto& entry = images[source];
+    entry.bitmap = bitmap;
+    cache_image_dimensions(engine, source, entry, bitmap->width, bitmap->height);
     return bitmap;
+}
+
+/** Per-engine decoded image dimensions, reusing live bitmaps and bounded cached dimensions. */
+template <class Read>
+std::pair<int, int> ui_image_dimensions(Engine& engine, const std::string& source, Read read) {
+    auto& images = engine.ui_image_cache;
+    if (const auto found = images.find(source); found != images.end()) {
+        if (auto bitmap = found->second.bitmap.lock())
+            return {bitmap->width, bitmap->height};
+        if (found->second.has_dimensions)
+            return {found->second.width, found->second.height};
+    }
+    const auto image = pal::decode_image(read());
+    if (can_cache_image_dimensions(engine, source))
+        cache_image_dimensions(engine, source, images[source], image.width, image.height);
+    return {image.width, image.height};
 }
 #endif
 std::string normalize_html_entities_for_rml(std::string_view markup);
@@ -2503,17 +2541,26 @@ struct UiRmlRuntime {
         bool full = false;
         std::vector<UiElementHandle> roots;
         std::vector<UiElementHandle> self;
+        std::unordered_set<std::uint64_t> seen_roots;
+        std::unordered_set<std::uint64_t> seen_self;
+
+        static std::uint64_t handle_key(UiElementHandle h) noexcept {
+            return (static_cast<std::uint64_t>(h.generation) << 32) | h.value;
+        }
 
         void promote_full() noexcept {
             full = true;
             roots.clear();
             self.clear();
+            seen_roots.clear();
+            seen_self.clear();
         }
 
         static void append_unique(std::vector<UiElementHandle>& dst,
+                                  std::unordered_set<std::uint64_t>& seen,
                                   const std::vector<UiElementHandle>& src) {
             for (const UiElementHandle h : src) {
-                if (std::find(dst.begin(), dst.end(), h) == dst.end())
+                if (seen.insert(handle_key(h)).second)
                     dst.push_back(h);
             }
         }
@@ -2528,24 +2575,35 @@ struct UiRmlRuntime {
                 return;
             }
             if (dirty_roots)
-                append_unique(roots, *dirty_roots);
+                append_unique(roots, seen_roots, *dirty_roots);
             if (dirty_self)
-                append_unique(self, *dirty_self);
-            if (roots.size() + self.size() > 256)
+                append_unique(self, seen_self, *dirty_self);
+            if (roots.size() + self.size() > 2048)
                 promote_full();
         }
 
-        void replace_handle(UiElementHandle old_h, UiElementHandle new_h) noexcept {
-            if (!active || full)
+        void replace_handle(UiElementHandle old_h, UiElementHandle new_h) {
+            if (!active || full || old_h == new_h)
                 return;
-            for (UiElementHandle& h : roots) {
-                if (h == old_h)
-                    h = new_h;
-            }
-            for (UiElementHandle& h : self) {
-                if (h == old_h)
-                    h = new_h;
-            }
+            const std::uint64_t old_k = handle_key(old_h);
+            const std::uint64_t new_k = handle_key(new_h);
+            const auto remap = [&](std::vector<UiElementHandle>& list,
+                                   std::unordered_set<std::uint64_t>& seen) {
+                if (seen.erase(old_k) == 0)
+                    return;
+                if (seen.insert(new_k).second) {
+                    for (UiElementHandle& h : list) {
+                        if (h == old_h) {
+                            h = new_h;
+                            break;
+                        }
+                    }
+                } else {
+                    std::erase(list, old_h);
+                }
+            };
+            remap(roots, seen_roots);
+            remap(self, seen_self);
         }
 
         void clear() noexcept {
@@ -2553,6 +2611,8 @@ struct UiRmlRuntime {
             full = false;
             roots.clear();
             self.clear();
+            seen_roots.clear();
+            seen_self.clear();
         }
     };
 
@@ -2572,6 +2632,37 @@ struct UiRmlRuntime {
                 if (Rml::Element* el = projected_elements[h.value].element)
                     out.push_back(el);
             }
+        }
+    }
+
+    /** Resolves roots and self handles while dropping roots/self already covered by a marked ancestor. */
+    void resolve_disjoint_rml_targets(const std::vector<UiElementHandle>* root_handles,
+                                      const std::vector<UiElementHandle>* self_handles,
+                                      std::vector<Rml::Element*>& out_roots,
+                                      std::vector<Rml::Element*>& out_self) const {
+        resolve_rml_elements(root_handles, out_roots);
+        resolve_rml_elements(self_handles, out_self);
+        if (out_roots.empty() || (out_roots.size() == 1 && out_self.empty()))
+            return;
+        std::unordered_set<Rml::Element*> root_set(out_roots.begin(), out_roots.end());
+        const auto has_marked_ancestor = [&](Rml::Element* el) noexcept {
+            for (Rml::Element* p = el->GetParentNode(); p; p = p->GetParentNode()) {
+                if (root_set.contains(p))
+                    return true;
+            }
+            return false;
+        };
+        if (out_roots.size() > 1) {
+            std::unordered_set<Rml::Element*> seen_kept;
+            seen_kept.reserve(out_roots.size());
+            std::erase_if(out_roots, [&](Rml::Element* el) {
+                return has_marked_ancestor(el) || !seen_kept.insert(el).second;
+            });
+        }
+        if (!out_self.empty()) {
+            std::erase_if(out_self, [&](Rml::Element* el) {
+                return root_set.contains(el) || has_marked_ancestor(el);
+            });
         }
     }
 

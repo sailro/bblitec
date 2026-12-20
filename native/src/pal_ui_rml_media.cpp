@@ -94,9 +94,11 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
                 } else
 #endif
                 {
-                    const auto image = pal::decode_image(read_image_source_bytes(request->source));
-                    request->width = image.width;
-                    request->height = image.height;
+                    const auto [width, height] = ui_image_dimensions(
+                        engine, request->source,
+                        [&] { return read_image_source_bytes(request->source); });
+                    request->width = width;
+                    request->height = height;
                 }
                 request->decoded = true;
 #endif

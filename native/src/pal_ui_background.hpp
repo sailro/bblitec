@@ -384,6 +384,7 @@ public:
         changed_transforms.clear();
         states.clear();
         dynamic_elements.clear();
+        dynamic_element_index.clear();
         deferred_decorator_elements.clear();
         ids_ready = false;
         any_display_applied = false;
@@ -419,7 +420,8 @@ public:
         bool changed = false;
         if (full_walk) {
             dynamic_elements.clear();
-            visit_subtree(document, false, true, changed, defer_decorators);
+            dynamic_element_index.clear();
+            visit_subtree(document, false, changed, defer_decorators);
             if (!defer_decorators)
                 changed = flush_deferred_decorators() || changed;
             if (should_prune)
@@ -445,7 +447,7 @@ public:
         for (Rml::Element* root : roots) {
             if (!root)
                 continue;
-            visit_subtree(*root, ancestor_clipped(root->GetParentNode()), false, changed,
+            visit_subtree(*root, ancestor_clipped(root->GetParentNode()), changed,
                           defer_decorators);
         }
         if (has_self) {
@@ -463,18 +465,13 @@ public:
                 const bool prev_own_clipped =
                     existing != states.end() && existing->second.was_zero_clipped;
                 if (own_clipped != prev_own_clipped) {
-                    visit_subtree(*element, parent_clipped, false, changed, defer_decorators);
+                    visit_subtree(*element, parent_clipped, changed, defer_decorators);
                     continue;
                 }
                 const bool dynamic =
                     sync_one(*element, parent_clipped || own_clipped, changed, defer_decorators);
-                if (dynamic || element->HasActiveAnimations()) {
-                    if (std::none_of(
-                            dynamic_elements.begin(), dynamic_elements.end(),
-                            [&](const auto& entry) { return entry.element.get() == element; }))
-                        dynamic_elements.push_back(
-                            {element->GetObserverPtr(), element->HasActiveAnimations()});
-                }
+                if (dynamic || element->HasActiveAnimations())
+                    track_dynamic_element(*element);
             }
         }
         sync_dynamic(changed, defer_decorators);
@@ -567,8 +564,7 @@ private:
         return false;
     }
 
-    void visit_subtree(Rml::Element& element, bool clipped, bool rebuild_dynamic, bool& changed,
-                       bool defer_decorators) {
+    void visit_subtree(Rml::Element& element, bool clipped, bool& changed, bool defer_decorators) {
         bool own_clipped = false;
         if (id_zero_clip != Rml::PropertyId::Invalid) {
             if (const Rml::Property* zc = element.GetLocalProperty(id_zero_clip);
@@ -579,16 +575,10 @@ private:
             clipped = true;
         const bool dynamic = sync_one(element, clipped, changed, defer_decorators, own_clipped);
         // A delayed keyframe can introduce a transform without a base declaration.
-        if (dynamic || element.HasActiveAnimations()) {
-            if (rebuild_dynamic ||
-                std::none_of(dynamic_elements.begin(), dynamic_elements.end(),
-                             [&](const auto& entry) { return entry.element.get() == &element; }))
-                dynamic_elements.push_back(
-                    {element.GetObserverPtr(), element.HasActiveAnimations()});
-        }
+        if (dynamic || element.HasActiveAnimations())
+            track_dynamic_element(element);
         for (int index = 0; index < element.GetNumChildren(true); ++index)
-            visit_subtree(*element.GetChild(index), clipped, rebuild_dynamic, changed,
-                          defer_decorators);
+            visit_subtree(*element.GetChild(index), clipped, changed, defer_decorators);
     }
 
     void sync_dynamic(bool& changed, bool defer_decorators) {
@@ -605,9 +595,31 @@ private:
         }
     }
 
+    void track_dynamic_element(Rml::Element& element) {
+        const auto [it, inserted] =
+            dynamic_element_index.emplace(&element, dynamic_elements.size());
+        if (inserted) {
+            dynamic_elements.push_back(
+                {element.GetObserverPtr(), &element, element.HasActiveAnimations()});
+        } else {
+            auto& entry = dynamic_elements[it->second];
+            if (!entry.element) {
+                entry.element = element.GetObserverPtr();
+                entry.animating = element.HasActiveAnimations();
+            }
+        }
+    }
+
     void prune() {
         std::erase_if(states, [](const auto& entry) { return !entry.second.element; });
-        std::erase_if(dynamic_elements, [](const auto& entry) { return !entry.element; });
+        const auto removed =
+            std::erase_if(dynamic_elements, [](const auto& entry) { return !entry.element; });
+        if (removed > 0) {
+            dynamic_element_index.clear();
+            dynamic_element_index.reserve(dynamic_elements.size());
+            for (std::size_t i = 0; i < dynamic_elements.size(); ++i)
+                dynamic_element_index.emplace(dynamic_elements[i].key, i);
+        }
         std::erase_if(deferred_decorator_elements, [](const auto& entry) { return !entry; });
     }
 
@@ -784,9 +796,11 @@ private:
     std::unordered_map<Rml::Element*, UiBackgroundElementState> states;
     struct DynamicElement {
         Rml::ObserverPtr<Rml::Element> element;
+        const Rml::Element* key;
         bool animating;
     };
     std::vector<DynamicElement> dynamic_elements;
+    std::unordered_map<const Rml::Element*, std::size_t> dynamic_element_index;
     std::vector<Rml::ObserverPtr<Rml::Element>> deferred_decorator_elements;
     std::vector<Rml::ObserverPtr<Rml::Element>> changed_transforms;
 };

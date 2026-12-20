@@ -947,8 +947,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         if (runtime.sync_text_wrappers(dirty_handles, dirty_self_handles))
             post_decorations_changed = true;
         // Wrapping can replace the projected element of a text node.
-        runtime.resolve_rml_elements(dirty_handles, dirty_rml_roots);
-        runtime.resolve_rml_elements(dirty_self_handles, dirty_rml_self);
+        runtime.resolve_disjoint_rml_targets(dirty_handles, dirty_self_handles, dirty_rml_roots,
+                                             dirty_rml_self);
         if (targeted_metric) {
             runtime.deferred_paint_control_scheme.mark(dirty_handles, dirty_self_handles);
             if (!single_pass_layout &&
@@ -1168,8 +1168,8 @@ bool UiRmlRuntime::flush_deferred_control_scheme() {
     } else {
         std::vector<Rml::Element*> flush_roots;
         std::vector<Rml::Element*> flush_self;
-        resolve_rml_elements(&deferred_paint_control_scheme.roots, flush_roots);
-        resolve_rml_elements(&deferred_paint_control_scheme.self, flush_self);
+        resolve_disjoint_rml_targets(&deferred_paint_control_scheme.roots,
+                                     &deferred_paint_control_scheme.self, flush_roots, flush_self);
         changed = sync_control_states(&flush_roots, &flush_self, true);
     }
     deferred_paint_control_scheme.clear();
@@ -1183,8 +1183,8 @@ bool UiRmlRuntime::flush_deferred_backgrounds() {
     } else {
         std::vector<Rml::Element*> flush_roots;
         std::vector<Rml::Element*> flush_self;
-        resolve_rml_elements(&deferred_paint_backgrounds.roots, flush_roots);
-        resolve_rml_elements(&deferred_paint_backgrounds.self, flush_self);
+        resolve_disjoint_rml_targets(&deferred_paint_backgrounds.roots,
+                                     &deferred_paint_backgrounds.self, flush_roots, flush_self);
         changed = background_styles.sync_subtrees(flush_roots, &flush_self, false, true);
     }
     deferred_paint_backgrounds.clear();
