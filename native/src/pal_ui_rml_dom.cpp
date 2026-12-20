@@ -416,19 +416,30 @@ UiElementHandle ui_create_text_node(Engine& engine, std::string text) {
 }
 
 UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
-    // Copied before any creation: element storage may grow.
-    const UiElementRecord source = ui_element(engine, node);
-    if (source.markup_owner.value != invalid_handle || !source.inner_rml.empty() ||
-        !source.markup_children.empty())
-        throw std::runtime_error("Cloning innerHTML content requires an authored markup tree.");
-    if (source.canvas || source.external_gpu_canvas || source.tag == "script" ||
-        source.file_input || source.download_url.slot != invalid_handle ||
-        static_cast<bool>(source.selected_file))
-        throw js::make_dom_exception("Cloning a canvas, script, file input or object-URL "
-                                     "link is not supported natively.",
-                                     "NotSupportedError");
-    const UiElementHandle clone = ui_create_element(engine, source.tag);
+    std::string tag;
     {
+        const UiElementRecord& source = ui_element(engine, node);
+        if (source.markup_owner.value != invalid_handle || !source.inner_rml.empty() ||
+            !source.markup_children.empty())
+            throw std::runtime_error(
+                "Cloning innerHTML content requires an authored markup tree.");
+        if (source.canvas || source.external_gpu_canvas || source.tag == "script" ||
+            source.file_input || source.download_url.slot != invalid_handle ||
+            static_cast<bool>(source.selected_file))
+            throw js::make_dom_exception("Cloning a canvas, script, file input or object-URL "
+                                         "link is not supported natively.",
+                                         "NotSupportedError");
+        tag = source.tag;
+    }
+    // Create before copying fields so engine.ui_elements growth never invalidates references,
+    // without copying the full UiElementRecord by value.
+    const UiElementHandle clone = ui_create_element(engine, tag);
+    std::vector<UiElementHandle> children;
+#if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
+    bool clone_object_url = false;
+#endif
+    {
+        const UiElementRecord& source = ui_element(engine, node);
         UiElementRecord& record = ui_element(engine, clone);
         record.svg_namespace = source.svg_namespace;
         record.text = source.text;
@@ -440,15 +451,20 @@ UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
         record.style_property_order = source.style_property_order;
         record.style_rules = source.style_rules;
         record.style_keyframes = source.style_keyframes;
+#if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
+        if (const auto src = source.attributes.find("src");
+            src != source.attributes.end() && ui_object_url_image(source, src->second))
+            clone_object_url = true;
+#endif
+        if (deep && !source.children.empty())
+            children = source.children;
     }
 #if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
-    if (const auto src = source.attributes.find("src");
-        src != source.attributes.end() && ui_object_url_image(source, src->second))
+    if (clone_object_url)
         static_cast<void>(image_request(engine, clone, true));
 #endif
-    if (deep)
-        for (const UiElementHandle child : source.children)
-            static_cast<void>(ui_append_child(engine, clone, ui_clone_node(engine, child, true)));
+    for (const UiElementHandle child : children)
+        static_cast<void>(ui_append_child(engine, clone, ui_clone_node(engine, child, true)));
     return clone;
 }
 

@@ -684,7 +684,7 @@ index db670ef..c4af134 100644
  #include "FlexFormattingContext.h"
  #include "FormattingContext.h"
  #include "LayoutDetails.h"
-@@ -21,14 +24,23 @@ void ContainerBox::ResetScrollbars(const Box& box)
+@@ -21,14 +24,18 @@ void ContainerBox::ResetScrollbars(const Box& box)
  
  	if (overflow_y == Style::Overflow::Scroll)
  		element->GetElementScroll()->EnableScrollbar(ElementScroll::VERTICAL, box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Padding));
@@ -701,16 +701,11 @@ index db670ef..c4af134 100644
 -	absolute_elements[element] = AbsoluteElement{static_position, static_relative_offset_parent};
 +	absolute_elements[abs_element] = AbsoluteElement{static_position, static_relative_offset_parent};
 +	if (abs_element && !IsSyntheticMeasure())
-+	{
-+		// Any ancestor strictly between the positioned element and its containing block cannot
-+		// reuse a cached layout, because skipping it would drop this out-of-flow registration.
-+		for (Element* ancestor = abs_element->GetParentNode(); ancestor && ancestor != element; ancestor = ancestor->GetParentNode())
-+			ancestor->has_escaping_positioned_descendant = true;
-+	}
++		FormattingContext::RecordEscapingPositioned(element, abs_element, static_position, static_relative_offset_parent);
  }
  
  void ContainerBox::AddRelativeElement(Element* element)
-@@ -43,16 +55,92 @@ bool ContainerBox::IsScrollContainer() const
+@@ -43,16 +50,92 @@ bool ContainerBox::IsScrollContainer() const
  	return LayoutDetails::IsScrollContainer(overflow_x, overflow_y);
  }
  
@@ -807,7 +802,7 @@ index db670ef..c4af134 100644
  	while (!absolute_elements.empty())
  	{
  		// New absolute elements may be added to this box during formatting below. To avoid invalidated iterators and
-@@ -76,8 +164,16 @@ void ContainerBox::ClosePositionedElements()
+@@ -76,8 +159,16 @@ void ContainerBox::ClosePositionedElements()
  			// Now simply add the result to the stored static position to get the static position in our local space.
  			Vector2f offset = relative_position + static_position;
  
@@ -826,7 +821,7 @@ index db670ef..c4af134 100644
  
  			// Now that the element's box has been built, we can offset the position we determined was appropriate for
  			// it by the element's margin. This is necessary because the coordinate system for the box begins at the
-@@ -86,8 +182,40 @@ void ContainerBox::ClosePositionedElements()
+@@ -86,8 +177,44 @@ void ContainerBox::ClosePositionedElements()
  			offset.y += absolute_element->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Top);
  
  			// Set the offset of the element; the element itself will take care of any RCSS-defined positional offsets.
@@ -856,7 +851,11 @@ index db670ef..c4af134 100644
 +			auto& entries = LayoutDetails::GetContainingBlock(this, position).container->absolute_elements;
 +			auto it = entries.find(child);
 +			if (it != entries.end() && it->second.static_position_offset_parent == element)
++			{
 +				it->second.static_position.y += shift;
++				if (!IsSyntheticMeasure())
++					FormattingContext::OffsetEscapingPositioned(child, element, shift);
++			}
 +			continue;
  		}
 +
@@ -868,7 +867,7 @@ index db670ef..c4af134 100644
  	}
  }
  
-@@ -109,11 +237,17 @@ ContainerBox::ContainerBox(Type type, Element* element, ContainerBox* parent_con
+@@ -109,11 +236,17 @@ ContainerBox::ContainerBox(Type type, Element* element, ContainerBox* parent_con
  		const auto& computed = element->GetComputedValues();
  		overflow_x = computed.overflow_x();
  		overflow_y = computed.overflow_y();
@@ -888,7 +887,7 @@ index db670ef..c4af134 100644
  Vector2f ContainerBox::GetScrollableOverflowContentSize(Vector2f visible_overflow_size, Vector2f scrollable_content_size,
  	Vector2f padding_bottom_right) const
  {
-@@ -146,18 +280,19 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
+@@ -146,18 +279,19 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
  	available_space += padding_bottom_right;
  
  	ElementScroll* element_scroll = element->GetElementScroll();
@@ -913,7 +912,7 @@ index db670ef..c4af134 100644
  		}
  	}
  
-@@ -168,14 +303,14 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
+@@ -168,14 +302,14 @@ bool ContainerBox::CatchOverflow(const Vector2f visible_overflow_size, const Vec
  		{
  			element_scroll->EnableScrollbar(ElementScroll::VERTICAL, padding_width);
  			const float new_size = element_scroll->GetScrollbarSize(ElementScroll::VERTICAL);
@@ -931,7 +930,7 @@ index db670ef..c4af134 100644
  {
  	Vector2f propagate_visible_overflow_size;
  
-@@ -190,6 +325,11 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+@@ -190,6 +324,11 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
  		// padding box should be caught here. Otherwise, our overflow should be included in the overflow calculations of
  		// our nearest scroll container ancestor.
  
@@ -943,7 +942,7 @@ index db670ef..c4af134 100644
  		// If our content is larger than our padding box, we can add scrollbars if we're set to auto-scrollbars. If
  		// we're set to always use scrollbars, then the scrollbars have already been enabled.
  		if (!CatchOverflow(visible_overflow_size, scrollable_content_size, box, max_height))
-@@ -205,8 +345,6 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+@@ -205,8 +344,6 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
  			is_scroll_container ? element->GetElementScroll()->GetScrollbarSize(ElementScroll::HORIZONTAL) : 0.f,
  		};
  
@@ -952,7 +951,7 @@ index db670ef..c4af134 100644
  		// Scrollable overflow is the set of things extending our padding area, for which scrolling could be provided.
  		const Vector2f scrollable_overflow_size = Math::Max(padding_size - scrollbar_size,
  			padding_top_left + GetScrollableOverflowContentSize(visible_overflow_size, scrollable_content_size, padding_bottom_right));
-@@ -233,6 +371,8 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
+@@ -233,6 +370,8 @@ bool ContainerBox::SubmitBox(const Vector2f visible_overflow_size, const Vector2
  		}
  	}
  
@@ -961,7 +960,7 @@ index db670ef..c4af134 100644
  	SetVisibleOverflowSize(propagate_visible_overflow_size);
  
  	return true;
-@@ -248,24 +388,42 @@ FlexContainer::FlexContainer(Element* element, ContainerBox* parent_container) :
+@@ -248,24 +387,42 @@ FlexContainer::FlexContainer(Element* element, ContainerBox* parent_container) :
  	RMLUI_ASSERT(element);
  }
  
@@ -1008,7 +1007,7 @@ index db670ef..c4af134 100644
  	// Infer shrink-to-fit width from the intrinsic width of the element.
  	return FlexFormattingContext::GetMaxContentSize(element).x;
  }
-@@ -288,20 +446,15 @@ void TableWrapper::Close(const Vector2f visible_overflow_size, const Box& box, f
+@@ -288,20 +445,15 @@ void TableWrapper::Close(const Vector2f visible_overflow_size, const Box& box, f
  	RMLUI_ASSERT(result);
  	(void)result;
  
@@ -1290,7 +1289,7 @@ index 68ec692..59a7e0d 100644
 +		return cached;
 +
 +	if (element->meta && element->meta->layout_cache)
-+		element->meta->layout_cache->layout.layout_revision = 0;
++		element->meta->layout_cache->layout.Invalidate();
 +
  	// A large but finite number is used here, since layouting doesn't always work well with infinities.
  	const Vector2f infinity(10000.0f, 10000.0f);
@@ -2454,7 +2453,7 @@ diff --git a/Source/Core/Layout/FormattingContext.cpp b/Source/Core/Layout/Forma
 index bc80967..cfb6267 100644
 --- a/Source/Core/Layout/FormattingContext.cpp
 +++ b/Source/Core/Layout/FormattingContext.cpp
-@@ -1,29 +1,98 @@
+@@ -1,29 +1,123 @@
  #include "FormattingContext.h"
  #include "../../../Include/RmlUi/Core/ComputedValues.h"
  #include "../../../Include/RmlUi/Core/Element.h"
@@ -2474,6 +2473,31 @@ index bc80967..cfb6267 100644
  namespace Rml {
  
 +namespace {
++
++struct EscapingFrame {
++	Element* element = nullptr;
++	Vector<ElementLayoutCache::EscapingPositioned> entries;
++};
++
++thread_local Vector<EscapingFrame*> active_escaping_frames;
++
++struct EscapingFrameScope {
++	EscapingFrame frame;
++	bool active = false;
++	EscapingFrameScope(Element* el, bool enable) : active(enable)
++	{
++		if (active)
++		{
++			frame.element = el;
++			active_escaping_frames.push_back(&frame);
++		}
++	}
++	~EscapingFrameScope()
++	{
++		if (active)
++			active_escaping_frames.pop_back();
++	}
++};
 +
 +class CachedLayoutBox final : public LayoutBox {
 +public:
@@ -2537,7 +2561,7 @@ index bc80967..cfb6267 100644
  
 +	auto invalidate_layout = [&] {
 +		if (element->meta && element->meta->layout_cache)
-+			element->meta->layout_cache->layout.layout_revision = 0;
++			element->meta->layout_cache->layout.Invalidate();
 +	};
 +
  	if (element->IsReplaced())
@@ -2555,7 +2579,7 @@ index bc80967..cfb6267 100644
  	{
  		type = FormattingContextType::Flex;
  	}
-@@ -31,22 +100,75 @@ UniquePtr<LayoutBox> FormattingContext::FormatIndependent(ContainerBox* parent_c
+@@ -31,22 +125,133 @@ UniquePtr<LayoutBox> FormattingContext::FormatIndependent(ContainerBox* parent_c
  	{
  		type = FormattingContextType::Table;
  	}
@@ -2581,7 +2605,7 @@ index bc80967..cfb6267 100644
 +		cacheable ? LayoutDetails::GetContainingBlock(parent_container, element->GetPosition()).size : Vector2f{-1.f, -1.f};
 +	const uint64_t epoch = doc ? doc->GetFullLayoutEpoch() : 0;
 +
-+	if (cacheable && !element->has_escaping_positioned_descendant && element->meta->layout_cache)
++	if (cacheable && element->meta->layout_cache)
 +	{
 +		const auto& entry = element->meta->layout_cache->layout;
 +		if (entry.layout_revision != 0 && entry.layout_revision == element->layout_revision && entry.full_layout_epoch == epoch &&
@@ -2590,6 +2614,14 @@ index bc80967..cfb6267 100644
 +			(!entry.has_override_box || BitEqualBox(entry.override_box, *override_initial_box)))
 +		{
 +			element->SetBox(entry.result_box);
++			if (parent_container)
++			{
++				for (const auto& esc : entry.escaping_positioned)
++				{
++					if (ContainerBox* cb = LayoutDetails::GetContainingBlock(parent_container, esc.position_type).container)
++						cb->AddAbsoluteElement(esc.element, esc.static_position, esc.static_position_offset_parent);
++				}
++			}
 +			return MakeUnique<CachedLayoutBox>(&entry);
 +		}
 +	}
@@ -2597,24 +2629,23 @@ index bc80967..cfb6267 100644
 +	// Last format wins: invalidate any prior cached layout before formatting (including probes).
 +	invalidate_layout();
 +	const uint64_t format_revision = element->layout_revision;
-+	if (cacheable)
-+		element->has_escaping_positioned_descendant = false;
 +
 +	UniquePtr<LayoutBox> result;
- 	switch (type)
- 	{
--	case FormattingContextType::Block: return BlockFormattingContext::Format(parent_container, element, override_initial_box);
--	case FormattingContextType::Table: return TableFormattingContext::Format(parent_container, element, override_initial_box);
--	case FormattingContextType::Flex: return FlexFormattingContext::Format(parent_container, element, override_initial_box);
-+	case FormattingContextType::Block: result = BlockFormattingContext::Format(parent_container, element, override_initial_box); break;
-+	case FormattingContextType::Table: result = TableFormattingContext::Format(parent_container, element, override_initial_box); break;
-+	case FormattingContextType::Flex: result = FlexFormattingContext::Format(parent_container, element, override_initial_box, purpose); break;
- 	case FormattingContextType::None: break;
- 	}
- 
--	return nullptr;
-+	if (result && cacheable && !element->has_escaping_positioned_descendant && element->layout_revision == format_revision &&
-+		doc->GetFullLayoutEpoch() == epoch)
++	Vector<ElementLayoutCache::EscapingPositioned> escaping;
++	{
++		EscapingFrameScope escaping_scope(element, cacheable);
++		switch (type)
++		{
++		case FormattingContextType::Block: result = BlockFormattingContext::Format(parent_container, element, override_initial_box); break;
++		case FormattingContextType::Table: result = TableFormattingContext::Format(parent_container, element, override_initial_box); break;
++		case FormattingContextType::Flex: result = FlexFormattingContext::Format(parent_container, element, override_initial_box, purpose); break;
++		case FormattingContextType::None: break;
++		}
++		if (cacheable)
++			escaping = std::move(escaping_scope.frame.entries);
++	}
++
++	if (result && cacheable && element->layout_revision == format_revision && doc->GetFullLayoutEpoch() == epoch)
 +	{
 +		auto& entry = element->meta->EnsureLayoutCache().layout;
 +		entry.layout_revision = format_revision;
@@ -2629,10 +2660,66 @@ index bc80967..cfb6267 100644
 +		entry.has_first_baseline = result->GetBaselineOfFirstLine(entry.first_baseline);
 +		entry.has_last_baseline = result->GetBaselineOfLastLine(entry.last_baseline);
 +		entry.bottom_margin_strut = result->GetBottomMarginStrut();
++		entry.escaping_positioned = std::move(escaping);
 +		element->layout_cached = true;
 +	}
 +
 +	return result;
+-	switch (type)
+-	{
+-	case FormattingContextType::Block: return BlockFormattingContext::Format(parent_container, element, override_initial_box);
+-	case FormattingContextType::Table: return TableFormattingContext::Format(parent_container, element, override_initial_box);
+-	case FormattingContextType::Flex: return FlexFormattingContext::Format(parent_container, element, override_initial_box);
+-	case FormattingContextType::None: break;
+-	}
+-
+-	return nullptr;
++}
++
++void FormattingContext::RecordEscapingPositioned(Element* containing_block_element, Element* abs_element, Vector2f static_position,
++	Element* static_relative_offset_parent)
++{
++	if (active_escaping_frames.empty() || !abs_element)
++		return;
++	const Style::Position position_type = abs_element->GetPosition();
++	for (Element* anc = abs_element->GetParentNode(); anc && anc != containing_block_element; anc = anc->GetParentNode())
++	{
++		for (size_t i = active_escaping_frames.size(); i-- > 0;)
++		{
++			EscapingFrame* frame = active_escaping_frames[i];
++			if (frame->element != anc)
++				continue;
++			bool updated = false;
++			for (auto& existing : frame->entries)
++			{
++				if (existing.element == abs_element)
++				{
++					existing.static_position = static_position;
++					existing.static_position_offset_parent = static_relative_offset_parent;
++					existing.position_type = position_type;
++					updated = true;
++					break;
++				}
++			}
++			if (!updated)
++				frame->entries.push_back({abs_element, static_position, static_relative_offset_parent, position_type});
++			break;
++		}
++	}
++}
++
++void FormattingContext::OffsetEscapingPositioned(Element* abs_element, Element* offset_parent, float shift)
++{
++	if (active_escaping_frames.empty() || !abs_element)
++		return;
++	for (size_t i = active_escaping_frames.size(); i-- > 0;)
++	{
++		for (auto& existing : active_escaping_frames[i]->entries)
++		{
++			if (existing.element == abs_element && existing.static_position_offset_parent == offset_parent)
++				existing.static_position.y += shift;
++		}
++	}
  }
  
  } // namespace Rml
@@ -2650,7 +2737,7 @@ index ea36334a7..7da847d6a 100644
  enum class FormattingContextType {
  	Block,
  	Table,
-@@ -25,9 +28,10 @@ public:
+@@ -25,9 +28,13 @@ public:
  	/// @param[in] element The element to be formatted.
  	/// @param[in] override_initial_box Optionally set the initial box dimensions, otherwise one will be generated based on the element's properties.
  	/// @param[in] backup_context If a formatting context can not be determined from the element's properties, use this context.
@@ -2660,6 +2747,9 @@ index ea36334a7..7da847d6a 100644
  	static UniquePtr<LayoutBox> FormatIndependent(ContainerBox* parent_container, Element* element, const Box* override_initial_box,
 -		FormattingContextType backup_context);
 +		FormattingContextType backup_context, LayoutPurpose purpose = LayoutPurpose::Layout);
++	static void RecordEscapingPositioned(Element* containing_block_element, Element* abs_element, Vector2f static_position,
++		Element* static_relative_offset_parent);
++	static void OffsetEscapingPositioned(Element* abs_element, Element* offset_parent, float shift);
  
  protected:
  	FormattingContext() = default;

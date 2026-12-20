@@ -1850,6 +1850,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     selector_attribute_names = std::move(selector_attrs);
     private_descendant_inv.clear();
     private_sibling_inv.clear();
+    private_has_subject_inv.clear();
     decoration_descendant_inv.clear();
     decoration_sibling_inv.clear();
     interaction_descendant_inv.clear();
@@ -2158,10 +2159,39 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 return;
             }
         };
+        const auto collect_private_has_subjects = [&](const UiStyleRule& rule) {
+            if (rule.selector != UiStyleSelectorKind::Sequence)
+                return;
+            const auto tests_contain_has = [](const auto& self,
+                                              const std::vector<UiSelectorTest>& tests) -> bool {
+                for (const UiSelectorTest& t : tests) {
+                    if (t.kind == UiSelectorTestKind::Has)
+                        return true;
+                    if (t.kind == UiSelectorTestKind::Not || t.kind == UiSelectorTestKind::Is ||
+                        t.kind == UiSelectorTestKind::Where) {
+                        for (const auto& alt : t.alternatives)
+                            for (const UiSelectorStep& st : alt)
+                                if (self(self, st.tests))
+                                    return true;
+                    }
+                }
+                return false;
+            };
+            const auto& steps = rule.sequence;
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                if (!tests_contain_has(tests_contain_has, steps[i].tests))
+                    continue;
+                if (i + 1 == steps.size())
+                    index_step_into(steps[i].tests, private_has_subject_inv);
+                else
+                    private_has_subject_inv.match_all = true;
+            }
+        };
         for (std::size_t sorted_idx = 0; sorted_idx < private_order.size(); ++sorted_idx) {
             const UiStyleRule* rule = private_rule_sources[private_order[sorted_idx]];
             collect_rule_invalidation(*rule, private_descendant_inv, private_sibling_inv, false);
             collect_interaction_invalidation(*rule, false);
+            collect_private_has_subjects(*rule);
             collect_tail_sibling(*rule);
         }
         for (std::size_t idx = 0; idx < generated_rule_sources.size(); ++idx) {

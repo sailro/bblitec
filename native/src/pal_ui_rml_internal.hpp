@@ -2484,8 +2484,7 @@ struct UiRmlRuntime {
         bool matches_record(const UiElementRecord& record) const {
             if (match_all)
                 return true;
-            if (!tags.empty() &&
-                tags.contains(record.svg_namespace ? record.tag : js::string_lower(record.tag)))
+            if (!tags.empty() && tags.contains(js::string_lower(record.tag)))
                 return true;
             if (!ids.empty()) {
                 if (const auto it = record.attributes.find("id");
@@ -2617,6 +2616,7 @@ struct UiRmlRuntime {
 
     UiSelectorInvalidationSet private_descendant_inv;
     UiSelectorInvalidationSet private_sibling_inv;
+    UiSelectorInvalidationSet private_has_subject_inv;
     UiSelectorInvalidationSet decoration_descendant_inv;
     UiSelectorInvalidationSet decoration_sibling_inv;
     UiSelectorInvalidationSet interaction_descendant_inv;

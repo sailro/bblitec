@@ -179,6 +179,10 @@ bool UiRmlRuntime::sync_text_wrappers(const std::vector<UiElementHandle>* dirty_
     return changed;
 }
 
+static bool is_rml_whitespace_only(std::string_view text) {
+    return text.find_first_not_of(" \t\r\n\f") == std::string_view::npos;
+}
+
 Rml::ElementPtr UiRmlRuntime::create_text_content(const std::string& text, bool wrapped) {
     const bool normalize = ui_text_needs_emoji_normalization(text);
     if (!wrapped && !normalize) {
@@ -187,7 +191,7 @@ Rml::ElementPtr UiRmlRuntime::create_text_content(const std::string& text, bool 
 
     Rml::ElementPtr wrapper = document->CreateElement("span");
     wrapper->SetPseudoElement(Rml::Element::PseudoElement::Internal);
-    if (wrapped && text.find_first_not_of(" \t\r\n\f") == std::string::npos) {
+    if (wrapped && is_rml_whitespace_only(text)) {
         wrapper->SetProperty("display", "none");
     }
     if (!normalize) {
@@ -1928,7 +1932,8 @@ void UiRmlRuntime::run_pass2_private_style_recheck() {
         if (any_private_rule_uses_has) {
             const auto mark_has_candidate = [&](UiElementHandle cur) {
                 if (cur.value < pass2_has_marks.size() && !pass2_has_marks[cur.value] &&
-                    projected_elements[cur.value].element) {
+                    projected_elements[cur.value].element &&
+                    private_has_subject_inv.matches_record(engine.ui_elements[cur.value])) {
                     pass2_has_marks[cur.value] = 1;
                     pass2_has_ancestors_scratch.push_back(cur);
                 }
@@ -2431,10 +2436,14 @@ void UiRmlRuntime::sync_tree() {
                     if (old_rec.tag != new_rec.tag || !is_morphable_tag(old_rec.tag))
                         return false;
                     if (old_rec.tag == "#text") {
-                        return !old_proj.text_wrapped &&
-                               !ui_text_needs_emoji_normalization(old_rec.text) &&
-                               !ui_text_needs_emoji_normalization(new_rec.text) &&
-                               rmlui_dynamic_cast<Rml::ElementText*>(raw) != nullptr;
+                        if (ui_text_needs_emoji_normalization(old_rec.text) ||
+                            ui_text_needs_emoji_normalization(new_rec.text))
+                            return false;
+                        if (!old_proj.text_wrapped)
+                            return rmlui_dynamic_cast<Rml::ElementText*>(raw) != nullptr;
+                        return raw->GetPseudoElement() == Rml::Element::PseudoElement::Internal &&
+                               raw->GetNumChildren(true) == 1 &&
+                               rmlui_dynamic_cast<Rml::ElementText*>(raw->GetChild(0)) != nullptr;
                     }
                     const bool is_svg_root = old_rec.tag == "svg" && old_rec.svg_namespace &&
                                              new_rec.svg_namespace;
@@ -2537,10 +2546,23 @@ void UiRmlRuntime::sync_tree() {
                     set_projected_element(new_h.value, raw, new_rec.tag);
 
                     if (new_rec.tag == "#text") {
-                        if (new_proj.text != new_rec.text &&
-                            try_set_text_in_place(raw, new_rec.text)) {
-                            new_proj.text = new_rec.text;
-                            mark_intrinsic_ancestors_dirty(new_h);
+                        if (new_proj.text != new_rec.text) {
+                            Rml::Element* text_target =
+                                new_proj.text_wrapped ? raw->GetChild(0) : raw;
+                            if (try_set_text_in_place(text_target, new_rec.text)) {
+                                if (new_proj.text_wrapped) {
+                                    const bool was_ws = is_rml_whitespace_only(new_proj.text);
+                                    const bool is_ws = is_rml_whitespace_only(new_rec.text);
+                                    if (was_ws != is_ws) {
+                                        if (is_ws)
+                                            raw->SetProperty("display", "none");
+                                        else
+                                            raw->RemoveProperty("display");
+                                    }
+                                }
+                                new_proj.text = new_rec.text;
+                                mark_intrinsic_ancestors_dirty(new_h);
+                            }
                         }
                         return;
                     }

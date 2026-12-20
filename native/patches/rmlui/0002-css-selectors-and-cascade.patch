@@ -231,11 +231,17 @@ diff --git a/Source/Core/ElementMeta.h b/Source/Core/ElementMeta.h
 index 112b6dd..277ae68 100644
 --- a/Source/Core/ElementMeta.h
 +++ b/Source/Core/ElementMeta.h
-@@ -14,6 +14,79 @@
+@@ -14,6 +14,92 @@
  
  namespace Rml {
  
 +struct ElementLayoutCache {
++	struct EscapingPositioned {
++		Element* element = nullptr;
++		Vector2f static_position;
++		Element* static_position_offset_parent = nullptr;
++		Style::Position position_type = Style::Position::Absolute;
++	};
 +	struct WidthKey {
 +		Vector2f containing_block;
 +		bool min_content = false;
@@ -280,6 +286,13 @@ index 112b6dd..277ae68 100644
 +		bool has_last_baseline = false;
 +		float last_baseline = 0.f;
 +		Vector2f bottom_margin_strut;
++		Vector<EscapingPositioned> escaping_positioned;
++
++		void Invalidate()
++		{
++			layout_revision = 0;
++			escaping_positioned.clear();
++		}
 +	};
 +
 +	uint64_t measures_revision = 0;
@@ -311,7 +324,7 @@ index 112b6dd..277ae68 100644
  // Meta objects for element collected in a single struct to reduce memory allocations
  struct ElementMeta {
  	explicit ElementMeta(Element* el) : event_dispatcher(el), style(el), background_border(), effects(el), scroll(el), computed_values(el) {}
-@@ -24,6 +97,28 @@ struct ElementMeta {
+@@ -24,6 +110,28 @@ struct ElementMeta {
  	ElementEffects effects;
  	ElementScroll scroll;
  	Style::ComputedValues computed_values;
