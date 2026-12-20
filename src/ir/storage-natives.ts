@@ -17,6 +17,7 @@ import {
     type IrLocal,
     type IrProgram,
     type IrRepresentation,
+    type IrStatement,
     type IrStored,
     isNullishConstant,
     localInitializer,
@@ -4307,13 +4308,17 @@ export function analyzeNativeAllocations(
             checker,
             engineObjects,
             bakedVideos,
+            nodes,
             fields,
             groups,
+            elements,
             tuples,
             placeStores,
             spreadCopies,
             tupleStores,
             tupleWrites,
+            untrackedPlaces,
+            variantPlaces,
             representation,
             isCandidate,
             find,
@@ -4363,13 +4368,128 @@ export function analyzeNativeAllocations(
             if (acc.set) unsealedParamsOf.add(acc.set);
         }
     }
+    const inherentlyUnsealedLocals = new Set<IrLocal>();
     const unsealedLocals = new Set<IrLocal>();
+    const forOfByLocal = new Map<
+        IrLocal,
+        (IrStatement & { kind: "for-of" })[]
+    >();
     const enclosingFunction = new Map<IrExpression, IrFunction>();
+    // Track element containers (ArraySite / SetSite) that receive elements via
+    // spreads, `new Set(iterable)`, `Array.from`, or `Array.prototype.concat`
+    // so `sealedElementContainer` rejects any container fed by an unsealed or
+    // untracked source.
+    const taintedElementContainers = new Set<ArraySite | SetSite>();
+    const containerDeps = new Map<
+        ArraySite | SetSite,
+        Array<{ readonly expr: IrExpression; readonly allowSet: boolean }>
+    >();
+    const addContainerDep = (
+        target: ArraySite | SetSite,
+        expr: IrExpression,
+        allowSet: boolean,
+    ): void => {
+        let list = containerDeps.get(target);
+        if (!list) containerDeps.set(target, (list = []));
+        list.push({ expr, allowSet });
+    };
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expr) => {
                 if (expr.kind === "this") enclosingFunction.set(expr, fn);
+                if (expr.kind === "array") {
+                    const target = sites.get(expr.node);
+                    if (target)
+                        for (const elem of expr.elements)
+                            if (elem.spread)
+                                addContainerDep(target, elem.value, true);
+                } else if (
+                    expr.kind === "new-intrinsic" &&
+                    expr.name === "Set" &&
+                    expr.arguments.length > 0
+                ) {
+                    const target = setSites.get(expr.node);
+                    if (target) {
+                        const first = expr.arguments[0]!;
+                        if (first.spread) taintedElementContainers.add(target);
+                        else if (!isNullishConstant(unview(first.value)))
+                            addContainerDep(target, first.value, true);
+                    }
+                } else if (
+                    expr.kind === "call" &&
+                    expr.callee.kind === "intrinsic"
+                ) {
+                    const name = expr.callee.name;
+                    if (name === "Array.from") {
+                        const target = sites.get(expr.node);
+                        if (target) {
+                            if (
+                                expr.arguments.length !== 1 ||
+                                expr.arguments[0]!.spread
+                            )
+                                taintedElementContainers.add(target);
+                            else
+                                addContainerDep(
+                                    target,
+                                    expr.arguments[0]!.value,
+                                    true,
+                                );
+                        }
+                    } else if (name === "Array.prototype.concat") {
+                        const target = sites.get(expr.node);
+                        if (target) {
+                            if (!expr.callee.receiver)
+                                taintedElementContainers.add(target);
+                            else
+                                addContainerDep(
+                                    target,
+                                    expr.callee.receiver,
+                                    false,
+                                );
+                            for (const arg of expr.arguments) {
+                                if (arg.spread) {
+                                    taintedElementContainers.add(target);
+                                } else {
+                                    const argNonNull =
+                                        checker.getNonNullableType(
+                                            arg.value.type,
+                                        );
+                                    if (
+                                        checker.isArrayType(argNonNull) ||
+                                        checker.isTupleType(argNonNull) ||
+                                        holds(arg.value).some(isArraySite)
+                                    )
+                                        addContainerDep(
+                                            target,
+                                            arg.value,
+                                            false,
+                                        );
+                                }
+                            }
+                        }
+                    } else if (
+                        (name === "Array.prototype.push" ||
+                            name === "Array.prototype.unshift" ||
+                            name === "Array.prototype.splice") &&
+                        expr.callee.receiver
+                    ) {
+                        for (const arg of expr.arguments) {
+                            if (!arg.spread) continue;
+                            for (const held of holds(expr.callee.receiver))
+                                if (isArraySite(held))
+                                    addContainerDep(held, arg.value, true);
+                        }
+                    } else if (
+                        name === "Set.prototype.add" &&
+                        expr.callee.receiver &&
+                        expr.arguments.some((a) => a.spread)
+                    ) {
+                        for (const held of holds(expr.callee.receiver))
+                            if (isSetSite(held))
+                                taintedElementContainers.add(held);
+                    }
+                }
                 if (
                     expr.kind === "closure" &&
                     !neverCalledDynamically.has(expr.function) &&
@@ -4395,14 +4515,25 @@ export function analyzeNativeAllocations(
                 }
             },
             (stmt) => {
-                if (stmt.kind === "for-of" || stmt.kind === "for-in")
+                if (stmt.kind === "for-of") {
+                    let list = forOfByLocal.get(stmt.local);
+                    if (!list) forOfByLocal.set(stmt.local, (list = []));
+                    list.push(stmt);
                     unsealedLocals.add(stmt.local);
-                else if (stmt.kind === "try" && stmt.catchLocal)
+                } else if (stmt.kind === "for-in") {
+                    inherentlyUnsealedLocals.add(stmt.local);
+                    unsealedLocals.add(stmt.local);
+                } else if (stmt.kind === "try" && stmt.catchLocal) {
+                    inherentlyUnsealedLocals.add(stmt.catchLocal);
                     unsealedLocals.add(stmt.catchLocal);
+                }
             },
         );
     for (const fn of unsealedParamsOf)
-        for (const param of fn.parameters) unsealedLocals.add(param.local);
+        for (const param of fn.parameters) {
+            inherentlyUnsealedLocals.add(param.local);
+            unsealedLocals.add(param.local);
+        }
     // Refine `reshaped` using whole-program `untracked` and escape analysis for
     // `Object.assign` calls: a mixed tracked + untracked source can carry excess
     // own properties at run time and reshape `target`, so `sealedMethodCalls`
@@ -4449,7 +4580,70 @@ export function analyzeNativeAllocations(
         }
     }
     const sealedMethodCalls = new Set<IrExpression>();
-    const receiverIsSealed = (expr: IrExpression): boolean => {
+    const sealedForOfLocals = new Set<IrLocal>();
+    const sealedLayout = (alloc: Allocation): boolean =>
+        isLayout(alloc) &&
+        !reshapedLayouts.has(alloc) &&
+        !leakedAllocations.has(alloc) &&
+        (!alloc.class || !subclassed.has(alloc.class));
+    const sealedElementContainer = (
+        alloc: Allocation,
+        allowSet: boolean,
+        visiting = new Set<IrFunction>(),
+        visitingContainers = new Set<Allocation>(),
+    ): boolean => {
+        if (!isArraySite(alloc) && !(allowSet && isSetSite(alloc)))
+            return false;
+        if (
+            taintedElementContainers.has(alloc) ||
+            leakedAllocations.has(alloc) ||
+            untrackedPlaces.has(alloc.element) ||
+            variantPlaces.has(alloc.element) ||
+            alloc.element.values.length === 0 ||
+            !alloc.element.values.every(sealedLayout) ||
+            visitingContainers.has(alloc)
+        )
+            return false;
+        visitingContainers.add(alloc);
+        const deps = containerDeps.get(alloc) ?? [];
+        const depsOk = deps.every(({ expr, allowSet: depAllowSet }) => {
+            const iter = mapIteration(expr);
+            if (iter && iter.part !== "members") return false;
+            const sourceExpr = iter ? iter.receiver : expr;
+            const sourceAllowSet = iter ? true : depAllowSet;
+            if (
+                untracked(sourceExpr) ||
+                !receiverIsSealed(sourceExpr, visiting, visitingContainers)
+            )
+                return false;
+            const srcContainers = holds(sourceExpr);
+            return (
+                srcContainers.length > 0 &&
+                srcContainers.every((c) =>
+                    sealedElementContainer(
+                        c,
+                        sourceAllowSet,
+                        visiting,
+                        visitingContainers,
+                    ),
+                )
+            );
+        });
+        const storesOk =
+            depsOk &&
+            (placeStores.get(alloc.element) ?? []).every(
+                (store) =>
+                    isNullishConstant(unview(store)) ||
+                    receiverIsSealed(store, visiting, visitingContainers),
+            );
+        visitingContainers.delete(alloc);
+        return storesOk;
+    };
+    const receiverIsSealed = (
+        expr: IrExpression,
+        visiting = new Set<IrFunction>(),
+        visitingContainers = new Set<Allocation>(),
+    ): boolean => {
         if (primitiveUnionMembers(checker, expr.type).length > 0) return false;
         const exprNode = nodes.get(expr);
         if (
@@ -4485,17 +4679,33 @@ export function analyzeNativeAllocations(
                 localNode !== undefined &&
                 !untrackedPlaces.has(localNode) &&
                 !variantPlaces.has(localNode) &&
-                (placeStores.get(localNode)?.length ?? 0) > 0
+                ((placeStores.get(localNode)?.length ?? 0) > 0 ||
+                    sealedForOfLocals.has(r.local))
             );
         }
         if (
             r.kind === "new" ||
             r.kind === "object" ||
-            r.kind === "object-members"
+            r.kind === "object-members" ||
+            r.kind === "array"
         )
             return true;
+        if (r.kind === "new-intrinsic") {
+            const created = holds(r);
+            return (
+                created.length > 0 &&
+                created.every((c) => isArraySite(c) || isSetSite(c))
+            );
+        }
+        if (r.kind === "conditional") {
+            const armSealed = (arm: IrExpression): boolean =>
+                isNullishConstant(unview(arm)) ||
+                receiverIsSealed(arm, visiting, visitingContainers);
+            return armSealed(r.then) && armSealed(r.otherwise);
+        }
         if (r.kind === "property") {
-            if (!receiverIsSealed(r.object)) return false;
+            if (!receiverIsSealed(r.object, visiting, visitingContainers))
+                return false;
             const owners = holds(r.object);
             return (
                 owners.length > 0 &&
@@ -4503,21 +4713,129 @@ export function analyzeNativeAllocations(
                     if (
                         !isLayout(owner) ||
                         leakedAllocations.has(owner) ||
-                        !isCandidate(owner) ||
-                        escaped.has(find(owner))
+                        reshapedLayouts.has(owner)
                     )
                         return false;
+                    const unescapedCandidate =
+                        isCandidate(owner) && !escaped.has(find(owner));
+                    const allowedOwner =
+                        unescapedCandidate || owner.kind === "literal";
+                    if (!allowedOwner) return false;
                     const slot = fields.get(`${owner.id}.${r.name}`);
-                    return (
-                        slot !== undefined &&
-                        !untrackedPlaces.has(slot) &&
-                        !variantPlaces.has(slot)
-                    );
+                    if (
+                        slot === undefined ||
+                        untrackedPlaces.has(slot) ||
+                        variantPlaces.has(slot)
+                    )
+                        return false;
+                    if (
+                        (spreadCopies.get(slot)?.length ?? 0) > 0 &&
+                        !unescapedCandidate
+                    )
+                        return false;
+                    return true;
                 })
+            );
+        }
+        if (
+            r.kind === "call" &&
+            !r.optional &&
+            r.callee.kind === "function" &&
+            !r.arguments.some((a) => a.spread)
+        ) {
+            const callee = r.callee.function;
+            if (
+                callee.async ||
+                callee.generator ||
+                callee.parameters.some((p) => p.rest) ||
+                unsealedParamsOf.has(callee) ||
+                visiting.has(callee)
+            )
+                return false;
+            const retNode = returns.get(callee);
+            if (
+                retNode === undefined ||
+                untrackedPlaces.has(retNode) ||
+                variantPlaces.has(retNode)
+            )
+                return false;
+            const retHolds = holds(r);
+            if (retHolds.length === 0 || !retHolds.every(sealedLayout))
+                return false;
+            const retStores = placeStores.get(retNode) ?? [];
+            if (retStores.length === 0) return false;
+            visiting.add(callee);
+            const ok = retStores.every(
+                (store) =>
+                    isNullishConstant(unview(store)) ||
+                    receiverIsSealed(store, visiting, visitingContainers),
+            );
+            visiting.delete(callee);
+            return ok;
+        }
+        if (r.kind === "element" && !r.optional) {
+            if (
+                representationOf(checker, r.index.type, bakedVideos).kind !==
+                "number"
+            )
+                return false;
+            if (!receiverIsSealed(r.object, visiting, visitingContainers))
+                return false;
+            const containers = holds(r.object);
+            return (
+                containers.length > 0 &&
+                containers.every((c) =>
+                    sealedElementContainer(
+                        c,
+                        false,
+                        visiting,
+                        visitingContainers,
+                    ),
+                )
             );
         }
         return false;
     };
+    for (let sealedForOfChanged = true; sealedForOfChanged;) {
+        sealedForOfChanged = false;
+        for (const [local, stmts] of forOfByLocal) {
+            if (
+                sealedForOfLocals.has(local) ||
+                inherentlyUnsealedLocals.has(local) ||
+                primitiveUnionMembers(checker, local.type).length > 0
+            )
+                continue;
+            const localNode = nodes.get(local);
+            if (
+                localNode === undefined ||
+                untrackedPlaces.has(localNode) ||
+                variantPlaces.has(localNode)
+            )
+                continue;
+            const allIterablesSealed = stmts.every((stmt) => {
+                if (untracked(stmt.iterable) || !receiverIsSealed(stmt.iterable))
+                    return false;
+                const containers = holds(stmt.iterable);
+                return (
+                    containers.length > 0 &&
+                    containers.every((c) => sealedElementContainer(c, true))
+                );
+            });
+            if (!allIterablesSealed) continue;
+            const explicitStores = placeStores.get(localNode) ?? [];
+            if (
+                !explicitStores.every(
+                    (store) =>
+                        isNullishConstant(unview(store)) ||
+                        receiverIsSealed(store),
+                )
+            )
+                continue;
+            unsealedLocals.delete(local);
+            sealedForOfLocals.add(local);
+            sealedForOfChanged = true;
+        }
+    }
     for (const [call, targets] of closedMethodCalls) {
         if (
             targets.length === 0 ||
@@ -4529,13 +4847,7 @@ export function analyzeNativeAllocations(
         if (
             recvHolds.length > 0 &&
             receiverIsSealed(call.callee.receiver) &&
-            recvHolds.every(
-                (each) =>
-                    isLayout(each) &&
-                    !reshapedLayouts.has(each) &&
-                    !leakedAllocations.has(each) &&
-                    (!each.class || !subclassed.has(each.class)),
-            )
+            recvHolds.every(sealedLayout)
         )
             sealedMethodCalls.add(call);
     }

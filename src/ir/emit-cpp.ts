@@ -444,6 +444,22 @@ function selectorReadKey(site: {
     return `local:${current.local.id}:${segments.reverse().join(".")}`;
 }
 
+/** Like `selectorReadKey`, but only for direct non-optional property chains rooted at a local. */
+function directSelectorReadKey(site: {
+    readonly object: IrExpression;
+    readonly name: string;
+}): string | undefined {
+    const segments: string[] = [site.name];
+    let current = unview(site.object);
+    while (current.kind === "property") {
+        if (current.optional) return undefined;
+        segments.push(current.name);
+        current = unview(current.object);
+    }
+    if (current.kind !== "local") return undefined;
+    return `local:${current.local.id}:${segments.reverse().join(".")}`;
+}
+
 function sameClosedTargets(
     a: readonly IrClosedMethodTarget[] | undefined,
     b: readonly IrClosedMethodTarget[] | undefined,
@@ -1015,6 +1031,21 @@ interface EngineBinding {
     readonly statements: readonly string[];
 }
 
+/** A lazily cached pure property read hoisted to the top of a selector lambda. */
+interface SelectorCachedRead {
+    readonly valueName: string;
+    readonly getterName: string;
+    readonly receiver: string;
+    readonly key: string;
+    readonly cache: string;
+}
+
+/** Per-selector-chain map of lazily hoisted pure property reads. */
+interface SelectorValueCache {
+    readonly entries: Map<string, SelectorCachedRead>;
+    readonly localIndex: boolean;
+}
+
 /** The function whose body is being spelled. */
 interface Scope {
     readonly function: IrFunction;
@@ -1022,6 +1053,8 @@ interface Scope {
     dispatchers?: Map<string, string>;
     /** Each selector read cache serves just one fixed property of one receiver. */
     selectorReads?: Map<string, string>;
+    /** Lazily cached pure property reads hoisted to the top of the current selector lambda. */
+    readonly selectorValues?: SelectorValueCache;
     readonly selecting?: true;
     /** Factored prepared engine calls mapped to their shared post-creation helper lambda name. */
     readonly factoredCalls?: ReadonlyMap<IrExpression, string>;
@@ -5486,27 +5519,7 @@ class ProgramEmitter {
             !this.openBlocks.includes(fn.body)
         )
             return undefined;
-        const eligible = (test: IrExpression): boolean => {
-            const e = unview(test);
-            switch (e.kind) {
-                case "constant":
-                    return true;
-                case "local":
-                    return fn.parameters.some((p) => p.local === e.local);
-                case "property":
-                    return eligible(e.object);
-                case "optional-chain":
-                    return eligible(e.value);
-                case "logical":
-                case "binary":
-                    return eligible(e.left) && eligible(e.right);
-                case "unary":
-                    return eligible(e.operand);
-                default:
-                    return false;
-            }
-        };
-        if (!branches.every((b) => eligible(b.test))) return undefined;
+        if (!this.pureSelectorTests(branches, fn)) return undefined;
         scope.selectorReads ??= new Map();
         return { ...scope, selecting: true };
     }
@@ -5592,20 +5605,198 @@ class ProgramEmitter {
         );
     }
 
+    private selectorGetterNames?: ReadonlySet<string> | "any";
+
+    /**
+     * Whether property `name` has no user-defined getter anywhere in the
+     * program, so repeated reads of `(local, name)` within one side-effect-free
+     * selector evaluation can be lazily cached.
+     */
+    private isPureSelectorProperty(name: string): boolean {
+        if (this.selectorGetterNames === undefined) {
+            const getters = new Set<string>();
+            let dynamic = false;
+            for (const cls of this.program.classes) {
+                for (const [prop, acc] of cls.accessors)
+                    if (acc.get) getters.add(prop);
+            }
+            for (const fn of this.program.functions) {
+                walkFunction(fn, (expr) => {
+                    if (expr.kind === "object-members") {
+                        for (const member of expr.members) {
+                            if (member.kind === "accessor" && member.get) {
+                                const field = expr.layout.fields[member.field];
+                                if (field) getters.add(field.name);
+                                else dynamic = true;
+                            }
+                        }
+                    } else if (
+                        expr.kind === "new-intrinsic" &&
+                        expr.name === "Proxy"
+                    ) {
+                        dynamic = true;
+                    } else if (
+                        expr.kind === "call" &&
+                        expr.callee.kind === "intrinsic" &&
+                        expr.callee.name === "Object.create" &&
+                        (expr.arguments.length >= 2 ||
+                            expr.arguments.some((a) => a.spread))
+                    ) {
+                        dynamic = true;
+                    } else if (
+                        expr.kind === "call" &&
+                        ((expr.callee.kind === "intrinsic" &&
+                            (expr.callee.name ===
+                                "Object.prototype.__defineGetter__" ||
+                                expr.callee.name ===
+                                    "Object.prototype.__defineSetter__")) ||
+                            (expr.callee.kind === "method" &&
+                                (expr.callee.name === "__defineGetter__" ||
+                                    expr.callee.name === "__defineSetter__")))
+                    ) {
+                        dynamic = true;
+                    } else if (
+                        expr.kind === "call" &&
+                        expr.callee.kind === "intrinsic" &&
+                        (expr.callee.name === "Object.defineProperty" ||
+                            expr.callee.name === "Object.defineProperties" ||
+                            expr.callee.name === "Reflect.defineProperty")
+                    ) {
+                        const keyArg =
+                            expr.callee.name === "Object.defineProperties" ||
+                            expr.arguments.some((a) => a.spread)
+                                ? undefined
+                                : expr.arguments[1]?.value;
+                        const keyConst = keyArg
+                            ? constantOf(keyArg)
+                            : undefined;
+                        if (typeof keyConst?.value === "string")
+                            getters.add(keyConst.value);
+                        else dynamic = true;
+                    }
+                });
+            }
+            this.selectorGetterNames = dynamic ? "any" : getters;
+        }
+        return (
+            this.selectorGetterNames !== "any" &&
+            !this.selectorGetterNames.has(name)
+        );
+    }
+
+    /** Whether every selector branch test contains only side-effect-free test operations.
+     * When `parameterFn` is given, only its parameters are accepted as locals. */
+    private pureSelectorTests(
+        branches: readonly { test: IrExpression }[],
+        parameterFn?: IrFunction,
+    ): boolean {
+        const eligible = (test: IrExpression): boolean => {
+            const e = unview(test);
+            switch (e.kind) {
+                case "constant":
+                    return true;
+                case "local":
+                    return (
+                        parameterFn === undefined ||
+                        parameterFn.parameters.some((p) => p.local === e.local)
+                    );
+                case "property":
+                    return eligible(e.object);
+                case "optional-chain":
+                    return eligible(e.value);
+                case "logical":
+                case "binary":
+                    return eligible(e.left) && eligible(e.right);
+                case "unary":
+                    return eligible(e.operand);
+                default:
+                    return false;
+            }
+        };
+        return branches.every((b) => eligible(b.test));
+    }
+
+    /**
+     * Strict soundness gate for hoisting lazily cached property read values
+     * (`selectorValues`) across branches of a selector chain:
+     * (a) every property read anywhere in the tests (including intermediate
+     *     segments and sibling reads) must be a pure property with no getter,
+     * (b) unary operators are restricted to `!`, `typeof`, and `void` (never
+     *     `delete` or coercing `+`/`-`/`~`),
+     * (c) binary operators are restricted to `===` and `!==` (plus logical
+     *     `&&`, `||`, `??`).
+     */
+    private canHoistSelectorValues(
+        branches: readonly { test: IrExpression }[],
+    ): boolean {
+        const safe = (test: IrExpression): boolean => {
+            const e = unview(test);
+            switch (e.kind) {
+                case "constant":
+                case "local":
+                    return true;
+                case "property":
+                    return (
+                        this.isPureSelectorProperty(e.name) && safe(e.object)
+                    );
+                case "optional-chain":
+                    return safe(e.value);
+                case "logical":
+                    return (
+                        (e.operator === "&&" ||
+                            e.operator === "||" ||
+                            e.operator === "??") &&
+                        safe(e.left) &&
+                        safe(e.right)
+                    );
+                case "binary":
+                    return (
+                        (e.operator === "===" || e.operator === "!==") &&
+                        safe(e.left) &&
+                        safe(e.right)
+                    );
+                case "unary":
+                    return (
+                        (e.operator === "!" ||
+                            e.operator === "typeof" ||
+                            e.operator === "void") &&
+                        safe(e.operand)
+                    );
+                default:
+                    return false;
+            }
+        };
+        return branches.every((b) => safe(b.test));
+    }
+
+    /** Lazy `std::optional<Value>` cache declarations for pure selector property reads. */
+    private selectorValuePrologue(
+        selectorValues?: ReadonlyMap<string, SelectorCachedRead>,
+    ): string[] {
+        return [...(selectorValues?.values() ?? [])].flatMap(
+            ({ valueName, getterName, receiver, key, cache }) => [
+                `std::optional<bbl::ir::Value> ${valueName};`,
+                `const auto ${getterName} = [&]() -> const bbl::ir::Value& { if (!${valueName}) ${valueName} = bbl::ir::get(${receiver}, ${key}, ${cache}); return *${valueName}; };`,
+            ],
+        );
+    }
+
     /** Re-evaluate the ordered, short-circuiting tests on every use. Even when
      * all arms have one spelling, getters may run, mutate a parameter or throw. */
     private selectedBranch(
         scope: Scope,
         branches: readonly { test: Spelled; then: string }[],
         otherwise: string,
+        selectorValues?: ReadonlyMap<string, SelectorCachedRead>,
     ): string {
+        const cached = this.selectorValuePrologue(selectorValues);
         const tests = branches.map(
             ({ test }, index) => `if (${test.cpp}) return ${index};`,
         );
         const select = this.dispatcher(
             scope,
             "select",
-            `[&]() -> int {\n${tests.join("\n")}\nreturn ${branches.length};\n}`,
+            `[&]() -> int {\n${[...cached, ...tests].join("\n")}\nreturn ${branches.length};\n}`,
         );
         if (branches.every(({ then }) => then === otherwise))
             return `static_cast<void>(${select}());\nreturn ${otherwise};`;
@@ -8672,6 +8863,7 @@ class ProgramEmitter {
                     node,
                     expression,
                     scope.selecting ? scope.selectorReads : undefined,
+                    scope.selecting ? scope.selectorValues : undefined,
                 );
             }
             case "element": {
@@ -9017,12 +9209,24 @@ class ProgramEmitter {
                         !selector && branches.length >= 16
                             ? new Map<string, string>()
                             : undefined;
+                    const selectorValues: SelectorValueCache | undefined =
+                        (selector || localSelectorReads) &&
+                        this.canHoistSelectorValues(branches)
+                            ? {
+                                  entries: new Map(),
+                                  localIndex: selector !== undefined,
+                              }
+                            : undefined;
                     const testScope: Scope = selector
-                        ? selector
+                        ? {
+                              ...selector,
+                              ...(selectorValues ? { selectorValues } : {}),
+                          }
                         : localSelectorReads
                           ? {
                                 ...scope,
                                 selectorReads: localSelectorReads,
+                                ...(selectorValues ? { selectorValues } : {}),
                                 selecting: true,
                             }
                           : scope;
@@ -9084,6 +9288,12 @@ class ProgramEmitter {
                             localPrologue.push(
                                 `[[maybe_unused]] auto& ${cacheName} = ${this.cache("PropertyCache")};`,
                             );
+                        if (!selector && selectorValues)
+                            localPrologue.push(
+                                ...this.selectorValuePrologue(
+                                    selectorValues.entries,
+                                ),
+                            );
                         localPrologue.push(...factored.helpers);
                         let body: string;
                         if (selector) {
@@ -9091,6 +9301,7 @@ class ProgramEmitter {
                                 scope,
                                 emitted,
                                 otherwise,
+                                selectorValues?.entries,
                             );
                         } else if (classes.length === 1) {
                             const runTests = tests.map(
@@ -9369,6 +9580,7 @@ class ProgramEmitter {
         node: ts.Node,
         site?: { readonly object: IrExpression; readonly name: string },
         selectorReads?: Map<string, string>,
+        selectorValues?: SelectorValueCache,
     ): Spelled {
         const canvas = site && offscreenMember(site);
         if (canvas) {
@@ -9572,6 +9784,32 @@ class ProgramEmitter {
                 cpp: `[&](const bbl::ir::Value& obj) -> bbl::ir::Value { return obj.is<bbl::ir::EngineObject>() ? bbl::ir::Value() : bbl::ir::get(obj, ${key}, ${cache}); }(${receiver})`,
                 held: "value",
             };
+        }
+        if (selectorValues && site && this.isPureSelectorProperty(name)) {
+            const directRead = directSelectorReadKey(site);
+            if (directRead !== undefined) {
+                let entry = selectorValues.entries.get(directRead);
+                if (!entry) {
+                    const id = selectorValues.localIndex
+                        ? selectorValues.entries.size
+                        : this.temporaries++;
+                    entry = {
+                        valueName: `bbl_v_${id}`,
+                        getterName: `bbl_get_${id}`,
+                        receiver,
+                        key,
+                        cache,
+                    };
+                    selectorValues.entries.set(directRead, entry);
+                }
+                const call = `${entry.getterName}()`;
+                return {
+                    cpp: call,
+                    held: "value",
+                    borrowed: call,
+                    numeric: `bbl::ir::number_or_nan(${call})`,
+                };
+            }
         }
         return {
             cpp: `bbl::ir::get(${receiver}, ${key}, ${cache})`,
@@ -12986,7 +13224,8 @@ class ProgramEmitter {
                 ? 'throw bbl::ir::Unsupported("Unreachable closure invoked.");'
                 : (this.storage.closedMethodOnly(fn) ||
                         this.storage.neverCalledDynamically(fn)) &&
-                    this.hasUnboxableNativeSignature(fn)
+                    (!this.storage.speculativeMethodClosure(fn) ||
+                        this.hasUnboxableNativeSignature(fn))
                   ? 'throw bbl::ir::Unsupported("Non-dynamically-called closure invoked dynamically.");'
                   : `return ${this.convert(
                       `${fnName}(${[

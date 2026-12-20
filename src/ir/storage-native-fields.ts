@@ -7,14 +7,20 @@ import {
     unview,
 } from "./model.js";
 import {
+    DATA_VIEW,
     constantIndex,
     isArraySite,
     isLayout,
+    isMapSite,
+    isTypedSite,
+    mapMethodCall,
     representationOf,
     unboxed,
     type Allocation,
     type ArraySite,
+    type ElementSite,
     type FlowNode,
+    type NativeElement,
     type NativeField,
 } from "./storage-types.js";
 
@@ -23,6 +29,17 @@ export interface SpreadCopy {
     readonly object: IrExpression;
     readonly name: string;
     readonly set: boolean;
+}
+
+function isPrimitiveRepresentation(
+    held: IrRepresentation,
+): held is { readonly kind: "number" | "string" | "boolean" | "bigint" } {
+    return (
+        held.kind === "number" ||
+        held.kind === "string" ||
+        held.kind === "boolean" ||
+        held.kind === "bigint"
+    );
 }
 
 /**
@@ -61,13 +78,17 @@ export interface NativeStructFieldsContext {
     readonly checker: ts.TypeChecker;
     readonly engineObjects: boolean;
     readonly bakedVideos: boolean;
+    readonly nodes: { get(key: IrExpression): FlowNode | undefined };
     readonly fields: ReadonlyMap<string, FlowNode>;
     readonly groups: ReadonlyMap<Allocation, Allocation>;
+    readonly elements: ReadonlyMap<ElementSite, NativeElement>;
     readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
     readonly placeStores: ReadonlyMap<FlowNode, readonly IrExpression[]>;
     readonly spreadCopies: ReadonlyMap<FlowNode, readonly SpreadCopy[]>;
     readonly tupleStores: ReadonlyMap<ArraySite, readonly IrExpression[][]>;
     readonly tupleWrites: readonly [ArraySite, number, IrExpression][];
+    readonly untrackedPlaces: ReadonlySet<FlowNode>;
+    readonly variantPlaces: ReadonlySet<FlowNode>;
     readonly representation: (value: IrStored) => IrRepresentation;
     readonly isCandidate: (value: Allocation) => boolean;
     readonly find: (value: Allocation) => Allocation;
@@ -89,13 +110,17 @@ export function resolveNativeStructFields(
         checker,
         engineObjects,
         bakedVideos,
+        nodes,
         fields,
         groups,
+        elements,
         tuples,
         placeStores,
         spreadCopies,
         tupleStores,
         tupleWrites,
+        untrackedPlaces,
+        variantPlaces,
         representation,
         isCandidate,
         find,
@@ -175,13 +200,121 @@ export function resolveNativeStructFields(
         return key ?? "dynamic";
     };
 
+    const elementMatchesPrimitive = (
+        elem: NativeElement | undefined,
+        primKind: "number" | "string" | "boolean" | "bigint",
+    ): boolean => {
+        if (elem?.kind !== "held") return false;
+        const r = elem.representation;
+        return (
+            r.kind === primKind ||
+            (r.kind === "optional" &&
+                r.absent === "undefined" &&
+                r.value.kind === primKind)
+        );
+    };
+
+    /**
+     * Whether `read` (already unwrapped through views) is proven to yield ONLY
+     * `prim | undefined` at run time (never `null` or arbitrary JS values):
+     * - numeric element read of a tracked native ArraySite with element kind
+     *   `prim` or `optional<undefined, prim>`, or of a native TypedArray, or
+     * - `Map.prototype.get` on a tracked native MapSite with value kind
+     *   `prim` or `optional<undefined, prim>`.
+     * (Property reads of native structs and constant-index reads of native
+     * tuples are already handled by `nativeRead`.)
+     */
+    const provenOptionalPrimitive = (
+        read: IrExpression,
+        primKind: "number" | "string" | "boolean" | "bigint",
+    ): boolean => {
+        if (read.kind === "element") {
+            if (
+                constantIndex(read.index) === undefined &&
+                representationOf(checker, read.index.type, bakedVideos).kind !==
+                    "number"
+            )
+                return false;
+            const objNode = nodes.get(read.object);
+            if (
+                objNode &&
+                (untrackedPlaces.has(objNode) || variantPlaces.has(objNode))
+            )
+                return false;
+            const containers = holds(read.object);
+            if (containers.length === 0) return false;
+            return containers.every((c) => {
+                if (!groups.has(c)) return false;
+                if (isArraySite(c)) {
+                    const root = find(c) as ArraySite;
+                    if (tuples.has(root)) return false;
+                    return elementMatchesPrimitive(elements.get(root), primKind);
+                }
+                if (isTypedSite(c) && c.type !== DATA_VIEW) {
+                    const isBigInt =
+                        c.type === "BigInt64Array" ||
+                        c.type === "BigUint64Array";
+                    return isBigInt
+                        ? primKind === "bigint"
+                        : primKind === "number";
+                }
+                return false;
+            });
+        }
+        if (read.kind === "call") {
+            const map = mapMethodCall(read);
+            if (!map || map.name !== "get" || map.weak) return false;
+            const recvNode = nodes.get(map.receiver);
+            if (
+                recvNode &&
+                (untrackedPlaces.has(recvNode) || variantPlaces.has(recvNode))
+            )
+                return false;
+            const containers = holds(map.receiver);
+            if (containers.length === 0) return false;
+            return containers.every((c) => {
+                if (!isMapSite(c) || c.weak || !groups.has(c)) return false;
+                return elementMatchesPrimitive(
+                    elements.get(find(c) as ElementSite),
+                    primKind,
+                );
+            });
+        }
+        return false;
+    };
+
     // A store's key, a null or undefined constant's its absent value.
+    // Promote a dynamic store to `optional<undefined, P>` ONLY when its
+    // underlying (unviewed) expression has static type `P` or `P | undefined`
+    // AND is proven to yield only `P | undefined` at run time (native array or
+    // typed-array element read, or native Map.get). Arbitrary dynamic objects
+    // (such as `JSON.parse(...) as Options` or `raw as number`) stay `"dynamic"`
+    // so runtime `null` or wrong-type values never crash `unbox_optional`.
     const storeKey = (store: IrExpression): string => {
         const read = unview(store);
-        return read.kind === "constant" &&
+        if (
+            read.kind === "constant" &&
             (read.value === null || read.value === undefined)
-            ? `absent:${read.value === null ? "null" : "undefined"}`
-            : heldKey(representation(store));
+        )
+            return `absent:${read.value === null ? "null" : "undefined"}`;
+        const rep = representation(store);
+        if (rep.kind === "dynamic") {
+            const typed = representationOf(checker, read.type, bakedVideos);
+            const candidate =
+                typed.kind === "optional" && typed.absent === "undefined"
+                    ? typed.value
+                    : typed;
+            if (
+                isPrimitiveRepresentation(candidate) &&
+                provenOptionalPrimitive(read, candidate.kind)
+            )
+                return heldKey({
+                    kind: "optional",
+                    value: candidate,
+                    absent: "undefined",
+                });
+        }
+        return heldKey(rep);
     };
 
     // The keys of a field's stores, one absent value among them (a store

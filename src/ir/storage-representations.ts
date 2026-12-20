@@ -1344,12 +1344,37 @@ export function createRepresentationResolver(
             )
                 unchecked.add(local);
         }
+        const isNarrowedPresent = (expr: IrExpression): boolean => {
+            if (expr.kind === "view" && ts.isNonNullExpression(expr.node))
+                return true;
+            if (absentOf(expr.type) !== "none") return false;
+            const raw = unview(expr);
+            if (raw.kind === "local") return absentOf(raw.local.type) !== "none";
+            if (raw.kind === "property") {
+                const ownerLayouts = storedNode(raw.object)?.values.filter(
+                    isLayout,
+                );
+                if (
+                    ownerLayouts &&
+                    ownerLayouts.length > 0 &&
+                    ownerLayouts.some((layout) => {
+                        const f = layout.fields.find(
+                            (each) => each.name === raw.name,
+                        );
+                        return !f || absentOf(f.type) !== "none";
+                    })
+                )
+                    return true;
+            }
+            return false;
+        };
         clearRepresentationMemo();
         for (let changed = true; changed;) {
             changed = false;
             for (const [local, value] of stores) {
                 if (unchecked.has(local)) continue;
                 const held = produced(local.type, producedLocals.get(local));
+                const valueRep = representation(value);
                 // An unboxed local holds an unchecked value dynamic; any other but
                 // an engine handle (a Value either way) passes its absence on
                 // (`last && same(last)` with `last = data[data.length - 1]`).
@@ -1359,14 +1384,18 @@ export function createRepresentationResolver(
                 // HTMLCanvasElement`, a proxy), holds it dynamic.
                 if (
                     unboxed(held)
-                        ? representation(value).kind === "dynamic" &&
-                          unboxed(
-                              representationOf(
-                                  checker,
-                                  value.type,
-                                  bakedVideos,
-                              ),
-                          )
+                        ? (valueRep.kind === "dynamic" &&
+                              unboxed(
+                                  representationOf(
+                                      checker,
+                                      value.type,
+                                      bakedVideos,
+                                  ),
+                              )) ||
+                          (valueRep.kind === "optional" &&
+                              valueRep.absent === "undefined" &&
+                              unboxed(valueRep.value) &&
+                              !isNarrowedPresent(value))
                         : held.kind === "handle"
                           ? otherEngineObject(representation(local), value) ||
                             isPublishedGeometryTexture(value) ||

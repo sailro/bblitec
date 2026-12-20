@@ -1998,3 +1998,359 @@ console.log(b.run(new TrackedRunner()), s.run(untrackedTarget));
     assert.ok(stepCall, "target.step() call inside Base.run should exist");
     assert.equal(storage.sealedMethod(stepCall), false);
 });
+
+test("elides dead tagged-closure thunks and seals property, call, element, and for-of receivers (D8a Pass 1)", () => {
+    const sealedSource = `
+class Worker {
+    base: number;
+    constructor(base: number) {
+        this.base = base;
+    }
+    step(n: number): number {
+        return this.base + n;
+    }
+}
+function makeWorker(b: number): Worker {
+    return new Worker(b);
+}
+const holder = {
+    worker: new Worker(1),
+    bump(x: number): number {
+        return x + 1;
+    },
+};
+const list: Worker[] = [new Worker(2), new Worker(3)];
+const set = new Set<Worker>();
+set.add(new Worker(4));
+let sum = holder.bump(1) + holder.worker.step(2) + makeWorker(5).step(3) + list[0]!.step(4);
+for (const w of list) sum += w.step(1);
+for (const w of set) sum += w.step(2);
+console.log(sum);
+`;
+    const compiled = compileIrSource(sealedSource, {
+        fileName: resolve("sealed-expanded-d8a.ts"),
+    });
+    assert.doesNotMatch(compiled.cpp, /call_resolved_tagged\(/);
+
+    // Dead tagged-closure thunk elision: a closed-method-only literal method
+    // stored on a dynamic interface receiver still gets a tagged closure, but
+    // its unreachable dynamic thunk body is elided.
+    const thunkSource = `
+interface Stepper { step(x: number): number; }
+class RealStepper implements Stepper {
+    step(x: number): number { return x + 1; }
+}
+const litStepper: Stepper = {
+    step(x: number): number { return x + 2; },
+};
+function runStep(s: Stepper): number { return s.step(10); }
+console.log(runStep(new RealStepper()), runStep(litStepper));
+`;
+    const thunkCompiled = compileIrSource(thunkSource, {
+        fileName: resolve("dead-thunk-elision-d8a.ts"),
+    });
+    assert.match(
+        thunkCompiled.cpp,
+        /Non-dynamically-called closure invoked dynamically\./,
+    );
+
+    // Soundness counterexamples: leaked parent property and for-of over dynamic
+    // array must remain unsealed.
+    const unsealedSource = `
+class Worker {
+    step(): number {
+        return 1;
+    }
+}
+const leakedHolder = { worker: new Worker() };
+console.log(JSON.stringify(leakedHolder));
+function runUnsealed(arr: Worker[]): number {
+    let total = leakedHolder.worker.step();
+    for (const w of arr) total += w.step();
+    return total;
+}
+console.log(runUnsealed(JSON.parse("[]") as Worker[]));
+`;
+    const fileName = resolve("unsealed-counterexamples-d8a.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        unsealedSource,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const runUnsealed = ir.functions.find((fn) => fn.name === "runUnsealed")!;
+    const stepCalls: IrExpression[] = [];
+    walkFunction(runUnsealed, (expr) => {
+        if (
+            expr.kind === "call" &&
+            expr.callee.kind === "method" &&
+            expr.callee.name === "step"
+        )
+            stepCalls.push(expr);
+    });
+    assert.equal(stepCalls.length, 2);
+    for (const call of stepCalls)
+        assert.equal(storage.sealedMethod(call), false);
+});
+
+test("retains optional<undefined, P> on native struct and tuple fields only for proven P | undefined sources (D8a Pass 2)", () => {
+    const promotedSource = `
+function build(i: number, key: string): number {
+    const nums: number[] = [0.8, 0.4];
+    const f32 = new Float32Array([0.25, 0.75]);
+    const flags = new Map<string, boolean>();
+    flags.set("csm", true);
+    const cfg = {
+        roughness: nums[i],
+        csm: flags.get(key),
+    };
+    const pair: [number, boolean | undefined] = [f32[i]!, flags.get(key)];
+    const r = cfg.roughness ?? 0.5;
+    const uncheckedLocal: number = cfg.roughness;
+    const p = pair[0] ?? 0.25;
+    return cfg.csm ? r + p + (uncheckedLocal ?? 0) : r;
+}
+console.log(build(0, "csm"));
+`;
+    const promoted = compileIrSource(promotedSource, {
+        fileName: resolve("optional-dynamic-fields-d8a.ts"),
+    });
+    assert.match(promoted.cpp, /std::optional<double>\s+f\d+_roughness\{\};/);
+    assert.match(promoted.cpp, /std::optional<bool>\s+f\d+_csm\{\};/);
+    // Unboxed local assigned from optional<undefined, double> (not narrowed
+    // present) must stay dynamic (bbl::ir::Value) instead of throwing on present_optional.
+    assert.match(promoted.cpp, /bbl::ir::Value\s+l\d+_uncheckedLocal\b/);
+
+    // Soundness counterexamples: JSON-sourced objects (`JSON.parse(...) as Options`),
+    // `raw as number` casts, `number | null`, mixed null stores, and primitive
+    // variant unions must degrade to bbl::ir::Value (never crash unbox_optional
+    // on runtime null or wrong-type values).
+    const degradedSource = `
+interface Options {
+    roughness: number;
+    csm?: boolean;
+}
+interface Raw {
+    nullable: number | null;
+    mixed: number;
+    variant: string | number;
+}
+function buildDegraded(opts: Options, raw: Raw, dyn: unknown, flag: boolean): unknown {
+    const cfg = {
+        roughness: opts.roughness,
+        csm: opts.csm,
+        casted: dyn as number,
+    };
+    const rec = {
+        nullable: raw.nullable,
+        mixed: flag ? raw.mixed : null,
+        variant: raw.variant,
+    };
+    return [cfg.roughness, cfg.csm, cfg.casted, rec.nullable, rec.mixed, rec.variant];
+}
+console.log(
+    buildDegraded(
+        JSON.parse('{"roughness":null,"csm":null}') as Options,
+        JSON.parse('{"nullable":null,"mixed":1,"variant":"a"}') as Raw,
+        JSON.parse("null"),
+        false,
+    ),
+);
+`;
+    const degraded = compileIrSource(degradedSource, {
+        fileName: resolve("optional-dynamic-degraded-d8a.ts"),
+    });
+    assert.match(degraded.cpp, /bbl::ir::Value\s+f\d+_roughness\{\};/);
+    assert.match(degraded.cpp, /bbl::ir::Value\s+f\d+_csm\{\};/);
+    assert.match(degraded.cpp, /bbl::ir::Value\s+f\d+_casted\{\};/);
+    assert.match(degraded.cpp, /bbl::ir::Value\s+f\d+_nullable\{\};/);
+    assert.match(degraded.cpp, /bbl::ir::Value\s+f\d+_mixed\{\};/);
+    assert.match(degraded.cpp, /bbl::ir::Value\s+f\d+_variant\{\};/);
+    assert.doesNotMatch(
+        degraded.cpp,
+        /bbl::ir::unbox_optional<double>\([^,]+,\s*false\)/,
+    );
+});
+
+test("rejects sealed dispatch on reused for-of locals, loop-local reassignments, spread-tainted containers, and spread-tainted literals", () => {
+    const source = `
+class Worker {
+    step(): number {
+        return 1;
+    }
+}
+function checkAll(
+    unsealedArr: Worker[],
+    unsealedWorker: Worker,
+    unsealedObj: { worker: Worker },
+): number {
+    const sealedList: Worker[] = [new Worker()];
+    let total = 0;
+
+    // 1. Reused for-of local across sealed + unsealed loops
+    let reused: Worker;
+    for (reused of sealedList) total += reused.step();
+    for (reused of unsealedArr) total += reused.step();
+
+    // 2. for-of loop-local reassigned to unsealed parameter
+    for (let reassigned of sealedList) {
+        reassigned = unsealedWorker;
+        total += reassigned.step();
+    }
+
+    // 3. [...untrackedArr] spread tainting
+    const taintedCopy: Worker[] = [new Worker(), ...unsealedArr];
+    for (const w of taintedCopy) total += w.step();
+
+    // 4. { worker, ...untrackedObj } spread property tainting
+    const taintedHolder = { worker: new Worker(), ...unsealedObj };
+    total += taintedHolder.worker.step();
+
+    return total;
+}
+console.log(
+    checkAll(
+        JSON.parse("[]") as Worker[],
+        JSON.parse("{}") as Worker,
+        JSON.parse("{}") as { worker: Worker },
+    ),
+);
+`;
+    const fileName = resolve("sealed-soundness-regressions.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const checkAll = ir.functions.find((fn) => fn.name === "checkAll")!;
+    const stepCalls: IrExpression[] = [];
+    walkFunction(checkAll, (expr) => {
+        if (
+            expr.kind === "call" &&
+            expr.callee.kind === "method" &&
+            expr.callee.name === "step"
+        )
+            stepCalls.push(expr);
+    });
+    assert.equal(stepCalls.length, 5);
+    for (const call of stepCalls)
+        assert.equal(storage.sealedMethod(call), false);
+});
+
+test("hoists repeated pure selector property reads lazily inside bbl_select_N while skipping getters, delete, and loose equality (D8a Pass 3)", () => {
+    const pureChain =
+        Array.from(
+            { length: 18 },
+            (_, i) => `opts.csm && opts.mode === ${i} ? ${i + 1} : `,
+        ).join("") + "0";
+    const pureSource = `
+interface MatOpts { csm?: boolean; mode: number; }
+function choose(opts: MatOpts): number {
+    return ${pureChain};
+}
+const a = { csm: true, mode: 5 };
+const b = { id: 1, mode: 12, csm: true };
+console.log(choose(a), choose(b), a, b);
+`;
+    const pure = compileIrSource(pureSource, {
+        fileName: resolve("selector-hoist-pure-d8a.ts"),
+    });
+    assert.match(pure.cpp, /const auto bbl_select_\d+ =/);
+    assert.match(pure.cpp, /std::optional<bbl::ir::Value> bbl_v_0;/);
+    assert.match(
+        pure.cpp,
+        /const auto bbl_get_0 = \[&\]\(\) -> const bbl::ir::Value& \{/,
+    );
+    assert.equal(pure.cpp.match(/bbl::ir::get\(/g)?.length, 2);
+    assert.doesNotMatch(pure.cpp, /bbl::ir::get_in\(/);
+
+    // Soundness counterexample 1: direct getter on tested property.
+    const getterChain =
+        Array.from(
+            { length: 18 },
+            (_, i) => `o.key === ${i} ? ${i + 1} : `,
+        ).join("") + "0";
+    const getterSource = `
+let reads = 0;
+class Counter {
+    current = 5;
+    get key(): number {
+        reads++;
+        return this.current;
+    }
+}
+function chooseGetter(o: Counter): number {
+    return ${getterChain};
+}
+console.log(chooseGetter(new Counter()), reads);
+`;
+    const withGetter = compileIrSource(getterSource, {
+        fileName: resolve("selector-hoist-getter-d8a.ts"),
+    });
+    assert.match(withGetter.cpp, /const auto bbl_select_\d+ =/);
+    assert.doesNotMatch(withGetter.cpp, /std::optional<bbl::ir::Value> bbl_v_/);
+
+    // Soundness counterexample 2: sibling getter mutating a pure property.
+    const siblingChain =
+        Array.from(
+            { length: 18 },
+            (_, i) => `o.pureProp === ${i} && o.sideEffect === ${i} ? ${i + 1} : `,
+        ).join("") + "0";
+    const siblingSource = `
+class Sibling {
+    pureProp = 0;
+    get sideEffect(): number {
+        this.pureProp++;
+        return this.pureProp;
+    }
+}
+function chooseSibling(o: Sibling): number {
+    return ${siblingChain};
+}
+console.log(chooseSibling(new Sibling()));
+`;
+    const withSibling = compileIrSource(siblingSource, {
+        fileName: resolve("selector-hoist-sibling-getter.ts"),
+    });
+    assert.doesNotMatch(
+        withSibling.cpp,
+        /std::optional<bbl::ir::Value> bbl_v_/,
+    );
+
+    // Soundness counterexample 3: unary `delete` in selector test.
+    const deleteChain =
+        Array.from(
+            { length: 18 },
+            (_, i) => `(delete o.flag) && o.mode === ${i} ? ${i + 1} : `,
+        ).join("") + "0";
+    const deleteSource = `
+interface DelOpts { flag?: boolean; mode: number; }
+function chooseDelete(o: DelOpts): number {
+    return ${deleteChain};
+}
+console.log(chooseDelete({ flag: true, mode: 5 }));
+`;
+    const withDelete = compileIrSource(deleteSource, {
+        fileName: resolve("selector-hoist-delete.ts"),
+    });
+    assert.doesNotMatch(withDelete.cpp, /std::optional<bbl::ir::Value> bbl_v_/);
+
+    // Soundness counterexample 4: loose equality `==` (may invoke valueOf/toString).
+    const looseChain =
+        Array.from(
+            { length: 18 },
+            (_, i) => `o.mode == ${i} ? ${i + 1} : `,
+        ).join("") + "0";
+    const looseSource = `
+interface LooseOpts { mode: unknown; }
+function chooseLoose(o: LooseOpts): number {
+    return ${looseChain};
+}
+console.log(chooseLoose({ mode: 5 }));
+`;
+    const withLoose = compileIrSource(looseSource, {
+        fileName: resolve("selector-hoist-loose-eq.ts"),
+    });
+    assert.doesNotMatch(withLoose.cpp, /std::optional<bbl::ir::Value> bbl_v_/);
+});
