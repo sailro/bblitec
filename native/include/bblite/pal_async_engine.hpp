@@ -116,8 +116,7 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
                 return load_gltf(*owner, *read.file, true);
             else
                 return load_gltf(*owner, *read.file);
-        },
-        CompletionLane::Gltf);
+        });
 }
 
 /**
@@ -155,8 +154,7 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, Textur
         },
         [owner, key = std::move(key)](FileTexture texture) {
             return StoredTexture{cache_file_texture(*owner, key, std::move(texture))};
-        },
-        CompletionLane::Texture);
+        });
     // Either outcome ends the pending load; a success is in the cache first.
     load->result.observe([forget](const StoredTexture&) { forget(); },
                          [forget](std::exception_ptr) { forget(); });

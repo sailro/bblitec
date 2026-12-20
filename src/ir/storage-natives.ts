@@ -4913,6 +4913,26 @@ export function analyzeNativeAllocations(
                 speculativeMethodClosures.add(target.fn);
         }
     }
+    // A field closure on a native struct whose field degraded to `Value`
+    // (e.g. united multi-arity field closures) is invoked dynamically via
+    // `bbl::ir::call` in `emit-cpp.ts`, so its dynamic Args thunk is live.
+    for (const [fn, owners] of fieldClosureOwners) {
+        if (
+            owners.some(({ layout, name }) => {
+                if (!isCandidate(layout) || escaped.has(find(layout)))
+                    return false;
+                const root = find(layout);
+                if (!isLayout(root)) return false;
+                const fieldInfo = structFields
+                    .get(root)
+                    ?.find((each) => each.name === name);
+                return !fieldInfo || fieldInfo.kind === "value";
+            })
+        ) {
+            closedMethodOnly.delete(fn);
+            neverCalledDynamically.delete(fn);
+        }
+    }
     return {
         groups,
         elements,
