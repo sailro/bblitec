@@ -1342,9 +1342,10 @@ struct Collection {
             weak_entries.emplace();
     }
 
+    using Index = js::detail::HashIndex<std::size_t>;
     Kind kind;
     std::vector<std::pair<Value, Value>> entries;
-    std::unordered_map<Value, std::size_t, detail::KeyHash, detail::KeyEqual> index;
+    Index index;
     /** Weak object/array/function keys for WeakMap/WeakSet, traced as GC ephemerons. */
     std::optional<js::WeakMap<Value>> weak_entries;
     /** The iterations running over the entries, which compaction waits for. */
@@ -1352,25 +1353,35 @@ struct Collection {
 
     [[nodiscard]] bool weak() const { return kind == Kind::weak_map || kind == Kind::weak_set; }
     [[nodiscard]] bool keyed() const { return kind == Kind::map || kind == Kind::weak_map; }
-    [[nodiscard]] static std::optional<js::WeakIdentity> weak_identity_of(const Value& key) {
+    [[nodiscard]] static std::optional<js::WeakKey> weak_key_of(const Value& key) {
         if (const auto* object = key.get_if<ObjectRef>())
-            return object->weak_identity();
+            return js::WeakKey(*object);
         if (const auto* array = key.get_if<Array<Value>>())
-            return js::WeakIdentity(array->retained_storage());
+            return js::WeakKey(array->retained_storage());
         if (const auto* function = key.get_if<Function>())
-            return function->weak_identity();
-        if (const auto* engine = key.get_if<EngineObject>())
-            return engine->weak_identity();
+            return js::WeakKey(function->weak_identity());
+        if (const auto* engine = key.get_if<EngineObject>()) {
+            if (const auto identity = engine->weak_identity())
+                return js::WeakKey(*identity);
+        }
         return std::nullopt;
     }
+    [[nodiscard]] static std::uint64_t tag_of(const Value& key) {
+        return Index::tag_of(detail::KeyHash{}(key));
+    }
+    [[nodiscard]] Index::Cell* find_cell(const Value& key, std::uint64_t tag) const {
+        return index.find(tag, [&](std::size_t pos) {
+            return detail::KeyEqual{}(entries[pos].first, key);
+        });
+    }
     [[nodiscard]] std::optional<std::size_t> find(const Value& key) const {
-        const auto found = index.find(key);
-        return found == index.end() ? std::nullopt : std::optional<std::size_t>(found->second);
+        const auto* cell = find_cell(key, tag_of(key));
+        return cell ? std::optional<std::size_t>(cell->position) : std::nullopt;
     }
     [[nodiscard]] Value get(const Value& key) const {
         if (weak_entries) {
-            if (const auto identity = weak_identity_of(key)) {
-                const auto found = weak_entries->get(*identity);
+            if (const auto weak_key = weak_key_of(key)) {
+                const auto found = weak_entries->get(*weak_key);
                 return found ? *found : Value();
             }
             if (!key.is<EngineObject>())
@@ -1381,8 +1392,8 @@ struct Collection {
     }
     [[nodiscard]] bool has(const Value& key) const {
         if (weak_entries) {
-            if (const auto identity = weak_identity_of(key))
-                return weak_entries->has(*identity);
+            if (const auto weak_key = weak_key_of(key))
+                return weak_entries->has(*weak_key);
             if (!key.is<EngineObject>())
                 return false;
         }
@@ -1390,8 +1401,8 @@ struct Collection {
     }
     void put(const Value& key, Value value) {
         if (weak_entries) {
-            if (const auto identity = weak_identity_of(key)) {
-                weak_entries->set(*identity, value);
+            if (const auto weak_key = weak_key_of(key)) {
+                weak_entries->set(*weak_key, value);
                 return;
             }
             // An engine object without a runtime weak identity (no record lifetime to
@@ -1404,25 +1415,29 @@ struct Collection {
         // -0 is stored as +0, as SameValueZero keys are.
         const auto* number = key.get_if<double>();
         const Value stored = number && *number == 0.0 ? Value(0.0) : key;
-        if (const auto at = find(stored)) {
-            entries[*at].second = std::move(value);
+        const std::uint64_t tag = tag_of(stored);
+        if (const auto* cell = find_cell(stored, tag)) {
+            entries[cell->position].second = std::move(value);
             return;
         }
-        index.emplace(stored, entries.size());
+        index.reserve_one();
+        const std::size_t pos = entries.size();
         entries.emplace_back(stored, std::move(value));
+        index.insert(tag, pos);
     }
     bool remove(const Value& key) {
         if (weak_entries) {
-            if (const auto identity = weak_identity_of(key))
-                return weak_entries->erase(*identity);
+            if (const auto weak_key = weak_key_of(key))
+                return weak_entries->erase(*weak_key);
             if (!key.is<EngineObject>())
                 return false;
         }
-        const auto found = index.find(key);
-        if (found == index.end())
+        auto* cell = find_cell(key, tag_of(key));
+        if (!cell)
             return false;
-        entries[found->second] = {Value(Hole{}), Value()};
-        index.erase(found);
+        const std::size_t pos = cell->position;
+        index.erase(cell);
+        entries[pos] = {Value(Hole{}), Value()};
         compact();
         return true;
     }
@@ -1448,17 +1463,13 @@ struct Collection {
                 moved[at] = kept.size();
                 kept.push_back(std::move(entries[at]));
             }
-        for (auto& entry : index)
-            entry.second = moved[entry.second];
+        index.for_each_position([&](std::size_t& pos) { pos = moved[pos]; });
         entries = std::move(kept);
     }
     void gc_trace(const js::TraceVisitor& visitor) const {
         if (weak_entries)
             visitor(*weak_entries);
         visitor(entries);
-        // The index holds the keys too: each copy is one owner.
-        for (const auto& entry : index)
-            visitor(entry.first);
     }
 };
 
@@ -6260,20 +6271,20 @@ inline bool collection_delete(const Value& collection, const Value& key) {
     return detail::receiver_of<Collection>(collection, "delete").remove(key);
 }
 template <typename T>
-[[nodiscard]] inline js::WeakIdentity weak_key_identity(const js::Ref<T>& ref) {
-    return ref.weak_identity();
+[[nodiscard]] inline js::WeakKey weak_key_identity(const js::Ref<T>& ref) {
+    return js::WeakKey(ref);
 }
 template <typename T>
-[[nodiscard]] inline js::WeakIdentity weak_key_identity(const js::Array<T>& values) {
-    return js::WeakIdentity(values.retained_storage());
+[[nodiscard]] inline js::WeakKey weak_key_identity(const js::Array<T>& values) {
+    return js::WeakKey(values.retained_storage());
 }
 template <typename T>
 [[nodiscard]] inline js::WeakKey weak_key_identity(const std::optional<T>& value) {
-    return value ? js::WeakKey(weak_key_identity(*value)) : js::WeakKey{};
+    return value ? weak_key_identity(*value) : js::WeakKey{};
 }
 [[nodiscard]] inline js::WeakKey weak_key_identity(const Value& key) {
-    if (const auto identity = Collection::weak_identity_of(key))
-        return js::WeakKey(*identity);
+    if (const auto weak_key = Collection::weak_key_of(key))
+        return *weak_key;
     if (const auto* engine = key.get_if<EngineObject>())
         return engine->weak_key();
     return js::WeakKey{};

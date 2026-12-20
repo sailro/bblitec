@@ -6658,6 +6658,7 @@ struct Engine {
     std::vector<MaterialHandle> tracked_materials;
     /** Meshes a world-matrix provider parents (`MeshRecord::provider_world`). */
     std::vector<MeshHandle> provider_meshes;
+    std::vector<MeshHandle> provider_meshes_scratch;
     struct StorageBufferRecord {
         std::vector<std::uint8_t> bytes;
         std::shared_ptr<pal::StorageBufferOwner> gpu;
@@ -10274,7 +10275,12 @@ inline void refresh_world_matrix_providers(Engine& engine) {
         const MeshRecord* record = current_mesh_record(engine, mesh);
         return !record || !record->provider_version;
     });
-    const std::vector<MeshHandle> meshes = engine.provider_meshes;
+    std::vector<MeshHandle> meshes = std::move(engine.provider_meshes_scratch);
+    auto restore_scratch = js::finally([&] {
+        meshes.clear();
+        engine.provider_meshes_scratch = std::move(meshes);
+    });
+    meshes.assign(engine.provider_meshes.begin(), engine.provider_meshes.end());
     for (const MeshHandle mesh : meshes) {
         const MeshRecord* polled = current_mesh_record(engine, mesh);
         if (!polled || !polled->provider_version)
