@@ -2316,9 +2316,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::atomic<bool> finished = false;
             std::exception_ptr application_error;
 #if BBLITE_HAS_AUDIO
-            // SDL initializes audio on this, its main thread, once for the run:
-            // right after the application realm starts, whose device opens wait for it.
-            audio_announce_subsystem();
+            // SDL initializes audio lazily on this, its main thread, on first audio use:
+            // announce before the application realm starts and wake this thread on demand.
+            audio_announce_subsystem([services] {
+                {
+                    const std::lock_guard lock(services->mutex);
+                }
+                services->wake.notify_all();
+            });
 #endif
             std::thread application([&] {
                 try {
@@ -2477,6 +2482,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 std::thread& application;
                 ~Stop() {
                     services->stop();
+#if BBLITE_HAS_AUDIO
+                    audio_cancel_subsystem();
+#endif
                     if (application.joinable())
                         application.join();
                 }
@@ -2495,10 +2503,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 } catch (...) {
                     services->set_graphics_error(std::current_exception());
 #if BBLITE_HAS_AUDIO
-                    try {
-                        audio_initialize_subsystem();
-                    } catch (...) {
-                    }
+                    audio_cancel_subsystem();
 #endif
                     services->stop();
                     throw;
@@ -2506,9 +2511,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 services->set_graphics(
                     std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()));
             }
-#if BBLITE_HAS_AUDIO
-            audio_initialize_subsystem();
-#endif
             std::unordered_map<std::uint32_t, OffscreenFrame> latest;
             PageFullscreen page_fullscreen;
             PlatformInputReplay input_replay;
@@ -2838,7 +2840,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             // Checked with the services mutex held, before sleeping on its wake signal.
             const auto display_request_pending = [&] {
                 return services->completed < services->requested || services->message_box ||
-                       !services->window_requests.empty();
+                       !services->window_requests.empty()
+#if BBLITE_HAS_AUDIO
+                       || audio_subsystem_requested()
+#endif
+                    ;
             };
             // Waits until the realm has handled every document input packet
             // posted so far. Source callbacks can synchronously request layout:
@@ -2855,11 +2861,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (services->input_handled == services->input_posted || finished)
                         return;
                     const bool message_box = services->message_box != nullptr;
+                    const bool layout_pending = services->completed < services->requested;
                     lock.unlock();
+#if BBLITE_HAS_AUDIO
+                    if (audio_subsystem_requested())
+                        audio_initialize_subsystem();
+#endif
                     serve_window_requests(*services, window.get(), page_fullscreen, display);
                     if (message_box)
                         serve_message_box(*services, window.get());
-                    else if (!update_layout())
+                    else if (layout_pending && !update_layout())
                         SDL_Delay(1);
                 }
             };
@@ -2875,6 +2886,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 co_yield true;
                 display_metrics_cached = false;
                 const double started = cpu_profile ? monotonic_milliseconds() : 0;
+#if BBLITE_HAS_AUDIO
+                if (audio_subsystem_requested())
+                    audio_initialize_subsystem();
+#endif
                 serve_window_requests(*services, window.get(), page_fullscreen, display);
                 serve_message_box(*services, window.get());
                 SDL_Event event;
@@ -3287,7 +3302,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             std::unique_lock lock(services->mutex);
                             services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
                                 return finished || repaint_batch->ready() ||
-                                       services->requested > services->completed;
+                                       display_request_pending();
                             });
                         } else if (compositor_clock.available()) {
                             wait_for_compositor_or_request();
@@ -3554,6 +3569,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
             }
             services->stop();
+#if BBLITE_HAS_AUDIO
+            audio_cancel_subsystem();
+#endif
             application.join();
             if (application_error)
                 std::rethrow_exception(application_error);

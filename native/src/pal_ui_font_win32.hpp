@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace bbl::pal {
@@ -749,7 +751,11 @@ public:
         for (unsigned bucket = 0; bucket < coverage_tables.size(); ++bucket)
             coverage_tables[bucket] = make_coverage_table(bucket << 5, contrast);
     }
+    void set_fallback_loader(std::function<void()> loader) {
+        on_fallback_needed = std::move(loader);
+    }
     void Shutdown() override {
+        on_fallback_needed = {};
         ReleaseFontResources();
         sources.clear();
         fallback.Shutdown();
@@ -963,6 +969,7 @@ public:
         const auto* run = face.source ? shaped_run(face, text, context, scratch) : nullptr;
         if (!run) {
             if (!face.source) {
+                ensure_fallbacks();
                 if (cpu_profile)
                     ++cpu_sample.width_fallback;
                 return fallback.GetStringWidth(face.fallback_handle, text, context, prior);
@@ -973,6 +980,7 @@ public:
                     width +=
                         GetStringWidth(span.selected, span.text, context, Rml::Character::Null);
                 else {
+                    ensure_fallbacks();
                     if (cpu_profile)
                         ++cpu_sample.width_fallback;
                     width += fallback.GetStringWidth(face.fallback_handle, span.text, context,
@@ -991,6 +999,7 @@ public:
         const CpuTimer timer(cpu_profile, cpu_sample.generated, cpu_sample.generate_ms);
         auto& face = *selection(handle).primary;
         const auto generate_fallback = [&](Rml::StringView span, Rml::Vector2f offset) {
+            ensure_fallbacks();
             if (cpu_profile)
                 ++cpu_sample.generate_fallback;
             Rml::TexturedMeshList retained;
@@ -1132,7 +1141,14 @@ public:
     }
 
 private:
+    void ensure_fallbacks() {
+        if (!on_fallback_needed)
+            return;
+        auto loader = std::exchange(on_fallback_needed, {});
+        loader();
+    }
     Rml::FontEngineInterface& fallback;
+    std::function<void()> on_fallback_needed;
     ComPtr<IDWriteFactory> factory;
     ComPtr<IDWriteTextAnalyzer> analyzer;
     std::array<std::array<std::uint8_t, 256>, 8> coverage_tables{};

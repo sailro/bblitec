@@ -753,14 +753,23 @@ std::shared_ptr<lab::AudioParam> require_param(AudioParamHandle handle) {
     return param;
 }
 
-void audio_announce_subsystem() {
+void audio_announce_subsystem(std::function<void()> on_request) {
     if (!audio_capture_requested())
-        detail::SdlAudioSubsystem::instance().announce();
+        detail::SdlAudioSubsystem::instance().announce(std::move(on_request));
 }
 
 void audio_initialize_subsystem() {
     if (!audio_capture_requested())
         detail::SdlAudioSubsystem::instance().initialize();
+}
+
+bool audio_subsystem_requested() {
+    return !audio_capture_requested() && detail::SdlAudioSubsystem::instance().requested();
+}
+
+void audio_cancel_subsystem() {
+    if (!audio_capture_requested())
+        detail::SdlAudioSubsystem::instance().cancel();
 }
 
 bool audio_begin_context() {

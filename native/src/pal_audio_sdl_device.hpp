@@ -30,10 +30,12 @@
 #include "pal_runtime_trace.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <functional>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -60,18 +62,23 @@ public:
         return subsystem;
     }
 
-    /** On SDL's main thread: device opens wait for `initialize`. */
-    void announce() {
+    /** On SDL's main thread: device opens wait for `initialize` and wake the host on demand. */
+    void announce(std::function<void()> on_request = {}) {
         const std::lock_guard lock(mutex_);
-        if (state_ != State::initialized || !SDL_WasInit(SDL_INIT_AUDIO))
+        on_request_ = std::move(on_request);
+        if (state_ != State::initialized || !SDL_WasInit(SDL_INIT_AUDIO)) {
             state_ = State::announced;
+            requested_.store(false, std::memory_order_release);
+        }
     }
     /** On SDL's main thread: initialize for the run, again after SDL_Quit or a failure. */
     void initialize() {
         {
             const std::lock_guard lock(mutex_);
-            if (state_ == State::initialized && SDL_WasInit(SDL_INIT_AUDIO))
+            if (state_ == State::initialized && SDL_WasInit(SDL_INIT_AUDIO)) {
+                requested_.store(false, std::memory_order_release);
                 return;
+            }
         }
         const bool initialized = SDL_InitSubSystem(SDL_INIT_AUDIO);
         {
@@ -79,8 +86,27 @@ public:
             // The thread that opens a device cannot read the main thread's SDL error.
             error_ = initialized ? "" : SDL_GetError();
             state_ = initialized ? State::initialized : State::failed;
+            requested_.store(false, std::memory_order_release);
         }
         ready_.notify_all();
+    }
+    /** Lock-free check for the main thread: whether a worker is waiting on lazy init. */
+    bool requested() const noexcept { return requested_.load(std::memory_order_acquire); }
+    /** On SDL's main thread during teardown: detach wake callback and unblock any waiter. */
+    void cancel() {
+        bool notify = false;
+        {
+            const std::lock_guard lock(mutex_);
+            on_request_ = {};
+            requested_.store(false, std::memory_order_release);
+            if (state_ == State::announced) {
+                error_ = "Window host closed before audio initialization.";
+                state_ = State::failed;
+                notify = true;
+            }
+        }
+        if (notify)
+            ready_.notify_all();
     }
     /** A new context's step on its realm: initialize on SDL's main thread; elsewhere, refuse
      * unless the main thread has initialized or announced it. */
@@ -97,6 +123,21 @@ public:
     /** Any thread, before a device opens: whether SDL's audio is up, once announced work ends. */
     bool available(std::string* error = nullptr) {
         std::unique_lock lock(mutex_);
+        if (state_ == State::announced) {
+            if (SDL_IsMainThread()) {
+                lock.unlock();
+                initialize();
+                lock.lock();
+            } else {
+                requested_.store(true, std::memory_order_release);
+                auto notify = on_request_;
+                if (notify) {
+                    lock.unlock();
+                    notify();
+                    lock.lock();
+                }
+            }
+        }
         ready_.wait(lock, [&] { return state_ != State::announced; });
         if (error && state_ == State::failed)
             *error = error_;
@@ -108,6 +149,8 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     State state_ = State::absent;
+    std::atomic<bool> requested_{false};
+    std::function<void()> on_request_;
     std::string error_;
 };
 

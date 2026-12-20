@@ -66,6 +66,7 @@
 #include <bblite/features/workers.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -183,14 +184,19 @@ AudioContextHandle audio_create_context(std::shared_ptr<AudioSession>& session,
 /**
  * SDL initializes its audio subsystem on its main thread, once for the run,
  * never on a worker; devices never quit it (SDL_Quit at exit does). A host
- * whose realm runs on another thread calls both on SDL's main thread:
- * `audio_announce_subsystem` before starting that realm, and
- * `audio_initialize_subsystem` while it starts, before waiting on it; the
- * realm's device opens wait for the initialization. Neither does anything
- * while `BBLITE_AUDIO_CAPTURE` renders contexts offline.
+ * whose realm runs on another thread calls `audio_announce_subsystem` on SDL's
+ * main thread before starting that realm, passing a wake callback; when a
+ * realm thread first opens a device or enumerates outputs, it sets
+ * `audio_subsystem_requested()` and invokes the wake callback so the main
+ * thread lazily calls `audio_initialize_subsystem()` without blocking startup
+ * or frame 0. `audio_cancel_subsystem()` clears the wake callback and unblocks
+ * any waiter on host shutdown. Neither does anything while
+ * `BBLITE_AUDIO_CAPTURE` renders contexts offline.
  */
-void audio_announce_subsystem();
+void audio_announce_subsystem(std::function<void()> on_request = {});
 void audio_initialize_subsystem();
+bool audio_subsystem_requested();
+void audio_cancel_subsystem();
 
 /** Idempotent session teardown; asynchronous close checks lifecycle separately. */
 void audio_close_context(AudioContextHandle context);

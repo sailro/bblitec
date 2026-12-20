@@ -9,6 +9,8 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -17,6 +19,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace bbl::pal {
@@ -43,6 +46,8 @@ class SystemUiFontEngine final : public Rml::FontEngineInterface {
     std::map<FaceKey, Rml::Style::FontWeight> processed_;
     std::map<std::string, std::vector<std::string>> families_;
     std::set<std::string> reported_;
+    std::function<void()> load_fallbacks_;
+    std::set<std::string> deferred_fallback_families_;
 
 public:
     /** A loaded face's file, so SVG text can draw and measure the face this engine resolved. */
@@ -170,14 +175,37 @@ private:
         const FaceKey key{family, style, weight};
         if (const auto found = processed_.find(key); found != processed_.end())
             return found->second;
-        const auto face = find_system_font(family, static_cast<int>(weight),
-                                           style == Rml::Style::FontStyle::Italic);
+        if (load_fallbacks_ && deferred_fallback_families_.contains(family)) {
+            ensure_fallbacks();
+            if (const auto found = processed_.find(key); found != processed_.end())
+                return found->second;
+        }
+        if (family == "bbl-emoji") {
+            processed_.emplace(key, weight);
+            return weight;
+        }
+        // Chromium's Windows system-ui mapping selects Semibold for weights 500/600 and
+        // Black for 800/900; register the 600/900 face under 500/800 so FontFaceHandleDefault
+        // keeps face_weight = 500/800 (preserving CJK fallback weight matching).
+        int lookup_weight = static_cast<int>(weight);
+        bool keep_requested_weight = false;
+        if (family == default_family_ && style == Rml::Style::FontStyle::Normal) {
+            if (weight == static_cast<Rml::Style::FontWeight>(500)) {
+                lookup_weight = 600;
+                keep_requested_weight = true;
+            } else if (weight == static_cast<Rml::Style::FontWeight>(800)) {
+                lookup_weight = 900;
+                keep_requested_weight = true;
+            }
+        }
+        const auto face =
+            find_system_font(family, lookup_weight, style == Rml::Style::FontStyle::Italic);
         if (!face || Rml::StringUtilities::ToLower(face->family) != family) {
             processed_.emplace(key, weight);
             return weight;
         }
         const auto resolved_weight =
-            weight == Rml::Style::FontWeight::Auto
+            keep_requested_weight || weight == Rml::Style::FontWeight::Auto
                 ? weight
                 : static_cast<Rml::Style::FontWeight>(
                       face->named_weight.value_or(static_cast<int>(weight)));
@@ -196,7 +224,26 @@ public:
 
     UiFontCascade* cascade() const { return cascade_; }
 
+    void set_fallback_loader(std::function<void()> loader,
+                             std::initializer_list<std::string_view> deferred_families = {}) {
+        load_fallbacks_ = std::move(loader);
+        deferred_fallback_families_.clear();
+        for (const std::string_view family : deferred_families)
+            deferred_fallback_families_.emplace(
+                Rml::StringUtilities::ToLower(Rml::String(family)));
+    }
+
+    void ensure_fallbacks() {
+        if (!load_fallbacks_)
+            return;
+        auto loader = std::exchange(load_fallbacks_, {});
+        deferred_fallback_families_.clear();
+        loader();
+    }
+
     void Shutdown() override {
+        load_fallbacks_ = {};
+        deferred_fallback_families_.clear();
         processed_.clear();
         families_.clear();
         reported_.clear();
@@ -330,6 +377,12 @@ public:
     }
     float GetStringWidth(Rml::FontFaceHandle handle, Rml::StringView text,
                          const Rml::TextShapingContext& context, Rml::Character previous) override {
+#if !defined(_WIN32)
+        if (load_fallbacks_ &&
+            std::any_of(text.begin(), text.end(),
+                        [](char ch) { return (static_cast<unsigned char>(ch) & 0x80u) != 0; }))
+            ensure_fallbacks();
+#endif
         return renderer_.GetStringWidth(handle, text, context, previous);
     }
     float GenerateString(Rml::RenderManager& manager, Rml::FontFaceHandle handle,
@@ -337,6 +390,12 @@ public:
                          Rml::Vector2f position, Rml::ColourbPremultiplied color, float opacity,
                          const Rml::TextShapingContext& context,
                          Rml::TexturedMeshList& meshes) override {
+#if !defined(_WIN32)
+        if (load_fallbacks_ &&
+            std::any_of(text.begin(), text.end(),
+                        [](char ch) { return (static_cast<unsigned char>(ch) & 0x80u) != 0; }))
+            ensure_fallbacks();
+#endif
         return renderer_.GenerateString(manager, handle, effects, text, position, color, opacity,
                                         context, meshes);
     }

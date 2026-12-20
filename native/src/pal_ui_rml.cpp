@@ -251,96 +251,84 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             load_rml_font(*face, system_family, registered_weight);
         };
         load_rml_font(*system_regular, system_family, 400);
-        load_system_weight(700, 700);
-        // Chromium's Windows system-ui mapping selects Segoe UI
-        // Semibold for weights 500/600 and Segoe UI Black for 800/900.
-        // RmlUi otherwise picks the nearest face by numeric distance.
-        load_system_weight(600, 500);
         load_system_weight(600, 600);
-        load_system_weight(900, 800);
-        load_system_weight(900, 900);
-        const auto fallback = system_ui_fallback_font();
-        if (fallback && (fallback->path != system_regular->path ||
-                         fallback->face_index != system_regular->face_index)) {
-            load_rml_font(*fallback, fallback->family, 400, true);
-        }
-#if defined(_WIN32)
-        // Register optional Windows CJK fallback faces so multilingual UI text renders cleanly,
-        // along with their bold faces so weight-matched fallback lookup renders bold CJK/Hangul.
-        for (const auto& candidates :
-             {std::initializer_list<std::string_view>{"Microsoft YaHei UI", "Microsoft YaHei"},
-              std::initializer_list<std::string_view>{"Yu Gothic UI", "Meiryo", "MS Gothic"},
-              std::initializer_list<std::string_view>{"Malgun Gothic"}}) {
-            if (const auto cjk = first_system_font(candidates, 400);
-                cjk && (cjk->path != system_regular->path ||
-                        cjk->face_index != system_regular->face_index)) {
-                load_rml_font(*cjk, cjk->family, 400, true);
-                if (const auto cjk_bold = find_system_font(cjk->family, 700);
-                    cjk_bold &&
-                    (cjk_bold->path != cjk->path || cjk_bold->face_index != cjk->face_index)) {
-                    load_rml_font(*cjk_bold, cjk->family, 700, false);
+        load_system_weight(700, 700);
+        // Defer symbol, CJK and emoji fallback faces until a glyph actually falls back or
+        // CSS explicitly names one of those deferred fallback families, preserving the exact
+        // fallback registration order.
+        system_fonts->set_fallback_loader(
+            [system_regular = *system_regular]() {
+                const auto fallback = system_ui_fallback_font();
+                if (fallback && (fallback->path != system_regular.path ||
+                                 fallback->face_index != system_regular.face_index)) {
+                    load_rml_font(*fallback, fallback->family, 400, true);
                 }
-            }
-        }
+#if defined(_WIN32)
+                // Register optional Windows CJK fallback faces so multilingual UI text renders
+                // cleanly, along with their bold faces so weight-matched fallback lookup renders
+                // bold CJK/Hangul.
+                for (const auto& candidates :
+                     {std::initializer_list<std::string_view>{"Microsoft YaHei UI",
+                                                              "Microsoft YaHei"},
+                      std::initializer_list<std::string_view>{"Yu Gothic UI", "Meiryo",
+                                                              "MS Gothic"},
+                      std::initializer_list<std::string_view>{"Malgun Gothic"}}) {
+                    if (const auto cjk = first_system_font(candidates, 400);
+                        cjk && (cjk->path != system_regular.path ||
+                                cjk->face_index != system_regular.face_index)) {
+                        load_rml_font(*cjk, cjk->family, 400, true);
+                        if (const auto cjk_bold = find_system_font(cjk->family, 700);
+                            cjk_bold && (cjk_bold->path != cjk->path ||
+                                         cjk_bold->face_index != cjk->face_index)) {
+                            load_rml_font(*cjk_bold, cjk->family, 700, false);
+                        }
+                    }
+                }
 #endif
 #if defined(__linux__)
-        // Noto's two symbol faces cover complementary Unicode ranges:
-        // Symbols 2 omits the ordinary directional arrows in Symbols.
-        const auto text_symbols = find_system_font("Noto Sans Symbols", 400);
-        if (text_symbols &&
-            (text_symbols->path != system_regular->path ||
-             text_symbols->face_index != system_regular->face_index) &&
-            (!fallback || text_symbols->path != fallback->path ||
-             text_symbols->face_index != fallback->face_index)) {
-            load_rml_font(*text_symbols, text_symbols->family, 400, true);
-        }
+                // Noto's two symbol faces cover complementary Unicode ranges:
+                // Symbols 2 omits the ordinary directional arrows in Symbols.
+                const auto text_symbols = find_system_font("Noto Sans Symbols", 400);
+                if (text_symbols &&
+                    (text_symbols->path != system_regular.path ||
+                     text_symbols->face_index != system_regular.face_index) &&
+                    (!fallback || text_symbols->path != fallback->path ||
+                     text_symbols->face_index != fallback->face_index)) {
+                    load_rml_font(*text_symbols, text_symbols->family, 400, true);
+                }
 #endif
-        // Unicode/VS16-selected spans name the color face explicitly.
-        // Text-presentation arrows and media symbols must first retain
-        // the ordinary symbol face, even when the color font has glyphs.
-        if (const auto emoji = system_emoji_font()) {
-            load_rml_font(*emoji, "bbl-emoji", 400, true);
-        } else if (fallback) {
-            load_rml_font(*fallback, "bbl-emoji", 400);
-        }
+                // Unicode/VS16-selected spans name the color face explicitly.
+                // Text-presentation arrows and media symbols must first retain
+                // the ordinary symbol face, even when the color font has glyphs.
+                if (const auto emoji = system_emoji_font()) {
+                    load_rml_font(*emoji, "bbl-emoji", 400, true);
+                } else if (fallback) {
+                    load_rml_font(*fallback, "bbl-emoji", 400);
+                }
+            },
+            {"bbl-emoji", "segoe ui symbol", "microsoft yahei ui", "microsoft yahei",
+             "yu gothic ui", "meiryo", "ms gothic", "malgun gothic", "apple symbols",
+             "arial unicode ms", "noto sans symbols", "noto sans symbols 2"});
+#if defined(_WIN32)
+        platform_fonts->set_fallback_loader(
+            [fonts = system_fonts.get()]() { fonts->ensure_fallbacks(); });
+#endif
         css_font_family = quote_css_font_family(system_family);
 
+        // Secondary families (sans-serif, monospace, Courier New, extra system-ui weights) are
+        // loaded on demand by SystemUiFontEngine::ensure_face when CSS requests them.
         const std::optional<SystemFontFace> sans_regular = generic_sans_font(400);
         if (!sans_regular || sans_regular->family == system_family) {
             css_sans_family = css_font_family;
         } else {
-            load_rml_font(*sans_regular, sans_regular->family, 400);
-            const auto sans_bold = find_system_font(sans_regular->family, 700);
-            if (!sans_bold) {
-                throw std::runtime_error("The platform font service could not resolve bold '" +
-                                         sans_regular->family + "'.");
-            }
-            load_rml_font(*sans_bold, sans_regular->family, 700);
             css_sans_family = quote_css_font_family(sans_regular->family);
         }
 
         const std::optional<SystemFontFace> monospace_regular = system_monospace_font(400);
         if (monospace_regular) {
-            load_rml_font(*monospace_regular, monospace_regular->family, 400);
-            const auto monospace_bold = find_system_font(monospace_regular->family, 700);
-            if (!monospace_bold) {
-                throw std::runtime_error("The platform font service could not resolve bold '" +
-                                         monospace_regular->family + "'.");
-            }
-            load_rml_font(*monospace_bold, monospace_regular->family, 700);
             css_monospace_family = quote_css_font_family(monospace_regular->family);
         } else {
             css_monospace_family = css_font_family;
-        }
-
-        // Doom names Courier New explicitly rather than relying on the
-        // generic monospace face. Load it when the platform exposes it.
-        if (const auto courier = find_system_font("Courier New", 400);
-            courier && (!monospace_regular || courier->family != monospace_regular->family)) {
-            load_rml_font(*courier, "Courier New", 400);
-            if (const auto courier_bold = find_system_font("Courier New", 700)) {
-                load_rml_font(*courier_bold, "Courier New", 700);
-            }
         }
         // The CSS initial values RmlUi's registration lacks, which the root takes: medium,
         // normal, the default family and CanvasText (the user-agent sheet's per scheme).

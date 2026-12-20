@@ -21,6 +21,8 @@ UiRenderRecorder::~UiRenderRecorder() {
         static_cast<void>(key);
         ReleaseTexture(cached.handle);
     }
+    gradient_texture_lru.clear();
+    cached_gradient_lru_bytes = 0;
     for (const auto& [key, entry] : cached_gradient_textures) {
         static_cast<void>(key);
         if (entry.texture)
@@ -1620,7 +1622,13 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
             append_bytes(stop.color);
         }
         auto& cached = cached_gradient_textures[cache_key];
-        if (!cached.texture) {
+        if (cached.texture) {
+            if (cached.ref_count == 0) {
+                gradient_texture_lru.erase(cached.lru_it);
+                cached_gradient_lru_bytes -= cached.bytes;
+            }
+            ++cached.ref_count;
+        } else {
             const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
             if (cpu.enabled)
                 ++cpu.sample.gradients;
@@ -1682,8 +1690,13 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
             }
             cached.texture = GenerateTexture(
                 pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
+            if (!cached.texture) {
+                cached_gradient_textures.erase(cache_key);
+                return;
+            }
+            cached.bytes = pixels.size();
+            cached.ref_count = 1;
         }
-        ++cached.ref_count;
         shader.texture = cached.texture;
         shader.cache_key = std::move(cache_key);
         shader.minimum = minimum;
@@ -1707,11 +1720,28 @@ void UiRenderRecorder::release_gradient_texture(GradientShader& shader) {
     const auto found = cached_gradient_textures.find(shader.cache_key);
     if (found == cached_gradient_textures.end() || found->second.ref_count == 0)
         throw std::logic_error("Releasing an unowned UI gradient texture.");
-    const auto pixels = static_cast<std::uint64_t>(shader.dimensions.x) * shader.dimensions.y;
-    if (--found->second.ref_count == 0 &&
-        (pixels > 65536u || cached_gradient_textures.size() > 64)) {
-        ReleaseTexture(found->second.texture);
-        cached_gradient_textures.erase(found);
+    if (--found->second.ref_count == 0) {
+        if (found->second.bytes > max_cached_gradient_bytes) {
+            ReleaseTexture(found->second.texture);
+            cached_gradient_textures.erase(found);
+        } else {
+            gradient_texture_lru.push_front(found->first);
+            found->second.lru_it = gradient_texture_lru.begin();
+            cached_gradient_lru_bytes += found->second.bytes;
+            while (!gradient_texture_lru.empty() &&
+                   (gradient_texture_lru.size() > max_cached_gradient_entries ||
+                    cached_gradient_lru_bytes > max_cached_gradient_bytes)) {
+                const std::string evict_key = std::move(gradient_texture_lru.back());
+                gradient_texture_lru.pop_back();
+                const auto victim = cached_gradient_textures.find(evict_key);
+                if (victim != cached_gradient_textures.end()) {
+                    cached_gradient_lru_bytes -= victim->second.bytes;
+                    if (victim->second.texture)
+                        ReleaseTexture(victim->second.texture);
+                    cached_gradient_textures.erase(victim);
+                }
+            }
+        }
     }
     shader.cache_key.clear();
     shader.texture = {};

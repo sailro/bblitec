@@ -1534,8 +1534,14 @@ private:
     struct CachedGradientTexture {
         Rml::TextureHandle texture{};
         std::size_t ref_count = 0;
+        std::size_t bytes = 0;
+        std::list<std::string>::iterator lru_it{};
     };
+    static constexpr std::size_t max_cached_gradient_entries = 32;
+    static constexpr std::size_t max_cached_gradient_bytes = 32u * 1024u * 1024u;
     std::unordered_map<std::string, CachedGradientTexture> cached_gradient_textures;
+    std::list<std::string> gradient_texture_lru;
+    std::size_t cached_gradient_lru_bytes = 0;
     void release_gradient_texture(GradientShader& shader);
 
     static Rml::ColourbPremultiplied sample_gradient(const GradientShader& shader,
