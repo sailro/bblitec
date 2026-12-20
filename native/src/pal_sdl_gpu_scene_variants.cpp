@@ -15,6 +15,7 @@
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_standard_uv_transform.hpp>
 #include <bblite/features/mesh_opacity.hpp>
+#include <bblite/pal_native_workers.hpp>
 
 #include "pal_sdl_gpu_scene.hpp"
 
@@ -715,13 +716,24 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
         color_format, depth_format);
+    const bool render_thread = !bbl::pal::detail::on_native_worker;
+    if (render_thread) {
+        if (const auto fast = state.pinned_pipelines_rt.find(key);
+            fast != state.pinned_pipelines_rt.end()) {
+            return fast->second;
+        }
+    }
     PinnedStageSlots vertex_slots;
     PinnedStageSlots fragment_slots;
     {
         std::lock_guard lock(*state.pipeline_cache_mutex);
         const auto existing = state.pinned_pipelines.find(key);
-        if (existing != state.pinned_pipelines.end())
-            return existing->second.get();
+        if (existing != state.pinned_pipelines.end()) {
+            SDL_GPUGraphicsPipeline* result = existing->second.get();
+            if (render_thread)
+                state.pinned_pipelines_rt.emplace(key, result);
+            return result;
+        }
         ensure_pinned_slots(state, variant);
         vertex_slots = state.pinned_vertex_slots[variant];
         fragment_slots = state.pinned_fragment_slots[variant];
@@ -805,8 +817,14 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
                               {state.device}};
     if (!pipeline)
         gpu_error("SDL_CreateGPUGraphicsPipeline pinned variant");
-    std::lock_guard lock(*state.pipeline_cache_mutex);
-    return state.pinned_pipelines.emplace(key, std::move(pipeline)).first->second.get();
+    SDL_GPUGraphicsPipeline* result = nullptr;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        result = state.pinned_pipelines.emplace(key, std::move(pipeline)).first->second.get();
+    }
+    if (render_thread)
+        state.pinned_pipelines_rt.emplace(key, result);
+    return result;
 }
 #endif
 
@@ -1245,11 +1263,11 @@ void draw_pinned_variant(
             if (!geometry_params) {
                 gpu_error("pinned variant declares gpUniforms outside a geometry task.");
             }
-            return {geometry_params, sizeof(*geometry_params)};
+            return {geometry_params, sizeof(*geometry_params), true};
 #if BBLITE_SHADOWS_ESM
         case K::shadow_params:
             if (const GpuState::EsmBlur* blur = esm_caster_params_for(state, engine, material)) {
-                return {blur->params.data(), blur->params.size() * sizeof(float)};
+                return {blur->params.data(), blur->params.size() * sizeof(float), true};
             }
             return {};
 #endif
@@ -1519,13 +1537,23 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
         color_format, depth_format);
+    const bool render_thread = !bbl::pal::detail::on_native_worker;
+    if (render_thread) {
+        if (const auto fast = state.node_variant_pipelines_rt.find(key);
+            fast != state.node_variant_pipelines_rt.end()) {
+            return fast->second;
+        }
+    }
     PinnedStageSlots vertex_slots;
     PinnedStageSlots fragment_slots;
     {
         std::lock_guard lock(*state.pipeline_cache_mutex);
         const auto existing = state.node_variant_pipelines.find(key);
         if (existing != state.node_variant_pipelines.end()) {
-            return existing->second.get();
+            SDL_GPUGraphicsPipeline* result = existing->second.get();
+            if (render_thread)
+                state.node_variant_pipelines_rt.emplace(key, result);
+            return result;
         }
         ensure_node_slots(state, slot);
         vertex_slots = state.node_vertex_slots[slot];
@@ -1613,47 +1641,53 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
     if (!pipeline) {
         gpu_error("SDL_CreateGPUGraphicsPipeline node variant");
     }
-    std::lock_guard lock(*state.pipeline_cache_mutex);
-    const auto [it, inserted] = state.node_variant_pipelines.emplace(key, std::move(pipeline));
+    SDL_GPUGraphicsPipeline* result = nullptr;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        const auto [it, inserted] = state.node_variant_pipelines.emplace(key, std::move(pipeline));
+        result = it->second.get();
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-    if (inserted && state.node_capture.capture.enabled()) {
-        NodeGpuPipelineCapture receipt;
-        receipt.id = state.node_capture.allocate(it->second.get(), "node-pipeline");
-        receipt.variant = static_cast<std::uint32_t>(variant);
-        receipt.geometry_variant = geometry_view ? static_cast<int>(geometry_variant) : -1;
-        receipt.color_target_count = info.target_info.num_color_targets;
-        receipt.samples = 1u << static_cast<unsigned>(info.multisample_state.sample_count);
-        receipt.topology =
-            info.primitive_type == SDL_GPU_PRIMITIVETYPE_TRIANGLELIST ? "triangle-list" : "unknown";
-        receipt.cull_mode = info.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE   ? "none"
-                            : info.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_BACK ? "back"
-                                                                                       : "front";
-        receipt.front_face =
-            info.rasterizer_state.front_face == SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE ? "ccw" : "cw";
-        for (std::size_t i = 0; i < attributes.size(); ++i) {
-            const auto& attribute = attributes[i];
-            const auto end = vertex_buffers.begin() + vertex_buffer_count;
-            const auto buffer = std::find_if(vertex_buffers.begin(), end, [&](const auto& entry) {
-                return entry.slot == attribute.buffer_slot;
-            });
-            if (buffer == end)
-                throw std::runtime_error("Node attribute has no vertex-buffer layout.");
-            const char* format =
-                attribute.format == SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2   ? "float32x2"
-                : attribute.format == SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3 ? "float32x3"
-                : attribute.format == SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 ? "float32x4"
-                                                                         : "unknown";
-            receipt.attributes.push_back(
-                {std::string(upstream::node_variant_attributes[view.first_attribute + i].name),
-                 format, attribute.location, attribute.buffer_slot, attribute.offset,
-                 buffer->pitch});
+        if (inserted && state.node_capture.capture.enabled()) {
+            NodeGpuPipelineCapture receipt;
+            receipt.id = state.node_capture.allocate(result, "node-pipeline");
+            receipt.variant = static_cast<std::uint32_t>(variant);
+            receipt.geometry_variant = geometry_view ? static_cast<int>(geometry_variant) : -1;
+            receipt.color_target_count = info.target_info.num_color_targets;
+            receipt.samples = 1u << static_cast<unsigned>(info.multisample_state.sample_count);
+            receipt.topology =
+                info.primitive_type == SDL_GPU_PRIMITIVETYPE_TRIANGLELIST ? "triangle-list" : "unknown";
+            receipt.cull_mode = info.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE   ? "none"
+                                : info.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_BACK ? "back"
+                                                                                           : "front";
+            receipt.front_face =
+                info.rasterizer_state.front_face == SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE ? "ccw" : "cw";
+            for (std::size_t i = 0; i < attributes.size(); ++i) {
+                const auto& attribute = attributes[i];
+                const auto end = vertex_buffers.begin() + vertex_buffer_count;
+                const auto buffer = std::find_if(vertex_buffers.begin(), end, [&](const auto& entry) {
+                    return entry.slot == attribute.buffer_slot;
+                });
+                if (buffer == end)
+                    throw std::runtime_error("Node attribute has no vertex-buffer layout.");
+                const char* format =
+                    attribute.format == SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2   ? "float32x2"
+                    : attribute.format == SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3 ? "float32x3"
+                    : attribute.format == SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 ? "float32x4"
+                                                                             : "unknown";
+                receipt.attributes.push_back(
+                    {std::string(upstream::node_variant_attributes[view.first_attribute + i].name),
+                     format, attribute.location, attribute.buffer_slot, attribute.offset,
+                     buffer->pitch});
+            }
+            state.node_capture.capture.pipeline(std::move(receipt));
         }
-        state.node_capture.capture.pipeline(std::move(receipt));
-    }
 #else
-    static_cast<void>(inserted);
+        static_cast<void>(inserted);
 #endif
-    return it->second.get();
+    }
+    if (render_thread)
+        state.node_variant_pipelines_rt.emplace(key, result);
+    return result;
 }
 
 void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
@@ -1714,10 +1748,10 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
 #endif
     const auto resolve = [&](const std::string& block) -> PinnedStageBlock {
         if (block == "scene") {
-            return {&pinned_scene, sizeof(pinned_scene)};
+            return {&pinned_scene, sizeof(pinned_scene), true};
         }
         if (block == "nmeLights") {
-            return {pinned_lights.data(), pinned_lights.size()};
+            return {pinned_lights.data(), pinned_lights.size(), true};
         }
         if (block == "meshU") {
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
@@ -1741,7 +1775,7 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
                 gpu_error("node geometry view declares NmeGeomParams outside a "
                           "geometry task.");
             }
-            return {geometry_params, sizeof(*geometry_params)};
+            return {geometry_params, sizeof(*geometry_params), true};
         }
 #endif
 #if BBLITE_SHADOWS_ESM
@@ -1752,6 +1786,7 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
                 return {
                     blur->params.data(),
                     blur->params.size() * sizeof(float),
+                    true,
                 };
             }
         }
@@ -2078,13 +2113,23 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
         color_format, depth_format);
+    const bool render_thread = !bbl::pal::detail::on_native_worker;
+    if (render_thread) {
+        if (const auto fast = state.standard_variant_pipelines_rt.find(key);
+            fast != state.standard_variant_pipelines_rt.end()) {
+            return fast->second;
+        }
+    }
     PinnedStageSlots vertex_slots;
     PinnedStageSlots fragment_slots;
     {
         std::lock_guard lock(*state.pipeline_cache_mutex);
         const auto existing = state.standard_variant_pipelines.find(key);
         if (existing != state.standard_variant_pipelines.end()) {
-            return existing->second.get();
+            SDL_GPUGraphicsPipeline* result = existing->second.get();
+            if (render_thread)
+                state.standard_variant_pipelines_rt.emplace(key, result);
+            return result;
         }
         ensure_standard_slots(state, variant);
         vertex_slots = state.standard_vertex_slots[variant];
@@ -2166,8 +2211,15 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
     if (!pipeline) {
         gpu_error("SDL_CreateGPUGraphicsPipeline standard variant");
     }
-    std::lock_guard lock(*state.pipeline_cache_mutex);
-    return state.standard_variant_pipelines.emplace(key, std::move(pipeline)).first->second.get();
+    SDL_GPUGraphicsPipeline* result = nullptr;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        result =
+            state.standard_variant_pipelines.emplace(key, std::move(pipeline)).first->second.get();
+    }
+    if (render_thread)
+        state.standard_variant_pipelines_rt.emplace(key, result);
+    return result;
 }
 
 void draw_standard_variant(
@@ -2244,10 +2296,10 @@ void draw_standard_variant(
 #endif
     const auto resolve = [&](const std::string& block) -> PinnedStageBlock {
         if (block == "scene") {
-            return {&pinned_scene, sizeof(pinned_scene)};
+            return {&pinned_scene, sizeof(pinned_scene), true};
         }
         if (block == "lights") {
-            return {pinned_lights.data(), pinned_lights.size()};
+            return {pinned_lights.data(), pinned_lights.size(), true};
         }
         if (block == "mesh")
             return {&pinned_mesh, sizeof(pinned_mesh)};
@@ -2265,7 +2317,7 @@ void draw_standard_variant(
                 gpu_error("standard variant declares gpUniforms outside a "
                           "geometry task.");
             }
-            return {geometry_params, sizeof(*geometry_params)};
+            return {geometry_params, sizeof(*geometry_params), true};
         }
 #if BBLITE_SHADOWS_ESM
         // The ESM caster's own block, from the generator its material view
@@ -2275,6 +2327,7 @@ void draw_standard_variant(
                 return {
                     blur->params.data(),
                     blur->params.size() * sizeof(float),
+                    true,
                 };
             }
         }

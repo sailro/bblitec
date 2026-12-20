@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -332,6 +333,220 @@ const SdlCubeEntry& ensure_cube_texture(GpuSsrState& ssr, const Engine& engine,
 #endif
 
 } // namespace
+
+void prepare_ssr_pipeline_jobs(GpuState& state, const Engine& engine,
+                               std::vector<std::function<void()>>& jobs) {
+#if BBLITE_HAS_DEPTH_PYRAMID
+    bool need_dp_copy = false;
+    bool need_dp_min = false;
+    bool need_dp_max = false;
+    bool need_dp_nf = false;
+#endif
+#if BBLITE_HAS_PREFILTER_CUBE
+    bool need_prefilter = false;
+    for (const CubeTextureRecord& cube : engine.cube_textures) {
+        if (cube.prefiltered) {
+            need_prefilter = true;
+            break;
+        }
+    }
+#endif
+#if BBLITE_HAS_SSR
+    bool need_ssr_trace = false;
+    bool need_ssr_blur = false;
+    bool need_ssr_upsample = false;
+    bool need_ssr_composite = false;
+    std::vector<SDL_GPUTextureFormat> need_tent_formats;
+#endif
+
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_SSR
+    for (const FrameTaskRecord& task : engine.frame_tasks) {
+        if (!frame_task_executes(task))
+            continue;
+#if BBLITE_HAS_DEPTH_PYRAMID
+        if (task.kind == FrameTaskKind::depth_pyramid &&
+            task.depth_pyramid.pyramid.value < engine.depth_pyramids.size()) {
+            const DepthPyramidRecord& record =
+                handle_at(engine.depth_pyramids, task.depth_pyramid.pyramid);
+            if (record.reduce == DepthPyramidReduce::nearest_farthest) {
+                need_dp_nf = true;
+            } else {
+                need_dp_copy = true;
+                if (record.reduce == DepthPyramidReduce::min)
+                    need_dp_min = true;
+                else
+                    need_dp_max = true;
+            }
+            continue;
+        }
+#endif
+#if BBLITE_HAS_SSR
+        if (task.kind == FrameTaskKind::ssr && task.ssr.enabled) {
+            const bool blur = task.ssr.roughness_blur > 0.0 && task.ssr.max_roughness > 0.0;
+            if (blur)
+                need_ssr_blur = true;
+            else
+                need_ssr_trace = true;
+            if (task.ssr.reduced_enabled)
+                need_ssr_upsample = true;
+            continue;
+        }
+        if (task.kind == FrameTaskKind::ssr_composite) {
+            need_ssr_composite = true;
+            continue;
+        }
+        if (task.kind == FrameTaskKind::generate_mipmaps &&
+            task.generate_mipmaps.target.value < state.render_targets.size()) {
+            const GpuRenderTarget& target = pal::resolve_gpu_target(
+                engine, state.render_targets, task.generate_mipmaps.target,
+                pal::task_target_user(task));
+            if (target.color_mips > 1u && target.color_format != SDL_GPU_TEXTUREFORMAT_INVALID &&
+                std::find(need_tent_formats.begin(), need_tent_formats.end(),
+                          target.color_format) == need_tent_formats.end()) {
+                need_tent_formats.push_back(target.color_format);
+            }
+            continue;
+        }
+#endif
+    }
+#endif
+
+    const bool any =
+#if BBLITE_HAS_DEPTH_PYRAMID
+        need_dp_copy || need_dp_min || need_dp_max || need_dp_nf ||
+#endif
+#if BBLITE_HAS_PREFILTER_CUBE
+        need_prefilter ||
+#endif
+#if BBLITE_HAS_SSR
+        need_ssr_trace || need_ssr_blur || need_ssr_upsample || need_ssr_composite ||
+        !need_tent_formats.empty() ||
+#endif
+        false;
+    if (!any)
+        return;
+
+    GpuSsrState& ssr = ensure_ssr_state(state);
+#if BBLITE_HAS_DEPTH_PYRAMID
+    if (need_dp_copy && !ssr.dp_copy) {
+        jobs.emplace_back([&ssr] {
+            const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+            ssr.dp_copy = build_ssr_program(ssr.device, "depth-pyramid-copy.vert",
+                                            "depth-pyramid-copy.frag", std::span(&fmt, 1),
+                                            "SDL_CreateGPUGraphicsPipeline depth pyramid copy");
+        });
+    }
+    if (need_dp_min && !ssr.dp_reduce_min) {
+        jobs.emplace_back([&ssr] {
+            const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+            ssr.dp_reduce_min = build_ssr_program(
+                ssr.device, "depth-pyramid-reduce-min.vert", "depth-pyramid-reduce-min.frag",
+                std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid min");
+        });
+    }
+    if (need_dp_max && !ssr.dp_reduce_max) {
+        jobs.emplace_back([&ssr] {
+            const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+            ssr.dp_reduce_max = build_ssr_program(
+                ssr.device, "depth-pyramid-reduce-max.vert", "depth-pyramid-reduce-max.frag",
+                std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid max");
+        });
+    }
+    if (need_dp_nf) {
+        if (!ssr.dp_reduce_nf_depth) {
+            jobs.emplace_back([&ssr] {
+                const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT;
+                ssr.dp_reduce_nf_depth = build_ssr_program(
+                    ssr.device, "depth-pyramid-reduce-nf-depth.vert",
+                    "depth-pyramid-reduce-nf-depth.frag", std::span(&fmt, 1),
+                    "SDL_CreateGPUGraphicsPipeline depth pyramid nf depth");
+            });
+        }
+        if (!ssr.dp_reduce_nf) {
+            jobs.emplace_back([&ssr] {
+                const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT;
+                ssr.dp_reduce_nf = build_ssr_program(
+                    ssr.device, "depth-pyramid-reduce-nf.vert", "depth-pyramid-reduce-nf.frag",
+                    std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid nf");
+            });
+        }
+    }
+#endif
+#if BBLITE_HAS_PREFILTER_CUBE
+    if (need_prefilter && !ssr.prefilter_pipeline) {
+        jobs.emplace_back([&ssr] {
+            ssr.prefilter_pipeline = load_sdl_gpu_compute_pipeline(
+                ssr.device, "prefilter-cube-face.comp", "prefilterMain");
+        });
+    }
+#endif
+#if BBLITE_HAS_SSR
+    if (need_ssr_trace && !ssr.ssr_trace) {
+        jobs.emplace_back([&ssr] {
+            const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+            ssr.ssr_trace = build_ssr_program(ssr.device, "ssr-trace.vert", "ssr-trace.frag",
+                                              std::span(&rgba16f, 1),
+                                              "SDL_CreateGPUGraphicsPipeline SSR trace");
+        });
+    }
+    if (need_ssr_blur) {
+        if (!ssr.ssr_resolve) {
+            jobs.emplace_back([&ssr] {
+                const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                const std::array<SDL_GPUTextureFormat, 3> fmts{rgba16f, rgba16f, rgba16f};
+                ssr.ssr_resolve =
+                    build_ssr_program(ssr.device, "ssr-trace.vert", "ssr-resolve.frag", fmts,
+                                      "SDL_CreateGPUGraphicsPipeline SSR resolve");
+            });
+        }
+        if (!ssr.tent_pair) {
+            jobs.emplace_back([&ssr] {
+                const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                const std::array<SDL_GPUTextureFormat, 2> fmts{rgba16f, rgba16f};
+                ssr.tent_pair =
+                    build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap-pair.frag",
+                                      fmts, "SDL_CreateGPUGraphicsPipeline tent mipmap pair");
+            });
+        }
+        if (!ssr.ssr_filter) {
+            jobs.emplace_back([&ssr] {
+                const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                ssr.ssr_filter = build_ssr_program(ssr.device, "ssr-filter.vert",
+                                                   "ssr-filter.frag", std::span(&rgba16f, 1),
+                                                   "SDL_CreateGPUGraphicsPipeline SSR filter");
+            });
+        }
+    }
+    if (need_ssr_upsample && !ssr.ssr_upsample) {
+        jobs.emplace_back([&ssr] {
+            const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+            ssr.ssr_upsample = build_ssr_program(ssr.device, "ssr-upsample.vert",
+                                                 "ssr-upsample.frag", std::span(&rgba16f, 1),
+                                                 "SDL_CreateGPUGraphicsPipeline SSR upsample");
+        });
+    }
+    if (need_ssr_composite && !ssr.ssr_composite) {
+        jobs.emplace_back([&ssr] {
+            const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+            ssr.ssr_composite = build_ssr_program(ssr.device, "ssr-composite.vert",
+                                                  "ssr-composite.frag", std::span(&rgba16f, 1),
+                                                  "SDL_CreateGPUGraphicsPipeline SSR composite");
+        });
+    }
+    for (const SDL_GPUTextureFormat fmt : need_tent_formats) {
+        const auto [it, inserted] = ssr.tent_single_by_format.emplace(static_cast<int>(fmt),
+                                                                      SdlSsrProgram{});
+        if (!inserted && it->second.pipeline)
+            continue;
+        SdlSsrProgram* slot = &it->second;
+        jobs.emplace_back([&ssr, slot, fmt] {
+            *slot = build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap.frag",
+                                      std::span(&fmt, 1),
+                                      "SDL_CreateGPUGraphicsPipeline tent mipmap");
+        });
+    }
+#endif
+}
 
 #if BBLITE_HAS_DEPTH_PYRAMID
 void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handle,

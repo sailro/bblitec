@@ -621,6 +621,19 @@ struct GpuBackgroundArm {
 using SdlVariantPipelineKey =
     std::tuple<std::size_t, SDL_GPUSampleCount, SDL_GPUTextureFormat, SDL_GPUTextureFormat>;
 
+struct SdlVariantPipelineKeyHash {
+    std::size_t operator()(const SdlVariantPipelineKey& key) const noexcept {
+        std::size_t h = std::hash<std::size_t>{}(std::get<0>(key));
+        const auto mix = [&h](std::size_t v) noexcept {
+            h ^= v + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (h << 6u) + (h >> 2u);
+        };
+        mix(static_cast<std::size_t>(std::get<1>(key)));
+        mix(static_cast<std::size_t>(std::get<2>(key)));
+        mix(static_cast<std::size_t>(std::get<3>(key)));
+        return h;
+    }
+};
+
 struct ShaderTaskTarget {
     SDL_GPUTextureFormat color;
     SDL_GPUTextureFormat depth;
@@ -1096,6 +1109,9 @@ struct GpuState : SdlGpuDevice {
     // the winding a mirrored node needs and the blend and depth state, exactly
     // as it does for the transcribed pipelines.
     std::map<SdlVariantPipelineKey, OwnedSdlPipeline> pinned_pipelines;
+    // Render-thread-only unlocked lookup mirror (accessed only when !detail::on_native_worker).
+    std::unordered_map<SdlVariantPipelineKey, SDL_GPUGraphicsPipeline*, SdlVariantPipelineKeyHash>
+        pinned_pipelines_rt;
     // Each variant's stage slot maps, read once from the `.slots` sidecars.
     std::vector<PinnedStageSlots> pinned_vertex_slots;
     std::vector<PinnedStageSlots> pinned_fragment_slots;
@@ -1250,6 +1266,8 @@ struct GpuState : SdlGpuDevice {
     // The Standard family's composed pipelines and slot maps, keyed and
     // cached exactly like the PBR ones.
     std::map<SdlVariantPipelineKey, OwnedSdlPipeline> standard_variant_pipelines;
+    std::unordered_map<SdlVariantPipelineKey, SDL_GPUGraphicsPipeline*, SdlVariantPipelineKeyHash>
+        standard_variant_pipelines_rt;
     std::vector<PinnedStageSlots> standard_vertex_slots;
     std::vector<PinnedStageSlots> standard_fragment_slots;
 #if BBLITE_STANDARD_SHADOWS
@@ -1261,6 +1279,8 @@ struct GpuState : SdlGpuDevice {
 #if BBLITE_NODE_VARIANTS > 0
     // The node family's pipelines and slot maps, cached the same way.
     std::map<SdlVariantPipelineKey, OwnedSdlPipeline> node_variant_pipelines;
+    std::unordered_map<SdlVariantPipelineKey, SDL_GPUGraphicsPipeline*, SdlVariantPipelineKeyHash>
+        node_variant_pipelines_rt;
     std::vector<PinnedStageSlots> node_vertex_slots;
     std::vector<PinnedStageSlots> node_fragment_slots;
 #if BBLITE_NODE_SHADOWS
@@ -2198,6 +2218,10 @@ GpuState::EsmBlur& ensure_esm_blur(GpuState& state, const ShadowGeneratorRecord&
 /** One of the pin's two blur passes, run straight after the caster pass. */
 void run_esm_blur(GpuState& state, SDL_GPUCommandBuffer* command, std::uint32_t esm_index,
                   bool vertical);
+
+/** Enqueue parallel compilation of every active ESM blur pipeline not yet built. */
+void prepare_esm_blur_pipeline_jobs(GpuState& state, const Engine& engine,
+                                    std::vector<std::function<void()>>& jobs);
 #endif
 
 void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engine,
@@ -2820,6 +2844,11 @@ void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
                       std::uint32_t velocity_height, std::uint32_t width, std::uint32_t height,
                       GpuTaskTimingSequence& timing);
 #endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+/** Enqueue parallel compilation of every reached depth-pyramid, prefilter-cube, and SSR pipeline. */
+void prepare_ssr_pipeline_jobs(GpuState& state, const Engine& engine,
+                               std::vector<std::function<void()>>& jobs);
+#endif
 #if BBLITE_HAS_DEPTH_PYRAMID
 void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handle,
                                SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth_texture,
@@ -2858,6 +2887,10 @@ struct SdlTaskOutputOwner {
 using SdlTaskOutputOwners = TaskOutputOwners<SdlTaskOutputOwner>;
 
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
+/** Enqueue parallel compilation of every reached volumetric fog and dust pipeline. */
+void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
+                                          const std::vector<std::shared_ptr<Scene>>& scenes,
+                                          std::vector<std::function<void()>>& jobs);
 void prepare_volumetric_fog_surfaces_before_opaque(GpuState& state, const Engine& engine,
                                                    const Scene& scene,
                                                    SDL_GPUCommandBuffer* command);

@@ -188,6 +188,8 @@ struct CsmRefitRuntime {
     std::uint64_t casters_list_version = 0;
     bool moved = false;
     js::Callback<void(CsmRefitCasterView)> on_move;
+    /** Tracks whether each active cascade layer may contain dynamic shadows or needs a static restore copy. */
+    std::vector<bool> layer_has_dynamic;
 };
 
 } // namespace bbl
@@ -230,11 +232,19 @@ inline void csm_refit_start(const Engine& engine, CsmStaticCacheState& cache,
         static_cast<double>(cascades), static_cast<double>(cache.options.static_cascades_per_frame));
     runtime->on_move = js::Callback<void(CsmRefitCasterView)>(
         [moved = &runtime->moved](CsmRefitCasterView) { *moved = true; });
+    runtime->layer_has_dynamic.assign(cascades, true);
     cache.refit = std::move(runtime);
     // createCoverageState, for a padding the cache keeps.
     cache.coverage.reset();
     if (cache.options.cascade_coverage_padding != 0.0)
         cache.coverage = CsmCoverageState{.radius_scale = 1.0 + cache.options.cascade_coverage_padding};
+}
+
+/** Marks every cascade layer as requiring a fresh static-to-active copy (e.g. after target recreation). */
+inline void csm_static_cache_invalidate_layers(CsmStaticCacheState& cache) {
+    cache.cached_content_version = -1.0;
+    if (CsmRefitRuntime* refit = csm_refit_runtime(cache))
+        std::fill(refit->layer_has_dynamic.begin(), refit->layer_has_dynamic.end(), true);
 }
 
 /** \`isDynamic\`: a caster no gate has adopted is dynamic. */
@@ -588,22 +598,30 @@ inline bool csm_static_cache_frame(Engine& engine, const Scene& scene, ShadowGen
                (coverage->fit_camera != camera || coverage->fit_pose != camera->world_matrix_version)) {
         fit_cascades();
     }
+    if (refit->layer_has_dynamic.size() != count)
+        refit->layer_has_dynamic.assign(count, true);
     for (const std::uint32_t cascade : cascades) cache.static_due[cascade] = true;
     if (!cascades.empty()) csm_publish_cascades(generator, cascades);
     const auto dynamic_drawn = [&](std::uint32_t cascade) {
         const TaskHandle task = generator.caster_tasks.at(count + cascade);
         return !handle_at(engine.frame_tasks, task).render_meshes.empty();
     };
+    const auto schedule_cascade = [&](std::uint32_t cascade) {
+        const bool dyn = dynamic_drawn(cascade);
+        const bool static_rebuilt = cache.static_due[cascade];
+        const bool had_dyn = refit->layer_has_dynamic[cascade];
+        if (static_rebuilt || dyn || had_dyn) {
+            cache.copy_layers.push_back(cascade);
+        }
+        cache.dynamic_due[cascade] = dyn;
+        refit->layer_has_dynamic[cascade] = dyn;
+    };
     if (refit->gate->last_dynamic_changed() || cascades.size() == count) {
-        for (std::uint32_t cascade = 0; cascade < count; ++cascade) {
-            cache.copy_layers.push_back(cascade);
-            cache.dynamic_due[cascade] = dynamic_drawn(cascade);
-        }
+        for (std::uint32_t cascade = 0; cascade < count; ++cascade)
+            schedule_cascade(cascade);
     } else {
-        for (const std::uint32_t cascade : cascades) {
-            cache.copy_layers.push_back(cascade);
-            cache.dynamic_due[cascade] = dynamic_drawn(cascade);
-        }
+        for (const std::uint32_t cascade : cascades)
+            schedule_cascade(cascade);
     }
     return !cascades.empty() || notify_camera;
 }

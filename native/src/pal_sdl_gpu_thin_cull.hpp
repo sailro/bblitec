@@ -15,10 +15,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace bbl::pal {
@@ -65,6 +68,34 @@ struct SdlThinCullEntry {
     std::uint32_t capacity = 0;
 };
 
+struct SdlThinCullJob {
+    SdlThinCullKey key{};
+    std::uint32_t first_item = (std::numeric_limits<std::uint32_t>::max)();
+    SDL_GPUBuffer* src_matrices = nullptr;
+    SDL_GPUBuffer* src_colors = nullptr;
+    SDL_GPUBuffer* dst_matrices = nullptr;
+    SDL_GPUBuffer* dst_colors = nullptr;
+    SDL_GPUBuffer* dst_args = nullptr;
+    std::uint32_t target_capacity = 0u;
+    std::uint32_t index_count = 0u;
+    double pool_version = 0.0;
+    bool has_color = false;
+    ThinCullParams params{};
+};
+
+struct SdlThinCullCompleted {
+    std::uint32_t mesh_handle = invalid_handle;
+    SDL_GPUBuffer* src_matrices = nullptr;
+    SDL_GPUBuffer* src_colors = nullptr;
+    std::uint32_t index_count = 0u;
+    double pool_version = 0.0;
+    bool has_color = false;
+    ThinCullParams params{};
+    SDL_GPUBuffer* visible_matrices = nullptr;
+    SDL_GPUBuffer* visible_colors = nullptr;
+    SDL_GPUBuffer* indirect_args = nullptr;
+};
+
 struct GpuThinCullState {
     SDL_GPUDevice* device = nullptr;
     GpuBufferUploadBatch uploads;
@@ -73,6 +104,10 @@ struct GpuThinCullState {
     std::unordered_map<SdlThinCullKey, SdlThinCullEntry, SdlThinCullKeyHash> entries{};
     std::vector<SDL_GPUBuffer*> scratch_ro{};
     std::vector<SDL_GPUStorageBufferReadWriteBinding> scratch_rw{};
+    std::vector<SdlThinCullJob> scratch_jobs{};
+    std::vector<std::pair<std::size_t, std::uint32_t>> scratch_job_items{};
+    std::uint64_t cached_frame_serial = 0;
+    std::vector<SdlThinCullCompleted> frame_completed{};
 
     explicit GpuThinCullState(SDL_GPUDevice* dev) : device(dev), uploads(dev) {}
 };
@@ -326,24 +361,29 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
                              bind_thin_buffers);
     result.opaque_bindings_synced = true;
 
-    struct CullJob {
-        SdlThinCullKey key{};
-        std::vector<std::size_t> item_indices{};
-        SDL_GPUBuffer* src_matrices = nullptr;
-        SDL_GPUBuffer* src_colors = nullptr;
-        SDL_GPUBuffer* dst_matrices = nullptr;
-        SDL_GPUBuffer* dst_colors = nullptr;
-        SDL_GPUBuffer* dst_args = nullptr;
-        std::uint32_t target_capacity = 0u;
-        bool has_color = false;
-        ThinCullParams params{};
-    };
-
     if (!state.thin_cull) {
         state.thin_cull.reset(new GpuThinCullState(state.device));
     }
     GpuThinCullState& cull_state = *state.thin_cull;
-    std::vector<CullJob> jobs{};
+    if (cull_state.cached_frame_serial != state.encode_frame_serial) {
+        cull_state.frame_completed.clear();
+        cull_state.cached_frame_serial = state.encode_frame_serial;
+    }
+    auto& jobs = cull_state.scratch_jobs;
+    auto& job_items = cull_state.scratch_job_items;
+    jobs.clear();
+    job_items.clear();
+
+    constexpr std::uint32_t kNoNextItem = (std::numeric_limits<std::uint32_t>::max)();
+    const auto add_job_item = [&](SdlThinCullJob& job, std::size_t item_index) {
+        for (std::uint32_t idx = job.first_item; idx != kNoNextItem; idx = job_items[idx].second) {
+            if (job_items[idx].first == item_index)
+                return;
+        }
+        const auto next = static_cast<std::uint32_t>(job_items.size());
+        job_items.emplace_back(item_index, job.first_item);
+        job.first_item = next;
+    };
 
     for (const upstream::RenderDrawCommand& draw : opaque_list.commands) {
         if (!upstream::render_item_draws_now(draw.item, engine))
@@ -380,12 +420,9 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
 #endif
         const SdlThinCullKey key{pass_handle, pass_layer, draw.item.mesh.value};
         auto existing = std::find_if(jobs.begin(), jobs.end(),
-                                     [&](const CullJob& queued) { return queued.key == key; });
+                                     [&](const SdlThinCullJob& queued) { return queued.key == key; });
         if (existing != jobs.end()) {
-            if (std::find(existing->item_indices.begin(), existing->item_indices.end(),
-                          draw.item_index) == existing->item_indices.end()) {
-                existing->item_indices.push_back(draw.item_index);
-            }
+            add_job_item(*existing, draw.item_index);
             if (has_color && !existing->has_color) {
                 SdlThinCullEntry& entry = cull_state.entries[key];
                 detail::ensure_thin_cull_entry_buffers(state.device, entry,
@@ -402,6 +439,42 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         if (!detail::compute_thin_cull_local_sphere(engine, record, local_sphere))
             continue;
 
+        ThinCullParams params{};
+        params.planes = planes;
+        params.mesh_world = upstream::mesh_world_matrix(engine, record);
+        params.local_sphere = local_sphere;
+        params.count = instance_count;
+        params.bounds_pad = static_cast<float>(mesh.thin_pool->cull_bounds_pad);
+        const double pool_version = mesh.thin_pool->version;
+
+        // Cross-pass reuse within the same encode frame: if an earlier pass already ran
+        // bit-identical frustum culling for this mesh/frustum/transform/bounds, bind its
+        // read-only output buffers directly (zero copy pass, zero compute dispatch, zero barrier).
+        const auto completed = std::find_if(
+            cull_state.frame_completed.begin(), cull_state.frame_completed.end(),
+            [&](const SdlThinCullCompleted& prev) {
+                if (prev.mesh_handle != draw.item.mesh.value ||
+                    prev.src_matrices != mesh.instances || prev.index_count != mesh.index_count ||
+                    (has_color && (!prev.has_color || prev.src_colors != src_colors))) {
+                    return false;
+                }
+                if (std::memcmp(&prev.pool_version, &pool_version, sizeof(pool_version)) != 0)
+                    return false;
+                return std::memcmp(&prev.params, &params, sizeof(ThinCullParams)) == 0;
+            });
+        if (completed != cull_state.frame_completed.end()) {
+            if (!result.find(draw.item_index)) {
+                result.items.push_back(SdlThinCullOverride{
+                    draw.item_index,
+                    completed->visible_matrices,
+                    has_color ? completed->visible_colors : nullptr,
+                    completed->indirect_args,
+                    has_color,
+                });
+            }
+            continue;
+        }
+
         const std::uint32_t pool_capacity =
             mesh.thin_pool->capacity > 0.0 ? gpu_u32(gpu_size(mesh.thin_pool->capacity)) : 0u;
         const std::uint32_t target_capacity = (std::max)(instance_count, pool_capacity);
@@ -412,22 +485,20 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         const std::array<std::uint32_t, 5> reset_args{mesh.index_count, 0u, 0u, 0u, 0u};
         cull_state.uploads.update(entry.indirect_args.get(), reset_args.data(), sizeof(reset_args));
 
-        CullJob job{};
+        SdlThinCullJob job{};
         job.key = key;
-        job.item_indices.push_back(draw.item_index);
+        add_job_item(job, draw.item_index);
         job.src_matrices = mesh.instances;
         job.src_colors = src_colors;
         job.dst_matrices = entry.visible_matrices.get();
         job.dst_colors = has_color ? entry.visible_colors.get() : nullptr;
         job.dst_args = entry.indirect_args.get();
         job.target_capacity = target_capacity;
+        job.index_count = mesh.index_count;
+        job.pool_version = pool_version;
         job.has_color = has_color;
-        job.params.planes = planes;
-        job.params.mesh_world = upstream::mesh_world_matrix(engine, record);
-        job.params.local_sphere = local_sphere;
-        job.params.count = instance_count;
-        job.params.bounds_pad = static_cast<float>(mesh.thin_pool->cull_bounds_pad);
-        jobs.push_back(std::move(job));
+        job.params = params;
+        jobs.push_back(job);
     }
 
     if (jobs.empty())
@@ -436,8 +507,8 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
     // Reset all indirect argument buffers for this pass in one batched copy pass.
     cull_state.uploads.record(command);
 
-    result.items.reserve(jobs.size());
-    for (const CullJob& job : jobs) {
+    result.items.reserve(result.items.size() + jobs.size());
+    for (const SdlThinCullJob& job : jobs) {
         const SdlComputePipeline& pipeline =
             detail::thin_cull_pipeline(cull_state, job.has_color);
         if (pipeline.counts[0] != 0u || pipeline.counts[1] != 0u || pipeline.counts[3] != 0u) {
@@ -482,9 +553,27 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         SDL_DispatchGPUCompute(compute_pass, workgroups_x, 1u, 1u);
         compute_pass.end();
 
-        for (const std::size_t item_index : job.item_indices) {
+        // Invalidate any prior completed entry aliasing these same destination buffers,
+        // then record this completed cull for read-only reuse by later passes in this frame.
+        std::erase_if(cull_state.frame_completed, [&](const SdlThinCullCompleted& prev) {
+            return prev.visible_matrices == job.dst_matrices || prev.indirect_args == job.dst_args;
+        });
+        cull_state.frame_completed.push_back(SdlThinCullCompleted{
+            job.key.mesh_handle,
+            job.src_matrices,
+            job.src_colors,
+            job.index_count,
+            job.pool_version,
+            job.has_color,
+            job.params,
+            job.dst_matrices,
+            job.dst_colors,
+            job.dst_args,
+        });
+
+        for (std::uint32_t idx = job.first_item; idx != kNoNextItem; idx = job_items[idx].second) {
             result.items.push_back(SdlThinCullOverride{
-                item_index,
+                job_items[idx].first,
                 job.dst_matrices,
                 job.dst_colors,
                 job.dst_args,

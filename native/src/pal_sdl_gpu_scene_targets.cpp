@@ -8,6 +8,7 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
 #include "pal_pass_camera.hpp"
+#include <bblite/features/csm_static_cache.hpp>
 #include <bblite/features/geometry_velocity.hpp>
 #include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
@@ -315,6 +316,12 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
     // render gate's "already rendered" sentinels no longer describe a
     // texture that exists: each generator's next frame must render.
     state.shadow_refresh.invalidate_rendered_maps();
+#endif
+#if BBLITE_CSM_STATIC_CACHE
+    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
+        if (generator.csm_cache)
+            upstream::csm_static_cache_invalidate_layers(*generator.csm_cache);
+    }
 #endif
     state.render_targets.resize(engine.render_targets.size());
     const auto canvas_resolves = canvas_resolve_targets(engine);

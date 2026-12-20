@@ -142,40 +142,31 @@ struct SdlTextureDestination final : GpuObject {
         write_sdl_gpu_texture(device, texture, bytes, layout, extent, mip_levels, cache, volume);
     }
 };
-/** SDL binds written uniform bytes in the active command buffer. */
-template <auto Push> struct SdlUniformDestination final : GpuObject {
-    SDL_GPUCommandBuffer* command;
-    Uint32 slot;
-    SdlUniformDestination(SDL_GPUCommandBuffer* value, Uint32 index)
-        : command(value), slot(index) {}
-    void write_buffer_bytes(std::size_t offset, std::span<const std::uint8_t> bytes) override {
-        if (!command || offset != 0)
-            throw std::runtime_error("Invalid SDL stage uniform destination.");
-        Push(command, slot, bytes.data(), gpu_u32(bytes.size()));
-    }
-};
 struct SdlGpuWriteDevice : GpuDevice {
     SDL_GPUDevice* device;
     explicit SdlGpuWriteDevice(SDL_GPUDevice* value = nullptr) : device(value) {}
     const void* device_identity() const override { return device; }
     template <auto Push>
-    void write_uniform(SDL_GPUCommandBuffer* command, Uint32 slot, const void* data,
-                       std::size_t count) {
+    static void write_uniform(SDL_GPUCommandBuffer* command, Uint32 slot, const void* data,
+                              std::size_t count) {
+        if (!command)
+            throw std::runtime_error("Invalid SDL stage uniform destination.");
         if (!data && count)
             throw std::runtime_error("SDL uniform write has no source bytes.");
-        SdlUniformDestination<Push> destination{command, slot};
-        write_buffer(destination, 0, {static_cast<const std::uint8_t*>(data), count});
+        if (count == 0)
+            return;
+        Push(command, slot, data, gpu_u32(count));
     }
-    void write_vertex_uniform(SDL_GPUCommandBuffer* command, Uint32 slot, const void* data,
-                              std::size_t count) {
+    static void write_vertex_uniform(SDL_GPUCommandBuffer* command, Uint32 slot, const void* data,
+                                     std::size_t count) {
         write_uniform<SDL_PushGPUVertexUniformData>(command, slot, data, count);
     }
-    void write_fragment_uniform(SDL_GPUCommandBuffer* command, Uint32 slot, const void* data,
-                                std::size_t count) {
+    static void write_fragment_uniform(SDL_GPUCommandBuffer* command, Uint32 slot, const void* data,
+                                       std::size_t count) {
         write_uniform<SDL_PushGPUFragmentUniformData>(command, slot, data, count);
     }
-    void write_compute_uniform(SDL_GPUCommandBuffer* command, Uint32 slot, const void* data,
-                               std::size_t count) {
+    static void write_compute_uniform(SDL_GPUCommandBuffer* command, Uint32 slot, const void* data,
+                                      std::size_t count) {
         write_uniform<SDL_PushGPUComputeUniformData>(command, slot, data, count);
     }
 };

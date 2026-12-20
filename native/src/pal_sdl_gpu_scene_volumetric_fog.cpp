@@ -488,7 +488,249 @@ SdlVolumetricFogInstance& ensure_fog_instance(GpuState& state, VolumetricFogHand
     return inst;
 }
 
+std::pair<PinnedStageSlots, OwnedSdlPipeline>
+build_sdl_fog_dust_draw(SDL_GPUDevice* device, const std::string& prefix,
+                        SDL_GPUSampleCount sample_count, SDL_GPUTextureFormat depth_format) {
+    const std::string vstem = prefix + "-dust-draw.vert";
+    const std::string fstem = prefix + "-dust-draw.frag";
+    PinnedStageSlots draw_vertex_slots = read_pinned_stage_slots(vstem);
+    const PinnedStageSlots fslots = read_pinned_stage_slots(fstem);
+    auto vs = load_shader(device, vstem, SDL_GPU_SHADERSTAGE_VERTEX, draw_vertex_slots);
+    auto fs = load_shader(device, fstem, SDL_GPU_SHADERSTAGE_FRAGMENT, fslots);
+
+    SDL_GPUColorTargetDescription target{};
+    target.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    target.blend_state.enable_blend = true;
+    target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    target.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+    target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    target.blend_state.color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
+                                          SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
+
+    SDL_GPUGraphicsPipelineCreateInfo info{};
+    info.vertex_shader = vs.get();
+    info.fragment_shader = fs.get();
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLESTRIP;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    info.multisample_state.sample_count = sample_count;
+    info.depth_stencil_state.enable_depth_test = true;
+    info.depth_stencil_state.enable_depth_write = false;
+    info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
+    info.target_info.color_target_descriptions = &target;
+    info.target_info.num_color_targets = 1;
+    info.target_info.has_depth_stencil_target = true;
+    info.target_info.depth_stencil_format = depth_format;
+    OwnedSdlPipeline draw_pipeline{SDL_CreateGPUGraphicsPipeline(device, &info), {device}};
+    if (!draw_pipeline)
+        gpu_error("SDL_CreateGPUGraphicsPipeline volumetric-fog-dust");
+    return {std::move(draw_vertex_slots), std::move(draw_pipeline)};
+}
+
 } // namespace
+
+void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
+                                          const std::vector<std::shared_ptr<Scene>>& scenes,
+                                          std::vector<std::function<void()>>& jobs) {
+    bool any = false;
+    for (const std::shared_ptr<Scene>& scene : scenes) {
+        if (!scene || !scene->volumetric_fog)
+            continue;
+        const VolumetricFogHandle handle = *scene->volumetric_fog;
+        if (handle.value < engine.volumetric_fogs.size()) {
+            const VolumetricFogRecord& fog = engine.volumetric_fogs[handle.value];
+            if (fog.enabled && !fog.disposed) {
+                any = true;
+                break;
+            }
+        }
+    }
+    if (!any)
+        return;
+
+    GpuVolumetricFogState& vfs = ensure_volumetric_fog_state(state);
+    if (vfs.instances.size() < engine.volumetric_fogs.size())
+        vfs.instances.resize(engine.volumetric_fogs.size());
+    std::vector<bool> queued_fogs(engine.volumetric_fogs.size(), false);
+    std::vector<bool> queued_dust_tasks(engine.frame_tasks.size(), false);
+
+    for (const std::shared_ptr<Scene>& scene : scenes) {
+        if (!scene || !scene->state || !scene->volumetric_fog)
+            continue;
+        const VolumetricFogHandle handle = *scene->volumetric_fog;
+        if (handle.value >= engine.volumetric_fogs.size() || queued_fogs[handle.value])
+            continue;
+        const VolumetricFogRecord& fog = engine.volumetric_fogs[handle.value];
+        if (!fog.enabled || fog.disposed)
+            continue;
+        queued_fogs[handle.value] = true;
+
+        SDL_GPUSampleCount composite_samples = state.sample_count;
+        if (scene->state->linear_scene_tasks &&
+            scene->state->linear_scene_tasks->scene_texture.value < engine.render_targets.size()) {
+            const RenderTargetRecord& rt_rec = pal::resolve_render_target(
+                engine, scene->state->linear_scene_tasks->scene_texture,
+                pal::frame_pass_target_user);
+            composite_samples = target_sample_count(state, rt_rec);
+        } else {
+            for (const TaskHandle pass_handle : scene->frame_passes()) {
+                if (pass_handle.value >= engine.frame_tasks.size())
+                    continue;
+                const FrameTaskRecord& task = handle_at(engine.frame_tasks, pass_handle);
+                if (task.kind == FrameTaskKind::render && task.render.volumetric_fog_after_opaque &&
+                    task.render.target.value < engine.render_targets.size()) {
+                    const RenderTargetRecord& rt_rec = pal::resolve_render_target(
+                        engine, task.render.target, pal::task_target_user(task));
+                    composite_samples = target_sample_count(state, rt_rec);
+                    break;
+                }
+            }
+        }
+
+        SdlVolumetricFogInstance& inst = vfs.instances[handle.value];
+        const std::string prefix = "volumetric-fog-" + std::to_string(fog.program_id);
+        if (inst.program_id != fog.program_id) {
+            inst.composite_program.reset();
+            if (!fog.temporal_reprojection)
+                inst.temporal_pipeline.reset();
+            if (fog.self_shadow_enabled) {
+                const std::uint32_t res = (std::max)(8u, fog.self_shadow_resolution);
+                if (!inst.self_shadow_volume.texture || inst.self_shadow_res != res) {
+                    inst.self_shadow_volume = create_sdl_3d_rgba16f(
+                        state.device, res, res, res, "SDL_CreateGPUTexture fog-self-shadow");
+                    inst.self_shadow_res = res;
+                }
+                if (fog.self_shadow_surfaces && !inst.self_shadow_surface_space_buffer) {
+                    inst.self_shadow_surface_space_buffer = create_sdl_storage_buffer(
+                        state.device, 64, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                        "SDL_CreateGPUBuffer fog-self-shadow-surface");
+                    inst.self_shadow_surface_space_dirty = true;
+                }
+            } else {
+                inst.self_shadow_pipeline.reset();
+            }
+            if (fog.transparency_enabled) {
+                if (!inst.params_storage_buffer) {
+                    inst.params_storage_buffer = create_sdl_storage_buffer(
+                        state.device, 272, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                        "SDL_CreateGPUBuffer fog-params-surface");
+                }
+                if (!inst.transfer_control_buffer) {
+                    inst.transfer_control_buffer = create_sdl_storage_buffer(
+                        state.device, 16, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                        "SDL_CreateGPUBuffer fog-control-surface");
+                }
+            }
+            inst.program_id = fog.program_id;
+            inst.cpu.temporal_reset = true;
+
+            SDL_GPUDevice* device = state.device;
+            SdlVolumetricFogInstance* inst_ptr = &inst;
+            jobs.emplace_back([device, inst_ptr, prefix] {
+                inst_ptr->inject_pipeline = load_sdl_fog_compute(device, prefix + "-inject.comp");
+            });
+            jobs.emplace_back([device, inst_ptr, prefix] {
+                inst_ptr->integrate_pipeline =
+                    load_sdl_fog_compute(device, prefix + "-integrate.comp");
+            });
+            if (fog.temporal_reprojection) {
+                jobs.emplace_back([device, inst_ptr, prefix] {
+                    inst_ptr->temporal_pipeline =
+                        load_sdl_fog_compute(device, prefix + "-temporal.comp");
+                });
+            }
+            if (fog.self_shadow_enabled) {
+                jobs.emplace_back([device, inst_ptr, prefix] {
+                    inst_ptr->self_shadow_pipeline =
+                        load_sdl_fog_compute(device, prefix + "-self-shadow.comp");
+                });
+            }
+        }
+        if (!inst.composite_program || inst.composite_samples != composite_samples) {
+            inst.composite_samples = composite_samples;
+            SDL_GPUDevice* device = state.device;
+            SdlVolumetricFogInstance* inst_ptr = &inst;
+            jobs.emplace_back([device, inst_ptr, prefix, composite_samples] {
+                inst_ptr->composite_program =
+                    build_sdl_fog_composite(device, prefix, composite_samples);
+            });
+        }
+
+        for (const TaskHandle task_handle : scene->frame_passes()) {
+            if (task_handle.value >= engine.frame_tasks.size() ||
+                queued_dust_tasks[task_handle.value])
+                continue;
+            const FrameTaskRecord& task = handle_at(engine.frame_tasks, task_handle);
+            if (task.kind != FrameTaskKind::volumetric_fog_dust || !frame_task_executes(task))
+                continue;
+            queued_dust_tasks[task_handle.value] = true;
+            const auto& dust = task.volumetric_fog_dust;
+            if (dust.fog.value >= engine.volumetric_fogs.size())
+                continue;
+            const VolumetricFogRecord& dust_fog = engine.volumetric_fogs[dust.fog.value];
+            if (!dust_fog.enabled || dust_fog.disposed)
+                continue;
+            const TaskHandle owner_handle = scene->state->linear_scene_tasks
+                                                ? scene->state->linear_scene_tasks->opaque_task
+                                                : scene->state->default_render_task_handle;
+            if (owner_handle.value >= engine.frame_tasks.size())
+                continue;
+            const FrameTaskRecord& owner_rec = handle_at(engine.frame_tasks, owner_handle);
+            const RenderTargetHandle color_handle =
+                scene->state->linear_scene_tasks ? scene->state->linear_scene_tasks->scene_texture
+                                                 : owner_rec.render.target;
+            const RenderTargetHandle depth_handle = render_task_depth_target(owner_rec.render);
+            if (color_handle.value >= engine.render_targets.size() ||
+                depth_handle.value >= state.render_targets.size())
+                continue;
+            const RenderTargetRecord& rt_rec = pal::resolve_render_target(
+                engine, color_handle, pal::frame_pass_target_user);
+            const SDL_GPUSampleCount dust_samples = target_sample_count(state, rt_rec);
+            const SDL_GPUTextureFormat dust_depth_format =
+                handle_at(state.render_targets, depth_handle).depth_format;
+            if (dust_depth_format == SDL_GPU_TEXTUREFORMAT_INVALID)
+                continue;
+
+            SdlFogDustInstance& dinst = vfs.dust_instances[task_handle.value];
+            if (dinst.program_id == dust_fog.program_id && dinst.sample_count == dust_samples &&
+                dinst.depth_format == dust_depth_format)
+                continue;
+            if (!dinst.draw_args) {
+                dinst.draw_args = create_sdl_storage_buffer(
+                    state.device, 16u,
+                    SDL_GPU_BUFFERUSAGE_INDIRECT | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE |
+                        SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                    "SDL_CreateGPUBuffer fog-dust-draw");
+            }
+            dinst.program_id = dust_fog.program_id;
+            dinst.sample_count = dust_samples;
+            dinst.depth_format = dust_depth_format;
+
+            SDL_GPUDevice* device = state.device;
+            SdlFogDustInstance* dinst_ptr = &dinst;
+            const std::string dust_prefix =
+                "volumetric-fog-" + std::to_string(dust_fog.program_id);
+            jobs.emplace_back([device, dinst_ptr, dust_prefix] {
+                dinst_ptr->cull_pipeline = std::static_pointer_cast<SdlComputePipeline>(
+                    load_sdl_gpu_compute_pipeline(device, dust_prefix + "-dust-cull.comp", "cull"));
+            });
+            jobs.emplace_back([device, dinst_ptr, dust_prefix] {
+                dinst_ptr->clamp_pipeline = std::static_pointer_cast<SdlComputePipeline>(
+                    load_sdl_gpu_compute_pipeline(device, dust_prefix + "-dust-clamp.comp",
+                                                  "clampCount"));
+            });
+            jobs.emplace_back([device, dinst_ptr, dust_prefix, dust_samples, dust_depth_format] {
+                auto [slots, pipe] =
+                    build_sdl_fog_dust_draw(device, dust_prefix, dust_samples, dust_depth_format);
+                dinst_ptr->draw_vertex_slots = std::move(slots);
+                dinst_ptr->draw_pipeline = std::move(pipe);
+            });
+        }
+    }
+}
 
 void prepare_volumetric_fog_surfaces_before_opaque(GpuState& state, const Engine& engine,
                                                    const Scene& scene,
@@ -978,44 +1220,10 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
         dinst.clamp_pipeline = std::static_pointer_cast<SdlComputePipeline>(
             load_sdl_gpu_compute_pipeline(state.device, prefix + "-dust-clamp.comp", "clampCount"));
 
-        const std::string vstem = prefix + "-dust-draw.vert";
-        const std::string fstem = prefix + "-dust-draw.frag";
-        dinst.draw_vertex_slots = read_pinned_stage_slots(vstem);
-        const PinnedStageSlots fslots = read_pinned_stage_slots(fstem);
-        auto vs =
-            load_shader(state.device, vstem, SDL_GPU_SHADERSTAGE_VERTEX, dinst.draw_vertex_slots);
-        auto fs = load_shader(state.device, fstem, SDL_GPU_SHADERSTAGE_FRAGMENT, fslots);
-
-        SDL_GPUColorTargetDescription target{};
-        target.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-        target.blend_state.enable_blend = true;
-        target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        target.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-        target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
-        target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-        target.blend_state.color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
-                                              SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
-
-        SDL_GPUGraphicsPipelineCreateInfo info{};
-        info.vertex_shader = vs.get();
-        info.fragment_shader = fs.get();
-        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLESTRIP;
-        info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-        info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-        info.multisample_state.sample_count = sample_count;
-        info.depth_stencil_state.enable_depth_test = true;
-        info.depth_stencil_state.enable_depth_write = false;
-        info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
-        info.target_info.color_target_descriptions = &target;
-        info.target_info.num_color_targets = 1;
-        info.target_info.has_depth_stencil_target = true;
-        info.target_info.depth_stencil_format = depth_format;
-        dinst.draw_pipeline =
-            OwnedSdlPipeline{SDL_CreateGPUGraphicsPipeline(state.device, &info), {state.device}};
-        if (!dinst.draw_pipeline)
-            gpu_error("SDL_CreateGPUGraphicsPipeline volumetric-fog-dust");
+        auto [slots, pipe] =
+            build_sdl_fog_dust_draw(state.device, prefix, sample_count, depth_format);
+        dinst.draw_vertex_slots = std::move(slots);
+        dinst.draw_pipeline = std::move(pipe);
 
         if (!dinst.draw_args) {
             dinst.draw_args = create_sdl_storage_buffer(

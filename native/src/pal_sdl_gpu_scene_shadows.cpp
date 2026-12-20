@@ -6,10 +6,75 @@
 
 #include "pal_sdl_gpu_scene.hpp"
 
+#include <algorithm>
+#include <functional>
+#include <utility>
+
 namespace bbl::pal {
 inline namespace sdl_scene {
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_SHADOW_RECEIVERS && BBLITE_SHADOWS_ESM
+namespace {
+SDL_GPUGraphicsPipeline* build_esm_blur_pipeline(SDL_GPUDevice* device, std::uint32_t esm_index) {
+    const upstream::EsmShadowResources& resources = upstream::esm_shadow_resources[esm_index];
+    const std::string stem = "shadow-blur-" + std::to_string(esm_index);
+    // The `.slots` sidecars are the only authority on which register each
+    // block kept in the compiled stage, exactly as for a composed variant.
+    auto vertex_shader =
+        load_pinned_stage(device, stem + ".vert", SDL_GPU_SHADERSTAGE_VERTEX).shader;
+    auto fragment_shader =
+        load_pinned_stage(device, stem + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT).shader;
+    SDL_GPUColorTargetDescription color_target{};
+    // The one target `blurPipeline` declares, as the factory declared it.
+    color_target.format = esm_texture_format(resources.blur_target_format);
+    SDL_GPUGraphicsPipelineCreateInfo info{};
+    info.vertex_shader = vertex_shader.get();
+    info.fragment_shader = fragment_shader.get();
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    info.target_info.color_target_descriptions = &color_target;
+    info.target_info.num_color_targets = 1;
+    SDL_GPUGraphicsPipeline* pipeline =
+        create_sdl_gpu_graphics_pipeline(device, vertex_shader, &info);
+    if (!pipeline) {
+        gpu_error("SDL_CreateGPUGraphicsPipeline ESM blur");
+    }
+    return pipeline;
+}
+} // namespace
+
+void prepare_esm_blur_pipeline_jobs(GpuState& state, const Engine& engine,
+                                    std::vector<std::function<void()>>& jobs) {
+    std::uint32_t max_esm = 0;
+    bool any = false;
+    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
+        if (generator.filter == ShadowFilter::esm_directional &&
+            generator.map_target.value != invalid_handle) {
+            max_esm = (std::max)(max_esm, generator.esm_index);
+            any = true;
+        }
+    }
+    if (!any)
+        return;
+    if (state.esm_blurs.size() <= max_esm)
+        state.esm_blurs.resize(static_cast<std::size_t>(max_esm) + 1u);
+    std::vector<bool> queued(state.esm_blurs.size(), false);
+    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
+        if (generator.filter != ShadowFilter::esm_directional ||
+            generator.map_target.value == invalid_handle)
+            continue;
+        const std::uint32_t esm_index = generator.esm_index;
+        if (queued[esm_index] || state.esm_blurs[esm_index].pipeline != nullptr)
+            continue;
+        queued[esm_index] = true;
+        jobs.emplace_back([&state, esm_index] {
+            state.esm_blurs[esm_index].pipeline = build_esm_blur_pipeline(state.device, esm_index);
+        });
+    }
+}
+
 GpuState::EsmBlur& ensure_esm_blur(GpuState& state, const ShadowGeneratorRecord& generator,
                                    SDL_GPUTexture* source) {
     const std::uint32_t esm_index = generator.esm_index;
@@ -19,7 +84,11 @@ GpuState::EsmBlur& ensure_esm_blur(GpuState& state, const ShadowGeneratorRecord&
     GpuState::EsmBlur& blur = state.esm_blurs[esm_index];
     if (blur.pipeline && blur.source == source)
         return blur;
+    // The blur pipeline depends only on `esm_index` (not `source`), so keep a
+    // pre-warmed or existing pipeline across target recreations.
+    SDL_GPUGraphicsPipeline* existing_pipeline = std::exchange(blur.pipeline, nullptr);
     blur.clear(state.device);
+    blur.pipeline = existing_pipeline;
     blur.source = source;
     // Written once: neither `bias` nor `depthScale` has a setter, which is
     // the same reason Dawn creates its own buffer once.
@@ -37,29 +106,8 @@ GpuState::EsmBlur& ensure_esm_blur(GpuState& state, const ShadowGeneratorRecord&
     };
     blur.blur_h = create_half();
     blur.blur_v = create_half();
-    const std::string stem = "shadow-blur-" + std::to_string(esm_index);
-    // The `.slots` sidecars are the only authority on which register each
-    // block kept in the compiled stage, exactly as for a composed variant.
-    auto vertex_shader =
-        load_pinned_stage(state.device, stem + ".vert", SDL_GPU_SHADERSTAGE_VERTEX).shader;
-    auto fragment_shader =
-        load_pinned_stage(state.device, stem + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT).shader;
-    SDL_GPUColorTargetDescription color_target{};
-    // The one target `blurPipeline` declares, as the factory declared it.
-    color_target.format = esm_texture_format(resources.blur_target_format);
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vertex_shader.get();
-    info.fragment_shader = fragment_shader.get();
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    info.target_info.color_target_descriptions = &color_target;
-    info.target_info.num_color_targets = 1;
-    blur.pipeline = create_sdl_gpu_graphics_pipeline(state.device, vertex_shader, &info);
-    if (!blur.pipeline) {
-        gpu_error("SDL_CreateGPUGraphicsPipeline ESM blur");
-    }
+    if (!blur.pipeline)
+        blur.pipeline = build_esm_blur_pipeline(state.device, esm_index);
     return blur;
 }
 

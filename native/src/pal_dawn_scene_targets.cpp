@@ -4,6 +4,7 @@
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_canvas_targets.hpp"
 #include "pal_gpu_images.hpp"
+#include "pal_gpu_shadows.hpp"
 #include "pal_gpu_surface.hpp"
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
@@ -59,6 +60,12 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
     // render gate's "already rendered" sentinels no longer describe a
     // texture that exists: each generator's next frame must render.
     state.shadow_refresh.invalidate_rendered_maps();
+#endif
+#if BBLITE_CSM_STATIC_CACHE
+    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
+        if (generator.csm_cache)
+            upstream::csm_static_cache_invalidate_layers(*generator.csm_cache);
+    }
 #endif
     state.render_targets.resize(engine.render_targets.size());
     const auto canvas_resolves = canvas_resolve_targets(engine);

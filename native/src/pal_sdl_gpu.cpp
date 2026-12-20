@@ -569,12 +569,15 @@ void release(GpuState& state) {
     }
 #endif
 #if BBLITE_PBR_VARIANTS > 0
+    state.pinned_pipelines_rt.clear();
     state.pinned_pipelines.clear();
 #endif
 #if BBLITE_STANDARD_VARIANTS > 0
+    state.standard_variant_pipelines_rt.clear();
     state.standard_variant_pipelines.clear();
 #endif
 #if BBLITE_NODE_VARIANTS > 0
+    state.node_variant_pipelines_rt.clear();
     state.node_variant_pipelines.clear();
 #endif
     for (SDL_GPUGraphicsPipeline* pipeline : state.shader_pipelines) {
@@ -1931,6 +1934,19 @@ public:
         cpu_startup_mark("mesh-uploads");
         task_draw_lists.resize(engine.frame_tasks.size());
 
+#if BBLITE_SHADOW_RECEIVERS
+        // Populate shadow generator caster task draw lists before `rebuild_task_draw_lists()`
+        // so `prepare_scene_pipelines()` compiles all shadow caster PSOs in parallel during
+        // setup instead of serially on frame=0.
+        for (const std::shared_ptr<Scene>& active_scene : active_registered_scenes) {
+            if (!active_scene)
+                continue;
+            for_each_shadow_generator(*active_scene, engine,
+                                      [&](ShadowGeneratorHandle handle, LightHandle, std::size_t) {
+                                          refresh_shadow_task_meshes(engine, handle, false);
+                                      });
+        }
+#endif
         rebuild_task_draw_lists();
         cpu_startup_mark("draw-lists-ready");
         synced_render_topology_version = scene.render_topology_version;
@@ -2184,6 +2200,16 @@ public:
 #endif
 #if BBLITE_RENDER_TASK_TRANSMISSION
             prepare_task_transmission_pipeline_jobs(state, engine, extra_pipeline_jobs);
+#endif
+#if BBLITE_SHADOW_RECEIVERS && BBLITE_SHADOWS_ESM
+            prepare_esm_blur_pipeline_jobs(state, engine, extra_pipeline_jobs);
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+            prepare_ssr_pipeline_jobs(state, engine, extra_pipeline_jobs);
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+            prepare_volumetric_fog_pipeline_jobs(state, engine, active_registered_scenes,
+                                                 extra_pipeline_jobs);
 #endif
 #if BBLITE_PINNED_BACKGROUNDS
             // The background arms read the environment uploaded above and write
@@ -3821,6 +3847,10 @@ public:
                                 command = std::exchange(surface_command, SdlGpuCommand{nullptr});
                                 begin_compute_frame_prefix(engine, true);
                                 ++state.storage_cache_serial;
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                if (state.thin_cull)
+                                    state.thin_cull->frame_completed.clear();
+#endif
                                 SdlGpuWriteDevice{}.write_vertex_uniform(
                                     command, 0, graph_matrix.data(), sizeof(graph_matrix));
                             }
