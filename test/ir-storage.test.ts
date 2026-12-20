@@ -788,3 +788,59 @@ console.log(total, state.xs[0], state.count);
     assert.match(emitted.cpp, /bbl::js::make_tagged_closure\(/);
     assert.doesNotMatch(emitted.cpp, /bbl::ir::call_method\(/);
 });
+
+test("lowers non-empty Record<string, V> to native Dictionary, arrow-this classes to structs, and dynamic array HOFs to direct lambdas", () => {
+    const fileName = "d1-unboxing.ts";
+    const source = `
+const LABELS: Record<string, string> = {
+    hello: "world",
+    bye: "moon",
+};
+function lookup(k: string): string {
+    return LABELS[k] ?? k;
+}
+
+class Counter {
+    total = 0;
+    addAll(xs: number[]): number {
+        const bump = (n: number): void => {
+            this.total += n;
+        };
+        for (const x of xs) bump(x);
+        return this.total;
+    }
+}
+
+function mapMixed(items: unknown[]): unknown[] {
+    return items
+        .filter((x) => x !== null)
+        .map((x) => x);
+}
+
+const c = new Counter();
+console.log(lookup("hello"), c.addAll([1, 2, 3]), mapMixed([1, null, "a"]).length);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const labelsLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "LABELS");
+    assert.ok(labelsLocal, "LABELS should exist");
+    assert.equal(storage.representation(labelsLocal).kind, "typed-dictionary");
+    const cLocal = ir.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "c");
+    assert.ok(cLocal, "c should exist");
+    assert.equal(storage.representation(cLocal).kind, "struct");
+
+    const emitted = compileIrSource(source, { fileName });
+    assert.match(emitted.cpp, /bbl::js::Dictionary<std::string, std::string>/);
+    assert.match(emitted.cpp, /\.reserve\(2u\)/);
+    assert.match(emitted.cpp, /bbl::ir::array_filter\([^;]*\[&\]\(/);
+    assert.match(emitted.cpp, /bbl::ir::array_map\(/);
+    assert.doesNotMatch(emitted.cpp, /make_closure/);
+});

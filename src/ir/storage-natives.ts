@@ -120,10 +120,10 @@ export function analyzeNativeAllocations(
 
     type Native = Allocation;
     // The classes whose instances may be native structs: no base, no
-    // subclass, no library base, no private or computed member, never
-    // read as a value (`instanceof`, `const K = C`), and no arrow
-    // function of theirs reading `this` (its closure holds it). Their
-    // accessors are called directly, dynamically held as every
+    // subclass, no library base, no private or computed member, and never
+    // read as a value (`instanceof`, `const K = C`). Arrow functions inside
+    // instance members capture `self` natively in their closure environment.
+    // Their accessors are called directly, dynamically held as every
     // accessor's value is.
     const subclassed = new Set(
         program.classes.flatMap((cls) => (cls.base ? [cls.base] : [])),
@@ -132,23 +132,6 @@ export function analyzeNativeAllocations(
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             if (value.kind === "class") unfit.add(value.class);
-            if (
-                value.kind === "this" &&
-                !fn.owner &&
-                ts.isArrowFunction(fn.declaration)
-            )
-                for (
-                    let at: ts.Node | undefined = fn.declaration;
-                    at;
-                    at = at.parent
-                )
-                    if (ts.isClassLike(at)) {
-                        const cls = program.classes.find(
-                            (each) => each.declaration === at,
-                        );
-                        if (cls) unfit.add(cls);
-                        break;
-                    }
         });
     const nativeClasses = new Set(
         program.classes.filter(
@@ -282,7 +265,7 @@ export function analyzeNativeAllocations(
                   ? "with private members"
                   : cls.keyedMethods.length > 0
                     ? "with computed members"
-                    : "read as a value or as an arrow function's this";
+                    : "read as a value";
     const layoutIneligibility = (layout: IrLayout): string =>
         layout.class
             ? classIneligibility(layout.class)
@@ -1699,7 +1682,14 @@ export function analyzeNativeAllocations(
                         return;
                     // A literal's field is a place even where no flow
                     // reads it.
-                    case "object":
+                    case "object": {
+                        const dict = dictionarySites.get(value.node);
+                        if (dict) {
+                            value.fields.forEach((fieldExpr) =>
+                                stored(dict.element, fieldExpr),
+                            );
+                            return;
+                        }
                         value.layout.fields.forEach((each, index) =>
                             stored(
                                 field(value.layout, each.name),
@@ -1707,6 +1697,7 @@ export function analyzeNativeAllocations(
                             ),
                         );
                         return;
+                    }
                     // A spread's fields are copies of its object's.
                     case "object-members":
                         for (const member of value.members)

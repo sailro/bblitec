@@ -39,6 +39,7 @@ import {
     classAccessor,
     constantIndex,
     dictionaryValueType,
+    enclosingClassOfArrow,
     isArraySite,
     isDictionarySite,
     isFunction,
@@ -1175,11 +1176,14 @@ export function buildStorageFlow(
                 break;
             }
             case "object":
-                if (
-                    value.layout.fields.length === 0 &&
-                    dictionaryValueType(checker, value.node)
-                ) {
-                    add(result, dictionarySite(value.node));
+                if (dictionaryValueType(checker, value.node)) {
+                    const site = dictionarySite(value.node);
+                    add(result, site);
+                    value.layout.fields.forEach((_slot, index) => {
+                        const fieldExpr = value.fields[index]!;
+                        flow(expression(fieldExpr, fn), site.element);
+                        storeInto(site.element, fieldExpr);
+                    });
                     break;
                 }
                 add(result, value.layout);
@@ -1905,13 +1909,22 @@ export function buildStorageFlow(
         }
     }
 
-    // A method or a constructor runs on the instances of its class and of
-    // the classes extending it, called or not.
+    // A method, constructor, or arrow function lexically enclosed in an
+    // instance member runs on the instances of its class and subclasses.
+    const arrowFunctionsByClass = new Map<IrClass, IrFunction[]>();
+    for (const fn of program.functions) {
+        const owner = enclosingClassOfArrow(fn, program);
+        if (!owner) continue;
+        const list = arrowFunctionsByClass.get(owner);
+        if (list) list.push(fn);
+        else arrowFunctionsByClass.set(owner, [fn]);
+    }
     for (const layout of program.layouts)
         for (let owner = layout.class; owner; owner = owner.base)
             for (const fn of [
                 ...owner.methods.values(),
                 ...(owner.construct ? [owner.construct] : []),
+                ...(arrowFunctionsByClass.get(owner) ?? []),
             ])
                 add(receiver(fn), layout);
     // An accessor runs on the instances of its class and of the classes

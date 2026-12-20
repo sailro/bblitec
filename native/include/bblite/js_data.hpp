@@ -2787,6 +2787,23 @@ public:
         }
     }
 
+    /** Make room for `expected` total cells without incremental rehashes. */
+    void reserve(std::size_t expected) {
+        if (expected == 0)
+            return;
+        constexpr std::size_t max_size = (std::numeric_limits<std::size_t>::max)();
+        if (expected > (max_size / 4u) * 3u)
+            throw std::bad_alloc();
+        std::size_t target = capacity() == 0 ? minimum_capacity : capacity();
+        while (expected > (target / 4u) * 3u) {
+            if (target > max_size / 2u)
+                throw std::bad_alloc();
+            target *= 2u;
+        }
+        if (target > capacity())
+            rehash(target);
+    }
+
     /** Make room for one more cell, so the `insert` that follows cannot throw. */
     void reserve_one() {
         if ((count_ + 1) * 4 > capacity() * 3)
@@ -2942,6 +2959,7 @@ public:
         const auto& entries = storage_->entries;
         return ConstIterator(storage_, entries.cend(), entries.cend());
     }
+    void reserve(std::size_t count) { storage_->index.reserve(count); }
     [[nodiscard]] std::size_t size() const { return storage_->index.size(); }
     [[nodiscard]] const void* identity() const { return storage_.get(); }
     void gc_trace(const TraceVisitor& visitor) const { visitor(storage_); }

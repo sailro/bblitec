@@ -8390,7 +8390,7 @@ namespace detail {
  * started with; a hole, and an index the array no longer has, are skipped.
  */
 template <typename Visit>
-void each_element_in(const Value& array, const Array<Value>& values, Visit visit) {
+void each_element_direct(const Array<Value>& values, Visit&& visit) {
     const std::size_t length = values.size();
     for (std::size_t index = 0; index < length; ++index) {
         if (index >= values.size() || values[index].is<Hole>())
@@ -8398,9 +8398,16 @@ void each_element_in(const Value& array, const Array<Value>& values, Visit visit
         // The element as read: the callback may rewrite its slot.
         // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): that copy is the read.
         const Value element = values[index];
+        visit(index, element);
+    }
+}
+
+template <typename Visit>
+void each_element_in(const Value& array, const Array<Value>& values, Visit visit) {
+    each_element_direct(values, [&](std::size_t index, const Value& element) {
         const std::array<Value, 3> packed{element, Value(static_cast<double>(index)), array};
         visit(index, element, Args(packed));
-    }
+    });
 }
 
 template <typename Visit> void each_element(const Value& array, Visit visit) {
@@ -8421,6 +8428,17 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
     return Value(std::move(result));
 }
 
+template <typename Fn>
+    requires(!std::convertible_to<Fn, Value>)
+[[nodiscard]] inline Value array_map(const Value array, Fn&& callback) {
+    const auto values = detail::readable_array_of(array);
+    Array<Value> result(values.size(), Value(Hole{}));
+    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+        result[index] = callback(element, static_cast<double>(index));
+    });
+    return Value(std::move(result));
+}
+
 [[nodiscard]] inline Value array_filter(const Value array, const Value callback) {
     Array<Value> result;
     detail::each_element(array, [&](std::size_t, const Value& element, Args arguments) {
@@ -8430,9 +8448,30 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
     return Value(std::move(result));
 }
 
+template <typename Fn>
+    requires(!std::convertible_to<Fn, Value>)
+[[nodiscard]] inline Value array_filter(const Value array, Fn&& callback) {
+    const auto values = detail::readable_array_of(array);
+    Array<Value> result;
+    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+        if (callback(element, static_cast<double>(index)))
+            result.push_back(element);
+    });
+    return Value(std::move(result));
+}
+
 inline void array_for_each(const Value array, const Value callback) {
     detail::each_element(array, [&](std::size_t, const Value&, Args arguments) {
         static_cast<void>(call(callback, Value(), arguments));
+    });
+}
+
+template <typename Fn>
+    requires(!std::convertible_to<Fn, Value>)
+inline void array_for_each(const Value array, Fn&& callback) {
+    const auto values = detail::readable_array_of(array);
+    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+        callback(element, static_cast<double>(index));
     });
 }
 
@@ -8701,6 +8740,34 @@ inline Value array_sort(const Value array, const Value compare = Value()) {
     return array;
 }
 
+template <typename Fn>
+    requires(!std::convertible_to<Fn, Value>)
+inline Value array_sort(const Value array, Fn&& compare) {
+    auto values = array_of(array);
+    const std::size_t length = values.size();
+    std::vector<Value> present;
+    std::size_t undefineds = 0;
+    for (std::size_t index = 0; index < length; ++index) {
+        if (values[index].is<Hole>())
+            continue;
+        if (values[index].is<Undefined>())
+            ++undefineds;
+        else
+            present.push_back(values[index]);
+    }
+    detail::merge_sort(present, [&](const Value& b, const Value& a) {
+        return static_cast<double>(compare(b, a)) < 0;
+    });
+    std::size_t index = 0;
+    for (auto& value : present)
+        detail::store_element(values, static_cast<double>(index++), value);
+    for (; undefineds > 0; --undefineds)
+        detail::store_element(values, static_cast<double>(index++), Value());
+    for (; index < values.size() && index < length; ++index)
+        values[index] = Value(Hole{});
+    return array;
+}
+
 inline Value array_to_sorted(const Value& array, const Value& compare) {
     Array<Value> copy;
     for (const auto& element : array_of(array))
@@ -8723,15 +8790,48 @@ inline Value array_to_sorted(const Value& array, const Value& compare) {
     return index_of ? Value(-1.0) : Value();
 }
 
+template <typename Fn>
+    requires(!std::convertible_to<Fn, Value>)
+[[nodiscard]] inline Value array_find(const Value array, Fn&& callback, bool last, bool index_of) {
+    const auto values = array_of(array);
+    const std::size_t length = values.size();
+    for (std::size_t step = 0; step < length; ++step) {
+        const std::size_t index = last ? length - 1 - step : step;
+        Value element = detail::read_at(values, index);
+        if (callback(element, static_cast<double>(index)))
+            return index_of ? Value(static_cast<double>(index)) : element;
+    }
+    return index_of ? Value(-1.0) : Value();
+}
+
 /** `some` (`every` with `all`): the elements present, until one answers. */
 [[nodiscard]] inline bool array_some(const Value array, const Value callback, bool all = false) {
     bool answer = all;
     const auto values = array_of(array);
-    for (std::size_t index = 0; index < values.size() && answer == all; ++index) {
-        if (values[index].is<Hole>())
+    const std::size_t length = values.size();
+    for (std::size_t index = 0; index < length && answer == all; ++index) {
+        if (index >= values.size() || values[index].is<Hole>())
             continue;
-        const std::array<Value, 3> packed{values[index], Value(static_cast<double>(index)), array};
+        const Value element = values[index];
+        const std::array<Value, 3> packed{element, Value(static_cast<double>(index)), array};
         if (truthy(call(callback, Value(), packed)) != all)
+            answer = !all;
+    }
+    return answer;
+}
+
+template <typename Fn>
+    requires(!std::convertible_to<Fn, Value>)
+[[nodiscard]] inline bool array_some(const Value array, Fn&& callback, bool all = false) {
+    bool answer = all;
+    const auto values = array_of(array);
+    const std::size_t length = values.size();
+    for (std::size_t index = 0; index < length && answer == all; ++index) {
+        if (index >= values.size() || values[index].is<Hole>())
+            continue;
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): that copy is the read.
+        const Value element = values[index];
+        if (static_cast<bool>(callback(element, static_cast<double>(index))) != all)
             answer = !all;
     }
     return answer;
@@ -8754,6 +8854,30 @@ inline Value array_to_sorted(const Value& array, const Value& compare) {
         const std::array<Value, 4> packed{*accumulator, values[index],
                                           Value(static_cast<double>(index)), array};
         accumulator = call(callback, Value(), packed);
+    }
+    if (!accumulator)
+        throw js::NamedError("TypeError", "Reduce of empty array with no initial value");
+    return *accumulator;
+}
+
+template <typename Fn>
+    requires(!std::convertible_to<Fn, Value>)
+[[nodiscard]] inline Value array_reduce(const Value array, Fn&& callback, bool right,
+                                        std::optional<Value> initial) {
+    const auto values = array_of(array);
+    const std::size_t length = values.size();
+    std::optional<Value> accumulator = std::move(initial);
+    for (std::size_t step = 0; step < length; ++step) {
+        const std::size_t index = right ? length - 1 - step : step;
+        if (index >= values.size() || values[index].is<Hole>())
+            continue;
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): that copy is the read.
+        const Value element = values[index];
+        if (!accumulator) {
+            accumulator = element;
+            continue;
+        }
+        accumulator = callback(*accumulator, element, static_cast<double>(index));
     }
     if (!accumulator)
         throw js::NamedError("TypeError", "Reduce of empty array with no initial value");
@@ -8857,6 +8981,17 @@ inline void flatten_into(Array<Value>& target, const Value& value, double depth)
     Array<Value> result;
     detail::each_element(array, [&](std::size_t, const Value&, Args arguments) {
         detail::flatten_into(result, call(callback, Value(), arguments), 1.0);
+    });
+    return Value(std::move(result));
+}
+
+template <typename Fn>
+    requires(!std::convertible_to<Fn, Value>)
+[[nodiscard]] inline Value array_flat_map(const Value array, Fn&& callback) {
+    const auto values = detail::readable_array_of(array);
+    Array<Value> result;
+    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+        detail::flatten_into(result, callback(element, static_cast<double>(index)), 1.0);
     });
     return Value(std::move(result));
 }

@@ -11,6 +11,7 @@ import {
 import {
     classMethod,
     type IrBinaryOperator,
+    type IrClass,
     type IrExpression,
     type IrFunction,
     type IrLayout,
@@ -585,18 +586,87 @@ export function setMemberType(
         : undefined;
 }
 
+/**
+ * The class whose instance an arrow function's lexical `this` refers to,
+ * or undefined if the arrow is outside a class, inside a static member, or
+ * nested inside a non-arrow function that rebinds `this`.
+ */
+export function enclosingClassOfArrow(
+    fn: IrFunction,
+    program: IrProgram,
+): IrClass | undefined {
+    if (fn.owner || !ts.isArrowFunction(fn.declaration)) return undefined;
+    let prev: ts.Node = fn.declaration;
+    for (let at: ts.Node | undefined = prev.parent; at; ) {
+        if (ts.isArrowFunction(at)) {
+            prev = at;
+            at = at.parent;
+            continue;
+        }
+        if (ts.isClassStaticBlockDeclaration(at)) return undefined;
+        if (
+            ts.isMethodDeclaration(at) ||
+            ts.isConstructorDeclaration(at) ||
+            ts.isGetAccessorDeclaration(at) ||
+            ts.isSetAccessorDeclaration(at) ||
+            ts.isPropertyDeclaration(at)
+        ) {
+            if (at.parent && ts.isClassLike(at.parent)) {
+                // Computed member names evaluate in the enclosing scope before the class exists.
+                if ("name" in at && at.name === prev) {
+                    prev = at.parent;
+                    at = at.parent.parent;
+                    continue;
+                }
+                if (
+                    ts.canHaveModifiers(at) &&
+                    ts
+                        .getModifiers(at)
+                        ?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword)
+                )
+                    return undefined;
+                prev = at;
+                at = at.parent;
+                continue;
+            }
+            return undefined;
+        }
+        if (ts.isClassLike(at)) {
+            if (ts.isClassElement(prev))
+                return program.classes.find((each) => each.declaration === at);
+            // Heritage clauses (`extends`) and decorators evaluate in the enclosing scope.
+            prev = at;
+            at = at.parent;
+            continue;
+        }
+        if (ts.isFunctionLike(at)) return undefined;
+        prev = at;
+        at = at.parent;
+    }
+    return undefined;
+}
+
 export function dictionaryValueType(
     checker: ts.TypeChecker,
     node: ts.Node,
 ): ts.Type | undefined {
     if (!ts.isObjectLiteralExpression(node)) return undefined;
     const type = checker.getContextualType(node);
-    return type
-        ? checker.getIndexInfoOfType(
-              checker.getNonNullableType(type),
-              ts.IndexKind.String,
-          )?.type
-        : undefined;
+    if (!type) return undefined;
+    const nonNullable = checker.getNonNullableType(type);
+    const indexType = checker.getIndexInfoOfType(
+        nonNullable,
+        ts.IndexKind.String,
+    )?.type;
+    if (!indexType) return undefined;
+    // A mixed type (`{ [k: string]: unknown; id: number }`) with named
+    // properties keeps layout/struct lowering when non-empty.
+    if (
+        node.properties.length > 0 &&
+        checker.getPropertiesOfType(nonNullable).length > 0
+    )
+        return undefined;
+    return indexType;
 }
 
 /** Whether a representation holds its value unboxed (a primitive, or a non-undefined primitive variant). */

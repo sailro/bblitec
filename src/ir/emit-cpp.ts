@@ -93,6 +93,7 @@ import {
     IR_GLOBAL_FUNCTIONS,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
+    nativeArrayCallbackIndex,
     NATIVE_ARRAY_INTRINSICS,
     NATIVE_MAP_INTRINSICS,
     NATIVE_SET_INTRINSICS,
@@ -277,6 +278,7 @@ import {
     functionIndex,
     presentEngineHandleKind,
 } from "./storage.js";
+import { enclosingClassOfArrow } from "./storage-types.js";
 import {
     enginePathRead,
     helperDataRead,
@@ -11264,11 +11266,12 @@ class ProgramEmitter {
                 });
             }
             if (this.withSelf.has(fn) && this.lexicalThis(fn)) {
+                const selfHeld = this.selfHeld(fn);
                 fields.push({
                     name: `c${fields.length}`,
-                    type: "bbl::ir::Value",
+                    type: this.heldType(selfHeld),
                     traced: true,
-                    braceInit: true,
+                    braceInit: !nativeHeld(selfHeld),
                     byValueDeps: [],
                 });
             }
@@ -11501,9 +11504,28 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled {
         const kind = this.heldOf(expression);
-        // A dictionary (`Record<string, V>`) made empty.
-        if (dictionaryOf(kind) && expression.fields.length === 0)
-            return { cpp: `${this.heldType(kind)}()`, held: kind };
+        // A dictionary (`Record<string, V>`), empty or initialized with fields in order.
+        const dictValue = dictionaryOf(kind);
+        if (dictValue !== undefined) {
+            const type = this.heldType(kind);
+            if (expression.fields.length === 0)
+                return { cpp: `${type}()`, held: kind };
+            const dict = this.temporary();
+            const { value: stores, awaitNode } = this.trackAwait(() =>
+                expression.layout.fields.map(
+                    (field, index) =>
+                        `${dict}.set(std::string(${stringLiteral(field.name)}), ${this.expression(expression.fields[index]!, dictValue, scope)});`,
+                ),
+            );
+            return {
+                cpp: this.immediate(
+                    undefined,
+                    `${type} ${dict}; ${dict}.reserve(${expression.fields.length}u); ${stores.join(" ")} return ${dict};`,
+                    awaitNode,
+                ),
+                held: kind,
+            };
+        }
         const native = structOf(kind);
         if (native !== undefined)
             return this.nativeStructLiteral(
@@ -15309,8 +15331,20 @@ class ProgramEmitter {
             (receiver !== undefined &&
                 (elementsOf(receiver.held) !== undefined ||
                     membersOf(receiver.held) !== undefined));
+        const directDynamicArray =
+            !native &&
+            receiver !== undefined &&
+            receiver.held === "value" &&
+            site.kind === "call" &&
+            nativeArrayCallbackIndex(name) !== undefined &&
+            (name === "Array.prototype.reduce" ||
+            name === "Array.prototype.reduceRight"
+                ? args.length === 2
+                : args.length === 1);
         const callback =
-            native && site.kind === "call" ? directCallback(site) : undefined;
+            (native || directDynamicArray) && site.kind === "call"
+                ? directCallback(site)
+                : undefined;
         const operands = args.map((argument, index): Operand => {
             const read = unview(argument.value);
             if (
@@ -15322,24 +15356,33 @@ class ProgramEmitter {
                     name === "Array.prototype.reduce" ||
                     name === "Array.prototype.reduceRight";
                 const reduceAcc = isReduce
-                    ? result !== "void"
-                        ? result
-                        : args[1]
-                          ? this.heldOf(args[1].value)
-                          : "value"
+                    ? directDynamicArray
+                        ? "value"
+                        : result !== "void"
+                          ? result
+                          : args[1]
+                            ? this.heldOf(args[1].value)
+                            : "value"
+                    : undefined;
+                const elementHeld = receiver
+                    ? (elementsOf(receiver.held) ??
+                      membersOf(receiver.held) ??
+                      "value")
                     : undefined;
                 return {
                     cpp: this.directLambda(
                         callback,
-                        receiver &&
-                            (elementsOf(receiver.held) ??
-                                membersOf(receiver.held)),
+                        elementHeld,
                         isReduce
                             ? reduceAcc!
                             : name === "Array.prototype.flatMap"
-                              ? result
+                              ? directDynamicArray
+                                  ? "value"
+                                  : result
                               : name === "Array.prototype.map" || !receiver
-                                ? (elementsOf(result) ?? "value")
+                                ? directDynamicArray
+                                    ? "value"
+                                    : (elementsOf(result) ?? "value")
                                 : name === "Array.prototype.forEach" ||
                                     name === "Set.prototype.forEach"
                                   ? "void"
@@ -15603,8 +15646,13 @@ class ProgramEmitter {
         return this.structClasses.get(struct);
     }
 
-    /** How a function's `this` is held: its class's instance, or a value. */
+    /** How a function's `this` is held: its class's instance (or enclosing class for an arrow), or a value. */
     private selfHeld(fn: IrFunction): Held {
-        return fn.owner ? held(this.storage.instances(fn.owner)) : "value";
+        const owner =
+            fn.owner ??
+            (this.lexicalThis(fn)
+                ? enclosingClassOfArrow(fn, this.program)
+                : undefined);
+        return owner ? held(this.storage.instances(owner)) : "value";
     }
 }
