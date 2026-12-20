@@ -113,7 +113,9 @@ export type NativeField =
 export interface NativeGroups {
     readonly groups: ReadonlyMap<Allocation, Allocation>;
     readonly elements: ReadonlyMap<ElementSite, NativeElement>;
-    readonly structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
+    structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
+    /** Re-resolves native struct and tuple fields against the current representations. */
+    readonly resolveStructFields: () => Map<IrLayout, NativeField[]>;
     /** A struct group's absent value, where a place may hold none. */
     readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
     /** A map group's keys, or a set group's members: all strings, all numbers, or weak object keys. */

@@ -6766,6 +6766,19 @@ template <typename T>
     return element ? Value(*element) : Value();
 }
 
+/** A native array or typed array's `values[index]` unboxed directly as `T`, throwing `Unsupported` out of range. */
+template <typename T, typename Container>
+    requires HeldUnboxed<T>
+[[nodiscard]] T native_element_unbox(const Container& values, double index) {
+    const auto element = native_element_optional(values, index);
+    if (!element)
+        return unbox<T>(Value());
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(*element)>, T>)
+        return *element;
+    else
+        return unbox<T>(box(*element));
+}
+
 /** A native typed array's `values[index]` as `number_or_nan` reads it. */
 template <typename T>
 [[nodiscard]] double native_number_or_nan(const js::TypedArray<T>& values, double index) {

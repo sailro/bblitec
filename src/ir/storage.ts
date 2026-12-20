@@ -37,6 +37,7 @@ import {
     type JsonSite,
     type MapSite,
     type NativeElement,
+    type NativeField,
     type SetSite,
     type TypedSite,
 } from "./storage-types.js";
@@ -74,6 +75,43 @@ function fieldRepresentation(
         return { kind: "optional", value: held, absent: "undefined" };
     if (unset && held.absent === "null") return { kind: "dynamic" };
     return held;
+}
+
+function sameNativeFields(
+    a: ReadonlyMap<IrLayout, readonly NativeField[]>,
+    b: ReadonlyMap<IrLayout, readonly NativeField[]>,
+): boolean {
+    if (a.size !== b.size) return false;
+    for (const [layout, aSlots] of a) {
+        const bSlots = b.get(layout);
+        if (!bSlots || aSlots.length !== bSlots.length) return false;
+        for (let i = 0; i < aSlots.length; i++) {
+            const x = aSlots[i]!;
+            const y = bSlots[i]!;
+            if (x.kind !== y.kind) return false;
+            if (x.kind === "group" && y.kind === "group") {
+                if (x.group !== y.group) return false;
+            } else if (x.kind === "held" && y.kind === "held") {
+                if (
+                    x.representation.kind !== y.representation.kind ||
+                    (x.representation.kind === "handle" &&
+                        y.representation.kind === "handle" &&
+                        x.representation.handle !== y.representation.handle) ||
+                    (x.representation.kind === "resource" &&
+                        y.representation.kind === "resource" &&
+                        x.representation.resource !==
+                            y.representation.resource) ||
+                    (x.representation.kind === "optional" &&
+                        y.representation.kind === "optional" &&
+                        (x.representation.absent !== y.representation.absent ||
+                            x.representation.value.kind !==
+                                y.representation.value.kind))
+                )
+                    return false;
+            }
+        }
+    }
+    return true;
 }
 
 /**
@@ -286,8 +324,17 @@ export function analyzeStorage(
                                 : { kind: "dynamic" };
     bindNatives(natives, groupRepresentation);
     // The native allocations decided, a native struct's field read is no
-    // unchecked one.
+    // unchecked one. Re-resolve struct/tuple fields after binding natives and
+    // re-running decideUnchecked so fields fed by now-checked native reads
+    // converge to their typed representations (bounded fixed point).
     decideUnchecked();
+    for (let pass = 0; pass < 3; pass++) {
+        const nextStructFields = natives.resolveStructFields();
+        if (sameNativeFields(natives.structFields, nextStructFields)) break;
+        natives.structFields = nextStructFields;
+        bindNatives(natives, groupRepresentation);
+        decideUnchecked();
+    }
     return {
         libraryClass,
         lenient,

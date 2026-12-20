@@ -1353,3 +1353,326 @@ console.log(a.v, bCtor, c.v, d, st);
         );
     }
 });
+
+test("resolves spread-copied native struct fields, optional unification, cyclic spreads, and native tuples", () => {
+    // 1. Target literal declared before source literal in program layout order.
+    const spreadSource = `
+interface Src { a: number; b: string; }
+interface Dst extends Src { extra: number; }
+function cloneSrc(src: Src): Dst {
+    return { ...src, extra: 1 };
+}
+const src: Src = { a: 42, b: "ok" };
+const dst = cloneSrc(src);
+console.log(dst.a, dst.b, dst.extra);
+`;
+    const spreadProg = createCompilerProgram(
+        spreadSource,
+        resolve("spread-order-d6.ts"),
+    );
+    const spreadIr = lowerProgram(
+        spreadProg.program,
+        spreadProg.checker,
+        spreadProg.sourceFile,
+    );
+    const spreadStorage = analyzeStorage(spreadIr, spreadProg.checker);
+    const dstLocal = spreadIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "dst");
+    assert.ok(dstLocal, "dst local should exist");
+    const dstRep = spreadStorage.representation(dstLocal);
+    assert.equal(dstRep.kind, "struct");
+    const dstStruct = spreadStorage
+        .nativeStructs()
+        .find((s) => s.id === dstRep.id);
+    assert.ok(dstStruct, "dst native struct should exist");
+    const fieldA = dstStruct.fields.find((f) => f.name === "a");
+    const fieldB = dstStruct.fields.find((f) => f.name === "b");
+    assert.equal(fieldA?.representation.kind, "number");
+    assert.equal(fieldB?.representation.kind, "string");
+
+    // 2. Unifies T with optional<undefined, T>, while keeping null | undefined | T dynamic.
+    const optSource = `
+function makeBox(maybe: number | undefined, nullable: number | null, flag: boolean) {
+    const unified = { v: 1 as number | undefined };
+    if (flag) unified.v = maybe;
+    const mixed = { v: maybe as number | null | undefined };
+    if (flag) mixed.v = nullable;
+    return [unified.v, mixed.v];
+}
+console.log(makeBox(2, null, true));
+`;
+    const optProg = createCompilerProgram(
+        optSource,
+        resolve("optional-unify-d6.ts"),
+    );
+    const optIr = lowerProgram(
+        optProg.program,
+        optProg.checker,
+        optProg.sourceFile,
+    );
+    const optStorage = analyzeStorage(optIr, optProg.checker);
+    const unifiedLocal = optIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "unified");
+    const mixedLocal = optIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "mixed");
+    assert.ok(unifiedLocal && mixedLocal);
+    const unifiedRep = optStorage.representation(unifiedLocal);
+    const mixedRep = optStorage.representation(mixedLocal);
+    assert.equal(unifiedRep.kind, "struct");
+    assert.equal(mixedRep.kind, "struct");
+    const unifiedField = optStorage
+        .nativeStructs()
+        .find((s) => s.id === unifiedRep.id)
+        ?.fields.find((f) => f.name === "v");
+    const mixedField = optStorage
+        .nativeStructs()
+        .find((s) => s.id === mixedRep.id)
+        ?.fields.find((f) => f.name === "v");
+    assert.equal(unifiedField?.representation.kind, "optional");
+    if (unifiedField?.representation.kind === "optional") {
+        assert.equal(unifiedField.representation.absent, "undefined");
+        assert.equal(unifiedField.representation.value.kind, "number");
+    }
+    assert.equal(mixedField?.representation.kind, "dynamic");
+
+    // 3. Cyclic spreads with no concrete primitive store terminate and settle to dynamic.
+    const cyclicSource = `
+interface NodeA { x?: unknown; tag: number; }
+function cycle(flag: boolean): number {
+    let a: NodeA = { tag: 1, x: undefined };
+    let b: NodeA = { tag: 2, x: undefined };
+    if (flag) {
+        a = { ...b, tag: 3 };
+        b = { ...a, tag: 4 };
+    }
+    return a.tag + b.tag + (a.x ? 1 : 0);
+}
+console.log(cycle(true));
+`;
+    const cyclicProg = createCompilerProgram(
+        cyclicSource,
+        resolve("cyclic-spread-d6.ts"),
+    );
+    const cyclicIr = lowerProgram(
+        cyclicProg.program,
+        cyclicProg.checker,
+        cyclicProg.sourceFile,
+    );
+    const cyclicStorage = analyzeStorage(cyclicIr, cyclicProg.checker);
+    const aLocal = cyclicIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "a");
+    assert.ok(aLocal);
+    const aRep = cyclicStorage.representation(aLocal);
+    assert.equal(aRep.kind, "struct");
+    const xField = cyclicStorage
+        .nativeStructs()
+        .find((s) => s.id === aRep.id)
+        ?.fields.find((f) => f.name === "x");
+    assert.equal(xField?.representation.kind, "dynamic");
+
+    // 4. Native tuple slots stay typed across self-element reads and chained local copies.
+    const tupleSource = `
+function stepTuple(delta: number): number {
+    const pair: [number, number] = [0, 1];
+    const prev = pair[0];
+    pair[0] = pair[1];
+    pair[1] = prev + delta;
+    return pair[0] + pair[1];
+}
+console.log(stepTuple(2));
+`;
+    const tupleProg = createCompilerProgram(
+        tupleSource,
+        resolve("tuple-fixpoint-d6.ts"),
+    );
+    const tupleIr = lowerProgram(
+        tupleProg.program,
+        tupleProg.checker,
+        tupleProg.sourceFile,
+    );
+    const tupleStorage = analyzeStorage(tupleIr, tupleProg.checker);
+    const pairLocal = tupleIr.functions
+        .flatMap((fn) => fn.locals)
+        .find((local) => local.name === "pair");
+    assert.ok(pairLocal);
+    const pairRep = tupleStorage.representation(pairLocal);
+    assert.equal(pairRep.kind, "struct");
+    const pairStruct = tupleStorage
+        .nativeStructs()
+        .find((s) => s.id === pairRep.id);
+    assert.ok(pairStruct);
+    assert.equal(pairStruct.fields[0]?.representation.kind, "number");
+    assert.equal(pairStruct.fields[1]?.representation.kind, "number");
+});
+
+test("deduplicates structurally identical conditional arms before spelling while keeping distinct arms separate", () => {
+    // Identical arms with dynamic property reads collapse caches and group switch cases.
+    const dedupSource = `
+function pick(mode: number, bag: Record<string, unknown>): unknown {
+    return mode === 0
+        ? bag.alpha
+        : mode === 1
+          ? bag.beta
+          : mode === 2
+            ? bag.alpha
+            : mode === 3
+              ? bag.gamma
+              : bag.alpha;
+}
+function pickAllSame(mode: number, bag: Record<string, unknown>): unknown {
+    return mode === 0
+        ? bag.alpha
+        : mode === 1
+          ? bag.alpha
+          : mode === 2
+            ? bag.alpha
+            : mode === 3
+              ? bag.alpha
+              : bag.alpha;
+}
+console.log(pick(0, { alpha: 1, beta: 2, gamma: 3 }), pickAllSame(1, { alpha: 4 }));
+`;
+    const dedup = compileIrSource(dedupSource, {
+        fileName: resolve("conditional-dedup-d6.ts"),
+    });
+    // `pickAllSame` keeps test side effects and emits a single return without a switch.
+    assert.match(dedup.cpp, /\[\&\]\(\) -> void \{/);
+    assert.equal(
+        (dedup.cpp.match(/record_value\(l3_bag, std::string\("alpha"\)\)/g) ?? [])
+            .length,
+        1,
+    );
+    // `pick` collapses the 3 `bag.alpha` arms (branches 0, 2, default) into `default:` alone.
+    assert.equal(
+        (dedup.cpp.match(/record_value\(l1_bag, std::string\("alpha"\)\)/g) ?? [])
+            .length,
+        1,
+    );
+    assert.match(dedup.cpp, /case 1:/);
+    assert.match(dedup.cpp, /case 2:/);
+    assert.doesNotMatch(dedup.cpp, /case 3:/);
+
+    // Negative: arms returning distinct dynamic object literal layouts must NOT merge.
+    const distinctSource = `
+function makeShape(mode: number): Record<string, number> {
+    return mode === 0
+        ? { a: 1 }
+        : mode === 1
+          ? { a: 1 }
+          : mode === 2
+            ? { a: 1 }
+            : mode === 3
+              ? { a: 1 }
+              : { a: 1 };
+}
+const obj = makeShape(0);
+obj["extra"] = 2;
+console.log(obj["a"], obj["extra"]);
+`;
+    const distinct = compileIrSource(distinctSource, {
+        fileName: resolve("conditional-distinct-d6.ts"),
+    });
+    // Distinct dynamic object literals have distinct shapes and must not collapse to 1 arm.
+    assert.match(distinct.cpp, /if \(l1_mode == 0\.0\) return/);
+    assert.match(distinct.cpp, /if \(l1_mode == 1\.0\) return/);
+    assert.match(distinct.cpp, /if \(l1_mode == 2\.0\) return/);
+});
+
+test("emits direct native_element_unbox<T> for asserted native array and typed array reads", () => {
+    const source = `
+const f32 = new Float32Array([1, 2]);
+const nums = [3, 4];
+const strs = ["x", "y"];
+function sumReads(i: number) {
+    try {
+        const a = f32[i]!;
+        const b = nums[i]!;
+        const c = strs[i]!;
+        console.log(a, b, c);
+    } catch {
+        console.log("caught");
+    }
+}
+sumReads(0);
+`;
+    const emitted = compileIrSource(source, {
+        fileName: "native-element-unbox-d6.ts",
+    });
+    assert.match(emitted.cpp, /bbl::ir::native_element_unbox<double>\(/);
+    assert.match(emitted.cpp, /bbl::ir::native_element_unbox<std::string>\(/);
+    assert.doesNotMatch(
+        emitted.cpp,
+        /bbl::ir::unbox<double>\(bbl::ir::native_element\(/,
+    );
+    assert.doesNotMatch(
+        emitted.cpp,
+        /bbl::ir::unbox<std::string>\(bbl::ir::native_element\(/,
+    );
+});
+
+test("omits dead call_resolved_tagged fallback on sealed closedMethodCall sites while keeping it on unsealed sites", () => {
+    const sealedSource = `
+function runSealed(scale: number): number {
+    let bias = scale;
+    const worker = {
+        tag: 1,
+        compute(x: number) {
+            return x * scale + bias + this.tag;
+        },
+    };
+    bias += 1;
+    return worker.compute(5);
+}
+console.log(runSealed(2));
+`;
+    const sealed = compileIrSource(sealedSource, {
+        fileName: resolve("sealed-closed-method-d6.ts"),
+    });
+    assert.match(sealed.cpp, /calls_tagged_closure</);
+    assert.match(
+        sealed.cpp,
+        /Unexpected receiver in closed-set interface method call/,
+    );
+    assert.doesNotMatch(sealed.cpp, /call_resolved_tagged\(/);
+
+    const unsealedSource = `
+interface Calc { tag: number; compute(x: number): number; }
+function runUnsealed(c: Calc, x: number): number {
+    return c.compute(x);
+}
+let bias = 1;
+const w1: Calc = { tag: 1, compute(x: number) { return x + bias + this.tag; } };
+const w2: Calc = { tag: 2, compute(x: number) { return x * 2 + bias + this.tag; } };
+bias += 1;
+console.log(runUnsealed(w1, 3), runUnsealed(w2, 4));
+`;
+    const unsealed = compileIrSource(unsealedSource, {
+        fileName: resolve("unsealed-closed-method-d6.ts"),
+    });
+    assert.match(unsealed.cpp, /call_resolved_tagged\(/);
+
+    // Object-or-primitive union receiver must NOT be treated as sealed even
+    // when only one object layout reaches it, because primitive values need
+    // the dynamic call_resolved_tagged fallback.
+    const primUnionSource = `
+function runPrimUnion(cond: boolean): string {
+    let cap = 1;
+    let x: { toString(): string } | number = { toString: () => String(cap) };
+    cap += 1;
+    if (cond) x = 42;
+    return x.toString();
+}
+console.log(runPrimUnion(true));
+`;
+    const primUnion = compileIrSource(primUnionSource, {
+        fileName: resolve("prim-union-closed-method-d6.ts"),
+    });
+    assert.doesNotMatch(
+        primUnion.cpp,
+        /Unexpected receiver in closed-set interface method call/,
+    );
+});

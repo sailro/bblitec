@@ -619,6 +619,13 @@ function engineProgram(
             if (lowered.reach.runtimeMeshes.has(call)) return undefined;
             return lowered.reach.preparedCalls.get(call)?.factored?.key;
         },
+        hasSiteSpecificLowering: (expr) =>
+            lowered.reach.preparedCalls.has(expr) ||
+            lowered.reach.runtimeMeshes.has(expr) ||
+            lowered.reach.storeSpellings.has(expr) ||
+            lowered.reach.taskTextures.has(expr) ||
+            lowered.reach.taskTargets.has(expr) ||
+            lowered.reach.keyedStores.has(expr),
         native,
         // A realm's document is made before its entry runs (`realmBody`).
         engineCreated: lowered.facts.realm ? [] : lowered.reach.hostUi,

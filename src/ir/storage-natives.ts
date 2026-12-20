@@ -4208,25 +4208,27 @@ export function analyzeNativeAllocations(
                 if (element) elements.set(root, element);
             }
         }
-    const structFields = resolveNativeStructFields({
-        checker,
-        engineObjects,
-        bakedVideos,
-        fields,
-        groups,
-        tuples,
-        placeStores,
-        spreadCopies,
-        tupleStores,
-        tupleWrites,
-        representation,
-        isCandidate,
-        find,
-        holds,
-        members,
-        fieldNames,
-        lacked,
-    });
+    const resolveStructFields = () =>
+        resolveNativeStructFields({
+            checker,
+            engineObjects,
+            bakedVideos,
+            fields,
+            groups,
+            tuples,
+            placeStores,
+            spreadCopies,
+            tupleStores,
+            tupleWrites,
+            representation,
+            isCandidate,
+            find,
+            holds,
+            members,
+            fieldNames,
+            lacked,
+        });
+    const structFields = resolveStructFields();
     const absents = new Map<IrLayout, "null" | "undefined">();
     // A struct reference to none is null where its places admit both.
     for (const [root, kinds] of absentKinds)
@@ -4287,15 +4289,27 @@ export function analyzeNativeAllocations(
         for (const param of fn.parameters) unsealedLocals.add(param.local);
     const sealedMethodCalls = new Set<IrExpression>();
     const receiverIsSealed = (expr: IrExpression): boolean => {
+        if (primitiveUnionMembers(checker, expr.type).length > 0) return false;
         const exprNode = nodes.get(expr);
-        if (exprNode && untrackedPlaces.has(exprNode)) return false;
+        if (
+            exprNode &&
+            (untrackedPlaces.has(exprNode) || variantPlaces.has(exprNode))
+        )
+            return false;
         const r = unview(expr);
+        if (r !== expr && primitiveUnionMembers(checker, r.type).length > 0)
+            return false;
         if (r.kind === "local") {
-            if (unsealedLocals.has(r.local)) return false;
+            if (
+                unsealedLocals.has(r.local) ||
+                primitiveUnionMembers(checker, r.local.type).length > 0
+            )
+                return false;
             const localNode = nodes.get(r.local);
             return (
                 localNode !== undefined &&
                 !untrackedPlaces.has(localNode) &&
+                !variantPlaces.has(localNode) &&
                 (placeStores.get(localNode)?.length ?? 0) > 0
             );
         }
@@ -4319,7 +4333,11 @@ export function analyzeNativeAllocations(
                     )
                         return false;
                     const slot = fields.get(`${owner.id}.${r.name}`);
-                    return slot !== undefined && !untrackedPlaces.has(slot);
+                    return (
+                        slot !== undefined &&
+                        !untrackedPlaces.has(slot) &&
+                        !variantPlaces.has(slot)
+                    );
                 })
             );
         }
@@ -4457,6 +4475,7 @@ export function analyzeNativeAllocations(
         groups,
         elements,
         structFields,
+        resolveStructFields,
         absents,
         keys: mapKeys,
         calledLocals,

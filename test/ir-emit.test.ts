@@ -1777,7 +1777,7 @@ function read(i: number) {
 read(-1);
 `;
     const { cpp } = compileIrSource(source, { fileName: "strict-element.ts" });
-    assert.match(cpp, /unbox<double>\(bbl::ir::native_element\(/);
+    assert.match(cpp, /bbl::ir::native_element_unbox<double>\(/);
     return t.test(
         "the representation failure propagates",
         { skip: !native },

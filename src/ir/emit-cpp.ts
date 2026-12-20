@@ -332,6 +332,8 @@ export interface EngineProgram {
         | undefined;
     /** Factoring key for prepared calls whose post-creation writes can be hoisted across arms. */
     readonly factoredCallKey?: (call: IrExpression) => string | undefined;
+    /** Whether an expression has site-specific engine lowering that must not be merged across arms. */
+    readonly hasSiteSpecificLowering?: (expr: IrExpression) => boolean;
     /** The native functions its operations reached, defined at namespace scope. */
     readonly native: NativeDefinitions;
     readonly emission: (engine: string | undefined) => EngineEmission;
@@ -442,13 +444,32 @@ function selectorReadKey(site: {
     return `local:${current.local.id}:${segments.reverse().join(".")}`;
 }
 
-function sameIrExpr(a: IrExpression, b: IrExpression, depth = 0): boolean {
+function sameClosedTargets(
+    a: readonly IrClosedMethodTarget[] | undefined,
+    b: readonly IrClosedMethodTarget[] | undefined,
+): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    return a.every(
+        (target, index) =>
+            target.kind === b[index]!.kind && target.fn === b[index]!.fn,
+    );
+}
+
+function sameIrExpr(
+    a: IrExpression,
+    b: IrExpression,
+    depth = 0,
+    extra?: (a: IrExpression, b: IrExpression) => boolean,
+): boolean {
     if (a === b) return true;
     if (depth > 32) return false;
+    if (extra && !extra(a, b)) return false;
     const x = unview(a);
     const y = unview(b);
     if (x === y) return true;
     if (x.kind !== y.kind) return false;
+    if (extra && (x !== a || y !== b) && !extra(x, y)) return false;
     const next = depth + 1;
     switch (x.kind) {
         case "constant":
@@ -465,48 +486,48 @@ function sameIrExpr(a: IrExpression, b: IrExpression, depth = 0): boolean {
             return (
                 x.name === py.name &&
                 x.optional === py.optional &&
-                sameIrExpr(x.object, py.object, next)
+                sameIrExpr(x.object, py.object, next, extra)
             );
         }
         case "element": {
             const ey = y as typeof x;
             return (
                 x.optional === ey.optional &&
-                sameIrExpr(x.object, ey.object, next) &&
-                sameIrExpr(x.index, ey.index, next)
+                sameIrExpr(x.object, ey.object, next, extra) &&
+                sameIrExpr(x.index, ey.index, next, extra)
             );
         }
         case "optional-chain":
-            return sameIrExpr(x.value, (y as typeof x).value, next);
+            return sameIrExpr(x.value, (y as typeof x).value, next, extra);
         case "unary": {
             const uy = y as typeof x;
             return (
                 x.operator === uy.operator &&
-                sameIrExpr(x.operand, uy.operand, next)
+                sameIrExpr(x.operand, uy.operand, next, extra)
             );
         }
         case "binary": {
             const by = y as typeof x;
             return (
                 x.operator === by.operator &&
-                sameIrExpr(x.left, by.left, next) &&
-                sameIrExpr(x.right, by.right, next)
+                sameIrExpr(x.left, by.left, next, extra) &&
+                sameIrExpr(x.right, by.right, next, extra)
             );
         }
         case "logical": {
             const ly = y as typeof x;
             return (
                 x.operator === ly.operator &&
-                sameIrExpr(x.left, ly.left, next) &&
-                sameIrExpr(x.right, ly.right, next)
+                sameIrExpr(x.left, ly.left, next, extra) &&
+                sameIrExpr(x.right, ly.right, next, extra)
             );
         }
         case "conditional": {
             const cy = y as typeof x;
             return (
-                sameIrExpr(x.test, cy.test, next) &&
-                sameIrExpr(x.then, cy.then, next) &&
-                sameIrExpr(x.otherwise, cy.otherwise, next)
+                sameIrExpr(x.test, cy.test, next, extra) &&
+                sameIrExpr(x.then, cy.then, next, extra) &&
+                sameIrExpr(x.otherwise, cy.otherwise, next, extra)
             );
         }
         case "array": {
@@ -516,7 +537,7 @@ function sameIrExpr(a: IrExpression, b: IrExpression, depth = 0): boolean {
                 x.elements.every(
                     (el, i) =>
                         el.spread === ay.elements[i]!.spread &&
-                        sameIrExpr(el.value, ay.elements[i]!.value, next),
+                        sameIrExpr(el.value, ay.elements[i]!.value, next, extra),
                 )
             );
         }
@@ -528,7 +549,9 @@ function sameIrExpr(a: IrExpression, b: IrExpression, depth = 0): boolean {
                     (f, i) => f.name === oy.layout.fields[i]!.name,
                 ) &&
                 x.fields.length === oy.fields.length &&
-                x.fields.every((f, i) => sameIrExpr(f, oy.fields[i]!, next))
+                x.fields.every((f, i) =>
+                    sameIrExpr(f, oy.fields[i]!, next, extra),
+                )
             );
         }
         case "object-members": {
@@ -542,17 +565,18 @@ function sameIrExpr(a: IrExpression, b: IrExpression, depth = 0): boolean {
                         return (
                             x.layout.fields[m.field]!.name ===
                                 my.layout.fields[bm.field]!.name &&
-                            sameIrExpr(m.value, bm.value, next)
+                            sameIrExpr(m.value, bm.value, next, extra)
                         );
                     if (m.kind === "spread" && bm.kind === "spread")
-                        return sameIrExpr(m.value, bm.value, next);
+                        return sameIrExpr(m.value, bm.value, next, extra);
                     return false;
                 })
             );
         }
         case "call": {
             const cy = y as typeof x;
-            if (x.callee.kind !== cy.callee.kind) return false;
+            if (x.callee.kind !== cy.callee.kind || x.optional !== cy.optional)
+                return false;
             let sameCallee = false;
             if (x.callee.kind === "intrinsic" && cy.callee.kind === "intrinsic")
                 sameCallee =
@@ -566,23 +590,42 @@ function sameIrExpr(a: IrExpression, b: IrExpression, depth = 0): boolean {
                                 x.callee.receiver,
                                 cy.callee.receiver,
                                 next,
+                                extra,
                             )));
+            else if (
+                x.callee.kind === "function" &&
+                cy.callee.kind === "function"
+            )
+                sameCallee = x.callee.function === cy.callee.function;
             else if (x.callee.kind === "value" && cy.callee.kind === "value")
-                sameCallee =
-                    x.optional === cy.optional &&
-                    sameIrExpr(x.callee.value, cy.callee.value, next);
+                sameCallee = sameIrExpr(
+                    x.callee.value,
+                    cy.callee.value,
+                    next,
+                    extra,
+                );
             else if (x.callee.kind === "method" && cy.callee.kind === "method")
                 sameCallee =
                     x.callee.name === cy.callee.name &&
                     x.callee.optional === cy.callee.optional &&
-                    sameIrExpr(x.callee.receiver, cy.callee.receiver, next);
+                    sameIrExpr(
+                        x.callee.receiver,
+                        cy.callee.receiver,
+                        next,
+                        extra,
+                    );
             return (
                 sameCallee &&
                 x.arguments.length === cy.arguments.length &&
                 x.arguments.every(
                     (arg, i) =>
                         arg.spread === cy.arguments[i]!.spread &&
-                        sameIrExpr(arg.value, cy.arguments[i]!.value, next),
+                        sameIrExpr(
+                            arg.value,
+                            cy.arguments[i]!.value,
+                            next,
+                            extra,
+                        ),
                 )
             );
         }
@@ -915,6 +958,8 @@ interface Spelled {
     readonly numeric?: string;
     /** A read's spelling as a double, checked to be one as `bbl::ir::unbox<double>` checks it. */
     readonly checked?: string;
+    /** A native element read unboxed directly as `held` without constructing a `Value`, throwing `Unsupported` out of range. */
+    readonly directUnbox?: { readonly held: Held; readonly cpp: string };
     /** Whether `cpp` is a promise (`bbl::js::Promise`) of what `held` holds: an awaited call's, awaiting it gives that. */
     readonly promise?: true;
     /** The source node of an IR `await` emitted while spelling this value, if any. */
@@ -5466,6 +5511,87 @@ class ProgramEmitter {
         return { ...scope, selecting: true };
     }
 
+    /**
+     * Checks whether two distinct IR expressions have identical storage and
+     * engine lowering metadata, so spelling one arm once is sound.
+     */
+    private sameLoweringMetadata(
+        a: IrExpression,
+        b: IrExpression,
+        scope: Scope,
+    ): boolean {
+        if (!heldEquals(this.heldOf(a), this.heldOf(b))) return false;
+        if (
+            this.storage.representation(a).kind !==
+            this.storage.representation(b).kind
+        )
+            return false;
+        if (this.storage.lenient(a) !== this.storage.lenient(b)) return false;
+        if (this.storage.libraryClass(a) !== this.storage.libraryClass(b))
+            return false;
+        if (scope.factoredCalls?.get(a) !== scope.factoredCalls?.get(b))
+            return false;
+        if (this.engineProgram) {
+            if (
+                this.engineProgram.heldResults?.get(a) !==
+                this.engineProgram.heldResults?.get(b)
+            )
+                return false;
+            if (
+                this.engineProgram.hasSiteSpecificLowering?.(a) ||
+                this.engineProgram.hasSiteSpecificLowering?.(b)
+            )
+                return false;
+        }
+        if (a.kind === "property" && b.kind === "property") {
+            const fa = this.storage.field(a);
+            const fb = this.storage.field(b);
+            if (
+                (fa?.layout.id ?? -1) !== (fb?.layout.id ?? -1) ||
+                (fa?.slot ?? -1) !== (fb?.slot ?? -1)
+            )
+                return false;
+        } else if (
+            (a.kind === "object" && b.kind === "object") ||
+            (a.kind === "object-members" && b.kind === "object-members")
+        ) {
+            if (a.layout !== b.layout && structOf(this.heldOf(a)) === undefined)
+                return false;
+        } else if (a.kind === "call" && b.kind === "call") {
+            const engineNameA = engineCallName(a);
+            if (engineNameA !== engineCallName(b)) return false;
+            if (this.engineProgram && engineNameA !== undefined) return false;
+            if (this.storage.sealedMethod(a) !== this.storage.sealedMethod(b))
+                return false;
+            if (
+                !sameClosedTargets(
+                    this.storage.closedMethodTargets(a),
+                    this.storage.closedMethodTargets(b),
+                )
+            )
+                return false;
+            if (
+                !sameClosedTargets(
+                    this.storage.speculativeMethodTargets(a),
+                    this.storage.speculativeMethodTargets(b),
+                )
+            )
+                return false;
+        }
+        return true;
+    }
+
+    /** Structural and lowering equivalence of two IR arm expressions before spelling. */
+    private sameLoweredExpr(
+        a: IrExpression,
+        b: IrExpression,
+        scope: Scope,
+    ): boolean {
+        return sameIrExpr(a, b, 0, (ea, eb) =>
+            this.sameLoweringMetadata(ea, eb, scope),
+        );
+    }
+
     /** Re-evaluate the ordered, short-circuiting tests on every use. Even when
      * all arms have one spelling, getters may run, mutate a parameter or throw. */
     private selectedBranch(
@@ -5483,8 +5609,17 @@ class ProgramEmitter {
         );
         if (branches.every(({ then }) => then === otherwise))
             return `static_cast<void>(${select}());\nreturn ${otherwise};`;
-        const cases = branches.map(
-            ({ then }, index) => `case ${index}: return ${then};`,
+        const grouped = new Map<string, number[]>();
+        for (let index = 0; index < branches.length; index++) {
+            const then = branches[index]!.then;
+            if (then === otherwise) continue;
+            let indices = grouped.get(then);
+            if (!indices) grouped.set(then, (indices = []));
+            indices.push(index);
+        }
+        const cases = [...grouped].map(
+            ([then, indices]) =>
+                `${indices.map((index) => `case ${index}:`).join(" ")} return ${then};`,
         );
         return `switch (${select}()) {\n${cases.join("\n")}\ndefault: return ${otherwise};\n}`;
     }
@@ -8059,6 +8194,13 @@ class ProgramEmitter {
      * (`Spelled.borrowed`), the conversion reading it at once.
      */
     private converted(spelled: Spelled, to: Held, node: ts.Node): string {
+        // A native element read unboxed directly without constructing a Value.
+        if (
+            spelled.held === "value" &&
+            spelled.directUnbox &&
+            heldEquals(to, spelled.directUnbox.held)
+        )
+            return spelled.directUnbox.cpp;
         // A read unboxed as a number without a value between.
         if (to === "number" && spelled.held === "value" && spelled.checked)
             return spelled.checked;
@@ -8099,6 +8241,9 @@ class ProgramEmitter {
                 held: kind,
                 ...(natural.borrowed ? { borrowed: natural.borrowed } : {}),
                 ...(natural.checked ? { checked: natural.checked } : {}),
+                ...(natural.directUnbox
+                    ? { directUnbox: natural.directUnbox }
+                    : {}),
                 ...(natural.parts ? { parts: natural.parts } : {}),
                 ...(natural.meshWalkFill
                     ? { meshWalkFill: natural.meshWalkFill }
@@ -8119,17 +8264,22 @@ class ProgramEmitter {
                 ? natural.absent
                 : undefined;
         return {
-            // Only reuse a borrowed read. A native array's bounds check
-            // throws a catchable error; an invalid unbox must propagate.
-            cpp: natural.borrowed
-                ? this.converted(natural, kind, expression.node)
-                : this.convert(
-                      natural.cpp,
-                      natural.held,
-                      kind,
-                      expression.node,
-                      natural.absent,
-                  ),
+            // Only reuse a borrowed read or direct unbox. A native array's
+            // bounds check throws a catchable error; an invalid unbox must propagate.
+            cpp:
+                natural.held === "value" &&
+                natural.directUnbox &&
+                heldEquals(kind, natural.directUnbox.held)
+                    ? natural.directUnbox.cpp
+                    : natural.borrowed
+                      ? this.converted(natural, kind, expression.node)
+                      : this.convert(
+                            natural.cpp,
+                            natural.held,
+                            kind,
+                            expression.node,
+                            natural.absent,
+                        ),
             held: kind,
             ...(absent !== undefined ? { absent } : {}),
             ...awaited,
@@ -8884,16 +9034,49 @@ class ProgramEmitter {
                     const armScope: Scope = factored.map.size
                         ? { ...scope, factoredCalls: factored.map }
                         : scope;
+                    const allArms = [
+                        ...branches.map((branch) => branch.then),
+                        tail,
+                    ];
+                    const classes: IrExpression[] = [];
+                    const armClass: number[] = [];
+                    for (const arm of allArms) {
+                        let found = -1;
+                        for (let c = 0; c < classes.length; c++) {
+                            if (
+                                this.sameLoweredExpr(
+                                    classes[c]!,
+                                    arm,
+                                    armScope,
+                                )
+                            ) {
+                                found = c;
+                                break;
+                            }
+                        }
+                        if (found < 0) {
+                            found = classes.length;
+                            classes.push(arm);
+                        }
+                        armClass.push(found);
+                    }
                     const {
-                        value: { emitted, otherwise },
+                        value: { tests, classCpp },
                         awaitNode: branchAwait,
                     } = this.trackAwait(() => ({
-                        emitted: branches.map((branch) => ({
-                            test: this.test(branch.test, testScope),
-                            then: this.expression(branch.then, kind, armScope),
-                        })),
-                        otherwise: this.expression(tail, kind, armScope),
+                        tests: branches.map((branch) =>
+                            this.test(branch.test, testScope),
+                        ),
+                        classCpp: classes.map((rep) =>
+                            this.expression(rep, kind, armScope),
+                        ),
                     }));
+                    const emitted = branches.map((_, index) => ({
+                        test: tests[index]!,
+                        then: classCpp[armClass[index]!]!,
+                    }));
+                    const tailClass = armClass[branches.length]!;
+                    const otherwise = classCpp[tailClass]!;
                     if (branchAwait === undefined) {
                         const localPrologue: string[] = [];
                         for (const cacheName of localSelectorReads?.values() ??
@@ -8902,15 +9085,38 @@ class ProgramEmitter {
                                 `[[maybe_unused]] auto& ${cacheName} = ${this.cache("PropertyCache")};`,
                             );
                         localPrologue.push(...factored.helpers);
-                        const body = selector
-                            ? this.selectedBranch(scope, emitted, otherwise)
-                            : [
-                                  ...emitted.map(
-                                      ({ test, then }) =>
-                                          `if (${test.cpp}) return ${then};`,
-                                  ),
-                                  `return ${otherwise};`,
-                              ].join("\n");
+                        let body: string;
+                        if (selector) {
+                            body = this.selectedBranch(
+                                scope,
+                                emitted,
+                                otherwise,
+                            );
+                        } else if (classes.length === 1) {
+                            const runTests = tests.map(
+                                (test) => `if (${test.cpp}) return;`,
+                            );
+                            body = `[&]() -> void {\n${runTests.join("\n")}\n}();\nreturn ${otherwise};`;
+                        } else if (classes.length < allArms.length) {
+                            const pickLines = tests.map(
+                                (test, index) =>
+                                    `if (${test.cpp}) return ${armClass[index]!};`,
+                            );
+                            const cases = classCpp.flatMap((cpp, classIndex) =>
+                                classIndex === tailClass
+                                    ? []
+                                    : [`case ${classIndex}: return ${cpp};`],
+                            );
+                            body = `switch ([&]() -> int {\n${pickLines.join("\n")}\nreturn ${tailClass};\n}()) {\n${cases.join("\n")}\ndefault: return ${otherwise};\n}`;
+                        } else {
+                            body = [
+                                ...emitted.map(
+                                    ({ test, then }) =>
+                                        `if (${test.cpp}) return ${then};`,
+                                ),
+                                `return ${otherwise};`,
+                            ].join("\n");
+                        }
                         const fullBody = localPrologue.length
                             ? `${localPrologue.join("\n")}\n${body}`
                             : body;
@@ -9591,13 +9797,25 @@ class ProgramEmitter {
                 cpp: `bbl::ir::native_element_optional(${values}, ${key})`,
                 held: kind,
             };
-        if (kind === "value" && !nativeHeld(elements))
+        if (kind === "value" && !nativeHeld(elements)) {
+            const directUnbox =
+                elements === "number" ||
+                elements === "string" ||
+                elements === "boolean" ||
+                elements === "bigint"
+                    ? {
+                          held: elements,
+                          cpp: `bbl::ir::native_element_unbox<${this.heldType(elements)}>(${values}, ${key})`,
+                      }
+                    : undefined;
             return {
                 cpp: `bbl::ir::native_element(${values}, ${key})`,
                 held: "value",
                 ...numbers,
+                ...(directUnbox ? { directUnbox } : {}),
                 ...(elements === "number" ? { checked } : {}),
             };
+        }
         return { cpp: checked, held: elements, ...numbers };
     }
 
@@ -14048,9 +14266,11 @@ class ProgramEmitter {
                         );
                     }
                 }
-                const fallback = canFallbackDynamic
-                    ? `return ${this.convert(`bbl::ir::call_resolved_tagged(resolved_, object, ${key}, ${cache}, ${this.argumentPack(values.map((val, index) => ({ cpp: this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent), spread: false })))})`, "value", result, node)};`
-                    : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`;
+                const fallback =
+                    canFallbackDynamic &&
+                    (speculative || !this.storage.sealedMethod(site))
+                        ? `return ${this.convert(`bbl::ir::call_resolved_tagged(resolved_, object, ${key}, ${cache}, ${this.argumentPack(values.map((val, index) => ({ cpp: this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent), spread: false })))})`, "value", result, node)};`
+                        : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`;
                 return {
                     cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { const auto resolved_ = bbl::ir::resolve_tagged_method(object, ${key}, ${cache}); ${branches.join(" ")} ${fallback} }(${receiverValue!})`,
                     held: result,
