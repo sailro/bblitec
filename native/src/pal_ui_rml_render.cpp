@@ -1191,6 +1191,20 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
                 max_svg_raster_entry_bytes;
         std::shared_ptr<UiSvgRasterCache> cache = size_cacheable ? cache_ref.lock() : nullptr;
         UiSvgRasterCacheKey cache_key;
+        const auto svg_timer_start =
+            active_ui_runtime && active_ui_runtime->render_interface.cpu.enabled
+                ? active_ui_runtime->render_interface.cpu.now()
+                : 0.0;
+        const auto record_svg_time = [&](bool hit) {
+            if (active_ui_runtime && active_ui_runtime->render_interface.cpu.enabled) {
+                auto& cpu = active_ui_runtime->render_interface.cpu;
+                cpu.sample.svg_raster_ms += cpu.now() - svg_timer_start;
+                if (hit)
+                    ++cpu.sample.svg_hits;
+                else
+                    ++cpu.sample.svg_misses;
+            }
+        };
         if (cache && source) {
             cache_key = UiSvgRasterCacheKey{
                 *source,
@@ -1209,6 +1223,7 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
                     const std::size_t row_bytes = static_cast<std::size_t>(hit->width) * 4;
                     copy_rows(copy.data(), static_cast<std::size_t>(copy.stride()),
                               hit->bgra.data(), row_bytes, row_bytes, hit->height);
+                    record_svg_time(true);
                     return copy;
                 }
             }
@@ -1247,6 +1262,7 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
                 cache->put(std::move(cache_key), std::move(entry), total_bytes);
             }
         }
+        record_svg_time(false);
         return bitmap;
     };
 }
@@ -1894,14 +1910,28 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
                          "released_geometry=%u release_geometry_ms=%.3f textures=%u "
                          "texture_bytes=%llu texture_ms=%.3f released_textures=%u "
                          "release_texture_ms=%.3f masks=%u mask_ms=%.3f snapshots=%u "
-                         "snapshot_ms=%.3f gradients=%u gradient_ms=%.3f draw_ms=%.3f\n",
+                         "snapshot_ms=%.3f gradients=%u gradient_ms=%.3f draw_ms=%.3f "
+                         "svg_hits=%u svg_misses=%u svg_ms=%.3f\n",
                          static_cast<unsigned long long>(cpu.frame), sample.compile_ms,
                          static_cast<unsigned long long>(sample.compiled_bytes),
                          sample.released_geometry, sample.release_geometry_ms, sample.textures,
                          static_cast<unsigned long long>(sample.texture_bytes), sample.texture_ms,
                          sample.released_textures, sample.release_texture_ms, sample.masks,
                          sample.mask_ms, sample.snapshots, sample.snapshot_ms, sample.gradients,
-                         sample.gradient_ms, sample.draw_ms);
+                         sample.gradient_ms, sample.draw_ms, sample.svg_hits, sample.svg_misses,
+                         sample.svg_raster_ms);
+            if (sample.decorations >= 2.0) {
+                std::fprintf(stderr,
+                             "[cpu][rml-decor] frame=%llu targeted=%u full_upd=%u layout_only=%u "
+                             "post_ctrl=%u gen_ch=%u wrap_ch=%u bg_ch=%u hover_ms=%.3f "
+                             "gen_ms=%.3f wrap_ctrl_ms=%.3f bg_ms=%.3f layout_ms=%.3f "
+                             "post_ctrl_ms=%.3f\n",
+                             static_cast<unsigned long long>(cpu.frame), sample.targeted_n,
+                             sample.full_update_n, sample.layout_only_n, sample.post_ctrl_update_n,
+                             sample.gen_changed_n, sample.wrap_changed_n, sample.bg_changed_n,
+                             sample.decor_hover, sample.decor_gen, sample.decor_wrap_ctrl,
+                             sample.decor_bg, sample.decor_layout, sample.decor_post_ctrl);
+            }
         }
         cpu.sample = {};
         ++cpu.frame;

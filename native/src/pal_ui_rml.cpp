@@ -749,6 +749,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                              !style_sheet_changed && runtime.sync_inline_updates();
     if (media_changed || viewport_changed)
         runtime.private_style_rules_dirty = true;
+    const bool had_inline_size_containers =
+        runtime.document && runtime.document->HasInlineSizeContainers();
     if ((tree_changed && !text_only && !inline_only) || media_changed || viewport_changed) {
         if (cpu.enabled)
             ++cpu.sample.full;
@@ -769,6 +771,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     runtime.listen_transitions();
     runtime.listen_scrolls();
     const bool targeted_metric = runtime.metric_target.value != invalid_handle;
+    if (cpu.enabled && targeted_metric)
+        ++cpu.sample.targeted_n;
     const bool text_selection_pending =
         runtime.projected_text_selection_revision != runtime.engine.ui_text_selection_revision;
     const auto active_focus = ui_active_element(runtime.engine);
@@ -779,7 +783,16 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool focus_pending =
         !suppressed_focus && (runtime.projected_focus_revision != runtime.engine.ui_focus_revision ||
                               runtime.projected_focused != active_focus);
-    const bool defer_targeted_layout = targeted_metric && !text_selection_pending && !focus_pending;
+    const auto* active_sheet = runtime.document ? runtime.document->GetStyleSheet() : nullptr;
+    const bool sheet_has_container_queries =
+        active_sheet && !active_sheet->GetContainerQueryWidths().empty();
+    const auto document_has_active_containers = [&]() {
+        return sheet_has_container_queries && runtime.document &&
+               runtime.document->HasInlineSizeContainers();
+    };
+    const bool defer_targeted_layout = targeted_metric && !text_selection_pending &&
+                                       !focus_pending &&
+                                       !(had_inline_size_containers && sheet_has_container_queries);
     if (defer_targeted_layout) {
         runtime.context->UpdateStyles(false);
         if (runtime.restore_stopped_animation_declarations())
@@ -792,12 +805,12 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     runtime.clear_morphed_transition_suppressions();
     bool root_font_changed = runtime.sync_root_font_math();
     cpu.split(cpu.sample.context, checkpoint);
-    // When measuring a single target without active container queries, pending
-    // focus changes, or text selection, keep all pre-layout style/box fixes on
-    // UpdateStyles and defer layout to one single layout pass below.
-    const auto* active_sheet = runtime.document ? runtime.document->GetStyleSheet() : nullptr;
+    double decor_mark = cpu.now();
+    // When measuring a single target without active inline-size containers,
+    // pending focus changes, or text selection, keep all pre-layout style/box
+    // fixes on UpdateStyles and defer layout to one single layout pass below.
     bool single_pass_layout =
-        defer_targeted_layout && (!active_sheet || active_sheet->GetContainerQueryWidths().empty());
+        defer_targeted_layout && !had_inline_size_containers && !document_has_active_containers();
     if (defer_targeted_layout && !single_pass_layout)
         runtime.context->Update(false);
     const auto update_pre_layout = [&]() {
@@ -831,7 +844,11 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                             : false)
             : runtime.sync_hover_states(&hover_changed_indices);
     runtime.last_hover_changed = hover_changed;
-    const bool containers_changed = runtime.sync_container_queries();
+    if (single_pass_layout && document_has_active_containers()) {
+        single_pass_layout = false;
+        runtime.context->Update(false);
+    }
+    bool containers_changed = runtime.sync_container_queries();
     bool hover_private_changed = false;
     if (containers_changed) {
         if (cpu.enabled)
@@ -853,6 +870,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
             root_font_changed = runtime.sync_root_font_math() || root_font_changed;
         }
     }
+    cpu.split(cpu.sample.decor_hover, decor_mark);
     const bool localized_tree_sync =
         tree_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
         !root_font_changed && !focus_changed && !containers_changed && !hover_changed &&
@@ -931,6 +949,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
          (hover_changed && runtime.any_generated_rule_uses_interaction_state))) {
         generated_changed = runtime.sync_generated_content(dirty_handles, dirty_self_handles);
         if (generated_changed) {
+            if (cpu.enabled)
+                ++cpu.sample.gen_changed_n;
             update_pre_layout();
             // New boxes receive their computed display in the first update.
             // A second pass creates anonymous flex text items when required.
@@ -938,14 +958,18 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                 update_pre_layout();
         }
     }
+    cpu.split(cpu.sample.decor_gen, decor_mark);
     const bool ui_dirty = tree_changed || media_changed || viewport_changed || root_font_changed ||
                           focus_changed || hover_changed || containers_changed || generated_changed;
     std::vector<Rml::Element*> dirty_rml_roots;
     std::vector<Rml::Element*> dirty_rml_self;
     bool post_decorations_changed = false;
     if (ui_dirty && !skip_subtree_decorations) {
-        if (runtime.sync_text_wrappers(dirty_handles, dirty_self_handles))
+        if (runtime.sync_text_wrappers(dirty_handles, dirty_self_handles)) {
             post_decorations_changed = true;
+            if (cpu.enabled)
+                ++cpu.sample.wrap_changed_n;
+        }
         // Wrapping can replace the projected element of a text node.
         runtime.resolve_disjoint_rml_targets(dirty_handles, dirty_self_handles, dirty_rml_roots,
                                              dirty_rml_self);
@@ -1004,6 +1028,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                 post_decorations_changed = true;
         }
     }
+    cpu.split(cpu.sample.decor_wrap_ctrl, decor_mark);
     bool background_changed = false;
     if (targeted_metric) {
         runtime.background_styles.clear_changed_transforms();
@@ -1029,17 +1054,29 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                                  ui_dirty && !skip_subtree_decorations, false,
                                                  true);
     }
-    if (post_decorations_changed || background_changed)
+    if (cpu.enabled && background_changed)
+        ++cpu.sample.bg_changed_n;
+    cpu.split(cpu.sample.decor_bg, decor_mark);
+    if (post_decorations_changed || background_changed) {
+        if (cpu.enabled)
+            ++cpu.sample.full_update_n;
         runtime.context->Update(false);
-    else if (single_pass_layout)
+    } else if (single_pass_layout) {
+        if (cpu.enabled)
+            ++cpu.sample.layout_only_n;
         runtime.context->UpdateLayoutOnly();
+    }
+    cpu.split(cpu.sample.decor_layout, decor_mark);
     if (single_pass_layout && ui_dirty && !skip_subtree_decorations) {
         // Scrollbar pseudo-classes depend on layout-generated scrollbars.
         if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr,
                                         dirty_self_handles ? &dirty_rml_self : nullptr, false)) {
+            if (cpu.enabled)
+                ++cpu.sample.post_ctrl_update_n;
             runtime.context->Update(false);
         }
     }
+    cpu.split(cpu.sample.decor_post_ctrl, decor_mark);
     const bool canvas_layout_changed = std::exchange(runtime.canvas_layout_changed, false);
     const bool inline_non_layout = inline_only && !runtime.inline_touched_layout;
     const bool layout_changed = canvas_layout_changed || (tree_changed && !inline_non_layout) ||

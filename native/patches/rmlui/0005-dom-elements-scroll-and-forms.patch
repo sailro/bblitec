@@ -331,7 +331,16 @@ diff --git a/Include/RmlUi/Core/ElementDocument.h b/Include/RmlUi/Core/ElementDo
 index 5241d44..b88f907 100644
 --- a/Include/RmlUi/Core/ElementDocument.h
 +++ b/Include/RmlUi/Core/ElementDocument.h
-@@ -171,8 +171,20 @@ private:
+@@ -116,6 +116,8 @@ public:
+ 	/// the size or position of an element if any element in the document was recently changed, unless Context::Update
+ 	/// has already been called after the change. This has a performance penalty, only call when necessary.
+ 	void UpdateDocument();
++	/// Returns true if any element in the document is registered as an inline-size container.
++	bool HasInlineSizeContainers() const { return !inline_size_containers.empty(); }
+ 
+ protected:
+ 	/// Repositions the document if necessary.
+@@ -171,8 +173,20 @@ private:
  
  	bool layout_dirty;
  	bool position_dirty;

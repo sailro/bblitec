@@ -1159,6 +1159,12 @@ struct UiCpuProfile {
         std::uint32_t fallback_node = invalid_handle;
         double projection = 0, context = 0, decorations = 0, intrinsic = 0;
         double rectangles = 0, outlines = 0, clipping = 0;
+        double decor_hover = 0, decor_gen = 0, decor_wrap_ctrl = 0, decor_bg = 0;
+        double decor_layout = 0, decor_post_ctrl = 0;
+        std::uint32_t targeted_n = 0, full_update_n = 0, layout_only_n = 0, post_ctrl_update_n = 0;
+        std::uint32_t gen_changed_n = 0, wrap_changed_n = 0, bg_changed_n = 0;
+        std::uint32_t svg_hits = 0, svg_misses = 0;
+        double svg_raster_ms = 0;
         double compile_ms = 0, release_geometry_ms = 0, texture_ms = 0, release_texture_ms = 0;
         double mask_ms = 0, snapshot_ms = 0, gradient_ms = 0, draw_ms = 0;
     } sample;
