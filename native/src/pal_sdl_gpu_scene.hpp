@@ -1775,12 +1775,15 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
                                                                bool clockwise,
                                                                bool no_discard = false);
 
+/** Whether the current thread is a `NativeWorkers` thread (disambiguated before `sdl_scene::detail`). */
+inline bool on_native_worker_thread() noexcept { return bbl::pal::detail::on_native_worker; }
+
 /** A shader draw's pipeline on a task target, at its kind's front face. */
 inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint32_t variant,
                                                      upstream::RenderPipelineKind kind,
                                                      const ShaderTaskTarget& target,
                                                      bool no_discard = false) {
-    const bool track_lazy = state.track_frame0_lazy_pso && !bbl::pal::detail::on_native_worker;
+    const bool track_lazy = state.track_frame0_lazy_pso && !on_native_worker_thread();
     const bool variant_unloaded =
         track_lazy && state.shader_materials_enabled && variant < state.shader_variant_count &&
         state.shader_variant_loaded[variant].load(std::memory_order_acquire) < 2;
