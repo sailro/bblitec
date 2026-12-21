@@ -1150,6 +1150,42 @@ bool content_emptiness_changed(const ProjectedUiElement& projected,
                (record.text.empty() && record.inner_rml.empty());
 }
 
+template <typename InvSet, typename MarkFn>
+void mark_preceding_has_siblings(const Engine& engine, const InvSet& has_subject_inv,
+                                 const std::vector<UiElementHandle>& siblings, std::size_t limit,
+                                 MarkFn&& mark) {
+    if (has_subject_inv.empty())
+        return;
+    const std::size_t count = std::min(limit, siblings.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        const UiElementHandle candidate = siblings[i];
+        if (candidate.value >= engine.ui_elements.size())
+            continue;
+        const auto& candidate_rec = engine.ui_elements[candidate.value];
+        if (candidate_rec.tag != "#text" && candidate_rec.tag != "style" &&
+            has_subject_inv.matches_record(candidate_rec)) {
+            mark(candidate);
+        }
+    }
+}
+
+template <typename InvSet, typename MarkFn>
+void mark_preceding_has_siblings_of(const Engine& engine, const InvSet& has_subject_inv,
+                                    UiElementHandle handle, MarkFn&& mark) {
+    if (has_subject_inv.empty() || handle.value >= engine.ui_elements.size())
+        return;
+    const UiElementHandle parent = engine.ui_elements[handle.value].parent;
+    if (parent.value == invalid_handle || parent.value >= engine.ui_elements.size())
+        return;
+    const auto& siblings = engine.ui_elements[parent.value].children;
+    for (std::size_t i = 0; i < siblings.size(); ++i) {
+        if (siblings[i].value == handle.value) {
+            mark_preceding_has_siblings(engine, has_subject_inv, siblings, i, mark);
+            return;
+        }
+    }
+}
+
 } // namespace
 
 bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_recheck,
@@ -2013,9 +2049,6 @@ bool UiRmlRuntime::sync_inline_updates() {
             }
         }
         const bool text_changed = projected.text != record.text;
-        if ((text_changed || inner_rml_changed) && content_emptiness_changed(projected, record) &&
-            any_private_rule_uses_sibling)
-            return fail("empty-sibling", &record, index);
         const bool checked_changed =
             record.tag == "input" &&
             projected.element->HasAttribute("checked") != ui_get_checked(engine, handle);
@@ -2080,8 +2113,6 @@ bool UiRmlRuntime::sync_inline_updates() {
         if (!can_do_structural || struct_parents.empty() ||
             (color_popup && !color_popup->closed()))
             return fail("structure");
-        if (any_private_rule_uses_sibling)
-            return fail("structural-sibling");
         const auto is_disallowed_structural_node = [](const UiElementRecord& rec) -> bool {
             if (rec.tag == "style" || rec.tag == "canvas" || rec.tag == "svg" ||
                 rec.svg_namespace || ui_svg_shape(rec) || rec.tag == "select" ||
@@ -2478,8 +2509,25 @@ bool UiRmlRuntime::sync_inline_updates() {
                                 style_text_touches_inherited_decoration(projected.resolved_style);
                         }
                     }
+                    if (any_private_rule_uses_sibling) {
+                        dirty_pass2_sibling_handles.push_back(handle);
+                        dirty_decoration_sibling_handles.push_back(handle);
+                        if (sheet_has_text_gradient)
+                            invalidate_gradient_text();
+                        inline_touched_transform = true;
+                        inline_touched_outline = true;
+                        any_pass2_needed = true;
+                    } else if (any_rule_uses_sibling) {
+                        dirty_decoration_sibling_handles.push_back(handle);
+                        if (sheet_has_text_gradient)
+                            invalidate_gradient_text();
+                    }
+                    if (any_rule_uses_sibling && has_intrinsic_min_width)
+                        inline_touched_intrinsic = true;
                     if (any_private_rule_uses_has) {
                         dirty_has_trigger_handles.push_back(handle);
+                        inline_touched_transform = true;
+                        inline_touched_outline = true;
                         any_pass2_needed = true;
                     }
                 }
@@ -2521,10 +2569,10 @@ bool UiRmlRuntime::sync_inline_updates() {
             auto& p_proj = projected_elements[p_idx];
             const auto& p_rec = engine.ui_elements[p_idx];
             const UiElementHandle p_handle{p_idx, p_rec.generation};
+            if (sheet_has_text_gradient)
+                invalidate_gradient_text();
             for (const UiElementHandle new_c : diff.added) {
                 mark_added_subtree(mark_added_subtree, new_c);
-                if (sheet_has_text_gradient)
-                    invalidate_gradient_text();
                 append_element(*p_proj.element, new_c);
             }
             sync_child_order(*p_proj.element, p_rec.children);
@@ -2537,7 +2585,7 @@ bool UiRmlRuntime::sync_inline_updates() {
             inline_touched_layout = true;
             inline_touched_transform = true;
             inline_touched_outline = true;
-            if (any_intrinsic_dirty || !diff.added.empty())
+            if (any_intrinsic_dirty || has_intrinsic_min_width || !diff.added.empty())
                 inline_touched_intrinsic = true;
         }
     }
@@ -2643,6 +2691,10 @@ void UiRmlRuntime::mark_child_order_dirty_from(UiElementHandle parent, std::size
     if (any_private_rule_uses_has) {
         dirty_has_self_handles.push_back(parent);
         dirty_has_trigger_handles.push_back(parent);
+        if (any_private_rule_uses_sibling) {
+            mark_preceding_has_siblings(engine, private_has_subject_inv, new_order, common_prefix,
+                                        [this](UiElementHandle h) { mark_structural_dirty(h); });
+        }
     }
     dirty_decoration_self_handles.push_back(parent);
     // CSS tail-positional pseudo-classes (:last-child, :only-child, :nth-last-*, :last-of-type,
@@ -2710,24 +2762,49 @@ void UiRmlRuntime::run_pass2_private_style_recheck() {
             add_marked_root(dirty);
         if (any_private_rule_uses_sibling)
             add_following_siblings(dirty_pass2_sibling_handles);
+        std::vector<std::uint32_t> walked_has_nodes;
         if (any_private_rule_uses_has) {
+            constexpr std::uint8_t has_candidate_bit = 1;
+            constexpr std::uint8_t has_ancestor_walked_bit = 2;
+            constexpr std::uint8_t has_preceding_checked_bit = 4;
             const auto mark_has_candidate = [&](UiElementHandle cur) {
-                if (cur.value < pass2_has_marks.size() && !pass2_has_marks[cur.value] &&
+                if (cur.value < pass2_has_marks.size() &&
+                    !(pass2_has_marks[cur.value] & has_candidate_bit) &&
                     projected_elements[cur.value].element &&
                     private_has_subject_inv.matches_record(engine.ui_elements[cur.value])) {
-                    pass2_has_marks[cur.value] = 1;
+                    pass2_has_marks[cur.value] |= has_candidate_bit;
                     pass2_has_ancestors_scratch.push_back(cur);
                 }
+            };
+            const auto check_preceding_has_siblings = [&](UiElementHandle node) {
+                if (!any_private_rule_uses_sibling || node.value >= pass2_has_marks.size())
+                    return;
+                if (pass2_has_marks[node.value] & has_preceding_checked_bit)
+                    return;
+                if (!(pass2_has_marks[node.value] & has_ancestor_walked_bit))
+                    walked_has_nodes.push_back(node.value);
+                pass2_has_marks[node.value] |= has_preceding_checked_bit;
+                mark_preceding_has_siblings_of(engine, private_has_subject_inv, node,
+                                               add_marked_root);
             };
             for (const UiElementHandle self_h : dirty_has_self_handles)
                 mark_has_candidate(self_h);
             for (const UiElementHandle dirty : dirty_has_trigger_handles) {
                 if (dirty.value >= engine.ui_elements.size())
                     continue;
+                check_preceding_has_siblings(dirty);
                 for (UiElementHandle cur = engine.ui_elements[dirty.value].parent;
                      cur.value != invalid_handle && cur.value < engine.ui_elements.size();
                      cur = engine.ui_elements[cur.value].parent) {
+                    if (cur.value < pass2_has_marks.size()) {
+                        if (pass2_has_marks[cur.value] & has_ancestor_walked_bit)
+                            break;
+                        if (!(pass2_has_marks[cur.value] & has_preceding_checked_bit))
+                            walked_has_nodes.push_back(cur.value);
+                        pass2_has_marks[cur.value] |= has_ancestor_walked_bit;
+                    }
                     mark_has_candidate(cur);
+                    check_preceding_has_siblings(cur);
                 }
             }
         }
@@ -2774,6 +2851,8 @@ void UiRmlRuntime::run_pass2_private_style_recheck() {
             pass2_recheck_marks[h.value] = 0;
         for (const UiElementHandle anc : pass2_has_ancestors_scratch)
             pass2_has_marks[anc.value] = 0;
+        for (const std::uint32_t idx : walked_has_nodes)
+            pass2_has_marks[idx] = 0;
     }
 
     // Build deduplicated top-most decoration subtree roots and non-overlapping self handles.

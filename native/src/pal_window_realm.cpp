@@ -2690,6 +2690,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::uint64_t sampled_input = 0;
             bool ui_mutated_since_present = true;
             bool presentation_pending = true;
+            bool has_presented = false;
             bool canvas_update_pending = false;
             bool ui_has_visible_anim = false;
             double ui_next_update_due_ms = 0.0;
@@ -3384,15 +3385,19 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 constexpr double interactive_anim_interval_ms = 16.0;
                 constexpr double defer_ui_present_cap_ms = 64.0;
                 const double now_ms = monotonic_milliseconds();
+                const bool throttle_ui_anim =
+                    !fixed_clock && frame_options.frame_budget() == 0 &&
+                    frame_options.screenshot_path.empty();
                 const double anim_interval_ms =
                     ui_has_visible_anim ? interactive_anim_interval_ms : 100.0;
                 const double anim_anchor_ms =
-                    ui_has_visible_anim ? last_present_ms : last_hidden_anim_ms;
+                    ui_has_visible_anim ? std::max(last_present_ms, last_visible_anim_ms)
+                                        : last_hidden_anim_ms;
                 const bool anim_due =
                     std::isfinite(ui_next_update_due_ms) &&
                     (overlapped_tick || !repaint_batch || repaint_batch->ready()) &&
                     now_ms >= ui_next_update_due_ms &&
-                    (!interactive_live_canvas || now_ms - anim_anchor_ms >= anim_interval_ms);
+                    (!throttle_ui_anim || now_ms - anim_anchor_ms >= anim_interval_ms);
                 if (layout_requested || anim_due) {
                     if (!update_layout(std::move(pre_taken))) {
                         SDL_Delay(1);
@@ -3533,7 +3538,13 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 // presentation, even if the presenter was not ready on that turn.
                 if (canvas_updated)
                     canvas_update_pending = true;
-                if (canvas_updated || !canvases_ready || !have_ui)
+                // A registered canvas that has not yet produced its first frame will set
+                // `canvas_updated` when that frame arrives; do not force continuous splash
+                // repaints while `frames` is empty and the UI is unchanged.
+                const bool canvas_readiness_pending =
+                    !canvases_ready &&
+                    (!frames.empty() || !frame_options.screenshot_path.empty());
+                if (canvas_updated || canvas_readiness_pending || !have_ui)
                     presentation_pending = true;
                 const double present_now_ms = monotonic_milliseconds();
                 const bool canvas_in_flight = batched_repaints && interactive_live_canvas &&
@@ -3559,7 +3570,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                      !presentation_pending &&
                      ((!frames.empty() && !frozen &&
                        (hold_ui || !ui_mutated_since_present || defer_ui_only_present)) ||
-                      (frames.empty() && have_ui && presented > 0 &&
+                      (frames.empty() && have_ui && has_presented &&
                        frame_options.screenshot_path.empty() &&
                        !input_replay.has_pending(display) && !focus_changed &&
                        (hold_ui || !ui_mutated_since_present))));
@@ -3629,8 +3640,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         frames, views ? *views : visible, screenshot_path,
                         ui_geometry_upload_pending);
                     presentation_pending =
-                        !did_present || !canvases_ready || canvas_capture.has_value();
+                        !did_present || canvas_readiness_pending || canvas_capture.has_value();
                     if (did_present) {
+                        has_presented = true;
                         ui_geometry_upload_pending = views.has_value() || canvas_capture.has_value();
                         if (!hold_ui)
                             ui_mutated_since_present = false;
