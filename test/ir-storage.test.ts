@@ -3129,3 +3129,67 @@ console.log(makeOpts(true, 0.5), makeOpts(false, 0.5));
         "expected target struct to declare both spread-populated optional fields",
     );
 });
+
+test("reads native-value dictionaries via record_find as optional<undefined, V> instead of throwing record_get", () => {
+    const source = `
+type TradeTable = Record<string, readonly string[]>;
+const SCOPE = Object.freeze({
+    constants: Object.freeze<TradeTable>({
+        alpha: ["steward"],
+    }),
+});
+function omitted(trades: readonly string[] | undefined): boolean {
+    return trades !== undefined && trades.length > 0;
+}
+function checkTrade(name: string): boolean {
+    return omitted(SCOPE.constants[name]);
+}
+const GOODS: Record<string, { label: string }> = {
+    bread: { label: "Loaf" },
+};
+function lookupGood(key: string): string {
+    const item = GOODS[key];
+    return item ? item.label : "none";
+}
+function hasFrame(key: string, node: string): boolean {
+    return SCOPE.constants[key]?.includes(node) ?? false;
+}
+console.log(
+    checkTrade("alpha"),
+    checkTrade("missing"),
+    lookupGood("bread"),
+    lookupGood("missing"),
+    hasFrame("alpha", "steward"),
+    hasFrame("missing", "steward"),
+);
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("dictionary-native-record-find.ts"),
+    });
+    assert.match(emitted.cpp, /bbl::ir::record_find\(/);
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::record_get\(/);
+
+    // Unchecked struct-array field and tuple reads keep unboxed local/return types.
+    const structReadSource = `
+interface Entry { s: string; n: number; }
+function readEntry(arr: Entry[], i: number): number {
+    const item = arr[i];
+    const s = item.s;
+    const n = item.n;
+    return s.length + n;
+}
+function readPair(pairs: [number, string][], i: number): number {
+    const p = pairs[i];
+    const x = p[0];
+    return x;
+}
+console.log(readEntry([{ s: "hi", n: 3 }], 0), readPair([[7, "ok"]], 0));
+`;
+    const structEmitted = compileIrSource(structReadSource, {
+        fileName: resolve("unchecked-struct-field-unboxed.ts"),
+    });
+    assert.match(structEmitted.cpp, /double f\d+_readEntry\(/);
+    assert.match(structEmitted.cpp, /double f\d+_readPair\(/);
+    assert.match(structEmitted.cpp, /std::string l\d+(?:_\d+)?_s =/);
+    assert.match(structEmitted.cpp, /double l\d+(?:_\d+)?_n =/);
+});

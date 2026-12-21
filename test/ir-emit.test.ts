@@ -4278,3 +4278,86 @@ console.log(
     });
     return expectNodeOutput(t, "d9-runtime-parity", cpp, source);
 });
+
+test("native-value dictionaries return undefined for missing keys across lookups, optional chains, property reads, and logical assignments", (t) => {
+    const source = `
+type TradeTable = Record<string, readonly string[]>;
+const SCOPE = Object.freeze({
+    constants: Object.freeze<TradeTable>({
+        alpha: ["steward", "baker"],
+    }),
+});
+function omitted(trades: readonly string[] | undefined): boolean {
+    return trades !== undefined && trades.length > 0;
+}
+const GOODS: Record<string, { label: string }> = {
+    bread: { label: "Loaf" },
+};
+function lookupGood(key: string): string {
+    const item = GOODS[key];
+    return item ? item.label : "none";
+}
+const BUCKETS: Record<string, string[]> = {
+    a: ["x"],
+};
+function ensureBucket(key: string, item: string): number {
+    const list = (BUCKETS[key] ??= []);
+    list.push(item);
+    return list.length;
+}
+const propHit = GOODS.bread;
+const propMiss = GOODS.missing;
+const andMiss = (BUCKETS["missing"] &&= ["y"]);
+const andHit = (BUCKETS["a"] &&= ["replaced"]);
+let assignTarget: string[] = ["init"];
+const assignExprMiss = (assignTarget = BUCKETS["missing"]);
+let nullishTarget: string[] | null = null;
+const nullishExprMiss = (nullishTarget ??= BUCKETS["missing"]);
+let orTarget: string[] | null = null;
+const orExprMiss = (orTarget ||= BUCKETS["missing"]);
+let nullableGood: { label: string } | null = null;
+nullableGood = GOODS["missing"];
+const nullableGoodMissing = nullableGood === undefined;
+nullableGood = null;
+const nullableGoodNull = nullableGood === null;
+nullableGood = GOODS["bread"];
+const nullableGoodHit = nullableGood ? nullableGood.label : "none";
+let nullableBucket: string[] | null = null;
+nullableBucket = BUCKETS["missing"];
+const nullableBucketMissing = nullableBucket === undefined;
+nullableBucket = null;
+const nullableBucketNull = nullableBucket === null;
+nullableBucket = BUCKETS["a"];
+const nullableBucketHit = nullableBucket ? nullableBucket.join(",") : "none";
+console.log(
+    omitted(SCOPE.constants["alpha"]),
+    omitted(SCOPE.constants["roamEpisodeSeconds"]),
+    SCOPE.constants["alpha"]?.includes("baker") ?? false,
+    SCOPE.constants["missing"]?.includes("baker") ?? false,
+    lookupGood("bread"),
+    lookupGood("missing"),
+    propHit ? propHit.label : "none",
+    propMiss ? propMiss.label : "none",
+    ensureBucket("a", "y"),
+    ensureBucket("b", "z"),
+    BUCKETS["b"]?.join(",") ?? "none",
+    andMiss === undefined,
+    andHit?.join(",") ?? "none",
+    assignExprMiss === undefined,
+    nullishExprMiss === undefined,
+    orExprMiss === undefined,
+    nullableGoodMissing,
+    nullableGoodNull,
+    nullableGoodHit,
+    nullableBucketMissing,
+    nullableBucketNull,
+    nullableBucketHit,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-dictionary-missing-keys.ts",
+    });
+    assert.match(cpp, /bbl::ir::record_find\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::record_get\(/);
+    return expectNodeOutput(t, "native-dictionary-missing-keys", cpp, source);
+});

@@ -1120,6 +1120,8 @@ interface SpelledPlace {
     /** Optional unboxed `double` store, skipping Value boxing on numeric writes. */
     readonly writeNumber?: (value: string) => string;
     readonly held: Held;
+    /** Target held kind for writes when different from `held` (e.g. dictionary reads return optional, writes take value). */
+    readonly writeHeld?: Held;
     /** Whether `read` is the C++ lvalue `write` assigns. */
     readonly lvalue: boolean;
     /** The source node of an IR `await` emitted while spelling this place's prelude, if any. */
@@ -5343,6 +5345,27 @@ class ProgramEmitter {
                 return optToHandle !== undefined
                     ? `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${cpp})`
                     : `${this.heldType(to)}(${cpp})`;
+            // Same outer absence tag wrapping/unwrapping an inner optional (e.g.
+            // `optional<undefined, T>` <-> `optional<undefined, optional<null, T>>`).
+            if (
+                fromOptional &&
+                toOptional &&
+                fromOptional.absent === toOptional.absent
+            ) {
+                const toInner = optionalOf(toOptional.value);
+                if (toInner && heldEquals(fromOptional.value, toInner.value)) {
+                    const tmp = this.temporary();
+                    return `[&]() -> ${this.heldType(to)} { auto ${tmp} = ${cpp}; if (!${tmp}.has_value()) return std::nullopt; return ${this.heldType(toOptional.value)}(std::move(*${tmp})); }()`;
+                }
+                const fromInner = optionalOf(fromOptional.value);
+                if (
+                    fromInner &&
+                    heldEquals(fromInner.value, toOptional.value)
+                ) {
+                    const tmp = this.temporary();
+                    return `[&]() -> ${this.heldType(to)} { auto ${tmp} = ${cpp}; if (!${tmp}.has_value()) return std::nullopt; return bbl::ir::present_optional(*${tmp}, ${siteLiteral(node)}); }()`;
+                }
+            }
             // An optional of an optional: its value, present, as the other.
             if (
                 fromOptional &&
@@ -10589,6 +10612,14 @@ class ProgramEmitter {
         kind: Held,
         node: ts.Node,
     ): Spelled {
+        // A read that may be absent held as its value or none (checked before
+        // `structOf` so `optional<undefined, struct>` stays `std::nullopt` out of range).
+        const optionalKind = optionalOf(kind);
+        if (optionalKind && heldEquals(optionalKind.value, elements))
+            return {
+                cpp: `bbl::ir::native_element_optional(${values}, ${key})`,
+                held: kind,
+            };
         if (structOf(elements) !== undefined)
             return {
                 cpp: `bbl::ir::native_element_or_none(${values}, ${key})`,
@@ -10605,13 +10636,6 @@ class ProgramEmitter {
                       numeric: `bbl::ir::native_number_or_nan(${values}, ${key})`,
                   }
                 : {};
-        // A read that may be absent held as its primitive or none.
-        const optionalKind = optionalOf(kind);
-        if (optionalKind && heldEquals(optionalKind.value, elements))
-            return {
-                cpp: `bbl::ir::native_element_optional(${values}, ${key})`,
-                held: kind,
-            };
         if (kind === "value" && !nativeHeld(elements)) {
             const directUnbox =
                 elements === "number" ||
@@ -11089,12 +11113,16 @@ class ProgramEmitter {
 
     /**
      * A native dictionary's value at `key` (a string's C++): undefined where
-     * absent, as a dynamic value; a native value the type says is present,
-     * refused where absent. A missing key naming an inherited member refuses.
+     * absent, as an optional for native values (struct, container, closure,
+     * etc.) or a dynamic value otherwise. A missing key naming an inherited
+     * member refuses.
      */
     private dictionaryRead(object: string, key: string, values: Held): Spelled {
         return nativeHeld(values)
-            ? { cpp: `bbl::ir::record_get(${object}, ${key})`, held: values }
+            ? {
+                  cpp: `bbl::ir::record_find(${object}, ${key})`,
+                  held: heldOptional("undefined", values),
+              }
             : {
                   cpp: `bbl::ir::record_value(${object}, ${key})`,
                   held: "value",
@@ -11108,7 +11136,7 @@ class ProgramEmitter {
         prelude: readonly string[],
         values: Held,
         scope: Scope,
-        node: ts.Node,
+        _node: ts.Node,
     ): SpelledPlace {
         const holder = this.nativeHolder(object, scope);
         const read = this.dictionaryRead(holder.cpp, key, values);
@@ -11116,8 +11144,9 @@ class ProgramEmitter {
             prelude: [...holder.prelude, ...prelude],
             read: read.cpp,
             write: (value) =>
-                `bbl::ir::record_set(${holder.cpp}, ${key}, ${this.convert(value, read.held, values, node)});`,
+                `bbl::ir::record_set(${holder.cpp}, ${key}, ${value});`,
             held: read.held,
+            writeHeld: values,
             lvalue: false,
         };
     }
@@ -11259,17 +11288,23 @@ class ProgramEmitter {
         const read = this.evaluatedOnce("auto", old, place.read);
         if (operator === "&&" || operator === "||" || operator === "??") {
             const keep = this.keepsCurrent(operator, current);
-            const keptOpt =
-                operator === "??" || operator === "||"
-                    ? optionalOf(place.held)
-                    : undefined;
+            let keptCpp = old;
+            let keptHeld = place.held;
+            if (operator === "??" || operator === "||") {
+                let opt = optionalOf(keptHeld);
+                while (opt) {
+                    keptCpp = `(*${keptCpp})`;
+                    keptHeld = opt.value;
+                    opt = optionalOf(keptHeld);
+                }
+            }
             const value = this.spell(expression.value, scope);
             const right = this.temporary();
             return {
                 cpp: this.placeLambda(
                     place,
                     kind,
-                    `${read} if (${keep}) return ${this.convert(keptOpt ? `(*${old})` : old, keptOpt ? keptOpt.value : place.held, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
+                    `${read} if (${keep}) return ${this.convert(keptCpp, keptHeld, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
                     value.awaitNode,
                 ),
                 held: kind,
@@ -11327,18 +11362,19 @@ class ProgramEmitter {
         place: SpelledPlace,
         node: ts.Node,
     ): Spelled {
-        return structOf(place.held) !== undefined &&
+        const targetHeld = place.writeHeld ?? place.held;
+        return structOf(targetHeld) !== undefined &&
             spelled.held === "value" &&
             spelled.absent !== undefined
             ? {
                   cpp: this.convert(
                       spelled.cpp,
                       "value",
-                      place.held,
+                      targetHeld,
                       node,
                       spelled.absent,
                   ),
-                  held: place.held,
+                  held: targetHeld,
               }
             : spelled;
     }
@@ -11355,7 +11391,7 @@ class ProgramEmitter {
                   this.convert(
                       value.cpp,
                       value.held,
-                      place.held,
+                      place.writeHeld ?? place.held,
                       node,
                       value.absent,
                   ),
@@ -11557,7 +11593,7 @@ class ProgramEmitter {
                 this.convert(
                     `(${old} ${step} 1.0)`,
                     "number",
-                    place.held,
+                    place.writeHeld ?? place.held,
                     node,
                 ),
             ),
@@ -11622,7 +11658,7 @@ class ProgramEmitter {
                 place,
                 kind,
                 `const double ${old} = ${this.numeric({ cpp: place.read, held: place.held }, node)}; const double ${next} = ${old} ${step} 1.0; ${place.write(
-                    this.convert(next, "number", place.held, node),
+                    this.convert(next, "number", place.writeHeld ?? place.held, node),
                 )} return ${this.convert(expression.prefix ? next : old, "number", kind, node)};`,
             ),
             held: kind,
@@ -15734,13 +15770,15 @@ class ProgramEmitter {
         const hold = (value: Spelled, mutable = false): Operand => {
             const name = this.temporary();
             const opt = optionalOf(value.held);
+            const unwrapped = opt ? this.unwrapNativeHeld(value.held) : undefined;
             const mutableNativeOptional =
                 mutable &&
-                opt !== undefined &&
-                (elementsOf(opt.value) !== undefined ||
-                    entriesOf(opt.value) !== undefined ||
-                    membersOf(opt.value) !== undefined ||
-                    typedOf(opt.value) !== undefined);
+                unwrapped !== undefined &&
+                (elementsOf(unwrapped) !== undefined ||
+                    entriesOf(unwrapped) !== undefined ||
+                    membersOf(unwrapped) !== undefined ||
+                    dictionaryOf(unwrapped) !== undefined ||
+                    typedOf(unwrapped) !== undefined);
             statements.push(
                 mutableNativeOptional
                     ? `[[maybe_unused]] auto ${name} = ${value.cpp};`
