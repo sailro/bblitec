@@ -2280,16 +2280,15 @@ export function analyzeNativeAllocations(
             if (!isLayout(held) || !isCandidate(held)) continue;
             for (const source of sources) {
                 const sourceFieldNames = new Set(
-                    holds(source)
-                        .filter(isLayout)
-                        .flatMap((s) => s.fields.map((f) => f.name)),
+                    holds(source).filter(isLayout).flatMap(fieldsOf),
                 );
-                for (const each of held.fields) {
-                    if (!sourceFieldNames.has(each.name)) continue;
-                    const slot = field(held, each.name);
+                const targetFieldNames = new Set(fieldsOf(held));
+                for (const name of sourceFieldNames) {
+                    if (!targetFieldNames.has(name)) continue;
+                    const slot = field(held, name);
                     spreadCopies.set(slot, [
                         ...(spreadCopies.get(slot) ?? []),
-                        { object: source, name: each.name, set: false },
+                        { object: source, name, set: false },
                     ]);
                 }
             }
@@ -2587,28 +2586,34 @@ export function analyzeNativeAllocations(
                                 );
                             else if (member.kind === "spread") {
                                 const branches = spreadBranches(member.value);
-                                for (const branch of branches)
-                                    for (const each of value.layout.fields) {
-                                        const slot = field(
-                                            value.layout,
-                                            each.name,
-                                        );
+                                const explicitFields = new Set(
+                                    value.members
+                                        .filter((other) => other.kind === "field")
+                                        .map(
+                                            (other) =>
+                                                value.layout.fields[other.field]!
+                                                    .name,
+                                        ),
+                                );
+                                for (const branch of branches) {
+                                    const copyNames = new Set([
+                                        ...fieldsOf(value.layout),
+                                        ...holds(branch)
+                                            .filter(isLayout)
+                                            .flatMap(fieldsOf),
+                                    ]);
+                                    for (const name of copyNames) {
+                                        const slot = field(value.layout, name);
                                         spreadCopies.set(slot, [
                                             ...(spreadCopies.get(slot) ?? []),
                                             {
                                                 object: branch,
-                                                name: each.name,
-                                                set: value.members.some(
-                                                    (other) =>
-                                                        other.kind ===
-                                                            "field" &&
-                                                        value.layout.fields[
-                                                            other.field
-                                                        ]!.name === each.name,
-                                                ),
+                                                name,
+                                                set: explicitFields.has(name),
                                             },
                                         ]);
                                     }
+                                }
                             }
                         return;
                     case "array": {

@@ -461,55 +461,61 @@ export function resolveNativeStructFields(
                 for (const copy of slots.flatMap(
                     (slot) => spreadCopies.get(slot) ?? [],
                 )) {
-                    const source = nativeFieldKey(copy.object, copy.name);
-                    const from =
-                        source &&
-                        roots.find(
-                            (candidateRoot) =>
-                                source === `${candidateRoot.id}.${copy.name}`,
-                        );
-                    const fromLayouts = from
-                        ? members(from).filter(isLayout)
-                        : undefined;
-                    if (
-                        !from ||
-                        !fromLayouts ||
-                        !fieldNames(fromLayouts).includes(copy.name)
-                    )
-                        continue;
-                    // A field that every layout of `from` omits and no store,
-                    // spread, or allocation ever writes (`neverSet` in
-                    // `storage.ts`) is skipped by spread emission, so it never
-                    // copies into this slot.
-                    if (
-                        fromLayouts.every(
-                            (layout) =>
-                                !layout.fields.some(
-                                    (f) => f.name === copy.name,
-                                ),
-                        ) &&
-                        slotsOf(from, copy.name).every(
-                            (slot) =>
-                                slot.values.length === 0 &&
-                                (placeStores.get(slot)?.length ?? 0) === 0 &&
-                                (spreadCopies.get(slot)?.length ?? 0) === 0,
-                        )
-                    )
-                        continue;
-                    const given = fieldKinds.get(source);
-                    if (given === undefined) {
-                        deferred = true;
+                    const copyHeld = holds(copy.object);
+                    const fromRoots = new Set<IrLayout>();
+                    let hasDynamicSource = false;
+                    for (const heldAlloc of copyHeld) {
+                        if (isLayout(heldAlloc) && groups.has(heldAlloc)) {
+                            const foundRoot = find(heldAlloc);
+                            if (isLayout(foundRoot)) fromRoots.add(foundRoot);
+                            else hasDynamicSource = true;
+                        } else {
+                            hasDynamicSource = true;
+                        }
+                    }
+                    if (hasDynamicSource) {
+                        kinds.add("dynamic");
                         continue;
                     }
-                    const heldGiven = heldFields.get(given);
-                    kinds.add(
-                        copy.set &&
-                            heldGiven?.kind === "optional" &&
-                            heldGiven.absent === "undefined" &&
-                            lacked(fromLayouts, copy.name)
-                            ? heldKey(heldGiven.value)
-                            : given,
-                    );
+                    for (const from of fromRoots) {
+                        const fromLayouts = members(from).filter(isLayout);
+                        if (!fieldNames(fromLayouts).includes(copy.name))
+                            continue;
+                        // A field that every layout of `from` omits and no store,
+                        // spread, or allocation ever writes (`neverSet` in
+                        // `storage.ts`) is skipped by spread emission, so it never
+                        // copies into this slot.
+                        if (
+                            fromLayouts.every(
+                                (layout) =>
+                                    !layout.fields.some(
+                                        (f) => f.name === copy.name,
+                                    ),
+                            ) &&
+                            slotsOf(from, copy.name).every(
+                                (slot) =>
+                                    slot.values.length === 0 &&
+                                    (placeStores.get(slot)?.length ?? 0) === 0 &&
+                                    (spreadCopies.get(slot)?.length ?? 0) === 0,
+                            )
+                        )
+                            continue;
+                        const source = `${from.id}.${copy.name}`;
+                        const given = fieldKinds.get(source);
+                        if (given === undefined) {
+                            deferred = true;
+                            continue;
+                        }
+                        const heldGiven = heldFields.get(given);
+                        kinds.add(
+                            copy.set &&
+                                heldGiven?.kind === "optional" &&
+                                heldGiven.absent === "undefined" &&
+                                lacked(fromLayouts, copy.name)
+                                ? heldKey(heldGiven.value)
+                                : given,
+                        );
+                    }
                 }
                 // A literal lacking the field reads it undefined.
                 const decidedKinds = withAbsent(

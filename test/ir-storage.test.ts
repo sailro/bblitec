@@ -3094,3 +3094,38 @@ console.log(concat());
         value: { kind: "string" },
     });
 });
+
+test("retains interface-optional fields written only through conditional spread into a native literal struct (D9 Pass 3 regression)", () => {
+    const source = `
+interface RoofOpts {
+    base: number;
+    openFrac?: number;
+    discardBuried?: boolean;
+    neverWritten?: unknown;
+}
+function makeOpts(flag: boolean, frac: number): number {
+    const opts: RoofOpts = {
+        base: 1,
+        ...(flag ? { openFrac: frac } : { discardBuried: true }),
+    };
+    return opts.base + (opts.openFrac ?? 0) + (opts.discardBuried ? 1 : 0);
+}
+console.log(makeOpts(true, 0.5), makeOpts(false, 0.5));
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("spread-optional-field-neverset-d9.ts"),
+    });
+    assert.match(emitted.cpp, /f\d+_openFrac/);
+    assert.match(emitted.cpp, /f\d+_discardBuried/);
+    assert.doesNotMatch(emitted.cpp, /f\d+_neverWritten/);
+    // Ensure every member assignment targets a declared struct field (no elided write).
+    const structDefs = [
+        ...emitted.cpp.matchAll(/^struct native_\d+ \{[\s\S]*?^\};/gm),
+    ].map((m) => m[0]);
+    assert.ok(
+        structDefs.some(
+            (s) => s.includes("openFrac") && s.includes("discardBuried"),
+        ),
+        "expected target struct to declare both spread-populated optional fields",
+    );
+});
