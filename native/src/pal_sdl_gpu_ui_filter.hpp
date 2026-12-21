@@ -259,7 +259,8 @@ inline void render_ui_composite_sdl_gpu(
     SDL_GPUDevice* device, SDL_GPUCommandBuffer* command, SDL_GPUTexture* root,
     SDL_GPUTextureFormat format, SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices,
     SDL_GPUSampler* sampler, std::span<SDL_GPUGraphicsPipeline* const> composite_pipelines,
-    UiFilterSdlResources& resources, const UiRenderFrame& frame, std::size_t index) {
+    UiFilterSdlResources& resources, const UiRenderFrame& frame, std::size_t index,
+    const SDL_Rect* destination_scissor = nullptr) {
     const auto draw_composite_quad = [&](SDL_GPUTexture* destination,
                                          SDL_GPUTexture* sampled_texture,
                                          const UiLayerComposite& composite) {
@@ -277,6 +278,8 @@ inline void render_ui_composite_sdl_gpu(
             sdl_ui_viewport(static_cast<std::uint32_t>(destination_rect.width),
                             static_cast<std::uint32_t>(destination_rect.height));
         SDL_SetGPUViewport(pass, &viewport);
+        if (destination_scissor)
+            SDL_SetGPUScissor(pass, destination_scissor);
         const auto projection =
             ui_ortho_projection(static_cast<std::uint32_t>(destination_rect.width),
                                 static_cast<std::uint32_t>(destination_rect.height));

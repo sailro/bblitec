@@ -1831,14 +1831,33 @@ bool UiRmlRuntime::sync_inline_updates() {
         return fail("style-rules-dirty");
     }
     const std::size_t old_projected_size = projected_elements.size();
+    std::vector<std::uint32_t> struct_parents;
+    std::vector<std::uint32_t> detached_candidates;
+    const auto add_struct_parent = [&](std::uint32_t p_idx) {
+        if (std::find(struct_parents.begin(), struct_parents.end(), p_idx) == struct_parents.end())
+            struct_parents.push_back(p_idx);
+    };
+    const bool can_do_structural =
+        projected_revision != ~std::uint64_t{0} && !reachable_scratch.empty();
+    bool has_structural = false;
+    bool has_new_attached = false;
     for (std::size_t idx = old_projected_size; idx < engine.ui_elements.size(); ++idx) {
         const auto& record = engine.ui_elements[idx];
-        if (record.attached_to_root ||
-            (record.parent.value != invalid_handle && record.parent.value < old_projected_size) ||
-            record.markup_owner.value != invalid_handle ||
+        if (record.attached_to_root || record.markup_owner.value != invalid_handle ||
             record.markup_node_id != invalid_handle || record.tag == "style" ||
             ui_svg_shape(record))
             return fail("new-attached-or-special", &record, static_cast<std::uint32_t>(idx));
+        if (record.retired)
+            continue;
+        if (record.parent.value != invalid_handle && record.parent.value < old_projected_size) {
+            const std::uint32_t p_idx = record.parent.value;
+            if (!can_do_structural || p_idx >= reachable_scratch.size() ||
+                !reachable_scratch[p_idx] || !projected_elements[p_idx].element)
+                return fail("new-attached-or-special", &record, static_cast<std::uint32_t>(idx));
+            has_new_attached = true;
+            has_structural = true;
+            add_struct_parent(p_idx);
+        }
     }
     const bool sparse =
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
@@ -1866,6 +1885,14 @@ bool UiRmlRuntime::sync_inline_updates() {
         if (std::find(dirty_indices.begin(), dirty_indices.end(), index) == dirty_indices.end())
             dirty_indices.push_back(index);
     };
+    const auto is_eligible_struct_parent = [](const UiElementRecord& rec,
+                                              const ProjectedUiElement& proj) -> bool {
+        return !rec.retired && proj.element != nullptr && proj.parent == rec.parent &&
+               rec.tag != "style" && rec.tag != "select" && rec.tag != "option" &&
+               rec.tag != "textarea" && rec.tag != "input" && rec.tag != "fieldset" &&
+               rec.tag != "canvas" && rec.tag != "svg" && !rec.svg_namespace &&
+               rec.markup_children.empty() && rec.inner_rml.empty() && proj.inner_rml.empty();
+    };
     const auto check_index = [&](std::uint32_t index) -> bool {
         if (index >= old_projected_size)
             return true;
@@ -1886,8 +1913,13 @@ bool UiRmlRuntime::sync_inline_updates() {
             return true;
         }
         if (record.retired) {
-            if (projected.element != nullptr)
-                return fail("retired-element", &record, index);
+            if (projected.element != nullptr) {
+                if (!can_do_structural)
+                    return fail("retired-element", &record, index);
+                has_structural = true;
+                detached_candidates.push_back(index);
+                return true;
+            }
             if (ui_svg_shape(record) &&
                 (svg_root_of(handle) || projected.parent.value != invalid_handle))
                 return fail("retired-svg-shape", &record, index);
@@ -1917,10 +1949,22 @@ bool UiRmlRuntime::sync_inline_updates() {
             }
             return true;
         }
-        if (record.tag == "style" || projected.parent != record.parent ||
-            projected.child_order != record.children ||
+        if (record.tag == "style" ||
             projected.markup_content_overridden != record.markup_content_overridden) {
             return fail("structure", &record, index);
+        }
+        if (projected.parent != record.parent) {
+            if (!can_do_structural || record.parent.value != invalid_handle)
+                return fail("structure", &record, index);
+            has_structural = true;
+            detached_candidates.push_back(index);
+            return true;
+        }
+        if (projected.child_order != record.children) {
+            if (!can_do_structural || !is_eligible_struct_parent(record, projected))
+                return fail("structure", &record, index);
+            has_structural = true;
+            add_struct_parent(index);
         }
         const bool inner_rml_changed = projected.inner_rml != record.inner_rml;
         if (inner_rml_changed) {
@@ -1984,8 +2028,11 @@ bool UiRmlRuntime::sync_inline_updates() {
         if (attr_changed || style_changed || text_changed || inner_rml_changed ||
             checked_changed || listeners_changed)
             add_dirty_index(index);
-        else if (record.computed_style_requested || record.client_rect_requested)
-            metric_request_indices.push_back(index);
+        else if (record.computed_style_requested || record.client_rect_requested) {
+            if (std::find(metric_request_indices.begin(), metric_request_indices.end(), index) ==
+                metric_request_indices.end())
+                metric_request_indices.push_back(index);
+        }
         return true;
     };
     const bool use_dirty_list = sparse && pending_dirty_indices_valid &&
@@ -1993,6 +2040,13 @@ bool UiRmlRuntime::sync_inline_updates() {
     if (use_dirty_list) {
         if (!for_each_pending_dirty_index(check_index))
             return false;
+        if (has_new_attached) {
+            const std::size_t initial_struct_count = struct_parents.size();
+            for (std::size_t si = 0; si < initial_struct_count; ++si) {
+                if (!check_index(struct_parents[si]))
+                    return false;
+            }
+        }
         if (!dom_input_unchanged) {
             static_cast<void>(for_each_changed_pointer_listener([&](std::uint32_t index) {
                 if (index >= old_projected_size)
@@ -2016,6 +2070,150 @@ bool UiRmlRuntime::sync_inline_updates() {
         }
     }
 
+    struct InlineParentDiff {
+        std::uint32_t parent_index = 0;
+        std::vector<UiElementHandle> removed;
+        std::vector<UiElementHandle> added;
+    };
+    std::vector<InlineParentDiff> parent_diffs;
+    if (has_structural) {
+        if (!can_do_structural || struct_parents.empty() ||
+            (color_popup && !color_popup->closed()))
+            return fail("structure");
+        if (any_private_rule_uses_sibling)
+            return fail("structural-sibling");
+        const auto is_disallowed_structural_node = [](const UiElementRecord& rec) -> bool {
+            if (rec.tag == "style" || rec.tag == "canvas" || rec.tag == "svg" ||
+                rec.svg_namespace || ui_svg_shape(rec) || rec.tag == "select" ||
+                rec.tag == "option" || rec.tag == "fieldset")
+                return true;
+            if (rec.tag == "input") {
+                if (const auto type_it = rec.attributes.find("type");
+                    type_it != rec.attributes.end() &&
+                    (ascii_iequals(type_it->second, "radio") ||
+                     ascii_iequals(type_it->second, "color")))
+                    return true;
+            }
+            return false;
+        };
+        std::unordered_set<std::uint32_t> removed_roots;
+        std::unordered_set<std::uint32_t> added_nodes;
+        const auto validate_removed_subtree = [&](const auto& self, std::uint32_t idx) -> bool {
+            if (idx >= old_projected_size || idx >= engine.ui_elements.size())
+                return false;
+            const auto& rec = engine.ui_elements[idx];
+            const auto& proj = projected_elements[idx];
+            const UiElementHandle h{idx, rec.generation};
+            if (is_disallowed_structural_node(rec) || !rec.markup_children.empty() ||
+                !rec.inner_rml.empty() || !proj.inner_rml.empty())
+                return false;
+            if (h == projected_focused || h == engine.ui_focused_element ||
+                h == suppressed_hidden_focus ||
+                (proj.element && (proj.element == context->GetFocusElement() ||
+                                  proj.element == focus_within_target)))
+                return false;
+            for (const UiElementHandle c : proj.child_order) {
+                if (c.value >= old_projected_size || c.value >= engine.ui_elements.size())
+                    return false;
+                const auto& crec = engine.ui_elements[c.value];
+                if (crec.parent.value != invalid_handle && crec.parent.value != idx)
+                    return false;
+                if (!self(self, c.value))
+                    return false;
+            }
+            return true;
+        };
+        const auto validate_added_subtree = [&](const auto& self, UiElementHandle h,
+                                                UiElementHandle expected_parent) -> bool {
+            if (h.value >= engine.ui_elements.size())
+                return false;
+            if (!added_nodes.insert(h.value).second)
+                return false;
+            const auto& rec = engine.ui_elements[h.value];
+            if (rec.retired || rec.parent != expected_parent || rec.attached_to_root ||
+                rec.markup_owner.value != invalid_handle ||
+                rec.markup_node_id != invalid_handle || !rec.markup_children.empty() ||
+                !rec.inner_rml.empty() || is_disallowed_structural_node(rec))
+                return false;
+            if (h.value < reachable_scratch.size() && reachable_scratch[h.value])
+                return false;
+            if (h.value < old_projected_size && projected_elements[h.value].element != nullptr)
+                return false;
+            if (h == engine.ui_focused_element)
+                return false;
+            for (const UiElementHandle c : rec.children) {
+                if (!self(self, c, h))
+                    return false;
+            }
+            return true;
+        };
+        parent_diffs.reserve(struct_parents.size());
+        for (const std::uint32_t p_idx : struct_parents) {
+            if (p_idx >= old_projected_size || p_idx >= reachable_scratch.size() ||
+                !reachable_scratch[p_idx])
+                return fail("structure");
+            const auto& rec = engine.ui_elements[p_idx];
+            const auto& proj = projected_elements[p_idx];
+            if (!is_eligible_struct_parent(rec, proj))
+                return fail("structure", &rec, p_idx);
+            const UiElementHandle p_handle{p_idx, rec.generation};
+            InlineParentDiff diff;
+            diff.parent_index = p_idx;
+            for (const UiElementHandle old_c : proj.child_order) {
+                if (std::find(rec.children.begin(), rec.children.end(), old_c) ==
+                    rec.children.end()) {
+                    if (old_c.value >= old_projected_size ||
+                        old_c.value >= engine.ui_elements.size() ||
+                        engine.ui_elements[old_c.value].parent.value != invalid_handle ||
+                        !validate_removed_subtree(validate_removed_subtree, old_c.value))
+                        return fail("structure", &rec, p_idx);
+                    diff.removed.push_back(old_c);
+                    removed_roots.insert(old_c.value);
+                }
+            }
+            for (const UiElementHandle new_c : rec.children) {
+                if (std::find(proj.child_order.begin(), proj.child_order.end(), new_c) ==
+                    proj.child_order.end()) {
+                    if (!validate_added_subtree(validate_added_subtree, new_c, p_handle))
+                        return fail("new-attached-or-special",
+                                    new_c.value < engine.ui_elements.size()
+                                        ? &engine.ui_elements[new_c.value]
+                                        : &rec,
+                                    new_c.value);
+                    diff.added.push_back(new_c);
+                }
+            }
+            parent_diffs.push_back(std::move(diff));
+        }
+        // Reject if any structural parent itself lies inside a removed subtree.
+        for (const std::uint32_t p_idx : struct_parents) {
+            std::uint32_t cur = p_idx;
+            for (std::size_t depth = 0; depth < old_projected_size && cur != invalid_handle;
+                 ++depth) {
+                if (removed_roots.contains(cur))
+                    return fail("structure", &engine.ui_elements[p_idx], p_idx);
+                cur = cur < old_projected_size ? projected_elements[cur].parent.value
+                                               : invalid_handle;
+            }
+        }
+        // Verify every detached or retired projected element is covered by a validated removal.
+        for (const std::uint32_t det : detached_candidates) {
+            bool covered = false;
+            std::uint32_t cur = det;
+            for (std::size_t depth = 0; depth < old_projected_size && cur != invalid_handle;
+                 ++depth) {
+                if (removed_roots.contains(cur)) {
+                    covered = true;
+                    break;
+                }
+                cur = cur < old_projected_size ? projected_elements[cur].parent.value
+                                               : invalid_handle;
+            }
+            if (!covered)
+                return fail("structure", &engine.ui_elements[det], det);
+        }
+    }
+
     if (old_projected_size < engine.ui_elements.size())
         ensure_projection_size();
     inline_touched_layout = false;
@@ -2024,17 +2222,56 @@ bool UiRmlRuntime::sync_inline_updates() {
     bool any_pass2_needed = false;
     bool any_selector_attr_changed = false;
     bool any_svg_ancestor_dirty = false;
+    bool pruned_any = false;
     clear_dirty_handles();
     tree_structure_or_selector_changed = false;
     last_sync_dirty_roots.clear();
     last_sync_dirty_self.clear();
     last_sync_dirty_metric_roots.clear();
+
+    if (!parent_diffs.empty()) {
+        grow_geometric(reachable_scratch, engine.ui_elements.size(), std::uint8_t{0});
+        grow_geometric(in_connected_list, engine.ui_elements.size(), std::uint8_t{0});
+        const auto prune_subtree = [&](const auto& self, std::uint32_t idx) -> void {
+            if (idx >= projected_elements.size() || idx >= engine.ui_elements.size())
+                return;
+            auto& rec = engine.ui_elements[idx];
+            auto& proj = projected_elements[idx];
+            clear_detached_measurements(rec, proj);
+            reachable_scratch[idx] = 0;
+            if (proj.element && (sheet_has_text_gradient || inline_has_text_gradient ||
+                                 !gradient_text.empty() || !gradient_text_hosts.empty()))
+                invalidate_gradient_text();
+            const auto old_children = proj.child_order;
+            for (const UiElementHandle child : old_children)
+                self(self, child.value);
+            reset_projected_slot(idx);
+        };
+        for (const InlineParentDiff& diff : parent_diffs) {
+            for (const UiElementHandle old_c : diff.removed) {
+                if (Rml::Element* old_raw = projected_elements[old_c.value].element) {
+                    if (Rml::Element* old_parent = old_raw->GetParentNode()) {
+                        Rml::ElementPtr removed = old_parent->RemoveChild(old_raw);
+                    }
+                    pruned_any = true;
+                }
+                prune_subtree(prune_subtree, old_c.value);
+                connected_indices_dirty = true;
+            }
+        }
+    }
+
     last_sync_dirty_self.reserve(dirty_indices.size() + dirty_svg_roots.size() +
                                  metric_request_indices.size());
     for (const std::uint32_t index : metric_request_indices) {
-        last_sync_dirty_self.push_back(UiElementHandle{index, engine.ui_elements[index].generation});
+        if (index < projected_elements.size() && projected_elements[index].element) {
+            last_sync_dirty_self.push_back(
+                UiElementHandle{index, engine.ui_elements[index].generation});
+        }
     }
     for (const std::uint32_t index : dirty_indices) {
+        if (index >= projected_elements.size() || !projected_elements[index].element)
+            continue;
         const auto& record = engine.ui_elements[index];
         auto& projected = projected_elements[index];
         const UiElementHandle handle{index, record.generation};
@@ -2267,12 +2504,52 @@ bool UiRmlRuntime::sync_inline_updates() {
         }
     }
 
+    if (!parent_diffs.empty()) {
+        const auto mark_added_subtree = [&](const auto& self, UiElementHandle h) -> void {
+            if (h.value >= engine.ui_elements.size())
+                return;
+            reachable_scratch[h.value] = 1;
+            if (!in_connected_list[h.value]) {
+                in_connected_list[h.value] = 1;
+                connected_indices.push_back(h.value);
+            }
+            for (const UiElementHandle child : engine.ui_elements[h.value].children)
+                self(self, child);
+        };
+        for (const InlineParentDiff& diff : parent_diffs) {
+            const std::uint32_t p_idx = diff.parent_index;
+            auto& p_proj = projected_elements[p_idx];
+            const auto& p_rec = engine.ui_elements[p_idx];
+            const UiElementHandle p_handle{p_idx, p_rec.generation};
+            for (const UiElementHandle new_c : diff.added) {
+                mark_added_subtree(mark_added_subtree, new_c);
+                if (sheet_has_text_gradient)
+                    invalidate_gradient_text();
+                append_element(*p_proj.element, new_c);
+            }
+            sync_child_order(*p_proj.element, p_rec.children);
+            mark_child_order_dirty(p_handle, p_proj.child_order, p_rec.children);
+            p_proj.child_order = p_rec.children;
+            mark_intrinsic_ancestors_dirty(p_handle);
+            any_pass2_needed = true;
+            any_selector_attr_changed = true;
+            any_svg_ancestor_dirty = true;
+            inline_touched_layout = true;
+            inline_touched_transform = true;
+            inline_touched_outline = true;
+            if (any_intrinsic_dirty || !diff.added.empty())
+                inline_touched_intrinsic = true;
+        }
+    }
+
     if (any_selector_attr_changed || any_svg_ancestor_dirty) {
         if (svg_elements_list_dirty)
             refresh_svg_elements();
         if (!svg_elements.empty()) {
             grow_geometric(dirty_mark_scratch, engine.ui_elements.size(), std::uint8_t{0});
             for (const std::uint32_t idx : dirty_indices)
+                dirty_mark_scratch[idx] = 1;
+            for (const std::uint32_t idx : struct_parents)
                 dirty_mark_scratch[idx] = 1;
             for (const ProjectedSvgEntry& entry : svg_elements) {
                 if (entry.index == invalid_handle || entry.index >= projected_elements.size() ||
@@ -2295,6 +2572,8 @@ bool UiRmlRuntime::sync_inline_updates() {
                     add_dirty_svg_root(entry.index, false, true);
             }
             for (const std::uint32_t idx : dirty_indices)
+                dirty_mark_scratch[idx] = 0;
+            for (const std::uint32_t idx : struct_parents)
                 dirty_mark_scratch[idx] = 0;
         }
     }
@@ -2345,7 +2624,7 @@ bool UiRmlRuntime::sync_inline_updates() {
     }
 
     last_sync_was_full = false;
-    last_sync_pruned = false;
+    last_sync_pruned = pruned_any;
     record_projected_revisions();
     if (cpu.enabled) {
         cpu.sample.text_path = "inline";

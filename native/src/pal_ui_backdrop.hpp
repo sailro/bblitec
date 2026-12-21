@@ -5,9 +5,21 @@
 #include <array>
 #include <cmath>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace bbl::pal {
+
+template <class Pair, class Blur>
+void sync_ui_backdrop_blur_targets(Pair& pair, const UiBackdrop& backdrop, bool has_blur,
+                                   Blur&& blur) {
+    if (!has_blur || pair.blur_width != backdrop.blur_width ||
+        pair.blur_height != backdrop.blur_height) {
+        blur(backdrop.blur_width, backdrop.blur_height);
+        pair.blur_width = backdrop.blur_width;
+        pair.blur_height = backdrop.blur_height;
+    }
+}
 
 template <class Pair, class Snapshot, class Blur>
 void sync_ui_backdrop_targets(Pair& pair, const UiBackdrop& backdrop, bool has_snapshot,
@@ -18,12 +30,7 @@ void sync_ui_backdrop_targets(Pair& pair, const UiBackdrop& backdrop, bool has_s
         pair.source_width = backdrop.width;
         pair.source_height = backdrop.height;
     }
-    if (!has_blur || pair.blur_width != backdrop.blur_width ||
-        pair.blur_height != backdrop.blur_height) {
-        blur(backdrop.blur_width, backdrop.blur_height);
-        pair.blur_width = backdrop.blur_width;
-        pair.blur_height = backdrop.blur_height;
-    }
+    sync_ui_backdrop_blur_targets(pair, backdrop, has_blur, std::forward<Blur>(blur));
 }
 
 enum class UiBackdropSurface : std::size_t { target, snapshot, first, second };

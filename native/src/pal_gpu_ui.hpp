@@ -204,6 +204,8 @@ struct UiCanvasBackdropSource {
     std::uint64_t canvas_texture_id = 0;
     std::int32_t offset_x = 0;
     std::int32_t offset_y = 0;
+    std::uint32_t source_width = 0;
+    std::uint32_t source_height = 0;
 };
 
 struct UiOverlayPlan {
@@ -528,7 +530,8 @@ std::optional<UiOverlayPlan> ui_overlay_plan(const UiRenderFrame& frame, IsExter
         }
         prior_backdrop_boxes.push_back(box);
         plan.backdrops.push_back(UiCanvasBackdropSource{
-            op.index, frame.draws[*canvas_draw_index].texture_id, quad.offset_x, quad.offset_y});
+            op.index, frame.draws[*canvas_draw_index].texture_id, quad.offset_x, quad.offset_y,
+            quad.extent.width, quad.extent.height});
     }
     return plan;
 }
