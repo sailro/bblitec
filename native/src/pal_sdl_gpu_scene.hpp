@@ -670,8 +670,8 @@ struct GpuBackgroundArm {
 };
 #endif
 
-using SdlVariantPipelineKey =
-    std::tuple<std::size_t, SDL_GPUSampleCount, SDL_GPUTextureFormat, SDL_GPUTextureFormat>;
+using SdlVariantPipelineKey = std::tuple<std::size_t, SDL_GPUSampleCount, SDL_GPUTextureFormat,
+                                         SDL_GPUTextureFormat, SDL_GPUCompareOp>;
 
 struct SdlVariantPipelineKeyHash {
     std::size_t operator()(const SdlVariantPipelineKey& key) const noexcept {
@@ -682,6 +682,7 @@ struct SdlVariantPipelineKeyHash {
         mix(static_cast<std::size_t>(std::get<1>(key)));
         mix(static_cast<std::size_t>(std::get<2>(key)));
         mix(static_cast<std::size_t>(std::get<3>(key)));
+        mix(static_cast<std::size_t>(std::get<4>(key)));
         return h;
     }
 };

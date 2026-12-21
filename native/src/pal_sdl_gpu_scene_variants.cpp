@@ -237,15 +237,19 @@ PinnedStageBlock area_light_emission_slots_block(const GpuState& state) {
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER
+[[maybe_unused]] SDL_GPUCompareOp
+pass_depth_compare_op(bool shadow_pass, const std::optional<ShaderTaskTarget>& target) {
+    return (target && target->prepass_equal)
+               ? SDL_GPU_COMPAREOP_EQUAL
+               : ((target && target->depth_compare)
+                      ? gpu_depth_compare(*target->depth_compare)
+                      : gpu_depth_compare(pal::pass_depth_compare(shadow_pass)));
+}
+
 void apply_pass_depth_state(SDL_GPUGraphicsPipelineCreateInfo& info, const GpuState& state,
                             bool shadow_pass, std::optional<SDL_GPUSampleCount> task_samples,
                             std::optional<ShaderTaskTarget> target) {
-    info.depth_stencil_state.compare_op =
-        (target && target->prepass_equal)
-            ? SDL_GPU_COMPAREOP_EQUAL
-            : ((target && target->depth_compare)
-                   ? gpu_depth_compare(*target->depth_compare)
-                   : gpu_depth_compare(pal::pass_depth_compare(shadow_pass)));
+    info.depth_stencil_state.compare_op = pass_depth_compare_op(shadow_pass, target);
     info.depth_stencil_state.enable_depth_test = true;
     info.multisample_state.sample_count =
         shadow_pass ? task_sample_count(state, pal::pass_depth_samples(true, 1))
@@ -719,9 +723,10 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
     const auto depth_format =
         target ? target->depth
                : (shadow_pass ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT : state.depth_format);
+    const auto compare_op = pass_depth_compare_op(shadow_pass, target);
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
-        color_format, depth_format);
+        color_format, depth_format, compare_op);
     const bool render_thread = !bbl::pal::detail::on_native_worker;
     if (render_thread) {
         if (const auto fast = state.pinned_pipelines_rt.find(key);
@@ -1561,9 +1566,10 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
     const auto depth_format =
         target ? target->depth
                : (shadow_pass ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT : state.depth_format);
+    const auto compare_op = pass_depth_compare_op(shadow_pass, target);
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
-        color_format, depth_format);
+        color_format, depth_format, compare_op);
     const bool render_thread = !bbl::pal::detail::on_native_worker;
     if (render_thread) {
         if (const auto fast = state.node_variant_pipelines_rt.find(key);
@@ -2138,9 +2144,10 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
     const auto depth_format =
         target ? target->depth
                : (shadow_pass ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT : state.depth_format);
+    const auto compare_op = pass_depth_compare_op(shadow_pass, target);
     const auto key = std::make_tuple(
         variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
-        color_format, depth_format);
+        color_format, depth_format, compare_op);
     const bool render_thread = !bbl::pal::detail::on_native_worker;
     if (render_thread) {
         if (const auto fast = state.standard_variant_pipelines_rt.find(key);

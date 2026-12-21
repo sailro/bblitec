@@ -12,6 +12,20 @@ import { stringLiteral } from "./cpp-literals.js";
 import type { EffectManifest } from "./compiler/types.js";
 import { effectStageStems } from "./lowering/effect-lowerer.js";
 import { nativeBlendFactor } from "./lowering/pinned-blend-table.js";
+import { parseWgslModule } from "./shader-ir.js";
+import { fragmentModifiesDepthOrDiscards } from "./shader-wgsl-emitter.js";
+
+/** True when an effect fragment WGSL module may discard pixels (or cannot be proved discard-free). */
+function effectFragmentMayDiscard(fragmentWgsl: string): boolean {
+    if (fragmentWgsl.trim().length === 0) return false;
+    try {
+        return fragmentModifiesDepthOrDiscards(
+            parseWgslModule(fragmentWgsl, "fragment", { helpers: true }),
+        );
+    } catch {
+        return true;
+    }
+}
 
 /** The native view dimension of each `viewDimension` an effect texture declares. */
 const effectViewDimensions = {
@@ -47,12 +61,13 @@ export function pinnedEffectVariantsHeader(
         const blend = effect.blend
             ? `{${effect.blend.map((factor) => `BlendFactor::${nativeBlendFactor(factor)}`).join(", ")}}`
             : "{}";
+        const mayDiscard = effectFragmentMayDiscard(effect.fragment);
         entries.push(
             `    {${stringLiteral(stems.vertexStem)}, ` +
                 `${stringLiteral(stems.fragmentStem)}, ` +
                 `${stringLiteral(effect.name)}, ` +
                 `${first}, ${effect.bindings.length}, ` +
-                `${effect.blend !== undefined}, ${blend}},`,
+                `${effect.blend !== undefined}, ${blend}, ${mayDiscard}},`,
         );
     }
     return cpp.finish(`#pragma once
@@ -116,6 +131,8 @@ struct EffectVariantEntry {
     /** The descriptor's \`blend\` (an add equation of these factors); without one the pass writes its output. */
     bool blend_enabled;
     BlendFactors blend;
+    /** True when the fragment stage may discard pixels (or cannot be proved discard-free). */
+    bool may_discard;
 };
 
 ${cpp.table("EffectVariantEntry", "effect_variants", effects.length, `${entries.join("\n")}`)}

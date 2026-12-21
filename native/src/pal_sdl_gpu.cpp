@@ -934,7 +934,8 @@ namespace {
             return false;
         }
         const DepthCompare compare = info.depth_compare.value_or(fallback_compare);
-        return depth_compare_sign(compare) != 0;
+        const int fallback_sign = depth_compare_sign(fallback_compare);
+        return fallback_sign != 0 && depth_compare_sign(compare) == fallback_sign;
     }
     if (item.material_kind != upstream::RenderMaterialKind::pbr &&
         item.material_kind != upstream::RenderMaterialKind::standard) {
@@ -973,7 +974,7 @@ namespace {
     float max_x = 0.0f, max_y = 0.0f, max_z = 0.0f;
     std::visit(
         [&](const auto& values) {
-            if (count == 0u || count * 16u > values.size())
+            if (count == 0u || count > values.size() / 16u)
                 return;
             for (std::size_t i = 0; i < count; ++i) {
                 const std::size_t base = i * 16u;
@@ -3969,11 +3970,17 @@ public:
                                 [&](const upstream::RenderDrawCommand& draw,
                                     const GpuState::SortedDrawEntry* resolved) {
                                     bool in_prepass = false;
-                                    if (prepass_opaque_mask && !list.commands.empty()) {
-                                        const std::size_t cmd_idx = static_cast<std::size_t>(
-                                            &draw - list.commands.data());
-                                        in_prepass = cmd_idx < prepass_opaque_mask->size() &&
-                                                     (*prepass_opaque_mask)[cmd_idx] != 0u;
+                                    if (prepass_opaque_mask && !draw_lists.opaque.commands.empty()) {
+                                        const upstream::RenderDrawCommand* const base =
+                                            draw_lists.opaque.commands.data();
+                                        const upstream::RenderDrawCommand* const end =
+                                            base + draw_lists.opaque.commands.size();
+                                        if (&draw >= base && &draw < end) {
+                                            const std::size_t cmd_idx =
+                                                static_cast<std::size_t>(&draw - base);
+                                            in_prepass = cmd_idx < prepass_opaque_mask->size() &&
+                                                         (*prepass_opaque_mask)[cmd_idx] != 0u;
+                                        }
                                     }
                                     if (prepass_only && !in_prepass)
                                         return;
@@ -5177,9 +5184,11 @@ public:
                                 effect_task_draw(task, effect_output.width, effect_output.height);
                             const std::uint32_t effect_variant =
                                 handle_at(engine.effect_wrappers, task.effect.effect).variant;
+                            const upstream::EffectVariantEntry& effect_entry =
+                                upstream::effect_variants.at(effect_variant);
                             const bool effect_opaque_overwrite =
                                 effect_draw.draws && !effect_draw.scissor.has_value() &&
-                                !upstream::effect_variants.at(effect_variant).blend_enabled;
+                                !effect_entry.blend_enabled && !effect_entry.may_discard;
                             effect_target.load_op =
                                 task.effect.clear
                                     ? SDL_GPU_LOADOP_CLEAR

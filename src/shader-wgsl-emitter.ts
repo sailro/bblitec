@@ -798,7 +798,7 @@ export function fragmentModifiesDepthOrDiscards(
     return (
         fragmentWritesFragDepth(fragment) ||
         statementsHaveDiscard(fragment.entryPoint.statements) ||
-        fragment.helpers.some((helper) =>
+        (fragment.functions ?? []).some((helper) =>
             statementsHaveDiscard(helper.statements),
         )
     );
@@ -829,6 +829,7 @@ export function stripDeadBlendFragment(
         !usesSrcColor(dstAlpha);
     const alphaDead =
         srcAlpha === "zero" &&
+        !usesSrcAlpha(srcColor) &&
         !usesSrcAlpha(dstColor) &&
         !usesSrcAlpha(dstAlpha);
     if (!rgbDead && !alphaDead) return program;
@@ -851,7 +852,7 @@ export function stripDeadBlendFragment(
     );
     if (
         statementsHaveSideEffect(entry.statements, storageBufferNames) ||
-        fragment.helpers.some((helper) =>
+        (fragment.functions ?? []).some((helper) =>
             statementsHaveSideEffect(helper.statements, storageBufferNames),
         )
     )
@@ -864,7 +865,7 @@ export function stripDeadBlendFragment(
         arguments: [zeroLit, zeroLit, zeroLit, zeroLit],
     };
     const entryHasDiscard = statementsHaveDiscard(entry.statements);
-    const helpersHaveDiscard = fragment.helpers.some((helper) =>
+    const helpersHaveDiscard = (fragment.functions ?? []).some((helper) =>
         statementsHaveDiscard(helper.statements),
     );
 
@@ -874,7 +875,7 @@ export function stripDeadBlendFragment(
             fragment: {
                 ...fragment,
                 structs: [],
-                helpers: [],
+                functions: [],
                 entryPoint: {
                     ...entry,
                     parameters: [],
