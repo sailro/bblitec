@@ -242,7 +242,7 @@ struct DawnState {
 void dawn_error(const char* error) { throw std::runtime_error(error); }
 ${uploadCompressed}
 WGPUTexture upload_selected(WGPUDevice device, WGPUQueue queue, const bbl::TextureData& texture_data, std::uint32_t& out_mip_count) {
-${cppSection(upload, "    if (!texture_data.compressed.mips.empty()) {", "    const DecodedImage image")}
+${cppSection(upload, "    if (!texture_data.compressed.mips.empty()) {", "    DecodedImage local_decoded;")}
     throw std::runtime_error("Expected a compressed texture.");
 }
 }
