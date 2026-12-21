@@ -217,11 +217,7 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
     const void* textures_key = mesh.shared_shader_textures
                                    ? static_cast<const void*>(mesh.shared_shader_textures)
                                    : static_cast<const void*>(&mesh.shader_textures);
-    const bool cacheable =
-        state.shader_vertex_slots[shader_variant].storage_textures.empty() &&
-        state.shader_fragment_slots[shader_variant].storage_textures.empty();
-    if (cacheable &&
-        state.pass_uniforms.matches_shader_resources(material_handle, shader_variant, textures_key))
+    if (state.pass_uniforms.matches_shader_resources(material_handle, shader_variant, textures_key))
         return;
     bind_cached_shader_stage_storage(state, pass, engine, material_handle, material, shader_variant,
                                      false, state.shader_vertex_slots[shader_variant],
@@ -233,9 +229,7 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
                                      "shader material fragment stage");
     bind_shader_material_textures(state, pass, scene, engine, material_handle, shader_variant,
                                   mesh);
-    if (cacheable) {
-        state.pass_uniforms.mark_shader_resources(material_handle, shader_variant, textures_key);
-    }
+    state.pass_uniforms.mark_shader_resources(material_handle, shader_variant, textures_key);
 }
 
 void encode_shader_material_draw(GpuState& state, SDL_GPUCommandBuffer* command,
@@ -6570,6 +6564,7 @@ public:
                       << " upush=" << c.uniform_pushes << "/" << c.uniform_skips
                       << " samp=" << c.sampler_binds << "/" << c.sampler_skips
                       << " stor=" << c.storage_binds << "/" << c.storage_skips
+                      << " stex=" << c.storage_texture_binds << "/" << c.storage_texture_skips
                       << " vb=" << c.vb_binds << "/" << c.vb_skips << " ib=" << c.ib_binds << "/"
                       << c.ib_skips << " topo=" << (current_frame().topology_updated ? 1 : 0);
             // No `write_ms`: per-draw uniform writes are Dawn's own

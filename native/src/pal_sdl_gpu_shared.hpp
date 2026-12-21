@@ -353,6 +353,8 @@ struct SdlPassEncodeCounters {
     std::uint32_t sampler_skips = 0;
     std::uint32_t storage_binds = 0;
     std::uint32_t storage_skips = 0;
+    std::uint32_t storage_texture_binds = 0;
+    std::uint32_t storage_texture_skips = 0;
     std::uint32_t vb_binds = 0;
     std::uint32_t vb_skips = 0;
     std::uint32_t ib_binds = 0;
@@ -364,6 +366,7 @@ struct SdlPassEncodeCounters {
 struct SdlPassUniformCache {
     static constexpr std::size_t inline_sampler_cap = 16;
     static constexpr std::size_t inline_storage_cap = 8;
+    static constexpr std::size_t inline_storage_texture_cap = 8;
     struct Stage {
         std::array<std::vector<std::uint8_t>, 4> slots;
         std::array<bool, 4> valid{};
@@ -377,6 +380,10 @@ struct SdlPassUniformCache {
         std::vector<SDL_GPUBuffer*> overflow_storage;
         std::uint32_t storage_count = 0;
         bool storage_valid = false;
+        std::array<SDL_GPUTexture*, inline_storage_texture_cap> inline_storage_textures{};
+        std::vector<SDL_GPUTexture*> overflow_storage_textures;
+        std::uint32_t storage_texture_count = 0;
+        bool storage_textures_valid = false;
     };
     std::array<Stage, 2> stages{};
     std::array<SDL_GPUBufferBinding, 3> vertex_buffers{};
@@ -393,6 +400,7 @@ struct SdlPassUniformCache {
         for (Stage& stage : stages) {
             stage.samplers_valid = false;
             stage.storage_valid = false;
+            stage.storage_textures_valid = false;
         }
         vertex_buffer_count = 0;
         index_buffer = nullptr;
@@ -415,6 +423,7 @@ struct SdlPassUniformCache {
             stage.immutable_ptr.fill(nullptr);
             stage.samplers_valid = false;
             stage.storage_valid = false;
+            stage.storage_textures_valid = false;
         }
         ++pass_serial;
         shader_resources_valid = false;
@@ -532,6 +541,37 @@ struct SdlPassUniformCache {
                                             static_cast<Uint32>(buffers.size()));
     }
 
+    void bind_storage_textures(SDL_GPURenderPass* pass, bool fragment,
+                               std::span<SDL_GPUTexture* const> textures) {
+        if (textures.empty())
+            return;
+        Stage& stage = stages[fragment ? 1u : 0u];
+        if (stage.storage_textures_valid && stage.storage_texture_count == textures.size()) {
+            SDL_GPUTexture* const* cached_ptr = textures.size() <= inline_storage_texture_cap
+                                                    ? stage.inline_storage_textures.data()
+                                                    : stage.overflow_storage_textures.data();
+            if (std::equal(textures.begin(), textures.end(), cached_ptr)) {
+                ++counters.storage_texture_skips;
+                return;
+            }
+        }
+        shader_resources_valid = false;
+        stage.storage_texture_count = static_cast<std::uint32_t>(textures.size());
+        if (textures.size() <= inline_storage_texture_cap) {
+            std::copy(textures.begin(), textures.end(), stage.inline_storage_textures.begin());
+        } else {
+            stage.overflow_storage_textures.assign(textures.begin(), textures.end());
+        }
+        stage.storage_textures_valid = true;
+        ++counters.storage_texture_binds;
+        if (fragment)
+            SDL_BindGPUFragmentStorageTextures(pass, 0, textures.data(),
+                                               static_cast<Uint32>(textures.size()));
+        else
+            SDL_BindGPUVertexStorageTextures(pass, 0, textures.data(),
+                                             static_cast<Uint32>(textures.size()));
+    }
+
     void bind_vertex_buffers(SDL_GPURenderPass* pass,
                              std::span<const SDL_GPUBufferBinding> bindings) {
         if (bindings.size() <= vertex_buffers.size() && vertex_buffer_count == bindings.size() &&
@@ -597,6 +637,10 @@ inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots&
                     .c_str());
         }
         bindings.push_back(texture);
+    }
+    if (pass_cache) {
+        pass_cache->bind_storage_textures(pass, fragment, bindings);
+        return;
     }
     if (fragment) {
         SDL_BindGPUFragmentStorageTextures(pass, 0, bindings.data(),
