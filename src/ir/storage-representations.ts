@@ -103,7 +103,13 @@ export function placeRepresentation(
     // also admits both: an optional reference. Another native value
     // admitting both is an optional of an optional: none undefined, an
     // inner none null.
-    if (native.kind === "struct")
+    if (native.kind === "struct") {
+        if (absent === "both" && native.absent === "none")
+            return {
+                kind: "optional",
+                value: { kind: "optional", value: native, absent: "null" },
+                absent: "undefined",
+            };
         return absent === "both" || native.absent !== absent
             ? {
                   kind: "optional",
@@ -111,6 +117,7 @@ export function placeRepresentation(
                   absent: absent === "both" ? "undefined" : absent,
               }
             : native;
+    }
     return absent === "both"
         ? {
               kind: "optional",
@@ -679,10 +686,16 @@ export function createRepresentationResolver(
                 (absentOf(valueLocal.type) === "none" ||
                     absentOf(valueLocal.type) === "null")) ||
             ("kind" in value &&
-                (((value.kind === "element" || value.kind === "assign") &&
+                (((value.kind === "element" ||
+                    value.kind === "assign" ||
+                    value.kind === "conditional" ||
+                    value.kind === "logical" ||
+                    value.kind === "sequence") &&
                     (absentOf(value.type) === "none" ||
                         absentOf(value.type) === "null") &&
-                    mayBeUnchecked(value)) ||
+                    (absentOf(value.type) === "null"
+                        ? mayBeUndefined(value)
+                        : mayBeUnchecked(value))) ||
                     isUncheckedDictionaryProperty(value)));
         const native = nativeRepresentation(
             storedNode(value),
@@ -725,10 +738,22 @@ export function createRepresentationResolver(
         // (`buf[i]!`) is held unboxed, checked when it is read.
         if (value.kind === "view") {
             const inner = representation(value.value);
-            if (inner.kind !== "dynamic" || !ts.isNonNullExpression(value.node))
-                return inner;
-            const checked = representationOf(checker, value.type, bakedVideos);
-            return unboxed(checked) ? checked : inner;
+            if (ts.isNonNullExpression(value.node)) {
+                if (inner.kind === "optional") {
+                    let present: IrRepresentation = inner;
+                    while (present.kind === "optional") present = present.value;
+                    return present;
+                }
+                if (inner.kind === "dynamic") {
+                    const checked = representationOf(
+                        checker,
+                        value.type,
+                        bakedVideos,
+                    );
+                    return unboxed(checked) ? checked : inner;
+                }
+            }
+            return inner;
         }
         // A frame-graph context's graph is natively the context itself.
         if (
@@ -1302,7 +1327,10 @@ export function createRepresentationResolver(
             case "constant":
                 return value.value === undefined;
             case "view":
-                return mayBeUndefined(value.value);
+                return (
+                    !ts.isNonNullExpression(value.node) &&
+                    mayBeUndefined(value.value)
+                );
             case "element": {
                 let objectRep = representation(value.object);
                 while (objectRep.kind === "optional")

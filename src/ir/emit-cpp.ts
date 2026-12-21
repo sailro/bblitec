@@ -6210,27 +6210,35 @@ class ProgramEmitter {
                 precedence: CPP_PRECEDENCE.unary,
             };
         // A value that may be absent is absent as the one it stands for; a
-        // struct reference that may be undefined is null where it is none.
+        // struct reference that may be absent carries its own inner absent kind.
         const optional = optionalOf(operand.held);
-        // An optional of a struct reference or of an optional: undefined
-        // where none, null where its value is none.
+        const optionalStruct = optional ? structOf(optional.value) : undefined;
+        const innerStructAbsent =
+            optionalStruct !== undefined
+                ? this.nativeStruct(optionalStruct).absent
+                : "none";
+        const innerOpt = optional ? optionalOf(optional.value) : undefined;
         const inner =
             optional &&
-            (structOf(optional.value) !== undefined
-                ? "struct"
-                : optionalOf(optional.value)
-                  ? "optional"
+            (optionalStruct !== undefined && innerStructAbsent !== "none"
+                ? ("struct" as const)
+                : innerOpt
+                  ? ("optional" as const)
                   : undefined);
         if (optional && inner) {
             const value = this.temporary();
             const innerNone =
                 inner === "struct" ? `!*${value}` : `!${value}->has_value()`;
+            const innerAbsent =
+                inner === "struct" ? innerStructAbsent : innerOpt!.absent;
             const test =
                 which === "nullish"
                     ? `!${value}.has_value() || ${innerNone}`
-                    : which === "null"
-                      ? `${value}.has_value() && ${innerNone}`
-                      : `!${value}.has_value()`;
+                    : which === optional.absent
+                      ? `!${value}.has_value()`
+                      : which === innerAbsent
+                        ? `${value}.has_value() && ${innerNone}`
+                        : "false";
             return {
                 cpp: `[&]() { const auto& ${value} = ${operand.cpp}; return ${test}; }()`,
                 held: "boolean",

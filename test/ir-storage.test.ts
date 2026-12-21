@@ -3604,3 +3604,25 @@ console.log(fNullAnd(true), fNullRead(true), calls);
     assert.match(sideEffectEmitted.cpp, /f\d+_maybeNull\(.*\)[\s\S]*std::optional<double>\(\)/);
     assert.match(sideEffectEmitted.cpp, /Cannot read properties of null/);
 });
+
+test("handles non-null tuple array reads and unchecked struct(absent:none) | null locals without optional-tag mismatch", () => {
+    const source = `
+const TINTS: readonly (readonly [number, number])[] = [
+    [1.0, 2.0],
+    [3.0, 4.0],
+];
+function planAsserted(flag: boolean, idx: number): number {
+    const tint = flag ? TINTS[idx]! : null;
+    return tint ? tint[0] + tint[1] : -1;
+}
+function planUnchecked(flag: boolean, idx: number): string {
+    const tint: readonly [number, number] | null = flag ? TINTS[idx] : null;
+    return tint === null ? "null" : tint === undefined ? "undef" : String(tint[0]);
+}
+console.log(planAsserted(true, 0), planAsserted(false, 0), planUnchecked(true, 5), planUnchecked(false, 0));
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("tuple-array-nonnull-and-both.ts"),
+    });
+    assert.ok(emitted.cpp.length > 0);
+});

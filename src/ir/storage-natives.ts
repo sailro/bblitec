@@ -4209,66 +4209,78 @@ export function analyzeNativeAllocations(
                 if (seq[i] === sub[j]) j++;
             return j === sub.length;
         };
+        const spreadableRoots = new Set<Allocation>();
         const canSpreadNativelyIntoDynamic = (each: Allocation): boolean => {
             if (!isCandidate(each)) return false;
             const root = find(each);
             if (escaped.has(root)) return false;
-            if (isLayout(each)) {
-                const groupLayouts = members(root).filter(isLayout);
-                if (
-                    groupLayouts.length === 0 ||
-                    !groupLayouts.every((layout) => layout.kind === "literal")
-                )
-                    return false;
-                const ordered = fieldNames(groupLayouts);
-                if (
-                    !groupLayouts.every((layout) =>
-                        isSubsequence(
-                            layout.fields.map((f) => f.name),
-                            ordered,
-                        ),
+            if (spreadableRoots.has(root)) return true;
+            const compute = (): boolean => {
+                if (isLayout(each)) {
+                    const groupLayouts = members(root).filter(isLayout);
+                    if (
+                        groupLayouts.length === 0 ||
+                        !groupLayouts.every(
+                            (layout) => layout.kind === "literal",
+                        )
                     )
-                )
-                    return false;
-                for (const name of ordered) {
-                    const isLacked = lacked(groupLayouts, name);
-                    for (const layout of groupLayouts) {
-                        const slot = fields.get(`${layout.id}.${name}`);
-                        if (
-                            isLacked &&
-                            slot !== undefined &&
-                            ((!layout.fields.some((f) => f.name === name) &&
-                                ((placeStores.get(slot)?.length ?? 0) > 0 ||
-                                    (spreadCopies.get(slot)?.length ?? 0) >
-                                        0)) ||
-                                ((unsetFields.get(layout)?.has(name) ??
-                                    false) &&
-                                    (placeStores.get(slot)?.length ?? 0) > 0))
-                        )
-                            return false;
-                        if (
-                            slot?.values.some(
-                                (v) => isCandidate(v) && !escaped.has(find(v)),
-                            )
-                        )
-                            return false;
-                    }
-                }
-                return true;
-            }
-            if (isDictionarySite(each)) {
-                const dicts = members(root).filter(isDictionarySite);
-                return (
-                    dicts.length > 0 &&
-                    dicts.every(
-                        (d) =>
-                            !d.element.values.some(
-                                (v) => isCandidate(v) && !escaped.has(find(v)),
+                        return false;
+                    const ordered = fieldNames(groupLayouts);
+                    if (
+                        !groupLayouts.every((layout) =>
+                            isSubsequence(
+                                layout.fields.map((f) => f.name),
+                                ordered,
                             ),
+                        )
                     )
-                );
-            }
-            return false;
+                        return false;
+                    for (const name of ordered) {
+                        const isLacked = lacked(groupLayouts, name);
+                        for (const layout of groupLayouts) {
+                            const slot = fields.get(`${layout.id}.${name}`);
+                            if (
+                                isLacked &&
+                                slot !== undefined &&
+                                ((!layout.fields.some((f) => f.name === name) &&
+                                    ((placeStores.get(slot)?.length ?? 0) > 0 ||
+                                        (spreadCopies.get(slot)?.length ?? 0) >
+                                            0)) ||
+                                    ((unsetFields.get(layout)?.has(name) ??
+                                        false) &&
+                                        (placeStores.get(slot)?.length ?? 0) >
+                                            0))
+                            )
+                                return false;
+                            if (
+                                slot?.values.some(
+                                    (v) =>
+                                        isCandidate(v) && !escaped.has(find(v)),
+                                )
+                            )
+                                return false;
+                        }
+                    }
+                    return true;
+                }
+                if (isDictionarySite(each)) {
+                    const dicts = members(root).filter(isDictionarySite);
+                    return (
+                        dicts.length > 0 &&
+                        dicts.every(
+                            (d) =>
+                                !d.element.values.some(
+                                    (v) =>
+                                        isCandidate(v) && !escaped.has(find(v)),
+                                ),
+                        )
+                    );
+                }
+                return false;
+            };
+            const result = compute();
+            if (result) spreadableRoots.add(root);
+            return result;
         };
         const isSpreadWrapper = (expr: IrExpression): boolean => {
             const raw = unview(expr);

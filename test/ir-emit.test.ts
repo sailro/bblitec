@@ -4495,3 +4495,35 @@ void runAsync();
         settled: true,
     });
 });
+
+test("tuple-array non-null assertions and unchecked struct(absent:none) | null locals match Node", (t) => {
+    const source = `
+const TINTS: readonly (readonly [number, number])[] = [
+    [1.5, 2.5],
+    [3.5, 4.5],
+];
+function planAsserted(flag: boolean, idx: number): string {
+    const tint = flag ? TINTS[idx]! : null;
+    if (tint === null) return "null";
+    if (tint === undefined) return "undef";
+    return String(tint[0] + tint[1]);
+}
+function planUnchecked(flag: boolean, idx: number): string {
+    const tint: readonly [number, number] | null = flag ? TINTS[idx] : null;
+    if (tint === null) return "null";
+    if (tint === undefined) return "undef";
+    return String(tint[0] + tint[1]);
+}
+console.log(
+    planAsserted(true, 0),
+    planAsserted(false, 0),
+    planUnchecked(true, 1),
+    planUnchecked(true, 5),
+    planUnchecked(false, 0),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "tuple-array-nonnull-and-both-parity.ts",
+    });
+    return expectNodeOutput(t, "tuple-array-nonnull-and-both-parity", cpp, source);
+});
