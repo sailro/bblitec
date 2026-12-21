@@ -356,6 +356,13 @@
       "variants": ["vcpkg", "trimmed"]
     },
     {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-lazy-barriers.patch",
+      "purpose": "Per-command-buffer lazy D3D12 resource state tracking with O(dirty) submit restoration, ALL_SUBRESOURCES reconciliation, stencil plane tracking, active-target-safe lazy read transitions, and swapchain exclusion",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
       "library": "sdl3-image",
       "file": "native/vcpkg-overlay-ports/sdl3-image/dependencies.diff",
       "purpose": "vcpkg's dependency discovery for SDL_image codecs",
