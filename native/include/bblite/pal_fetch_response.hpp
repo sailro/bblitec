@@ -580,7 +580,7 @@ struct ByteTransformSide {
 struct HttpBodyState {
     enum class Phase { readable, closed, errored };
     Phase phase = Phase::readable;
-    std::optional<std::vector<std::uint8_t>> whole;
+    std::optional<js::ArrayBuffer> whole;
     std::shared_ptr<HttpTransport> transport;
     std::optional<ByteTransformSide> transform;
     std::shared_ptr<BodyPullSource> pull;
@@ -697,22 +697,44 @@ inline void transform_part(const std::shared_ptr<HttpBodyState>& state,
             std::exception_ptr error;
         };
         auto transformer = std::move(transform.transformer);
-        std::vector<std::uint8_t> input;
-        if (!part.done && part.value.size() > 0)
-            input.assign(part.value.data(), part.value.data() + part.value.size());
+        std::shared_ptr<const void> input_owner;
+        std::vector<std::uint8_t> copied_input;
+        const std::uint8_t* shared_data = nullptr;
+        std::size_t shared_size = 0;
+        if (!part.done && part.value.size() > 0) {
+            const auto source_buffer = part.value.buffer();
+            // Non-pull sources (packaged responses, HTTP transfers, upstream transforms)
+            // never expose `part.value` to JS, so the worker can read the retained
+            // backing storage directly without copying multi-MB payloads.
+            const bool can_share_input =
+                (!transform.source || !transform.source->pull) && source_buffer.retains_storage();
+            if (can_share_input) {
+                input_owner = source_buffer.shared_owner();
+                shared_data = part.value.data();
+                shared_size = part.value.size();
+            } else {
+                copied_input.assign(part.value.data(), part.value.data() + part.value.size());
+            }
+        }
         const bool done = part.done;
         try {
-            start_native_job(
-                [transformer = std::move(transformer), input = std::move(input),
+            // `transform.pulling` strictly serializes chunks within this stream;
+            // settling unordered avoids head-of-line blocking CompletionLane::Default.
+            start_native_job_unordered(
+                [transformer = std::move(transformer), input_owner = std::move(input_owner),
+                 copied_input = std::move(copied_input), shared_data, shared_size,
                  done]() mutable -> TransformJobResult {
                     TransformJobResult result;
                     try {
                         if (done) {
                             transformer->flush(result.output);
                         } else {
-                            transformer->transform(
-                                std::span<const std::uint8_t>(input.data(), input.size()),
-                                result.output);
+                            const std::span<const std::uint8_t> span =
+                                input_owner
+                                    ? std::span<const std::uint8_t>(shared_data, shared_size)
+                                    : std::span<const std::uint8_t>(copied_input.data(),
+                                                                    copied_input.size());
+                            transformer->transform(span, result.output);
                             result.transformer = std::move(transformer);
                         }
                     } catch (...) {
@@ -857,14 +879,23 @@ inline void pump(const std::shared_ptr<HttpBodyState>& state, bool delivery_task
                 pull_transform_source(state, transform);
             return;
         }
+        if (state->whole) {
+            auto buffer = std::move(*state->whole);
+            state->whole.reset();
+            if (buffer.byte_length() == 0) {
+                close(*state);
+                return;
+            }
+            auto read = std::move(state->reads.front());
+            state->reads.pop_front();
+            read.resolve(BodyReadResult{false, js::U8Array(std::move(buffer))});
+            delivery_task = false;
+            continue;
+        }
         std::vector<std::uint8_t> chunk;
         std::string failure;
         auto poll = HttpExchange::Poll::done;
-        if (state->whole) {
-            chunk = std::move(*state->whole);
-            state->whole.reset();
-            poll = chunk.empty() ? HttpExchange::Poll::done : HttpExchange::Poll::chunk;
-        } else if (state->transport && state->transport->exchange) {
+        if (state->transport && state->transport->exchange) {
             poll = state->transport->exchange->poll(chunk, failure, delivery_task);
         }
         if (poll == HttpExchange::Poll::chunk) {
@@ -1138,11 +1169,15 @@ make_pull_stream(js::Callback<js::Promise<js::PromiseVoid>(BodyStreamController)
     return BodyStream(std::move(state));
 }
 
-/** A ReadableStream over bytes already in memory (`blob.stream()`): one chunk, then its end. */
-[[nodiscard]] inline BodyStream whole_body_stream(std::vector<std::uint8_t> bytes) {
+/** A ReadableStream over bytes already in memory (`blob.stream()`, packaged files): one chunk, then its end. */
+[[nodiscard]] inline BodyStream whole_body_stream(js::ArrayBuffer bytes) {
     auto state = js::make_gc_shared<HttpBodyState>();
     state->whole = std::move(bytes);
     return BodyStream(std::move(state));
+}
+
+[[nodiscard]] inline BodyStream whole_body_stream(std::vector<std::uint8_t> bytes) {
+    return whole_body_stream(js::ArrayBuffer(std::move(bytes)));
 }
 
 /** Buffered reads (text, json, arrayBuffer) of a fetched response keep their native bound. */
@@ -1176,12 +1211,19 @@ using HttpResponse = js::Ref<HttpResponseData>;
 
 /** A response over its whole body, already read (a packaged file). */
 [[nodiscard]] inline HttpResponse make_buffered_response(double status, std::string url,
-                                                         std::vector<std::uint8_t> body,
+                                                         js::ArrayBuffer body,
                                                          HttpHeaders headers = {}) {
     return js::make_ref<HttpResponseData>(HttpResponseData{
         status, std::move(url),
         headers ? std::move(headers) : HttpHeaders(std::make_shared<HttpHeaderList>()),
         whole_body_stream(std::move(body)), false, std::string()});
+}
+
+[[nodiscard]] inline HttpResponse make_buffered_response(double status, std::string url,
+                                                         std::vector<std::uint8_t> body,
+                                                         HttpHeaders headers = {}) {
+    return make_buffered_response(status, std::move(url), js::ArrayBuffer(std::move(body)),
+                                  std::move(headers));
 }
 
 /** `new Response(body, init)`'s `{ status, statusText, headers }`. */
@@ -1265,14 +1307,73 @@ inline js::Promise<std::vector<std::uint8_t>> consume_http_body(HttpResponse res
     co_return bytes;
 }
 
+/** "Consume body" into an ArrayBuffer, avoiding copies for single-chunk owned streams. */
+inline js::Promise<js::ArrayBuffer> consume_http_body_buffer(HttpResponse response) {
+    if (!response->body)
+        co_return js::ArrayBuffer();
+    const auto& stream = *response->body;
+    if (stream.shared_state()->disturbed || stream.locked())
+        throw js::NamedError("TypeError", "Response body has already been consumed.");
+    const bool may_alias_js = static_cast<bool>(stream.shared_state()->pull);
+    const auto reader = stream.get_reader();
+    const auto maximum =
+        response->constructed ? (std::numeric_limits<std::size_t>::max)() : maximum_buffered_body;
+    std::optional<js::U8Array> first_chunk;
+    std::vector<std::uint8_t> bytes;
+    std::size_t total_size = 0;
+    for (;;) {
+        BodyReadResult part;
+        try {
+            part = co_await reader.read();
+        } catch (const WorkerTerminated&) {
+            throw;
+        } catch (...) {
+            if (!response->constructed)
+                throw;
+            throw js::NamedError("TypeError", "Failed to fetch");
+        }
+        if (part.done)
+            break;
+        const std::size_t chunk_size = part.value.size();
+        if (chunk_size == 0)
+            continue;
+        if (chunk_size > maximum - total_size) {
+            static_cast<void>(reader.cancel());
+            throw js::NamedError(
+                "TypeError", "HTTP response body exceeds " +
+                                 std::to_string(maximum_buffered_body / (1024u * 1024u)) + " MiB.");
+        }
+        if (!may_alias_js && !first_chunk && bytes.empty()) {
+            first_chunk = std::move(part.value);
+            total_size = chunk_size;
+            continue;
+        }
+        if (first_chunk) {
+            bytes.reserve(first_chunk->size() + chunk_size);
+            bytes.insert(bytes.end(), first_chunk->begin(), first_chunk->end());
+            first_chunk.reset();
+        }
+        bytes.insert(bytes.end(), part.value.begin(), part.value.end());
+        total_size += chunk_size;
+    }
+    if (first_chunk) {
+        auto buffer = first_chunk->buffer();
+        if (!may_alias_js && first_chunk->byte_offset() == 0 &&
+            first_chunk->size() == buffer.byte_length()) {
+            co_return buffer;
+        }
+        co_return js::ArrayBuffer(first_chunk->to_vector());
+    }
+    co_return js::ArrayBuffer(std::move(bytes));
+}
+
 inline js::Promise<std::string> http_response_text(const HttpResponse& response) {
     return consume_http_body(response).then(
         [](const std::vector<std::uint8_t>& bytes) { return js::decode_utf8_removing_bom(bytes); });
 }
 
 inline js::Promise<js::ArrayBuffer> http_response_buffer(const HttpResponse& response) {
-    return consume_http_body(response).then(
-        [](const std::vector<std::uint8_t>& bytes) { return js::ArrayBuffer(bytes); });
+    return consume_http_body_buffer(response);
 }
 
 } // namespace bbl::pal

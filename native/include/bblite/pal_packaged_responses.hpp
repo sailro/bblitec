@@ -90,16 +90,19 @@ struct PackagedRange {
 inline js::Promise<HttpResponse> fetch_packaged(std::string url, std::string path,
                                                 std::string range = {}) {
     return run_native_job_unordered<HttpResponse>(
-        [path = std::move(path)] { return read_binary_file(path); },
-        [url = std::move(url), range = std::move(range)](std::vector<std::uint8_t> body) {
-            const auto size = body.size();
+        [path = std::move(path)] { return read_binary_file_owned(path); },
+        [url = std::move(url), range = std::move(range)](OwnedBinaryBytes body) {
+            const auto size = body.size;
             const auto selected = range.empty() ? std::nullopt : packaged_range(range, size);
-            if (!selected)
-                return make_buffered_response(200, url, std::move(body));
+            if (!selected) {
+                return make_buffered_response(
+                    200, url, js::ArrayBuffer(std::move(body.owner), body.data, body.size));
+            }
             auto headers = std::make_shared<HttpHeaderList>();
             if (!selected->span) {
                 headers->entries.emplace_back("content-range", "bytes */" + std::to_string(size));
-                return make_buffered_response(416, url, {}, HttpHeaders(std::move(headers)));
+                return make_buffered_response(416, url, js::ArrayBuffer(),
+                                              HttpHeaders(std::move(headers)));
             }
             const auto [first, last] = *selected->span;
             headers->entries.emplace_back("content-range", "bytes " + std::to_string(first) + "-" +
@@ -107,9 +110,7 @@ inline js::Promise<HttpResponse> fetch_packaged(std::string url, std::string pat
                                                                std::to_string(size));
             headers->entries.emplace_back("content-length", std::to_string(last - first + 1));
             return make_buffered_response(
-                206, url,
-                std::vector<std::uint8_t>(body.begin() + static_cast<std::ptrdiff_t>(first),
-                                          body.begin() + static_cast<std::ptrdiff_t>(last) + 1),
+                206, url, std::vector<std::uint8_t>(body.data + first, body.data + last + 1),
                 HttpHeaders(std::move(headers)));
         });
 }

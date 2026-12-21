@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <variant>
@@ -27,6 +28,7 @@
 #include "pal_win32_text.hpp"
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -64,6 +66,25 @@ public:
 
 private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+class UniqueMappingHandle {
+public:
+    UniqueMappingHandle() = default;
+    explicit UniqueMappingHandle(HANDLE handle) : handle_(handle) {}
+    UniqueMappingHandle(const UniqueMappingHandle&) = delete;
+    UniqueMappingHandle& operator=(const UniqueMappingHandle&) = delete;
+    ~UniqueMappingHandle() {
+        if (handle_ != nullptr) {
+            static_cast<void>(CloseHandle(handle_));
+        }
+    }
+
+    [[nodiscard]] HANDLE get() const { return handle_; }
+    [[nodiscard]] bool valid() const { return handle_ != nullptr; }
+
+private:
+    HANDLE handle_ = nullptr;
 };
 #else
 class UniqueFileDescriptor {
@@ -106,19 +127,67 @@ struct FileReadError {
     std::string message;
 };
 struct RawBinaryBytes {
-    std::unique_ptr<std::uint8_t[]> data;
+    std::shared_ptr<void> owner;
+    std::uint8_t* data = nullptr;
     std::size_t size = 0;
 };
 
 using FileReadResult = std::variant<std::monostate, FileReadError, std::vector<std::uint8_t>>;
 using RawFileReadResult = std::variant<std::monostate, FileReadError, RawBinaryBytes>;
 
+/** Minimum regular-file size that uses copy-on-write memory mapping instead of read(). */
+inline constexpr std::size_t mapped_read_threshold_bytes = 256u * 1024u;
+
 [[nodiscard]] inline std::uint8_t* buffer_data_ptr(std::vector<std::uint8_t>& value) noexcept {
     return value.data();
 }
 [[nodiscard]] inline std::uint8_t* buffer_data_ptr(RawBinaryBytes& value) noexcept {
-    return value.data.get();
+    return value.data;
 }
+
+[[nodiscard]] inline RawBinaryBytes allocate_raw_binary_bytes(std::size_t count) {
+    if (count == 0)
+        return {};
+    auto storage = std::make_unique_for_overwrite<std::uint8_t[]>(count);
+    std::uint8_t* ptr = storage.get();
+    std::shared_ptr<std::uint8_t[]> retained(std::move(storage));
+    return RawBinaryBytes{std::shared_ptr<void>(std::move(retained), ptr), ptr, count};
+}
+
+#if defined(_WIN32)
+[[nodiscard]] inline std::optional<RawBinaryBytes>
+try_map_file_copy_on_write(HANDLE file_handle, std::size_t byte_count) {
+    if (byte_count < mapped_read_threshold_bytes)
+        return std::nullopt;
+    UniqueMappingHandle mapping(
+        CreateFileMappingW(file_handle, nullptr, PAGE_WRITECOPY, 0, 0, nullptr));
+    if (!mapping.valid())
+        return std::nullopt;
+    void* view = MapViewOfFile(mapping.get(), FILE_MAP_COPY, 0, 0, byte_count);
+    if (!view)
+        return std::nullopt;
+    // Closing both mapping and file handles after MapViewOfFile is explicitly
+    // supported by Win32: the mapped view retains the kernel section object
+    // until UnmapViewOfFile runs when the last owner drops.
+    std::shared_ptr<void> owner(view, [](void* mapped) noexcept {
+        static_cast<void>(UnmapViewOfFile(mapped));
+    });
+    return RawBinaryBytes{std::move(owner), static_cast<std::uint8_t*>(view), byte_count};
+}
+#else
+[[nodiscard]] inline std::optional<RawBinaryBytes>
+try_map_file_copy_on_write(int descriptor, std::size_t byte_count) {
+    if (byte_count < mapped_read_threshold_bytes)
+        return std::nullopt;
+    void* view = ::mmap(nullptr, byte_count, PROT_READ | PROT_WRITE, MAP_PRIVATE, descriptor, 0);
+    if (view == MAP_FAILED)
+        return std::nullopt;
+    std::shared_ptr<void> owner(view, [byte_count](void* mapped) noexcept {
+        static_cast<void>(::munmap(mapped, byte_count));
+    });
+    return RawBinaryBytes{std::move(owner), static_cast<std::uint8_t*>(view), byte_count};
+}
+#endif
 
 /** Whole deployed resources and resolved system fonts must fit a 32-bit byte count. */
 inline constexpr std::uintmax_t maximum_resource_file_bytes =
@@ -129,7 +198,7 @@ template <typename Buffer, typename Allocate>
 [[nodiscard]] inline std::variant<std::monostate, FileReadError, Buffer>
 try_read_binary_file_bounded_with(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
                                   std::string_view description, FileLinks links,
-                                  Allocate&& allocate) try {
+                                  Allocate&& allocate, bool verify_eof = true) try {
 #if defined(_WIN32)
     UniqueFileHandle handle(
         CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -165,6 +234,12 @@ try_read_binary_file_bounded_with(const std::filesystem::path& path, std::uintma
         throw std::runtime_error(std::string(description) + " exceeds the native read bound.");
     }
     const auto byte_count = static_cast<std::size_t>(unsigned_size);
+    if constexpr (std::is_same_v<Buffer, RawBinaryBytes>) {
+        if (!verify_eof) {
+            if (auto mapped = try_map_file_copy_on_write(handle.get(), byte_count))
+                return std::move(*mapped);
+        }
+    }
     Buffer value = std::forward<Allocate>(allocate)(byte_count);
     std::uint8_t* target = buffer_data_ptr(value);
     std::size_t offset = 0;
@@ -181,15 +256,17 @@ try_read_binary_file_bounded_with(const std::filesystem::path& path, std::uintma
         }
         offset += received;
     }
-    std::uint8_t trailing = 0;
-    DWORD trailing_size = 0;
-    if (!ReadFile(handle.get(), &trailing, 1, &trailing_size, nullptr) || trailing_size != 0) {
-        const DWORD error = GetLastError();
-        throw std::runtime_error(std::string(description) +
-                                 " changed while it was read or exceeds the native read bound" +
-                                 (error == ERROR_SUCCESS
-                                      ? std::string(".")
-                                      : " (Win32 error " + std::to_string(error) + ")."));
+    if (verify_eof) {
+        std::uint8_t trailing = 0;
+        DWORD trailing_size = 0;
+        if (!ReadFile(handle.get(), &trailing, 1, &trailing_size, nullptr) || trailing_size != 0) {
+            const DWORD error = GetLastError();
+            throw std::runtime_error(std::string(description) +
+                                     " changed while it was read or exceeds the native read bound" +
+                                     (error == ERROR_SUCCESS
+                                          ? std::string(".")
+                                          : " (Win32 error " + std::to_string(error) + ")."));
+        }
     }
     return value;
 #else
@@ -224,6 +301,12 @@ try_read_binary_file_bounded_with(const std::filesystem::path& path, std::uintma
         throw std::runtime_error(std::string(description) + " exceeds the native read bound.");
     }
     const auto byte_count = static_cast<std::size_t>(size);
+    if constexpr (std::is_same_v<Buffer, RawBinaryBytes>) {
+        if (!verify_eof) {
+            if (auto mapped = try_map_file_copy_on_write(descriptor.get(), byte_count))
+                return std::move(*mapped);
+        }
+    }
     Buffer value = std::forward<Allocate>(allocate)(byte_count);
     std::uint8_t* target = buffer_data_ptr(value);
     std::size_t offset = 0;
@@ -240,19 +323,21 @@ try_read_binary_file_bounded_with(const std::filesystem::path& path, std::uintma
         }
         offset += static_cast<std::size_t>(received);
     }
-    std::uint8_t trailing = 0;
-    ssize_t trailing_size = -1;
-    do {
-        trailing_size = ::read(descriptor.get(), &trailing, 1);
-    } while (trailing_size < 0 && errno == EINTR);
-    if (trailing_size != 0) {
-        const int error = errno;
-        throw std::runtime_error(
-            std::string(description) +
-            " changed while it was read or exceeds the native read bound" +
-            (trailing_size < 0
-                 ? ": " + std::error_code(error, std::generic_category()).message() + "."
-                 : "."));
+    if (verify_eof) {
+        std::uint8_t trailing = 0;
+        ssize_t trailing_size = -1;
+        do {
+            trailing_size = ::read(descriptor.get(), &trailing, 1);
+        } while (trailing_size < 0 && errno == EINTR);
+        if (trailing_size != 0) {
+            const int error = errno;
+            throw std::runtime_error(
+                std::string(description) +
+                " changed while it was read or exceeds the native read bound" +
+                (trailing_size < 0
+                     ? ": " + std::error_code(error, std::generic_category()).message() + "."
+                     : "."));
+        }
     }
     return value;
 #endif
@@ -262,21 +347,19 @@ try_read_binary_file_bounded_with(const std::filesystem::path& path, std::uintma
 
 [[nodiscard]] inline FileReadResult
 try_read_binary_file_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
-                             std::string_view description, FileLinks links = FileLinks::reject) {
+                             std::string_view description, FileLinks links = FileLinks::reject,
+                             bool verify_eof = true) {
     return try_read_binary_file_bounded_with<std::vector<std::uint8_t>>(
         path, maximum_bytes, description, links,
-        [](std::size_t count) { return std::vector<std::uint8_t>(count); });
+        [](std::size_t count) { return std::vector<std::uint8_t>(count); }, verify_eof);
 }
 
 [[nodiscard]] inline RawFileReadResult
 try_read_binary_file_raw_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
                                  std::string_view description,
-                                 FileLinks links = FileLinks::reject) {
+                                 FileLinks links = FileLinks::reject, bool verify_eof = true) {
     return try_read_binary_file_bounded_with<RawBinaryBytes>(
-        path, maximum_bytes, description, links, [](std::size_t count) {
-            return RawBinaryBytes{
-                count > 0 ? std::make_unique_for_overwrite<std::uint8_t[]>(count) : nullptr, count};
-        });
+        path, maximum_bytes, description, links, allocate_raw_binary_bytes, verify_eof);
 }
 
 [[nodiscard]] inline std::optional<RawBinaryBytes>
@@ -290,9 +373,10 @@ raw_file_read_value(RawFileReadResult result) {
 
 [[nodiscard]] inline RawBinaryBytes
 read_binary_file_raw_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
-                             std::string_view description, FileLinks links = FileLinks::reject) {
+                             std::string_view description, FileLinks links = FileLinks::reject,
+                             bool verify_eof = true) {
     auto bytes = raw_file_read_value(
-        try_read_binary_file_raw_bounded(path, maximum_bytes, description, links));
+        try_read_binary_file_raw_bounded(path, maximum_bytes, description, links, verify_eof));
     if (!bytes)
         throw std::runtime_error("Unable to open " + std::string(description) +
                                  ": file is absent.");
@@ -310,9 +394,10 @@ file_read_value(FileReadResult result) {
 
 [[nodiscard]] inline std::vector<std::uint8_t>
 read_binary_file_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
-                         std::string_view description, FileLinks links = FileLinks::reject) {
-    auto bytes =
-        file_read_value(try_read_binary_file_bounded(path, maximum_bytes, description, links));
+                         std::string_view description, FileLinks links = FileLinks::reject,
+                         bool verify_eof = true) {
+    auto bytes = file_read_value(
+        try_read_binary_file_bounded(path, maximum_bytes, description, links, verify_eof));
     if (!bytes)
         throw std::runtime_error("Unable to open " + std::string(description) +
                                  ": file is absent.");

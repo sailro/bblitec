@@ -312,17 +312,18 @@ public:
     explicit ArrayBuffer(std::shared_ptr<std::vector<std::uint8_t>> bytes)
         : bytes_(detail::retain_storage(detached_, std::move(bytes))) {}
     ArrayBuffer(std::unique_ptr<std::uint8_t[]> bytes, std::size_t length) {
-        auto owner = std::make_shared<RawBytesOwner>(RawBytesOwner{std::move(bytes), length, false});
-        detached_ = &owner->detached;
-        external_data_ = owner->data.get();
-        external_length_ = length;
-        clear_owner_ = [](void* raw) {
-            static_cast<RawBytesOwner*>(raw)->length = 0;
-        };
-        owner_length_ = [](const void* raw) {
-            return static_cast<const RawBytesOwner*>(raw)->length;
-        };
-        external_owner_ = std::move(owner);
+        std::uint8_t* ptr = bytes.get();
+        std::shared_ptr<std::uint8_t[]> retained(std::move(bytes));
+        init_shared_bytes(std::shared_ptr<void>(std::move(retained), ptr), ptr, length);
+    }
+    /**
+     * An ArrayBuffer backed by a shared external byte owner (e.g., a
+     * copy-on-write memory-mapped file view or heap allocation). `detach()`
+     * keeps `owner` alive until the last view or shared-owner reference drops,
+     * so addresses held by views or zero-copy slices never dangle.
+     */
+    ArrayBuffer(std::shared_ptr<void> owner, std::uint8_t* data, std::size_t length) {
+        init_shared_bytes(std::move(owner), data, length);
     }
     /** A SharedArrayBuffer: bytes no agent but this realm's reaches. */
     [[nodiscard]] static ArrayBuffer shared_bytes(std::vector<std::uint8_t> bytes) {
@@ -395,7 +396,10 @@ public:
         require_attached();
         if (!detachable())
             throw std::logic_error("This ArrayBuffer cannot be detached.");
-        std::vector<std::uint8_t> bytes(data(), data() + byte_length());
+        const std::size_t length = byte_length();
+        std::vector<std::uint8_t> bytes =
+            length > 0 ? std::vector<std::uint8_t>(data(), data() + length)
+                       : std::vector<std::uint8_t>{};
         if (bytes_)
             bytes_->clear();
         else
@@ -414,11 +418,25 @@ public:
     }
 
 private:
-    struct RawBytesOwner {
-        std::unique_ptr<std::uint8_t[]> data;
+    struct SharedBytesOwner {
+        std::shared_ptr<void> owner;
         std::size_t length = 0;
         bool detached = false;
     };
+    void init_shared_bytes(std::shared_ptr<void> owner, std::uint8_t* data, std::size_t length) {
+        auto shared = std::make_shared<SharedBytesOwner>(
+            SharedBytesOwner{std::move(owner), length, false});
+        detached_ = &shared->detached;
+        external_data_ = data;
+        external_length_ = length;
+        clear_owner_ = [](void* raw) {
+            static_cast<SharedBytesOwner*>(raw)->length = 0;
+        };
+        owner_length_ = [](const void* raw) {
+            return static_cast<const SharedBytesOwner*>(raw)->length;
+        };
+        external_owner_ = std::move(shared);
+    }
     template <typename T>
         requires std::is_trivially_copyable_v<T>
     ArrayBuffer(const std::shared_ptr<std::vector<T>>& values, bool* detached)
