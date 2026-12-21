@@ -31,8 +31,11 @@ import type {
 } from "../compiler/types.js";
 import {
     emitNativeWgslProgram,
-    fragmentModifiesDepthOrDiscards,
+    fragmentDiscards,
+    fragmentHasSideEffects,
+    fragmentWritesDepth,
     stripDeadBlendFragment,
+    stripDepthPrepassFragment,
 } from "../shader-wgsl-emitter.js";
 import {
     pinnedShaderDefineText,
@@ -45,6 +48,7 @@ import {
     shaderSystemMatrixTable,
 } from "../shader-ir.js";
 import type {
+    ShaderIrProgram,
     ShaderProgramReflection,
     ShaderSystemMatrix,
 } from "../shader-ir.js";
@@ -100,6 +104,34 @@ import { nativeDepthCompare } from "./pinned-depth-state.js";
 import { recordAt } from "../compiler/record-access.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { finalReturn } from "../compiler/loop-control.js";
+
+/**
+ * True when an opaque `ShaderMaterial` with `discard` (and no `frag_depth`
+ * or side-effect writes) can emit a stripped void-return fragment shader for
+ * the alpha-test depth prepass.
+ */
+function canEmitDepthPrepassFragment(
+    source: CompiledShaderProgram,
+    program: ShaderIrProgram,
+): boolean {
+    return (
+        source.drawReachable !== false &&
+        !source.needAlphaBlending &&
+        source.depthWrite &&
+        source.blend === undefined &&
+        source.blendMode !== "additive" &&
+        (source.topology ?? "triangle-list") === "triangle-list" &&
+        !source.depthOnlyFragment &&
+        (source.depthBias ?? 0) === 0 &&
+        (source.depthBiasSlopeScale ?? 0) === 0 &&
+        fragmentDiscards(program.fragment) &&
+        !fragmentWritesDepth(program.fragment) &&
+        !fragmentHasSideEffects(
+            program.fragment,
+            program.reflection.storageBuffers,
+        )
+    );
+}
 
 /**
  * The pinned fog falloff's own component reads, paired with the scene field
@@ -1117,8 +1149,14 @@ export class RendererLowerer {
                           program.blend,
                       );
             const reflection = lowered?.reflection;
-            const fragmentDepthOrDiscard = lowered
-                ? fragmentModifiesDepthOrDiscards(lowered.fragment)
+            const fragWritesDepth = lowered
+                ? fragmentWritesDepth(lowered.fragment)
+                : false;
+            const fragDiscards = lowered
+                ? fragmentDiscards(lowered.fragment)
+                : false;
+            const hasDepthPrepassFragment = lowered
+                ? canEmitDepthPrepassFragment(program, lowered)
                 : false;
             const samplerDeclarations = shaderSamplerDeclarations(program);
             // Canonical custom-uniform value layout: declaration
@@ -1213,7 +1251,9 @@ export class RendererLowerer {
                 depthBias: program.depthBias,
                 depthBiasSlopeScale: program.depthBiasSlopeScale,
                 depthOnlyFragment: program.depthOnlyFragment,
-                fragmentModifiesDepthOrDiscards: fragmentDepthOrDiscard,
+                fragmentWritesDepth: fragWritesDepth,
+                fragmentDiscards: fragDiscards,
+                hasDepthPrepassFragment,
                 valueCount,
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
@@ -1329,7 +1369,7 @@ ${
         : ""
 }        ${info.thinInstanceColorOption === undefined ? "js::Nullable<double>{}" : `js::Nullable<double>{${info.thinInstanceColorOption ? "1.0" : "0.0"}}`},
         {${info.system.map((bits) => `${bits}u`).join(", ")}},
-        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment}, ${info.fragmentModifiesDepthOrDiscards},
+        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment}, ${info.fragmentWritesDepth}, ${info.fragmentDiscards}, ${info.hasDepthPrepassFragment},
     }`,
         );
         return {
@@ -1739,7 +1779,9 @@ ${
     std::int32_t depth_bias = ${shaderDefaults.depthBias};
     float depth_bias_slope_scale = ${this.context.floatLiteral(shaderDefaults.depthBiasSlopeScale)};
     bool depth_only_fragment = ${shaderDefaults.depthOnlyFragment};
-    bool fragment_modifies_depth_or_discards = false;
+    bool fragment_writes_depth = false;
+    bool fragment_discards = false;
+    bool has_depth_prepass_fragment = false;
 };
 
 constexpr std::uint32_t shader_variant_count() {
@@ -3223,6 +3265,22 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                     ),
                 },
             );
+            if (canEmitDepthPrepassFragment(source, program)) {
+                result.push({
+                    output: `upstream/shaders/${name}.depth-prepass.frag.native.wgsl`,
+                    positionFirst,
+                    data: emitNativeWgslProgram(
+                        {
+                            ...program,
+                            fragment: stripDepthPrepassFragment(
+                                program.fragment,
+                            ),
+                        },
+                        "fragment",
+                        defineText,
+                    ),
+                });
+            }
         }
         return result;
     }

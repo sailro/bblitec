@@ -123,7 +123,7 @@ void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
                                       const MaterialRecord& material, std::uint32_t shader_variant,
                                       bool fragment, const PinnedStageSlots& stage_slots,
                                       const ShaderStageTextureSlots& declared_slots,
-                                      const char* what) {
+                                      const char* what, bool prepass = false) {
     if (stage_slots.storage.empty())
         return;
     if (material_handle.value >= state.shader_storage_cache.size()) {
@@ -138,7 +138,8 @@ void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
             return candidate.storage_serial == state.storage_cache_serial &&
                    candidate.resource_version == resource_version &&
                    candidate.generation == material_handle.generation &&
-                   candidate.variant == shader_variant && candidate.fragment == fragment;
+                   candidate.variant == shader_variant && candidate.fragment == fragment &&
+                   candidate.prepass == prepass;
         });
     if (!hit) {
         entry->variant = invalid_handle;
@@ -152,6 +153,7 @@ void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
         entry->generation = material_handle.generation;
         entry->variant = shader_variant;
         entry->fragment = fragment;
+        entry->prepass = prepass;
     }
     state.pass_uniforms.bind_storage(pass, fragment, entry->buffers);
 }
@@ -161,12 +163,14 @@ void push_cached_shader_stage_block(GpuState& state, SDL_GPUCommandBuffer* comma
                                     const MaterialRecord& material, std::uint32_t shader_variant,
                                     const upstream::ShaderVariantStageBlock& block,
                                     const ShaderPassMatrices& shader_pass_matrices,
-                                    bool fragment_stage) {
+                                    bool fragment_stage, bool depth_prepass_fragment = false) {
     if (!block.present)
         return;
-    const PinnedStageSlots& stage_slots = fragment_stage
-                                              ? state.shader_fragment_slots[shader_variant]
-                                              : state.shader_vertex_slots[shader_variant];
+    const PinnedStageSlots& stage_slots =
+        fragment_stage ? (depth_prepass_fragment
+                              ? state.shader_depth_prepass_fragment_slots[shader_variant]
+                              : state.shader_fragment_slots[shader_variant])
+                       : state.shader_vertex_slots[shader_variant];
     if (stage_slots.uniforms.empty())
         return;
     if (!material.shader_uniforms) {
@@ -213,14 +217,23 @@ void push_cached_shader_stage_block(GpuState& state, SDL_GPUCommandBuffer* comma
 void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, const Scene& scene,
                                     const Engine& engine, MaterialHandle material_handle,
                                     const MaterialRecord& material, std::uint32_t shader_variant,
-                                    const GpuMesh& mesh, bool skip_fragment = false) {
+                                    const GpuMesh& mesh,
+                                    ShaderFragmentBindMode fragment_mode =
+                                        ShaderFragmentBindMode::full) {
     const void* textures_key = mesh.shared_shader_textures
                                    ? static_cast<const void*>(mesh.shared_shader_textures)
                                    : static_cast<const void*>(&mesh.shader_textures);
+    const bool use_prepass_slots = fragment_mode == ShaderFragmentBindMode::depth_prepass;
+    const auto& active_frag_slots = use_prepass_slots
+                                        ? state.shader_depth_prepass_fragment_slots[shader_variant]
+                                        : state.shader_fragment_slots[shader_variant];
+    const auto& active_frag_tex_slots =
+        use_prepass_slots ? state.shader_depth_prepass_fragment_texture_slots[shader_variant]
+                          : state.shader_fragment_texture_slots[shader_variant];
     const bool cacheable =
-        !skip_fragment &&
+        fragment_mode != ShaderFragmentBindMode::skip &&
         state.shader_vertex_slots[shader_variant].storage_textures.empty() &&
-        state.shader_fragment_slots[shader_variant].storage_textures.empty();
+        active_frag_slots.storage_textures.empty();
     if (cacheable &&
         state.pass_uniforms.matches_shader_resources(material_handle, shader_variant, textures_key))
         return;
@@ -228,17 +241,20 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
                                      false, state.shader_vertex_slots[shader_variant],
                                      state.shader_vertex_texture_slots[shader_variant],
                                      "shader material vertex stage");
-    if (!skip_fragment) {
-        bind_cached_shader_stage_storage(state, pass, engine, material_handle, material,
-                                         shader_variant, true,
-                                         state.shader_fragment_slots[shader_variant],
-                                         state.shader_fragment_texture_slots[shader_variant],
-                                         "shader material fragment stage");
+    if (fragment_mode != ShaderFragmentBindMode::skip) {
+        bind_cached_shader_stage_storage(
+            state, pass, engine, material_handle, material, shader_variant, true, active_frag_slots,
+            active_frag_tex_slots,
+            use_prepass_slots ? "shader material depth-prepass fragment stage"
+                              : "shader material fragment stage",
+            use_prepass_slots);
     }
     bind_shader_material_textures(state, pass, scene, engine, material_handle, shader_variant, mesh,
-                                  skip_fragment);
+                                  fragment_mode);
     if (cacheable) {
         state.pass_uniforms.mark_shader_resources(material_handle, shader_variant, textures_key);
+    } else {
+        state.pass_uniforms.invalidate_shader_resources();
     }
 }
 
@@ -247,7 +263,8 @@ void encode_shader_material_draw(GpuState& state, SDL_GPUCommandBuffer* command,
                                  const upstream::RenderItem& draw_item,
                                  const MaterialRecord* material, const GpuMesh& mesh,
                                  const ShaderPassMatrices& pass_matrices, bool& scene_matrix_bound,
-                                 bool skip_fragment = false) {
+                                 ShaderFragmentBindMode fragment_mode =
+                                     ShaderFragmentBindMode::full) {
     if (!material) {
         pal::refuse_invalid_frame_handle("Shader draw has an invalid material.");
     }
@@ -260,13 +277,14 @@ void encode_shader_material_draw(GpuState& state, SDL_GPUCommandBuffer* command,
     push_cached_shader_stage_block(state, command, engine, draw_item.material, *material,
                                    draw_item.shader_variant, shader_info.vertex,
                                    shader_pass_matrices, false);
-    if (!skip_fragment) {
+    if (fragment_mode != ShaderFragmentBindMode::skip) {
         push_cached_shader_stage_block(state, command, engine, draw_item.material, *material,
                                        draw_item.shader_variant, shader_info.fragment,
-                                       shader_pass_matrices, true);
+                                       shader_pass_matrices, true,
+                                       fragment_mode == ShaderFragmentBindMode::depth_prepass);
     }
     bind_shader_material_resources(state, pass, scene, engine, draw_item.material, *material,
-                                   draw_item.shader_variant, mesh, skip_fragment);
+                                   draw_item.shader_variant, mesh, fragment_mode);
     if (shader_info.vertex.present) {
         // A pure scene-matrix vertex block leaves the shared binding valid;
         // custom vertex floats invalidate it for the next draw.
@@ -675,6 +693,14 @@ void ensure_shader_variant_slots(GpuState& state, std::uint32_t variant) {
     state.shader_vertex_texture_slots[variant] = texture_slots(state.shader_vertex_slots[variant]);
     state.shader_fragment_texture_slots[variant] =
         texture_slots(state.shader_fragment_slots[variant]);
+    if (info.has_depth_prepass_fragment) {
+        const std::string prepass_fragment_name =
+            std::string(info.name) + ".depth-prepass.frag";
+        state.shader_depth_prepass_fragment_slots[variant] =
+            read_pinned_stage_slots(prepass_fragment_name);
+        state.shader_depth_prepass_fragment_texture_slots[variant] =
+            texture_slots(state.shader_depth_prepass_fragment_slots[variant]);
+    }
     state.shader_variant_loaded[variant].store(1, std::memory_order_release);
 }
 
@@ -694,6 +720,14 @@ void ensure_shader_variant(GpuState& state, std::uint32_t variant) {
     OwnedSdlShader variant_fragment_shader_owner =
         load_shader(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT,
                     state.shader_fragment_slots[variant]);
+    OwnedSdlShader depth_prepass_fragment_shader_owner;
+    if (info.has_depth_prepass_fragment && state.shader_task_pipelines_enabled) {
+        const std::string prepass_fragment_name =
+            std::string(info.name) + ".depth-prepass.frag";
+        depth_prepass_fragment_shader_owner =
+            load_shader(state.device, prepass_fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                        state.shader_depth_prepass_fragment_slots[variant]);
+    }
     SDL_GPUShader* variant_fragment_shader = variant_fragment_shader_owner.get();
 
     struct BuiltWinding {
@@ -830,7 +864,8 @@ void ensure_shader_variant(GpuState& state, std::uint32_t variant) {
             built_task_pipeline.emplace(std::move(variant_vertex_shader),
                                         std::move(variant_fragment_shader_owner),
                                         shader_pipeline_info, info.depth_only_fragment,
-                                        state.depth_only_fragment_shader.get());
+                                        state.depth_only_fragment_shader.get(),
+                                        std::move(depth_prepass_fragment_shader_owner));
         }
     }
     std::lock_guard lock(*state.shader_variant_mutex);
@@ -891,59 +926,80 @@ namespace {
     return enabled;
 }
 
-[[nodiscard]] bool is_depth_prepass_eligible(const Engine& engine,
-                                             const upstream::RenderDrawCommand& draw,
-                                             DepthCompare fallback_compare) {
+enum class DepthPrepassKind : std::uint8_t {
+    none = 0,
+    solid = 1,
+    alpha_test_shader = 2,
+};
+
+[[nodiscard]] DepthPrepassKind depth_prepass_kind(const Engine& engine,
+                                                  const upstream::RenderDrawCommand& draw,
+                                                  DepthCompare fallback_compare,
+                                                  bool check_draws_now = true) {
     const upstream::RenderItem& item = draw.item;
-    if (!upstream::render_item_draws_now(item, engine) || item.direct || item.transmissive ||
-        item.skybox_mode || item.bucket == upstream::RenderBucket::alpha_blend ||
-        item.bucket == upstream::RenderBucket::alpha_mask ||
+    if ((check_draws_now && !upstream::render_item_draws_now(item, engine)) || item.direct ||
+        item.transmissive || item.skybox_mode ||
+        item.bucket == upstream::RenderBucket::alpha_blend ||
         item.topology != MeshTopology::triangles || item.alpha_to_coverage ||
         pipeline_kind_wants_a2c(draw.pipeline)) {
-        return false;
+        return DepthPrepassKind::none;
     }
 #if BBLITE_MESH_OPACITY
     if (item.mesh.value < engine.meshes.size()) {
         const MeshRecord& mesh_record = handle_at(engine.meshes, item.mesh);
         if (mesh_record.opacity < 1.0 || mesh_record.skip_color_draw) {
-            return false;
+            return DepthPrepassKind::none;
         }
     }
 #endif
     const MaterialRecord* material = handle_find(engine.materials, item.material);
-    if (material && (material->alpha_to_coverage ||
-                     material->alpha_mode == MaterialAlphaMode::mask ||
-                     material->alpha_mode == MaterialAlphaMode::blend ||
-                     (material->has_alpha_cutoff && material->alpha_cutoff > 0.0f))) {
-        return false;
+    if (material &&
+        (material->alpha_to_coverage || material->alpha_mode == MaterialAlphaMode::blend)) {
+        return DepthPrepassKind::none;
     }
     if (item.material_kind == upstream::RenderMaterialKind::shader) {
         const upstream::ShaderVariantInfo& info =
             upstream::shader_variant_info(item.shader_variant);
         if (!info.draw_reachable || !info.depth_write ||
             (material && !material->shader_depth_write) || info.alpha_blending ||
-            info.additive_blending || info.blend.has_value() || info.alpha_testing ||
-            info.depth_only_fragment || info.fragment_modifies_depth_or_discards ||
+            info.additive_blending || info.blend.has_value() || info.depth_only_fragment ||
+            info.fragment_writes_depth ||
             info.topology != upstream::ShaderTopology::triangle_list || info.depth_bias != 0 ||
             info.depth_bias_slope_scale != 0.0f) {
-            return false;
-        }
-        if (material && (material->shader_alpha_testing ||
-                         (material->shader_alpha_cutoff != nullptr &&
-                          material->shader_alpha_cutoff(*material) > 0.0))) {
-            return false;
+            return DepthPrepassKind::none;
         }
         const DepthCompare compare = info.depth_compare.value_or(fallback_compare);
         const int fallback_sign = depth_compare_sign(fallback_compare);
-        return fallback_sign != 0 && depth_compare_sign(compare) == fallback_sign;
+        if (fallback_sign == 0 || depth_compare_sign(compare) != fallback_sign) {
+            return DepthPrepassKind::none;
+        }
+        if (info.fragment_discards) {
+            return info.has_depth_prepass_fragment ? DepthPrepassKind::alpha_test_shader
+                                                   : DepthPrepassKind::none;
+        }
+        if (item.bucket == upstream::RenderBucket::alpha_mask || info.alpha_testing ||
+            (material && (material->alpha_mode == MaterialAlphaMode::mask ||
+                          (material->has_alpha_cutoff && material->alpha_cutoff > 0.0f) ||
+                          material->shader_alpha_testing ||
+                          (material->shader_alpha_cutoff != nullptr &&
+                           material->shader_alpha_cutoff(*material) > 0.0)))) {
+            return DepthPrepassKind::none;
+        }
+        return DepthPrepassKind::solid;
+    }
+    if (item.bucket == upstream::RenderBucket::alpha_mask ||
+        (material && (material->alpha_mode == MaterialAlphaMode::mask ||
+                      (material->has_alpha_cutoff && material->alpha_cutoff > 0.0f)))) {
+        return DepthPrepassKind::none;
     }
     if (item.material_kind != upstream::RenderMaterialKind::pbr &&
         item.material_kind != upstream::RenderMaterialKind::standard) {
-        return false;
+        return DepthPrepassKind::none;
     }
     if (pipeline_kind_traits(draw.pipeline).transparent)
-        return false;
-    return depth_compare_sign(fallback_compare) != 0;
+        return DepthPrepassKind::none;
+    return depth_compare_sign(fallback_compare) != 0 ? DepthPrepassKind::solid
+                                                     : DepthPrepassKind::none;
 }
 
 /** Cached local-space bounding sphere of a mesh's thin-instance pool, refreshed on version change. */
@@ -1743,6 +1799,8 @@ class SdlSceneRun {
         const auto& engine = data_.engine;
         const auto ctx = resolve_prepared_pipeline_context(engine, draw, task);
         std::optional<ShaderTaskTarget> target;
+        std::optional<ShaderTaskTarget> prepass_target;
+        std::optional<ShaderTaskTarget> prepass_equal_target;
         if (task && task->kind == FrameTaskKind::render && !ctx.shadow) {
             const auto& record = handle_at(engine.render_targets, task->render.target);
             const auto& gpu = handle_at(state.render_targets, task->render.target);
@@ -1754,6 +1812,25 @@ class SdlSceneRun {
                                      ? state.depth_format
                                      : depth.depth_format,
                                  target_sample_count(state, record), record.depth_compare};
+            const bool task_clears_depth =
+                !upstream::render_task_loads_depth(false, false, task->render.depth_clear);
+            if (depth_prepass_enabled() && state.depth_only_fragment_shader && record.has_color &&
+                target->depth != SDL_GPU_TEXTUREFORMAT_INVALID && task_clears_depth &&
+                target->samples != SDL_GPU_SAMPLECOUNT_1) {
+                const DepthCompare fallback_compare =
+                    target->depth_compare.value_or(pal::pass_depth_compare(false));
+                const DepthPrepassKind prepass_kind =
+                    depth_prepass_kind(engine, draw, fallback_compare, false);
+                if (prepass_kind != DepthPrepassKind::none) {
+                    prepass_target = *target;
+                    prepass_target->color = SDL_GPU_TEXTUREFORMAT_INVALID;
+                    prepass_target->prepass_equal = false;
+                    prepass_target->use_alpha_test_prepass =
+                        prepass_kind == DepthPrepassKind::alpha_test_shader;
+                    prepass_equal_target = *target;
+                    prepass_equal_target->prepass_equal = true;
+                }
+            }
         }
         [[maybe_unused]] const auto samples =
             target ? std::optional<SDL_GPUSampleCount>{target->samples}
@@ -1768,6 +1845,24 @@ class SdlSceneRun {
                     static_cast<void>(pinned_variant_pipeline(
                         state, variant, kind, geometry, shadow_pass, esm, samples, target, a2c));
                 });
+                if (prepass_target) {
+                    prepare([&state, variant, kind = ctx.kind, geometry = ctx.geometry,
+                             shadow_pass = ctx.shadow_pass, esm = ctx.esm, samples,
+                             prepass_target, a2c = draw.item.alpha_to_coverage] {
+                        static_cast<void>(pinned_variant_pipeline(state, variant, kind, geometry,
+                                                                  shadow_pass, esm, samples,
+                                                                  prepass_target, a2c));
+                    });
+                }
+                if (prepass_equal_target) {
+                    prepare([&state, variant, kind = ctx.kind, geometry = ctx.geometry,
+                             shadow_pass = ctx.shadow_pass, esm = ctx.esm, samples,
+                             prepass_equal_target, a2c = draw.item.alpha_to_coverage] {
+                        static_cast<void>(pinned_variant_pipeline(state, variant, kind, geometry,
+                                                                  shadow_pass, esm, samples,
+                                                                  prepass_equal_target, a2c));
+                    });
+                }
 #endif
             },
             [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant) {
@@ -1778,6 +1873,24 @@ class SdlSceneRun {
                     static_cast<void>(standard_variant_pipeline(
                         state, variant, kind, geometry, shadow_pass, esm, samples, target, a2c));
                 });
+                if (prepass_target) {
+                    prepare([&state, variant, kind = ctx.kind, geometry = ctx.geometry,
+                             shadow_pass = ctx.shadow_pass, esm = ctx.esm, samples,
+                             prepass_target, a2c = draw.item.alpha_to_coverage] {
+                        static_cast<void>(standard_variant_pipeline(state, variant, kind, geometry,
+                                                                    shadow_pass, esm, samples,
+                                                                    prepass_target, a2c));
+                    });
+                }
+                if (prepass_equal_target) {
+                    prepare([&state, variant, kind = ctx.kind, geometry = ctx.geometry,
+                             shadow_pass = ctx.shadow_pass, esm = ctx.esm, samples,
+                             prepass_equal_target, a2c = draw.item.alpha_to_coverage] {
+                        static_cast<void>(standard_variant_pipeline(state, variant, kind, geometry,
+                                                                    shadow_pass, esm, samples,
+                                                                    prepass_equal_target, a2c));
+                    });
+                }
 #endif
             },
             [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant,
@@ -1810,6 +1923,22 @@ class SdlSceneRun {
                                                                kind, shadow_shader_task_target()));
                     }
                 });
+                if (prepass_target) {
+                    prepare([&state, variant, kind = ctx.kind, prepass_target = *prepass_target] {
+                        ensure_shader_variant(state, static_cast<std::uint32_t>(variant));
+                        static_cast<void>(shader_task_pipeline(
+                            state, static_cast<std::uint32_t>(variant), kind, prepass_target));
+                    });
+                }
+                if (prepass_equal_target) {
+                    prepare([&state, variant, kind = ctx.kind,
+                             prepass_equal_target = *prepass_equal_target] {
+                        ensure_shader_variant(state, static_cast<std::uint32_t>(variant));
+                        static_cast<void>(shader_task_pipeline(
+                            state, static_cast<std::uint32_t>(variant), kind,
+                            prepass_equal_target));
+                    });
+                }
             });
     }
 
@@ -2015,8 +2144,10 @@ public:
             const std::uint32_t shader_variant_total = upstream::shader_variant_count();
             state.shader_vertex_slots.resize(shader_variant_total);
             state.shader_fragment_slots.resize(shader_variant_total);
+            state.shader_depth_prepass_fragment_slots.resize(shader_variant_total);
             state.shader_vertex_texture_slots.resize(shader_variant_total);
             state.shader_fragment_texture_slots.resize(shader_variant_total);
+            state.shader_depth_prepass_fragment_texture_slots.resize(shader_variant_total);
             state.shader_variant_loaded =
                 std::make_unique<std::atomic<std::uint8_t>[]>(shader_variant_total);
             for (std::uint32_t i = 0; i < shader_variant_total; ++i)
@@ -3734,15 +3865,24 @@ public:
                             [&](const upstream::RenderDrawCommand& draw,
                                 [[maybe_unused]] const GpuState::SortedDrawEntry* resolved =
                                     nullptr,
-                                bool prepassed_equal = false) {
+                                std::uint8_t prepass_entry = 0u) {
                                 if (!upstream::render_item_draws_now(draw.item, engine))
                                     return;
                                 if (draw.item_index >= draw_meshes.size()) {
                                     return;
                                 }
+                                const bool alpha_test_prepass =
+                                    prepass_only &&
+                                    prepass_entry ==
+                                        static_cast<std::uint8_t>(
+                                            DepthPrepassKind::alpha_test_shader);
                                 std::optional<ShaderTaskTarget> effective_target = shader_target;
-                                if (prepassed_equal && effective_target) {
-                                    effective_target->prepass_equal = true;
+                                if (effective_target) {
+                                    if (!prepass_only && prepass_entry != 0u) {
+                                        effective_target->prepass_equal = true;
+                                    } else if (alpha_test_prepass) {
+                                        effective_target->use_alpha_test_prepass = true;
+                                    }
                                 }
                                 GpuMesh& mesh = draw_meshes[draw.item_index];
                                 const upstream::RenderItem& draw_item = draw.item;
@@ -3935,10 +4075,15 @@ public:
                                 }
                                 if (draw_item.material_kind ==
                                     upstream::RenderMaterialKind::shader) {
+                                    const ShaderFragmentBindMode fragment_mode =
+                                        !prepass_only ? ShaderFragmentBindMode::full
+                                        : alpha_test_prepass
+                                            ? ShaderFragmentBindMode::depth_prepass
+                                            : ShaderFragmentBindMode::skip;
                                     encode_shader_material_draw(
                                         state, command, task_pass, draw_context, engine, draw_item,
                                         material, mesh, draw_pass_matrices, scene_matrix_bound,
-                                        prepass_only);
+                                        fragment_mode);
                                 }
                                 bind_mesh_vertex_buffers(task_pass, mesh, &state.pass_uniforms);
                                 state.pass_uniforms.bind_index_buffer(task_pass, mesh.indices);
@@ -3969,7 +4114,7 @@ public:
                             const auto opaque_draw_one =
                                 [&](const upstream::RenderDrawCommand& draw,
                                     const GpuState::SortedDrawEntry* resolved) {
-                                    bool in_prepass = false;
+                                    std::uint8_t prepass_entry = 0u;
                                     if (prepass_opaque_mask && !draw_lists.opaque.commands.empty()) {
                                         const upstream::RenderDrawCommand* const base =
                                             draw_lists.opaque.commands.data();
@@ -3978,13 +4123,14 @@ public:
                                         if (&draw >= base && &draw < end) {
                                             const std::size_t cmd_idx =
                                                 static_cast<std::size_t>(&draw - base);
-                                            in_prepass = cmd_idx < prepass_opaque_mask->size() &&
-                                                         (*prepass_opaque_mask)[cmd_idx] != 0u;
+                                            if (cmd_idx < prepass_opaque_mask->size()) {
+                                                prepass_entry = (*prepass_opaque_mask)[cmd_idx];
+                                            }
                                         }
                                     }
-                                    if (prepass_only && !in_prepass)
+                                    if (prepass_only && prepass_entry == 0u)
                                         return;
-                                    draw_one(draw, resolved, !prepass_only && in_prepass);
+                                    draw_one(draw, resolved, prepass_entry);
                                 };
                             draw_sorted_opaque_list(state, draw_context, engine, draw_meshes, list,
                                                     depth_only_pass, shadow_generator != nullptr,
@@ -4809,10 +4955,13 @@ public:
                                      idx < pass_draw_lists.opaque.commands.size(); ++idx) {
                                     const upstream::RenderDrawCommand& draw =
                                         pass_draw_lists.opaque.commands[idx];
-                                    if (draw.item_index < graph_meshes.size() &&
-                                        is_depth_prepass_eligible(engine, draw, fallback_compare)) {
-                                        mask[idx] = 1u;
-                                        ++eligible_count;
+                                    if (draw.item_index < graph_meshes.size()) {
+                                        const DepthPrepassKind kind =
+                                            depth_prepass_kind(engine, draw, fallback_compare);
+                                        if (kind != DepthPrepassKind::none) {
+                                            mask[idx] = static_cast<std::uint8_t>(kind);
+                                            ++eligible_count;
+                                        }
                                     }
                                 }
                                 if (eligible_count >= 4u) {

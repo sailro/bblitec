@@ -693,6 +693,14 @@ struct ShaderTaskTarget {
     SDL_GPUSampleCount samples;
     std::optional<DepthCompare> depth_compare{};
     bool prepass_equal = false;
+    bool use_alpha_test_prepass = false;
+};
+
+/** How much of a shader material's fragment-stage resources to bind for one draw. */
+enum class ShaderFragmentBindMode : std::uint8_t {
+    full,
+    skip,
+    depth_prepass,
 };
 
 /** Reflected texture and storage-buffer slots mapped once to their material declarations. */
@@ -706,6 +714,8 @@ struct ShaderStageTextureSlots {
 struct ShaderTaskPipeline {
     OwnedSdlShader vertex;
     OwnedSdlShader fragment;
+    /** Optional stripped void-return fragment shader for alpha-test depth prepass. */
+    OwnedSdlShader depth_prepass_fragment;
     /** Borrowed from the owning GpuState. */
     SDL_GPUShader* empty_depth_fragment = nullptr;
     bool depth_only_fragment = false;
@@ -714,15 +724,17 @@ struct ShaderTaskPipeline {
     std::vector<SDL_GPUVertexBufferDescription> buffers;
     std::vector<SDL_GPUVertexAttribute> attributes;
     std::map<std::tuple<SDL_GPUTextureFormat, SDL_GPUTextureFormat, SDL_GPUSampleCount, bool,
-                        SDL_GPUCompareOp, bool, bool>,
+                        SDL_GPUCompareOp, bool, bool, bool>,
              OwnedSdlPipeline>
         pipelines;
 
     ShaderTaskPipeline() = default;
     ShaderTaskPipeline(OwnedSdlShader vertex_shader, OwnedSdlShader fragment_shader,
                        const SDL_GPUGraphicsPipelineCreateInfo& info, bool keep_depth_fragment,
-                       SDL_GPUShader* shared_depth_fragment)
+                       SDL_GPUShader* shared_depth_fragment,
+                       OwnedSdlShader depth_prepass_fragment_shader = {})
         : vertex(std::move(vertex_shader)), fragment(std::move(fragment_shader)),
+          depth_prepass_fragment(std::move(depth_prepass_fragment_shader)),
           empty_depth_fragment(shared_depth_fragment), depth_only_fragment(keep_depth_fragment),
           base(info), color(*info.target_info.color_target_descriptions) {
         const auto& input = info.vertex_input_state;
@@ -749,13 +761,15 @@ struct ShaderTaskPipeline {
                 ? SDL_GPU_COMPAREOP_EQUAL
                 : (target.depth_compare ? gpu_depth_compare(*target.depth_compare)
                                         : base.depth_stencil_state.compare_op);
-        if (!target.prepass_equal && target.color == color.format && target.depth == base_depth &&
+        if (!target.prepass_equal && !target.use_alpha_test_prepass &&
+            target.color == color.format && target.depth == base_depth &&
             target.samples == base.multisample_state.sample_count &&
             depth_compare == base.depth_stencil_state.compare_op) {
             return coverage ? alpha_to_coverage : ordinary;
         }
         const auto key = std::make_tuple(target.color, target.depth, target.samples, coverage,
-                                         depth_compare, clockwise, target.prepass_equal);
+                                         depth_compare, clockwise, target.prepass_equal,
+                                         target.use_alpha_test_prepass);
         {
             std::unique_lock<std::mutex> lock;
             if (cache_mutex)
@@ -769,8 +783,12 @@ struct ShaderTaskPipeline {
         const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
         info.vertex_shader = vertex.get();
         info.fragment_shader = fragment.get();
-        if (!has_color && !depth_only_fragment)
-            info.fragment_shader = empty_depth_fragment;
+        if (!has_color && !depth_only_fragment) {
+            info.fragment_shader =
+                target.use_alpha_test_prepass && depth_prepass_fragment
+                    ? depth_prepass_fragment.get()
+                    : empty_depth_fragment;
+        }
         info.vertex_input_state.vertex_buffer_descriptions = buffers.data();
         info.vertex_input_state.vertex_attributes = attributes.data();
         info.target_info.color_target_descriptions = has_color ? &attachment : nullptr;
@@ -784,7 +802,7 @@ struct ShaderTaskPipeline {
                                  : (info.depth_stencil_state.enable_depth_write &&
                                     info.target_info.has_depth_stencil_target);
         info.multisample_state.sample_count = target.samples;
-        info.multisample_state.enable_alpha_to_coverage = coverage;
+        info.multisample_state.enable_alpha_to_coverage = has_color && coverage;
         info.rasterizer_state.front_face = gpu_front_face(clockwise);
         OwnedSdlPipeline pipeline{create_sdl_gpu_graphics_pipeline(device, vertex, &info),
                                   {device}};
@@ -1032,9 +1050,11 @@ struct GpuState : SdlGpuDevice {
     // generation derived from it -- is the authority on its registers.
     std::vector<PinnedStageSlots> shader_vertex_slots;
     std::vector<PinnedStageSlots> shader_fragment_slots;
+    std::vector<PinnedStageSlots> shader_depth_prepass_fragment_slots;
     /** Each stage's packed textures as declared sampler slots (npos: undeclared). */
     std::vector<ShaderStageTextureSlots> shader_vertex_texture_slots;
     std::vector<ShaderStageTextureSlots> shader_fragment_texture_slots;
+    std::vector<ShaderStageTextureSlots> shader_depth_prepass_fragment_texture_slots;
     StageTextureBindingScratch shader_texture_binding_scratch;
     using StorageBuffer = VersionedGpuBuffer<SDL_GPUBuffer*>;
     std::vector<StorageBuffer> storage_buffers;
@@ -1396,6 +1416,7 @@ struct GpuState : SdlGpuDevice {
         std::uint32_t generation = 0;
         std::uint32_t variant = invalid_handle;
         bool fragment = false;
+        bool prepass = false;
         std::vector<SDL_GPUBuffer*> buffers;
     };
     using CachedShaderStorageSlot = AssociativeCacheSlot<CachedShaderStorageEntry, 4>;
@@ -1749,7 +1770,9 @@ SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
 void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                                    [[maybe_unused]] const Scene& scene, const Engine& engine,
                                    MaterialHandle material, std::uint32_t variant,
-                                   const GpuMesh& mesh, bool skip_fragment = false);
+                                   const GpuMesh& mesh,
+                                   ShaderFragmentBindMode fragment_mode =
+                                       ShaderFragmentBindMode::full);
 
 // Geometry-task helpers shared by the PBR and Standard variant
 // pipelines; the definitions sit with the transmission helpers below.

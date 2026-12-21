@@ -735,9 +735,9 @@ export async function compileOfflineShaders(
                         const source = join(directory, name);
                         const stem = name.slice(0, -".hlsl".length);
                         const profile = {
-                            compute: "cs_6_6",
-                            vertex: "vs_6_6",
-                            fragment: "ps_6_6",
+                            compute: "cs_6_0",
+                            vertex: "vs_6_0",
+                            fragment: "ps_6_0",
                         }[stageKind(stem)];
                         const entryPoint =
                             stages.get(stem)?.entryPoint ?? "main";

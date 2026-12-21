@@ -771,7 +771,8 @@ function statementsHaveSideEffect(
     return false;
 }
 
-function fragmentWritesFragDepth(fragment: ShaderModule): boolean {
+/** True when the fragment stage writes `@builtin(frag_depth)`. */
+export function fragmentWritesDepth(fragment: ShaderModule): boolean {
     const entry = fragment.entryPoint;
     if (
         entry.returnAttribute?.kind === "builtin" &&
@@ -791,17 +792,119 @@ function fragmentWritesFragDepth(fragment: ShaderModule): boolean {
     );
 }
 
-/** True when the fragment stage can discard pixels or write `@builtin(frag_depth)`. */
-export function fragmentModifiesDepthOrDiscards(
-    fragment: ShaderModule,
-): boolean {
+/** True when the fragment stage can execute a `discard` statement. */
+export function fragmentDiscards(fragment: ShaderModule): boolean {
     return (
-        fragmentWritesFragDepth(fragment) ||
         statementsHaveDiscard(fragment.entryPoint.statements) ||
         (fragment.functions ?? []).some((helper) =>
             statementsHaveDiscard(helper.statements),
         )
     );
+}
+
+/** True when the fragment stage can discard pixels or write `@builtin(frag_depth)`. */
+export function fragmentModifiesDepthOrDiscards(
+    fragment: ShaderModule,
+): boolean {
+    return fragmentWritesDepth(fragment) || fragmentDiscards(fragment);
+}
+
+/** True when the fragment stage writes storage buffers/textures or atomics. */
+export function fragmentHasSideEffects(
+    fragment: ShaderModule,
+    storageBuffers: readonly { name: string; fragment: boolean }[],
+): boolean {
+    const storageBufferNames = new Set(
+        storageBuffers
+            .filter((buffer) => buffer.fragment)
+            .map((buffer) => buffer.name),
+    );
+    return (
+        statementsHaveSideEffect(
+            fragment.entryPoint.statements,
+            storageBufferNames,
+        ) ||
+        (fragment.functions ?? []).some((helper) =>
+            statementsHaveSideEffect(helper.statements, storageBufferNames),
+        )
+    );
+}
+
+/**
+ * Strip a fragment module down to a void-return depth-prepass entry point:
+ * move the original entry body into a non-entry helper and invoke it from
+ * `@fragment fn mainFragment(...)` with no color output. Preserves all
+ * `discard` paths and exact interstage `@location`/`@builtin` input signatures
+ * so Tint + DXC dead-code-eliminate color-only lighting, shadows, and textures.
+ */
+export function stripDepthPrepassFragment(
+    fragment: ShaderModule,
+): ShaderModule {
+    const entry = fragment.entryPoint;
+    const usedFnNames = new Set([
+        ...(fragment.functions ?? []).map((fn) => fn.name),
+        entry.name,
+    ]);
+    let innerName = "bbl_depth_prepass_inner";
+    while (usedFnNames.has(innerName)) innerName += "_";
+
+    const paramNames = new Set(entry.parameters.map((param) => param.name));
+    let unusedName = "_bbl_unused";
+    while (paramNames.has(unusedName)) unusedName += "_";
+
+    const inputStructNames = new Set(
+        entry.parameters
+            .filter((param) => !param.attribute)
+            .map((param) => param.type),
+    );
+    const structs =
+        entry.returnType && !inputStructNames.has(entry.returnType)
+            ? fragment.structs.map((structure) =>
+                  structure.name === entry.returnType
+                      ? {
+                            ...structure,
+                            members: structure.members.map((member) => ({
+                                name: member.name,
+                                type: member.type,
+                            })),
+                        }
+                      : structure,
+              )
+            : fragment.structs;
+
+    const innerFunction: ShaderFunction = {
+        name: innerName,
+        parameters: entry.parameters.map((param) => ({
+            name: param.name,
+            type: param.type,
+        })),
+        ...(entry.returnType ? { returnType: entry.returnType } : {}),
+        statements: entry.statements,
+    };
+
+    const callInner: ShaderExpression = {
+        kind: "call",
+        name: innerName,
+        arguments: entry.parameters.map((param) => ({
+            kind: "path",
+            parts: [param.name],
+        })),
+    };
+    const wrapperStatement: ShaderStatement = entry.returnType
+        ? { kind: "let", name: unusedName, value: callInner }
+        : { kind: "expression", value: callInner };
+
+    return {
+        ...fragment,
+        structs,
+        functions: [...(fragment.functions ?? []), innerFunction],
+        entryPoint: {
+            stage: entry.stage,
+            name: entry.name,
+            parameters: entry.parameters,
+            statements: [wrapperStatement],
+        },
+    };
 }
 
 /**
@@ -841,21 +944,11 @@ export function stripDeadBlendFragment(
         entry.returnType !== "vec4<f32>" ||
         entry.returnAttribute?.kind !== "location" ||
         String(entry.returnAttribute.value) !== "0" ||
-        fragmentWritesFragDepth(fragment)
+        fragmentWritesDepth(fragment)
     )
         return program;
     // Preserve any fragment that writes storage buffers/textures or atomics.
-    const storageBufferNames = new Set(
-        program.reflection.storageBuffers
-            .filter((buffer) => buffer.fragment)
-            .map((buffer) => buffer.name),
-    );
-    if (
-        statementsHaveSideEffect(entry.statements, storageBufferNames) ||
-        (fragment.functions ?? []).some((helper) =>
-            statementsHaveSideEffect(helper.statements, storageBufferNames),
-        )
-    )
+    if (fragmentHasSideEffects(fragment, program.reflection.storageBuffers))
         return program;
 
     const zeroLit: ShaderExpression = { kind: "number", value: "0.0" };
