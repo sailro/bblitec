@@ -23,7 +23,8 @@ PreparedCpuAccessorRef prepare_gltf_cpu_accessor(
     std::unordered_map<std::size_t, std::vector<std::uint8_t>>& buffer_views,
     std::size_t index, std::uint32_t component_type,
     const ts::ArrayBuffer& binary, const upstream::ParsedGlbContainer& container,
-    const std::vector<BufferViewInfo>& views, const std::vector<AccessorInfo>& accessors) {
+    const std::vector<BufferViewInfo>& views, const std::vector<AccessorInfo>& accessors,
+    bool copy_views = true) {
     const auto& accessor = accessors.at(index);
     const auto& view = views.at(accessor.buffer_view);
     if (accessor.type != "SCALAR" || accessor.component_type != component_type ||
@@ -34,25 +35,41 @@ PreparedCpuAccessorRef prepare_gltf_cpu_accessor(
         if (container.bin_offset > binary.byte_length() || container.bin_length > binary.byte_length() - container.bin_offset ||
             view.offset > container.bin_length || view.length > container.bin_length - view.offset)
             throw std::runtime_error("glTF CPU backing buffer exceeds its binary storage.");
-        const auto* start = binary.data() + container.bin_offset + view.offset;
-        buffer_views.emplace(accessor.buffer_view, std::vector<std::uint8_t>(start, start + view.length));
+        if (copy_views) {
+            const auto* start = binary.data() + container.bin_offset + view.offset;
+            buffer_views.emplace(accessor.buffer_view, std::vector<std::uint8_t>(start, start + view.length));
+        } else {
+            buffer_views.emplace(accessor.buffer_view, std::vector<std::uint8_t>{});
+        }
     }
     return PreparedCpuAccessorRef{index, accessor.buffer_view, accessor.offset, accessor.count};
+}
+
+void copy_gltf_cpu_stream_view(
+    std::vector<std::uint8_t>& target,
+    std::size_t buffer_view_index,
+    const ts::ArrayBuffer& binary,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views) {
+    const auto& view = views.at(buffer_view_index);
+    const auto* start = binary.data() + container.bin_offset + view.offset;
+    target.assign(start, start + view.length);
 }
 
 PreparedMeshCpuStreams prepare_gltf_cpu_streams(
     const JsonObject& cpu, std::unordered_map<std::size_t, std::vector<std::uint8_t>>& buffer_views,
     const ts::ArrayBuffer& binary, const upstream::ParsedGlbContainer& container,
-    const std::vector<BufferViewInfo>& views, const std::vector<AccessorInfo>& accessors) {
+    const std::vector<BufferViewInfo>& views, const std::vector<AccessorInfo>& accessors,
+    bool copy_views = true) {
     PreparedMeshCpuStreams result;
 ${floatFields
     .map(
         (field) => `    if (const auto* value = optional(cpu, "${field}"))
-        result.${field} = prepare_gltf_cpu_accessor(buffer_views, unsigned_value(*value), 5126, binary, container, views, accessors);`,
+        result.${field} = prepare_gltf_cpu_accessor(buffer_views, unsigned_value(*value), 5126, binary, container, views, accessors, copy_views);`,
     )
     .join("\n")}
     if (const auto* value = optional(cpu, "indices"))
-        result.indices = prepare_gltf_cpu_accessor(buffer_views, unsigned_value(*value), 5125, binary, container, views, accessors);
+        result.indices = prepare_gltf_cpu_accessor(buffer_views, unsigned_value(*value), 5125, binary, container, views, accessors, copy_views);
     return result;
 }
 

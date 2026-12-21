@@ -1145,6 +1145,43 @@ std::uint32_t read_index(
     return js::to_uint32(read_accessor_component(buffer, container, views, accessor, element, 0, false));
 }
 
+/**
+ * Prevalidate a tightly-packed float32 accessor over count elements so
+ * decode_planned_primitive() and skin/animation readers can read elements
+ * directly without per-component bounds checks or type switches. Returns
+ * nullptr on any non-fast-path or out-of-range case so the caller falls back
+ * to read_component() (which preserves exact error messages and
+ * null-bufferView zero semantics).
+ */
+const std::uint8_t* fast_packed_float_stream(
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const AccessorInfo& accessor,
+    std::size_t expected_components,
+    std::size_t count) {
+    if (count == 0) return nullptr;
+    if (accessor.component_type != 5126 || accessor.normalized) return nullptr;
+    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
+    if (accessor.count < count) return nullptr;
+    if (component_count(accessor.type) != expected_components) return nullptr;
+    if (accessor.buffer_view >= views.size()) return nullptr;
+    const BufferViewInfo& view = views[accessor.buffer_view];
+    const std::size_t packed_stride = expected_components * sizeof(float);
+    if (view.stride != 0 && view.stride != packed_stride) return nullptr;
+    if (accessor.offset > view.length) return nullptr;
+    const std::size_t available = view.length - accessor.offset;
+    if (count > std::numeric_limits<std::size_t>::max() / packed_stride) return nullptr;
+    if (count * packed_stride > available) return nullptr;
+    if (container.bin_offset > buffer.byte_length() ||
+        container.bin_length > buffer.byte_length() - container.bin_offset ||
+        view.offset > container.bin_length ||
+        view.length > container.bin_length - view.offset) {
+        return nullptr;
+    }
+    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
+}
+
 struct GltfAccessorView {
     const ts::ArrayBuffer& buffer;
     const upstream::ParsedGlbContainer& container;
@@ -1156,6 +1193,90 @@ struct GltfAccessorView {
     }
 };
 
+const std::uint8_t* fast_packed_joints_stream(
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const AccessorInfo& accessor,
+    std::size_t expected_component_bytes,
+    std::size_t count) {
+    if (count == 0) return nullptr;
+    const std::uint32_t expected_type = expected_component_bytes == 1 ? 5121u : 5123u;
+    if (accessor.component_type != expected_type || accessor.normalized) return nullptr;
+    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
+    if (accessor.count < count) return nullptr;
+    if (component_count(accessor.type) != 4) return nullptr;
+    if (accessor.buffer_view >= views.size()) return nullptr;
+    const BufferViewInfo& view = views[accessor.buffer_view];
+    const std::size_t packed_stride = 4u * expected_component_bytes;
+    if (view.stride != 0 && view.stride != packed_stride) return nullptr;
+    if (accessor.offset > view.length) return nullptr;
+    const std::size_t available = view.length - accessor.offset;
+    if (count > std::numeric_limits<std::size_t>::max() / packed_stride) return nullptr;
+    if (count * packed_stride > available) return nullptr;
+    if (container.bin_offset > buffer.byte_length() ||
+        container.bin_length > buffer.byte_length() - container.bin_offset ||
+        view.offset > container.bin_length ||
+        view.length > container.bin_length - view.offset) {
+        return nullptr;
+    }
+    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
+}
+
+const std::uint8_t* fast_packed_index_stream(
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const AccessorInfo& accessor,
+    std::size_t expected_component_bytes) {
+    if (accessor.count == 0) return nullptr;
+    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
+    if (component_count(accessor.type) != 1) return nullptr;
+    if (accessor.buffer_view >= views.size()) return nullptr;
+    const BufferViewInfo& view = views[accessor.buffer_view];
+    if (view.stride != 0 && view.stride != expected_component_bytes) return nullptr;
+    if (accessor.offset > view.length) return nullptr;
+    const std::size_t available = view.length - accessor.offset;
+    if (accessor.count > std::numeric_limits<std::size_t>::max() / expected_component_bytes) return nullptr;
+    if (accessor.count * expected_component_bytes > available) return nullptr;
+    if (container.bin_offset > buffer.byte_length() ||
+        container.bin_length > buffer.byte_length() - container.bin_offset ||
+        view.offset > container.bin_length ||
+        view.length > container.bin_length - view.offset) {
+        return nullptr;
+    }
+    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
+}
+
+inline Vec2 read_packed_vec2(const std::uint8_t* base, std::size_t index) noexcept {
+    float v[2];
+    std::memcpy(v, base + index * sizeof(v), sizeof(v));
+    return Vec2{v[0], v[1]};
+}
+
+inline Vec3 read_packed_vec3(const std::uint8_t* base, std::size_t index) noexcept {
+    float v[3];
+    std::memcpy(v, base + index * sizeof(v), sizeof(v));
+    return Vec3{v[0], v[1], v[2]};
+}
+
+inline Vec4 read_packed_vec4(const std::uint8_t* base, std::size_t index) noexcept {
+    float v[4];
+    std::memcpy(v, base + index * sizeof(v), sizeof(v));
+    return Vec4{v[0], v[1], v[2], v[3]};
+}
+
+inline std::array<std::uint16_t, 4> read_packed_joints_u8(const std::uint8_t* base, std::size_t index) noexcept {
+    const std::uint8_t* p = base + index * 4u;
+    return {p[0], p[1], p[2], p[3]};
+}
+
+inline std::array<std::uint16_t, 4> read_packed_joints_u16(const std::uint8_t* base, std::size_t index) noexcept {
+    std::array<std::uint16_t, 4> v{};
+    std::memcpy(v.data(), base + index * sizeof(v), sizeof(v));
+    return v;
+}
+
 std::vector<float> gltf_skin_float32_view(const GltfAccessorView& view, double length) {
     const auto count = gltf_checked_index(length);
     const auto& accessor = view.accessor;
@@ -1166,6 +1287,12 @@ std::vector<float> gltf_skin_float32_view(const GltfAccessorView& view, double l
         throw std::runtime_error("glTF skin requires a contiguous FLOAT MAT4 accessor view.");
     }
     std::vector<float> result(count);
+    if (count == 0) return result;
+    const std::size_t needed_matrices = (count + 15u) / 16u;
+    if (const std::uint8_t* ptr = fast_packed_float_stream(view.buffer, view.container, view.views, accessor, 16, needed_matrices)) {
+        std::memcpy(result.data(), ptr, count * sizeof(float));
+        return result;
+    }
     for (std::size_t index = 0; index < count; ++index) result[index] = static_cast<float>(view[index]);
     return result;
 }
@@ -1221,24 +1348,66 @@ std::size_t variant_material_slot(const JsonObject& document, std::size_t mesh_i
 `
         : ""
 }
+bool gltf_images_allow_zero_copy(
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const JsonArray& images) {
+    const std::size_t buffer_bytes = buffer.byte_length();
+    if (buffer_bytes == 0 || !buffer.shared_owner()) return false;
+    if (container.bin_offset > buffer_bytes || container.bin_length > buffer_bytes - container.bin_offset) {
+        return false;
+    }
+    std::vector<bool> counted_views(views.size(), false);
+    std::size_t total_image_bytes = 0;
+    for (const ts::JsonValue& entry : images) {
+        if (!entry.is_object()) continue;
+        const ts::JsonValue* view_value = optional(entry.as_object(), "bufferView");
+        if (!view_value || !view_value->is_number()) continue;
+        const double raw_index = view_value->as_number();
+        if (!std::isfinite(raw_index) || raw_index < 0.0 || std::floor(raw_index) != raw_index ||
+            raw_index >= static_cast<double>(views.size())) {
+            continue;
+        }
+        const std::size_t view_index = static_cast<std::size_t>(raw_index);
+        if (view_index >= views.size() || counted_views[view_index]) continue;
+        counted_views[view_index] = true;
+        const BufferViewInfo& view = views[view_index];
+        if (view.offset > container.bin_length || view.length > container.bin_length - view.offset) continue;
+        if (view.length > buffer_bytes - total_image_bytes) {
+            total_image_bytes = buffer_bytes;
+            break;
+        }
+        total_image_bytes += view.length;
+    }
+    // Only retain the GLB backing buffer via zero-copy slices when embedded
+    // images represent at least 50% of the GLB (total_image_bytes * 2 >=
+    // buffer_bytes, without overflow); otherwise copy each image compactly so
+    // geometry/animation-heavy GLBs release host RAM when GltfSource tears down.
+    return total_image_bytes >= (buffer_bytes - buffer_bytes / 2u);
+}
+
 TextureData image_data(
     const ts::ArrayBuffer& buffer,
     const upstream::ParsedGlbContainer& container,
     const std::vector<BufferViewInfo>& views,
     const JsonArray& images,
-    std::size_t image_index) {
+    std::size_t image_index,
+    bool allow_zero_copy = false) {
     TextureData result;
     const JsonObject& image =
         images.at(image_index).as_object();
     const BufferViewInfo& view = views.at(
         unsigned_value(required(image, "bufferView")));
-    const std::size_t start =
-        container.bin_offset + view.offset;
-    const std::size_t end = start + view.length;
-    if (end > buffer.byte_length()) {
+    if (container.bin_offset > buffer.byte_length() ||
+        view.offset > buffer.byte_length() - container.bin_offset ||
+        view.length > buffer.byte_length() - container.bin_offset - view.offset) {
         throw std::runtime_error(
             "glTF image exceeds BIN chunk.");
     }
+    const std::size_t start =
+        container.bin_offset + view.offset;
+    const std::uint8_t* slice_ptr = buffer.data() + start;
     const std::string mime_type =
         string_or(image, "mimeType");${
             compressedImages
@@ -1246,10 +1415,17 @@ TextureData image_data(
     // The pin's transcoded blocks and parsed mip list, packaged together.
     // KTX2 invertY is a texture-object property, not an upload flip.
     if (mime_type == "${compressedTextureFormat.mimeType}") {
+        if (allow_zero_copy) {
+            if (auto owner = buffer.shared_owner()) {
+                result.compressed = upstream::read_compressed_texture(
+                    std::move(owner),
+                    std::span<const std::uint8_t>(slice_ptr, view.length));
+                result.uv_invert_y = true;
+                return result;
+            }
+        }
         result.compressed = upstream::read_compressed_texture(
-            std::vector<std::uint8_t>(
-                buffer.bytes().begin() + start,
-                buffer.bytes().begin() + end));
+            std::vector<std::uint8_t>(slice_ptr, slice_ptr + view.length));
         result.uv_invert_y = true;
         return result;
     }`
@@ -1267,9 +1443,13 @@ TextureData image_data(
             "Only embedded PNG, JPEG and WebP glTF images are supported: " +
             mime_type + ".");
     }
-    result.bytes.assign(
-        buffer.bytes().begin() + start,
-        buffer.bytes().begin() + end);
+    if (allow_zero_copy) {
+        if (auto owner = buffer.shared_owner()) {
+            result.bytes = SharedTextureBytes::slice(std::move(owner), slice_ptr, view.length);
+            return result;
+        }
+    }
+    result.bytes.assign(slice_ptr, slice_ptr + view.length);
     return result;
 }
 
@@ -1476,85 +1656,6 @@ const AccessorInfo& gltf_setup_accessor(
 }
 
 /**
- * Prevalidate a tightly-packed float32 accessor over count elements so
- * decode_planned_primitive() can read elements directly without per-component
- * bounds checks or type switches. Returns nullptr on any non-fast-path or
- * out-of-range case so the caller falls back to read_component() (which
- * preserves exact error messages and null-bufferView zero semantics).
- */
-const std::uint8_t* fast_packed_float_stream(
-    const ts::ArrayBuffer& buffer,
-    const upstream::ParsedGlbContainer& container,
-    const std::vector<BufferViewInfo>& views,
-    const AccessorInfo& accessor,
-    std::size_t expected_components,
-    std::size_t count) {
-    if (count == 0) return nullptr;
-    if (accessor.component_type != 5126 || accessor.normalized) return nullptr;
-    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
-    if (accessor.count < count) return nullptr;
-    if (component_count(accessor.type) != expected_components) return nullptr;
-    if (accessor.buffer_view >= views.size()) return nullptr;
-    const BufferViewInfo& view = views[accessor.buffer_view];
-    const std::size_t packed_stride = expected_components * sizeof(float);
-    if (view.stride != 0 && view.stride != packed_stride) return nullptr;
-    if (accessor.offset > view.length) return nullptr;
-    const std::size_t available = view.length - accessor.offset;
-    if (count > std::numeric_limits<std::size_t>::max() / packed_stride) return nullptr;
-    if (count * packed_stride > available) return nullptr;
-    if (container.bin_offset > buffer.byte_length() ||
-        container.bin_length > buffer.byte_length() - container.bin_offset ||
-        view.offset > container.bin_length ||
-        view.length > container.bin_length - view.offset) {
-        return nullptr;
-    }
-    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
-}
-
-const std::uint8_t* fast_packed_index_stream(
-    const ts::ArrayBuffer& buffer,
-    const upstream::ParsedGlbContainer& container,
-    const std::vector<BufferViewInfo>& views,
-    const AccessorInfo& accessor,
-    std::size_t expected_component_bytes) {
-    if (accessor.count == 0) return nullptr;
-    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
-    if (component_count(accessor.type) != 1) return nullptr;
-    if (accessor.buffer_view >= views.size()) return nullptr;
-    const BufferViewInfo& view = views[accessor.buffer_view];
-    if (view.stride != 0 && view.stride != expected_component_bytes) return nullptr;
-    if (accessor.offset > view.length) return nullptr;
-    const std::size_t available = view.length - accessor.offset;
-    if (accessor.count > std::numeric_limits<std::size_t>::max() / expected_component_bytes) return nullptr;
-    if (accessor.count * expected_component_bytes > available) return nullptr;
-    if (container.bin_offset > buffer.byte_length() ||
-        container.bin_length > buffer.byte_length() - container.bin_offset ||
-        view.offset > container.bin_length ||
-        view.length > container.bin_length - view.offset) {
-        return nullptr;
-    }
-    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
-}
-
-inline Vec2 read_packed_vec2(const std::uint8_t* base, std::size_t index) noexcept {
-    float v[2];
-    std::memcpy(v, base + index * sizeof(v), sizeof(v));
-    return Vec2{v[0], v[1]};
-}
-
-inline Vec3 read_packed_vec3(const std::uint8_t* base, std::size_t index) noexcept {
-    float v[3];
-    std::memcpy(v, base + index * sizeof(v), sizeof(v));
-    return Vec3{v[0], v[1], v[2]};
-}
-
-inline Vec4 read_packed_vec4(const std::uint8_t* base, std::size_t index) noexcept {
-    float v[4];
-    std::memcpy(v, base + index * sizeof(v), sizeof(v));
-    return Vec4{v[0], v[1], v[2], v[3]};
-}
-
-/**
  * The CPU geometry of mesh-plan primitive \`primitive_index\` in its source winding: the
  * vertex, morph-target and index streams, validated, and the pin's local
  * bounds. It reads the file alone, so prepare_gltf decodes it off the realm;
@@ -1597,7 +1698,11 @@ ModelGeometry decode_planned_primitive(
     const std::uint8_t* uv_ptr = fast_packed_float_stream(buffer, container, views, texcoords, 2, vertex_count);
     const std::uint8_t* uv2_ptr = texcoords1 ? fast_packed_float_stream(buffer, container, views, *texcoords1, 2, vertex_count) : nullptr;
     const std::uint8_t* col_ptr = colors ? fast_packed_float_stream(buffer, container, views, *colors, 4, vertex_count) : nullptr;
+    const std::uint8_t* j0_u8_ptr = (joints && weights) ? fast_packed_joints_stream(buffer, container, views, *joints, 1, vertex_count) : nullptr;
+    const std::uint8_t* j0_u16_ptr = (joints && weights && !j0_u8_ptr) ? fast_packed_joints_stream(buffer, container, views, *joints, 2, vertex_count) : nullptr;
     const std::uint8_t* w0_ptr = (joints && weights) ? fast_packed_float_stream(buffer, container, views, *weights, 4, vertex_count) : nullptr;
+    const std::uint8_t* j1_u8_ptr = (joints1 && weights1) ? fast_packed_joints_stream(buffer, container, views, *joints1, 1, vertex_count) : nullptr;
+    const std::uint8_t* j1_u16_ptr = (joints1 && weights1 && !j1_u8_ptr) ? fast_packed_joints_stream(buffer, container, views, *joints1, 2, vertex_count) : nullptr;
     const std::uint8_t* w1_ptr = (joints1 && weights1) ? fast_packed_float_stream(buffer, container, views, *weights1, 4, vertex_count) : nullptr;
     for (std::size_t index = 0; index < vertex_count; ++index) {
         ModelVertex& vertex = geometry.vertices[index];
@@ -1650,16 +1755,22 @@ ModelGeometry decode_planned_primitive(
                 };
         }
         if (joints && weights) {
-            for (std::size_t component = 0; component < 4; ++component) {
-                vertex.joints[component] =
-                    static_cast<std::uint16_t>(
-                        read_component(
-                            buffer,
-                            container,
-                            views,
-                            *joints,
-                            index,
-                            component));
+            if (j0_u8_ptr) {
+                vertex.joints = read_packed_joints_u8(j0_u8_ptr, index);
+            } else if (j0_u16_ptr) {
+                vertex.joints = read_packed_joints_u16(j0_u16_ptr, index);
+            } else {
+                for (std::size_t component = 0; component < 4; ++component) {
+                    vertex.joints[component] =
+                        static_cast<std::uint16_t>(
+                            read_component(
+                                buffer,
+                                container,
+                                views,
+                                *joints,
+                                index,
+                                component));
+                }
             }
             vertex.weights = w0_ptr
                 ? read_packed_vec4(w0_ptr, index)
@@ -1671,16 +1782,22 @@ ModelGeometry decode_planned_primitive(
                 };
         }
         if (joints1 && weights1) {
-            for (std::size_t component = 0; component < 4; ++component) {
-                vertex.joints1[component] =
-                    static_cast<std::uint16_t>(
-                        read_component(
-                            buffer,
-                            container,
-                            views,
-                            *joints1,
-                            index,
-                            component));
+            if (j1_u8_ptr) {
+                vertex.joints1 = read_packed_joints_u8(j1_u8_ptr, index);
+            } else if (j1_u16_ptr) {
+                vertex.joints1 = read_packed_joints_u16(j1_u16_ptr, index);
+            } else {
+                for (std::size_t component = 0; component < 4; ++component) {
+                    vertex.joints1[component] =
+                        static_cast<std::uint16_t>(
+                            read_component(
+                                buffer,
+                                container,
+                                views,
+                                *joints1,
+                                index,
+                                component));
+                }
             }
             vertex.weights1 = w1_ptr
                 ? read_packed_vec4(w1_ptr, index)
@@ -1832,7 +1949,7 @@ pal::DecodedImage decode_gltf_bitmap(const TextureData& texture) {
         return pal::DecodedImage{
             static_cast<int>(texture.rgba_width),
             static_cast<int>(texture.rgba_height),
-            texture.bytes};
+            std::vector<std::uint8_t>(texture.bytes.begin(), texture.bytes.end())};
     }
     return pal::decode_image(std::span<const std::uint8_t>{texture.bytes.data(), texture.bytes.size()});
 }
@@ -2347,7 +2464,8 @@ void stage_gltf_materials(
     const JsonArray& texture_json,
     const JsonArray& sampler_json,
     const JsonArray& material_json,
-    const JsonObject& mesh_plan) {
+    const JsonObject& mesh_plan,
+    const std::vector<GltfLoadPromise<GltfCoreMaterial>>* preassembled_materials = nullptr) {
     const auto material_features = gltf_pbr_material_features(GltfPbrValue{&container.json});
     const bool material_texture_wrap = gltf_pbr_has_texture_wrap(GltfPbrValue{&container.json});
     const bool extended_material = gltf_pbr_needs_extended(GltfPbrValue{&container.json}, GltfPbrValue{material_texture_wrap}, GltfPbrValue{false}).truthy();
@@ -2362,12 +2480,18 @@ void stage_gltf_materials(
     GltfSamplerContext material_sampler_context(texture_json, sampler_json);
     const auto resolve_material_image = [&](std::size_t index) { return gltf_document_image(image_json, index); };
     const auto extension_image_fetcher = make_gltf_extension_image_fetcher(document, double(material_features.size()), resolve_material_image);
+    const auto& planned_cores = required(mesh_plan, "cores").as_array();
     std::vector<GltfCoreMaterial> core_materials;
-    for (const auto& source : required(mesh_plan, "cores").as_array()) {
+    core_materials.reserve(planned_cores.size());
+    for (const auto& source : planned_cores) {
         const auto selected = source.as_number();
         const auto source_index = selected == -1.0 ? std::numeric_limits<std::size_t>::max() : gltf_checked_index(selected);
         if (selected != -1.0 && source_index >= material_json.size()) throw std::runtime_error("Invalid glTF core material source.");
-        core_materials.push_back(assemble_gltf_material(document, source_index, material_image_cache, resolve_material_image));
+        if (preassembled_materials && source_index < preassembled_materials->size()) {
+            core_materials.push_back((*preassembled_materials)[source_index].get());
+        } else {
+            core_materials.push_back(assemble_gltf_material(document, source_index, material_image_cache, resolve_material_image));
+        }
     }
     prepared.staged_materials.clear();
     prepared.staged_materials.reserve(planned_materials.size());
@@ -2566,27 +2690,29 @@ void prepare_gltf_products(GltfSource& file) {
     const JsonArray& node_json = array_or_empty(document, "nodes");
     const JsonArray& skin_json = array_or_empty(document, "skins");
     file.materials.images.resize(images.size());
+    const bool allow_zero_copy_images = gltf_images_allow_zero_copy(file.buffer, container, tables.views, images);
 ${
     compressedImages
         ? `#if BBLITE_WORKERS
     run_cooperative_gltf_batch(images.size(), [&](std::size_t index) {
         file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
-            return image_data(file.buffer, container, tables.views, images, index);
+            return image_data(file.buffer, container, tables.views, images, index, allow_zero_copy_images);
         });
     });
 #else
     for (std::size_t index = 0; index < images.size(); ++index)
         file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
-            return image_data(file.buffer, container, tables.views, images, index);
+            return image_data(file.buffer, container, tables.views, images, index, allow_zero_copy_images);
         });
 #endif`
         : `    for (std::size_t index = 0; index < images.size(); ++index)
         file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
-            return image_data(file.buffer, container, tables.views, images, index);
+            return image_data(file.buffer, container, tables.views, images, index, allow_zero_copy_images);
         });`
 }
     const auto decode = [&](std::size_t image) { return decode_gltf_bitmap(file.materials.images.at(image).get()); };
-    const auto orm_pairs = gltf_orm_composite_pairs(document, images);
+    std::vector<GltfLoadPromise<GltfCoreMaterial>> preassembled_materials;
+    const auto orm_pairs = gltf_orm_composite_pairs(document, images, &preassembled_materials);
 #if BBLITE_WORKERS
     if (orm_pairs.size() >= 2) {
         const std::vector<std::pair<std::size_t, std::size_t>> orm_pair_list(orm_pairs.begin(), orm_pairs.end());
@@ -2608,7 +2734,7 @@ ${
     const auto& mesh_plan = required(document, "${GLTF_MESH_PLAN}").as_object();
     try {
         stage_gltf_materials(file.materials, file.buffer, container, document, tables.views,
-            images, textures, samplers, material_json, mesh_plan);
+            images, textures, samplers, material_json, mesh_plan, &preassembled_materials);
     } catch (...) {
         file.materials.materials_staged = false;
     }
@@ -2679,8 +2805,25 @@ ${
         const auto& planned = planned_meshes[index].as_object();
         file.cpu_streams[index] = GltfLoadPromise<PreparedMeshCpuStreams>::settle([&] {
             return prepare_gltf_cpu_streams(required(planned, "cpu").as_object(), file.cpu_stream_views,
-                file.buffer, container, tables.views, tables.accessors);
+                file.buffer, container, tables.views, tables.accessors, false);
         });
+    }
+    if (!file.cpu_stream_views.empty()) {
+        std::vector<std::pair<std::size_t, std::vector<std::uint8_t>*>> cpu_view_targets;
+        cpu_view_targets.reserve(file.cpu_stream_views.size());
+        for (auto& [view_index, target] : file.cpu_stream_views)
+            cpu_view_targets.emplace_back(view_index, &target);
+#if BBLITE_WORKERS
+        if (cpu_view_targets.size() >= 2) {
+            run_cooperative_gltf_batch(cpu_view_targets.size(), [&](std::size_t index) {
+                const auto& [view_index, target] = cpu_view_targets[index];
+                copy_gltf_cpu_stream_view(*target, view_index, file.buffer, container, tables.views);
+            });
+        } else
+#endif
+        for (const auto& [view_index, target] : cpu_view_targets) {
+            copy_gltf_cpu_stream_view(*target, view_index, file.buffer, container, tables.views);
+        }
     }
 `
         : ""

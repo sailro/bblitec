@@ -351,15 +351,7 @@ export function gltfAnimationLoadingCpp(
         animation_runtime->asset_index=engine.assets.size();
         asset.source_animation=std::make_shared<GltfAnimationRuntimeState>(GltfAnimationRuntimeState{animation_runtime});
         const auto read_animation_floats=[&](std::size_t index) {
-            const auto& accessor=accessors.at(index);
-            if(accessor.component_type!=5126)throw std::runtime_error("Invalid source animation Float32 storage.");
-            GltfAnimationFloats result;
-            const auto components=component_count(accessor.type);
-            result.reserve(accessor.count*components);
-            for(std::size_t element=0;element<accessor.count;++element)
-                for(std::size_t component=0;component<components;++component)
-                    result.push_back(static_cast<float>(read_accessor_component(buffer,container,views,accessor,element,component,false)));
-            return result;
+            return read_gltf_animation_floats(buffer,container,views,accessors,index);
         };
         const auto animation_bindings=read_gltf_animation_bindings(required(mesh_plan,"animationBindings"),
             planned_meshes.size(),node_json.size(),[&](std::size_t index,std::size_t count) {

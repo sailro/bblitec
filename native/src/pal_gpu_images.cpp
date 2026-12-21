@@ -20,7 +20,7 @@ DecodedImage decode_uploadable_image(const TextureData& texture_data,
         // material slot. Nothing to decode, and the size is the caller's.
         image.width = static_cast<int>(texture_data.rgba_width);
         image.height = static_cast<int>(texture_data.rgba_height);
-        image.rgba = texture_data.bytes;
+        image.rgba.assign(texture_data.bytes.begin(), texture_data.bytes.end());
     } else {
         // An encoded image: its load's decode or a new one, oriented either way.
         return texture_image_texels(texture_data);

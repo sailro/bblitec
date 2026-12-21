@@ -103,10 +103,17 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
     return run_native_job<AssetHandle>(
         [path = std::move(path)] {
             auto& boot = boot_profile();
-            const BootProfile::ScopeTimer timer(boot.enabled, boot.gltf_us, &boot.gltf_count);
             try {
-                auto file = read_gltf(path);
-                prepare_gltf(*file);
+                std::shared_ptr<GltfSource> file;
+                {
+                    const BootProfile::ScopeTimer io_timer(boot.enabled, boot.gltf_io_us,
+                                                           &boot.gltf_count);
+                    file = read_gltf(path);
+                }
+                {
+                    const BootProfile::ScopeTimer prep_timer(boot.enabled, boot.gltf_prepare_us);
+                    prepare_gltf(*file);
+                }
                 return Read{std::move(file), nullptr};
             } catch (...) {
                 return Read{nullptr, std::current_exception()};
@@ -114,15 +121,35 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
         },
         [owner](Read read) {
             auto& boot = boot_profile();
-            const BootProfile::ScopeTimer timer(boot.enabled, boot.gltf_us);
+            const BootProfile::ScopeTimer timer(boot.enabled, boot.gltf_realm_us);
             if (owner->device_disposed)
                 throw std::runtime_error("Cannot load an asset into a disposed engine.");
             if (read.error)
                 std::rethrow_exception(read.error);
+            AssetHandle result{};
             if constexpr (Cameras)
-                return load_gltf(*owner, *read.file, true);
+                result = load_gltf(*owner, *read.file, true);
             else
-                return load_gltf(*owner, *read.file);
+                result = load_gltf(*owner, *read.file);
+            // GltfSource holds pure C++ staging tables, JSON trees and shared buffer
+            // handles (zero thread-local GC nodes), so retiring it on NativeWorkers
+            // avoids synchronous multi-MB teardown stalls on the realm thread.
+            if (read.file) {
+                struct RetireGltfSource final : detail::NativeWorkItem {
+                    std::shared_ptr<GltfSource> file;
+                    explicit RetireGltfSource(std::shared_ptr<GltfSource> f)
+                        : file(std::move(f)) {}
+                    void release() noexcept override { file.reset(); }
+                    void execute() override { file.reset(); }
+                };
+                try {
+                    NativeWorkers::instance().submit(
+                        std::make_shared<RetireGltfSource>(std::move(read.file)));
+                } catch (...) {
+                    read.file.reset();
+                }
+            }
+            return result;
         },
         CompletionLane::Gltf);
 }

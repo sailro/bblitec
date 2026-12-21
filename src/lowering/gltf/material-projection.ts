@@ -516,19 +516,28 @@ GltfMaterialImage gltf_document_image(const JsonArray& images, std::size_t index
  * a material's two images when they differ. Every document material is a
  * candidate; one that fails to assemble composes nothing ahead.
  */
-std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(const JsonObject& document, const JsonArray& images) {
+std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(
+    const JsonObject& document,
+    const JsonArray& images,
+    std::vector<GltfLoadPromise<GltfCoreMaterial>>* assembled_out = nullptr) {
     std::set<std::pair<std::size_t, std::size_t>> pairs;
     GltfMaterialImageCache image_cache;
     const auto resolve_image = [&](std::size_t index) { return gltf_document_image(images, index); };
     const auto& materials = gltf_array_or_empty(document, "materials");
+    if (assembled_out) {
+        assembled_out->clear();
+        assembled_out->reserve(materials.size());
+    }
     for (std::size_t material = 0; material < materials.size(); ++material) {
-        const auto core = GltfLoadPromise<GltfCoreMaterial>::settle([&] {
+        auto core = GltfLoadPromise<GltfCoreMaterial>::settle([&] {
             return assemble_gltf_material(document, material, image_cache, resolve_image);
         });
-        if (!core.fulfilled()) continue;
-        const auto& mr = core.get()._metallicRoughnessImage;
-        const auto& occ = core.get()._occlusionImage;
-        if (mr && occ && mr != occ) pairs.emplace(mr->index, occ->index);
+        if (core.fulfilled()) {
+            const auto& mr = core.get()._metallicRoughnessImage;
+            const auto& occ = core.get()._occlusionImage;
+            if (mr && occ && mr != occ) pairs.emplace(mr->index, occ->index);
+        }
+        if (assembled_out) assembled_out->push_back(std::move(core));
     }
     return pairs;
 }

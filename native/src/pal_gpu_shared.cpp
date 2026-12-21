@@ -115,7 +115,8 @@ std::vector<std::uint16_t> decode_rgbd(const TextureData& texture_data, int& wid
         width = height = 1;
         return {0, 0, 0, float_to_half_toward_zero(1.0f)};
     }
-    const DecodedImage image = decode_image(js::ArrayBuffer(texture_data.bytes));
+    const DecodedImage image = decode_image(
+        std::span<const std::uint8_t>{texture_data.bytes.data(), texture_data.bytes.size()});
     width = image.width;
     height = image.height;
     std::vector<std::uint16_t> result(static_cast<std::size_t>(width) * height * 4);

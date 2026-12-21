@@ -2615,8 +2615,9 @@ struct CompressedTexture {
     std::string_view format{};
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    // Mip spans share the immutable container across texture/material copies.
-    std::shared_ptr<const std::vector<std::uint8_t>> storage;
+    // Mip spans share the immutable container (or parent GLB buffer) across
+    // texture/material copies.
+    std::shared_ptr<const void> storage;
     std::vector<CompressedMipLevel> mips;
 };
 
@@ -2624,70 +2625,128 @@ struct CompressedTexture {
  * Immutable-in-practice texture payload with copy-on-write value semantics.
  *
  * Texture objects are freely copied into material slots. Sharing their byte
- * backing keeps those copies O(1), while a later loader mutation still
- * detaches and preserves the old value-shaped behavior.
+ * backing — either an owned `Storage` vector or a zero-copy aliased slice of
+ * an immutable parent buffer — keeps those copies O(1), while any mutable
+ * access detaches to a standalone `Storage` vector and preserves value semantics.
  */
 class SharedTextureBytes {
 public:
     using Storage = std::vector<std::uint8_t>;
-    using iterator = Storage::iterator;
-    using const_iterator = Storage::const_iterator;
+    using iterator = std::uint8_t*;
+    using const_iterator = const std::uint8_t*;
 
     SharedTextureBytes() : storage_(std::make_shared<Storage>()) {}
     SharedTextureBytes(Storage bytes) : storage_(std::make_shared<Storage>(std::move(bytes))) {}
 
+    /** Zero-copy view slice retaining `owner` until overwritten or detached on mutation. */
+    [[nodiscard]] static SharedTextureBytes slice(std::shared_ptr<const void> owner,
+                                                  const std::uint8_t* ptr,
+                                                  std::size_t len) noexcept {
+        return SharedTextureBytes(std::move(owner), ptr, len);
+    }
+
     SharedTextureBytes& operator=(Storage bytes) {
         storage_ = std::make_shared<Storage>(std::move(bytes));
+        slice_owner_.reset();
+        slice_data_ = nullptr;
+        slice_size_ = 0;
         return *this;
     }
 
-    [[nodiscard]] bool empty() const { return storage_->empty(); }
-    [[nodiscard]] std::size_t size() const { return storage_->size(); }
-    [[nodiscard]] const std::uint8_t* data() const { return storage_->data(); }
+    [[nodiscard]] bool empty() const noexcept {
+        return storage_ ? storage_->empty() : slice_size_ == 0;
+    }
+    [[nodiscard]] std::size_t size() const noexcept {
+        return storage_ ? storage_->size() : slice_size_;
+    }
+    [[nodiscard]] const std::uint8_t* data() const noexcept {
+        return storage_ ? storage_->data() : slice_data_;
+    }
     [[nodiscard]] std::uint8_t* data() {
         detach();
         return storage_->data();
     }
-    [[nodiscard]] const_iterator begin() const { return storage_->begin(); }
-    [[nodiscard]] const_iterator end() const { return storage_->end(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return data(); }
+    [[nodiscard]] const_iterator end() const noexcept { return data() + size(); }
     [[nodiscard]] iterator begin() {
         detach();
-        return storage_->begin();
+        return storage_->data();
     }
     [[nodiscard]] iterator end() {
         detach();
-        return storage_->end();
+        return storage_->data() + storage_->size();
     }
-    [[nodiscard]] const std::uint8_t& operator[](std::size_t index) const {
-        return (*storage_)[index];
+    [[nodiscard]] const std::uint8_t& operator[](std::size_t index) const noexcept {
+        return data()[index];
     }
     [[nodiscard]] std::uint8_t& operator[](std::size_t index) {
         detach();
         return (*storage_)[index];
     }
+    [[nodiscard]] Storage& mutable_bytes() {
+        detach();
+        return *storage_;
+    }
 
     template <typename Iterator> void assign(Iterator first, Iterator last) {
         storage_ = std::make_shared<Storage>(first, last);
+        slice_owner_.reset();
+        slice_data_ = nullptr;
+        slice_size_ = 0;
     }
 
-    [[nodiscard]] operator const Storage&() const { return *storage_; }
+    [[nodiscard]] operator const Storage&() const {
+        if (!storage_) {
+            throw std::logic_error(
+                "Aliased SharedTextureBytes slice has no standalone vector storage.");
+        }
+        return *storage_;
+    }
 
     /**
      * The one buffer every holder shares, written in place: a pixels
      * texture's texels, which every copy and binding of the texture sees as
      * the pin's one GPUTexture serves every reference.
      */
-    [[nodiscard]] std::uint8_t* shared_data() { return storage_->data(); }
-    void assign_shared(Storage bytes) { *storage_ = std::move(bytes); }
+    [[nodiscard]] std::uint8_t* shared_data() {
+        if (!storage_)
+            detach();
+        return storage_->data();
+    }
+    void assign_shared(Storage bytes) {
+        if (!storage_) {
+            storage_ = std::make_shared<Storage>(std::move(bytes));
+            slice_owner_.reset();
+            slice_data_ = nullptr;
+            slice_size_ = 0;
+            return;
+        }
+        *storage_ = std::move(bytes);
+    }
 
 private:
+    SharedTextureBytes(std::shared_ptr<const void> owner, const std::uint8_t* ptr,
+                       std::size_t len) noexcept
+        : slice_owner_(len > 0 ? std::move(owner) : nullptr),
+          slice_data_(len > 0 ? ptr : nullptr), slice_size_(len) {}
+
     void detach() {
-        if (storage_.use_count() != 1) {
+        if (!storage_) {
+            storage_ = slice_size_ > 0
+                           ? std::make_shared<Storage>(slice_data_, slice_data_ + slice_size_)
+                           : std::make_shared<Storage>();
+            slice_owner_.reset();
+            slice_data_ = nullptr;
+            slice_size_ = 0;
+        } else if (storage_.use_count() != 1) {
             storage_ = std::make_shared<Storage>(*storage_);
         }
     }
 
     std::shared_ptr<Storage> storage_;
+    std::shared_ptr<const void> slice_owner_;
+    const std::uint8_t* slice_data_ = nullptr;
+    std::size_t slice_size_ = 0;
 };
 
 /** A sampled GPU image shared by source texture facades and render bindings. */

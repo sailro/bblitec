@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <random>
 #include <span>
@@ -18,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 #include <variant>
 
@@ -103,17 +105,31 @@ enum class FileLinks { reject, follow };
 struct FileReadError {
     std::string message;
 };
+struct RawBinaryBytes {
+    std::unique_ptr<std::uint8_t[]> data;
+    std::size_t size = 0;
+};
+
 using FileReadResult = std::variant<std::monostate, FileReadError, std::vector<std::uint8_t>>;
+using RawFileReadResult = std::variant<std::monostate, FileReadError, RawBinaryBytes>;
+
+[[nodiscard]] inline std::uint8_t* buffer_data_ptr(std::vector<std::uint8_t>& value) noexcept {
+    return value.data();
+}
+[[nodiscard]] inline std::uint8_t* buffer_data_ptr(RawBinaryBytes& value) noexcept {
+    return value.data.get();
+}
 
 /** Whole deployed resources and resolved system fonts must fit a 32-bit byte count. */
 inline constexpr std::uintmax_t maximum_resource_file_bytes =
     (std::numeric_limits<std::uint32_t>::max)();
 
 /** Absent, failed, or a complete snapshot (including an empty file). */
-[[nodiscard]] inline FileReadResult
-try_read_binary_file_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
-                             std::string_view description,
-                             FileLinks links = FileLinks::reject) try {
+template <typename Buffer, typename Allocate>
+[[nodiscard]] inline std::variant<std::monostate, FileReadError, Buffer>
+try_read_binary_file_bounded_with(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
+                                  std::string_view description, FileLinks links,
+                                  Allocate&& allocate) try {
 #if defined(_WIN32)
     UniqueFileHandle handle(
         CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -148,14 +164,16 @@ try_read_binary_file_bounded(const std::filesystem::path& path, std::uintmax_t m
             static_cast<unsigned long long>((std::numeric_limits<std::size_t>::max)())) {
         throw std::runtime_error(std::string(description) + " exceeds the native read bound.");
     }
-    std::vector<std::uint8_t> value(static_cast<std::size_t>(unsigned_size));
+    const auto byte_count = static_cast<std::size_t>(unsigned_size);
+    Buffer value = std::forward<Allocate>(allocate)(byte_count);
+    std::uint8_t* target = buffer_data_ptr(value);
     std::size_t offset = 0;
-    while (offset < value.size()) {
+    while (offset < byte_count) {
         const DWORD request = static_cast<DWORD>(
-            (std::min)(value.size() - offset,
+            (std::min)(byte_count - offset,
                        static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())));
         DWORD received = 0;
-        if (!ReadFile(handle.get(), value.data() + offset, request, &received, nullptr) ||
+        if (!ReadFile(handle.get(), target + offset, request, &received, nullptr) ||
             received == 0) {
             const DWORD error = GetLastError();
             throw std::runtime_error("Reading " + std::string(description) +
@@ -205,11 +223,13 @@ try_read_binary_file_bounded(const std::filesystem::path& path, std::uintmax_t m
     if (size > maximum_bytes || size > (std::numeric_limits<std::size_t>::max)()) {
         throw std::runtime_error(std::string(description) + " exceeds the native read bound.");
     }
-    std::vector<std::uint8_t> value(static_cast<std::size_t>(size));
+    const auto byte_count = static_cast<std::size_t>(size);
+    Buffer value = std::forward<Allocate>(allocate)(byte_count);
+    std::uint8_t* target = buffer_data_ptr(value);
     std::size_t offset = 0;
-    while (offset < value.size()) {
+    while (offset < byte_count) {
         const ssize_t received =
-            ::read(descriptor.get(), value.data() + offset, value.size() - offset);
+            ::read(descriptor.get(), target + offset, byte_count - offset);
         if (received < 0 && errno == EINTR)
             continue;
         if (received <= 0) {
@@ -238,6 +258,45 @@ try_read_binary_file_bounded(const std::filesystem::path& path, std::uintmax_t m
 #endif
 } catch (const std::runtime_error& error) {
     return FileReadError{error.what()};
+}
+
+[[nodiscard]] inline FileReadResult
+try_read_binary_file_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
+                             std::string_view description, FileLinks links = FileLinks::reject) {
+    return try_read_binary_file_bounded_with<std::vector<std::uint8_t>>(
+        path, maximum_bytes, description, links,
+        [](std::size_t count) { return std::vector<std::uint8_t>(count); });
+}
+
+[[nodiscard]] inline RawFileReadResult
+try_read_binary_file_raw_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
+                                 std::string_view description,
+                                 FileLinks links = FileLinks::reject) {
+    return try_read_binary_file_bounded_with<RawBinaryBytes>(
+        path, maximum_bytes, description, links, [](std::size_t count) {
+            return RawBinaryBytes{
+                count > 0 ? std::make_unique_for_overwrite<std::uint8_t[]>(count) : nullptr, count};
+        });
+}
+
+[[nodiscard]] inline std::optional<RawBinaryBytes>
+raw_file_read_value(RawFileReadResult result) {
+    if (const auto* error = std::get_if<FileReadError>(&result))
+        throw std::runtime_error(error->message);
+    if (auto* bytes = std::get_if<RawBinaryBytes>(&result))
+        return std::move(*bytes);
+    return std::nullopt;
+}
+
+[[nodiscard]] inline RawBinaryBytes
+read_binary_file_raw_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
+                             std::string_view description, FileLinks links = FileLinks::reject) {
+    auto bytes = raw_file_read_value(
+        try_read_binary_file_raw_bounded(path, maximum_bytes, description, links));
+    if (!bytes)
+        throw std::runtime_error("Unable to open " + std::string(description) +
+                                 ": file is absent.");
+    return std::move(*bytes);
 }
 
 [[nodiscard]] inline std::optional<std::vector<std::uint8_t>>

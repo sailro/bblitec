@@ -123,12 +123,13 @@ int main() {
         premultiplied.premultiply_alpha = !atlas.premultiply_alpha;
         assert(acquire(premultiplied) != fresh);
         bbl::TextureData blocks;
-        blocks.compressed.storage =
+        auto block_storage =
             std::make_shared<const std::vector<std::uint8_t>>(16, std::uint8_t{0});
+        blocks.compressed.storage = block_storage;
         blocks.compressed.format = "bc1-rgba-unorm";
         blocks.compressed.width = blocks.compressed.height = 4;
         blocks.compressed.mips.push_back(
-            {4, 4, std::span<const std::uint8_t>(*blocks.compressed.storage).first(8), {8, 4, 4}});
+            {4, 4, std::span<const std::uint8_t>(*block_storage).first(8), {8, 4, 4}});
         auto compressed = acquire(blocks);
         auto other_blocks = blocks;
         assert(acquire(other_blocks) == compressed);
@@ -136,7 +137,7 @@ int main() {
         assert(acquire(other_blocks) != compressed);
         other_blocks = blocks;
         other_blocks.compressed.mips[0].bytes =
-            std::span<const std::uint8_t>(*blocks.compressed.storage).subspan(8);
+            std::span<const std::uint8_t>(*block_storage).subspan(8);
         assert(acquire(other_blocks) != compressed);
         other_blocks = blocks;
         other_blocks.compressed.format = "bc1-rgba-unorm-srgb";

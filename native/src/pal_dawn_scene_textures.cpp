@@ -188,7 +188,8 @@ WGPUTexture upload_reflection_cube(DawnState& state,
     int height = 1;
     for (std::size_t index = 0; index < images.size(); ++index) {
         if (!texture_data[index].bytes.empty()) {
-            images[index] = decode_image(js::ArrayBuffer(texture_data[index].bytes));
+            images[index] = decode_image(std::span<const std::uint8_t>{
+                texture_data[index].bytes.data(), texture_data[index].bytes.size()});
         } else {
             images[index].width = 1;
             images[index].height = 1;

@@ -311,6 +311,19 @@ public:
         : bytes_(detail::buffer_storage<std::uint8_t>(detached_, std::move(bytes))) {}
     explicit ArrayBuffer(std::shared_ptr<std::vector<std::uint8_t>> bytes)
         : bytes_(detail::retain_storage(detached_, std::move(bytes))) {}
+    ArrayBuffer(std::unique_ptr<std::uint8_t[]> bytes, std::size_t length) {
+        auto owner = std::make_shared<RawBytesOwner>(RawBytesOwner{std::move(bytes), length, false});
+        detached_ = &owner->detached;
+        external_data_ = owner->data.get();
+        external_length_ = length;
+        clear_owner_ = [](void* raw) {
+            static_cast<RawBytesOwner*>(raw)->length = 0;
+        };
+        owner_length_ = [](const void* raw) {
+            return static_cast<const RawBytesOwner*>(raw)->length;
+        };
+        external_owner_ = std::move(owner);
+    }
     /** A SharedArrayBuffer: bytes no agent but this realm's reaches. */
     [[nodiscard]] static ArrayBuffer shared_bytes(std::vector<std::uint8_t> bytes) {
         ArrayBuffer buffer(std::move(bytes));
@@ -357,6 +370,11 @@ public:
     [[nodiscard]] const std::shared_ptr<std::vector<std::uint8_t>>& storage() const {
         return bytes_;
     }
+    /** Retained shared owner keeping `data()` alive (whether vector-backed or raw-byte-backed). */
+    [[nodiscard]] std::shared_ptr<const void> shared_owner() const noexcept {
+        return bytes_ ? std::shared_ptr<const void>(bytes_)
+                      : std::shared_ptr<const void>(external_owner_);
+    }
     [[nodiscard]] bool retains_storage() const { return bytes_ || external_owner_; }
     /** Whether the buffer is a SharedArrayBuffer rather than an ArrayBuffer. */
     [[nodiscard]] bool shared() const { return shared_; }
@@ -396,6 +414,11 @@ public:
     }
 
 private:
+    struct RawBytesOwner {
+        std::unique_ptr<std::uint8_t[]> data;
+        std::size_t length = 0;
+        bool detached = false;
+    };
     template <typename T>
         requires std::is_trivially_copyable_v<T>
     ArrayBuffer(const std::shared_ptr<std::vector<T>>& values, bool* detached)

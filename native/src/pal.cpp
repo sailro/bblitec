@@ -336,6 +336,13 @@ std::vector<std::uint8_t> read_binary_file(const std::string& path) {
                                             "file '" + path + "'", detail::FileLinks::follow);
 }
 
+OwnedBinaryBytes read_binary_file_owned(const std::string& path) {
+    auto raw = detail::read_binary_file_raw_bounded(
+        detail::utf8_file_path(path), detail::maximum_resource_file_bytes, "file '" + path + "'",
+        detail::FileLinks::follow);
+    return OwnedBinaryBytes{std::move(raw.data), raw.size};
+}
+
 bool is_file(const std::string& path) {
     std::error_code error;
     return std::filesystem::is_regular_file(detail::utf8_file_path(path), error);

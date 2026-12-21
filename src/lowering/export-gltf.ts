@@ -275,7 +275,7 @@ std::optional<pal::DecodedImage> read_texture_pixels(const TextureData& tex) {
         pal::DecodedImage img;
         img.width = static_cast<int>(tex.rgba_width);
         img.height = static_cast<int>(tex.rgba_height);
-        img.rgba = tex.bytes;
+        img.rgba.assign(tex.bytes.begin(), tex.bytes.end());
         pal::orient_image(img, tex.invert_y, tex.premultiply_alpha);
         return img;
     }

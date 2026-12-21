@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -44,7 +45,14 @@ void run_engine(Engine& engine);
 const char* bblite_build_stamp();
 /** Write the build stamp where a measured run asked (`BBLITE_BUILD_STAMP_OUT`). */
 void report_build_stamp();
+/** Uninitialized-allocated binary file snapshot (avoids zero-filling before OS read). */
+struct OwnedBinaryBytes {
+    std::unique_ptr<std::uint8_t[]> data;
+    std::size_t size = 0;
+};
+
 std::vector<std::uint8_t> read_binary_file(const std::string& path);
+OwnedBinaryBytes read_binary_file_owned(const std::string& path);
 /** Whether `path` names a file `read_binary_file` reads. */
 bool is_file(const std::string& path);
 std::string join_path(const std::string& root, const std::string& relative_path);
@@ -102,7 +110,9 @@ struct BootProfile {
     std::atomic<std::uint64_t> presenter_us{0};
     std::atomic<std::uint64_t> ui_rml_us{0};
     std::atomic<std::uint64_t> gltf_count{0};
-    std::atomic<std::uint64_t> gltf_us{0};
+    std::atomic<std::uint64_t> gltf_io_us{0};
+    std::atomic<std::uint64_t> gltf_prepare_us{0};
+    std::atomic<std::uint64_t> gltf_realm_us{0};
     std::atomic<std::uint64_t> file_tex_count{0};
     std::atomic<std::uint64_t> file_tex_us{0};
     std::atomic<std::uint64_t> decode_image_count{0};
@@ -165,14 +175,19 @@ struct BootProfile {
         const auto to_ms = [](const std::atomic<std::uint64_t>& us) noexcept {
             return static_cast<double>(us.load(std::memory_order_relaxed)) / 1000.0;
         };
+        const double gltf_io_ms = to_ms(gltf_io_us);
+        const double gltf_prep_ms = to_ms(gltf_prepare_us);
+        const double gltf_realm_ms = to_ms(gltf_realm_us);
+        const double gltf_total_ms = gltf_io_ms + gltf_prep_ms + gltf_realm_ms;
         std::fprintf(
             stderr,
             "[cpu][boot] stage=%s window_to_stage_ms=%.3f presenter_ms=%.3f ui_rml_ms=%.3f "
-            "gltf_n=%llu gltf_ms=%.3f file_tex_n=%llu file_tex_ms=%.3f "
+            "gltf_n=%llu gltf_ms=%.3f gltf_io_ms=%.3f gltf_prep_ms=%.3f gltf_realm_ms=%.3f "
+            "file_tex_n=%llu file_tex_ms=%.3f "
             "decode_n=%llu decode_ms=%.3f\n",
             stage, window_to_stage_ms, to_ms(presenter_us), to_ms(ui_rml_us),
             static_cast<unsigned long long>(gltf_count.load(std::memory_order_relaxed)),
-            to_ms(gltf_us),
+            gltf_total_ms, gltf_io_ms, gltf_prep_ms, gltf_realm_ms,
             static_cast<unsigned long long>(file_tex_count.load(std::memory_order_relaxed)),
             to_ms(file_tex_us),
             static_cast<unsigned long long>(decode_image_count.load(std::memory_order_relaxed)),
