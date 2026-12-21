@@ -435,8 +435,6 @@ struct SdlPassUniformCache {
         shader_resources_valid = true;
     }
 
-    void invalidate_shader_resources() noexcept { shader_resources_valid = false; }
-
     /** Same-pointer fast path: caller guarantees bytes at `data` do not change until `reset()`. */
     void push_immutable(SDL_GPUCommandBuffer* command, bool fragment, Uint32 slot, const void* data,
                         Uint32 bytes) {

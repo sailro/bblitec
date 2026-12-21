@@ -81,8 +81,15 @@ const dxil = {
         "-O3",
         "-Zpr",
     ],
+    relaxedFlags: ["-O3", "-Zpr"],
     magic: [0x44, 0x58, 0x42, 0x43],
 } as const;
+
+function activeDxilFlags(): readonly string[] {
+    return process.env.BBLITE_DXC_RELAX_FLAGS === "1"
+        ? dxil.relaxedFlags
+        : dxil.flags;
+}
 
 /** bblite-tint's option writing each of its products. */
 const tintProductOptions: ReadonlyMap<string, string> = new Map([
@@ -746,8 +753,9 @@ export async function compileOfflineShaders(
                                 "DXC is required for DXIL shaders.",
                             );
                         const dxcPath = tools.dxc;
+                        const dxcFlags = activeDxilFlags();
                         const key = sha256(
-                            `${compilerHash}|dxil|${profile}|${entryPoint}|${dxil.flags.join(",")}|${digestUpper(source)}`,
+                            `${compilerHash}|dxil|${profile}|${entryPoint}|${dxcFlags.join(",")}|${digestUpper(source)}`,
                         );
                         const cachePath = join(
                             cacheRoot,
@@ -776,7 +784,7 @@ export async function compileOfflineShaders(
                                         profile,
                                         "-E",
                                         entryPoint,
-                                        ...dxil.flags,
+                                        ...dxcFlags,
                                         "-Fo",
                                         temporary,
                                         source,

@@ -239,11 +239,9 @@ PinnedStageBlock area_light_emission_slots_block(const GpuState& state) {
 #if BBLITE_HAS_PBR_RENDERER
 [[maybe_unused]] SDL_GPUCompareOp
 pass_depth_compare_op(bool shadow_pass, const std::optional<ShaderTaskTarget>& target) {
-    return (target && target->prepass_equal)
-               ? SDL_GPU_COMPAREOP_EQUAL
-               : ((target && target->depth_compare)
-                      ? gpu_depth_compare(*target->depth_compare)
-                      : gpu_depth_compare(pal::pass_depth_compare(shadow_pass)));
+    return (target && target->depth_compare)
+               ? gpu_depth_compare(*target->depth_compare)
+               : gpu_depth_compare(pal::pass_depth_compare(shadow_pass));
 }
 
 void apply_pass_depth_state(SDL_GPUGraphicsPipelineCreateInfo& info, const GpuState& state,
@@ -715,10 +713,9 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
                         std::uint32_t esm_shadow_index,
                         std::optional<SDL_GPUSampleCount> task_samples,
                         std::optional<ShaderTaskTarget> target, bool alpha_to_coverage) {
-    const bool prepass_equal = target && target->prepass_equal;
     const std::size_t variant_key = pal::variant_pipeline_key(
         pal::esm_keyed_variant(variant, upstream::pbr_variants.size(), esm_shadow_index), kind,
-        {shadow_pass, alpha_to_coverage, prepass_equal});
+        {shadow_pass, alpha_to_coverage});
     const auto color_format = target ? target->color : state.frame_color_format;
     const auto depth_format =
         target ? target->depth
@@ -750,24 +747,12 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
         fragment_slots = state.pinned_fragment_slots[variant];
     }
     const upstream::PbrVariantEntry& entry = upstream::pbr_variants[variant];
-    const bool depth_prepass =
-        target && target->color == SDL_GPU_TEXTUREFORMAT_INVALID && !entry.no_color_output;
     const std::string vertex_name = pinned_stage_name(entry.vertex_shader);
+    const std::string fragment_name = pinned_stage_name(entry.fragment_shader);
     auto vertex_shader =
         load_shader(state.device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
-    OwnedSdlShader fragment_shader;
-    SDL_GPUShader* fragment_shader_handle = nullptr;
-    if (depth_prepass) {
-        if (!state.depth_only_fragment_shader) {
-            gpu_error("Depth prepass requires the depth-only fragment shader.");
-        }
-        fragment_shader_handle = state.depth_only_fragment_shader.get();
-    } else {
-        const std::string fragment_name = pinned_stage_name(entry.fragment_shader);
-        fragment_shader =
-            load_shader(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT, fragment_slots);
-        fragment_shader_handle = fragment_shader.get();
-    }
+    auto fragment_shader =
+        load_shader(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT, fragment_slots);
 
     // The variant's own inputs, at the locations it declares them. The names are
     // the pin's; where each sits in our vertex is this backend's.
@@ -803,7 +788,7 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
     }
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = vertex_shader.get();
-    info.fragment_shader = fragment_shader_handle;
+    info.fragment_shader = fragment_shader.get();
     std::array<SDL_GPUVertexBufferDescription, vertex_streams.size()> vertex_buffers{};
     const Uint32 vertex_buffer_count = fill_variant_vertex_buffers(attributes, vertex_buffers);
     info.vertex_input_state = SDL_GPUVertexInputState{
@@ -820,19 +805,14 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
     apply_pass_depth_state(info, state, shadow_pass, task_samples, target);
     // The pin's pipeline owners enable coverage for a flagged material on a
     // multisampled target (`sig._sampleCount > 1 && resolver(material)`).
-    info.multisample_state.enable_alpha_to_coverage =
-        depth_prepass ? false
-                      : alpha_to_coverage_enabled(
-                            alpha_to_coverage,
-                            gpu_sample_count_value(info.multisample_state.sample_count));
-    info.depth_stencil_state.enable_depth_write =
-        prepass_equal ? false : (depth_prepass || entry.no_color_output || !transparent);
+    info.multisample_state.enable_alpha_to_coverage = alpha_to_coverage_enabled(
+        alpha_to_coverage, gpu_sample_count_value(info.multisample_state.sample_count));
+    info.depth_stencil_state.enable_depth_write = entry.no_color_output || !transparent;
     info.depth_stencil_state.enable_depth_write &= info.target_info.has_depth_stencil_target;
     // A depth-only view's fragment writes no colour target, and the pass it
     // draws in carries none either.
-    const bool no_color = depth_prepass || entry.no_color_output;
-    info.target_info.color_target_descriptions = no_color ? nullptr : &color_target;
-    info.target_info.num_color_targets = no_color ? 0 : 1;
+    info.target_info.color_target_descriptions = entry.no_color_output ? nullptr : &color_target;
+    info.target_info.num_color_targets = entry.no_color_output ? 0 : 1;
     // A geometry-output MRT variant draws into its task's own attachments,
     // through the builder all three families share.
     std::vector<SDL_GPUColorTargetDescription> geometry_targets;
@@ -1483,18 +1463,14 @@ void draw_pinned_variant(
         return;
     }
 #endif
-    const bool skip_fragment =
-        target && target->color == SDL_GPU_TEXTUREFORMAT_INVALID && !variant_entry.no_color_output;
     push_stage_uniforms(command, pinned_vertex, false, "pinned variant", vertex_uniforms,
                         &state.pass_uniforms);
-    if (!skip_fragment) {
-        push_stage_uniforms(command, pinned_fragment, true, "pinned variant", fragment_uniforms,
-                            &state.pass_uniforms);
-        bind_stage_textures(pass, pinned_fragment, true, "pinned variant fragment",
-                            fragment_textures, &state.pass_uniforms);
-        bind_stage_storage(pass, pinned_fragment, true, "pinned variant fragment",
-                           state.storage_binding_scratch, fragment_storage, &state.pass_uniforms);
-    }
+    push_stage_uniforms(command, pinned_fragment, true, "pinned variant", fragment_uniforms,
+                        &state.pass_uniforms);
+    bind_stage_textures(pass, pinned_fragment, true, "pinned variant fragment", fragment_textures,
+                        &state.pass_uniforms);
+    bind_stage_storage(pass, pinned_fragment, true, "pinned variant fragment",
+                       state.storage_binding_scratch, fragment_storage, &state.pass_uniforms);
     bind_stage_storage(pass, pinned_vertex, false, "pinned variant vertex",
                        state.storage_binding_scratch, vertex_storage, &state.pass_uniforms);
     bind_stage_textures(pass, pinned_vertex, false, "pinned variant vertex", vertex_textures,
@@ -2136,10 +2112,9 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
                           std::uint32_t esm_shadow_index,
                           std::optional<SDL_GPUSampleCount> task_samples,
                           std::optional<ShaderTaskTarget> target, bool alpha_to_coverage) {
-    const bool prepass_equal = target && target->prepass_equal;
     const std::size_t variant_key = pal::variant_pipeline_key(
         pal::esm_keyed_variant(variant, upstream::standard_variants.size(), esm_shadow_index), kind,
-        {shadow_pass, alpha_to_coverage, prepass_equal});
+        {shadow_pass, alpha_to_coverage});
     const auto color_format = target ? target->color : state.frame_color_format;
     const auto depth_format =
         target ? target->depth
@@ -2171,24 +2146,12 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
         fragment_slots = state.standard_fragment_slots[variant];
     }
     const upstream::StandardVariantEntry& entry = upstream::standard_variants[variant];
-    const bool depth_prepass =
-        target && target->color == SDL_GPU_TEXTUREFORMAT_INVALID && !entry.no_color_output;
     const std::string vertex_name = standard_stage_name(entry.vertex_shader);
+    const std::string fragment_name = standard_stage_name(entry.fragment_shader);
     auto vertex_shader =
         load_shader(state.device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
-    OwnedSdlShader fragment_shader;
-    SDL_GPUShader* fragment_shader_handle = nullptr;
-    if (depth_prepass) {
-        if (!state.depth_only_fragment_shader) {
-            gpu_error("Depth prepass requires the depth-only fragment shader.");
-        }
-        fragment_shader_handle = state.depth_only_fragment_shader.get();
-    } else {
-        const std::string fragment_name = standard_stage_name(entry.fragment_shader);
-        fragment_shader =
-            load_shader(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT, fragment_slots);
-        fragment_shader_handle = fragment_shader.get();
-    }
+    auto fragment_shader =
+        load_shader(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT, fragment_slots);
     std::vector<SDL_GPUVertexAttribute> attributes;
     attributes.reserve(entry.attribute_count);
     for (std::size_t index = 0; index < entry.attribute_count; ++index) {
@@ -2221,7 +2184,7 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
     }
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = vertex_shader.get();
-    info.fragment_shader = fragment_shader_handle;
+    info.fragment_shader = fragment_shader.get();
     std::array<SDL_GPUVertexBufferDescription, vertex_streams.size()> vertex_buffers{};
     const Uint32 vertex_buffer_count = fill_variant_vertex_buffers(attributes, vertex_buffers);
     info.vertex_input_state = SDL_GPUVertexInputState{
@@ -2238,17 +2201,12 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
     apply_pass_depth_state(info, state, shadow_pass, task_samples, target);
     // The pin's pipeline owners enable coverage for a flagged material on a
     // multisampled target (`sig._sampleCount > 1 && resolver(material)`).
-    info.multisample_state.enable_alpha_to_coverage =
-        depth_prepass ? false
-                      : alpha_to_coverage_enabled(
-                            alpha_to_coverage,
-                            gpu_sample_count_value(info.multisample_state.sample_count));
-    info.depth_stencil_state.enable_depth_write =
-        prepass_equal ? false : (depth_prepass || entry.no_color_output || !transparent);
+    info.multisample_state.enable_alpha_to_coverage = alpha_to_coverage_enabled(
+        alpha_to_coverage, gpu_sample_count_value(info.multisample_state.sample_count));
+    info.depth_stencil_state.enable_depth_write = entry.no_color_output || !transparent;
     info.depth_stencil_state.enable_depth_write &= info.target_info.has_depth_stencil_target;
-    const bool no_color = depth_prepass || entry.no_color_output;
-    info.target_info.color_target_descriptions = no_color ? nullptr : &color_target;
-    info.target_info.num_color_targets = no_color ? 0 : 1;
+    info.target_info.color_target_descriptions = entry.no_color_output ? nullptr : &color_target;
+    info.target_info.num_color_targets = entry.no_color_output ? 0 : 1;
     // A geometry-output MRT variant draws into its task's own
     // attachments, exactly as the PBR sibling does and through the same
     // shared builder.
@@ -2491,15 +2449,10 @@ void draw_standard_variant(
         return;
     }
 #endif
-    const bool skip_fragment =
-        target && target->color == SDL_GPU_TEXTUREFORMAT_INVALID &&
-        !upstream::standard_variants[variant].no_color_output;
     push_stage_uniforms(command, state.standard_vertex_slots[variant], false, "standard variant",
                         vertex_uniforms, &state.pass_uniforms);
-    if (!skip_fragment) {
-        push_stage_uniforms(command, state.standard_fragment_slots[variant], true,
-                            "standard variant", fragment_uniforms, &state.pass_uniforms);
-    }
+    push_stage_uniforms(command, state.standard_fragment_slots[variant], true, "standard variant",
+                        fragment_uniforms, &state.pass_uniforms);
     const auto bind_textures = [&](bool fragment) {
         bind_stage_textures(
             pass, (fragment ? state.standard_fragment_slots : state.standard_vertex_slots)[variant],
@@ -2510,14 +2463,12 @@ void draw_standard_variant(
             &state.pass_uniforms);
     };
     bind_textures(false);
-    if (!skip_fragment) {
-        bind_textures(true);
-        // The gp block the shader compile demoted out of the uniform slots:
-        // SDL_GPU caps those at four per stage and a geometry fragment spends all
-        // four on scene, lights, mesh and mat.
-        bind_stage_storage(pass, fragment_slots, true, "standard variant fragment",
-                           state.storage_binding_scratch, fragment_storage, &state.pass_uniforms);
-    }
+    bind_textures(true);
+    // The gp block the shader compile demoted out of the uniform slots:
+    // SDL_GPU caps those at four per stage and a geometry fragment spends all
+    // four on scene, lights, mesh and mat.
+    bind_stage_storage(pass, fragment_slots, true, "standard variant fragment",
+                       state.storage_binding_scratch, fragment_storage, &state.pass_uniforms);
     // The morph arms' deltas and weights, by the pin's own names.
     bind_stage_storage(pass, vertex_slots, false, "standard variant vertex",
                        state.storage_binding_scratch, vertex_storage, &state.pass_uniforms);
