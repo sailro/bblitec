@@ -76,10 +76,10 @@ export class VatLowerer {
 #include <bblite/js_json.hpp>
 
 #include <algorithm>
-#include <cmath>
-#include <limits>
-${options.prepared ? "#include <cstring>\n" : ""}#include <stdexcept>
-
+${options.prepared ? "#include <array>\n" : ""}#include <cmath>
+${options.prepared ? "#include <cstring>\n#include <iterator>\n" : ""}#include <limits>
+#include <stdexcept>
+${options.prepared ? "#include <unordered_map>\n" : ""}
 namespace bbl {
 namespace {
 
@@ -266,6 +266,64 @@ void seek_vat(Engine& engine, double seconds) {
         return `
 namespace {
 ${lowerPreparedVatValidation(this.context)}
+
+// A payload's floats read from its bytes: a view of a fetched bundle holds
+// bytes and no float objects, so each element is loaded by value. Random
+// access lets the texel vector allocate once and fill without a zero pass.
+struct VatFloatBits {
+    using iterator_category = std::random_access_iterator_tag;
+    using value_type = float;
+    using difference_type = std::ptrdiff_t;
+    using pointer = const float*;
+    using reference = float;
+    static constexpr difference_type stride = sizeof(float);
+    const std::uint8_t* at = nullptr;
+    float operator*() const {
+        float value;
+        std::memcpy(&value, at, sizeof(value));
+        return value;
+    }
+    VatFloatBits& operator+=(difference_type count) {
+        at += count * stride;
+        return *this;
+    }
+    VatFloatBits& operator++() { return *this += 1; }
+    VatFloatBits operator++(int) {
+        const VatFloatBits before = *this;
+        ++*this;
+        return before;
+    }
+    difference_type operator-(const VatFloatBits& other) const {
+        return (at - other.at) / stride;
+    }
+    bool operator==(const VatFloatBits& other) const { return at == other.at; }
+};
+
+// Where sharing looks for a payload's equal: its width and length, then a
+// bounded sample of its bytes (both ends and evenly spaced interior words),
+// so the cost does not grow with the payload. Equal payloads always agree;
+// the caller settles the rest by comparing bytes.
+std::uint64_t vat_payload_key(
+    std::uint32_t width,
+    std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t edge = 256u;
+    constexpr std::size_t samples = 64u;
+    const std::array<std::uint64_t, 2> shape{width, bytes.size()};
+    const std::uint64_t seed =
+        hash_bytes(shape.data(), sizeof(shape));
+    if (bytes.size() <= edge * 2u + samples * sizeof(std::uint64_t))
+        return hash_bytes(bytes.data(), bytes.size(), seed);
+    std::array<std::uint64_t, samples> interior{};
+    const std::size_t step =
+        (bytes.size() - edge * 2u - sizeof(std::uint64_t)) / samples;
+    for (std::size_t sample = 0; sample < samples; ++sample) {
+        std::memcpy(&interior[sample], bytes.data() + edge + sample * step,
+            sizeof(std::uint64_t));
+    }
+    return hash_bytes(bytes.data() + bytes.size() - edge, edge,
+        hash_bytes(interior.data(), sizeof(interior),
+            hash_bytes(bytes.data(), edge, seed)));
+}
 } // namespace
 
 js::Array<VatBake> create_vat_bakes(
@@ -282,29 +340,38 @@ js::Array<VatBake> create_vat_bakes(
         std::span<std::uint8_t> bytes;
     };
     std::vector<UniqueTexture> unique;
+    // The unique textures by payload key; bytes are compared only within one.
+    std::unordered_map<std::uint64_t, std::vector<std::size_t>> keyed;
     js::Array<VatBake> results;
     for (std::size_t index = 0; index < validated.size(); ++index) {
         VatBakeRecord& bake = validated[index];
-        const auto bytes = bbl::js::typed_array_bytes(prepared[index].data);
+        const js::F32Array& data = prepared[index].data;
+        const auto bytes = bbl::js::typed_array_bytes(data);
         const std::uint32_t width = bake.bone_count * 4u;
-        const auto shared = std::find_if(unique.begin(), unique.end(),
-            [&](const UniqueTexture& candidate) {
-                return candidate.texture.texels->width == width &&
-                       candidate.bytes.size() == bytes.size() &&
-                       std::memcmp(candidate.bytes.data(), bytes.data(), bytes.size()) == 0;
+        std::vector<std::size_t>& candidates = keyed[vat_payload_key(width, bytes)];
+        const auto shared = std::find_if(candidates.begin(), candidates.end(),
+            [&](std::size_t candidate) {
+                const UniqueTexture& other = unique[candidate];
+                return other.texture.texels->width == width &&
+                       other.bytes.size() == bytes.size() &&
+                       (other.bytes.data() == bytes.data() ||
+                        std::memcmp(other.bytes.data(), bytes.data(), bytes.size()) == 0);
             });
-        if (shared != unique.end()) {
-            bake.texture = shared->texture;
+        if (shared != candidates.end()) {
+            bake.texture = unique[*shared].texture;
         } else {
-            // A payload is usually a view of a fetched bundle, so its bytes
-            // are copied from the buffer rather than iterated.
             auto texels = std::make_shared<GpuTextureTexels>();
             texels->width = width;
             texels->height = bake.frame_count;
-            texels->rgba.resize(prepared[index].data.size());
-            std::memcpy(texels->rgba.data(), bytes.data(), bytes.size());
+            if (data.owns_elements()) {
+                texels->rgba.assign(data.begin(), data.end());
+            } else {
+                texels->rgba.assign(VatFloatBits{bytes.data()},
+                    VatFloatBits{bytes.data() + bytes.size()});
+            }
             auto texture = publish_gpu_texture_identity(engine);
             texture.texels = std::move(texels);
+            candidates.push_back(unique.size());
             bake.texture = unique.emplace_back(UniqueTexture{std::move(texture), bytes}).texture;
         }
         results.push_back(vat_store_bake(engine, std::move(bake)));
