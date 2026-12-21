@@ -1,0 +1,116 @@
+Give every submitted D3D12 command buffer its own reference on its in-flight
+fence. SDL_SubmitGPUCommandBufferAndAcquireFence handed the only reference to
+the caller, so once the caller released a signaled fence it returned to the
+LIFO pool, and the next submission took it back and reset it to unsignaled
+before polling the submitted command buffers: the earlier command buffer was
+never seen as complete, and its descriptor heaps, uniform buffers and resource
+references were never reclaimed. D3D12_INTERNAL_Submit now takes a second
+reference for the caller, D3D12_INTERNAL_CleanCommandBuffer always releases the
+command buffer's reference, and failed submissions release theirs.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 3dad772..7dea357 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -1071,7 +1071,6 @@ struct D3D12CommandBuffer
+     ID3D12CommandAllocator *commandAllocator;
+     ID3D12GraphicsCommandList *graphicsCommandList;
+     D3D12Fence *inFlightFence;
+-    bool autoReleaseFence;
+ 
+     // Presentation data
+     D3D12PresentData *presentDatas;
+@@ -9312,8 +9311,6 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
+     D3D12_INTERNAL_ResetTrackedResourceSets(commandBuffer);
+     D3D12_INTERNAL_ResetLazyResourceStates(commandBuffer);
+ 
+-    commandBuffer->autoReleaseFence = true;
+-
+     return (SDL_GPUCommandBuffer *)commandBuffer;
+ }
+ 
+@@ -9680,8 +9677,8 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+     // Reset presentation
+     commandBuffer->presentDataCount = 0;
+ 
+-    // The fence is now available (unless SubmitAndAcquireFence was called)
+-    if (commandBuffer->autoReleaseFence) {
++    // Release the command buffer's fence reference (a canceled command buffer has no fence)
++    if (commandBuffer->inFlightFence != NULL) {
+         D3D12_ReleaseFence(
+             (SDL_GPURenderer *)renderer,
+             (SDL_GPUFence *)commandBuffer->inFlightFence);
+@@ -9717,8 +9714,9 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+     return true;
+ }
+ 
+-static bool D3D12_Submit(
+-    SDL_GPUCommandBuffer *commandBuffer)
++static bool D3D12_INTERNAL_Submit(
++    SDL_GPUCommandBuffer *commandBuffer,
++    SDL_GPUFence **acquiredFence)
+ {
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+     D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
+@@ -9784,10 +9782,24 @@ static bool D3D12_Submit(
+         d3d12CommandBuffer->inFlightFence->handle,
+         D3D12_FENCE_SIGNAL_VALUE);
+     if (FAILED(res)) {
++        D3D12_ReleaseFence(
++            (SDL_GPURenderer *)renderer,
++            (SDL_GPUFence *)d3d12CommandBuffer->inFlightFence);
++        d3d12CommandBuffer->inFlightFence = NULL;
+         SDL_UnlockMutex(renderer->submitLock);
+         CHECK_D3D12_ERROR_AND_RETURN("Failed to enqueue fence signal!", false);
+     }
+ 
++    /* The command buffer keeps its own reference until it is cleaned, so the
++     * fence cannot return to the pool and be reset by a later submission while
++     * this command buffer is still waiting on it. SubmitAndAcquireFence gets a
++     * second reference for the caller.
++     */
++    if (acquiredFence != NULL) {
++        (void)SDL_AtomicIncRef(&d3d12CommandBuffer->inFlightFence->referenceCount);
++        *acquiredFence = (SDL_GPUFence *)d3d12CommandBuffer->inFlightFence;
++    }
++
+     // Mark the command buffer as submitted
+     if (renderer->submittedCommandBufferCount + 1 >= renderer->submittedCommandBufferCapacity) {
+         renderer->submittedCommandBufferCapacity = renderer->submittedCommandBufferCount + 1;
+@@ -9876,15 +9888,25 @@ static bool D3D12_Submit(
+     return result;
+ }
+ 
++static bool D3D12_Submit(
++    SDL_GPUCommandBuffer *commandBuffer)
++{
++    return D3D12_INTERNAL_Submit(commandBuffer, NULL);
++}
++
+ static SDL_GPUFence *D3D12_SubmitAndAcquireFence(
+     SDL_GPUCommandBuffer *commandBuffer)
+ {
+-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+-    d3d12CommandBuffer->autoReleaseFence = false;
+-    if (!D3D12_Submit(commandBuffer)) {
++    SDL_GPURenderer *renderer = (SDL_GPURenderer *)((D3D12CommandBuffer *)commandBuffer)->renderer;
++    SDL_GPUFence *fence = NULL;
++
++    if (!D3D12_INTERNAL_Submit(commandBuffer, &fence)) {
++        if (fence != NULL) {
++            D3D12_ReleaseFence(renderer, fence);
++        }
+         return NULL;
+     }
+-    return (SDL_GPUFence *)d3d12CommandBuffer->inFlightFence;
++    return fence;
+ }
+ 
+ static bool D3D12_Cancel(
+@@ -9899,7 +9921,6 @@ static bool D3D12_Cancel(
+     res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
+     CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
+ 
+-    d3d12CommandBuffer->autoReleaseFence = false;
+     SDL_LockMutex(renderer->submitLock);
+     result = D3D12_INTERNAL_CleanCommandBuffer(renderer, d3d12CommandBuffer, true);
+     SDL_UnlockMutex(renderer->submitLock);

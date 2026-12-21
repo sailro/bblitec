@@ -363,6 +363,20 @@
       "variants": ["vcpkg", "trimmed"]
     },
     {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-command-buffer-fence-ref.patch",
+      "purpose": "Submitted D3D12 command buffers hold their own in-flight fence reference, so a fence the caller of SubmitAndAcquireFence releases is not pooled and reset before they are cleaned",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/vulkan-command-buffer-fence-ref.patch",
+      "purpose": "Submitted Vulkan command buffers hold their own in-flight fence reference, so a fence the caller of SubmitAndAcquireFence releases is not pooled and reset before they are cleaned",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
       "library": "sdl3-image",
       "file": "native/vcpkg-overlay-ports/sdl3-image/dependencies.diff",
       "purpose": "vcpkg's dependency discovery for SDL_image codecs",
