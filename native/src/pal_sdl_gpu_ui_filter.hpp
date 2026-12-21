@@ -335,12 +335,17 @@ inline void render_ui_composite_sdl_gpu(
         [&](UiFilterSdlResources::Workspace&,
             UiFilterTargets<UiFilterSdlResources::Texture>& textures, const auto& plan) {
             for (const auto& draw : plan.draws) {
-                auto* output = textures.output(draw).ensure(
+                auto& output_tex = textures.output(draw);
+                auto* output = output_tex.ensure(
                     device, draw.width, draw.height, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
                     &resources.pool);
+                const bool exact_backing = output_tex.backing_width == draw.width &&
+                                           output_tex.backing_height == draw.height;
                 SDL_GPUColorTargetInfo attachment{};
                 attachment.texture = output;
-                attachment.load_op = SDL_GPU_LOADOP_CLEAR;
+                attachment.load_op =
+                    exact_backing ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_CLEAR;
+                attachment.clear_color = SDL_FColor{0, 0, 0, 0};
                 attachment.store_op = SDL_GPU_STOREOP_STORE;
                 SdlRenderPass pass{SDL_BeginGPURenderPass(command, &attachment, 1, nullptr)};
                 if (!pass)

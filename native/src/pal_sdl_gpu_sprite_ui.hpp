@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -907,6 +908,38 @@ sprite_ui_sdl_gpu_color_target_pipeline(const SpriteUiSdlResources& ui) {
     return ui.color_composite_pipeline ? ui.color_composite_pipeline : ui.color_pipeline;
 }
 
+struct SpriteUiSdlGpuProfileHooks {
+    void* context = nullptr;
+    bool (*begin_span)(void* context, SDL_GPUCommandBuffer* command, const char* name,
+                       std::uint32_t* out_end_index) = nullptr;
+    void (*end_span)(void* context, SDL_GPUCommandBuffer* command,
+                     std::uint32_t end_index) = nullptr;
+};
+
+namespace detail {
+
+struct ScopedUiGpuSpan {
+    const SpriteUiSdlGpuProfileHooks* hooks = nullptr;
+    SDL_GPUCommandBuffer* command = nullptr;
+    std::uint32_t end_index = 0;
+    bool active = false;
+
+    ScopedUiGpuSpan(const SpriteUiSdlGpuProfileHooks* h, SDL_GPUCommandBuffer* cmd,
+                    const char* name)
+        : hooks(h), command(cmd) {
+        if (hooks && hooks->begin_span)
+            active = hooks->begin_span(hooks->context, command, name, &end_index);
+    }
+    ~ScopedUiGpuSpan() {
+        if (active && hooks && hooks->end_span && std::uncaught_exceptions() == 0)
+            hooks->end_span(hooks->context, command, end_index);
+    }
+    ScopedUiGpuSpan(const ScopedUiGpuSpan&) = delete;
+    ScopedUiGpuSpan& operator=(const ScopedUiGpuSpan&) = delete;
+};
+
+} // namespace detail
+
 struct SpriteUiSdlCpuSample {
     double resources_ms = 0, geometry_upload_ms = 0, texture_upload_ms = 0;
     double upload_batch_ms = 0, record_ms = 0;
@@ -1193,7 +1226,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
     bool clear_destination = false,
     [[maybe_unused]] const UiOverlayPlan* precomputed_overlay_plan = nullptr,
     [[maybe_unused]] SDL_GPUTextureFormat external_canvas_format = SDL_GPU_TEXTUREFORMAT_INVALID,
-    std::uint32_t destination_width = 0, std::uint32_t destination_height = 0) {
+    std::uint32_t destination_width = 0, std::uint32_t destination_height = 0,
+    const SpriteUiSdlGpuProfileHooks* gpu_profile = nullptr) {
     const double started = cpu_sample ? monotonic_milliseconds() : 0;
     const auto clear_target_pass = [&](SDL_GPUTexture* clear_tex, SDL_FColor color) {
         SDL_GPUColorTargetInfo clear_info{};
@@ -1224,8 +1258,10 @@ inline void render_sprite_ui_sdl_gpu_frame(
         cpu_sample->textures_released += released;
     if ((frame.draws.empty() && frame.operations.empty()) || frame.width == 0 ||
         frame.height == 0) {
-        if (clear_destination && destination_clear)
+        if (clear_destination && destination_clear) {
+            const detail::ScopedUiGpuSpan span(gpu_profile, command, "clear");
             clear_target_pass(target, *destination_clear);
+        }
         ui.overlay_valid = false;
         ui.overlay_dirty_rects.clear();
         ui.prev_overlay.clear();
@@ -1236,13 +1272,21 @@ inline void render_sprite_ui_sdl_gpu_frame(
             cpu_sample->resources_ms = monotonic_milliseconds() - started;
         return;
     }
+    const bool backdrop_uses_filter =
+        std::any_of(frame.backdrops.begin(), frame.backdrops.end(), [](const UiBackdrop& b) {
+            return b.blur_radius > 0 &&
+                   b.blur_radius < static_cast<std::int32_t>(b.blur_weights.size());
+        });
     if (cpu_sample) {
         cpu_sample->pipelines_created += ui.color_pipeline ? 0 : (layer_samples ? 6 : 4);
         cpu_sample->pipelines_created += !frame.backdrops.empty() && !ui.backdrop.pipeline ? 2 : 0;
+        cpu_sample->pipelines_created += backdrop_uses_filter && !ui.filters.pipeline ? 1 : 0;
     }
     create_sprite_ui_sdl_gpu_resources(device, target_format, ui, layer_samples);
     if (!frame.backdrops.empty())
         ensure_sprite_ui_sdl_gpu_backdrop_pipeline(device, ui);
+    if (backdrop_uses_filter)
+        ui.filters.ensure_pipeline(device);
 
     // The recorder appended the full-frame composite quad after the RmlUi
     // draws (`frame.composite_first_index` names it), so the aggregate
@@ -1494,7 +1538,12 @@ inline void render_sprite_ui_sdl_gpu_frame(
         ui.geometry_uploaded = true;
     }
     const double geometry_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
-    uploads.record(command);
+    if (uploads.pending_bytes() > 0) {
+        const detail::ScopedUiGpuSpan span(gpu_profile, command, "upload");
+        uploads.record(command);
+    } else {
+        uploads.record(command);
+    }
     const double upload_finished = cpu_sample ? monotonic_milliseconds() : 0;
 
     SDL_GPUGraphicsPipeline* const target_pipeline = sprite_ui_sdl_gpu_target_pipeline(ui);
@@ -1540,7 +1589,9 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                            std::optional<SDL_FColor> segment_clear,
                                            std::size_t segment_start, bool has_external,
                                            bool clear_root, bool skip_backdrops = false,
-                                           UiOverlayDirtyRects* dirty_rects = nullptr) {
+                                           UiOverlayDirtyRects* dirty_rects = nullptr,
+                                           const SpriteUiSdlGpuProfileHooks* segment_profile =
+                                               nullptr) {
         bool root_cleared = !clear_root || !segment_clear.has_value();
         const auto ensure_root_cleared = [&] {
             if (root_cleared)
@@ -1573,6 +1624,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     draw_begin = segment_start;
                 if (draw_begin >= draw_end)
                     return;
+                const detail::ScopedUiGpuSpan draw_span(segment_profile, command, "ui_draws");
                 if (cpu_sample)
                     ++cpu_sample->segments;
                 auto* draw_target =
@@ -1770,10 +1822,13 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                 static_cast<int>(frame.height));
                             dirty_rects->add(UiScissorRect{bl, bt, br - bl, bb - bt});
                         }
+                        const detail::ScopedUiGpuSpan backdrop_span(segment_profile, command,
+                                                                    "backdrop");
                         ensure_root_cleared();
                         render_ui_backdrop_sdl_gpu(device, command, segment_root, ui.vertices,
                                                    ui.indices, ui.sampler, target_pipeline,
-                                                   ui.backdrop, frame, operation.index);
+                                                   ui.backdrop, frame, operation.index,
+                                                   ui.filters.pipeline);
                     }
                 } else {
                     const auto& composite = frame.composites[operation.index];
@@ -1788,6 +1843,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                                            static_cast<int>(frame.height)});
                         }
                     }
+                    const detail::ScopedUiGpuSpan composite_span(segment_profile, command,
+                                                                 "filter_composite");
                     if (composite.destination == 0 || composite.reads_layer(0))
                         ensure_root_cleared();
                     if (composite.blend == UiBlendMode::Multiply)
@@ -1801,7 +1858,10 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     consume_layer_uses(composite.destination, 1);
                 }
             });
-        ensure_root_cleared();
+        if (!root_cleared) {
+            const detail::ScopedUiGpuSpan clear_span(segment_profile, command, "clear");
+            ensure_root_cleared();
+        }
         ui.filters.finish_frame(device, frame.composites.size());
         ui.profile.composed(policy.counts);
     };
@@ -1865,6 +1925,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                 if (partial_plan.status == detail::UiOverlayPartialPlan::Status::unchanged) {
                     ui.filters.pool.advance_frame(device);
                 } else if (partial_plan.status == detail::UiOverlayPartialPlan::Status::partial) {
+                    const detail::ScopedUiGpuSpan overlay_span(gpu_profile, command,
+                                                               "overlay_partial");
                     const detail::UiPixelBox& dbox = partial_plan.dirty_box;
                     const SDL_Rect dirty_clip{dbox.left, dbox.top, dbox.right - dbox.left,
                                               dbox.bottom - dbox.top};
@@ -2434,6 +2496,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     ui.filters.finish_frame(device, frame.composites.size());
                     save_prev_overlay();
                 } else {
+                    const detail::ScopedUiGpuSpan overlay_span(gpu_profile, command, "overlay");
                     ui.overlay_valid = false;
                     ui.overlay_dirty_rects.clear();
                     SDL_GPUColorTargetInfo clear_target{};
@@ -2448,7 +2511,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     clear_pass.end();
                     record_frame_segments(overlay_target, SDL_FColor{0, 0, 0, 0},
                                           overlay_plan->prefix_end, false, false, skip_backdrops,
-                                          &ui.overlay_dirty_rects);
+                                          &ui.overlay_dirty_rects, nullptr);
                     ui.overlay_prefix_end = overlay_plan->prefix_end;
                     ui.overlay_skip_backdrops = skip_backdrops;
                     ui.overlay_valid = true;
@@ -2459,15 +2522,18 @@ inline void render_sprite_ui_sdl_gpu_frame(
             }
             std::vector<SDL_GPUTexture*> prepared_backdrops;
             prepared_backdrops.reserve(overlay_plan->backdrops.size());
-            for (const UiCanvasBackdropSource& source : overlay_plan->backdrops) {
-                SDL_GPUTexture* const canvas_tex = external_texture(source.canvas_texture_id);
-                if (!canvas_tex) {
-                    prepared_backdrops.push_back(nullptr);
-                    continue;
+            if (!overlay_plan->backdrops.empty()) {
+                const detail::ScopedUiGpuSpan backdrop_span(gpu_profile, command, "backdrop");
+                for (const UiCanvasBackdropSource& source : overlay_plan->backdrops) {
+                    SDL_GPUTexture* const canvas_tex = external_texture(source.canvas_texture_id);
+                    if (!canvas_tex) {
+                        prepared_backdrops.push_back(nullptr);
+                        continue;
+                    }
+                    prepared_backdrops.push_back(prepare_ui_backdrop_sdl_gpu(
+                        device, command, canvas_tex, ui.vertices, ui.indices, ui.sampler,
+                        ui.backdrop, frame, source.backdrop_index, ui.filters.pipeline));
                 }
-                prepared_backdrops.push_back(prepare_ui_backdrop_sdl_gpu(
-                    device, command, canvas_tex, ui.vertices, ui.indices, ui.sampler, ui.backdrop,
-                    frame, source.backdrop_index));
             }
             const auto projection = ui_ortho_projection(frame.width, frame.height);
             const std::optional<std::size_t> opaque_draw = overlay_plan->opaque_full_frame_draw;
@@ -2475,116 +2541,124 @@ inline void render_sprite_ui_sdl_gpu_frame(
                 opaque_draw.has_value() && *opaque_draw < overlay_plan->prefix_end &&
                 ui.opaque_target_pipeline != nullptr &&
                 external_texture(frame.draws[*opaque_draw].texture_id) != nullptr;
-            SDL_GPUColorTargetInfo color_target{};
-            color_target.texture = target;
-            color_target.load_op = prefix_overwrites_target
-                                       ? SDL_GPU_LOADOP_DONT_CARE
-                                       : ((clear_destination && destination_clear)
-                                              ? SDL_GPU_LOADOP_CLEAR
-                                              : SDL_GPU_LOADOP_LOAD);
-            color_target.store_op = SDL_GPU_STOREOP_STORE;
-            color_target.clear_color = destination_clear.value_or(SDL_FColor{});
-            SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
-            if (!pass)
-                gpu_error("SDL_BeginGPURenderPass UI overlay composite");
-            SDL_GPUGraphicsPipeline* bound_pass_pipeline =
-                prefix_overwrites_target ? ui.opaque_target_pipeline : target_pipeline;
-            SDL_BindGPUGraphicsPipeline(pass, bound_pass_pipeline);
-            SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
-            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-            SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(),
-                                                     sizeof(projection));
-            SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
-                                                     sizeof(translation));
-            SDL_GPUGraphicsPipeline* const color_target_pipeline =
-                sprite_ui_sdl_gpu_color_target_pipeline(ui);
-            const std::size_t prefix_start = prefix_overwrites_target ? *opaque_draw : 0u;
-            for (std::size_t draw_index = prefix_start; draw_index < overlay_plan->prefix_end;
-                 ++draw_index) {
-                const UiRenderDraw& draw = frame.draws[draw_index];
-                const std::optional<UiScissorRect> scissor =
-                    clamped_ui_scissor(draw, frame.width, frame.height);
-                if (!scissor)
-                    continue;
-                SDL_GPUTexture* texture = nullptr;
-                if (draw.texture_id) {
-                    texture = external_texture(draw.texture_id);
-                    if (!texture)
+            {
+                const detail::ScopedUiGpuSpan composite_span(gpu_profile, command, "composite");
+                SDL_GPUColorTargetInfo color_target{};
+                color_target.texture = target;
+                color_target.load_op = prefix_overwrites_target
+                                           ? SDL_GPU_LOADOP_DONT_CARE
+                                           : ((clear_destination && destination_clear)
+                                                  ? SDL_GPU_LOADOP_CLEAR
+                                                  : SDL_GPU_LOADOP_LOAD);
+                color_target.store_op = SDL_GPU_STOREOP_STORE;
+                color_target.clear_color = destination_clear.value_or(SDL_FColor{});
+                SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
+                if (!pass)
+                    gpu_error("SDL_BeginGPURenderPass UI overlay composite");
+                SDL_GPUGraphicsPipeline* bound_pass_pipeline =
+                    prefix_overwrites_target ? ui.opaque_target_pipeline : target_pipeline;
+                SDL_BindGPUGraphicsPipeline(pass, bound_pass_pipeline);
+                SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
+                SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(),
+                                                         sizeof(projection));
+                SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
+                                                         sizeof(translation));
+                SDL_GPUGraphicsPipeline* const color_target_pipeline =
+                    sprite_ui_sdl_gpu_color_target_pipeline(ui);
+                const std::size_t prefix_start = prefix_overwrites_target ? *opaque_draw : 0u;
+                for (std::size_t draw_index = prefix_start; draw_index < overlay_plan->prefix_end;
+                     ++draw_index) {
+                    const UiRenderDraw& draw = frame.draws[draw_index];
+                    const std::optional<UiScissorRect> scissor =
+                        clamped_ui_scissor(draw, frame.width, frame.height);
+                    if (!scissor)
                         continue;
-                }
-                const SDL_Rect clip{scissor->left, scissor->top, scissor->width, scissor->height};
-                SDL_SetGPUScissor(pass, &clip);
-                SDL_GPUGraphicsPipeline* const next_pipeline =
-                    (prefix_overwrites_target && draw_index == *opaque_draw)
-                        ? ui.opaque_target_pipeline
-                        : (texture ? target_pipeline : color_target_pipeline);
-                if (bound_pass_pipeline != next_pipeline) {
-                    SDL_BindGPUGraphicsPipeline(pass, next_pipeline);
-                    bound_pass_pipeline = next_pipeline;
-                }
-                if (texture) {
-                    SDL_GPUSampler* const sampler =
-                        draw.nearest_sampling ? ui.nearest_sampler : ui.sampler;
-                    const SDL_GPUTextureSamplerBinding texture_binding{texture, sampler};
-                    SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
-                }
-                count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, draw.index_count, 1,
-                               draw.first_index, 0, 0);
-                if (cpu_sample)
-                    ++cpu_sample->draws;
-            }
-            if (bound_pass_pipeline != target_pipeline)
-                SDL_BindGPUGraphicsPipeline(pass, target_pipeline);
-            const SDL_Rect full_clip{0, 0, static_cast<int>(frame.width),
-                                     static_cast<int>(frame.height)};
-            SDL_SetGPUScissor(pass, &full_clip);
-            for (std::size_t i = 0; i < overlay_plan->backdrops.size(); ++i) {
-                SDL_GPUTexture* const blurred = prepared_backdrops[i];
-                if (!blurred)
-                    continue;
-                const auto& backdrop = frame.backdrops[overlay_plan->backdrops[i].backdrop_index];
-                const SDL_GPUTextureSamplerBinding backdrop_binding{blurred, ui.sampler};
-                SDL_BindGPUFragmentSamplers(pass, 0, &backdrop_binding, 1);
-                count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, backdrop.composite_index_count,
-                               1, backdrop.composite_index(), 0, 0);
-                if (cpu_sample)
-                    ++cpu_sample->draws;
-            }
-            if (ui.overlay_dirty_rects.count > 0) {
-                const SDL_GPUTextureSamplerBinding overlay_binding{overlay_target, ui.sampler};
-                SDL_BindGPUFragmentSamplers(pass, 0, &overlay_binding, 1);
-                const int fw = static_cast<int>(frame.width);
-                const int fh = static_cast<int>(frame.height);
-                for (std::size_t ri = 0; ri < ui.overlay_dirty_rects.count; ++ri) {
-                    const UiScissorRect& rect = ui.overlay_dirty_rects.rects[ri];
-                    const int cl = std::clamp(rect.left, 0, fw);
-                    const int ct = std::clamp(rect.top, 0, fh);
-                    const int cr = std::clamp(rect.left + rect.width, 0, fw);
-                    const int cb = std::clamp(rect.top + rect.height, 0, fh);
-                    if (cr <= cl || cb <= ct)
-                        continue;
-                    const SDL_Rect overlay_clip{cl, ct, cr - cl, cb - ct};
-                    SDL_SetGPUScissor(pass, &overlay_clip);
-                    count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, 6, 1,
-                                   frame.composite_first_index, 0, 0);
+                    SDL_GPUTexture* texture = nullptr;
+                    if (draw.texture_id) {
+                        texture = external_texture(draw.texture_id);
+                        if (!texture)
+                            continue;
+                    }
+                    const SDL_Rect clip{scissor->left, scissor->top, scissor->width,
+                                        scissor->height};
+                    SDL_SetGPUScissor(pass, &clip);
+                    SDL_GPUGraphicsPipeline* const next_pipeline =
+                        (prefix_overwrites_target && draw_index == *opaque_draw)
+                            ? ui.opaque_target_pipeline
+                            : (texture ? target_pipeline : color_target_pipeline);
+                    if (bound_pass_pipeline != next_pipeline) {
+                        SDL_BindGPUGraphicsPipeline(pass, next_pipeline);
+                        bound_pass_pipeline = next_pipeline;
+                    }
+                    if (texture) {
+                        SDL_GPUSampler* const sampler =
+                            draw.nearest_sampling ? ui.nearest_sampler : ui.sampler;
+                        const SDL_GPUTextureSamplerBinding texture_binding{texture, sampler};
+                        SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
+                    }
+                    count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, draw.index_count, 1,
+                                   draw.first_index, 0, 0);
                     if (cpu_sample)
                         ++cpu_sample->draws;
                 }
+                if (bound_pass_pipeline != target_pipeline)
+                    SDL_BindGPUGraphicsPipeline(pass, target_pipeline);
+                const SDL_Rect full_clip{0, 0, static_cast<int>(frame.width),
+                                         static_cast<int>(frame.height)};
+                SDL_SetGPUScissor(pass, &full_clip);
+                for (std::size_t i = 0; i < overlay_plan->backdrops.size(); ++i) {
+                    SDL_GPUTexture* const blurred = prepared_backdrops[i];
+                    if (!blurred)
+                        continue;
+                    const auto& backdrop =
+                        frame.backdrops[overlay_plan->backdrops[i].backdrop_index];
+                    const SDL_GPUTextureSamplerBinding backdrop_binding{blurred, ui.sampler};
+                    SDL_BindGPUFragmentSamplers(pass, 0, &backdrop_binding, 1);
+                    count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass,
+                                   backdrop.composite_index_count, 1, backdrop.composite_index(), 0,
+                                   0);
+                    if (cpu_sample)
+                        ++cpu_sample->draws;
+                }
+                if (ui.overlay_dirty_rects.count > 0) {
+                    const SDL_GPUTextureSamplerBinding overlay_binding{overlay_target, ui.sampler};
+                    SDL_BindGPUFragmentSamplers(pass, 0, &overlay_binding, 1);
+                    const int fw = static_cast<int>(frame.width);
+                    const int fh = static_cast<int>(frame.height);
+                    for (std::size_t ri = 0; ri < ui.overlay_dirty_rects.count; ++ri) {
+                        const UiScissorRect& rect = ui.overlay_dirty_rects.rects[ri];
+                        const int cl = std::clamp(rect.left, 0, fw);
+                        const int ct = std::clamp(rect.top, 0, fh);
+                        const int cr = std::clamp(rect.left + rect.width, 0, fw);
+                        const int cb = std::clamp(rect.top + rect.height, 0, fh);
+                        if (cr <= cl || cb <= ct)
+                            continue;
+                        const SDL_Rect overlay_clip{cl, ct, cr - cl, cb - ct};
+                        SDL_SetGPUScissor(pass, &overlay_clip);
+                        count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, 6, 1,
+                                       frame.composite_first_index, 0, 0);
+                        if (cpu_sample)
+                            ++cpu_sample->draws;
+                    }
+                }
+                pass.end();
             }
-            pass.end();
         } else {
             ui.overlay_valid = false;
             ui.overlay_dirty_rects.clear();
             ui.prev_overlay.clear();
             ui.overlay.release(device, &ui.filters.pool);
-            record_frame_segments(target, destination_clear, 0, true, clear_destination);
+            record_frame_segments(target, destination_clear, 0, true, clear_destination, false,
+                                  nullptr, gpu_profile);
         }
     } else {
         ui.overlay_valid = false;
         ui.overlay_dirty_rects.clear();
         ui.prev_overlay.clear();
         ui.overlay.release(device, &ui.filters.pool);
-        record_frame_segments(target, destination_clear, 0, false, clear_destination);
+        record_frame_segments(target, destination_clear, 0, false, clear_destination, false,
+                              nullptr, gpu_profile);
     }
     if (cpu_sample) {
         cpu_sample->resources_ms = resources_finished - started;

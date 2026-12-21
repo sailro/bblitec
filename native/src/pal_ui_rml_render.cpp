@@ -513,6 +513,9 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         auto& kernel = blur_kernels[index];
         if (kernel.sigma != layer.sigma)
             kernel = make_ui_blur_kernel(layer.sigma);
+        backdrop.blur_radius = kernel.radius;
+        for (std::size_t i = 0; i < kernel.taps.size() && i < backdrop.blur_weights.size(); ++i)
+            backdrop.blur_weights[i] = static_cast<float>(kernel.taps[i]) / 255.0f;
         append_ui_backdrop_geometry(frame, backdrop, kernel, mask);
         frame.operations.push_back(
             {UiRenderOperation::Kind::Backdrop, before_draw, static_cast<std::uint32_t>(index)});

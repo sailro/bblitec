@@ -508,6 +508,8 @@ struct UiBackdrop {
     std::uint32_t height = 0;
     std::uint32_t blur_width = 0;
     std::uint32_t blur_height = 0;
+    std::int32_t blur_radius = 0;
+    std::array<float, 20> blur_weights{};
     std::uint32_t sample_index = 0;
     std::uint32_t kernel_index_count = 0;
     std::uint32_t composite_index_count = 0;

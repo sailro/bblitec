@@ -5,15 +5,145 @@
 #include "pal_sdl_gpu_offscreen.hpp"
 #include "pal_gpu_frame.hpp"
 #include "pal_sdl_gpu_sprite_ui.hpp"
+#include "pal_sdl_gpu_timestamp.hpp"
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace bbl::pal {
 namespace {
+/** Opt-in per-pass GPU timestamp dump for the Window presenter (`BBLITE_GPU_PASS_PROFILE=1`). */
+struct WindowGpuPassProfiler {
+    struct Span {
+        const char* name = "";
+        std::uint32_t begin = 0;
+        std::uint32_t end = 0;
+    };
+
+    static bool enabled() noexcept {
+        static const bool active = environment_variable("BBLITE_GPU_PASS_PROFILE") == "1";
+        return active;
+    }
+
+    bool active_frame = false;
+    std::size_t active_present_index = 0;
+    std::uint32_t next_query = 0;
+    std::vector<Span> active_spans;
+    std::shared_ptr<SdlGpuTimestampQuerySet> queries;
+    std::unique_ptr<SdlGpuTimestampReadback> pending;
+    std::size_t pending_present_index = 0;
+    std::vector<Span> pending_spans;
+
+    void begin_present(SDL_GPUDevice* device, std::size_t present_index) {
+        if (!enabled())
+            return;
+        poll();
+        active_frame = false;
+        if (pending || present_index == 0 || (present_index % 300) != 0)
+            return;
+        if (!queries) {
+            if (SDL_BBLiteGetGPUTimestampFrequency(device) == 0)
+                return;
+            queries = std::make_shared<SdlGpuTimestampQuerySet>(device, 256u);
+        }
+        active_frame = true;
+        active_present_index = present_index;
+        next_query = 0;
+        active_spans.clear();
+    }
+
+    bool begin_span(SDL_GPUCommandBuffer* command, const char* name,
+                    std::uint32_t* out_end_index) {
+        if (!active_frame || !queries || next_query + 2u > queries->count)
+            return false;
+        const std::uint32_t begin_index = next_query;
+        const std::uint32_t end_index = next_query + 1u;
+        next_query += 2u;
+        active_spans.push_back({name, begin_index, end_index});
+        if (!SDL_BBLiteWriteGPUTimestamp(command, queries->pool, begin_index))
+            gpu_error("SDL window pass profile timestamp begin");
+        *out_end_index = end_index;
+        return true;
+    }
+
+    void end_span(SDL_GPUCommandBuffer* command, std::uint32_t end_index) {
+        if (!queries)
+            return;
+        if (!SDL_BBLiteWriteGPUTimestamp(command, queries->pool, end_index))
+            gpu_error("SDL window pass profile timestamp end");
+    }
+
+    SpriteUiSdlGpuProfileHooks hooks() noexcept {
+        if (!active_frame)
+            return {};
+        return SpriteUiSdlGpuProfileHooks{
+            this,
+            [](void* ctx, SDL_GPUCommandBuffer* cmd, const char* name, std::uint32_t* out_end) {
+                return static_cast<WindowGpuPassProfiler*>(ctx)->begin_span(cmd, name, out_end);
+            },
+            [](void* ctx, SDL_GPUCommandBuffer* cmd, std::uint32_t end_idx) {
+                static_cast<WindowGpuPassProfiler*>(ctx)->end_span(cmd, end_idx);
+            },
+        };
+    }
+
+    void resolve_in_command(SDL_GPUCommandBuffer* command,
+                            std::shared_ptr<OwnedSdlFence> shared_fence) {
+        if (!active_frame)
+            return;
+        active_frame = false;
+        if (!queries || next_query == 0)
+            return;
+        pending = std::make_unique<SdlGpuTimestampReadback>(queries, next_query, command,
+                                                            std::move(shared_fence));
+        pending_present_index = active_present_index;
+        pending_spans = std::move(active_spans);
+    }
+
+    void discard_pending() noexcept {
+        pending.reset();
+        pending_spans.clear();
+    }
+
+    void poll() {
+        if (!pending)
+            return;
+        const auto raw = pending->poll();
+        if (!raw)
+            return;
+        std::vector<std::pair<std::string_view, double>> totals;
+        double total_ms = 0.0;
+        for (const Span& span : pending_spans) {
+            if (span.end >= raw->size() || (*raw)[span.end] < (*raw)[span.begin])
+                continue;
+            const double ms = static_cast<double>((*raw)[span.end] - (*raw)[span.begin]) / 1e6;
+            total_ms += ms;
+            const auto it = std::find_if(totals.begin(), totals.end(), [&](const auto& entry) {
+                return entry.first == span.name;
+            });
+            if (it != totals.end())
+                it->second += ms;
+            else
+                totals.emplace_back(span.name, ms);
+        }
+        std::stable_sort(totals.begin(), totals.end(),
+                         [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::fprintf(stderr, "[gpu][window-passes] present=%zu total_ms=%.3f |",
+                     pending_present_index, total_ms);
+        for (const auto& [name, ms] : totals)
+            std::fprintf(stderr, " %.*s=%.3f", static_cast<int>(name.size()), name.data(), ms);
+        std::fputc('\n', stderr);
+        pending.reset();
+        pending_spans.clear();
+    }
+};
+
 class SdlWindowPresenter final : public WindowPresenter {
 public:
     using Device = std::unique_ptr<SDL_GPUDevice, decltype(&SDL_DestroyGPUDevice)>;
@@ -33,19 +163,23 @@ public:
         if (!SDL_ClaimWindowForGPUDevice(device_.get(), window_))
             gpu_error("SDL_ClaimWindowForGPUDevice Window");
         try {
-            if (const SDL_PropertiesID window_props = SDL_GetWindowProperties(window_);
-                window_props && SDL_GetBooleanProperty(window_props, "bblite.gpu.display_paced",
-                                                       false)) {
-                apply_display_paced(true, false);
+            const FrameOptions frame_options = read_frame_options();
+            const SDL_PropertiesID window_props = SDL_GetWindowProperties(window_);
+            const bool display_paced =
+                window_props &&
+                SDL_GetBooleanProperty(window_props, "bblite.gpu.display_paced", false);
+            if (display_paced || frame_device_options(frame_options).immediate_present) {
+                apply_display_paced(display_paced, false);
             }
             const auto swapchain_format =
                 SDL_GetGPUSwapchainTextureFormat(device_.get(), window_);
             ui_samples_ = sprite_ui_sdl_gpu_layer_samples(
-                device_.get(), swapchain_format, read_frame_options().page_ui_sample_count());
+                device_.get(), swapchain_format, frame_options.page_ui_sample_count());
 #if BBLITE_HAS_UI
             // Pre-warm UI shaders, PSOs, and samplers on the presenter thread while the
             // application realm boots in parallel so present=0 pays zero UI PSO latency.
             create_sprite_ui_sdl_gpu_resources(device_.get(), swapchain_format, ui_, ui_samples_);
+            ui_.filters.ensure_pipeline(device_.get());
 #endif
         } catch (...) {
             release_sprite_ui_sdl_gpu_resources(device_.get(), ui_);
@@ -70,7 +204,7 @@ public:
 
     bool can_present() override {
         while (!in_flight_.empty() &&
-               SDL_QueryGPUFence(device_.get(), in_flight_.front().fence.get()))
+               SDL_QueryGPUFence(device_.get(), in_flight_.front().raw_fence()))
             in_flight_.pop_front();
         return in_flight_.size() < 3;
     }
@@ -107,7 +241,7 @@ public:
             Fence fence(command.submit_with_fence(), {device_.get()});
             if (!fence)
                 gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence Window resize clear");
-            in_flight_.push_back({std::move(fence), {}});
+            in_flight_.push_back({std::move(fence), nullptr, {}});
             return false;
         }
         const double swapchain_acquired = cpu_profile_ ? monotonic_milliseconds() : 0;
@@ -165,22 +299,46 @@ public:
             const SdlOffscreenImage* image = find_external_image(find_external_frame(id));
             return image ? image->texture : nullptr;
         };
+        if (capture.empty())
+            gpu_pass_profiler_.begin_present(device_.get(), presented_);
+        else
+            gpu_pass_profiler_.poll();
+        const SpriteUiSdlGpuProfileHooks profile_hooks = gpu_pass_profiler_.hooks();
+        const SpriteUiSdlGpuProfileHooks* active_profile_hooks =
+            gpu_pass_profiler_.active_frame ? &profile_hooks : nullptr;
         SpriteUiSdlCpuSample ui_sample;
         render_sprite_ui_sdl_gpu_frame(device_.get(), command, destination, format, ui_, ui,
                                        external_texture, cpu_profile_ ? &ui_sample : nullptr,
                                        ui_samples_, destination_clear, ui_changed, true,
                                        overlay_plan ? &*overlay_plan : nullptr,
-                                       sdl_offscreen_image_format, width, height);
+                                       sdl_offscreen_image_format, width, height,
+                                       active_profile_hooks);
         const double ui_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
-        UiSdlReadableSurface::present(command, destination, swapchain, width, height);
+        if (destination != swapchain) {
+            const detail::ScopedUiGpuSpan blit_span(active_profile_hooks, command, "present_blit");
+            UiSdlReadableSurface::present(command, destination, swapchain, width, height);
+        }
         const double blit_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
         if (!capture.empty()) {
             save_texture_png(device_.get(), command, destination, format, width, height, capture);
+        } else if (gpu_pass_profiler_.active_frame) {
+            auto shared_fence = std::make_shared<OwnedSdlFence>(
+                nullptr, OwnedSdlFence::deleter_type{device_.get()});
+            gpu_pass_profiler_.resolve_in_command(command, shared_fence);
+            SDL_GPUFence* submitted = command.submit_with_fence();
+            if (!submitted) {
+                gpu_pass_profiler_.discard_pending();
+                gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence Window");
+            }
+            shared_fence->reset(submitted);
+            in_flight_.push_back(
+                {Fence(nullptr, {device_.get()}), std::move(shared_fence),
+                 {frames.begin(), frames.end()}});
         } else {
             Fence fence(command.submit_with_fence(), {device_.get()});
             if (!fence)
                 gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence Window");
-            in_flight_.push_back({std::move(fence), {frames.begin(), frames.end()}});
+            in_flight_.push_back({std::move(fence), nullptr, {frames.begin(), frames.end()}});
         }
         if (cpu_profile_) {
             const double finished = monotonic_milliseconds();
@@ -222,25 +380,40 @@ public:
 
 private:
     void apply_display_paced(bool display_paced, bool log_profile) {
-        const auto mode = display_paced && SDL_WindowSupportsGPUPresentMode(
-                                               device_.get(), window_, SDL_GPU_PRESENTMODE_MAILBOX)
-                              ? SDL_GPU_PRESENTMODE_MAILBOX
-                              : SDL_GPU_PRESENTMODE_VSYNC;
+        const auto mode =
+            frame_device_options(read_frame_options()).immediate_present &&
+                    SDL_WindowSupportsGPUPresentMode(device_.get(), window_,
+                                                     SDL_GPU_PRESENTMODE_IMMEDIATE)
+                ? SDL_GPU_PRESENTMODE_IMMEDIATE
+                : (display_paced && SDL_WindowSupportsGPUPresentMode(
+                                        device_.get(), window_, SDL_GPU_PRESENTMODE_MAILBOX)
+                       ? SDL_GPU_PRESENTMODE_MAILBOX
+                       : SDL_GPU_PRESENTMODE_VSYNC);
         if (mode != present_mode_) {
             if (!SDL_SetGPUSwapchainParameters(device_.get(), window_,
                                                SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode))
                 gpu_error("SDL_SetGPUSwapchainParameters Window");
             present_mode_ = mode;
         }
-        if (log_profile)
+        if (log_profile) {
+            const char* mode_name = mode == SDL_GPU_PRESENTMODE_IMMEDIATE
+                                        ? "immediate"
+                                        : (mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox"
+                                                                               : "fifo");
             std::fprintf(stderr, "[window-present] backend=sdl_gpu display_paced=%d mode=%s\n",
-                         display_paced, mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "fifo");
+                         display_paced, mode_name);
+        }
     }
 
     using Fence = std::unique_ptr<SDL_GPUFence, SdlGpuDeleter<SDL_GPUFence, SDL_ReleaseGPUFence>>;
     struct InFlight {
         Fence fence;
+        std::shared_ptr<OwnedSdlFence> shared_fence;
         std::vector<WindowCanvasFrame> leases;
+
+        SDL_GPUFence* raw_fence() const noexcept {
+            return shared_fence ? shared_fence->get() : fence.get();
+        }
     };
     SDL_Window* window_;
     Device device_;
@@ -250,6 +423,7 @@ private:
     std::optional<SDL_GPUSampleCount> ui_samples_;
     UiSdlReadableSurface composite_;
     std::deque<InFlight> in_flight_;
+    WindowGpuPassProfiler gpu_pass_profiler_;
     SDL_GPUPresentMode present_mode_ = SDL_GPU_PRESENTMODE_VSYNC;
     const bool cpu_profile_ = environment_variable("BBLITE_CPU_PROFILE") == "1";
     std::size_t presented_ = 0;

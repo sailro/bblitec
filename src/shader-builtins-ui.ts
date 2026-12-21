@@ -75,11 +75,19 @@ fn clampBackingUv(uv: vec2<f32>, backingSize: vec2<f32>, scale: vec2<f32>) -> ve
     let halfTexel = vec2<f32>(0.5) / backingSize;
     return clamp(uv * scale, halfTexel, max(halfTexel, scale - halfTexel));
 }
-fn sampleSource(uv: vec2<f32>) -> vec4<f32> {
-    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return vec4<f32>(0.0); }
+fn sampleSourceEdge(uv: vec2<f32>, clampEdge: bool) -> vec4<f32> {
+    var sampleUv = uv;
+    if (clampEdge) {
+        sampleUv = clamp(sampleUv, vec2<f32>(0.0), vec2<f32>(1.0));
+    } else if (any(sampleUv < vec2<f32>(0.0)) || any(sampleUv > vec2<f32>(1.0))) {
+        return vec4<f32>(0.0);
+    }
     let backingSize = vec2<f32>(textureDimensions(sourceTexture));
-    let clamped = clampBackingUv(uv, backingSize, effect.uvScale.xy);
+    let clamped = clampBackingUv(sampleUv, backingSize, effect.uvScale.xy);
     return textureSampleLevel(sourceTexture, sourceSampler, clamped, 0.0);
+}
+fn sampleSource(uv: vec2<f32>) -> vec4<f32> {
+    return sampleSourceEdge(uv, false);
 }
 @fragment
 fn mainFragment(input: FragmentInput) -> @location(0) vec4<f32> {
@@ -95,12 +103,13 @@ fn mainFragment(input: FragmentInput) -> @location(0) vec4<f32> {
         let size = vec2<f32>(textureDimensions(sourceTexture)) * effect.uvScale.xy;
         var sum = vec4<f32>(0.0);
         let radius = i32(effect.parameters.y);
+        let clampEdge = effect.parameters.z > 0.5;
         for (var tap = -radius; tap <= radius; tap++) {
             let index = u32(abs(tap));
             let weight = effect.weights[index / 4u][index % 4u];
             if (weight == 0.0) { continue; }
             let delta = select(vec2<f32>(0.0, f32(tap) / size.y), vec2<f32>(f32(tap) / size.x, 0.0), mode == 2u);
-            sum += sampleSource(input.uv + delta) * weight;
+            sum += sampleSourceEdge(input.uv + delta, clampEdge) * weight;
         }
         return sum;
     }
