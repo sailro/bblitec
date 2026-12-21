@@ -490,10 +490,35 @@ export function resolveNativeStructFields(
             })),
         };
     });
+    const layoutsByRoot = new Map<IrLayout, IrLayout[]>();
+    const fieldNamesByRoot = new Map<IrLayout, readonly string[]>();
+    const fieldNameSetByRoot = new Map<IrLayout, ReadonlySet<string>>();
+    const literalOnlyByRoot = new Map<IrLayout, boolean>();
+    const layoutFieldSet = new Map<IrLayout, ReadonlySet<string>>();
+    for (const root of roots) {
+        const groupLayouts = members(root).filter(isLayout);
+        const names = fieldNames(groupLayouts);
+        layoutsByRoot.set(root, groupLayouts);
+        fieldNamesByRoot.set(root, names);
+        fieldNameSetByRoot.set(root, new Set(names));
+        literalOnlyByRoot.set(
+            root,
+            groupLayouts.length > 0 &&
+                groupLayouts.every((layout) => layout.kind === "literal"),
+        );
+        for (const layout of groupLayouts)
+            if (!layoutFieldSet.has(layout))
+                layoutFieldSet.set(
+                    layout,
+                    new Set(layout.fields.map((f) => f.name)),
+                );
+    }
     for (let changed = true; changed;) {
         changed = false;
-        for (const root of roots)
-            for (const name of fieldNames(members(root).filter(isLayout))) {
+        for (const root of roots) {
+            const groupLayouts = layoutsByRoot.get(root)!;
+            const literalOnly = literalOnlyByRoot.get(root)!;
+            for (const name of fieldNamesByRoot.get(root)!) {
                 const each = { name };
                 const key = `${root.id}.${each.name}`;
                 if (fieldKinds.get(key) === "value") continue;
@@ -538,9 +563,9 @@ export function resolveNativeStructFields(
                         continue;
                     }
                     for (const from of fromRoots) {
-                        const fromLayouts = members(from).filter(isLayout);
-                        if (!fieldNames(fromLayouts).includes(copy.name))
+                        if (!fieldNameSetByRoot.get(from)?.has(copy.name))
                             continue;
+                        const fromLayouts = layoutsByRoot.get(from)!;
                         // A field that every layout of `from` omits and no store,
                         // spread, or allocation ever writes (`neverSet` in
                         // `storage.ts`) is skipped by spread emission, so it never
@@ -548,9 +573,9 @@ export function resolveNativeStructFields(
                         if (
                             fromLayouts.every(
                                 (layout) =>
-                                    !layout.fields.some(
-                                        (f) => f.name === copy.name,
-                                    ),
+                                    !layoutFieldSet
+                                        .get(layout)
+                                        ?.has(copy.name),
                             ) &&
                             slotsOf(from, copy.name).every(
                                 (slot) =>
@@ -578,13 +603,9 @@ export function resolveNativeStructFields(
                     }
                 }
                 // A literal lacking the field reads it undefined.
-                const groupLayouts = members(root).filter(isLayout);
                 const isLacked = lacked(groupLayouts, name);
                 const decidedKinds = withAbsent(kinds, isLacked);
                 const [kind] = decidedKinds;
-                const literalOnly =
-                    groupLayouts.length > 0 &&
-                    groupLayouts.every((layout) => layout.kind === "literal");
                 const isNeverSet =
                     held.length === 0 &&
                     decidedKinds.size === 0 &&
@@ -612,6 +633,7 @@ export function resolveNativeStructFields(
                     changed = true;
                 }
             }
+        }
         // Tuple slots participate in the same fixed-point loop so reads of
         // native struct/tuple fields (including self-element reads) stay typed.
         for (const entry of tupleEntries)

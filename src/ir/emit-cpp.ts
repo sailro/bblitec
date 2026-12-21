@@ -5819,29 +5819,40 @@ class ProgramEmitter {
         return branches.every((b) => eligible(b.test));
     }
 
+    private readonly hostOrEngineReceiverCache = new WeakMap<
+        IrExpression,
+        boolean
+    >();
+
     /** Whether `expr` could be a DOM/host `EngineObject` whose property reads may invoke host getters. */
     private isHostOrEngineReceiver(expr: IrExpression): boolean {
         const read = unview(expr);
+        if (read.kind === "local" && this.probeHandleLocals.has(read.local))
+            return true;
+        const cached = this.hostOrEngineReceiverCache.get(expr);
+        if (cached !== undefined) return cached;
+        let result = false;
         if (
             this.engineTypeOf(expr, true) !== undefined ||
             handleOf(this.heldOf(expr)) !== undefined ||
             handleOf(this.heldOf(read)) !== undefined
-        )
-            return true;
-        const hasEngineType = (type: ts.Type): boolean => {
-            if (
-                presentEngineHandleKind(type) !== undefined ||
-                engineHandleKind(type) !== undefined
-            )
-                return true;
-            if (type.isUnion() || type.isIntersection())
-                return type.types.some(hasEngineType);
-            return false;
-        };
-        if (hasEngineType(expr.type) || hasEngineType(read.type)) return true;
-        return (
-            read.kind === "local" && this.probeHandleLocals.has(read.local)
-        );
+        ) {
+            result = true;
+        } else {
+            const hasEngineType = (type: ts.Type): boolean => {
+                if (
+                    presentEngineHandleKind(type) !== undefined ||
+                    engineHandleKind(type) !== undefined
+                )
+                    return true;
+                if (type.isUnion() || type.isIntersection())
+                    return type.types.some(hasEngineType);
+                return false;
+            };
+            result = hasEngineType(expr.type) || hasEngineType(read.type);
+        }
+        this.hostOrEngineReceiverCache.set(expr, result);
+        return result;
     }
 
     /**
@@ -7587,6 +7598,13 @@ class ProgramEmitter {
             segRoots = new Set();
         };
 
+        const lastReadIndex = new Map<IrLocal, number>();
+        for (let i = 0; i < infos.length; i++) {
+            const info = infos[i]!;
+            if (!info.pure) continue;
+            for (const r of info.reads) lastReadIndex.set(r.root, i);
+        }
+
         for (let i = 0; i < statements.length; i++) {
             const info = infos[i]!;
             if (!info.pure) {
@@ -7603,15 +7621,7 @@ class ProgramEmitter {
             for (const r of info.reads) segRoots.add(r.root);
             const declaredUsedLater =
                 info.declaredLocal !== undefined &&
-                infos
-                    .slice(i + 1)
-                    .some(
-                        (next) =>
-                            next.pure &&
-                            next.reads.some(
-                                (r) => r.root === info.declaredLocal,
-                            ),
-                    );
+                (lastReadIndex.get(info.declaredLocal) ?? -1) > i;
             if (
                 declaredUsedLater ||
                 info.mutatedLocals.size > 0 ||

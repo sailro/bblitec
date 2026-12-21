@@ -1086,9 +1086,16 @@ function computeNativeHandleKind(
  * handle's (`nativeHandleKind`, a DOM element's included) or a resource
  * value's (`SpriteRenderer | null`, `HTMLElement | null`), if one.
  */
+const presentEngineHandleCache = new WeakMap<
+    ts.Type,
+    EngineObjectKind | null
+>();
+
 export function presentEngineHandleKind(
     type: ts.Type,
 ): EngineObjectKind | undefined {
+    const cached = presentEngineHandleCache.get(type);
+    if (cached !== undefined) return cached ?? undefined;
     const kinds = new Set(
         presentMembers(type).map(
             (member) =>
@@ -1097,7 +1104,9 @@ export function presentEngineHandleKind(
         ),
     );
     const [kind] = kinds;
-    return kinds.size === 1 ? kind : undefined;
+    const result = kinds.size === 1 ? kind : undefined;
+    presentEngineHandleCache.set(type, result ?? null);
+    return result;
 }
 
 /**

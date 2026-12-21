@@ -16,7 +16,7 @@ import {
     type IrStored,
     unview,
 } from "./model.js";
-import { walker, walkFunction } from "./walk.js";
+import { walkFunction } from "./walk.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import {
     isHandleKind,
@@ -467,6 +467,7 @@ export function createRepresentationResolver(
     const provenOptionalVisiting = new Set<IrFunction>();
     // Expressions enclosing a back edge must not cache its provisional answer.
     let recursiveRead = 0;
+    let provenOptionalCycle = 0;
     const clearRepresentationMemo = (): void => {
         representationCache.clear();
         uncheckedCache.clear();
@@ -486,27 +487,61 @@ export function createRepresentationResolver(
         rep.kind === "boolean" ||
         rep.kind === "bigint";
 
+    let cachedProvenCtx: ProvenOptionalPrimitiveContext | undefined;
     const getProvenCtx = (): ProvenOptionalPrimitiveContext | undefined =>
-        nativeState
-            ? {
-                  checker,
-                  bakedVideos,
-                  nodes,
-                  untrackedPlaces: nativeState.untrackedPlaces,
-                  variantPlaces: nativeState.variantPlaces,
-                  holds: (expr) => nodes.get(expr)?.values ?? [],
-                  groups: nativeState.groups,
-                  elements: nativeState.elements,
-                  tuples: nativeState.tuples,
-                  representation,
-                  isNeverSetField: (prop) => {
-                      const field = nativeField(prop.object, prop.name);
-                      return (
-                          field?.kind === "value" && field.neverSet === true
-                      );
-                  },
-              }
-            : undefined;
+        cachedProvenCtx;
+
+    const functionReturnsCache = new WeakMap<
+        IrFunction,
+        readonly (IrExpression | undefined)[]
+    >();
+    const collectReturnValues = (
+        block: IrBlock,
+        out: (IrExpression | undefined)[],
+    ): void => {
+        for (const stmt of block.statements) {
+            switch (stmt.kind) {
+                case "return":
+                    out.push(stmt.value);
+                    break;
+                case "block":
+                case "labeled":
+                case "loop":
+                case "for-of":
+                case "for-in":
+                    collectReturnValues(stmt.body, out);
+                    break;
+                case "if":
+                    collectReturnValues(stmt.then, out);
+                    if (stmt.otherwise)
+                        collectReturnValues(stmt.otherwise, out);
+                    break;
+                case "switch":
+                    for (const clause of stmt.cases)
+                        collectReturnValues(clause.body, out);
+                    break;
+                case "try":
+                    collectReturnValues(stmt.body, out);
+                    if (stmt.handler) collectReturnValues(stmt.handler, out);
+                    if (stmt.finalizer)
+                        collectReturnValues(stmt.finalizer, out);
+                    break;
+                default:
+                    break;
+            }
+        }
+    };
+    const functionReturns = (
+        fn: IrFunction,
+    ): readonly (IrExpression | undefined)[] => {
+        let returns = functionReturnsCache.get(fn);
+        if (!returns) {
+            const collected: (IrExpression | undefined)[] = [];
+            collectReturnValues(fn.body, collected);
+            functionReturnsCache.set(fn, (returns = collected));
+        }
+        return returns;
+    };
 
     const isProvenUndefinedOrPrim = (
         value: IrExpression,
@@ -539,28 +574,33 @@ export function createRepresentationResolver(
         if (cached !== undefined) return cached;
         if (provenOptionalVisiting.has(fn)) {
             recursiveRead++;
+            provenOptionalCycle++;
             return false;
         }
+        const root = provenOptionalVisiting.size === 0;
         provenOptionalVisiting.add(fn);
         const before = recursiveRead;
+        const beforeCycle = provenOptionalCycle;
         let ok = true;
-        walker(
-            () => undefined,
-            (statement) => {
-                if (!ok || statement.kind !== "return") return;
-                if (!statement.value) return;
-                if (
-                    !isProvenUndefinedOrPrim(
-                        statement.value,
-                        representation(statement.value),
-                        primKind,
-                    )
+        for (const retVal of functionReturns(fn)) {
+            if (!retVal) continue;
+            if (
+                !isProvenUndefinedOrPrim(
+                    retVal,
+                    representation(retVal),
+                    primKind,
                 )
-                    ok = false;
-            },
-        ).block(fn.body);
+            ) {
+                ok = false;
+                break;
+            }
+        }
         provenOptionalVisiting.delete(fn);
-        if (before === recursiveRead) provenOptionalReturns.set(fn, ok);
+        if (
+            recursiveRead - before === provenOptionalCycle - beforeCycle &&
+            (beforeCycle === provenOptionalCycle || root)
+        )
+            provenOptionalReturns.set(fn, ok);
         return ok;
     };
 
@@ -585,20 +625,15 @@ export function createRepresentationResolver(
                 (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !==
                 0;
         if (voidOnly) {
-            walkFunction(
-                fn,
-                () => {},
-                (statement) => {
-                    if (
-                        statement.kind === "return" &&
-                        statement.value !== undefined
-                    ) {
-                        const r = unview(statement.value);
-                        if (!(r.kind === "constant" && r.value === undefined))
-                            voidOnly = false;
+            for (const retVal of functionReturns(fn)) {
+                if (retVal !== undefined) {
+                    const r = unview(retVal);
+                    if (!(r.kind === "constant" && r.value === undefined)) {
+                        voidOnly = false;
+                        break;
                     }
-                },
-            );
+                }
+            }
         }
         voidReturnOnlyCache.set(fn, voidOnly);
         return voidOnly;
@@ -662,47 +697,51 @@ export function createRepresentationResolver(
         if ("kind" in value && value.kind === "logical" && tested.has(value))
             return { kind: "boolean" };
         // An allocation storage holds natively.
-        const valueLocal = !("kind" in value)
-            ? value
-            : value.kind === "local"
-              ? value.local
-              : undefined;
-        const isUncheckedDictionaryProperty = (
-            expr: IrExpression,
-        ): boolean => {
-            if (
-                expr.kind !== "property" ||
-                (absentOf(expr.type) !== "none" &&
-                    absentOf(expr.type) !== "null")
-            )
-                return false;
-            let obj = representation(expr.object);
-            while (obj.kind === "optional") obj = obj.value;
-            return obj.kind === "typed-dictionary";
-        };
-        const nativeUnchecked =
-            (valueLocal !== undefined &&
-                unchecked.has(valueLocal) &&
-                (absentOf(valueLocal.type) === "none" ||
-                    absentOf(valueLocal.type) === "null")) ||
-            ("kind" in value &&
-                (((value.kind === "element" ||
-                    value.kind === "assign" ||
-                    value.kind === "conditional" ||
-                    value.kind === "logical" ||
-                    value.kind === "sequence") &&
-                    (absentOf(value.type) === "none" ||
-                        absentOf(value.type) === "null") &&
-                    (absentOf(value.type) === "null"
-                        ? mayBeUndefined(value)
-                        : mayBeUnchecked(value))) ||
-                    isUncheckedDictionaryProperty(value)));
-        const native = nativeRepresentation(
-            storedNode(value),
-            value.type,
-            nativeUnchecked,
-        );
-        if (native) return native;
+        const place =
+            nativeState && groupRepresentationFn ? storedNode(value) : undefined;
+        if (place && place.values.length > 0) {
+            const valueLocal = !("kind" in value)
+                ? value
+                : value.kind === "local"
+                  ? value.local
+                  : undefined;
+            const isUncheckedDictionaryProperty = (
+                expr: IrExpression,
+            ): boolean => {
+                if (
+                    expr.kind !== "property" ||
+                    (absentOf(expr.type) !== "none" &&
+                        absentOf(expr.type) !== "null")
+                )
+                    return false;
+                let obj = representation(expr.object);
+                while (obj.kind === "optional") obj = obj.value;
+                return obj.kind === "typed-dictionary";
+            };
+            const nativeUnchecked =
+                (valueLocal !== undefined &&
+                    unchecked.has(valueLocal) &&
+                    (absentOf(valueLocal.type) === "none" ||
+                        absentOf(valueLocal.type) === "null")) ||
+                ("kind" in value &&
+                    (((value.kind === "element" ||
+                        value.kind === "assign" ||
+                        value.kind === "conditional" ||
+                        value.kind === "logical" ||
+                        value.kind === "sequence") &&
+                        (absentOf(value.type) === "none" ||
+                            absentOf(value.type) === "null") &&
+                        (absentOf(value.type) === "null"
+                            ? mayBeUndefined(value)
+                            : mayBeUnchecked(value))) ||
+                        isUncheckedDictionaryProperty(value)));
+            const native = nativeRepresentation(
+                place,
+                value.type,
+                nativeUnchecked,
+            );
+            if (native) return native;
+        }
         // A map or dictionary entry a `for...of` gives (`entryLoops`).
         const entryLocal = !("kind" in value)
             ? value
@@ -973,15 +1012,11 @@ export function createRepresentationResolver(
                 !fn.generator &&
                 mayFallThrough(fn.body);
             if (!found)
-                walker(
-                    () => undefined,
-                    (statement) => {
-                        if (!found && statement.kind === "return") {
-                            if (statement.value) found = test(statement.value);
-                            else if (includeImplicitUndefined) found = true;
-                        }
-                    },
-                ).block(fn.body);
+                for (const retVal of functionReturns(fn)) {
+                    if (retVal) found = test(retVal);
+                    else if (includeImplicitUndefined) found = true;
+                    if (found) break;
+                }
             if (root) visited.clear();
             if (found || before === recursiveRead || root) cache.set(fn, found);
             return found;
@@ -1838,6 +1873,22 @@ export function createRepresentationResolver(
             nativeState = natives;
             groupRepresentationFn = groupRepresentation;
             structFieldsById = undefined;
+            cachedProvenCtx = {
+                checker,
+                bakedVideos,
+                nodes,
+                untrackedPlaces: natives.untrackedPlaces,
+                variantPlaces: natives.variantPlaces,
+                holds: (expr) => nodes.get(expr)?.values ?? [],
+                groups: natives.groups,
+                elements: natives.elements,
+                tuples: natives.tuples,
+                representation,
+                isNeverSetField: (prop) => {
+                    const field = nativeField(prop.object, prop.name);
+                    return field?.kind === "value" && field.neverSet === true;
+                },
+            };
             clearRepresentationMemo();
         },
         decideUnchecked,

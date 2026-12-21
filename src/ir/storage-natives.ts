@@ -3832,6 +3832,16 @@ export function analyzeNativeAllocations(
     };
     const propagatedEscaped = new Set<Native>();
     const nonSelfReaching = new Set<IrFunction>();
+    const isSubsequence = (
+        sub: readonly string[],
+        seq: readonly string[],
+    ): boolean => {
+        let j = 0;
+        for (let i = 0; i < seq.length && j < sub.length; i++)
+            if (seq[i] === sub[j]) j++;
+        return j === sub.length;
+    };
+    const spreadableRoots = new Set<Allocation>();
     // An escaped allocation's fields and elements are written by dynamic
     // code: what they hold escapes too; an array whose elements are not
     // of one native kind, or of an escaped group, escapes; to a fixed
@@ -4200,16 +4210,6 @@ export function analyzeNativeAllocations(
         }
         // An object spread into a literal: native together, or a boxable
         // native struct / dictionary spread directly into a dynamic literal.
-        const isSubsequence = (
-            sub: readonly string[],
-            seq: readonly string[],
-        ): boolean => {
-            let j = 0;
-            for (let i = 0; i < seq.length && j < sub.length; i++)
-                if (seq[i] === sub[j]) j++;
-            return j === sub.length;
-        };
-        const spreadableRoots = new Set<Allocation>();
         const canSpreadNativelyIntoDynamic = (each: Allocation): boolean => {
             if (!isCandidate(each)) return false;
             const root = find(each);
@@ -4235,6 +4235,12 @@ export function analyzeNativeAllocations(
                         )
                     )
                         return false;
+                    const fieldNameSets = new Map<IrLayout, Set<string>>();
+                    for (const layout of groupLayouts)
+                        fieldNameSets.set(
+                            layout,
+                            new Set(layout.fields.map((f) => f.name)),
+                        );
                     for (const name of ordered) {
                         const isLacked = lacked(groupLayouts, name);
                         for (const layout of groupLayouts) {
@@ -4242,7 +4248,7 @@ export function analyzeNativeAllocations(
                             if (
                                 isLacked &&
                                 slot !== undefined &&
-                                ((!layout.fields.some((f) => f.name === name) &&
+                                ((!fieldNameSets.get(layout)!.has(name) &&
                                     ((placeStores.get(slot)?.length ?? 0) > 0 ||
                                         (spreadCopies.get(slot)?.length ?? 0) >
                                             0)) ||
@@ -4365,8 +4371,9 @@ export function analyzeNativeAllocations(
             if (!isCandidate(target) || escaped.has(find(target))) {
                 const why = `spread into an object held dynamically at ${site(target.site)}`;
                 escapeDynamicSpreadExpr(whole, why);
-                for (const source of branches)
-                    escapeDynamicSpreadExpr(source, why);
+                if (!(branches.length === 1 && branches[0] === whole))
+                    for (const source of branches)
+                        escapeDynamicSpreadExpr(source, why);
             } else {
                 // When a spread source's field has stores and is held dynamically
                 // (e.g. escaped because some literal of the source lacks it), the
