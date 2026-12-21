@@ -1505,6 +1505,15 @@ function prepareGeneratedProgram(
  * and runs it: a failed assertion or an uncaught throw in the program fails
  * the caller. Returns what the program printed.
  */
+function fixtureRunEnvWithVcpkgBin(): NodeJS.ProcessEnv | undefined {
+    const vcpkgBin = join(nativeFixtureVcpkgRoot, "bin");
+    if (!existsSync(vcpkgBin)) return undefined;
+    return {
+        ...process.env,
+        PATH: `${vcpkgBin};${process.env.PATH ?? ""}`,
+    };
+}
+
 export function runGeneratedProgram(
     tools: WindowsBuildTools,
     name: string,
@@ -1518,7 +1527,9 @@ export function runGeneratedProgram(
         arguments_,
         preamble && compileReadingPreamble(tools, preamble, arguments_, object),
     );
+    const env = fixtureRunEnvWithVcpkgBin();
     const output = runFixtureExecutable(executable, {
+        ...(env ? { env } : {}),
         timeoutMs: options.timeoutMs ?? 0,
     });
     if (options.expectedOutput !== undefined)
@@ -1545,7 +1556,9 @@ export async function runGeneratedProgramAsync(
         preamble &&
             compileReadingPreambleAsync(tools, preamble, arguments_, object),
     );
+    const env = fixtureRunEnvWithVcpkgBin();
     const output = await runFixtureExecutableAsync(executable, {
+        ...(env ? { env } : {}),
         timeoutMs: options.timeoutMs ?? 0,
     });
     if (options.expectedOutput !== undefined)

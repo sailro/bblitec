@@ -56,7 +56,7 @@ void check_ts_json() {
         R"({"z":1,"a":{"k":"old","k":"new"},"m":[1,-0,"hi"],"z":2})";
     const auto parsed = json_parse(dup_text);
     const auto native = JsonValue::from_native(nlohmann::json::parse(dup_text));
-    // Stringify before materializing `parsed.as_object()` exercises direct yyjson stringify.
+    // Stringify before materializing parsed.as_object() exercises direct yyjson stringify.
     assert(parsed.stringify() == R"({"a":{"k":"new"},"m":[1,0,"hi"],"z":2})");
     assert(parsed == native);
     const auto& root_obj = parsed.as_object();

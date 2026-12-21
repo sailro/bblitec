@@ -8073,6 +8073,8 @@ class ProgramEmitter {
                             viewCpp,
                             (local, want) => {
                                 const sp = this.readLocal(local, scope, node);
+                                if (want === "boolean")
+                                    return this.truthy(sp).cpp;
                                 return this.convert(
                                     sp.cpp,
                                     sp.held,

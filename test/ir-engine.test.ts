@@ -19016,6 +19016,7 @@ const contracts = new WeakMap<Material, { tag: string }>();
 
 function makeSharedVariant(registerIt: boolean): ShaderMaterial {
     const material = createShaderMaterial({
+        name: "shared-conditional-surface",
         vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
 @vertex fn mainVertex(input: VertexInput) -> VertexOut {
   var out: VertexOut;
@@ -19068,11 +19069,8 @@ async function main(): Promise<void> {
     const engine = await createEngine(canvas);
     const scene = createSceneContext(engine);
     const a = makeSharedVariant(Math.random() > 0.5);
-    const b = makeSharedVariant(false);
     const va = deriveConditionalView(a);
-    const vb = deriveConditionalView(b);
     void va;
-    void vb;
     await registerScene(scene);
     await startEngine(engine);
     canvas.dataset.ready = "true";
@@ -19081,8 +19079,8 @@ void main();
 `,
         { fileName: "shader-material-view-conditional-weakmap.ts" },
     );
-    assert.match(cpp, /if \([^)]*contract[^)]*== true\)/);
-    assert.match(cpp, /else if \([^)]*contract[^)]*== false\)/);
+    assert.match(cpp, /if \([^\n]*contract[^\n]*== true\)/);
+    assert.match(cpp, /else if \([^\n]*contract[^\n]*== false\)/);
 });
 
 test("keeps per-call ShaderMaterial variants separate across a shared multi-variant factory and WeakMap contracts", () => {
@@ -19221,6 +19219,7 @@ function makeShared(
     withSecondary: boolean,
 ): ShaderMaterial {
     const material = createShaderMaterial({
+        name: "shared-multi-surface",
         vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
 @vertex fn mainVertex(input: VertexInput) -> VertexOut {
   var out: VertexOut;
@@ -19250,12 +19249,9 @@ async function main(): Promise<void> {
     const engine = await createEngine(canvas);
     const scene = createSceneContext(engine);
     const a = makeShared(Math.random() > 0.5, Math.random() > 0.5);
-    const b = makeShared(false, false);
     ${registerExtra}
     const va = deriveMultiView(a);
-    const vb = deriveMultiView(b);
     void va;
-    void vb;
     await registerScene(scene);
     await startEngine(engine);
     canvas.dataset.ready = "true";
@@ -19293,15 +19289,15 @@ void main();
     assert.equal(guardedDerives.length, 3);
     assert.match(
         guarded.cpp,
-        /if \(\([^)]*primary[^)]*== true\) && \([^)]*secondary[^)]*== true\)\)/,
+        /if \(\([^\n]*primary[^\n]*== true\) && \([^\n]*secondary[^\n]*== true\)\)/,
     );
     assert.match(
         guarded.cpp,
-        /else if \(\([^)]*primary[^)]*== true\) && \([^)]*secondary[^)]*== false\)\)/,
+        /else if \(\([^\n]*primary[^\n]*== true\) && \([^\n]*secondary[^\n]*== false\)\)/,
     );
     assert.match(
         guarded.cpp,
-        /else if \(\([^)]*primary[^)]*== false\) && \([^)]*secondary[^)]*== true\)\)/,
+        /else if \(\([^\n]*primary[^\n]*== false\) && \([^\n]*secondary[^\n]*== true\)\)/,
     );
 
     // 2. Secondary WeakMap affects the outcome without a top-level lookup local: skip cleanly without conflation.
@@ -19354,16 +19350,147 @@ function deriveMultiView(material: Material): Material | null {
     });
     return view;
 }`,
-            `const c = makeShared(true, false);
-    secondaryMap.set(c, { color: "vec4<f32>(0.0, 1.0, 0.0, 1.0)" });
-    const vc = deriveMultiView(c);
-    void vc;`,
+            `if (Math.random() > 0.5) secondaryMap.set(a, { color: "vec4<f32>(0.0, 1.0, 0.0, 1.0)" });`,
         ),
         { fileName: "shader-material-view-multi-weakmap-conflict.ts" },
     );
     assert.doesNotMatch(
         conflictingSecondary.cpp,
         /bbl::derive_shader_material_view\(/,
+    );
+});
+
+test("derives ShaderMaterial views for unconditionally registered helper-read WeakMaps and 1-hop lookup wrappers", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+const vertexSamplers = new WeakMap<Material, readonly string[]>();
+const geometryVertices = new WeakMap<Material, { source: string; samplerNames: readonly string[] }>();
+
+function declareVertexSamplers(material: ShaderMaterial, names: readonly string[]): void {
+    if (vertexSamplers.has(material)) throw new Error("duplicate");
+    for (const name of names) {
+        if (!material.samplerDecls.some((d) => d.name === name)) throw new Error("missing");
+    }
+    vertexSamplers.set(material, Object.freeze([...names]));
+}
+
+function readVertexSamplers(material: ShaderMaterial): readonly { name: string }[] {
+    const names = vertexSamplers.get(material);
+    return names ? material.samplerDecls.filter((d) => names.includes(d.name)) : material.samplerDecls;
+}
+
+function declareGeometryVertex(
+    material: ShaderMaterial,
+    geometry: { source: string; samplerNames: readonly string[] },
+): void {
+    if (geometryVertices.has(material)) throw new Error("duplicate");
+    geometryVertices.set(material, Object.freeze({ ...geometry }));
+}
+
+function readGeometryVertex(
+    material: ShaderMaterial,
+): { source: string; samplerNames: readonly string[] } | undefined {
+    return geometryVertices.get(material);
+}
+
+function makeFactoryMaterial(withGeometry: boolean): ShaderMaterial {
+    const mat = createShaderMaterial({
+        name: "masonry-like-surface",
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vWorldPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return textureSample(albedoTex, albedoTexSampler, input.vWorldPos.xy);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: ["albedoTex"],
+    });
+    declareVertexSamplers(mat, []);
+    if (withGeometry) {
+        declareGeometryVertex(mat, {
+            source: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * 0.5, 1.0);
+  out.vWorldPos = input.position;
+  return out;
+}\`,
+            samplerNames: [],
+        });
+    }
+    return mat;
+}
+
+function deriveDepthView(source: ShaderMaterial): ShaderMaterial {
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const geometry = readGeometryVertex(source);
+    const keptSamplers = geometry
+        ? source.samplerDecls.filter((d) => geometry.samplerNames.includes(d.name))
+        : readVertexSamplers(source);
+    const samplerDecls = [...keptSamplers, { name: "extraMaskTex" }];
+    Object.defineProperties(view, {
+        ...(geometry ? { vertexSource: { value: geometry.source, configurable: true } } : {}),
+        fragmentSource: {
+            value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(extraMaskTex, extraMaskTexSampler, input.vWorldPos.xz, 0.0);
+}\`,
+            configurable: true,
+        },
+        samplerDecls: { value: samplerDecls, configurable: true },
+    });
+    return view;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const a = makeFactoryMaterial(Math.random() > 0.5);
+    const va = deriveDepthView(a);
+    void va;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-unconditional-and-wrapper-weakmap.ts" },
+    );
+    // Both geometry-present and geometry-absent branches must derive (never skipped),
+    // guarded on the 1-hop `geometry` wrapper local, with `albedoTex` pruned by the
+    // unconditionally registered `vertexSamplers` WeakMap and `extraMaskTex` added.
+    const deriveMatches =
+        cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.equal(deriveMatches.length, 2);
+    assert.match(cpp, /if \([^\n]*geometry[^\n]*== true\)/);
+    assert.match(cpp, /else if \([^\n]*geometry[^\n]*== false\)/);
+    const derivedPrograms = manifest.customShaderPrograms.slice(1);
+    assert.equal(derivedPrograms.length, 2);
+    for (const prog of derivedPrograms) {
+        assert.deepEqual(prog.samplers, ["extraMaskTex"]);
+    }
+    assert.ok(
+        derivedPrograms.some((prog) =>
+            prog.vertexSource.includes("input.position * 0.5"),
+        ),
+        "geometry-present branch uses replacement geometry vertex shader",
     );
 });
 

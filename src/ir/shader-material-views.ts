@@ -56,7 +56,14 @@ import {
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./engine.js";
-import type { IrExpression, IrFunction, IrLocal } from "./model.js";
+import type {
+    IrBlock,
+    IrExpression,
+    IrFunction,
+    IrLocal,
+    IrProgram,
+    IrStatement,
+} from "./model.js";
 import { closedGenerationValue } from "./shader-builders.js";
 import { substituteLocals, walker } from "./walk.js";
 
@@ -433,17 +440,17 @@ function unwrapViewAwait(expr: IrExpression): IrExpression {
     return cur;
 }
 
-/** Traces `expr` through non-reassigned local aliases inside `fn` to a parameter index, or -1. */
+/** Traces `expr` through non-reassigned local aliases inside `fn` to a non-reassigned parameter index, or -1. */
 function traceLocalParam(fn: IrFunction, expr: IrExpression): number {
     let current = unwrapViewAwait(expr);
     for (let hop = 0; hop < 4 && current.kind === "local"; hop++) {
+        if (current.local.reassigned) break;
         const paramIdx = fn.parameters.findIndex(
             (p) =>
                 p.local ===
                 (current as { kind: "local"; local: IrLocal }).local,
         );
         if (paramIdx >= 0) return paramIdx;
-        if (current.local.reassigned) break;
         const init = localInitializer(current.local);
         if (!init) break;
         current = unwrapViewAwait(init);
@@ -868,12 +875,521 @@ function findReferencedWeakMapDecls(
     return referenced;
 }
 
+/** Whether `stmt` can exit its enclosing block/function via `return`, `break`, or `continue`. */
+function statementMayJumpOut(stmt: IrStatement): boolean {
+    let jumps = false;
+    walker(
+        () => {},
+        (s) => {
+            if (
+                s.kind === "return" ||
+                s.kind === "break" ||
+                s.kind === "continue"
+            ) {
+                jumps = true;
+            }
+        },
+    ).block({ statements: [stmt] });
+    return jumps;
+}
+
+/** Visits every expression in `fn`, including parameter default initializers and `fn.body`. */
+function walkFunctionExpressions(
+    fn: IrFunction,
+    visit: (expr: IrExpression) => void,
+): void {
+    const w = walker(visit);
+    for (const param of fn.parameters) {
+        if (param.initializer) w.expression(param.initializer);
+    }
+    w.block(fn.body);
+}
+
+/** Whether `expr` references `targetLocal` anywhere. */
+function expressionReferencesLocal(
+    expr: IrExpression,
+    targetLocal: IrLocal,
+): boolean {
+    let referenced = false;
+    walker((e) => {
+        if (e.kind === "local" && e.local === targetLocal) {
+            referenced = true;
+        }
+    }).expression(expr);
+    return referenced;
+}
+
+/** Whether `stmt` references `targetLocal` anywhere. */
+function statementReferencesLocal(
+    stmt: IrStatement,
+    targetLocal: IrLocal,
+): boolean {
+    let referenced = false;
+    walker((expr) => {
+        if (expr.kind === "local" && expr.local === targetLocal) {
+            referenced = true;
+        }
+    }).block({ statements: [stmt] });
+    return referenced;
+}
+
+/**
+ * Whether every reference to `targetLocal` in `stmt` is strictly a non-escaping read:
+ * either the object of a `.property` access (`local.samplerDecls`) or the sole argument
+ * of `allowedWeakMap.has(local)`. Rejects any other call, assignment, or escape.
+ */
+function statementOnlyNonEscapingReads(
+    stmt: IrStatement,
+    targetLocal: IrLocal,
+    allowedWeakMap: IrLocal,
+): boolean {
+    if (targetLocal.captured) return false;
+    const allowedExprs = new Set<IrExpression>();
+    walker((expr) => {
+        if (expr.kind === "property") {
+            const obj = unview(expr.object);
+            if (obj.kind === "local" && obj.local === targetLocal) {
+                allowedExprs.add(obj);
+            }
+        } else if (
+            expr.kind === "call" &&
+            expr.callee.kind === "intrinsic" &&
+            expr.callee.name === "WeakMap.prototype.has" &&
+            expr.callee.receiver &&
+            expr.arguments.length === 1 &&
+            !expr.arguments[0]!.spread
+        ) {
+            const recv = unview(expr.callee.receiver);
+            const arg = unview(expr.arguments[0]!.value);
+            if (
+                recv.kind === "local" &&
+                recv.local === allowedWeakMap &&
+                arg.kind === "local" &&
+                arg.local === targetLocal
+            ) {
+                allowedExprs.add(arg);
+            }
+        }
+    }).block({ statements: [stmt] });
+    let ok = true;
+    walker((expr) => {
+        if (
+            expr.kind === "local" &&
+            expr.local === targetLocal &&
+            !allowedExprs.has(expr)
+        ) {
+            ok = false;
+        }
+    }).block({ statements: [stmt] });
+    return ok;
+}
+
+/** Module-scope WeakMaps that are only read/written via direct `.get`/`.has`/`.set` (never `.delete`d or escaped). */
+function nonDeletingWeakMaps(
+    program: IrProgram,
+    weakMaps: ReadonlyMap<IrLocal, IrExpression>,
+): Set<IrLocal> {
+    const safe = new Set<IrLocal>(weakMaps.keys());
+    if (safe.size === 0) return safe;
+    const directReadWriteExprs = new Set<IrExpression>();
+    for (const fn of program.functions) {
+        walkFunctionExpressions(fn, (expr) => {
+            if (
+                expr.kind === "call" &&
+                expr.callee.kind === "intrinsic" &&
+                (expr.callee.name === "WeakMap.prototype.get" ||
+                    expr.callee.name === "WeakMap.prototype.has" ||
+                    expr.callee.name === "WeakMap.prototype.set") &&
+                expr.callee.receiver
+            ) {
+                const recv = unview(expr.callee.receiver);
+                if (recv.kind === "local" && safe.has(recv.local)) {
+                    directReadWriteExprs.add(recv);
+                }
+            }
+        });
+    }
+    for (const fn of program.functions) {
+        walkFunctionExpressions(fn, (expr) => {
+            if (
+                expr.kind === "local" &&
+                safe.has(expr.local) &&
+                !directReadWriteExprs.has(expr)
+            ) {
+                safe.delete(expr.local);
+            }
+        });
+    }
+    return safe;
+}
+
+/** Whether `fn` unconditionally calls `mapLocal.set(param[paramIndex], ...)` before any normal return, escape, or observable use of the parameter. */
+function functionUnconditionallyRegisters(
+    fn: IrFunction,
+    paramIndex: number,
+    mapLocal: IrLocal,
+    depth: number,
+    visited: Set<IrFunction>,
+): boolean {
+    if (fn.async || fn.generator || depth < 0 || visited.has(fn)) return false;
+    const param = fn.parameters[paramIndex];
+    if (!param || param.rest || param.local.reassigned || param.local.captured)
+        return false;
+    if (
+        fn.parameters.some(
+            (p) =>
+                p.initializer !== undefined &&
+                expressionReferencesLocal(p.initializer, param.local),
+        )
+    ) {
+        return false;
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(fn);
+    for (const stmt of fn.body.statements) {
+        if (stmt.kind === "expression") {
+            const expr = unview(stmt.value);
+            if (
+                expr.kind === "call" &&
+                expr.callee.kind === "intrinsic" &&
+                expr.callee.name === "WeakMap.prototype.set" &&
+                expr.callee.receiver &&
+                expr.arguments.length === 2 &&
+                !expr.arguments.some((a) => a.spread)
+            ) {
+                const recv = unview(expr.callee.receiver);
+                if (
+                    recv.kind === "local" &&
+                    recv.local === mapLocal &&
+                    traceLocalParam(fn, expr.arguments[0]!.value) ===
+                        paramIndex &&
+                    !expressionReferencesLocal(
+                        expr.arguments[1]!.value,
+                        param.local,
+                    )
+                ) {
+                    return true;
+                }
+            }
+            if (
+                depth > 0 &&
+                expr.kind === "call" &&
+                expr.callee.kind === "function" &&
+                !expr.arguments.some((a) => a.spread)
+            ) {
+                const callee = expr.callee.function;
+                for (
+                    let i = 0;
+                    i < expr.arguments.length && i < callee.parameters.length;
+                    i++
+                ) {
+                    if (
+                        traceLocalParam(fn, expr.arguments[i]!.value) ===
+                            paramIndex &&
+                        expr.arguments.every(
+                            (arg, j) =>
+                                j === i ||
+                                !expressionReferencesLocal(
+                                    arg.value,
+                                    param.local,
+                                ),
+                        ) &&
+                        functionUnconditionallyRegisters(
+                            callee,
+                            i,
+                            mapLocal,
+                            depth - 1,
+                            nextVisited,
+                        )
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (
+            statementMayJumpOut(stmt) ||
+            !statementOnlyNonEscapingReads(stmt, param.local, mapLocal)
+        ) {
+            return false;
+        }
+    }
+    return false;
+}
+
+/** Whether `expr` aliases `targetLocal` via non-reassigned locals. */
+function isAliasOfLocal(expr: IrExpression, targetLocal: IrLocal): boolean {
+    let cur = unwrapViewAwait(expr);
+    for (let hop = 0; hop < 4 && cur.kind === "local"; hop++) {
+        if (cur.local === targetLocal) return true;
+        if (cur.local.reassigned) break;
+        const init = localInitializer(cur.local);
+        if (!init) break;
+        cur = unwrapViewAwait(init);
+    }
+    return false;
+}
+
+/** Whether `stmts[startIndex + 1..]` unconditionally registers `targetLocal` in `mapLocal` before any jump, observation, or escape of `targetLocal`. */
+function blockUnconditionallyRegistersLocalAfter(
+    stmts: readonly IrStatement[],
+    startIndex: number,
+    targetLocal: IrLocal,
+    mapLocal: IrLocal,
+): boolean {
+    for (let i = startIndex + 1; i < stmts.length; i++) {
+        const stmt = stmts[i]!;
+        if (stmt.kind === "expression") {
+            const expr = unview(stmt.value);
+            if (
+                expr.kind === "call" &&
+                expr.callee.kind === "intrinsic" &&
+                expr.callee.name === "WeakMap.prototype.set" &&
+                expr.callee.receiver &&
+                expr.arguments.length === 2 &&
+                !expr.arguments.some((a) => a.spread)
+            ) {
+                const recv = unview(expr.callee.receiver);
+                if (
+                    recv.kind === "local" &&
+                    recv.local === mapLocal &&
+                    isAliasOfLocal(expr.arguments[0]!.value, targetLocal) &&
+                    !expressionReferencesLocal(
+                        expr.arguments[1]!.value,
+                        targetLocal,
+                    )
+                ) {
+                    return true;
+                }
+            }
+            if (
+                expr.kind === "call" &&
+                expr.callee.kind === "function" &&
+                !expr.arguments.some((a) => a.spread)
+            ) {
+                const callee = expr.callee.function;
+                for (
+                    let argIdx = 0;
+                    argIdx < expr.arguments.length &&
+                    argIdx < callee.parameters.length;
+                    argIdx++
+                ) {
+                    if (
+                        isAliasOfLocal(
+                            expr.arguments[argIdx]!.value,
+                            targetLocal,
+                        ) &&
+                        expr.arguments.every(
+                            (arg, j) =>
+                                j === argIdx ||
+                                !expressionReferencesLocal(
+                                    arg.value,
+                                    targetLocal,
+                                ),
+                        ) &&
+                        functionUnconditionallyRegisters(
+                            callee,
+                            argIdx,
+                            mapLocal,
+                            3,
+                            new Set(),
+                        )
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (
+            statementMayJumpOut(stmt) ||
+            statementReferencesLocal(stmt, targetLocal)
+        ) {
+            return false;
+        }
+    }
+    return false;
+}
+
+interface ShaderCreationSite {
+    readonly block: IrBlock;
+    readonly stmtIndex: number;
+    readonly matLocal: IrLocal | undefined;
+}
+
+/** Collects every `(weakMapDecl -> Set<variantId>)` where every creation of `variantId` unconditionally populates the WeakMap. */
+function collectUnconditionalWeakMapVariants(
+    state: ReachState,
+    variantIdByName: ReadonlyMap<string, number>,
+    weakMaps: ReadonlyMap<IrLocal, IrExpression>,
+    weakMapTables: ReadonlyMap<ts.Declaration, ReadonlyMap<number, unknown[]>>,
+): Map<ts.Declaration, Set<number>> {
+    const out = new Map<ts.Declaration, Set<number>>();
+    if (weakMaps.size === 0 || weakMapTables.size === 0) return out;
+    const safeMaps = nonDeletingWeakMaps(state.program, weakMaps);
+    if (safeMaps.size === 0) return out;
+
+    const mapLocalByDecl = new Map<ts.Declaration, IrLocal>();
+    for (const mapLocal of safeMaps) {
+        const decl = mapLocal.declaration as ts.Declaration | undefined;
+        if (decl) mapLocalByDecl.set(decl, mapLocal);
+    }
+
+    // Collect every `createShaderMaterial` expression per variantId together with its direct `declare` site (if any).
+    const sitesByVariant = new Map<number, ShaderCreationSite[]>();
+    const directDeclSite = new Map<
+        IrExpression,
+        { block: IrBlock; stmtIndex: number; matLocal: IrLocal }
+    >();
+
+    const recordDirectDecls = (block: IrBlock): void => {
+        for (let i = 0; i < block.statements.length; i++) {
+            const stmt = block.statements[i]!;
+            if (stmt.kind === "declare" && stmt.initializer) {
+                const init = unview(stmt.initializer);
+                if (engineCallName(init) === "createShaderMaterial") {
+                    directDeclSite.set(init, {
+                        block,
+                        stmtIndex: i,
+                        matLocal: stmt.local,
+                    });
+                }
+            }
+            if (stmt.kind === "block") recordDirectDecls(stmt.body);
+            else if (stmt.kind === "if") {
+                recordDirectDecls(stmt.then);
+                if (stmt.otherwise) recordDirectDecls(stmt.otherwise);
+            } else if (stmt.kind === "loop" || stmt.kind === "for-of") {
+                recordDirectDecls(stmt.body);
+            } else if (stmt.kind === "try") {
+                recordDirectDecls(stmt.body);
+                if (stmt.handler) recordDirectDecls(stmt.handler);
+                if (stmt.finalizer) recordDirectDecls(stmt.finalizer);
+            } else if (stmt.kind === "switch") {
+                for (const c of stmt.cases) recordDirectDecls(c.body);
+            }
+        }
+    };
+
+    for (const fn of state.program.functions) {
+        recordDirectDecls(fn.body);
+        walkFunctionExpressions(fn, (expr) => {
+            if (engineCallName(expr) !== "createShaderMaterial") return;
+            const variants = new Set<string>();
+            const recorded = state.materialExprVariants.get(expr);
+            if (recorded) for (const n of recorded) variants.add(n);
+            const runtime = state.atRunTime.get(expr);
+            if (runtime?.kind === "material") {
+                const runVariants = shaderVariantsOf(runtime.value);
+                if (runVariants) {
+                    for (const n of runVariants) variants.add(n);
+                }
+            }
+            if (variants.size === 0) return;
+            const direct = directDeclSite.get(expr);
+            const site: ShaderCreationSite = direct
+                ? {
+                      block: direct.block,
+                      stmtIndex: direct.stmtIndex,
+                      matLocal:
+                          !direct.matLocal.reassigned &&
+                          !direct.matLocal.captured
+                              ? direct.matLocal
+                              : undefined,
+                  }
+                : {
+                      block: fn.body,
+                      stmtIndex: -1,
+                      matLocal: undefined,
+                  };
+            for (const name of variants) {
+                const id = variantIdByName.get(name);
+                if (id === undefined) continue;
+                let list = sitesByVariant.get(id);
+                if (!list) {
+                    list = [];
+                    sitesByVariant.set(id, list);
+                }
+                list.push(site);
+            }
+        });
+    }
+
+    for (const [decl, table] of weakMapTables) {
+        const mapLocal = mapLocalByDecl.get(decl);
+        if (!mapLocal) continue;
+        const alwaysSet = new Set<number>();
+        for (const [variantId, values] of table) {
+            if (values.length === 0) continue;
+            const sites = sitesByVariant.get(variantId);
+            if (!sites || sites.length === 0) continue;
+            const allRegistered = sites.every(
+                (site) =>
+                    site.matLocal !== undefined &&
+                    blockUnconditionallyRegistersLocalAfter(
+                        site.block.statements,
+                        site.stmtIndex,
+                        site.matLocal,
+                        mapLocal,
+                    ),
+            );
+            if (allRegistered) alwaysSet.add(variantId);
+        }
+        if (alwaysSet.size > 0) out.set(decl, alwaysSet);
+    }
+    return out;
+}
+
+/** Recognizes a pure 1-statement wrapper `return weakMap.get(param)` / `return weakMap.has(param)`. */
+function pureWeakMapLookupWrapper(
+    callee: IrFunction,
+    weakMaps: ReadonlyMap<IrLocal, IrExpression>,
+):
+    | {
+          readonly decl: ts.Declaration;
+          readonly kind: "get" | "has";
+          readonly paramIndex: number;
+      }
+    | undefined {
+    if (
+        callee.async ||
+        callee.generator ||
+        callee.body.statements.length !== 1
+    ) {
+        return undefined;
+    }
+    const only = callee.body.statements[0]!;
+    if (only.kind !== "return" || !only.value) return undefined;
+    const expr = unview(only.value);
+    if (
+        expr.kind !== "call" ||
+        expr.callee.kind !== "intrinsic" ||
+        (expr.callee.name !== "WeakMap.prototype.get" &&
+            expr.callee.name !== "WeakMap.prototype.has") ||
+        !expr.callee.receiver ||
+        expr.arguments.length !== 1 ||
+        expr.arguments[0]!.spread
+    ) {
+        return undefined;
+    }
+    const recv = unview(expr.callee.receiver);
+    if (recv.kind !== "local" || !weakMaps.has(recv.local)) return undefined;
+    const paramIndex = traceLocalParam(callee, expr.arguments[0]!.value);
+    if (paramIndex < 0 || callee.parameters[paramIndex]?.rest) return undefined;
+    const decl = recv.local.declaration as ts.Declaration | undefined;
+    if (!decl) return undefined;
+    return {
+        decl,
+        kind: expr.callee.name === "WeakMap.prototype.has" ? "has" : "get",
+        paramIndex,
+    };
+}
+
 interface WeakMapLookupLocal {
     readonly local: IrLocal;
     readonly kind: "get" | "has";
 }
 
-/** Finds top-level non-reassigned locals in `fn` holding `weakMap.get(source)` or `weakMap.has(source)` before any `return viewLocal`. */
+/** Finds top-level non-reassigned locals in `fn` holding `weakMap.get(source)` / `weakMap.has(source)` (directly or via a pure 1-statement wrapper) before any `return viewLocal`. */
 function findWeakMapLookupLocals(
     fn: IrFunction,
     viewLocal: IrLocal,
@@ -903,29 +1419,56 @@ function findWeakMapLookupLocals(
         )
             continue;
         const init = unview(stmt.initializer);
+        if (init.kind !== "call") continue;
         if (
-            init.kind !== "call" ||
-            init.callee.kind !== "intrinsic" ||
-            (init.callee.name !== "WeakMap.prototype.get" &&
-                init.callee.name !== "WeakMap.prototype.has") ||
-            !init.callee.receiver ||
-            init.arguments.length !== 1 ||
-            init.arguments[0]!.spread
-        )
+            init.callee.kind === "intrinsic" &&
+            (init.callee.name === "WeakMap.prototype.get" ||
+                init.callee.name === "WeakMap.prototype.has") &&
+            init.callee.receiver &&
+            init.arguments.length === 1 &&
+            !init.arguments[0]!.spread
+        ) {
+            const recv = unview(init.callee.receiver);
+            if (recv.kind !== "local" || !weakMaps.has(recv.local)) continue;
+            if (
+                traceLocalParam(fn, init.arguments[0]!.value) !==
+                sourceParamIndex
+            )
+                continue;
+            const decl = recv.local.declaration as ts.Declaration | undefined;
+            if (decl && !lookups.has(decl)) {
+                lookups.set(decl, {
+                    local: stmt.local,
+                    kind:
+                        init.callee.name === "WeakMap.prototype.has"
+                            ? "has"
+                            : "get",
+                });
+            }
             continue;
-        const recv = unview(init.callee.receiver);
-        if (recv.kind !== "local" || !weakMaps.has(recv.local)) continue;
-        if (traceLocalParam(fn, init.arguments[0]!.value) !== sourceParamIndex)
-            continue;
-        const decl = recv.local.declaration as ts.Declaration | undefined;
-        if (decl && !lookups.has(decl)) {
-            lookups.set(decl, {
-                local: stmt.local,
-                kind:
-                    init.callee.name === "WeakMap.prototype.has"
-                        ? "has"
-                        : "get",
-            });
+        }
+        if (
+            init.callee.kind === "function" &&
+            !init.arguments.some((a) => a.spread)
+        ) {
+            const wrapper = pureWeakMapLookupWrapper(
+                init.callee.function,
+                weakMaps,
+            );
+            if (
+                wrapper &&
+                wrapper.paramIndex < init.arguments.length &&
+                traceLocalParam(
+                    fn,
+                    init.arguments[wrapper.paramIndex]!.value,
+                ) === sourceParamIndex &&
+                !lookups.has(wrapper.decl)
+            ) {
+                lookups.set(wrapper.decl, {
+                    local: stmt.local,
+                    kind: wrapper.kind,
+                });
+            }
         }
     }
     return lookups;
@@ -1437,6 +1980,12 @@ export function lowerShaderMaterialViews(state: ReachState): void {
         variantIdByName,
         weakMaps,
     );
+    const unconditionalWeakMaps = collectUnconditionalWeakMapVariants(
+        state,
+        variantIdByName,
+        weakMaps,
+        weakMapTables,
+    );
     const sourceFiles = state.compilerProgram.getSourceFiles();
 
     for (const candidate of candidates) {
@@ -1785,10 +2334,24 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                 if (totalEvaluations > MAX_WEAKMAP_EVALUATIONS) continue;
 
                 const maskCount = 1 << matchingTables.length;
+                let requiredMask = 0;
+                for (let i = 0; i < matchingTables.length; i++) {
+                    if (
+                        unconditionalWeakMaps
+                            .get(matchingTables[i]!.decl)
+                            ?.has(baseId)
+                    ) {
+                        requiredMask |= 1 << i;
+                    }
+                }
                 const maskOutcomes: EvaluatedViewResult[] = [];
                 let hasConflict = false;
 
                 for (let mask = 0; mask < maskCount; mask++) {
+                    if ((mask & requiredMask) !== requiredMask) {
+                        maskOutcomes.push({ kind: "no-view" });
+                        continue;
+                    }
                     const presentIndices: number[] = [];
                     for (let i = 0; i < matchingTables.length; i++) {
                         if ((mask & (1 << i)) !== 0) presentIndices.push(i);
