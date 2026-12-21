@@ -3193,3 +3193,372 @@ console.log(readEntry([{ s: "hi", n: 3 }], 0), readPair([[7, "ok"]], 0));
     assert.match(structEmitted.cpp, /std::string l\d+(?:_\d+)?_s =/);
     assert.match(structEmitted.cpp, /double l\d+(?:_\d+)?_n =/);
 });
+
+test("keeps new TypedArray(numExpr) native via static numeric type (D10 Pass 1)", () => {
+    const source = `
+function makeBuffers(idx: number, raw: unknown): number {
+    const sizes = [4, 8];
+    const n: number = sizes[idx];
+    const dynN: number = raw as number;
+    const a = new Float32Array(n);
+    const b = new Uint16Array(dynN);
+    a[0] = 3.5;
+    b[0] = 7;
+    return a.length + b.length;
+}
+console.log(makeBuffers(0, 2));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("typed-array-numeric-len-d10.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fn = ir.functions.find((f) => f.name === "makeBuffers")!;
+    const aLocal = fn.locals.find((l) => l.name === "a")!;
+    const bLocal = fn.locals.find((l) => l.name === "b")!;
+
+    assert.equal(storage.representation(aLocal).kind, "typed-numbers");
+    assert.equal(storage.representation(bLocal).kind, "typed-numbers");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("typed-array-numeric-len-d10.ts"),
+    });
+    assert.match(emitted.cpp, /bbl::ir::native_typed_of_length<float>/);
+    assert.match(emitted.cpp, /bbl::ir::native_typed_of_length<std::uint16_t>/);
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::native_typed_view</);
+});
+
+test("unpacks native Promise<T>.prototype.then/catch/finally and guards unboxable pass-through (D10 Pass 2)", () => {
+    const source = `
+interface Payload {
+    x: number;
+    y: number;
+}
+async function loadPayload(): Promise<Payload> {
+    return { x: 3, y: 4 };
+}
+async function loadCount(): Promise<number> {
+    return 42;
+}
+async function loadEscaped(): Promise<Payload> {
+    return { x: 1, y: 2 };
+}
+const p1 = loadPayload();
+p1.then(
+    (v) => {
+        console.log(v.x + v.y);
+    },
+    (err) => {
+        console.log(err);
+    },
+);
+loadPayload().catch((err) => {
+    console.log(err);
+});
+const p2 = loadCount().catch(() => 0);
+const p3 = loadEscaped().catch(() => ({ x: 0, y: 0 }));
+console.log(p2, p3);
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("native-promise-then-d10.ts"),
+    });
+    assert.match(emitted.cpp, /bbl::ir::native_typed_promise_then\(/);
+    assert.match(emitted.cpp, /bbl::ir::native_typed_promise_catch\(/);
+    const prog = createCompilerProgram(
+        source,
+        resolve("native-promise-then-d10.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const loadPayload = ir.functions.find((f) => f.name === "loadPayload")!;
+    const loadCount = ir.functions.find((f) => f.name === "loadCount")!;
+    const loadEscaped = ir.functions.find((f) => f.name === "loadEscaped")!;
+    assert.ok(storage.settled(loadPayload) !== undefined);
+    assert.ok(storage.settled(loadCount) !== undefined);
+    // `loadEscaped().catch(...)` is read as a dynamic Promise value, so its
+    // unboxable struct promise escapes cleanly.
+    assert.equal(storage.settled(loadEscaped), undefined);
+});
+
+test("propagates compositional optional<undefined, P>, neverSet reads, and optional returns (D10 Pass 3)", () => {
+    const source = `
+interface Sparse {
+    present: number;
+    neverWritten?: number;
+}
+function getAt(arr: number[], i: number): number {
+    return arr[i];
+}
+function compute(
+    arr: number[],
+    f32: Float32Array,
+    flag: boolean,
+    i: number,
+): number {
+    const s: Sparse = { present: 1 };
+    const fromFn: number = getAt(arr, i);
+    const fromCond: number = flag ? arr[i] : 0;
+    const fromNullish: number = arr[i] ?? arr[i + 1];
+    const fromTyped: number = f32[i];
+    const fromNeverSet: number = flag ? 2 : (s.neverWritten as number);
+    const badLogical: number = (flag && arr[i]) as number;
+    return (
+        (fromFn ?? 0) +
+        (fromCond ?? 0) +
+        (fromNullish ?? 0) +
+        (fromTyped ?? 0) +
+        (fromNeverSet ?? 0) +
+        (badLogical ?? 0)
+    );
+}
+const dynamicF32 = new Float32Array(2);
+console.log(dynamicF32, compute([1, 2], dynamicF32, true, 0));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("compositional-optional-d10.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const getAtFn = ir.functions.find((f) => f.name === "getAt")!;
+    const getAtRep = storage.representation(getAtFn);
+    assert.equal(getAtRep.kind, "function");
+    assert.deepEqual(getAtRep.result, {
+        kind: "optional",
+        absent: "undefined",
+        value: { kind: "number" },
+    });
+
+    const fn = ir.functions.find((f) => f.name === "compute")!;
+    const optNum = {
+        kind: "optional",
+        absent: "undefined",
+        value: { kind: "number" },
+    };
+    assert.deepEqual(
+        storage.representation(fn.locals.find((l) => l.name === "fromFn")!),
+        optNum,
+    );
+    assert.deepEqual(
+        storage.representation(fn.locals.find((l) => l.name === "fromCond")!),
+        optNum,
+    );
+    assert.deepEqual(
+        storage.representation(
+            fn.locals.find((l) => l.name === "fromNullish")!,
+        ),
+        optNum,
+    );
+    assert.deepEqual(
+        storage.representation(fn.locals.find((l) => l.name === "fromTyped")!),
+        optNum,
+    );
+    assert.deepEqual(
+        storage.representation(
+            fn.locals.find((l) => l.name === "fromNeverSet")!,
+        ),
+        optNum,
+    );
+    // `flag && arr[i]` can evaluate to `false` (boolean), so it must stay dynamic.
+    assert.equal(
+        storage.representation(fn.locals.find((l) => l.name === "badLogical")!)
+            .kind,
+        "dynamic",
+    );
+});
+
+test("spreads boxable native structs and dictionaries into dynamic literals without define_spread (D10 Pass 4)", () => {
+    const source = `
+function spreadBoxable(k: string, flag: boolean): unknown {
+    const s = { a: 1, b: "hi" };
+    const dict: Record<string, number> = {};
+    dict["x"] = 10;
+    const out1 = { ...s, [k]: 99 };
+    const out2 = { ...dict, [k]: 42 };
+    // Unboxable nested native Set must still escape when spread into dynamic literal.
+    const unboxable = { seen: new Set<number>([1, 2, 3]) };
+    const out3 = { ...unboxable, [k]: 7 };
+    // Mixing explicit undefined and lacked on same field must escape for JS own-key parity.
+    const mixed = flag ? { a: undefined as number | undefined, b: 1 } : { b: 2 };
+    const out4 = { ...mixed, [k]: 3 };
+    return [out1, out2, out3, out4];
+}
+console.log(spreadBoxable("z", true));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("native-spread-dynamic-d10.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fn = ir.functions.find((f) => f.name === "spreadBoxable")!;
+
+    assert.equal(
+        storage.representation(fn.locals.find((l) => l.name === "s")!).kind,
+        "struct",
+    );
+    assert.equal(
+        storage.representation(fn.locals.find((l) => l.name === "dict")!).kind,
+        "typed-dictionary",
+    );
+    // `unboxable`'s non-boxable Set field escapes to dynamic Value while the
+    // outer struct remains native; `mixed` escapes to dynamic object because
+    // it mixes explicit `undefined` with a lacked field.
+    assert.equal(
+        storage.representation(fn.locals.find((l) => l.name === "unboxable")!)
+            .kind,
+        "struct",
+    );
+    assert.equal(
+        storage.representation(fn.locals.find((l) => l.name === "mixed")!).kind,
+        "object",
+    );
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("native-spread-dynamic-d10.ts"),
+    });
+    assert.match(emitted.cpp, /bbl::ir::record_keys\(/);
+    assert.match(emitted.cpp, /bbl::ir::Value f0_seen\{\};/);
+});
+
+test("does not union unrelated closures through non-callable unknown places while keeping FunctionRef (D10 Pass 5)", () => {
+    const source = `
+function sink(v: unknown): void {
+    console.log(v);
+}
+function run(flag: boolean): number {
+    const f1 = (x: number): number => x + 1;
+    const f2 = (x: number): number => x * 2;
+    const cb: (x: number) => number = flag ? f1 : f2;
+
+    const u1 = (): number => 10;
+    const u2 = (a: string): number => a.length;
+    const box: unknown = flag ? u1 : u2;
+    sink(box);
+    return cb(5);
+}
+console.log(run(true));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("closure-grouping-d10.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fn = ir.functions.find((f) => f.name === "run")!;
+    const cbLocal = fn.locals.find((l) => l.name === "cb")!;
+    const boxLocal = fn.locals.find((l) => l.name === "box")!;
+
+    assert.equal(storage.representation(cbLocal).kind, "function-ref");
+    assert.equal(storage.representation(boxLocal).kind, "dynamic");
+});
+
+test("escapes nullable or optional Promise.then callbacks and unboxable Promise receivers (D10 Pass 2)", () => {
+    const source = `
+interface Payload {
+    x: number;
+}
+async function loadPayload(): Promise<Payload> {
+    return { x: 7 };
+}
+async function loadCount(): Promise<number> {
+    return 42;
+}
+function run(flag: boolean): void {
+    const onFulfilled: ((v: Payload) => void) | undefined = flag
+        ? (v) => {
+              console.log(v.x);
+          }
+        : undefined;
+    loadPayload().then(onFulfilled);
+
+    const onCount: ((n: number) => void) | null = flag
+        ? (n) => {
+              console.log(n);
+          }
+        : null;
+    loadCount().then(onCount);
+}
+run(true);
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("nullable-promise-then-d10.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const loadPayload = ir.functions.find((f) => f.name === "loadPayload")!;
+    const runFn = ir.functions.find((f) => f.name === "run")!;
+    const onFulfilled = runFn.locals.find((l) => l.name === "onFulfilled")!;
+    const onCount = runFn.locals.find((l) => l.name === "onCount")!;
+
+    assert.equal(storage.settled(loadPayload), undefined);
+    assert.notEqual(storage.representation(onFulfilled).kind, "closure");
+    assert.notEqual(storage.representation(onFulfilled).kind, "function-ref");
+    assert.notEqual(storage.representation(onCount).kind, "closure");
+    assert.notEqual(storage.representation(onCount).kind, "function-ref");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("nullable-promise-then-d10.ts"),
+    });
+    assert.ok(emitted.cpp.length > 0);
+});
+
+test("escapes nested logical/conditional left operand of ?? in dynamic object spread (D10 Pass 4)", () => {
+    const source = `
+function spreadNestedNullish(flag: boolean, k: string): unknown {
+    const s = { a: 1 };
+    const fallback = { b: 2 };
+    const out = { ...((flag && s) ?? fallback), [k]: 9 };
+    return out;
+}
+console.log(spreadNestedNullish(true, "z"));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("nested-nullish-dynamic-spread-d10.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fn = ir.functions.find((f) => f.name === "spreadNestedNullish")!;
+    const sLocal = fn.locals.find((l) => l.name === "s")!;
+    const fallbackLocal = fn.locals.find((l) => l.name === "fallback")!;
+
+    // `s` is inside the `&&` left operand of `??`, so the nested nullish
+    // spread falls back to dynamic `define_spread` and escapes cleanly.
+    assert.equal(storage.representation(sLocal).kind, "object");
+    assert.equal(storage.representation(fallbackLocal).kind, "object");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("nested-nullish-dynamic-spread-d10.ts"),
+    });
+    assert.match(emitted.cpp, /bbl::ir::define_spread\(/);
+});
+
+test("escapes struct with post-construction assignment to a lacked field before dynamic spread (D10 Pass 4)", () => {
+    const source = `
+function spreadAssignedLacked(flag: boolean, k: string): unknown {
+    const s: { a?: number; b: number } = flag ? { a: 1, b: 2 } : { b: 2 };
+    s.a = 3;
+    const out = { ...s, [k]: 9 };
+    return out;
+}
+console.log(spreadAssignedLacked(false, "z"));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("assigned-lacked-dynamic-spread-d10.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fn = ir.functions.find((f) => f.name === "spreadAssignedLacked")!;
+    const sLocal = fn.locals.find((l) => l.name === "s")!;
+
+    assert.equal(storage.representation(sLocal).kind, "object");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("assigned-lacked-dynamic-spread-d10.ts"),
+    });
+    assert.match(emitted.cpp, /bbl::ir::define_spread\(/);
+});

@@ -1,4 +1,7 @@
 import type ts from "typescript";
+import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
+import { libraryName } from "../compiler/symbols.js";
+import { unionMembers } from "../compiler/type-facts.js";
 import {
     type IrExpression,
     type IrLayout,
@@ -108,6 +111,10 @@ export interface ProvenOptionalPrimitiveContext {
     readonly groups: ReadonlyMap<Allocation, Allocation>;
     readonly elements: ReadonlyMap<ElementSite, NativeElement>;
     readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
+    readonly representation?: (value: IrStored) => IrRepresentation;
+    readonly isNeverSetField?: (
+        read: IrExpression & { kind: "property" },
+    ) => boolean;
 }
 
 function elementMatchesPrimitive(
@@ -134,9 +141,41 @@ function elementMatchesPrimitive(
  */
 export function isProvenOptionalPrimitive(
     ctx: ProvenOptionalPrimitiveContext,
-    read: IrExpression,
+    expr: IrExpression,
     primKind: "number" | "string" | "boolean" | "bigint",
 ): boolean {
+    const read = unview(expr);
+    if (read.kind === "constant" && read.value === undefined) return true;
+    if (ctx.representation) {
+        const rep = ctx.representation(expr);
+        if (rep.kind === primKind) return true;
+        if (
+            rep.kind === "optional" &&
+            rep.absent === "undefined" &&
+            rep.value.kind === primKind
+        )
+            return true;
+    }
+    if (read.kind === "conditional")
+        return (
+            isProvenOptionalPrimitive(ctx, read.then, primKind) &&
+            isProvenOptionalPrimitive(ctx, read.otherwise, primKind)
+        );
+    if (read.kind === "logical")
+        return (
+            isProvenOptionalPrimitive(ctx, read.left, primKind) &&
+            isProvenOptionalPrimitive(ctx, read.right, primKind)
+        );
+    if (read.kind === "sequence")
+        return (
+            read.expressions.length > 0 &&
+            isProvenOptionalPrimitive(
+                ctx,
+                read.expressions[read.expressions.length - 1]!,
+                primKind,
+            )
+        );
+    if (read.kind === "property" && ctx.isNeverSetField?.(read)) return true;
     if (read.kind === "element") {
         if (
             constantIndex(read.index) === undefined &&
@@ -144,6 +183,18 @@ export function isProvenOptionalPrimitive(
                 .kind !== "number"
         )
             return false;
+        if (primKind === "number") {
+            const objMembers = unionMembers(read.object.type);
+            if (
+                objMembers.length > 0 &&
+                objMembers.every(
+                    (member) =>
+                        typedArrayClassElementCpp(libraryName(member) ?? "") !==
+                        undefined,
+                )
+            )
+                return true;
+        }
         const objNode = ctx.nodes.get(read.object);
         if (
             objNode &&
@@ -300,6 +351,10 @@ export function resolveNativeStructFields(
         return key ?? "dynamic";
     };
 
+    const fieldKinds = new Map<string, string>();
+    // What a dynamic field's stores give (`IrStorage.report`).
+    const storeKinds = new Map<string, readonly string[]>();
+
     const provenCtx: ProvenOptionalPrimitiveContext = {
         checker,
         bakedVideos,
@@ -310,6 +365,14 @@ export function resolveNativeStructFields(
         groups,
         elements,
         tuples,
+        representation,
+        isNeverSetField: (prop) => {
+            const source = nativeFieldKey(prop.object, prop.name);
+            return (
+                source !== undefined &&
+                fieldKinds.get(source) === "absent:undefined"
+            );
+        },
     };
     const provenOptionalPrimitive = (
         read: IrExpression,
@@ -391,9 +454,6 @@ export function resolveNativeStructFields(
         );
     };
 
-    const fieldKinds = new Map<string, string>();
-    // What a dynamic field's stores give (`IrStorage.report`).
-    const storeKinds = new Map<string, readonly string[]>();
     const resolveStoreKey = (store: IrExpression): string => {
         const source = nativeRead(store);
         return source !== undefined
@@ -518,18 +578,28 @@ export function resolveNativeStructFields(
                     }
                 }
                 // A literal lacking the field reads it undefined.
-                const decidedKinds = withAbsent(
-                    kinds,
-                    lacked(members(root).filter(isLayout), name),
-                );
+                const groupLayouts = members(root).filter(isLayout);
+                const isLacked = lacked(groupLayouts, name);
+                const decidedKinds = withAbsent(kinds, isLacked);
                 const [kind] = decidedKinds;
-                const decided =
+                const literalOnly =
+                    groupLayouts.length > 0 &&
+                    groupLayouts.every((layout) => layout.kind === "literal");
+                const isNeverSet =
                     held.length === 0 &&
-                    decidedKinds.size === 1 &&
-                    kind &&
-                    heldFields.has(kind)
-                        ? kind
-                        : "value";
+                    decidedKinds.size === 0 &&
+                    kinds.size === 0 &&
+                    !deferred &&
+                    isLacked &&
+                    literalOnly;
+                const decided = isNeverSet
+                    ? "absent:undefined"
+                    : held.length === 0 &&
+                        decidedKinds.size === 1 &&
+                        kind &&
+                        heldFields.has(kind)
+                      ? kind
+                      : "value";
                 if (decided === "value")
                     storeKinds.set(key, [
                         ...kinds,
@@ -594,11 +664,14 @@ export function resolveNativeStructFields(
                     const each = { name };
                     const key = `${root.id}.${each.name}`;
                     const kind = fieldKinds.get(key) ?? "value";
-                    if (kind === "value")
+                    if (kind === "value" || kind === "absent:undefined")
                         return {
                             name: each.name,
-                            kind,
+                            kind: "value",
                             stores: storeKinds.get(key) ?? [],
+                            ...(kind === "absent:undefined"
+                                ? { neverSet: true as const }
+                                : {}),
                         };
                     if (kind !== "group")
                         return {

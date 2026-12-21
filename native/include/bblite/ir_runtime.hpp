@@ -10282,9 +10282,9 @@ inline void resolve_with(const js::Promise<Value>& promise, const Value& value) 
 }
 
 /** A native handler's call: its result resolves `next`, what it throws rejects it. */
-template <typename Handler>
+template <typename Handler, typename Arg>
 inline void run_native_reaction(const js::Promise<Value>& next, Handler&& handler,
-                                const Value& argument) {
+                                const Arg& argument) {
     try {
         resolve_with(next, handler(argument));
     } catch (const std::logic_error&) {
@@ -10579,6 +10579,109 @@ template <typename OnFinally>
             return detail::rejected_after(std::get<0>(env)(), reason);
         });
     return native_promise_then(self, std::move(on_fulfilled), std::move(on_rejected));
+}
+
+namespace detail {
+template <typename T, typename Box>
+[[nodiscard]] inline Value box_promise_value(const Box& box, [[maybe_unused]] const T& value) {
+    if constexpr (std::is_same_v<std::decay_t<Box>, std::nullptr_t>)
+        return Value();
+    else
+        return box(value);
+}
+} // namespace detail
+
+/** `promise.then(fulfilled, rejected)` on a native `bbl::js::Promise<T>` without boxing `T`. */
+template <typename T, typename OnFulfilled, typename OnRejected = std::nullptr_t,
+          typename Box = std::nullptr_t>
+[[nodiscard]] inline Value native_typed_promise_then(const js::Promise<T>& promise,
+                                                     OnFulfilled&& fulfilled,
+                                                     OnRejected&& rejected = nullptr,
+                                                     Box&& box = nullptr) {
+    js::Promise<Value> next;
+    promise.observe(
+        js::make_closure(
+            std::tuple{next, std::forward<OnFulfilled>(fulfilled), std::forward<Box>(box)},
+            [](auto& environment, [[maybe_unused]] const T& value) {
+                auto& result = std::get<0>(environment);
+                auto& handler = std::get<1>(environment);
+                using H = std::decay_t<decltype(handler)>;
+                if constexpr (std::is_same_v<H, std::nullptr_t>) {
+                    result.resolve(detail::box_promise_value(std::get<2>(environment), value));
+                } else if constexpr (std::is_same_v<H, Value>) {
+                    const Value boxed = detail::box_promise_value(std::get<2>(environment), value);
+                    if (handler.template is<Function>())
+                        detail::run_reaction(result, handler, boxed);
+                    else
+                        result.resolve(boxed);
+                } else {
+                    detail::run_native_reaction(result, handler, value);
+                }
+            }),
+        js::make_closure(std::tuple{next, std::forward<OnRejected>(rejected)},
+                         [](auto& environment, std::exception_ptr error) {
+                             auto& result = std::get<0>(environment);
+                             auto& handler = std::get<1>(environment);
+                             using H = std::decay_t<decltype(handler)>;
+                             if constexpr (std::is_same_v<H, std::nullptr_t>) {
+                                 result.reject(error);
+                             } else if constexpr (std::is_same_v<H, Value>) {
+                                 if (handler.template is<Function>())
+                                     detail::run_reaction(result, handler, caught(error));
+                                 else
+                                     result.reject(error);
+                             } else {
+                                 detail::run_native_reaction(result, handler, caught(error));
+                             }
+                         }));
+    return promise_object(std::move(next));
+}
+
+/** `promise.catch(rejected)` on a native `bbl::js::Promise<T>`. */
+template <typename T, typename OnRejected, typename Box = std::nullptr_t>
+[[nodiscard]] inline Value native_typed_promise_catch(const js::Promise<T>& promise,
+                                                      OnRejected&& rejected,
+                                                      Box&& box = nullptr) {
+    return native_typed_promise_then(promise, nullptr, std::forward<OnRejected>(rejected),
+                                     std::forward<Box>(box));
+}
+
+/** `promise.finally(callback)` on a native `bbl::js::Promise<T>`. */
+template <typename T, typename OnFinally, typename Box = std::nullptr_t>
+[[nodiscard]] inline Value native_typed_promise_finally(const js::Promise<T>& promise,
+                                                        OnFinally&& callback,
+                                                        Box&& box = nullptr) {
+    auto cb = std::forward<OnFinally>(callback);
+    using Callback = std::decay_t<decltype(cb)>;
+    if constexpr (std::is_same_v<Callback, Value>) {
+        if (!cb.template is<Function>())
+            return native_typed_promise_then(promise, cb, cb, std::forward<Box>(box));
+        auto on_fulfilled = js::make_closure(
+            std::tuple{cb, std::forward<Box>(box)},
+            [](auto& env, [[maybe_unused]] const T& value) -> Value {
+                return detail::fulfilled_after(
+                    call(std::get<0>(env), Value(), {}),
+                    detail::box_promise_value(std::get<1>(env), value));
+            });
+        auto on_rejected = js::make_closure(
+            std::tuple{std::move(cb)}, [](auto& env, const Value& reason) -> Value {
+                return detail::rejected_after(call(std::get<0>(env), Value(), {}), reason);
+            });
+        return native_typed_promise_then(promise, std::move(on_fulfilled), std::move(on_rejected));
+    } else {
+        auto on_fulfilled = js::make_closure(
+            std::tuple{cb, std::forward<Box>(box)},
+            [](auto& env, [[maybe_unused]] const T& value) -> Value {
+                return detail::fulfilled_after(
+                    std::get<0>(env)(),
+                    detail::box_promise_value(std::get<1>(env), value));
+            });
+        auto on_rejected = js::make_closure(
+            std::tuple{std::move(cb)}, [](auto& env, const Value& reason) -> Value {
+                return detail::rejected_after(std::get<0>(env)(), reason);
+            });
+        return native_typed_promise_then(promise, std::move(on_fulfilled), std::move(on_rejected));
+    }
 }
 
 /**

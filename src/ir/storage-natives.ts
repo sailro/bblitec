@@ -409,6 +409,39 @@ export function analyzeNativeAllocations(
         valuePlaces.add(place);
         if (!fn.async && !fn.generator) placeTypes.set(place, fn.returnType);
     }
+    const fieldPlaceTypes = new Map<FlowNode, ts.Type>();
+    for (const layout of program.layouts)
+        for (const field of layout.fields) {
+            const slot = fields.get(`${layout.id}.${field.name}`);
+            if (slot && !fieldPlaceTypes.has(slot))
+                fieldPlaceTypes.set(slot, field.type);
+        }
+    const isCallableType = (type: ts.Type): boolean => {
+        if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
+            return false;
+        const nonNullish = unionMembers(type).filter(
+            (member) =>
+                (member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) ===
+                0,
+        );
+        return (
+            nonNullish.length > 0 &&
+            nonNullish.every((member) => {
+                const resolved =
+                    (member.flags & ts.TypeFlags.TypeParameter) !== 0
+                        ? (checker.getBaseConstraintOfType(member) ?? member)
+                        : member;
+                return (
+                    checker.getSignaturesOfType(resolved, ts.SignatureKind.Call)
+                        .length > 0
+                );
+            })
+        );
+    };
+    const isCallableFunctionPlace = (place: FlowNode): boolean => {
+        const type = placeTypes.get(place) ?? fieldPlaceTypes.get(place);
+        return type === undefined || isCallableType(type);
+    };
     const places: FlowNode[] = [
         ...valuePlaces,
         ...fields.values(),
@@ -434,7 +467,12 @@ export function analyzeNativeAllocations(
         const first = natives[0]!;
         const kind = nativeKind(first);
         if (natives.every((each) => nativeKind(each) === kind)) {
-            for (let i = 1; i < natives.length; ++i) union(natives[i]!, first);
+            if (isFunction(first) && !isCallableFunctionPlace(place)) {
+                mixed.push(place);
+            } else {
+                for (let i = 1; i < natives.length; ++i)
+                    union(natives[i]!, first);
+            }
         } else if (
             (valuePlaces.has(place) || arrayElementPlaces.has(place)) &&
             natives.filter(isFunction).length <= 1 &&
@@ -2190,6 +2228,7 @@ export function analyzeNativeAllocations(
         tupleSpreadCalls,
         closureValueCalls,
         promiseReturningCallbacks,
+        nativePromiseThenCalls,
         indexedRecords,
         notTuples,
         lengthReads,
@@ -3169,22 +3208,32 @@ export function analyzeNativeAllocations(
                             bakedVideos,
                         ).kind === "number",
                 );
+            const numericSource =
+                source !== undefined &&
+                !source.spread &&
+                representationOf(checker, source.value.type, bakedVideos)
+                    .kind === "number";
             const supported =
                 view ||
                 (rest.length === 0 &&
                     (!source ||
+                        numericSource ||
                         (!source.spread &&
-                            (representation(source.value).kind === "number" ||
-                                holds(source.value).some(
-                                    (held) =>
-                                        isArraySite(held) || isTypedSite(held),
-                                )))));
+                            holds(source.value).some(
+                                (held) =>
+                                    isArraySite(held) || isTypedSite(held),
+                            ))));
             if (!supported)
                 escape(
                     typed,
                     "a typed array of a source native code does not copy",
                 );
-            else if (!view && source && holds(source.value).length > 0)
+            else if (
+                !view &&
+                !numericSource &&
+                source &&
+                holds(source.value).length > 0
+            )
                 copiedFrom.push([typed, source.value]);
         });
     // The arrays library operations create: native only where native
@@ -4149,7 +4198,138 @@ export function analyzeNativeAllocations(
                     );
             }
         }
-        // An object spread into a literal: native together.
+        // An object spread into a literal: native together, or a boxable
+        // native struct / dictionary spread directly into a dynamic literal.
+        const isSubsequence = (
+            sub: readonly string[],
+            seq: readonly string[],
+        ): boolean => {
+            let j = 0;
+            for (let i = 0; i < seq.length && j < sub.length; i++)
+                if (seq[i] === sub[j]) j++;
+            return j === sub.length;
+        };
+        const canSpreadNativelyIntoDynamic = (each: Allocation): boolean => {
+            if (!isCandidate(each)) return false;
+            const root = find(each);
+            if (escaped.has(root)) return false;
+            if (isLayout(each)) {
+                const groupLayouts = members(root).filter(isLayout);
+                if (
+                    groupLayouts.length === 0 ||
+                    !groupLayouts.every((layout) => layout.kind === "literal")
+                )
+                    return false;
+                const ordered = fieldNames(groupLayouts);
+                if (
+                    !groupLayouts.every((layout) =>
+                        isSubsequence(
+                            layout.fields.map((f) => f.name),
+                            ordered,
+                        ),
+                    )
+                )
+                    return false;
+                for (const name of ordered) {
+                    const isLacked = lacked(groupLayouts, name);
+                    for (const layout of groupLayouts) {
+                        const slot = fields.get(`${layout.id}.${name}`);
+                        if (
+                            isLacked &&
+                            slot !== undefined &&
+                            ((!layout.fields.some((f) => f.name === name) &&
+                                ((placeStores.get(slot)?.length ?? 0) > 0 ||
+                                    (spreadCopies.get(slot)?.length ?? 0) >
+                                        0)) ||
+                                ((unsetFields.get(layout)?.has(name) ??
+                                    false) &&
+                                    (placeStores.get(slot)?.length ?? 0) > 0))
+                        )
+                            return false;
+                        if (
+                            slot?.values.some(
+                                (v) => isCandidate(v) && !escaped.has(find(v)),
+                            )
+                        )
+                            return false;
+                    }
+                }
+                return true;
+            }
+            if (isDictionarySite(each)) {
+                const dicts = members(root).filter(isDictionarySite);
+                return (
+                    dicts.length > 0 &&
+                    dicts.every(
+                        (d) =>
+                            !d.element.values.some(
+                                (v) => isCandidate(v) && !escaped.has(find(v)),
+                            ),
+                    )
+                );
+            }
+            return false;
+        };
+        const isSpreadWrapper = (expr: IrExpression): boolean => {
+            const raw = unview(expr);
+            return (
+                raw.kind === "conditional" ||
+                (raw.kind === "logical" &&
+                    (raw.operator === "&&" || raw.operator === "??"))
+            );
+        };
+        const escapeSpreadSubtree = (
+            expr: IrExpression,
+            why: string,
+        ): void => {
+            escapeAll(holds(expr), why);
+            const raw = unview(expr);
+            if (raw.kind === "conditional") {
+                escapeSpreadSubtree(raw.then, why);
+                escapeSpreadSubtree(raw.otherwise, why);
+            } else if (
+                raw.kind === "logical" &&
+                (raw.operator === "&&" || raw.operator === "??")
+            ) {
+                escapeSpreadSubtree(raw.left, why);
+                escapeSpreadSubtree(raw.right, why);
+            }
+        };
+        const escapeDynamicSpreadExpr = (
+            expr: IrExpression,
+            why: string,
+        ): void => {
+            const raw = unview(expr);
+            if (raw.kind === "conditional") {
+                escapeDynamicSpreadExpr(raw.then, why);
+                escapeDynamicSpreadExpr(raw.otherwise, why);
+                return;
+            }
+            if (raw.kind === "logical" && raw.operator === "&&") {
+                escapeDynamicSpreadExpr(raw.right, why);
+                return;
+            }
+            if (raw.kind === "logical" && raw.operator === "??") {
+                if (isSpreadWrapper(raw.left))
+                    escapeSpreadSubtree(raw.left, why);
+                else escapeDynamicSpreadExpr(raw.left, why);
+                escapeDynamicSpreadExpr(raw.right, why);
+                return;
+            }
+            const place = nodes.get(expr);
+            if (place && variantPlaces.has(place)) {
+                const placeType = placeTypes.get(place);
+                if (
+                    !placeType ||
+                    primitiveUnionMembers(checker, placeType).length > 0
+                ) {
+                    escapeAll(holds(expr), why);
+                    return;
+                }
+            }
+            for (const each of holds(expr))
+                if (!canSpreadNativelyIntoDynamic(each)) escape(each, why);
+        };
         for (const [target, branches, whole] of spreads) {
             for (const source of branches) {
                 const sources = holds(source);
@@ -4160,7 +4340,9 @@ export function analyzeNativeAllocations(
                         untracked(source) ||
                         sources.some(
                             (each) =>
-                                !isCandidate(each) || escaped.has(find(each)),
+                                !isLayout(each) ||
+                                !isCandidate(each) ||
+                                escaped.has(find(each)),
                         ))
                 )
                     escape(
@@ -4169,15 +4351,10 @@ export function analyzeNativeAllocations(
                     );
             }
             if (!isCandidate(target) || escaped.has(find(target))) {
-                escapeAll(
-                    holds(whole),
-                    `spread into an object held dynamically at ${site(target.site)}`,
-                );
+                const why = `spread into an object held dynamically at ${site(target.site)}`;
+                escapeDynamicSpreadExpr(whole, why);
                 for (const source of branches)
-                    escapeAll(
-                        holds(source),
-                        `spread into an object held dynamically at ${site(target.site)}`,
-                    );
+                    escapeDynamicSpreadExpr(source, why);
             } else {
                 // When a spread source's field has stores and is held dynamically
                 // (e.g. escaped because some literal of the source lacks it), the
@@ -4502,6 +4679,29 @@ export function analyzeNativeAllocations(
                     )
                         escapeAll(holds(argument.value), why);
             }
+        }
+        for (const [promiseExpr, fulfilledExpr] of nativePromiseThenCalls) {
+            const fulfilledFuncs = holds(fulfilledExpr);
+            const fulfilledEscaped =
+                absentOf(fulfilledExpr.type) !== "none" ||
+                untracked(fulfilledExpr) ||
+                fulfilledFuncs.length === 0 ||
+                fulfilledFuncs.some(
+                    (each) => !isFunction(each) || escaped.has(find(each)),
+                );
+            if (fulfilledEscaped) {
+                for (const each of holds(promiseExpr))
+                    if (isPromiseSite(each) && each.element.values.length > 0)
+                        escape(
+                            each,
+                            "its .then handler is held dynamically",
+                        );
+            }
+            if (untracked(promiseExpr))
+                escapeAll(
+                    holds(promiseExpr),
+                    "a promise receiver held with an untracked value",
+                );
         }
         for (const native of all) {
             if (!escaped.has(find(native)) || propagatedEscaped.has(native))

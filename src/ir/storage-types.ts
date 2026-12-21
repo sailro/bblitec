@@ -98,6 +98,8 @@ export type NativeField =
           readonly kind: "value";
           /** What its stores give, by `fieldHeldKey` (`IrStorage.report`). */
           readonly stores: readonly string[];
+          /** A literal-only field lacked by some literal and never written anywhere. */
+          readonly neverSet?: true;
       }
     | {
           readonly name: string;
@@ -852,6 +854,16 @@ const representationCache = new WeakMap<
     ts.TypeChecker,
     [RepresentationCache, RepresentationCache]
 >();
+
+/** Whether `type` is statically guaranteed to hold a non-nullish number. */
+export function isStaticNumberType(type: ts.Type): boolean {
+    if (absentOf(type) !== "none") return false;
+    const present = presentMembers(type);
+    return (
+        present.length > 0 &&
+        present.every((member) => valueKindOf(member) === "number")
+    );
+}
 
 /** How a checked type is held, before the allocation analysis narrows it. */
 export function representationOf(

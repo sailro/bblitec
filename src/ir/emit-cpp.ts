@@ -279,7 +279,7 @@ import {
     functionIndex,
     presentEngineHandleKind,
 } from "./storage.js";
-import { enclosingClassOfArrow } from "./storage-types.js";
+import { enclosingClassOfArrow, isStaticNumberType } from "./storage-types.js";
 import {
     enginePathRead,
     helperDataRead,
@@ -12708,12 +12708,11 @@ class ProgramEmitter {
                         return `auto ${key} = bbl::ir::property_key(${this.expression(member.key, "value", scope)}); { bbl::ir::PropertyCache uncached; bbl::ir::define(${object}, ${key}, ${this.expression(member.value, "value", scope)}, uncached); }`;
                     }
                     case "spread":
-                        this.dynamicReceiver(
+                        return this.dynamicObjectSpread(
+                            object,
                             member.value,
-                            "A spread",
-                            member.value.node,
+                            scope,
                         );
-                        return `bbl::ir::define_spread(${object}, ${this.expression(member.value, "value", scope)});`;
                     case "accessor": {
                         const half = (fn: IrFunction | undefined): string =>
                             fn
@@ -12732,6 +12731,173 @@ class ProgramEmitter {
             ),
             held: "value",
         };
+    }
+
+    /** Whether `held` spreads directly into a dynamic object literal without boxing the source. */
+    private isNativeDynamicSpreadHeld(kind: Held): boolean {
+        if (structOf(kind) !== undefined || dictionaryOf(kind) !== undefined)
+            return true;
+        const opt = optionalOf(kind);
+        if (opt) return this.isNativeDynamicSpreadHeld(opt.value);
+        const variant = variantOf(kind);
+        return (
+            variant !== undefined &&
+            variant.members.length > 0 &&
+            variant.members.every(
+                (member) =>
+                    structOf(member) !== undefined ||
+                    dictionaryOf(member) !== undefined,
+            )
+        );
+    }
+
+    /** Whether `expr` (possibly through conditional/logical spread wrappers) contains a native spread target. */
+    private hasNativeDynamicSpread(expr: IrExpression): boolean {
+        if (this.isNativeDynamicSpreadHeld(this.heldOf(expr))) return true;
+        const raw = unview(expr);
+        if (raw.kind === "conditional")
+            return (
+                this.hasNativeDynamicSpread(raw.then) ||
+                this.hasNativeDynamicSpread(raw.otherwise)
+            );
+        if (raw.kind === "logical" && raw.operator === "&&")
+            return this.hasNativeDynamicSpread(raw.right);
+        if (raw.kind === "logical" && raw.operator === "??")
+            return (
+                this.hasNativeDynamicSpread(raw.left) ||
+                this.hasNativeDynamicSpread(raw.right)
+            );
+        return false;
+    }
+
+    /** Emits own-enumerable property definitions into dynamic `object` from a spread operand. */
+    private dynamicObjectSpread(
+        object: string,
+        expr: IrExpression,
+        scope: Scope,
+    ): string {
+        const raw = unview(expr);
+        if (isNoOpSpreadSource(raw)) return "";
+        const emitNative = (
+            kind: Held,
+            cpp: string,
+            node: ts.Node,
+        ): string | undefined => {
+            const structId = structOf(kind);
+            if (structId !== undefined) {
+                const tmp = this.temporary();
+                const structMeta = this.nativeStruct(structId);
+                const ordered = ownKeyOrder(
+                    structMeta.fields
+                        .filter(
+                            (field) =>
+                                !isElidedNeverSetField(structMeta, field),
+                        )
+                        .map((field) => field.name),
+                );
+                const defines = ordered.map((fieldName) => {
+                    const fieldMeta = structMeta.fields.find(
+                        (field) => field.name === fieldName,
+                    )!;
+                    const read = this.nativeField(structId, fieldName, node);
+                    const access = `${tmp}->${read.cpp}`;
+                    const defineCall = (
+                        valCpp: string,
+                        valHeld: Held,
+                    ): string =>
+                        `bbl::ir::define(${object}, ${stringLiteral(fieldName)}, ${this.convert(valCpp, valHeld, "value", node)}, ${this.cache("PropertyCache")});`;
+                    if (!fieldMeta.unset) return defineCall(access, read.held);
+                    const opt = optionalOf(read.held);
+                    if (opt?.absent === "undefined")
+                        return `if (${access}.has_value()) { ${defineCall(`*${access}`, opt.value)} }`;
+                    if (read.held === "value")
+                        return `if (!${access}.is<bbl::js::Undefined>()) { ${defineCall(access, read.held)} }`;
+                    return defineCall(access, read.held);
+                });
+                return `{ const auto ${tmp} = ${cpp}; if (${tmp}) { ${defines.join(" ")} } }`;
+            }
+            const dictVal = dictionaryOf(kind);
+            if (dictVal !== undefined) {
+                const tmp = this.temporary();
+                const keyVar = this.temporary();
+                const valVar = this.temporary();
+                return `{ const auto ${tmp} = ${cpp}; for (const auto& ${keyVar} : bbl::ir::record_keys(${tmp})) { bbl::ir::PropertyCache uncached; const auto ${valVar} = bbl::ir::native_map_get(${tmp}, ${keyVar}); bbl::ir::define(${object}, ${keyVar}, ${this.convert(valVar, dictVal, "value", node)}, uncached); } }`;
+            }
+            const opt = optionalOf(kind);
+            if (opt) {
+                const tmp = this.temporary();
+                const inner = emitNative(opt.value, `(*${tmp})`, node);
+                if (inner !== undefined)
+                    return `{ const auto ${tmp} = ${cpp}; if (${tmp}.has_value()) { ${inner} } }`;
+                return undefined;
+            }
+            const variant = variantOf(kind);
+            if (
+                variant &&
+                variant.members.length > 0 &&
+                variant.members.every(
+                    (member) =>
+                        structOf(member) !== undefined ||
+                        dictionaryOf(member) !== undefined,
+                )
+            ) {
+                const tmp = this.temporary();
+                const arm = this.temporary();
+                const branches = variant.members.map(
+                    (member) =>
+                        `if constexpr (std::is_same_v<T, ${this.heldType(member)}>) { ${emitNative(member, arm, node)!} }`,
+                );
+                return `{ const auto ${tmp} = ${cpp}; std::visit([&]([[maybe_unused]] const auto& ${arm}) { using T = std::decay_t<decltype(${arm})>; ${branches.join(" else ")} }, ${tmp}); }`;
+            }
+            return undefined;
+        };
+        if (this.heldOf(expr) === "value") {
+            if (
+                raw.kind === "conditional" &&
+                (this.hasNativeDynamicSpread(raw.then) ||
+                    this.hasNativeDynamicSpread(raw.otherwise))
+            ) {
+                const cond = this.test(raw.test, scope);
+                return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, raw.then, scope)} } else { ${this.dynamicObjectSpread(object, raw.otherwise, scope)} }`;
+            }
+            if (
+                raw.kind === "logical" &&
+                raw.operator === "&&" &&
+                this.hasNativeDynamicSpread(raw.right)
+            ) {
+                const cond = this.test(raw.left, scope);
+                return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, raw.right, scope)} }`;
+            }
+            if (
+                raw.kind === "logical" &&
+                raw.operator === "??" &&
+                (this.hasNativeDynamicSpread(raw.left) ||
+                    this.hasNativeDynamicSpread(raw.right))
+            ) {
+                const leftOp = this.operand(raw.left, scope);
+                const leftTemp = this.temporary();
+                const leftNullish = this.nullish(
+                    { cpp: leftTemp, held: leftOp.held },
+                    "nullish",
+                );
+                const leftBody =
+                    emitNative(leftOp.held, leftTemp, raw.left.node) ??
+                    (() => {
+                        this.dynamicReceiver(
+                            raw.left,
+                            "A spread",
+                            raw.left.node,
+                        );
+                        return `bbl::ir::define_spread(${object}, ${this.convert(leftTemp, leftOp.held, "value", raw.left.node)});`;
+                    })();
+                return `{ const auto ${leftTemp} = ${leftOp.cpp}; if (!(${leftNullish.cpp})) { ${leftBody} } else { ${this.dynamicObjectSpread(object, raw.right, scope)} } }`;
+            }
+        }
+        const source = this.operand(expr, scope);
+        const native = emitNative(source.held, source.cpp, expr.node);
+        if (native !== undefined) return native;
+        this.dynamicReceiver(expr, "A spread", expr.node);
+        return `bbl::ir::define_spread(${object}, ${this.convert(source.cpp, source.held, "value", expr.node)});`;
     }
 
     /** `delete o.k`, `delete o[k]`: the object, then the key, then the removal. */
@@ -17223,10 +17389,16 @@ class ProgramEmitter {
                 return this.operand(args[0]!.value, scope);
         }
         if (!receiver && containerOf(result)) {
+            const sourceIsNumber =
+                args.length === 1 &&
+                args[0] !== undefined &&
+                !args[0].spread &&
+                isStaticNumberType(args[0].value.type);
             speller = nativeArrayConstruction(
                 name,
                 result,
                 this.heldType(result),
+                sourceIsNumber,
             );
             if (!speller)
                 return refuse(

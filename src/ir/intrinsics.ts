@@ -1523,6 +1523,7 @@ export function nativeArrayConstruction(
     name: string,
     result: Held,
     type: string,
+    sourceIsNumber = false,
 ): Speller | undefined {
     if (name === "Array.from")
         // `Array.from({ length }, f)`: f's results (`directCallback`).
@@ -1544,15 +1545,26 @@ export function nativeArrayConstruction(
                 0,
                 3,
             );
+            const optSource = source ? optionalOf(source.held) : undefined;
+            const numericLength =
+                source !== undefined &&
+                !offset &&
+                !length &&
+                (sourceIsNumber ||
+                    source.held === "number" ||
+                    (optSource?.absent === "undefined" &&
+                        optSource.value === "number"));
             return {
                 cpp: !source
                     ? `${type}()`
                     : elementsOf(source.held) === "number" ||
                         typedOf(source.held) !== undefined
                       ? `bbl::ir::native_typed_from<${typed}>(${source.cpp})`
-                      : source.held === "value"
-                        ? `bbl::ir::native_typed_view<${typed}>(${source.cpp}, ${offset ? spelling.convert(offset, "number") : "0.0"}${length ? `, ${spelling.convert(length, "number")}` : ""})`
-                        : `bbl::ir::native_typed_of_length<${typed}>(${spelling.convert(source, "number")})`,
+                      : numericLength
+                        ? `bbl::ir::native_typed_of_length<${typed}>(${spelling.number(source)})`
+                        : source.held === "value"
+                          ? `bbl::ir::native_typed_view<${typed}>(${source.cpp}, ${offset ? spelling.convert(offset, "number") : "0.0"}${length ? `, ${spelling.convert(length, "number")}` : ""})`
+                          : `bbl::ir::native_typed_of_length<${typed}>(${spelling.number(source)})`,
                 held: result,
             };
         };
@@ -5858,6 +5870,19 @@ function promiseRows(): [string, Speller][] {
         "value",
         "value",
     );
+    const isBoxablePromiseElement = (elem: Held): boolean =>
+        elem === "number" ||
+        elem === "string" ||
+        elem === "boolean" ||
+        elem === "bigint" ||
+        handleOf(elem) !== undefined;
+    const promiseElementBoxer = (
+        elem: Held,
+        spelling: IntrinsicSpelling,
+    ): string =>
+        isBoxablePromiseElement(elem)
+            ? `[](const ${spelling.cppType(elem)}& arg0) -> bbl::ir::Value { return ${spelling.convert({ cpp: "arg0", held: elem, spread: false, constant: undefined }, "value")}; }`
+            : "nullptr";
     return [
         [
             "Promise",
@@ -5883,6 +5908,32 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.then",
             (call, spelling) => {
                 const handlers = plainArguments(call, spelling, 0, 2);
+                const promiseElem = call.receiver
+                    ? promiseOf(call.receiver.held)
+                    : undefined;
+                if (promiseElem !== undefined) {
+                    const elemType = spelling.cppType(promiseElem);
+                    const typedSpec: NativeCallbackSpec = {
+                        params: [{ type: `const ${elemType}&`, name: "arg0" }],
+                        args: [{ cpp: "arg0", held: promiseElem }],
+                        result: "value",
+                    };
+                    const onFulfilled = handlers[0]
+                        ? (handlers[0].nativeCallback?.(typedSpec) ??
+                          spelling.convert(handlers[0], "value"))
+                        : "nullptr";
+                    const onRejected = handlers[1]
+                        ? (handlers[1].nativeCallback?.(REACTION_SPEC) ??
+                          spelling.convert(handlers[1], "value"))
+                        : "nullptr";
+                    const box = handlers[0]?.nativeCallback
+                        ? "nullptr"
+                        : promiseElementBoxer(promiseElem, spelling);
+                    return {
+                        cpp: `bbl::ir::native_typed_promise_then(${call.receiver!.cpp}, ${onFulfilled}, ${onRejected}, ${box})`,
+                        held: "value",
+                    };
+                }
                 if (!handlers.some((handler) => handler.nativeCallback))
                     return dynamicThen(call, spelling);
                 const [onFulfilled = "nullptr", onRejected = "nullptr"] =
@@ -5901,6 +5952,20 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.catch",
             (call, spelling) => {
                 const [rejected] = plainArguments(call, spelling, 0, 1);
+                const promiseElem = call.receiver
+                    ? promiseOf(call.receiver.held)
+                    : undefined;
+                if (promiseElem !== undefined) {
+                    const onRejected = rejected
+                        ? (rejected.nativeCallback?.(REACTION_SPEC) ??
+                          spelling.convert(rejected, "value"))
+                        : "nullptr";
+                    const box = promiseElementBoxer(promiseElem, spelling);
+                    return {
+                        cpp: `bbl::ir::native_typed_promise_catch(${call.receiver!.cpp}, ${onRejected}, ${box})`,
+                        held: "value",
+                    };
+                }
                 return rejected?.nativeCallback
                     ? {
                           cpp: `bbl::ir::native_promise_catch(${receiver(call, spelling, "value")}, ${rejected.nativeCallback(REACTION_SPEC)})`,
@@ -5913,6 +5978,23 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.finally",
             (call, spelling) => {
                 const [callback] = plainArguments(call, spelling, 0, 1);
+                const promiseElem = call.receiver
+                    ? promiseOf(call.receiver.held)
+                    : undefined;
+                if (promiseElem !== undefined) {
+                    const onFinally = callback
+                        ? (callback.nativeCallback?.({
+                              params: [],
+                              args: [],
+                              result: "value",
+                          }) ?? spelling.convert(callback, "value"))
+                        : "bbl::ir::Value()";
+                    const box = promiseElementBoxer(promiseElem, spelling);
+                    return {
+                        cpp: `bbl::ir::native_typed_promise_finally(${call.receiver!.cpp}, ${onFinally}, ${box})`,
+                        held: "value",
+                    };
+                }
                 return callback?.nativeCallback
                     ? {
                           cpp: `bbl::ir::native_promise_finally(${receiver(call, spelling, "value")}, ${callback.nativeCallback({ params: [], args: [], result: "value" })})`,

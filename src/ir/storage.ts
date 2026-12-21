@@ -89,7 +89,9 @@ function sameNativeFields(
             const x = aSlots[i]!;
             const y = bSlots[i]!;
             if (x.kind !== y.kind) return false;
-            if (x.kind === "group" && y.kind === "group") {
+            if (x.kind === "value" && y.kind === "value") {
+                if (Boolean(x.neverSet) !== Boolean(y.neverSet)) return false;
+            } else if (x.kind === "group" && y.kind === "group") {
                 if (x.group !== y.group) return false;
             } else if (x.kind === "held" && y.kind === "held") {
                 if (

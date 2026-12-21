@@ -456,6 +456,8 @@ export function createRepresentationResolver(
     const resultUnchecked = new Map<IrFunction, boolean>();
     const resultUndefined = new Map<IrFunction, boolean>();
     const resultDynamicHandle = new Map<IrFunction, boolean>();
+    const provenOptionalReturns = new Map<IrFunction, boolean>();
+    const provenOptionalVisiting = new Set<IrFunction>();
     // Expressions enclosing a back edge must not cache its provisional answer.
     let recursiveRead = 0;
     const clearRepresentationMemo = (): void => {
@@ -466,6 +468,93 @@ export function createRepresentationResolver(
         resultUnchecked.clear();
         resultUndefined.clear();
         resultDynamicHandle.clear();
+        provenOptionalReturns.clear();
+    };
+
+    const isSinglePrimitive = (
+        rep: IrRepresentation,
+    ): rep is { readonly kind: "number" | "string" | "boolean" | "bigint" } =>
+        rep.kind === "number" ||
+        rep.kind === "string" ||
+        rep.kind === "boolean" ||
+        rep.kind === "bigint";
+
+    const getProvenCtx = (): ProvenOptionalPrimitiveContext | undefined =>
+        nativeState
+            ? {
+                  checker,
+                  bakedVideos,
+                  nodes,
+                  untrackedPlaces: nativeState.untrackedPlaces,
+                  variantPlaces: nativeState.variantPlaces,
+                  holds: (expr) => nodes.get(expr)?.values ?? [],
+                  groups: nativeState.groups,
+                  elements: nativeState.elements,
+                  tuples: nativeState.tuples,
+                  representation,
+                  isNeverSetField: (prop) => {
+                      const field = nativeField(prop.object, prop.name);
+                      return (
+                          field?.kind === "value" && field.neverSet === true
+                      );
+                  },
+              }
+            : undefined;
+
+    const isProvenUndefinedOrPrim = (
+        value: IrExpression,
+        valueRep: IrRepresentation,
+        primKind: "number" | "string" | "boolean" | "bigint",
+    ): boolean => {
+        const raw = unview(value);
+        if (raw.kind === "constant" && raw.value === undefined) return true;
+        if (valueRep.kind === primKind) return true;
+        if (
+            valueRep.kind === "optional" &&
+            valueRep.absent === "undefined" &&
+            valueRep.value.kind === primKind
+        )
+            return true;
+        const provenCtx = getProvenCtx();
+        return (
+            valueRep.kind === "dynamic" &&
+            provenCtx !== undefined &&
+            isProvenOptionalPrimitive(provenCtx, raw, primKind)
+        );
+    };
+
+    const returnsProvenOptionalPrimitive = (
+        fn: IrFunction,
+        primKind: "number" | "string" | "boolean" | "bigint",
+    ): boolean => {
+        if (fn.async || fn.generator) return false;
+        const cached = provenOptionalReturns.get(fn);
+        if (cached !== undefined) return cached;
+        if (provenOptionalVisiting.has(fn)) {
+            recursiveRead++;
+            return false;
+        }
+        provenOptionalVisiting.add(fn);
+        const before = recursiveRead;
+        let ok = true;
+        walker(
+            () => undefined,
+            (statement) => {
+                if (!ok || statement.kind !== "return") return;
+                if (!statement.value) return;
+                if (
+                    !isProvenUndefinedOrPrim(
+                        statement.value,
+                        representation(statement.value),
+                        primKind,
+                    )
+                )
+                    ok = false;
+            },
+        ).block(fn.body);
+        provenOptionalVisiting.delete(fn);
+        if (before === recursiveRead) provenOptionalReturns.set(fn, ok);
+        return ok;
     };
 
     const representation = (value: IrStored): IrRepresentation => {
@@ -539,11 +628,24 @@ export function createRepresentationResolver(
                                 storedNode(value),
                                 value.returnType,
                             )) ||
-                        ((unboxed(result) && returnsUnchecked(value)) ||
-                        (result.kind === "handle" &&
-                            returnsDynamicHandle(value))
-                            ? { kind: "dynamic" }
-                            : result),
+                        (unboxed(result) && returnsUnchecked(value)
+                            ? !value.async &&
+                              !value.generator &&
+                              isSinglePrimitive(result) &&
+                              returnsProvenOptionalPrimitive(
+                                  value,
+                                  result.kind,
+                              )
+                                ? {
+                                      kind: "optional",
+                                      absent: "undefined",
+                                      value: result,
+                                  }
+                                : { kind: "dynamic" }
+                            : result.kind === "handle" &&
+                                returnsDynamicHandle(value)
+                              ? { kind: "dynamic" }
+                              : result),
                 absent: "none",
             };
         }
@@ -705,12 +807,31 @@ export function createRepresentationResolver(
         // is held dynamically so unboxing never throws on the absent branch. A
         // number read whose consumer takes undefined as NaN is held as a number,
         // its undefined NaN (`IrStorage.lenient`).
-        return (unboxed(checked) &&
+        if (
+            unboxed(checked) &&
             mayBeUnchecked(value) &&
-            !(checked.kind === "number" && lenient(value))) ||
-            (checked.kind === "handle" &&
-                checked.absent === "none" &&
-                handleMayBeAbsent(value))
+            !(checked.kind === "number" && lenient(value))
+        ) {
+            if (
+                value.kind === "call" &&
+                !value.optional &&
+                value.callee.kind === "function" &&
+                isSinglePrimitive(checked)
+            ) {
+                const fnRep = representation(value.callee.function);
+                if (
+                    fnRep.kind === "function" &&
+                    fnRep.result.kind === "optional" &&
+                    fnRep.result.absent === "undefined" &&
+                    fnRep.result.value.kind === checked.kind
+                )
+                    return fnRep.result;
+            }
+            return { kind: "dynamic" };
+        }
+        return checked.kind === "handle" &&
+            checked.absent === "none" &&
+            handleMayBeAbsent(value)
             ? { kind: "dynamic" }
             : checked;
     };
@@ -1046,6 +1167,12 @@ export function createRepresentationResolver(
             // holds no number, whatever the type it is given.
             case "constant":
                 return value.value === null || value.value === undefined;
+            case "view":
+                return (
+                    !ts.isNonNullExpression(value.node) &&
+                    (forced(value.value) ||
+                        mayRepBeUndefined(representation(value.value)))
+                );
             // A native struct's field a key its type names is present, as is
             // a tuple's at a constant index and a map entry's key and value.
             case "element": {
@@ -1445,40 +1572,7 @@ export function createRepresentationResolver(
             }
             return false;
         };
-        const provenCtx: ProvenOptionalPrimitiveContext | undefined =
-            nativeState
-                ? {
-                      checker,
-                      bakedVideos,
-                      nodes,
-                      untrackedPlaces: nativeState.untrackedPlaces,
-                      variantPlaces: nativeState.variantPlaces,
-                      holds: (expr) => nodes.get(expr)?.values ?? [],
-                      groups: nativeState.groups,
-                      elements: nativeState.elements,
-                      tuples: nativeState.tuples,
-                  }
-                : undefined;
-        const isProvenUndefinedOrPrim = (
-            value: IrExpression,
-            valueRep: IrRepresentation,
-            primKind: "number" | "string" | "boolean" | "bigint",
-        ): boolean => {
-            const raw = unview(value);
-            if (raw.kind === "constant" && raw.value === undefined) return true;
-            if (valueRep.kind === primKind) return true;
-            if (
-                valueRep.kind === "optional" &&
-                valueRep.absent === "undefined" &&
-                valueRep.value.kind === primKind
-            )
-                return true;
-            return (
-                valueRep.kind === "dynamic" &&
-                provenCtx !== undefined &&
-                isProvenOptionalPrimitive(provenCtx, raw, primKind)
-            );
-        };
+        const provenCtx = getProvenCtx();
         clearRepresentationMemo();
         for (let changed = true; changed;) {
             changed = false;
@@ -1719,6 +1813,7 @@ export function createRepresentationResolver(
             nativeState = natives;
             groupRepresentationFn = groupRepresentation;
             structFieldsById = undefined;
+            clearRepresentationMemo();
         },
         decideUnchecked,
     };

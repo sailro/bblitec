@@ -1596,6 +1596,13 @@ export function buildStorageFlow(
                 });
         };
         // In-place operations return their receiver; ranges and maps have a new identity.
+        if (name === "Promise.prototype.then" && self && args[0]) {
+            rule(self, (allocation) => {
+                if (isPromiseSite(allocation))
+                    callback(0, [allocation.element], new FlowNode());
+            });
+            return;
+        }
         const typed = self && typedArrayMethod(name);
         if (self && (typed?.method === "fill" || typed?.method === "reverse")) {
             flow(self, result);

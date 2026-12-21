@@ -146,6 +146,7 @@ export interface NativeUsesResult {
         readonly IrFunction[],
     ][];
     readonly promiseReturningCallbacks: ReadonlySet<IrFunction>;
+    readonly nativePromiseThenCalls: readonly [IrExpression, IrExpression][];
     readonly indexedRecords: ReadonlySet<IrLayout>;
     readonly notTuples: Set<ArraySite>;
     readonly lengthReads: ReadonlySet<ArraySite>;
@@ -214,6 +215,8 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     // Native closures passed to Promise.prototype.then/catch/finally whose
     // return values cross the dynamic Promise boundary while captures stay native.
     const promiseReturningCallbacks = new Set<IrFunction>();
+    const nativePromiseThenCalls: [IrExpression, IrExpression][] = [];
+    const discardedExpressions = new Set<IrExpression>();
     // Native dictionaries whose `Object.entries(d)` result or sets whose
     // `set.values()`/`set.keys()` iterator is consumed dynamically rather than
     // by a native loop/spread/set construction: their elements must be boxable.
@@ -246,15 +249,21 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                     mapIteration(value.arguments[0]!.value)
                 )
                     nativeConsumedCalls.add(unview(value.arguments[0]!.value));
-                else if (value.kind === "array")
+                else if (value.kind === "array") {
                     for (const element of value.elements)
                         if (
                             element.spread &&
                             mapIteration(element.value)?.part === "members"
                         )
                             nativeConsumedCalls.add(unview(element.value));
+                } else if (value.kind === "unary" && value.operator === "void")
+                    discardedExpressions.add(unview(value.operand));
             },
             (statement) => {
+                if (statement.kind === "expression") {
+                    discardedExpressions.add(unview(statement.value));
+                    return;
+                }
                 if (statement.kind !== "for-of" || statement.await) return;
                 if (mapIteration(statement.iterable))
                     nativeConsumedCalls.add(unview(statement.iterable));
@@ -606,15 +615,35 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
 
     // A literal of a group some of whose literals lack a field, where
     // every store of such a field is seen and gives no undefined: its
-    // none stands for not set, which a spread into `into` skips; a
-    // field of `into` it may so leave unset is one a member of `into`
-    // sets, or one its type admits undefined in.
+    // none stands for not set, which a spread skips without conflating
+    // explicit `{ a: undefined }` with an absent own property.
+    const unsetNoExplicitUndefined = (native: Allocation): boolean => {
+        if (!isLayout(native) || native.kind !== "literal") return false;
+        const group = candidateLayoutsByRoot.get(find(native)) ?? [];
+        return fieldNames(group)
+            .filter((name) => lacked(group, name))
+            .every((name) =>
+                group.every((layout) => {
+                    const slot = fields.get(`${layout.id}.${name}`);
+                    return (slot ? (slotStores.get(slot) ?? []) : []).every(
+                        (store) =>
+                            store !== undefined &&
+                            (store.type.flags &
+                                (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) ===
+                                0 &&
+                            absentOf(store.type) !== "undefined" &&
+                            absentOf(store.type) !== "both",
+                    );
+                }),
+            );
+    };
+
     const unsetSkipped = (
         native: Allocation,
         into: IrExpression & { kind: "object-members" },
     ): boolean => {
-        if (!isLayout(native) || native.kind !== "literal") return false;
-        const group = candidateLayoutsByRoot.get(find(native)) ?? [];
+        if (!unsetNoExplicitUndefined(native)) return false;
+        const group = candidateLayoutsByRoot.get(find(native as IrLayout)) ?? [];
         const members = new Set(
             into.members.flatMap((member) =>
                 member.kind === "field"
@@ -628,25 +657,10 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                 const target = into.layout.fields.find(
                     (each) => each.name === name,
                 );
-                const readsUndefined =
+                return (
                     members.has(name) ||
                     (target !== undefined &&
-                        ["undefined", "both"].includes(absentOf(target.type)));
-                return (
-                    readsUndefined &&
-                    group.every((layout) => {
-                        const slot = fields.get(`${layout.id}.${name}`);
-                        return (slot ? (slotStores.get(slot) ?? []) : []).every(
-                            (store) =>
-                                store !== undefined &&
-                                (store.type.flags &
-                                    (ts.TypeFlags.Any |
-                                        ts.TypeFlags.Unknown)) ===
-                                    0 &&
-                                absentOf(store.type) !== "undefined" &&
-                                absentOf(store.type) !== "both",
-                        );
-                    })
+                        ["undefined", "both"].includes(absentOf(target.type)))
                 );
             });
     };
@@ -1532,26 +1546,94 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     ? 2
                                     : 1;
                             if (value.arguments.length <= maxArgs) {
-                                for (const arg of value.arguments) {
+                                const recv = value.callee.receiver;
+                                const recvHolders = recv ? holds(recv) : [];
+                                const hasNativePromiseReceiver =
+                                    recv !== undefined &&
+                                    !value.optional &&
+                                    recvHolders.length > 0 &&
+                                    recvHolders.every(isPromiseSite);
+                                const arg0 = value.arguments[0];
+                                const arg0Holders = arg0
+                                    ? holds(arg0.value)
+                                    : [];
+                                const arg0IsNativeCallback =
+                                    arg0 !== undefined &&
+                                    absentOf(arg0.value.type) === "none" &&
+                                    arg0Holders.length > 0 &&
+                                    arg0Holders.every(isFunction) &&
+                                    arg0Holders.every(
+                                        (native) =>
+                                            native.parameters.length <= 1 &&
+                                            native.parameters.every(
+                                                (p) => !p.rest,
+                                            ),
+                                    );
+                                if (hasNativePromiseReceiver) {
+                                    if (
+                                        value.callee.name ===
+                                        "Promise.prototype.then"
+                                    ) {
+                                        if (arg0IsNativeCallback) {
+                                            use(recv, isPromiseSite);
+                                            nativePromiseThenCalls.push([
+                                                recv,
+                                                arg0.value,
+                                            ]);
+                                        } else {
+                                            use(
+                                                recv,
+                                                (native) =>
+                                                    isPromiseSite(native) &&
+                                                    native.element.values
+                                                        .length === 0,
+                                            );
+                                        }
+                                    } else {
+                                        const discarded =
+                                            discardedExpressions.has(
+                                                unview(value),
+                                            );
+                                        use(
+                                            recv,
+                                            (native) =>
+                                                isPromiseSite(native) &&
+                                                (native.element.values
+                                                    .length === 0 ||
+                                                    discarded),
+                                        );
+                                    }
+                                }
+                                const calleeName = value.callee.name;
+                                value.arguments.forEach((arg, argIndex) => {
                                     const fnHolders = holds(arg.value).filter(
                                         isFunction,
                                     );
-                                    if (fnHolders.length === 0) continue;
+                                    if (fnHolders.length === 0) return;
+                                    const allowTypedFulfilledParam =
+                                        hasNativePromiseReceiver &&
+                                        calleeName ===
+                                            "Promise.prototype.then" &&
+                                        argIndex === 0;
                                     use(
                                         arg.value,
                                         (native) =>
                                             isFunction(native) &&
+                                            absentOf(arg.value.type) ===
+                                                "none" &&
                                             native.parameters.length <=
                                                 maxParams &&
                                             native.parameters.every(
                                                 (p) =>
                                                     !p.rest &&
-                                                    holds(p.local).length === 0,
+                                                    (allowTypedFulfilledParam ||
+                                                        holds(p.local)
+                                                            .length === 0),
                                             ),
                                     );
                                     for (const cb of fnHolders)
                                         promiseReturningCallbacks.add(cb);
-                                }
+                                });
                             }
                         } else if (
                             value.callee.kind === "intrinsic" &&
@@ -1959,6 +2041,13 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                     // each of its literals has every one from the start,
                     // looking through conditional/logical spread wrappers.
                     case "object-members": {
+                        const targetIsDynamicLiteral =
+                            !isCandidate(value.layout) ||
+                            value.members.some(
+                                (m) =>
+                                    m.kind === "keyed" ||
+                                    m.kind === "accessor",
+                            );
                         const useSpread = (expr: IrExpression): void => {
                             const raw = unview(expr);
                             const wrapper =
@@ -1971,7 +2060,10 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     expr,
                                     (native) =>
                                         fixedFields(native) ||
-                                        unsetSkipped(native, value),
+                                        unsetSkipped(native, value) ||
+                                        (targetIsDynamicLiteral &&
+                                            unsetNoExplicitUndefined(native)) ||
+                                        isDictionarySite(native),
                                 );
                                 return;
                             }
@@ -2189,6 +2281,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         tupleSpreadCalls,
         closureValueCalls,
         promiseReturningCallbacks,
+        nativePromiseThenCalls,
         indexedRecords,
         notTuples,
         lengthReads,

@@ -4361,3 +4361,137 @@ console.log(
     assert.doesNotMatch(cpp, /bbl::ir::record_get\(/);
     return expectNodeOutput(t, "native-dictionary-missing-keys", cpp, source);
 });
+
+test("D10 passes preserve JS runtime parity", async (t) => {
+    const source = `
+// 1. TypedArray length construction via static number (present, undefined->0, negative->RangeError)
+function testTypedLen(idx: number): string {
+    const sizes = [3, -2];
+    const n: number = sizes[idx];
+    try {
+        const ta = new Float32Array(n);
+        return "len:" + ta.length;
+    } catch (e) {
+        return "err:" + (e instanceof RangeError);
+    }
+}
+const tlOk = testTypedLen(0);
+const tlUndef = testTypedLen(5);
+const tlNeg = testTypedLen(1);
+
+// 2. Native Promise<T>.prototype.then / .catch / .finally
+interface Item {
+    label: string;
+    value: number;
+}
+async function makeItem(fail: boolean): Promise<Item> {
+    if (fail) throw new Error("boom");
+    return { label: "ok", value: 21 };
+}
+async function makeNum(fail: boolean): Promise<number> {
+    if (fail) throw new Error("num-boom");
+    return 7;
+}
+const log: string[] = [];
+async function runAsync(): Promise<void> {
+await makeItem(false).then((it) => {
+    log.push("then:" + it.label + ":" + it.value);
+});
+await makeItem(true).then(
+    (it) => {
+        log.push("unexpected:" + it.label);
+    },
+    (err) => {
+        log.push("rej:" + (err instanceof Error ? err.message : String(err)));
+    },
+);
+makeItem(true).catch((err) => {
+    log.push("discard-catch:" + (err instanceof Error ? err.message : String(err)));
+});
+const caughtNum = await makeNum(false).catch(() => -1);
+const caughtErrNum = await makeNum(true).catch(() => -1);
+const finallyNum = await makeNum(false).finally(() => {
+    log.push("finally-ran");
+});
+console.log(
+    tlOk,
+    tlUndef,
+    tlNeg,
+    caughtNum,
+    caughtErrNum,
+    finallyNum,
+    log.join(";"),
+    optHit,
+    optMiss,
+    spTrue,
+    spFalse,
+    cl1,
+    cl2,
+);
+}
+
+// 3. Compositional optional<undefined, P>, neverSet read, optional return
+interface OptHolder {
+    a: number;
+    neverWritten?: number;
+}
+function fetchNum(arr: number[], i: number): number {
+    return arr[i];
+}
+function testOptional(arr: number[], f32: Float32Array, idx: number, flag: boolean): string {
+    const h: OptHolder = { a: 1 };
+    const r1: number = fetchNum(arr, idx);
+    const r2: number = flag ? arr[idx] : 99;
+    const r3: number = f32[idx];
+    const r4: number = flag ? (h.neverWritten as number) : 5;
+    return [String(r1), String(r2), String(r3), String(r4)].join(",");
+}
+const f32Arr = new Float32Array([1.5, 2.5]);
+const optHit = testOptional([10, 20], f32Arr, 1, true);
+const optMiss = testOptional([10, 20], f32Arr, 5, true);
+
+// 4. Native struct & dictionary spread into dynamic object literals + own-key parity
+function testSpread(k: string, flag: boolean): string {
+    const s = { "2": "two", x: "ex", "0": "zero" };
+    const dict: Record<string, number> = {};
+    dict["b"] = 2;
+    dict["1"] = 1;
+    dict["a"] = 3;
+    const d1: Record<string, unknown> = { ...s, [k]: "added" };
+    const d2: Record<string, unknown> = { ...dict, [k]: 99 };
+    const optStruct = flag ? { a: 10, b: 20 } : { b: 30 };
+    const d3: Record<string, unknown> = { ...optStruct, [k]: 1 };
+    const explicitUndef = flag ? { a: undefined as number | undefined, b: 1 } : { b: 2 };
+    const d4: Record<string, unknown> = { ...explicitUndef, [k]: 1 };
+    return [
+        Object.keys(d1).join(","),
+        Object.keys(d2).join(","),
+        String("a" in d3),
+        String("a" in d4),
+    ].join("|");
+}
+const spTrue = testSpread("z", true);
+const spFalse = testSpread("z", false);
+
+// 5. Callable FunctionRef vs unknown closure isolation
+function testClosures(flag: boolean): number {
+    const f1 = (x: number): number => x + 10;
+    const f2 = (x: number): number => x * 3;
+    const cb: (x: number) => number = flag ? f1 : f2;
+    const u1 = (): number => 1;
+    const u2 = (s: string): number => s.length;
+    const boxed: unknown = flag ? u1 : u2;
+    return cb(4) + (typeof boxed === "function" ? 1 : 0);
+}
+const cl1 = testClosures(true);
+const cl2 = testClosures(false);
+
+void runAsync();
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "d10-runtime-parity.ts",
+    });
+    return expectNodeOutput(t, "d10-runtime-parity", cpp, source, {
+        settled: true,
+    });
+});
