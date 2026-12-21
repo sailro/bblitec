@@ -1023,6 +1023,111 @@ function nonDeletingWeakMaps(
     return safe;
 }
 
+/**
+ * Whether `expr` unconditionally registers the target material in `mapLocal`
+ * along every evaluation path, without referencing or escaping `guardLocal`
+ * in any branch test, earlier sequence item, or non-key argument.
+ */
+function expressionUnconditionallyRegisters(
+    expr: IrExpression,
+    mapLocal: IrLocal,
+    guardLocal: IrLocal,
+    matchesKey: (keyExpr: IrExpression) => boolean,
+    depth: number,
+    visited: Set<IrFunction>,
+): boolean {
+    const cur = unview(expr);
+    if (cur.kind === "conditional") {
+        return (
+            !expressionReferencesLocal(cur.test, guardLocal) &&
+            expressionUnconditionallyRegisters(
+                cur.then,
+                mapLocal,
+                guardLocal,
+                matchesKey,
+                depth,
+                visited,
+            ) &&
+            expressionUnconditionallyRegisters(
+                cur.otherwise,
+                mapLocal,
+                guardLocal,
+                matchesKey,
+                depth,
+                visited,
+            )
+        );
+    }
+    if (cur.kind === "sequence") {
+        for (const item of cur.expressions) {
+            if (
+                expressionUnconditionallyRegisters(
+                    item,
+                    mapLocal,
+                    guardLocal,
+                    matchesKey,
+                    depth,
+                    visited,
+                )
+            ) {
+                return true;
+            }
+            if (expressionReferencesLocal(item, guardLocal)) {
+                return false;
+            }
+        }
+        return false;
+    }
+    if (
+        cur.kind === "call" &&
+        cur.callee.kind === "intrinsic" &&
+        cur.callee.name === "WeakMap.prototype.set" &&
+        cur.callee.receiver &&
+        cur.arguments.length === 2 &&
+        !cur.arguments.some((a) => a.spread)
+    ) {
+        const recv = unview(cur.callee.receiver);
+        return (
+            recv.kind === "local" &&
+            recv.local === mapLocal &&
+            matchesKey(cur.arguments[0]!.value) &&
+            !expressionReferencesLocal(cur.arguments[1]!.value, guardLocal)
+        );
+    }
+    if (
+        depth > 0 &&
+        cur.kind === "call" &&
+        cur.callee.kind === "function" &&
+        !cur.arguments.some((a) => a.spread)
+    ) {
+        const callee = cur.callee.function;
+        for (
+            let argIdx = 0;
+            argIdx < cur.arguments.length && argIdx < callee.parameters.length;
+            argIdx++
+        ) {
+            if (
+                matchesKey(cur.arguments[argIdx]!.value) &&
+                cur.arguments.every(
+                    (arg, j) =>
+                        j === argIdx ||
+                        !expressionReferencesLocal(arg.value, guardLocal),
+                ) &&
+                functionUnconditionallyRegisters(
+                    callee,
+                    argIdx,
+                    mapLocal,
+                    depth - 1,
+                    visited,
+                )
+            ) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /** Whether `fn` unconditionally calls `mapLocal.set(param[paramIndex], ...)` before any normal return, escape, or observable use of the parameter. */
 function functionUnconditionallyRegisters(
     fn: IrFunction,
@@ -1046,66 +1151,21 @@ function functionUnconditionallyRegisters(
     }
     const nextVisited = new Set(visited);
     nextVisited.add(fn);
+    const matchesParam = (keyExpr: IrExpression): boolean =>
+        traceLocalParam(fn, keyExpr) === paramIndex;
     for (const stmt of fn.body.statements) {
-        if (stmt.kind === "expression") {
-            const expr = unview(stmt.value);
-            if (
-                expr.kind === "call" &&
-                expr.callee.kind === "intrinsic" &&
-                expr.callee.name === "WeakMap.prototype.set" &&
-                expr.callee.receiver &&
-                expr.arguments.length === 2 &&
-                !expr.arguments.some((a) => a.spread)
-            ) {
-                const recv = unview(expr.callee.receiver);
-                if (
-                    recv.kind === "local" &&
-                    recv.local === mapLocal &&
-                    traceLocalParam(fn, expr.arguments[0]!.value) ===
-                        paramIndex &&
-                    !expressionReferencesLocal(
-                        expr.arguments[1]!.value,
-                        param.local,
-                    )
-                ) {
-                    return true;
-                }
-            }
-            if (
-                depth > 0 &&
-                expr.kind === "call" &&
-                expr.callee.kind === "function" &&
-                !expr.arguments.some((a) => a.spread)
-            ) {
-                const callee = expr.callee.function;
-                for (
-                    let i = 0;
-                    i < expr.arguments.length && i < callee.parameters.length;
-                    i++
-                ) {
-                    if (
-                        traceLocalParam(fn, expr.arguments[i]!.value) ===
-                            paramIndex &&
-                        expr.arguments.every(
-                            (arg, j) =>
-                                j === i ||
-                                !expressionReferencesLocal(
-                                    arg.value,
-                                    param.local,
-                                ),
-                        ) &&
-                        functionUnconditionallyRegisters(
-                            callee,
-                            i,
-                            mapLocal,
-                            depth - 1,
-                            nextVisited,
-                        )
-                    ) {
-                        return true;
-                    }
-                }
-            }
+        if (
+            stmt.kind === "expression" &&
+            expressionUnconditionallyRegisters(
+                stmt.value,
+                mapLocal,
+                param.local,
+                matchesParam,
+                depth,
+                nextVisited,
+            )
+        ) {
+            return true;
         }
         if (
             statementMayJumpOut(stmt) ||
@@ -1137,68 +1197,22 @@ function blockUnconditionallyRegistersLocalAfter(
     targetLocal: IrLocal,
     mapLocal: IrLocal,
 ): boolean {
+    const matchesTarget = (keyExpr: IrExpression): boolean =>
+        isAliasOfLocal(keyExpr, targetLocal);
     for (let i = startIndex + 1; i < stmts.length; i++) {
         const stmt = stmts[i]!;
-        if (stmt.kind === "expression") {
-            const expr = unview(stmt.value);
-            if (
-                expr.kind === "call" &&
-                expr.callee.kind === "intrinsic" &&
-                expr.callee.name === "WeakMap.prototype.set" &&
-                expr.callee.receiver &&
-                expr.arguments.length === 2 &&
-                !expr.arguments.some((a) => a.spread)
-            ) {
-                const recv = unview(expr.callee.receiver);
-                if (
-                    recv.kind === "local" &&
-                    recv.local === mapLocal &&
-                    isAliasOfLocal(expr.arguments[0]!.value, targetLocal) &&
-                    !expressionReferencesLocal(
-                        expr.arguments[1]!.value,
-                        targetLocal,
-                    )
-                ) {
-                    return true;
-                }
-            }
-            if (
-                expr.kind === "call" &&
-                expr.callee.kind === "function" &&
-                !expr.arguments.some((a) => a.spread)
-            ) {
-                const callee = expr.callee.function;
-                for (
-                    let argIdx = 0;
-                    argIdx < expr.arguments.length &&
-                    argIdx < callee.parameters.length;
-                    argIdx++
-                ) {
-                    if (
-                        isAliasOfLocal(
-                            expr.arguments[argIdx]!.value,
-                            targetLocal,
-                        ) &&
-                        expr.arguments.every(
-                            (arg, j) =>
-                                j === argIdx ||
-                                !expressionReferencesLocal(
-                                    arg.value,
-                                    targetLocal,
-                                ),
-                        ) &&
-                        functionUnconditionallyRegisters(
-                            callee,
-                            argIdx,
-                            mapLocal,
-                            3,
-                            new Set(),
-                        )
-                    ) {
-                        return true;
-                    }
-                }
-            }
+        if (
+            stmt.kind === "expression" &&
+            expressionUnconditionallyRegisters(
+                stmt.value,
+                mapLocal,
+                targetLocal,
+                matchesTarget,
+                3,
+                new Set(),
+            )
+        ) {
+            return true;
         }
         if (
             statementMayJumpOut(stmt) ||
@@ -1241,18 +1255,37 @@ function collectUnconditionalWeakMapVariants(
         { block: IrBlock; stmtIndex: number; matLocal: IrLocal }
     >();
 
+    const recordDirectInit = (
+        expr: IrExpression,
+        block: IrBlock,
+        stmtIndex: number,
+        matLocal: IrLocal,
+    ): void => {
+        const cur = unview(expr);
+        if (engineCallName(cur) === "createShaderMaterial") {
+            directDeclSite.set(cur, { block, stmtIndex, matLocal });
+            return;
+        }
+        if (cur.kind === "conditional") {
+            recordDirectInit(cur.then, block, stmtIndex, matLocal);
+            recordDirectInit(cur.otherwise, block, stmtIndex, matLocal);
+            return;
+        }
+        if (cur.kind === "sequence" && cur.expressions.length > 0) {
+            recordDirectInit(
+                cur.expressions[cur.expressions.length - 1]!,
+                block,
+                stmtIndex,
+                matLocal,
+            );
+        }
+    };
+
     const recordDirectDecls = (block: IrBlock): void => {
         for (let i = 0; i < block.statements.length; i++) {
             const stmt = block.statements[i]!;
             if (stmt.kind === "declare" && stmt.initializer) {
-                const init = unview(stmt.initializer);
-                if (engineCallName(init) === "createShaderMaterial") {
-                    directDeclSite.set(init, {
-                        block,
-                        stmtIndex: i,
-                        matLocal: stmt.local,
-                    });
-                }
+                recordDirectInit(stmt.initializer, block, i, stmt.local);
             }
             if (stmt.kind === "block") recordDirectDecls(stmt.body);
             else if (stmt.kind === "if") {

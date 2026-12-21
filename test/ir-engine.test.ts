@@ -19494,6 +19494,102 @@ void main();
     );
 });
 
+test("ShaderMaterial view derivation tracks unconditional WeakMap registration across case-split createShaderMaterial chains", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+const vertexSamplers = new WeakMap<Material, readonly string[]>();
+
+function declareVertexSamplers(material: ShaderMaterial, names: readonly string[]): void {
+    if (vertexSamplers.has(material)) throw new Error("duplicate");
+    for (const name of names) {
+        if (!material.samplerDecls.some((d) => d.name === name)) throw new Error("missing");
+    }
+    vertexSamplers.set(material, Object.freeze([...names]));
+}
+
+function readVertexSamplers(material: ShaderMaterial): readonly { name: string }[] {
+    const names = vertexSamplers.get(material);
+    return names ? material.samplerDecls.filter((d) => names.includes(d.name)) : material.samplerDecls;
+}
+
+function makeSplitSurface(opts: { tall: boolean }): ShaderMaterial {
+    const scale = opts.tall ? "1.6" : "0.8";
+    const mat = createShaderMaterial({
+        name: "split-surface",
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * \${scale}, 1.0);
+  out.vWorldPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return textureSample(albedoTex, albedoTexSampler, input.vWorldPos.xy);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: ["albedoTex"],
+    });
+    declareVertexSamplers(mat, []);
+    return mat;
+}
+
+function deriveDepthView(source: ShaderMaterial): ShaderMaterial {
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const samplerDecls = [...readVertexSamplers(source), { name: "extraMaskTex" }];
+    Object.defineProperties(view, {
+        fragmentSource: {
+            value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(extraMaskTex, extraMaskTexSampler, input.vWorldPos.xz, 0.0);
+}\`,
+            configurable: true,
+        },
+        samplerDecls: { value: samplerDecls, configurable: true },
+    });
+    return view;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const rows = JSON.parse('[{ "tall": true }, { "tall": false }]') as { tall: boolean }[];
+    for (const row of rows) {
+        const m = makeSplitSurface(row);
+        const v = deriveDepthView(m);
+        void v;
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-case-split-unconditional-weakmap.ts" },
+    );
+    // Two base case-split variants + two derived depth views (both with `albedoTex` pruned).
+    assert.equal(manifest.customShaderPrograms.length, 4, cpp);
+    const deriveMatches =
+        cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.equal(deriveMatches.length, 2, cpp);
+    const derivedPrograms = manifest.customShaderPrograms.slice(2);
+    for (const prog of derivedPrograms) {
+        assert.deepEqual(prog.samplers, ["extraMaskTex"]);
+    }
+});
+
 function compilePick(body: string, publicDir?: string) {
     return compileIrSource(
         `import { createEngine, createSceneContext, createGpuPicker, pickAsync, type Mesh, type PickDiscardRule } from "babylon-lite";
