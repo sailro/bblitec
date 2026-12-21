@@ -162,9 +162,13 @@ function gltfNodeHierarchyCpp(): string {
         }
         asset.root_node = create_node(root, "__root__");
         ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_scaffolding_root = true;
-        if (file.hierarchy.prepared) {
-            if (file.hierarchy.root_extras_json)
+        const bool hierarchy_prepared = file.hierarchy.prepared;
+        file.hierarchy.prepared = false;
+        if (hierarchy_prepared) {
+            if (file.hierarchy.root_extras_json) {
                 ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_extras_json = std::move(*file.hierarchy.root_extras_json);
+                file.hierarchy.root_extras_json.reset();
+            }
         } else if (const auto* gltf_asset = optional(document, "asset"); gltf_asset && gltf_asset->is_object()) {
             if (const auto* extras = optional(gltf_asset->as_object(), "extras"))
                 ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_extras_json = extras->stringify();
@@ -178,7 +182,7 @@ function gltfNodeHierarchyCpp(): string {
             const auto& planned_node = planned_nodes[index].as_object();
             asset.nodes[index] = create_node(planned_node, required(planned_node, "name").as_string());
             TransformNodeRecord& node = ${recordAt("engine.transform_nodes", "asset.nodes[index]")};
-            if (file.hierarchy.prepared && index < file.hierarchy.nodes.size() && file.hierarchy.nodes[index]) {
+            if (hierarchy_prepared && index < file.hierarchy.nodes.size() && file.hierarchy.nodes[index]) {
                 auto prepared_node = file.hierarchy.nodes[index].take();
                 if (prepared_node.extras_json) node.gltf_extras_json = std::move(*prepared_node.extras_json);
                 if (prepared_node.local_matrix) node.local_matrix.emplace(prepared_node.local_matrix->begin(), prepared_node.local_matrix->end());
@@ -354,6 +358,7 @@ ${
         stage_gltf_materials(file.materials, buffer, container, document, views, image_json, texture_json,
             sampler_json, material_json, mesh_plan);
     }
+    file.materials.materials_staged = false;
     for (std::size_t index = 0; index < planned_materials.size(); ++index) {
         GltfPreparedMaterial staged = file.materials.staged_materials.at(index).take();
         const auto handle = store_material_record(engine, std::move(staged.record));
@@ -2546,7 +2551,7 @@ void run_cooperative_gltf_batch(std::size_t count, const Fn& fn) {
     {
         std::unique_lock lock(state->mutex);
         state->closed = true;
-        state->cv.wait(lock, [&] { return s->active == 0; });
+        state->cv.wait(lock, [&] { return state->active == 0; });
     }
     if (state->first_error) std::rethrow_exception(state->first_error);
 }
