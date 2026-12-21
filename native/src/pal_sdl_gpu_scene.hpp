@@ -837,13 +837,15 @@ evaluate_range_guard_may_discard(upstream::NoDiscardGuardOp op, float min_v, flo
  * Returns true iff `info` has a specialized `.nodiscard.frag` variant AND every
  * discard-guard clause is provably dead (at least one in-bounds, non-NaN uniform
  * or read-only storage-buffer comparison in each clause evaluates to false).
+ * `read_uniform(byte_offset, out)` reads a fragment-block float, false when it cannot; it runs
+ * only for a uniform guard whose clause is still alive.
  * `unreadable_guards` counts the guards no comparison could decide.
  */
-[[nodiscard]] inline bool
+template <class ReadUniform>
+[[nodiscard]] bool
 can_use_no_discard_variant(std::vector<StorageFloatRangeCache>& storage_range_cache,
                            const Engine& engine, const MaterialRecord& material,
-                           const upstream::ShaderVariantInfo& info,
-                           std::span<const std::uint8_t> uniform_bytes,
+                           const upstream::ShaderVariantInfo& info, const ReadUniform& read_uniform,
                            std::uint32_t& unreadable_guards) {
     if (!info.has_no_discard_variant)
         return false;
@@ -866,13 +868,8 @@ can_use_no_discard_variant(std::vector<StorageFloatRangeCache>& storage_range_ca
         bool valid_op = true;
         bool may_discard = true;
         if (source == upstream::NoDiscardGuardSource::uniform) {
-            if (static_cast<std::size_t>(g.byte_offset) + sizeof(float) > uniform_bytes.size()) {
-                ++unreadable_guards;
-                continue;
-            }
             float v = 0.0f;
-            std::memcpy(&v, uniform_bytes.data() + g.byte_offset, sizeof(float));
-            if (std::isnan(v)) {
+            if (!read_uniform(g.byte_offset, v) || std::isnan(v)) {
                 ++unreadable_guards;
                 continue;
             }

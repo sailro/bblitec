@@ -2865,33 +2865,35 @@ void shader_stage_block_write_system(const upstream::ShaderVariantStageBlock& bl
         std::copy_n(source, count, floats.begin() + offset);
     };
     for (const auto& [matrix, offset] : block.system_uniforms) {
+        const std::size_t count = shader_system_uniform_float_count(matrix);
         // No default arm: a new enumerator has to be given a source here
         // rather than silently inheriting one.
         switch (matrix) {
         case upstream::ShaderSystemMatrix::world:
-            copy_from(offset, pass.world ? pass.world->data() : identity.data(), 16, "world");
+            copy_from(offset, pass.world ? pass.world->data() : identity.data(), count, "world");
             break;
         case upstream::ShaderSystemMatrix::world_view:
-            copy_from(offset, pass.world_view ? pass.world_view->data() : nullptr, 16, "worldView");
+            copy_from(offset, pass.world_view ? pass.world_view->data() : nullptr, count,
+                      "worldView");
             break;
         case upstream::ShaderSystemMatrix::view:
-            copy_from(offset, pass.view ? pass.view->data() : nullptr, 16, "view");
+            copy_from(offset, pass.view ? pass.view->data() : nullptr, count, "view");
             break;
         case upstream::ShaderSystemMatrix::projection:
-            copy_from(offset, pass.projection ? pass.projection->data() : nullptr, 16,
+            copy_from(offset, pass.projection ? pass.projection->data() : nullptr, count,
                       "projection");
             break;
         case upstream::ShaderSystemMatrix::view_projection:
-            copy_from(offset, pass.view_projection, 16, "viewProjection");
+            copy_from(offset, pass.view_projection, count, "viewProjection");
             break;
         case upstream::ShaderSystemMatrix::world_view_projection:
             copy_from(offset,
                       pass.world_view_projection ? pass.world_view_projection->data()
                                                  : pass.view_projection,
-                      16, "worldViewProjection");
+                      count, "worldViewProjection");
             break;
         case upstream::ShaderSystemMatrix::camera_position:
-            copy_from(offset, pass.camera_position ? pass.camera_position->data() : nullptr, 3,
+            copy_from(offset, pass.camera_position ? pass.camera_position->data() : nullptr, count,
                       "cameraPosition");
             break;
         case upstream::ShaderSystemMatrix::screen_size:

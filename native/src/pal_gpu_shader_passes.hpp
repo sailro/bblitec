@@ -307,9 +307,60 @@ CameraPassMatrices camera_pass_matrices(const Scene& scene, const Engine& engine
 void shader_stage_block_gather_custom(const upstream::ShaderVariantStageBlock& block,
                                       const MaterialRecord& material, std::vector<float>& floats);
 
+/** Floats one system uniform occupies in a stage block. */
+[[nodiscard]] constexpr std::uint32_t
+shader_system_uniform_float_count(upstream::ShaderSystemMatrix matrix) noexcept {
+    // No default arm: a new enumerator has to be given a size here.
+    switch (matrix) {
+    case upstream::ShaderSystemMatrix::world:
+    case upstream::ShaderSystemMatrix::world_view:
+    case upstream::ShaderSystemMatrix::view:
+    case upstream::ShaderSystemMatrix::projection:
+    case upstream::ShaderSystemMatrix::view_projection:
+    case upstream::ShaderSystemMatrix::world_view_projection:
+        return 16u;
+    case upstream::ShaderSystemMatrix::camera_position:
+        return 3u;
+    case upstream::ShaderSystemMatrix::screen_size:
+        return 2u;
+    }
+    return 0u;
+}
+
 /** Writes `block.system_uniforms` (and right-handed conversion if active) into `floats`. */
 void shader_stage_block_write_system(const upstream::ShaderVariantStageBlock& block,
                                      const ShaderPassMatrices& pass, std::vector<float>& floats);
+
+/**
+ * Reads the float `block` packs at `byte_offset` straight from the material's synced custom
+ * `values`, the block neither built nor cached. False when a gather alone does not supply it
+ * (a system uniform, padding, an unaligned or out-of-block offset): the packed block decides.
+ */
+[[nodiscard]] inline bool
+read_shader_guard_uniform_float(const upstream::ShaderVariantStageBlock& block,
+                                const std::vector<float>& values, std::uint16_t byte_offset,
+                                float& out) noexcept {
+    if (byte_offset % sizeof(float) != 0u)
+        return false;
+    const std::size_t index = byte_offset / sizeof(float);
+    if (index >= block.float_size)
+        return false;
+    for (const auto& [matrix, offset] : block.system_uniforms) {
+        if (index >= offset && index - offset < shader_system_uniform_float_count(matrix))
+            return false;
+    }
+    // Last gather first: packing copies them in order, so a later one wins.
+    for (auto gather = block.gather.rbegin(); gather != block.gather.rend(); ++gather) {
+        if (index < (*gather)[0] || index - (*gather)[0] >= (*gather)[2])
+            continue;
+        const std::size_t source = (*gather)[1] + (index - (*gather)[0]);
+        if (source >= values.size())
+            return false;
+        out = values[source];
+        return true;
+    }
+    return false;
+}
 
 /**
  * One custom-shader stage block: declared system matrices followed by the

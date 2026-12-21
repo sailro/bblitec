@@ -275,7 +275,8 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
 /**
  * Whether a shader draw binds its `.nodiscard.frag` variant, counted once per draw in
  * `state.no_discard_draws`. A `resolved` entry the opaque sort already evaluated carries that
- * counted answer and leaves the out-parameters empty.
+ * counted answer. The out-parameters are filled only when a uniform guard reads a float the
+ * material's custom values do not supply, which takes the packed fragment block.
  */
 [[nodiscard]] bool evaluate_shader_no_discard(
     GpuState& state, const Scene& scene, const Engine& engine,
@@ -309,27 +310,38 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
             break;
         }
     }
-    std::span<const std::uint8_t> uniform_bytes{};
-    if (needs_frag_uniforms) {
-        if (!shader_info.fragment.present) {
-            ++counters.discarding;
-            return false;
-        }
-        if (!shader_info.fragment.system_uniforms.empty()) {
-            draw_matrices_out.emplace(scene, engine, handle_at(engine.meshes, draw_item.mesh),
-                                      pass_matrices);
-            pass_matrices_out = shader_packet_published_matrices(
-                draw_item.shader_packet, draw_matrices_out->apply(pass_matrices));
-        }
-        frag_block_out = resolve_shader_stage_block(
-            state, engine, draw_item.material, *material, draw_item.shader_variant,
-            shader_info.fragment, pass_matrices_out ? &*pass_matrices_out : nullptr, true);
-        uniform_bytes = {reinterpret_cast<const std::uint8_t*>(frag_block_out->data),
-                         frag_block_out->float_count * sizeof(float)};
+    if (needs_frag_uniforms && !shader_info.fragment.present) {
+        ++counters.discarding;
+        return false;
     }
+    const std::vector<float>* custom_values = nullptr;
+    const auto read_uniform = [&](std::uint16_t byte_offset, float& out) {
+        if (!frag_block_out) {
+            if (!custom_values)
+                custom_values = &synced_shader_uniform_values(*material);
+            if (read_shader_guard_uniform_float(shader_info.fragment, *custom_values, byte_offset,
+                                                out))
+                return true;
+            if (!shader_info.fragment.system_uniforms.empty()) {
+                draw_matrices_out.emplace(scene, engine, handle_at(engine.meshes, draw_item.mesh),
+                                          pass_matrices);
+                pass_matrices_out = shader_packet_published_matrices(
+                    draw_item.shader_packet, draw_matrices_out->apply(pass_matrices));
+            }
+            frag_block_out = resolve_shader_stage_block(
+                state, engine, draw_item.material, *material, draw_item.shader_variant,
+                shader_info.fragment, pass_matrices_out ? &*pass_matrices_out : nullptr, true);
+        }
+        if (static_cast<std::size_t>(byte_offset) + sizeof(float) >
+            frag_block_out->float_count * sizeof(float))
+            return false;
+        std::memcpy(&out, reinterpret_cast<const std::uint8_t*>(frag_block_out->data) + byte_offset,
+                    sizeof(float));
+        return true;
+    };
     const bool use_no_discard =
         can_use_no_discard_variant(state.storage_float_ranges, engine, *material, shader_info,
-                                   uniform_bytes, counters.unreadable_guards);
+                                   read_uniform, counters.unreadable_guards);
     ++(use_no_discard ? counters.no_discard : counters.discarding);
     return use_no_discard;
 }
@@ -1530,8 +1542,8 @@ void draw_sorted_opaque_list(GpuState& state, const Scene& draw_context, const E
 
     const auto flush_run = [&]() {
         if (run_resolved_stage_blocks) {
-            // A guard evaluation may re-gather a cached stage block without pushing it, so a
-            // pointer pushed earlier in the pass no longer vouches for that block's bytes.
+            // A guard evaluation rewrote a cached stage block without pushing it, so a pointer
+            // pushed earlier in the pass no longer vouches for that block's bytes.
             for (auto& stage : state.pass_uniforms.stages)
                 stage.immutable_ptr.fill(nullptr);
             run_resolved_stage_blocks = false;
@@ -1617,7 +1629,9 @@ void draw_sorted_opaque_list(GpuState& state, const Scene& draw_context, const E
                 state, draw_context, engine, draw.item, cls.guarded_material,
                 shader_pass_matrices, nullptr, guard_draw_matrices, guard_pass_matrices,
                 guard_frag_block);
-            if (guard_frag_block)
+            // A cache hit pushed as immutable and the unversioned scratch leave the cache as is.
+            if (guard_frag_block && !guard_frag_block->immutable_hit &&
+                cls.guarded_material->shader_uniforms)
                 run_resolved_stage_blocks = true;
             if (!*use_no_discard)
                 tier = 1u;
