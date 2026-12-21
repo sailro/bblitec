@@ -69,6 +69,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -202,6 +203,49 @@ resolved_render_task_clear_color(const FrameTaskRecord& task, const SceneState* 
 
 [[maybe_unused]] inline SDL_GPUFrontFace gpu_front_face(bool clockwise) {
     return clockwise ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+}
+
+/** Local-space bounding sphere `{cx, cy, cz, radius}` from mesh geometry bounds and overrides. */
+[[nodiscard]] inline bool compute_mesh_local_bounding_sphere(const Engine& engine,
+                                                             const MeshRecord& record,
+                                                             std::array<float, 4>& out) {
+    bool has_min = false;
+    bool has_max = false;
+    Vec3 minimum{};
+    Vec3 maximum{};
+    if (record.has_bounds && record.geometry < engine.geometries.size()) {
+        const ModelGeometry& geometry = engine.geometries[record.geometry];
+        minimum = geometry.bounds_min;
+        maximum = geometry.bounds_max;
+        has_min = true;
+        has_max = true;
+    }
+    if (const auto override_min = read_mesh_bound_override(record.bounds_min_override)) {
+        minimum = *override_min;
+        has_min = true;
+    }
+    if (const auto override_max = read_mesh_bound_override(record.bounds_max_override)) {
+        maximum = *override_max;
+        has_max = true;
+    }
+    if (!has_min || !has_max)
+        return false;
+    if (!std::isfinite(minimum.x) || !std::isfinite(minimum.y) || !std::isfinite(minimum.z) ||
+        !std::isfinite(maximum.x) || !std::isfinite(maximum.y) || !std::isfinite(maximum.z) ||
+        minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z) {
+        return false;
+    }
+    const float cx = minimum.x * 0.5f + maximum.x * 0.5f;
+    const float cy = minimum.y * 0.5f + maximum.y * 0.5f;
+    const float cz = minimum.z * 0.5f + maximum.z * 0.5f;
+    const float dx = maximum.x - cx;
+    const float dy = maximum.y - cy;
+    const float dz = maximum.z - cz;
+    const float radius = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(radius))
+        return false;
+    out = {cx, cy, cz, radius};
+    return true;
 }
 
 struct SharedShaderGeometry;
@@ -1340,10 +1384,14 @@ struct GpuState : SdlGpuDevice {
     };
     using CachedShaderStorageSlot = AssociativeCacheSlot<CachedShaderStorageEntry, 4>;
     std::vector<CachedShaderStorageSlot> shader_storage_cache;
-    // Reusable scratch for state-sorting strictly-opaque runs.
+    // Reusable scratch for state- and Early-Z-sorting strictly-opaque runs.
     struct SortedDrawEntry {
         std::uint32_t cmd_index = 0;
         std::uint8_t material_kind = 0;
+        // 0 = solid opaque, 1 = alpha-tested / cutout / alpha-to-coverage, 2 = depth-biased opaque.
+        std::uint8_t tier = 0;
+        // Coarse front-to-back camera-space depth bucket (0 in depth-only passes).
+        std::uint16_t depth_bucket = 0;
         upstream::RenderPipelineKind pipeline{};
         std::uint32_t resolved_variant = 0;
         std::uint32_t resolved_features = 0;
