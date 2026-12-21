@@ -5179,6 +5179,10 @@ class ProgramEmitter {
             if (to === "string") return `(${cpp}).to_string()`;
             if (to === "boolean") return `(${cpp}).truthy()`;
         }
+        const withAbsent = (synthesized: string): string =>
+            cpp === UNDEFINED_VALUE_CPP || cpp === NULL_VALUE_CPP
+                ? synthesized
+                : `(static_cast<void>(${cpp}), ${synthesized})`;
         if (to === "json") {
             if (from === "number")
                 return `bbl::js::JsonValue::from_number(${cpp})`;
@@ -5187,9 +5191,10 @@ class ProgramEmitter {
             if (from === "boolean")
                 return `bbl::js::JsonValue::from_boolean(${cpp})`;
             if (from === "value") {
-                if (absent === "undefined") return "bbl::js::JsonValue{}";
+                if (absent === "undefined")
+                    return withAbsent("bbl::js::JsonValue{}");
                 if (absent === "null")
-                    return "bbl::js::JsonValue::null_value()";
+                    return withAbsent("bbl::js::JsonValue::null_value()");
                 return `bbl::ir::to_json(${cpp})`;
             }
         }
@@ -5204,7 +5209,9 @@ class ProgramEmitter {
                 return `bbl::ir::box_variant(${cpp})`;
             if (toVariant && from === "value") {
                 if (absent !== undefined && hasAbsent(toVariant, absent))
-                    return `${this.heldType(to)}(std::in_place_type<${absent === "null" ? "bbl::ir::Null" : "bbl::ir::Undefined"}>)`;
+                    return withAbsent(
+                        `${this.heldType(to)}(std::in_place_type<${absent === "null" ? "bbl::ir::Null" : "bbl::ir::Undefined"}>)`,
+                    );
                 if (isPrimitiveVariant(to))
                     return `bbl::ir::unbox_variant<${this.heldType(to)}>(${cpp})`;
             }
@@ -5296,9 +5303,11 @@ class ProgramEmitter {
                 to === "value" &&
                 absent === fromOptional.absent
             )
-                return fromOptional.absent === "null"
-                    ? NULL_VALUE_CPP
-                    : UNDEFINED_VALUE_CPP;
+                return withAbsent(
+                    fromOptional.absent === "null"
+                        ? NULL_VALUE_CPP
+                        : UNDEFINED_VALUE_CPP,
+                );
             if (fromOptional && to === "value" && boxes(fromOptional))
                 return `bbl::ir::box_optional(${cpp}, ${fromOptional.absent === "null"})`;
             if (fromOptional && to === "value" && optFromHandle !== undefined) {
@@ -5311,7 +5320,7 @@ class ProgramEmitter {
             // The absent constant it stands for is none; null, where a
             // struct reference stands for undefined, a reference to none.
             if (toOptional && from === "value" && absent === toOptional.absent)
-                return `${this.heldType(to)}()`;
+                return withAbsent(`${this.heldType(to)}()`);
             // The other absent constant: present, as its value holds it (a
             // struct reference to none, an inner optional's none).
             if (
@@ -5438,7 +5447,7 @@ class ProgramEmitter {
                 from === "value" &&
                 absent !== undefined
             )
-                return `${this.heldType(to)}{}`;
+                return withAbsent(`${this.heldType(to)}{}`);
             // A dynamic typed array where native ones are (storage's
             // `unboxedTyped`): its native handle, sharing its elements.
             const typed = typedOf(to);
@@ -10284,17 +10293,22 @@ class ProgramEmitter {
                     return {
                         cpp: `[&](const auto& ${temp}) -> bbl::ir::Value { if (!${temp}) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot read properties of ${structMeta.absent === "null" ? "null" : "undefined"} (reading '${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}')")); return ${UNDEFINED_VALUE_CPP}; }(${recv})`,
                         held: "value",
+                        absent: "undefined",
                     };
                 }
                 return {
                     cpp: `(static_cast<void>(${recv}), ${UNDEFINED_VALUE_CPP})`,
                     held: "value",
+                    absent: "undefined",
                 };
             }
             const field = this.nativeField(struct, name, node);
             return {
                 cpp: `${object.borrowed ?? object.cpp}->${field.cpp}`,
                 held: field.held,
+                ...(fieldMeta?.neverSet === true && field.held === "value"
+                    ? { absent: "undefined" as const }
+                    : {}),
             };
         }
         if (object.held === "json")
@@ -12448,6 +12462,41 @@ class ProgramEmitter {
             );
             return awaitNode ? { ...combined, awaitNode } : combined;
         }
+        // Statically nullish left operand (`undefined`, `null`, or a neverSet field):
+        // for `??` and `||`, evaluate `left` for any side effects and take `right`;
+        // for `&&`, `left` always short-circuits without evaluating `right`.
+        if (left.absent !== undefined) {
+            if (operator === "&&") {
+                return {
+                    cpp: this.convert(
+                        left.cpp,
+                        left.held,
+                        kind,
+                        node,
+                        left.absent,
+                    ),
+                    held: kind,
+                    ...(left.awaitNode ? { awaitNode: left.awaitNode } : {}),
+                };
+            }
+            const rightCpp = this.convert(
+                right.cpp,
+                right.held,
+                kind,
+                node,
+                right.absent,
+            );
+            const awaitNode = left.awaitNode ?? right.awaitNode;
+            return {
+                cpp:
+                    left.cpp === UNDEFINED_VALUE_CPP ||
+                    left.cpp === NULL_VALUE_CPP
+                        ? rightCpp
+                        : `(static_cast<void>(${left.cpp}), ${rightCpp})`,
+                held: kind,
+                ...(awaitNode ? { awaitNode } : {}),
+            };
+        }
         // `nonNullable ?? fallback`: a statically non-nullish native/primitive
         // left operand always decides, skipping the lambda and dead nullish test.
         if (operator === "??" && neverNullish(left.held)) {
@@ -12851,47 +12900,41 @@ class ProgramEmitter {
             }
             return undefined;
         };
-        if (this.heldOf(expr) === "value") {
-            if (
-                raw.kind === "conditional" &&
-                (this.hasNativeDynamicSpread(raw.then) ||
-                    this.hasNativeDynamicSpread(raw.otherwise))
-            ) {
-                const cond = this.test(raw.test, scope);
-                return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, raw.then, scope)} } else { ${this.dynamicObjectSpread(object, raw.otherwise, scope)} }`;
-            }
-            if (
-                raw.kind === "logical" &&
-                raw.operator === "&&" &&
-                this.hasNativeDynamicSpread(raw.right)
-            ) {
-                const cond = this.test(raw.left, scope);
-                return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, raw.right, scope)} }`;
-            }
-            if (
-                raw.kind === "logical" &&
-                raw.operator === "??" &&
-                (this.hasNativeDynamicSpread(raw.left) ||
-                    this.hasNativeDynamicSpread(raw.right))
-            ) {
-                const leftOp = this.operand(raw.left, scope);
-                const leftTemp = this.temporary();
-                const leftNullish = this.nullish(
-                    { cpp: leftTemp, held: leftOp.held },
-                    "nullish",
-                );
-                const leftBody =
-                    emitNative(leftOp.held, leftTemp, raw.left.node) ??
-                    (() => {
-                        this.dynamicReceiver(
-                            raw.left,
-                            "A spread",
-                            raw.left.node,
-                        );
-                        return `bbl::ir::define_spread(${object}, ${this.convert(leftTemp, leftOp.held, "value", raw.left.node)});`;
-                    })();
-                return `{ const auto ${leftTemp} = ${leftOp.cpp}; if (!(${leftNullish.cpp})) { ${leftBody} } else { ${this.dynamicObjectSpread(object, raw.right, scope)} } }`;
-            }
+        if (
+            raw.kind === "conditional" &&
+            (this.hasNativeDynamicSpread(raw.then) ||
+                this.hasNativeDynamicSpread(raw.otherwise))
+        ) {
+            const cond = this.test(raw.test, scope);
+            return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, raw.then, scope)} } else { ${this.dynamicObjectSpread(object, raw.otherwise, scope)} }`;
+        }
+        if (
+            raw.kind === "logical" &&
+            raw.operator === "&&" &&
+            this.hasNativeDynamicSpread(raw.right)
+        ) {
+            const cond = this.test(raw.left, scope);
+            return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, raw.right, scope)} }`;
+        }
+        if (
+            raw.kind === "logical" &&
+            raw.operator === "??" &&
+            (this.hasNativeDynamicSpread(raw.left) ||
+                this.hasNativeDynamicSpread(raw.right))
+        ) {
+            const leftOp = this.operand(raw.left, scope);
+            const leftTemp = this.temporary();
+            const leftNullish = this.nullish(
+                { cpp: leftTemp, held: leftOp.held },
+                "nullish",
+            );
+            const leftBody =
+                emitNative(leftOp.held, leftTemp, raw.left.node) ??
+                (() => {
+                    this.dynamicReceiver(raw.left, "A spread", raw.left.node);
+                    return `bbl::ir::define_spread(${object}, ${this.convert(leftTemp, leftOp.held, "value", raw.left.node)});`;
+                })();
+            return `{ const auto ${leftTemp} = ${leftOp.cpp}; if (!(${leftNullish.cpp})) { ${leftBody} } else { ${this.dynamicObjectSpread(object, raw.right, scope)} } }`;
         }
         const source = this.operand(expr, scope);
         const native = emitNative(source.held, source.cpp, expr.node);

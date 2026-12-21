@@ -1573,13 +1573,12 @@ export function createRepresentationResolver(
             return false;
         };
         const provenCtx = getProvenCtx();
-        clearRepresentationMemo();
         for (let changed = true; changed;) {
+            clearRepresentationMemo();
             changed = false;
             const demote = (local: IrLocal): void => {
                 promotedOptional.delete(local);
                 unchecked.add(local);
-                clearRepresentationMemo();
                 changed = true;
             };
             const promote = (
@@ -1592,7 +1591,6 @@ export function createRepresentationResolver(
                     absent: "undefined",
                     value: { kind: primKind },
                 });
-                clearRepresentationMemo();
                 changed = true;
             };
             for (const [local, value] of stores) {
@@ -1759,7 +1757,6 @@ export function createRepresentationResolver(
                     representation(value).kind === "dynamic"
                 ) {
                     uncheckedFields.add(name);
-                    clearRepresentationMemo();
                     changed = true;
                 }
         }

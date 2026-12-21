@@ -3562,3 +3562,45 @@ console.log(spreadAssignedLacked(false, "z"));
     });
     assert.match(emitted.cpp, /bbl::ir::define_spread\(/);
 });
+
+test("short-circuits ??/||/&& over neverSet struct fields without refusing native struct fallback (D10 Pass 4 regression)", () => {
+    const source = `
+interface Cfg { a: number; b: number; }
+interface Opts { bodyHeight: number; config?: Partial<Cfg>; }
+class ClassOpts { bodyHeight = 2; config?: Partial<Cfg>; }
+function defaults(h: number): Cfg { return { a: h, b: 1 }; }
+function createFromLit(opts: Opts): Cfg {
+    return { ...defaults(opts.bodyHeight), ...(opts.config ?? {}) };
+}
+function createFromClass(opts: ClassOpts): Cfg {
+    return { ...defaults(opts.bodyHeight), ...(opts.config ?? {}) };
+}
+console.log(createFromLit({ bodyHeight: 3 }).a, createFromClass(new ClassOpts()).a);
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("neverset-nullish-spread-fallback.ts"),
+    });
+    assert.ok(emitted.cpp.length > 0);
+
+    // Side effects and null-receiver TypeError on neverSet reads must be preserved when converted to optional.
+    const sideEffectSource = `
+interface Opts { num?: number; }
+let calls = 0;
+function maybeNull(flag: boolean): Opts | null {
+    calls++;
+    return flag ? {} : null;
+}
+function fNullAnd(flag: boolean): number | undefined {
+    return (maybeNull(flag) as Opts).num && 1;
+}
+function fNullRead(flag: boolean): number | undefined {
+    return (maybeNull(flag) as Opts).num;
+}
+console.log(fNullAnd(true), fNullRead(true), calls);
+`;
+    const sideEffectEmitted = compileIrSource(sideEffectSource, {
+        fileName: resolve("neverset-side-effect-convert.ts"),
+    });
+    assert.match(sideEffectEmitted.cpp, /f\d+_maybeNull\(.*\)[\s\S]*std::optional<double>\(\)/);
+    assert.match(sideEffectEmitted.cpp, /Cannot read properties of null/);
+});
