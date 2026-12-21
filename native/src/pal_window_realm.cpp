@@ -787,6 +787,7 @@ bool end_page_fullscreen(WindowServices& services, SDL_Window* window, PageFulls
 
 /** The display's latest pointer states on the current realm's document. */
 void adopt_window_pointer_states();
+std::pair<double, double> window_gpu_canvas_size(UiElementHandle element);
 
 struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
     explicit WindowDocument(std::shared_ptr<WindowServices> host, EngineOptions options)
@@ -820,15 +821,7 @@ struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
         engine.ui_gpu_canvas_size = [](Engine& owner, UiElementHandle element) {
             if (&owner != &window_document_engine())
                 throw std::logic_error("A Window canvas read requires its owning realm.");
-            auto& doc = current_document();
-            if (const auto target = doc.input_targets.find(element.value);
-                target != doc.input_targets.end()) {
-                if (const auto canvas_engine = target->second.engine.lock())
-                    bbl::ensure_canvas_box(*canvas_engine);
-            }
-            const auto canvas = window_canvas(element);
-            return std::pair{static_cast<double>(canvas->width()),
-                             static_cast<double>(canvas->height())};
+            return window_gpu_canvas_size(element);
         };
         engine.ui_element_at = [](Engine& owner, double x, double y) {
             if (&owner != &window_document_engine())
@@ -2122,6 +2115,17 @@ void adopt_window_pointer_states() {
     for (std::size_t index = 0;
          states && index < states->size() && index < doc.engine.ui_elements.size(); ++index)
         doc.engine.ui_elements[index].pointer_states = (*states)[index];
+}
+std::pair<double, double> window_gpu_canvas_size(UiElementHandle element) {
+    auto& doc = current_document();
+    if (const auto target = doc.input_targets.find(element.value);
+        target != doc.input_targets.end()) {
+        if (const auto canvas_engine = target->second.engine.lock())
+            bbl::ensure_canvas_box(*canvas_engine);
+    }
+    const auto canvas = window_canvas(element);
+    return std::pair{static_cast<double>(canvas->width()),
+                     static_cast<double>(canvas->height())};
 }
 } // namespace
 std::optional<DomEventTarget> window_element_at(double x, double y) {

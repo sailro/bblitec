@@ -821,6 +821,7 @@ ${
     if (source_properties) *source_properties = props;
     return material;
 }
+[[maybe_unused]]
 MaterialHandle load_material(
     Engine& engine,
     const JsonObject& material_json,
