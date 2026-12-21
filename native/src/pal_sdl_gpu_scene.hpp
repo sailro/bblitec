@@ -701,10 +701,70 @@ struct ShaderStageTextureSlots {
     std::vector<std::size_t> storage_buffers;
 };
 
+/**
+ * Returns true iff `info` has a specialized `.nodiscard.frag` variant AND every
+ * discard-guard clause is provably dead (at least one in-bounds, non-NaN scalar
+ * uniform comparison in each clause evaluates to false) for `uniform_bytes`.
+ */
+[[nodiscard]] inline bool
+can_use_no_discard_variant(const upstream::ShaderVariantInfo& info,
+                           std::span<const std::uint8_t> uniform_bytes) noexcept {
+    if (!info.has_no_discard_variant)
+        return false;
+    const std::size_t count = (std::min)(
+        static_cast<std::size_t>(info.no_discard_guard_count), info.no_discard_guards.size());
+    if (count == 0u)
+        return true;
+    std::uint8_t clause_mask = 0u;
+    std::uint8_t dead_mask = 0u;
+    for (std::size_t i = 0; i < count; ++i) {
+        const upstream::NoDiscardGuard& g = info.no_discard_guards[i];
+        if (g.clause >= 4u)
+            return false;
+        const auto bit = static_cast<std::uint8_t>(1u << g.clause);
+        clause_mask |= bit;
+        if ((dead_mask & bit) != 0u)
+            continue;
+        if (static_cast<std::size_t>(g.byte_offset) + sizeof(float) > uniform_bytes.size())
+            continue;
+        float v = 0.0f;
+        std::memcpy(&v, uniform_bytes.data() + g.byte_offset, sizeof(float));
+        if (std::isnan(v))
+            continue;
+        bool may_discard = true;
+        switch (static_cast<upstream::NoDiscardGuardOp>(g.op)) {
+        case upstream::NoDiscardGuardOp::gt:
+            may_discard = (v > g.value);
+            break;
+        case upstream::NoDiscardGuardOp::ge:
+            may_discard = (v >= g.value);
+            break;
+        case upstream::NoDiscardGuardOp::lt:
+            may_discard = (v < g.value);
+            break;
+        case upstream::NoDiscardGuardOp::le:
+            may_discard = (v <= g.value);
+            break;
+        case upstream::NoDiscardGuardOp::ne:
+            may_discard = (v != g.value);
+            break;
+        case upstream::NoDiscardGuardOp::eq:
+            may_discard = (v == g.value);
+            break;
+        default:
+            return false;
+        }
+        if (!may_discard)
+            dead_mask |= bit;
+    }
+    return clause_mask != 0u && dead_mask == clause_mask;
+}
+
 /** Custom-material pipelines follow the render task's attachment layout. */
 struct ShaderTaskPipeline {
     OwnedSdlShader vertex;
     OwnedSdlShader fragment;
+    OwnedSdlShader fragment_no_discard;
     /** Borrowed from the owning GpuState. */
     SDL_GPUShader* empty_depth_fragment = nullptr;
     bool depth_only_fragment = false;
@@ -712,16 +772,17 @@ struct ShaderTaskPipeline {
     SDL_GPUColorTargetDescription color{};
     std::vector<SDL_GPUVertexBufferDescription> buffers;
     std::vector<SDL_GPUVertexAttribute> attributes;
-    std::map<std::tuple<SDL_GPUTextureFormat, SDL_GPUTextureFormat, SDL_GPUSampleCount, bool,
-                        SDL_GPUCompareOp, bool>,
-             OwnedSdlPipeline>
-        pipelines;
+    using CacheKey = std::tuple<SDL_GPUTextureFormat, SDL_GPUTextureFormat, SDL_GPUSampleCount,
+                                bool, SDL_GPUCompareOp, bool, bool>;
+    std::map<CacheKey, OwnedSdlPipeline> pipelines;
 
     ShaderTaskPipeline() = default;
     ShaderTaskPipeline(OwnedSdlShader vertex_shader, OwnedSdlShader fragment_shader,
                        const SDL_GPUGraphicsPipelineCreateInfo& info, bool keep_depth_fragment,
-                       SDL_GPUShader* shared_depth_fragment)
+                       SDL_GPUShader* shared_depth_fragment,
+                       OwnedSdlShader no_discard_fragment_shader = {})
         : vertex(std::move(vertex_shader)), fragment(std::move(fragment_shader)),
+          fragment_no_discard(std::move(no_discard_fragment_shader)),
           empty_depth_fragment(shared_depth_fragment), depth_only_fragment(keep_depth_fragment),
           base(info), color(*info.target_info.color_target_descriptions) {
         const auto& input = info.vertex_input_state;
@@ -733,13 +794,16 @@ struct ShaderTaskPipeline {
                               input.vertex_attributes + input.num_vertex_attributes);
     }
 
-    /** `ordinary` and `alpha_to_coverage`: the frame-target pipelines at `clockwise`. */
-    SDL_GPUGraphicsPipeline* get(SDL_GPUDevice* device, const ShaderTaskTarget& target, bool cutout,
-                                 bool clockwise, SDL_GPUGraphicsPipeline* ordinary,
-                                 SDL_GPUGraphicsPipeline* alpha_to_coverage,
-                                 std::mutex* cache_mutex = nullptr) {
+    [[nodiscard]] SDL_GPUGraphicsPipeline*
+    find_cached(const ShaderTaskTarget& target, bool cutout, bool clockwise,
+                SDL_GPUGraphicsPipeline* ordinary, SDL_GPUGraphicsPipeline* alpha_to_coverage,
+                bool no_discard = false, std::mutex* cache_mutex = nullptr) const {
         if (!vertex)
             return nullptr;
+        const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
+        const bool effective_no_discard =
+            no_discard && static_cast<bool>(fragment_no_discard) &&
+            (has_color || depth_only_fragment);
         const bool coverage =
             alpha_to_coverage_enabled(cutout, gpu_sample_count_value(target.samples));
         const auto base_depth = base.target_info.has_depth_stencil_target
@@ -753,8 +817,42 @@ struct ShaderTaskPipeline {
             if (SDL_GPUGraphicsPipeline* fast = coverage ? alpha_to_coverage : ordinary)
                 return fast;
         }
-        const auto key = std::make_tuple(target.color, target.depth, target.samples, coverage,
-                                         depth_compare, clockwise);
+        const CacheKey key{target.color, target.depth, target.samples,      coverage,
+                           depth_compare, clockwise,   effective_no_discard};
+        std::unique_lock<std::mutex> lock;
+        if (cache_mutex)
+            lock = std::unique_lock<std::mutex>(*cache_mutex);
+        if (const auto found = pipelines.find(key); found != pipelines.end())
+            return found->second.get();
+        return nullptr;
+    }
+
+    /** `ordinary` and `alpha_to_coverage`: the frame-target pipelines at `clockwise`. */
+    SDL_GPUGraphicsPipeline* get(SDL_GPUDevice* device, const ShaderTaskTarget& target, bool cutout,
+                                 bool clockwise, SDL_GPUGraphicsPipeline* ordinary,
+                                 SDL_GPUGraphicsPipeline* alpha_to_coverage,
+                                 std::mutex* cache_mutex = nullptr, bool no_discard = false) {
+        if (!vertex)
+            return nullptr;
+        const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
+        const bool effective_no_discard =
+            no_discard && static_cast<bool>(fragment_no_discard) &&
+            (has_color || depth_only_fragment);
+        const bool coverage =
+            alpha_to_coverage_enabled(cutout, gpu_sample_count_value(target.samples));
+        const auto base_depth = base.target_info.has_depth_stencil_target
+                                    ? base.target_info.depth_stencil_format
+                                    : SDL_GPU_TEXTUREFORMAT_INVALID;
+        const auto depth_compare = target.depth_compare ? gpu_depth_compare(*target.depth_compare)
+                                                        : base.depth_stencil_state.compare_op;
+        if (target.color == color.format && target.depth == base_depth &&
+            target.samples == base.multisample_state.sample_count &&
+            depth_compare == base.depth_stencil_state.compare_op) {
+            if (SDL_GPUGraphicsPipeline* fast = coverage ? alpha_to_coverage : ordinary)
+                return fast;
+        }
+        const CacheKey key{target.color, target.depth, target.samples,      coverage,
+                           depth_compare, clockwise,   effective_no_discard};
         {
             std::unique_lock<std::mutex> lock;
             if (cache_mutex)
@@ -765,9 +863,8 @@ struct ShaderTaskPipeline {
         auto info = base;
         auto attachment = color;
         attachment.format = target.color;
-        const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
         info.vertex_shader = vertex.get();
-        info.fragment_shader = fragment.get();
+        info.fragment_shader = effective_no_discard ? fragment_no_discard.get() : fragment.get();
         if (!has_color && !depth_only_fragment) {
             info.fragment_shader = empty_depth_fragment;
         }
@@ -1007,6 +1104,10 @@ struct GpuState : SdlGpuDevice {
     std::vector<SDL_GPUGraphicsPipeline*> shader_a2c_pipelines;
     /** Custom-material pipelines for depth shadow targets. */
     std::vector<SDL_GPUGraphicsPipeline*> shader_shadow_pipelines;
+    /** Discard-free specialized pipelines for variants with `.nodiscard.frag`. */
+    std::vector<SDL_GPUGraphicsPipeline*> shader_no_discard_pipelines;
+    std::vector<SDL_GPUGraphicsPipeline*> shader_no_discard_a2c_pipelines;
+    std::vector<SDL_GPUGraphicsPipeline*> shader_no_discard_shadow_pipelines;
     OwnedSdlShader depth_only_fragment_shader;
     std::vector<ShaderTaskPipeline> shader_task_pipelines;
     // Lazy shader-variant template (`ensure_shader_variant`): variants are
@@ -1027,9 +1128,11 @@ struct GpuState : SdlGpuDevice {
     // generation derived from it -- is the authority on its registers.
     std::vector<PinnedStageSlots> shader_vertex_slots;
     std::vector<PinnedStageSlots> shader_fragment_slots;
+    std::vector<PinnedStageSlots> shader_fragment_no_discard_slots;
     /** Each stage's packed textures as declared sampler slots (npos: undeclared). */
     std::vector<ShaderStageTextureSlots> shader_vertex_texture_slots;
     std::vector<ShaderStageTextureSlots> shader_fragment_texture_slots;
+    std::vector<ShaderStageTextureSlots> shader_fragment_no_discard_texture_slots;
     StageTextureBindingScratch shader_texture_binding_scratch;
     using StorageBuffer = VersionedGpuBuffer<SDL_GPUBuffer*>;
     std::vector<StorageBuffer> storage_buffers;
@@ -1391,6 +1494,7 @@ struct GpuState : SdlGpuDevice {
         std::uint32_t generation = 0;
         std::uint32_t variant = invalid_handle;
         bool fragment = false;
+        bool no_discard = false;
         std::vector<SDL_GPUBuffer*> buffers;
     };
     using CachedShaderStorageSlot = AssociativeCacheSlot<CachedShaderStorageEntry, 4>;
@@ -1650,31 +1754,38 @@ void ensure_shader_variant(GpuState& state, std::uint32_t variant);
 
 /** Ensures one frame-target shader-material pipeline (`ordinary` or `a2c` at `clockwise`). */
 SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::uint32_t variant,
-                                                        bool clockwise, bool a2c);
+                                                        bool clockwise, bool a2c,
+                                                        bool no_discard = false);
 
 /** Ensures one depth-only shadow-caster shader-material pipeline at `clockwise`. */
 SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
                                                                std::uint32_t variant,
-                                                               bool clockwise);
+                                                               bool clockwise,
+                                                               bool no_discard = false);
 
 /** A shader draw's pipeline on a task target, at its kind's front face. */
 inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint32_t variant,
                                                      upstream::RenderPipelineKind kind,
-                                                     const ShaderTaskTarget& target) {
+                                                     const ShaderTaskTarget& target,
+                                                     bool no_discard = false) {
     ensure_shader_variant(state, variant);
     if (!state.shader_materials_enabled || variant >= state.shader_task_pipelines.size())
         return nullptr;
+    const auto& tp = state.shader_task_pipelines.at(variant);
+    const bool effective_no_discard = no_discard && static_cast<bool>(tp.fragment_no_discard);
     const std::size_t slot = shader_pipeline_slot(variant, kind.clockwise_front_face);
     SDL_GPUGraphicsPipeline* ordinary = nullptr;
     SDL_GPUGraphicsPipeline* a2c = nullptr;
     {
         std::lock_guard lock(*state.pipeline_cache_mutex);
-        ordinary = state.shader_pipelines.at(slot);
-        a2c = state.shader_a2c_pipelines.at(slot);
+        ordinary = effective_no_discard ? state.shader_no_discard_pipelines.at(slot)
+                                        : state.shader_pipelines.at(slot);
+        a2c = effective_no_discard ? state.shader_no_discard_a2c_pipelines.at(slot)
+                                   : state.shader_a2c_pipelines.at(slot);
     }
     return state.shader_task_pipelines.at(variant).get(
         state.device, target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face, ordinary,
-        a2c, state.pipeline_cache_mutex.get());
+        a2c, state.pipeline_cache_mutex.get(), effective_no_discard);
 }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \
@@ -1763,7 +1874,7 @@ SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
 void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                                    [[maybe_unused]] const Scene& scene, const Engine& engine,
                                    MaterialHandle material, std::uint32_t variant,
-                                   const GpuMesh& mesh);
+                                   const GpuMesh& mesh, bool no_discard = false);
 
 // Geometry-task helpers shared by the PBR and Standard variant
 // pipelines; the definitions sit with the transmission helpers below.

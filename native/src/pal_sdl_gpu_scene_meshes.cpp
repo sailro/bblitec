@@ -294,7 +294,7 @@ SDL_GPUSampler* sdl_render_texture_sampler(GpuState& state, const TextureSampler
 void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                                    [[maybe_unused]] const Scene& scene, const Engine& engine,
                                    MaterialHandle material_handle, std::uint32_t variant,
-                                   const GpuMesh& mesh) {
+                                   const GpuMesh& mesh, bool no_discard) {
     const MaterialRecord& material = handle_at(engine.materials, material_handle);
     const auto& uploaded = shader_draw_textures(state.shared_shader_material_textures,
                                                 mesh.shared_shader_textures, material_handle)
@@ -355,8 +355,11 @@ void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
     ensure_shader_variant_slots(state, variant);
     bind(state.shader_vertex_slots[variant], state.shader_vertex_texture_slots[variant], false,
          "shader vertex");
-    bind(state.shader_fragment_slots[variant], state.shader_fragment_texture_slots[variant], true,
-         "shader fragment");
+    bind(no_discard ? state.shader_fragment_no_discard_slots[variant]
+                    : state.shader_fragment_slots[variant],
+         no_discard ? state.shader_fragment_no_discard_texture_slots[variant]
+                    : state.shader_fragment_texture_slots[variant],
+         true, no_discard ? "shader fragment no_discard" : "shader fragment");
 }
 
 void release_gpu_mesh_resources([[maybe_unused]] GpuState* state, GpuMeshResources& mesh) noexcept {

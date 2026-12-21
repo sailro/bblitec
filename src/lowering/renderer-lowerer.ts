@@ -31,6 +31,7 @@ import type {
 } from "../compiler/types.js";
 import {
     emitNativeWgslProgram,
+    specializeNoDiscardFragment,
     stripDeadBlendFragment,
 } from "../shader-wgsl-emitter.js";
 import {
@@ -1135,6 +1136,9 @@ export class RendererLowerer {
                           lowerWgslShaderProgram(program),
                           program.blend,
                       );
+            const noDiscard = lowered
+                ? specializeNoDiscardFragment(lowered, program.defines ?? [])
+                : undefined;
             const reflection = lowered?.reflection;
             const samplerDeclarations = shaderSamplerDeclarations(program);
             // Canonical custom-uniform value layout: declaration
@@ -1229,6 +1233,7 @@ export class RendererLowerer {
                 depthBias: program.depthBias,
                 depthBiasSlopeScale: program.depthBiasSlopeScale,
                 depthOnlyFragment: program.depthOnlyFragment,
+                noDiscard,
                 valueCount,
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
@@ -1355,9 +1360,26 @@ ${
 ${
     info.depthBias === undefined &&
     info.depthBiasSlopeScale === undefined &&
-    info.depthOnlyFragment === undefined
+    info.depthOnlyFragment === undefined &&
+    info.noDiscard === undefined
         ? ""
-        : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},\n`
+        : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},${
+              info.noDiscard === undefined
+                  ? ""
+                  : `
+        true,
+        static_cast<std::uint8_t>(${info.noDiscard.guards.length}u),
+        std::array<NoDiscardGuard, 4>{${
+            info.noDiscard.guards.length === 0
+                ? ""
+                : `{${info.noDiscard.guards
+                      .map(
+                          (guard) =>
+                              `NoDiscardGuard{static_cast<std::uint16_t>(${guard.byteOffset}u), static_cast<std::uint8_t>(NoDiscardGuardOp::${guard.op}), static_cast<std::uint8_t>(${guard.clause}u), ${floatLiteral(guard.value)}}`,
+                      )
+                      .join(", ")}}`
+        }},`
+          }\n`
 }\
     }`,
         );
@@ -1717,6 +1739,22 @@ struct ShaderUniformInfo {
     std::vector<float> defaults;
 };
 
+enum class NoDiscardGuardOp : std::uint8_t {
+    gt = 0,
+    ge = 1,
+    lt = 2,
+    le = 3,
+    ne = 4,
+    eq = 5,
+};
+
+struct NoDiscardGuard {
+    std::uint16_t byte_offset = 0;
+    std::uint8_t op = 0;
+    std::uint8_t clause = 0;
+    float value = 0.0f;
+};
+
 struct ShaderVariantInfo {
     const char* name = "";
     bool draw_reachable = true;
@@ -1768,6 +1806,9 @@ ${
     std::int32_t depth_bias = ${shaderDefaults.depthBias};
     float depth_bias_slope_scale = ${this.context.floatLiteral(shaderDefaults.depthBiasSlopeScale)};
     bool depth_only_fragment = ${shaderDefaults.depthOnlyFragment};
+    bool has_no_discard_variant = false;
+    std::uint8_t no_discard_guard_count = 0;
+    std::array<NoDiscardGuard, 4> no_discard_guards{};
 };
 
 constexpr std::uint32_t shader_variant_count() {
@@ -1848,6 +1889,7 @@ RenderItem bind_render_item(
     RenderItem item,
     const Engine& engine,
     MaterialHandle material);
+RenderPipelineKind render_pipeline_kind(const RenderItem& item);
 // The aspect ratio is a JavaScript number in
 // src/camera/camera.ts getEffectiveAspectRatio, and the pinned
 // projection writer divides by it before its single float32 store.
@@ -2203,12 +2245,16 @@ RenderPipelineArm render_pipeline_arm(const RenderItem& item) {
     return RenderPipelineArm::pbr_opaque_back;
 }
 
+} // namespace
+
 RenderPipelineKind render_pipeline_kind(const RenderItem& item) {
     return RenderPipelineKind{
         render_pipeline_arm(item),
         render_pipeline_clockwise(item.material_kind, item.reverse_winding),
     };
 }
+
+namespace {
 
 void append_draw(
     RenderDrawLists& result,
@@ -3186,6 +3232,10 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 lowerWgslShaderProgram(source),
                 source.blend,
             );
+            const noDiscard = specializeNoDiscardFragment(
+                program,
+                source.defines ?? [],
+            );
             // D3D12 links separately compiled signatures by register. Both
             // stages must put position after locations when the fragment
             // does not declare it, including flat-only fragment inputs.
@@ -3245,6 +3295,19 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                         defineText,
                     ),
                 },
+                ...(noDiscard
+                    ? [
+                          {
+                              output: `upstream/shaders/${name}.nodiscard.frag.native.wgsl`,
+                              positionFirst,
+                              data: emitNativeWgslProgram(
+                                  noDiscard.program,
+                                  "fragment",
+                                  defineText,
+                              ),
+                          },
+                      ]
+                    : []),
             );
         }
         return result;
