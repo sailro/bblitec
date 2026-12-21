@@ -820,6 +820,10 @@ struct WindowDocument {
         engine.ui_gpu_canvas_size = [](Engine& owner, UiElementHandle element) {
             if (&owner != &window_document_engine())
                 throw std::logic_error("A Window canvas read requires its owning realm.");
+            auto& doc = current_document();
+            if (const auto target = doc.input_targets.find(element.value);
+                target != doc.input_targets.end() && target->second.canvas_box_pending)
+                static_cast<void>(window_element_size(element));
             const auto canvas = window_canvas(element);
             return std::pair{static_cast<double>(canvas->width()),
                              static_cast<double>(canvas->height())};
@@ -903,6 +907,8 @@ struct WindowDocument {
          * (`update_window_surfaces`).
          */
         bool engine_canvas;
+        /** Initial CSS box was seeded from the pre-seeded viewport while presenter/UI boot. */
+        bool canvas_box_pending = false;
 #if BBLITE_HAS_PBR_RENDERER
         /** The camera controls' gesture state, as a standalone driver keeps it per surface. */
         CameraPointerState camera;
@@ -1461,12 +1467,31 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
         throw InvalidCanvasState("Engine canvas is not attached to this Window.");
     if (!doc.primary_canvas)
         doc.primary_canvas = entry->first;
-    doc.input_targets.insert_or_assign(entry->first, WindowDocument::InputTarget(engine, true));
+    auto& target =
+        doc.input_targets.insert_or_assign(entry->first, WindowDocument::InputTarget(engine, true))
+            .first->second;
     // The engine's lowered `resizeSurface` sizes the backing store from this
-    // client box, as createEngine and every frame head run it.
-    const auto box = window_element_size({entry->first});
-    engine->canvas_client_width = box.width;
-    engine->canvas_client_height = box.height;
+    // client box, as createEngine and every frame head run it. While the host
+    // still holds its pre-seeded layout (before presenter and RmlUi finish on
+    // the main thread), seed from the viewport so createEngine overlaps boot
+    // and resolve the exact CSS box on the first real layout or canvas size read.
+    std::shared_ptr<const LayoutSnapshot> preseeded_layout;
+    {
+        const std::lock_guard lock(doc.host->mutex);
+        if (doc.host->layout && doc.host->layout->preseeded)
+            preseeded_layout = doc.host->layout;
+    }
+    if (preseeded_layout) {
+        engine->canvas_client_width = preseeded_layout->width / preseeded_layout->pixel_ratio;
+        engine->canvas_client_height = preseeded_layout->height / preseeded_layout->pixel_ratio;
+        if (entry->first < doc.engine.ui_elements.size())
+            doc.engine.ui_elements[entry->first].client_rect_requested = true;
+        target.canvas_box_pending = true;
+    } else {
+        const auto box = window_element_size({entry->first});
+        engine->canvas_client_width = box.width;
+        engine->canvas_client_height = box.height;
+    }
     engine->dom_canvas = true;
     auto surfaces = std::make_shared<std::vector<WindowSurface>>();
     engine->attach_surface = [surfaces, owner = std::weak_ptr<Engine>(engine)](
@@ -1820,6 +1845,7 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
             target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
         if (engine) {
             if (target->second.engine_canvas) {
+                target->second.canvas_box_pending = false;
                 engine->canvas_client_width = box.width / layout->pixel_ratio;
                 engine->canvas_client_height = box.height / layout->pixel_ratio;
                 // Keep the engine canvas backing store and `canvas.width`/`height`
@@ -2498,6 +2524,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 try {
                     auto& boot = boot_profile();
                     const BootProfile::ScopeTimer presenter_timer(boot.enabled, boot.presenter_us);
+                    if (const SDL_PropertiesID window_props = SDL_GetWindowProperties(window.get()))
+                        static_cast<void>(SDL_SetBooleanProperty(
+                            window_props, "bblite.gpu.display_paced",
+                            compositor_clock.available()));
                     presenter = backend.create_window_presenter
                                     ? backend.create_window_presenter(window.get())
                                     : nullptr;

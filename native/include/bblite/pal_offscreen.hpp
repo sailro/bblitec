@@ -285,16 +285,25 @@ public:
         surface_owner_ = std::move(surface);
         device_owner_ = std::move(device);
     }
-    explicit OffscreenRun(OffscreenSurface& surface, OffscreenDevice& device)
-        : surface_(surface), device_(device) {
+    OffscreenRun(std::shared_ptr<OffscreenSurface> surface,
+                 std::function<std::shared_ptr<OffscreenDevice>()> resolve_device)
+        : surface_(require_resource(surface)), surface_owner_(std::move(surface)),
+          resolve_device_(std::move(resolve_device)) {
 #if !BBLITE_OFFSCREEN_SURFACES
         throw std::runtime_error("This build has no offscreen surface support.");
+#else
+        if (!resolve_device_)
+            throw std::invalid_argument("Offscreen run requires a surface and device.");
+        claim_surface();
 #endif
-        std::lock_guard lock(surface_.mutex_);
-        if (surface_.producer_active_ || surface_.closed_) {
-            throw std::runtime_error("Offscreen surface already has an owner or is closed.");
-        }
-        surface_.producer_active_ = true;
+    }
+    explicit OffscreenRun(OffscreenSurface& surface, OffscreenDevice& device)
+        : surface_(surface), device_(&device) {
+#if !BBLITE_OFFSCREEN_SURFACES
+        throw std::runtime_error("This build has no offscreen surface support.");
+#else
+        claim_surface();
+#endif
     }
     OffscreenRun(const OffscreenRun&) = delete;
     OffscreenRun& operator=(const OffscreenRun&) = delete;
@@ -331,12 +340,24 @@ public:
         if (!value)
             surface_.frame_.reset();
     }
+    bool has_device() const noexcept { return device_ != nullptr && !device_disposed_; }
     OffscreenDevice& device() const {
         require_live_device();
-        return device_;
+        if (!device_) {
+            if (!resolve_device_)
+                throw std::runtime_error("Canvas has no native graphics provider.");
+            auto resolved = resolve_device_();
+            if (!resolved)
+                throw std::runtime_error("Canvas has no native graphics provider.");
+            device_ = resolved.get();
+            device_owner_ = std::move(resolved);
+            resolve_device_ = {};
+        }
+        return *device_;
     }
     void invalidate_device() {
         device_disposed_ = true;
+        resolve_device_ = {};
         discard_pending();
     }
     const std::shared_ptr<AnimationFrameSource>& animation_frames() const {
@@ -404,6 +425,13 @@ public:
 
 private:
     bool last_frame_capture_ready_ = false;
+    void claim_surface() {
+        std::lock_guard lock(surface_.mutex_);
+        if (surface_.producer_active_ || surface_.closed_) {
+            throw std::runtime_error("Offscreen surface already has an owner or is closed.");
+        }
+        surface_.producer_active_ = true;
+    }
     void require_live_device() const {
         if (device_disposed_)
             throw std::runtime_error("The engine GPU device has been disposed.");
@@ -415,9 +443,10 @@ private:
     }
     inline static thread_local OffscreenRun* current_ = nullptr;
     OffscreenSurface& surface_;
-    OffscreenDevice& device_;
+    mutable OffscreenDevice* device_ = nullptr;
     std::shared_ptr<OffscreenSurface> surface_owner_;
-    std::shared_ptr<OffscreenDevice> device_owner_;
+    mutable std::shared_ptr<OffscreenDevice> device_owner_;
+    mutable std::function<std::shared_ptr<OffscreenDevice>()> resolve_device_;
     std::optional<double> animation_frame_timestamp_;
     bool device_disposed_ = false;
     std::optional<OffscreenSurface::Extent> render_extent_;

@@ -1,3 +1,4 @@
+#include <bblite/features/has_ui.hpp>
 #include "pal_window_presenter.hpp"
 #include <bblite/teardown.hpp>
 
@@ -22,9 +23,26 @@ public:
         configure_sdl_canvas_window(device_.get(), window_);
         if (!SDL_ClaimWindowForGPUDevice(device_.get(), window_))
             gpu_error("SDL_ClaimWindowForGPUDevice Window");
-        ui_samples_ = sprite_ui_sdl_gpu_layer_samples(
-            device_.get(), SDL_GetGPUSwapchainTextureFormat(device_.get(), window_),
-            read_frame_options().page_ui_sample_count());
+        try {
+            if (const SDL_PropertiesID window_props = SDL_GetWindowProperties(window_);
+                window_props && SDL_GetBooleanProperty(window_props, "bblite.gpu.display_paced",
+                                                       false)) {
+                apply_display_paced(true, false);
+            }
+            const auto swapchain_format =
+                SDL_GetGPUSwapchainTextureFormat(device_.get(), window_);
+            ui_samples_ = sprite_ui_sdl_gpu_layer_samples(
+                device_.get(), swapchain_format, read_frame_options().page_ui_sample_count());
+#if BBLITE_HAS_UI
+            // Pre-warm UI shaders, PSOs, and samplers on the presenter thread while the
+            // application realm boots in parallel so present=0 pays zero UI PSO latency.
+            create_sprite_ui_sdl_gpu_resources(device_.get(), swapchain_format, ui_, ui_samples_);
+#endif
+        } catch (...) {
+            release_sprite_ui_sdl_gpu_resources(device_.get(), ui_);
+            SDL_ReleaseWindowFromGPUDevice(device_.get(), window_);
+            throw;
+        }
     }
     ~SdlWindowPresenter() override {
         // The fences and image owners below still belong to the submissions if the wait fails.
@@ -38,19 +56,7 @@ public:
     OffscreenDevice& device() override { return shared_; }
 
     void set_display_paced(bool display_paced) override {
-        const auto mode = display_paced && SDL_WindowSupportsGPUPresentMode(
-                                               device_.get(), window_, SDL_GPU_PRESENTMODE_MAILBOX)
-                              ? SDL_GPU_PRESENTMODE_MAILBOX
-                              : SDL_GPU_PRESENTMODE_VSYNC;
-        if (mode != present_mode_) {
-            if (!SDL_SetGPUSwapchainParameters(device_.get(), window_,
-                                               SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode))
-                gpu_error("SDL_SetGPUSwapchainParameters Window");
-            present_mode_ = mode;
-        }
-        if (cpu_profile_)
-            std::fprintf(stderr, "[window-present] backend=sdl_gpu display_paced=%d mode=%s\n",
-                         display_paced, mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "fifo");
+        apply_display_paced(display_paced, cpu_profile_);
     }
 
     bool can_present() override {
@@ -206,6 +212,22 @@ public:
     }
 
 private:
+    void apply_display_paced(bool display_paced, bool log_profile) {
+        const auto mode = display_paced && SDL_WindowSupportsGPUPresentMode(
+                                               device_.get(), window_, SDL_GPU_PRESENTMODE_MAILBOX)
+                              ? SDL_GPU_PRESENTMODE_MAILBOX
+                              : SDL_GPU_PRESENTMODE_VSYNC;
+        if (mode != present_mode_) {
+            if (!SDL_SetGPUSwapchainParameters(device_.get(), window_,
+                                               SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode))
+                gpu_error("SDL_SetGPUSwapchainParameters Window");
+            present_mode_ = mode;
+        }
+        if (log_profile)
+            std::fprintf(stderr, "[window-present] backend=sdl_gpu display_paced=%d mode=%s\n",
+                         display_paced, mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "fifo");
+    }
+
     using Device = std::unique_ptr<SDL_GPUDevice, decltype(&SDL_DestroyGPUDevice)>;
     using Fence = std::unique_ptr<SDL_GPUFence, SdlGpuDeleter<SDL_GPUFence, SDL_ReleaseGPUFence>>;
     struct InFlight {

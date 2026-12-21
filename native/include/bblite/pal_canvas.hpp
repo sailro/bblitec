@@ -106,17 +106,24 @@ public:
             return run_;
         if (context_2d_)
             throw InvalidCanvasState("An OffscreenCanvas with a 2d context has no WebGPU context.");
-        if (!endpoint_ || !endpoint_->surface) {
-            throw InvalidCanvasState("Canvas has no native graphics provider.");
-        }
-        auto device = endpoint_->require_device();
-        if (!device) {
+        if (!endpoint_ || !endpoint_->surface || (!endpoint_->device && !endpoint_->resolve_device)) {
             throw InvalidCanvasState("Canvas has no native graphics provider.");
         }
         const auto width = rendering_dimension(width_);
         const auto height = rendering_dimension(height_);
         endpoint_->surface->resize(width, height);
-        run_ = std::make_shared<OffscreenRun>(endpoint_->surface, std::move(device));
+        if (endpoint_->device) {
+            run_ = std::make_shared<OffscreenRun>(endpoint_->surface, endpoint_->device);
+        } else {
+            run_ = std::make_shared<OffscreenRun>(
+                endpoint_->surface,
+                [endpoint = endpoint_]() -> std::shared_ptr<OffscreenDevice> {
+                    auto device = endpoint->require_device();
+                    if (!device)
+                        throw InvalidCanvasState("Canvas has no native graphics provider.");
+                    return device;
+                });
+        }
         return run_;
     }
 

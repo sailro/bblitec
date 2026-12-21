@@ -51,11 +51,14 @@ std::shared_ptr<Engine> create_realm_engine(EngineOptions options,
     // The render capture waits for the canvas readiness the Window's screenshot waits for.
     engine->capture_ready.push_back(
         [run = engine->offscreen_run] { return run->capture_ready_now(); });
-    engine->source_gpu_device =
-        std::shared_ptr<OffscreenDevice>(engine->offscreen_run, &engine->offscreen_run->device());
+    if (engine->offscreen_run->has_device()) {
+        engine->source_gpu_device = std::shared_ptr<OffscreenDevice>(
+            engine->offscreen_run, &engine->offscreen_run->device());
+    }
 #if BBLITE_ENGINE_WEBGPU
     // The pin creates buffers and pipelines on `engine._device` as soon as
     // createEngine resolves, before any renderer runs.
+    static_cast<void>(ensure_source_gpu_device(*engine));
     bind_engine_webgpu_device(*engine);
 #endif
     bind_canvas_engine(canvas, engine);
@@ -120,7 +123,8 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
                 return load_gltf(*owner, *read.file, true);
             else
                 return load_gltf(*owner, *read.file);
-        });
+        },
+        CompletionLane::Gltf);
 }
 
 /**
@@ -163,7 +167,11 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, Textur
             auto& boot = boot_profile();
             const BootProfile::ScopeTimer timer(boot.enabled, boot.file_tex_us);
             return StoredTexture{cache_file_texture(*owner, key, std::move(texture))};
-        });
+        },
+        // Share the ordered engine-asset lane with load_realm_gltf so glTF and
+        // texture loads never head-of-line block fetch/AudioContext/convertToBlob
+        // on CompletionLane::Default while keeping cross-load start order deterministic.
+        CompletionLane::Gltf);
     // Either outcome ends the pending load; a success is in the cache first.
     load->result.observe([forget](const StoredTexture&) { forget(); },
                          [forget](std::exception_ptr) { forget(); });
