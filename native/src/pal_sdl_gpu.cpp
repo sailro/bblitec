@@ -2197,7 +2197,7 @@ class SdlSceneRun {
                                              bool include_disabled_tasks,
                                              bool include_shadow_casters,
                                              bool shader_only = false) {
-        const auto& engine = data_.engine;
+        auto& engine = data_.engine;
         const auto visit_draw_lists = [&](const Scene& layer_scene,
                                           const upstream::RenderDrawLists& lists,
                                           const FrameTaskRecord* task) {
