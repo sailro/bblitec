@@ -195,10 +195,10 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, Textur
             const BootProfile::ScopeTimer timer(boot.enabled, boot.file_tex_us);
             return StoredTexture{cache_file_texture(*owner, key, std::move(texture))};
         },
-        // Share the ordered engine-asset lane with load_realm_gltf so glTF and
-        // texture loads never head-of-line block fetch/AudioContext/convertToBlob
-        // on CompletionLane::Default while keeping cross-load start order deterministic.
-        CompletionLane::Gltf);
+        // Run file texture loads on their own ordered lane so textures and glTF
+        // loads never head-of-line block each other or CompletionLane::Default
+        // while preserving call-order settlement among texture loads.
+        CompletionLane::Texture);
     // Either outcome ends the pending load; a success is in the cache first.
     load->result.observe([forget](const StoredTexture&) { forget(); },
                          [forget](std::exception_ptr) { forget(); });

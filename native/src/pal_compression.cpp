@@ -25,6 +25,7 @@ constexpr std::size_t large_inflate_threshold = 64u * 1024u;
 constexpr std::size_t large_inflate_chunk = 4u * 1024u * 1024u;
 constexpr std::size_t max_inflate_reserve = 256u * 1024u * 1024u;
 #if defined(BBLITE_HAS_LIBDEFLATE) && BBLITE_HAS_LIBDEFLATE
+constexpr std::size_t libdeflate_inflate_threshold = 1024u;
 constexpr std::size_t max_libdeflate_buffer = std::size_t{1024u} * 1024u * 1024u;
 #endif
 /** Headroom past gzip ISIZE so zlib can consume the 8-byte trailer without growing the vector. */
@@ -157,12 +158,15 @@ private:
         return false;
     }
 
-    [[nodiscard]] std::size_t reserve_hint(std::span<const std::uint8_t> input) const noexcept {
+    [[nodiscard]] std::size_t
+    reserve_hint(std::span<const std::uint8_t> input,
+                 std::size_t min_reserve = large_inflate_threshold,
+                 std::size_t headroom = inflate_trailer_headroom) const noexcept {
         const std::size_t doubled = input.size() >= max_inflate_reserve / 2u
                                         ? max_inflate_reserve
                                         : input.size() * 2u;
         const std::size_t fallback =
-            std::clamp<std::size_t>(doubled, large_inflate_threshold, max_inflate_reserve);
+            std::clamp<std::size_t>(doubled, min_reserve, max_inflate_reserve);
         // RFC 1952 gzip header (ID1=0x1f, ID2=0x8b, CM=8) with trailing 4-byte LE ISIZE.
         if (bits_ == window_bits + 16 && !started_ && input.size() >= 18u &&
             input[0] == 0x1fu && input[1] == 0x8bu && input[2] == 0x08u) {
@@ -173,12 +177,10 @@ private:
                 (static_cast<std::size_t>(input[n - 2u]) << 16u) |
                 (static_cast<std::size_t>(input[n - 1u]) << 24u);
             if (isize >= input.size() / 2u) {
-                const std::size_t target =
-                    isize <= max_inflate_reserve - inflate_trailer_headroom
-                        ? isize + inflate_trailer_headroom
-                        : max_inflate_reserve;
-                return std::clamp<std::size_t>(target, large_inflate_threshold,
-                                               max_inflate_reserve);
+                const std::size_t target = isize <= max_inflate_reserve - headroom
+                                               ? isize + headroom
+                                               : max_inflate_reserve;
+                return std::clamp<std::size_t>(target, min_reserve, max_inflate_reserve);
             }
         }
         return fallback;
@@ -191,32 +193,39 @@ private:
         }
     };
 
+    [[nodiscard]] static libdeflate_decompressor* thread_decompressor() noexcept {
+        thread_local std::unique_ptr<libdeflate_decompressor, LibdeflateDecompressorDeleter>
+            decompressor(libdeflate_alloc_decompressor());
+        return decompressor.get();
+    }
+
     bool try_libdeflate_inflate(std::span<const std::uint8_t> input,
                                 std::deque<std::vector<std::uint8_t>>& output) {
-        std::unique_ptr<libdeflate_decompressor, LibdeflateDecompressorDeleter> decompressor(
-            libdeflate_alloc_decompressor());
+        libdeflate_decompressor* decompressor = thread_decompressor();
         if (!decompressor)
             return false;
 
-        std::size_t capacity = reserve_hint(input);
+        std::size_t capacity = reserve_hint(input, libdeflate_inflate_threshold, 0u);
         std::vector<std::uint8_t> out;
         for (;;) {
+            // Clear before resize so growth after INSUFFICIENT_SPACE never copies stale bytes.
+            out.clear();
             out.resize(capacity);
             std::size_t actual_in = 0;
             std::size_t actual_out = 0;
             libdeflate_result result = LIBDEFLATE_BAD_DATA;
             if (bits_ == window_bits + 16) {
-                result = libdeflate_gzip_decompress_ex(decompressor.get(), input.data(),
-                                                       input.size(), out.data(), out.size(),
-                                                       &actual_in, &actual_out);
+                result = libdeflate_gzip_decompress_ex(decompressor, input.data(), input.size(),
+                                                       out.data(), out.size(), &actual_in,
+                                                       &actual_out);
             } else if (bits_ == window_bits) {
-                result = libdeflate_zlib_decompress_ex(decompressor.get(), input.data(),
-                                                       input.size(), out.data(), out.size(),
-                                                       &actual_in, &actual_out);
+                result = libdeflate_zlib_decompress_ex(decompressor, input.data(), input.size(),
+                                                       out.data(), out.size(), &actual_in,
+                                                       &actual_out);
             } else if (bits_ == -window_bits) {
-                result = libdeflate_deflate_decompress_ex(decompressor.get(), input.data(),
-                                                          input.size(), out.data(), out.size(),
-                                                          &actual_in, &actual_out);
+                result = libdeflate_deflate_decompress_ex(decompressor, input.data(), input.size(),
+                                                          out.data(), out.size(), &actual_in,
+                                                          &actual_out);
             } else {
                 return false;
             }
@@ -244,10 +253,6 @@ private:
 
     void inflate_into_single_buffer(std::span<const std::uint8_t> input, int mode,
                                     std::deque<std::vector<std::uint8_t>>& output) {
-#if defined(BBLITE_HAS_LIBDEFLATE) && BBLITE_HAS_LIBDEFLATE
-        if (!started_ && try_libdeflate_inflate(input, output))
-            return;
-#endif
         constexpr std::size_t slice = (std::numeric_limits<uInt>::max)();
         std::vector<std::uint8_t> combined;
         combined.reserve(reserve_hint(input));
@@ -304,6 +309,13 @@ private:
                        std::deque<std::vector<std::uint8_t>>& output) {
         if (ended_ && !input.empty())
             throw type_error("Junk found after end of compressed data.");
+        if (ended_)
+            return;
+#if defined(BBLITE_HAS_LIBDEFLATE) && BBLITE_HAS_LIBDEFLATE
+        if (!started_ && input.size() >= libdeflate_inflate_threshold &&
+            try_libdeflate_inflate(input, output))
+            return;
+#endif
         if (input.size() >= large_inflate_threshold) {
             inflate_into_single_buffer(input, mode, output);
             started_ = true;

@@ -50,6 +50,11 @@
 #define BBLITE_HAS_NLOHMANN_JSON 0
 #endif
 
+#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#include <unordered_map>
+#include <yyjson.h>
+#endif
+
 namespace bbl::js {
 
 // ── JSON.stringify ────────────────────────────────────────────────────
@@ -1836,7 +1841,106 @@ inline void json_write(JsonWriter& writer, const JsonValue& value) {
     return json_value(indent > 0 ? json_stringify(value, indent) : json_stringify(value));
 }
 
-#if BBLITE_HAS_NLOHMANN_JSON
+#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+namespace detail {
+
+struct YyjsonDocDeleter {
+    void operator()(yyjson_doc* doc) const noexcept { yyjson_doc_free(doc); }
+};
+
+[[nodiscard]] inline double yyjson_number_to_double(yyjson_val* value) noexcept {
+    // yyjson parses `-0` as YYJSON_SUBTYPE_SINT with i64 == 0, whereas `0` is
+    // YYJSON_SUBTYPE_UINT and `-0.0` is YYJSON_SUBTYPE_REAL. Preserve `-0.0`
+    // explicitly because `yyjson_get_num` casts signed 0 to `+0.0`.
+    if (yyjson_get_subtype(value) == YYJSON_SUBTYPE_SINT) {
+        const std::int64_t signed_value = yyjson_get_sint(value);
+        return signed_value == 0 ? -0.0 : static_cast<double>(signed_value);
+    }
+    return yyjson_get_num(value);
+}
+
+struct JsJsonYyjsonConverter {
+    static constexpr std::size_t max_depth = 512u;
+
+    [[nodiscard]] static JsonValue convert(yyjson_val* value, std::size_t depth) {
+        if (depth > max_depth)
+            throw NamedError("SyntaxError", "JSON parse error: maximum nesting depth exceeded.");
+        if (!value)
+            throw NamedError("SyntaxError", "JSON parse error: null value node.");
+        switch (yyjson_get_type(value)) {
+        case YYJSON_TYPE_NULL:
+            return JsonValue::null_value();
+        case YYJSON_TYPE_BOOL:
+            return JsonValue::from_boolean(yyjson_get_bool(value));
+        case YYJSON_TYPE_NUM:
+            return JsonValue::from_number(yyjson_number_to_double(value));
+        case YYJSON_TYPE_STR: {
+            const char* ptr = yyjson_get_str(value);
+            const std::size_t len = yyjson_get_len(value);
+            return JsonValue::from_string(std::string(ptr ? ptr : "", len));
+        }
+        case YYJSON_TYPE_ARR: {
+            JsonValue::Array elements;
+            const std::size_t count = yyjson_arr_size(value);
+            if (count > 0) {
+                elements.reserve(count);
+                std::size_t idx = 0;
+                std::size_t max = 0;
+                yyjson_val* elem = nullptr;
+                yyjson_arr_foreach(value, idx, max, elem) {
+                    elements.push_back(convert(elem, depth + 1));
+                }
+            }
+            return JsonValue::from_array(std::move(elements));
+        }
+        case YYJSON_TYPE_OBJ: {
+            JsonValue::Object entries;
+            const std::size_t count = yyjson_obj_size(value);
+            if (count > 0) {
+                entries.reserve(count);
+                constexpr std::size_t hash_threshold = 32u;
+                std::unordered_map<std::string_view, std::size_t> key_indices;
+                if (count > hash_threshold)
+                    key_indices.reserve(count);
+                std::size_t idx = 0;
+                std::size_t max = 0;
+                yyjson_val* key = nullptr;
+                yyjson_val* item = nullptr;
+                yyjson_obj_foreach(value, idx, max, key, item) {
+                    const char* key_ptr = yyjson_get_str(key);
+                    const std::size_t key_len = yyjson_get_len(key);
+                    const std::string_view key_sv(key_ptr ? key_ptr : "", key_len);
+                    JsonValue converted = convert(item, depth + 1);
+                    if (count > hash_threshold) {
+                        const auto [it, inserted] = key_indices.emplace(key_sv, entries.size());
+                        if (inserted)
+                            entries.emplace_back(std::string(key_sv), std::move(converted));
+                        else
+                            entries[it->second].second = std::move(converted);
+                    } else {
+                        bool replaced = false;
+                        for (JsonValue::Entry& entry : entries) {
+                            if (entry.first == key_sv) {
+                                entry.second = std::move(converted);
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced)
+                            entries.emplace_back(std::string(key_sv), std::move(converted));
+                    }
+                }
+            }
+            return JsonValue::from_object(std::move(entries));
+        }
+        default:
+            throw NamedError("SyntaxError", "Unsupported JSON value kind.");
+        }
+    }
+};
+
+} // namespace detail
+#elif BBLITE_HAS_NLOHMANN_JSON
 class JsonValueParser {
     struct Frame {
         bool object;
@@ -1908,12 +2012,27 @@ public:
 #endif
 
 /**
- * `JSON.parse(text)`. nlohmann owns the grammar; a malformed document throws
- * the browser's SyntaxError (named so, its message the parser's): a
- * surrounding `try`/`catch` in the source sees it exactly where it would there.
+ * `JSON.parse(text)`. Uses yyjson when available, else nlohmann::json SAX;
+ * a malformed document throws the browser's SyntaxError (named so, its
+ * message the parser's): a surrounding `try`/`catch` in the source sees it
+ * exactly where it would there.
  */
 [[nodiscard]] inline JsonValue json_parse(const std::string& text) {
-#if BBLITE_HAS_NLOHMANN_JSON
+#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+    if (text.empty())
+        throw NamedError("SyntaxError",
+                         "JSON parse error: unexpected end of input at position 0.");
+    yyjson_read_err err{};
+    std::unique_ptr<yyjson_doc, detail::YyjsonDocDeleter> doc(
+        yyjson_read_opts(const_cast<char*>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr,
+                         &err));
+    if (!doc) {
+        throw NamedError("SyntaxError", std::string("JSON parse error: ") +
+                                            (err.msg ? err.msg : "invalid JSON") +
+                                            " at position " + std::to_string(err.pos) + ".");
+    }
+    return detail::JsJsonYyjsonConverter::convert(yyjson_doc_get_root(doc.get()), 0);
+#elif BBLITE_HAS_NLOHMANN_JSON
     JsonValueParser parser;
     nlohmann::json::sax_parse(text, &parser);
     return parser.take_result();
