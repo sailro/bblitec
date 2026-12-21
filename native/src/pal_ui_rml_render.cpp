@@ -2,12 +2,16 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+#include <bblite/pal_native_workers.hpp>
+#endif
 #include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml_internal.hpp"
 #if BBLITE_UI_INLINE_SVG
 #include "pal_ui_svg_coverage.hpp"
 #endif
+#include <charconv>
 
 namespace bbl {
 namespace pal {
@@ -830,87 +834,41 @@ void UiRenderRecorder::ReleaseGeometry(Rml::CompiledGeometryHandle handle) {
     delete reinterpret_cast<Geometry*>(handle);
 }
 
-#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
-// Only the source coverage contributes to an alpha mask. Both decoders supply RGBA here.
-static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tint) {
-    for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
-        const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
-        for (std::size_t channel = 0; channel < 3; ++channel)
-            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel] * alpha / 255);
-        pixels[offset + 3] = static_cast<Rml::byte>(alpha);
-    }
-}
-#endif
-
-Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensions,
-                                                 const Rml::String& source) {
 #if BBLITE_WORKERS || BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
-    // Sampling prefixes decorate the texture key, including live canvas images.
+struct ParsedUiTextureKey {
+    bool transform_layer = false;
+    bool nearest_texture = false;
+    std::string_view key;
+    std::optional<std::array<int, 4>> mask_tint;
+    Rml::String resolved_source;
+    bool invalid_mask = false;
+};
+
+static ParsedUiTextureKey parse_ui_texture_key(std::string_view source) {
+    ParsedUiTextureKey out;
     std::string_view key = source;
     constexpr std::string_view layer_prefix = ui_layer_prefix;
-    const bool transform_layer = key.starts_with(layer_prefix);
-    if (transform_layer)
+    out.transform_layer = key.starts_with(layer_prefix);
+    if (out.transform_layer)
         key.remove_prefix(layer_prefix.size());
     constexpr std::string_view nearest_prefix = ui_nearest_prefix;
     const auto nearest_pos = key.find(nearest_prefix);
-    const bool nearest_texture = nearest_pos != std::string_view::npos;
-    if (nearest_texture)
+    out.nearest_texture = nearest_pos != std::string_view::npos;
+    if (out.nearest_texture)
         key.remove_prefix(nearest_pos + nearest_prefix.size());
-#endif
-#if BBLITE_WORKERS
-    if (key.starts_with(ui_canvas_prefix)) {
-        const auto suffix = key.substr(ui_canvas_prefix.size());
-        std::uint32_t index = 0;
-        const auto parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), index);
-        if (parsed.ec != std::errc{} || parsed.ptr != suffix.data() + suffix.size() ||
-            index == invalid_handle) {
-            throw std::runtime_error("Invalid native canvas texture identifier.");
-        }
-        auto texture = std::make_unique<Texture>();
-        texture->id = next_texture_id++;
-        texture->width = texture->height = 1;
-        texture->external_canvas = index;
-        texture->nearest = nearest_texture;
-        texture_dimensions = {1, 1};
-        return reinterpret_cast<Rml::TextureHandle>(texture.release());
-    }
-#endif
-#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
-    std::optional<std::array<int, 4>> mask_tint;
-    Rml::String resolved_source(key);
-#if BBLITE_HAS_IMAGE_DECODER
-    const auto raster_texture = [&](const std::vector<Rml::byte>& pixels) {
-        const auto handle = GenerateTexture(pixels, texture_dimensions);
-        if (handle) {
-            auto& texture = *reinterpret_cast<Texture*>(handle);
-            texture.nearest = nearest_texture;
-            texture.raster_image = true;
-            texture.transform_layer = transform_layer;
-        }
-        return handle;
-    };
-#endif
-#if BBLITE_HAS_BROWSER_FILE && BBLITE_HAS_IMAGE_DECODER
-    if (js::is_object_url(resolved_source)) {
-        const auto it = blob_images.find(resolved_source);
-        if (it == blob_images.end())
-            return {};
-        const auto bitmap = it->second.lock();
-        if (!bitmap)
-            return {};
-        texture_dimensions = {bitmap->width, bitmap->height};
-        return raster_texture(bitmap->pixels);
-    }
-#endif
+    out.key = key;
+    out.resolved_source = Rml::String(key);
     constexpr std::string_view mask_prefix = "bbl-mask://";
-    if (const std::size_t mask_pos = resolved_source.find(mask_prefix);
+    if (const std::size_t mask_pos = out.resolved_source.find(mask_prefix);
         mask_pos != Rml::String::npos) {
-        resolved_source = resolved_source.substr(mask_pos);
-        const std::size_t slash = resolved_source.find('/', mask_prefix.size());
-        if (slash == Rml::String::npos)
-            return {};
+        out.resolved_source = out.resolved_source.substr(mask_pos);
+        const std::size_t slash = out.resolved_source.find('/', mask_prefix.size());
+        if (slash == Rml::String::npos) {
+            out.invalid_mask = true;
+            return out;
+        }
         const std::string rgba_text =
-            resolved_source.substr(mask_prefix.size(), slash - mask_prefix.size());
+            out.resolved_source.substr(mask_prefix.size(), slash - mask_prefix.size());
         std::array<int, 4> parsed{255, 255, 255, 255};
         std::size_t pos = 0;
         for (int channel = 0; channel < 4; ++channel) {
@@ -928,11 +886,28 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
                 break;
             pos = comma + 1;
         }
-        mask_tint = parsed;
-        resolved_source = resolved_source.substr(slash + 1);
+        out.mask_tint = parsed;
+        out.resolved_source = out.resolved_source.substr(slash + 1);
     }
-    std::vector<Rml::byte> encoded;
-    Rml::String extension;
+    return out;
+}
+#endif
+
+#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+// Only the source coverage contributes to an alpha mask. Both decoders supply RGBA here.
+static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tint) {
+    for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
+        const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
+        for (std::size_t channel = 0; channel < 3; ++channel)
+            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel] * alpha / 255);
+        pixels[offset + 3] = static_cast<Rml::byte>(alpha);
+    }
+}
+
+static bool read_ui_texture_encoded(const Rml::String& resolved_source, const Rml::String& source,
+                                    std::vector<Rml::byte>& encoded, Rml::String& extension) {
+    encoded.clear();
+    extension.clear();
     const std::string_view source_view(resolved_source);
     std::size_t data_pos = std::string_view::npos;
     if (ascii_istarts_with(source_view, "data:")) {
@@ -949,11 +924,11 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     if (data_pos != std::string_view::npos) {
         const std::size_t comma = source_view.find(',', data_pos + 5);
         if (comma == std::string_view::npos)
-            return {};
+            return false;
         const std::string meta =
             js::string_lower(std::string(source_view.substr(data_pos + 5, comma - (data_pos + 5))));
         if (!meta.ends_with(";base64"))
-            return {};
+            return false;
         const std::string_view mime(meta.data(), meta.size() - 7);
         if (mime == "image/png")
             extension = "png";
@@ -966,97 +941,359 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
         else if (mime == "image/svg+xml")
             extension = "svg";
         else
-            return {};
+            return false;
         try {
             encoded = js::base64_to_bytes(source_view.substr(comma + 1));
         } catch (const js::NamedError&) {
-            return {};
+            return false;
         }
-        if (encoded.empty())
-            return {};
-    } else {
-        Rml::FileInterface* files = Rml::GetFileInterface();
-        const std::string path = packaged_url_path(resolved_source);
-        Rml::FileHandle file{};
-        if (auto packaged = pal::resolve_ui_packaged_path(resolved_source, path)) {
-            file = files->Open(*packaged);
+        return !encoded.empty();
+    }
+    Rml::FileInterface* files = Rml::GetFileInterface();
+    const std::string path = packaged_url_path(resolved_source);
+    Rml::FileHandle file{};
+    if (auto packaged = pal::resolve_ui_packaged_path(resolved_source, path)) {
+        file = files->Open(*packaged);
+    }
+    if (!file) {
+        file = files->Open(path);
+    }
+    if (!file && !path.empty() && path.front() != '/' && path.front() != '\\' &&
+        path.find("..") == Rml::String::npos && path.find(":") == Rml::String::npos) {
+        file = files->Open(asset_path(path));
+    }
+    if (!file) {
+        if (::bbl::pal::runtime_trace_enabled()) {
+            std::cerr << "[ui-tex-miss] source=" << source << " resolved=" << resolved_source
+                      << " path=" << path << "\n";
         }
-        if (!file) {
-            file = files->Open(path);
-        }
-        if (!file && !path.empty() && path.front() != '/' && path.front() != '\\' &&
-            path.find("..") == Rml::String::npos && path.find(":") == Rml::String::npos) {
-            file = files->Open(asset_path(path));
-        }
-        if (!file) {
-            if (::bbl::pal::runtime_trace_enabled()) {
-                std::cerr << "[ui-tex-miss] source=" << source << " resolved=" << resolved_source
-                          << " path=" << path << "\n";
-            }
-            return {};
-        }
-        files->Seek(file, 0, SEEK_END);
-        const std::size_t size = files->Tell(file);
-        files->Seek(file, 0, SEEK_SET);
-        encoded.resize(size);
-        files->Read(encoded.data(), size, file);
-        files->Close(file);
+        return false;
+    }
+    files->Seek(file, 0, SEEK_END);
+    const std::size_t size = files->Tell(file);
+    files->Seek(file, 0, SEEK_SET);
+    encoded.resize(size);
+    files->Read(encoded.data(), size, file);
+    files->Close(file);
 
-        const std::size_t extension_offset = resolved_source.rfind('.');
-        extension = extension_offset == Rml::String::npos
-                        ? Rml::String{}
-                        : resolved_source.substr(extension_offset + 1);
-    }
-#if BBLITE_UI_INLINE_SVG
-    if (js::string_lower(extension) == "svg") {
-        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded, mask_tint);
-        if (handle && nearest_texture)
-            reinterpret_cast<Texture*>(handle)->nearest = true;
-        return handle;
-    }
+    const std::size_t extension_offset = resolved_source.rfind('.');
+    extension = extension_offset == Rml::String::npos
+                    ? Rml::String{}
+                    : resolved_source.substr(extension_offset + 1);
+    return true;
+}
 #endif
+
 #if BBLITE_HAS_IMAGE_DECODER
-    SDL_Surface* surface = nullptr;
-    {
-        std::lock_guard lock(image_decoder_mutex());
-        surface =
-            IMG_LoadTyped_IO(SDL_IOFromConstMem(encoded.data(), static_cast<int>(encoded.size())),
-                             true, extension.c_str());
+static bool decode_ui_raster_pixels(std::span<const Rml::byte> encoded,
+                                    const Rml::String& extension,
+                                    const std::optional<std::array<int, 4>>& mask_tint,
+                                    Rml::Vector2i& dimensions, std::vector<std::uint8_t>& pixels) {
+    pixels.clear();
+    bool decoded_ok = false;
+    try {
+        DecodedImage decoded = decode_image(encoded);
+        if (decoded.width > 0 && decoded.height > 0 && !decoded.rgba.empty()) {
+            dimensions = {decoded.width, decoded.height};
+            pixels = std::move(decoded.rgba);
+            decoded_ok = true;
+        }
+    } catch (const std::exception&) {
+        decoded_ok = false;
     }
-    if (!surface) {
-        return {};
-    }
-    if (surface->format != SDL_PIXELFORMAT_RGBA32) {
-        SDL_Surface* converted = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
-        SDL_DestroySurface(surface);
-        surface = converted;
+    if (!decoded_ok) {
+        SDL_Surface* surface = nullptr;
+        {
+            std::lock_guard lock(image_decoder_mutex());
+            surface = IMG_LoadTyped_IO(
+                SDL_IOFromConstMem(encoded.data(), static_cast<int>(encoded.size())), true,
+                extension.c_str());
+        }
         if (!surface)
-            return {};
+            return false;
+        if (surface->format != SDL_PIXELFORMAT_RGBA32) {
+            SDL_Surface* converted = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
+            SDL_DestroySurface(surface);
+            surface = converted;
+            if (!surface)
+                return false;
+        }
+        dimensions = {surface->w, surface->h};
+        pixels.resize(static_cast<std::size_t>(surface->w) * surface->h * 4);
+        const auto* source_pixels = static_cast<const Rml::byte*>(surface->pixels);
+        for (int y = 0; y < surface->h; ++y) {
+            std::memcpy(pixels.data() + static_cast<std::size_t>(y) * surface->w * 4,
+                        source_pixels + static_cast<std::size_t>(y) * surface->pitch,
+                        static_cast<std::size_t>(surface->w) * 4);
+        }
+        SDL_DestroySurface(surface);
     }
 
-    texture_dimensions = {surface->w, surface->h};
-    std::vector<Rml::byte> pixels(static_cast<std::size_t>(surface->w) * surface->h * 4);
-    const auto* source_pixels = static_cast<const Rml::byte*>(surface->pixels);
-    for (int y = 0; y < surface->h; ++y) {
-        std::memcpy(pixels.data() + static_cast<std::size_t>(y) * surface->w * 4,
-                    source_pixels + static_cast<std::size_t>(y) * surface->pitch,
-                    static_cast<std::size_t>(surface->w) * 4);
-    }
-    SDL_DestroySurface(surface);
-
-    // SDL_image returns straight alpha. RmlUi vertices and every backend
+    // Decoded raster pixels carry straight alpha. RmlUi vertices and every backend
     // consumer use premultiplied-alpha composition.
     if (mask_tint) {
         tint_mask(pixels, *mask_tint);
     } else {
-        for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
+        for (std::size_t offset = 0; offset + 3 < pixels.size(); offset += 4) {
             const int alpha = pixels[offset + 3];
+            if (alpha == 255)
+                continue;
+            if (alpha == 0) {
+                pixels[offset] = 0;
+                pixels[offset + 1] = 0;
+                pixels[offset + 2] = 0;
+                continue;
+            }
             pixels[offset] = static_cast<Rml::byte>(pixels[offset] * alpha / 255);
             pixels[offset + 1] = static_cast<Rml::byte>(pixels[offset + 1] * alpha / 255);
             pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
         }
     }
-    return raster_texture(pixels);
+    return true;
+}
+#endif
+
+void UiRenderRecorder::predecode_textures(std::span<const Rml::String> sources,
+                                          UiSystemInterface& system_interface) {
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+    if (sources.size() < 2 || detail::on_native_worker)
+        return;
+    if (!predecoded_textures.empty()) {
+        std::erase_if(predecoded_textures,
+                      [this](const auto& entry) { return has_live_texture(entry.first); });
+        std::size_t predecoded_bytes = 0;
+        for (const auto& entry : predecoded_textures) {
+            if (entry.second.rgba)
+                predecoded_bytes += entry.second.rgba->size();
+        }
+        constexpr std::size_t max_predecoded_bytes = 64u * 1024u * 1024u;
+        if (predecoded_bytes > max_predecoded_bytes)
+            predecoded_textures.clear();
+    }
+    struct Candidate {
+        Rml::String translated;
+        ParsedUiTextureKey parsed;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(sources.size());
+    std::unordered_set<std::string> seen;
+    seen.reserve(sources.size());
+    for (const Rml::String& raw_source : sources) {
+        if (raw_source.empty())
+            continue;
+        Rml::String translated;
+        system_interface.JoinPath(translated, "", raw_source);
+        if (translated.empty() || has_live_texture(translated) ||
+            predecoded_textures.contains(translated) || !seen.insert(translated).second)
+            continue;
+        ParsedUiTextureKey parsed = parse_ui_texture_key(translated);
+        if (parsed.invalid_mask || parsed.key.starts_with(ui_canvas_prefix))
+            continue;
+#if BBLITE_HAS_BROWSER_FILE
+        if (js::is_object_url(parsed.resolved_source))
+            continue;
+#endif
+        candidates.push_back({std::move(translated), std::move(parsed)});
+    }
+    if (candidates.size() < 2)
+        return;
+
+    struct DecodeJob {
+        Rml::String translated;
+        std::vector<Rml::byte> encoded;
+        Rml::String extension;
+        std::optional<std::array<int, 4>> mask_tint;
+        bool nearest = false;
+        bool transform_layer = false;
+        Rml::Vector2i dimensions{};
+        std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+        bool ok = false;
+    };
+    std::vector<DecodeJob> jobs;
+    jobs.reserve(candidates.size());
+    for (Candidate& candidate : candidates) {
+        std::vector<Rml::byte> encoded;
+        Rml::String extension;
+        if (!read_ui_texture_encoded(candidate.parsed.resolved_source, candidate.translated,
+                                     encoded, extension))
+            continue;
+        if (js::string_lower(extension) == "svg")
+            continue;
+        DecodeJob job;
+        job.translated = std::move(candidate.translated);
+        job.encoded = std::move(encoded);
+        job.extension = std::move(extension);
+        job.mask_tint = candidate.parsed.mask_tint;
+        job.nearest = candidate.parsed.nearest_texture;
+        job.transform_layer = candidate.parsed.transform_layer;
+        jobs.push_back(std::move(job));
+    }
+    if (jobs.size() < 2)
+        return;
+
+    const std::size_t worker_count =
+        std::min(jobs.size(), NativeWorkers::instance().capacity());
+    if (worker_count <= 1u) {
+        for (DecodeJob& job : jobs) {
+            std::vector<std::uint8_t> pixels;
+            if (decode_ui_raster_pixels(job.encoded, job.extension, job.mask_tint, job.dimensions,
+                                        pixels)) {
+                job.rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+                job.ok = true;
+            }
+        }
+    } else {
+        struct SharedBatch {
+            std::vector<DecodeJob> jobs;
+            std::atomic<std::size_t> next{0};
+        };
+        auto batch = std::make_shared<SharedBatch>();
+        batch->jobs = std::move(jobs);
+        std::vector<NativeWork<void>> pending;
+        pending.reserve(worker_count);
+        for (std::size_t worker = 0; worker < worker_count; ++worker) {
+            pending.push_back(start_native_work([batch] {
+                for (;;) {
+                    const std::size_t index =
+                        batch->next.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= batch->jobs.size())
+                        break;
+                    DecodeJob& job = batch->jobs[index];
+                    std::vector<std::uint8_t> pixels;
+                    if (decode_ui_raster_pixels(job.encoded, job.extension, job.mask_tint,
+                                                job.dimensions, pixels)) {
+                        job.rgba =
+                            std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+                        job.ok = true;
+                    }
+                }
+            }));
+        }
+        std::exception_ptr first_error;
+        for (NativeWork<void>& work : pending) {
+            try {
+                work.get();
+            } catch (...) {
+                if (!first_error)
+                    first_error = std::current_exception();
+            }
+        }
+        if (first_error)
+            std::rethrow_exception(first_error);
+        jobs = std::move(batch->jobs);
+    }
+
+    for (DecodeJob& job : jobs) {
+        if (!job.ok || !job.rgba)
+            continue;
+        predecoded_textures.insert_or_assign(
+            std::move(job.translated),
+            PredecodedTexture{job.dimensions, std::move(job.rgba), job.nearest, true,
+                              job.transform_layer});
+    }
+#else
+    static_cast<void>(sources);
+    static_cast<void>(system_interface);
+#endif
+}
+
+Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensions,
+                                                 const Rml::String& source) {
+    const auto track_live = [&](Rml::TextureHandle handle) {
+        if (handle) {
+            auto& texture = *reinterpret_cast<Texture*>(handle);
+            texture.source_key = source;
+            ++live_texture_sources[source];
+        }
+        return handle;
+    };
+    if (const auto hit = predecoded_textures.find(source); hit != predecoded_textures.end()) {
+        const UiCpuProfile::Timer timer(cpu, cpu.sample.texture_ms);
+        PredecodedTexture predecoded = std::move(hit->second);
+        predecoded_textures.erase(hit);
+        texture_dimensions = predecoded.dimensions;
+        const auto handle = make_texture_handle(std::move(predecoded.rgba), texture_dimensions);
+        if (handle) {
+            auto& texture = *reinterpret_cast<Texture*>(handle);
+            texture.nearest = predecoded.nearest;
+            texture.raster_image = predecoded.raster_image;
+            texture.transform_layer = predecoded.transform_layer;
+        }
+        return track_live(handle);
+    }
+#if BBLITE_WORKERS || BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+    // Sampling prefixes decorate the texture key, including live canvas images.
+    const ParsedUiTextureKey parsed_key = parse_ui_texture_key(source);
+#endif
+#if BBLITE_WORKERS
+    if (parsed_key.key.starts_with(ui_canvas_prefix)) {
+        const auto suffix = parsed_key.key.substr(ui_canvas_prefix.size());
+        std::uint32_t index = 0;
+        const auto parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), index);
+        if (parsed.ec != std::errc{} || parsed.ptr != suffix.data() + suffix.size() ||
+            index == invalid_handle) {
+            throw std::runtime_error("Invalid native canvas texture identifier.");
+        }
+        auto texture = std::make_unique<Texture>();
+        texture->id = next_texture_id++;
+        texture->width = texture->height = 1;
+        texture->external_canvas = index;
+        texture->nearest = parsed_key.nearest_texture;
+        texture_dimensions = {1, 1};
+        return track_live(reinterpret_cast<Rml::TextureHandle>(texture.release()));
+    }
+#endif
+#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+    if (parsed_key.invalid_mask)
+        return {};
+    const auto& mask_tint = parsed_key.mask_tint;
+    const Rml::String& resolved_source = parsed_key.resolved_source;
+#if BBLITE_HAS_IMAGE_DECODER
+    const auto raster_texture_owned = [&](std::vector<std::uint8_t>&& pixels) {
+        if (texture_dimensions.x <= 0 || texture_dimensions.y <= 0 || pixels.empty())
+            return Rml::TextureHandle{};
+        const UiCpuProfile::Timer timer(cpu, cpu.sample.texture_ms);
+        auto rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+        const auto handle = make_texture_handle(std::move(rgba), texture_dimensions);
+        if (handle) {
+            auto& texture = *reinterpret_cast<Texture*>(handle);
+            texture.nearest = parsed_key.nearest_texture;
+            texture.raster_image = true;
+            texture.transform_layer = parsed_key.transform_layer;
+        }
+        return track_live(handle);
+    };
+#endif
+#if BBLITE_HAS_BROWSER_FILE && BBLITE_HAS_IMAGE_DECODER
+    if (js::is_object_url(resolved_source)) {
+        const auto it = blob_images.find(resolved_source);
+        if (it == blob_images.end())
+            return {};
+        const auto bitmap = it->second.lock();
+        if (!bitmap)
+            return {};
+        texture_dimensions = {bitmap->width, bitmap->height};
+        std::vector<std::uint8_t> copy(bitmap->pixels.begin(), bitmap->pixels.end());
+        return raster_texture_owned(std::move(copy));
+    }
+#endif
+    std::vector<Rml::byte> encoded;
+    Rml::String extension;
+    if (!read_ui_texture_encoded(resolved_source, source, encoded, extension))
+        return {};
+#if BBLITE_UI_INLINE_SVG
+    if (js::string_lower(extension) == "svg") {
+        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded, mask_tint);
+        if (handle && parsed_key.nearest_texture)
+            reinterpret_cast<Texture*>(handle)->nearest = true;
+        return track_live(handle);
+    }
+#endif
+#if BBLITE_HAS_IMAGE_DECODER
+    std::vector<std::uint8_t> pixels;
+    if (!decode_ui_raster_pixels(encoded, extension, mask_tint, texture_dimensions, pixels))
+        return {};
+    return raster_texture_owned(std::move(pixels));
 #else
     throw std::runtime_error("This scene was built without raster image decoding: " + source);
 #endif
@@ -1535,7 +1772,17 @@ void UiRenderRecorder::ReleaseTexture(Rml::TextureHandle handle) {
     const UiCpuProfile::Timer timer(cpu, cpu.sample.release_texture_ms);
     if (cpu.enabled)
         ++cpu.sample.released_textures;
-    delete reinterpret_cast<Texture*>(handle);
+    auto* texture = reinterpret_cast<Texture*>(handle);
+    if (texture && !texture->source_key.empty()) {
+        if (const auto it = live_texture_sources.find(texture->source_key);
+            it != live_texture_sources.end()) {
+            if (it->second <= 1)
+                live_texture_sources.erase(it);
+            else
+                --it->second;
+        }
+    }
+    delete texture;
 }
 
 Rml::CompiledShaderHandle UiRenderRecorder::CompileShader(const Rml::String& name,
@@ -1849,7 +2096,13 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
         runtime.render_interface.paint_letterbox(runtime.canvas_background());
     runtime.render_interface.occlude_until_painted(runtime.engine_canvas_occluders(width, height));
     runtime.canvas_render_ms = 0;
-    runtime.context->Render();
+    {
+        struct ClearPredecodedAfterRender {
+            UiRenderRecorder& recorder;
+            ~ClearPredecodedAfterRender() { recorder.clear_predecoded_textures(); }
+        } clear_predecoded{runtime.render_interface};
+        runtime.context->Render();
+    }
     const double canvases_finished = started + runtime.canvas_render_ms;
     const double render_finished = cpu.now();
     if (const char* trace_mode = std::getenv("BBLITE_UI_STYLE_TRACE");

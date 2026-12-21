@@ -152,6 +152,8 @@ static void shutdown_rml(UiRmlRuntime& runtime) {
     runtime.cached_base_style_sheet.reset();
     runtime.cached_ua_sheet.reset();
     runtime.cached_style_chunks.clear();
+    runtime.cached_style_elements.clear();
+    runtime.render_interface.clear_predecoded_textures();
     Rml::Shutdown();
     runtime.initialized = false;
 }
@@ -350,6 +352,9 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         update_density_ratio();
         update_safe_area();
         context->SetDocumentsBaseTag("html");
+        background_styles.set_predecode_hook([this](std::span<const Rml::String> sources) {
+            render_interface.predecode_textures(sources, system_interface);
+        });
         document = context->CreateDocument();
         if (!document) {
             throw std::runtime_error("RmlUi document creation failed.");
@@ -359,7 +364,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             Rml::Factory::InstanceElement(document, "*", "head", Rml::XMLAttributes{}));
         document_body = document->AppendChild(
             Rml::Factory::InstanceElement(document, "*", "body", Rml::XMLAttributes{}));
-        context->Update();
+        context->UpdateStyles(false, false);
         root_font_size = document->GetComputedValues().font_size() /
                          Rml::ElementUtilities::GetDensityIndependentPixelRatio(document);
         sync_style_sheet();
@@ -371,31 +376,41 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         std::iota(connected_indices.begin(), connected_indices.end(), std::uint32_t{0});
         in_connected_list.assign(engine.ui_elements.size(), 1);
         connected_indices_dirty = false;
-        sync_tree();
-        context->Update();
-        sync_root_font_math();
-        if (sync_container_queries()) {
-            sync_tree();
-            context->Update();
-        }
-        if (sync_generated_content()) {
-            context->Update();
-            if (sync_generated_content())
+        const auto settle_initial_decorations = [&](bool sync_hover) {
+            context->UpdateStyles(false, false);
+            sync_root_font_math();
+            if (sync_generated_content()) {
+                context->UpdateStyles(false, false);
+                if (sync_generated_content())
+                    context->UpdateStyles(false, false);
+            }
+            bool decorations_changed = false;
+            if (sync_text_wrappers())
+                decorations_changed = true;
+            if (sync_control_states())
+                decorations_changed = true;
+            if (background_styles.sync(*document))
+                decorations_changed = true;
+            if (refresh_gradient_text())
+                decorations_changed = true;
+            if (sync_hover)
+                static_cast<void>(sync_hover_states());
+            if (sync_svg_computed_styles())
+                decorations_changed = true;
+            if (decorations_changed)
                 context->Update();
+            else
+                context->UpdateLayoutOnly(true);
+        };
+        sync_tree();
+        settle_initial_decorations(true);
+        if (sync_container_queries()) {
+            private_style_rules_dirty = true;
+            sync_tree();
+            settle_initial_decorations(false);
         }
-        bool post_decorations_changed = false;
-        if (sync_text_wrappers())
-            post_decorations_changed = true;
-        if (sync_control_states())
-            post_decorations_changed = true;
-        if (background_styles.sync(*document))
-            post_decorations_changed = true;
-        if (refresh_gradient_text())
-            post_decorations_changed = true;
-        static_cast<void>(sync_hover_states());
-        if (sync_svg_computed_styles())
-            post_decorations_changed = true;
-        if (post_decorations_changed)
+        if ((sheet_has_scrollbar_style || inline_has_scrollbar_style || has_styled_scrollbars) &&
+            sync_control_states(nullptr, nullptr, false))
             context->Update();
         if (update_gradient_text())
             context->Update();
@@ -788,12 +803,11 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                runtime.document->HasInlineSizeContainers();
     };
     const bool allow_continuous = !targeted_metric;
-    const bool defer_targeted_layout =
-        targeted_metric && !text_selection_pending && !focus_pending;
-    if (defer_targeted_layout) {
-        runtime.context->UpdateStyles(false, false);
+    const bool defer_initial_layout = !text_selection_pending && !focus_pending;
+    if (defer_initial_layout) {
+        runtime.context->UpdateStyles(!targeted_metric, allow_continuous);
         if (runtime.restore_stopped_animation_declarations())
-            runtime.context->UpdateStyles(false, false);
+            runtime.context->UpdateStyles(false, allow_continuous);
     } else {
         runtime.context->Update(!targeted_metric, allow_continuous);
         if (runtime.restore_stopped_animation_declarations())
@@ -805,7 +819,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     double decor_mark = cpu.now();
     // Keep pre-layout style/focus/generated-content fixes on UpdateStyles and
     // settle layout once below (or before container-query checks on full passes).
-    const bool single_pass_layout = defer_targeted_layout;
+    const bool single_pass_layout = defer_initial_layout;
     bool pre_layout_styles_dirty = false;
     const auto update_pre_layout = [&]() {
         runtime.context->UpdateStyles(false, false);
@@ -825,7 +839,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     // elements outside the dirty set cannot change hover/active/disabled/checked
     // when focus and form controls are untouched.
     const bool hover_unchanged_probe = !tree_changed && !media_changed && !viewport_changed &&
-                                       defer_targeted_layout && !focus_changed &&
+                                       targeted_metric && defer_initial_layout && !focus_changed &&
                                        !focus_within_changed &&
                                        !runtime.input_pseudo_states_dirty;
     const bool localize_hover = targeted_metric && !style_sheet_changed && !focus_changed &&
@@ -1074,36 +1088,41 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     }
     if (cpu.enabled && background_changed)
         ++cpu.sample.bg_changed_n;
+    const bool background_layout_changed =
+        background_changed && runtime.background_styles.last_sync_changed_layout();
     cpu.split(cpu.sample.decor_bg, decor_mark);
     const bool check_containers =
         sheet_has_container_queries &&
         (had_inline_size_containers || document_has_active_containers());
     const bool deferred_layout = single_pass_layout || pre_layout_styles_dirty;
-    if (post_decorations_changed || background_changed) {
+    if (post_decorations_changed || background_layout_changed ||
+        (background_changed && deferred_layout)) {
         if (cpu.enabled)
             ++cpu.sample.full_update_n;
         runtime.context->Update(false, allow_continuous);
+    } else if (background_changed) {
+        runtime.context->UpdateStyles(false, false);
     } else if (deferred_layout) {
         if (cpu.enabled)
             ++cpu.sample.layout_only_n;
         runtime.context->UpdateLayoutOnly(check_containers);
     }
     bool deferred_containers_changed = false;
-    if ((deferred_layout || post_decorations_changed || background_changed) && check_containers &&
-        runtime.sync_container_queries()) {
+    if ((deferred_layout || post_decorations_changed || background_layout_changed) &&
+        check_containers && runtime.sync_container_queries()) {
         deferred_containers_changed = true;
         containers_changed = true;
         if (cpu.enabled)
             ++cpu.sample.reproject;
         runtime.private_style_rules_dirty = true;
         runtime.sync_tree();
-        runtime.context->Update(false, allow_continuous);
+        runtime.context->UpdateStyles(false, false);
         root_font_changed = runtime.sync_root_font_math() || root_font_changed;
         runtime.invalidate_gradient_text();
         if (runtime.sync_generated_content(nullptr, nullptr)) {
-            runtime.context->Update(false, allow_continuous);
+            runtime.context->UpdateStyles(false, false);
             if (runtime.sync_generated_content(nullptr, nullptr))
-                runtime.context->Update(false, allow_continuous);
+                runtime.context->UpdateStyles(false, false);
         }
         bool post_cq_changed = runtime.sync_text_wrappers(nullptr, nullptr);
         if (runtime.sync_control_states(nullptr, nullptr, !targeted_metric))
@@ -1144,17 +1163,23 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         }
         if (post_cq_changed)
             runtime.context->Update(false, allow_continuous);
+        else
+            runtime.context->UpdateLayoutOnly(true);
     }
     cpu.split(cpu.sample.decor_layout, decor_mark);
     const bool need_post_layout_scrollbars =
-        !targeted_metric || runtime.sheet_has_scrollbar_style ||
-        runtime.inline_has_scrollbar_style || runtime.has_styled_scrollbars;
-    if (deferred_layout && !deferred_containers_changed && need_post_layout_scrollbars &&
-        (ui_dirty || pre_layout_styles_dirty) && !skip_subtree_decorations) {
-        ensure_disjoint_rml_targets();
+        runtime.sheet_has_scrollbar_style || runtime.inline_has_scrollbar_style ||
+        runtime.has_styled_scrollbars;
+    if ((deferred_layout || deferred_containers_changed) && need_post_layout_scrollbars &&
+        (ui_dirty || pre_layout_styles_dirty || deferred_containers_changed) &&
+        (!skip_subtree_decorations || deferred_containers_changed)) {
+        const bool full_scrollbars = deferred_containers_changed;
+        if (!full_scrollbars)
+            ensure_disjoint_rml_targets();
         // Scrollbar pseudo-classes depend on layout-generated scrollbars.
-        if (runtime.sync_control_states(dirty_handles ? &dirty_rml_roots : nullptr,
-                                        dirty_self_handles ? &dirty_rml_self : nullptr, false)) {
+        if (runtime.sync_control_states(
+                !full_scrollbars && dirty_handles ? &dirty_rml_roots : nullptr,
+                !full_scrollbars && dirty_self_handles ? &dirty_rml_self : nullptr, false)) {
             if (cpu.enabled)
                 ++cpu.sample.post_ctrl_update_n;
             runtime.context->Update(false, allow_continuous);
@@ -1323,46 +1348,58 @@ bool UiRmlRuntime::flush_deferred_outlines(bool styles_changed) {
 
 bool UiRmlRuntime::flush_deferred_paint() {
     ensure_connected_indices_clean();
-    bool changed = false;
+    bool layout_changed = false;
+    bool style_changed = false;
     if (deferred_paint_control_scheme.active && flush_deferred_control_scheme())
-        changed = true;
+        layout_changed = true;
     if (deferred_paint_svg) {
         deferred_paint_svg = false;
         if (sync_svg_computed_styles())
-            changed = true;
+            layout_changed = true;
     }
     if (deferred_paint_gradient_refresh) {
         deferred_paint_gradient_refresh = false;
         if (refresh_gradient_text())
-            changed = true;
+            layout_changed = true;
     }
     if (deferred_paint_backgrounds.active) {
-        if (flush_deferred_backgrounds())
-            changed = true;
+        if (flush_deferred_backgrounds()) {
+            if (background_styles.last_sync_changed_layout())
+                layout_changed = true;
+            else
+                style_changed = true;
+        }
     } else if (background_styles.has_deferred_decorators()) {
-        if (background_styles.flush_deferred_decorators())
-            changed = true;
+        if (background_styles.flush_deferred_decorators()) {
+            if (background_styles.last_sync_changed_layout())
+                layout_changed = true;
+            else
+                style_changed = true;
+        }
     }
     if (deferred_paint_outlines.active) {
         const bool styles_changed = std::exchange(deferred_paint_outlines_styles_changed, false);
         if (flush_deferred_outlines(styles_changed))
-            changed = true;
+            layout_changed = true;
     }
     if (deferred_paint_transform_origins) {
         deferred_paint_transform_origins = false;
         if (sync_transform_origins())
-            changed = true;
+            style_changed = true;
     }
-    if (changed)
+    if (layout_changed)
         context->Update(false);
+    else if (style_changed)
+        context->UpdateStyles(false, false);
+    bool gradient_changed = false;
     if (deferred_paint_gradient_update) {
         deferred_paint_gradient_update = false;
         if (update_gradient_text()) {
-            changed = true;
+            gradient_changed = true;
             context->Update(false);
         }
     }
-    return changed;
+    return layout_changed || style_changed || gradient_changed;
 }
 
 const std::vector<std::uint32_t>& ui_rml_connected_indices(UiRmlRuntime& runtime) {

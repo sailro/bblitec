@@ -217,7 +217,10 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
     if (!dirty_roots && !dirty_self)
         has_generated_content = false;
     std::vector<std::size_t> candidates;
-    const auto process_origin = [&](Rml::Element* origin) {
+    const auto process_origin = [&](std::uint32_t index) {
+        if (index >= projected_elements.size() || index >= engine.ui_elements.size())
+            return;
+        Rml::Element* origin = projected_elements[index].element;
         if (!origin || origin->GetTagName() == "#text")
             return;
         const auto& tag = origin->GetTagName();
@@ -225,10 +228,16 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
         const bool replaced = tag == "img" || tag == "input" || tag == "textarea" ||
                               tag == "canvas" || tag == "video" || tag == "iframe" ||
                               tag == "embed" || tag == "object";
-        if (!replaced && !cached_generated_rules.empty())
-            generated_rule_index.collect(*origin, candidates);
-        else
+        if (!replaced && !cached_generated_rules.empty()) {
+            const UiElementRecord& record = engine.ui_elements[index];
+            if (record.markup_owner.value == invalid_handle &&
+                record.markup_node_id == invalid_handle)
+                generated_rule_index.collect(record, candidates);
+            else
+                generated_rule_index.collect(*origin, candidates);
+        } else {
             candidates.clear();
+        }
         for (const auto part : {UiGeneratedPart::Before, UiGeneratedPart::After}) {
             const auto pseudo = part == UiGeneratedPart::Before
                                     ? Rml::Element::PseudoElement::Before
@@ -239,8 +248,12 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
             for (const std::size_t idx : candidates) {
                 const CachedGeneratedRule& rule = cached_generated_rules[idx];
                 if (rule.generated != part ||
-                    !style_media_matches(rule.orientation, rule.viewport, rule.media) ||
-                    !style_selectors.matches(origin, rule.rule_order))
+                    !style_media_matches(rule.orientation, rule.viewport, rule.media))
+                    continue;
+                const bool matched = rule.simple_match.active
+                                         ? rule.simple_match.matches(*origin)
+                                         : style_selectors.matches(origin, rule.rule_order);
+                if (!matched)
                     continue;
                 if (rule.content && (!selected || rule.specificity >= specificity)) {
                     selected = &rule;
@@ -250,8 +263,8 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
                     absolute_inline = true;
             }
             Rml::Element* box = nullptr;
-            for (int index = 0; index < origin->GetNumChildren(); ++index) {
-                auto* child = origin->GetChild(index);
+            for (int child_index = 0; child_index < origin->GetNumChildren(); ++child_index) {
+                auto* child = origin->GetChild(child_index);
                 if (child->GetPseudoElement() == pseudo) {
                     box = child;
                     break;
@@ -317,7 +330,7 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
         const auto visit = [&](const auto& self, std::uint32_t index) -> void {
             if (index >= projected_elements.size() || index >= engine.ui_elements.size())
                 return;
-            process_origin(projected_elements[index].element);
+            process_origin(index);
             for (const UiElementHandle child : engine.ui_elements[index].children)
                 self(self, child.value);
             for (const UiElementHandle child : engine.ui_elements[index].markup_children)
@@ -328,14 +341,15 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
                 visit(visit, root.value);
         }
         if (dirty_self) {
-            for (const UiElementHandle handle : *dirty_self) {
-                if (handle.value < projected_elements.size())
-                    process_origin(projected_elements[handle.value].element);
-            }
+            for (const UiElementHandle handle : *dirty_self)
+                process_origin(handle.value);
         }
     } else {
-        for (const auto& projected : projected_elements) {
-            process_origin(projected.element);
+        for (const std::uint32_t index : connected_indices) {
+            if (connected_indices_dirty &&
+                (index >= reachable_scratch.size() || !reachable_scratch[index]))
+                continue;
+            process_origin(index);
         }
     }
     return changed;
@@ -1185,6 +1199,30 @@ void mark_preceding_has_siblings_of(const Engine& engine, const InvSet& has_subj
         }
     }
 }
+
+struct ChildHandleLookup {
+    const std::vector<UiElementHandle>& list;
+    std::unordered_set<std::uint64_t> set;
+
+    ChildHandleLookup(const std::vector<UiElementHandle>& items, std::size_t queries)
+        : list(items) {
+        if (items.size() * queries > 64) {
+            set.reserve(items.size());
+            for (const UiElementHandle h : items)
+                set.insert(pack(h));
+        }
+    }
+
+    static std::uint64_t pack(UiElementHandle h) noexcept {
+        return (static_cast<std::uint64_t>(h.generation) << 32u) | h.value;
+    }
+
+    bool contains(UiElementHandle h) const {
+        if (!set.empty())
+            return set.contains(pack(h));
+        return std::find(list.begin(), list.end(), h) != list.end();
+    }
+};
 
 } // namespace
 
@@ -2190,9 +2228,9 @@ bool UiRmlRuntime::sync_inline_updates() {
             const UiElementHandle p_handle{p_idx, rec.generation};
             InlineParentDiff diff;
             diff.parent_index = p_idx;
+            const ChildHandleLookup new_lookup(rec.children, proj.child_order.size());
             for (const UiElementHandle old_c : proj.child_order) {
-                if (std::find(rec.children.begin(), rec.children.end(), old_c) ==
-                    rec.children.end()) {
+                if (!new_lookup.contains(old_c)) {
                     if (old_c.value >= old_projected_size ||
                         old_c.value >= engine.ui_elements.size() ||
                         engine.ui_elements[old_c.value].parent.value != invalid_handle ||
@@ -2202,9 +2240,9 @@ bool UiRmlRuntime::sync_inline_updates() {
                     removed_roots.insert(old_c.value);
                 }
             }
+            const ChildHandleLookup old_lookup(proj.child_order, rec.children.size());
             for (const UiElementHandle new_c : rec.children) {
-                if (std::find(proj.child_order.begin(), proj.child_order.end(), new_c) ==
-                    proj.child_order.end()) {
+                if (!old_lookup.contains(new_c)) {
                     if (!validate_added_subtree(validate_added_subtree, new_c, p_handle))
                         return fail("new-attached-or-special",
                                     new_c.value < engine.ui_elements.size()
@@ -3108,9 +3146,9 @@ void UiRmlRuntime::sync_tree() {
                 const auto& proj = projected_elements[p_idx];
                 IncrementalParentDiff diff;
                 diff.parent_index = p_idx;
+                const ChildHandleLookup new_lookup(rec.children, proj.child_order.size());
                 for (const UiElementHandle old_c : proj.child_order) {
-                    if (std::find(rec.children.begin(), rec.children.end(), old_c) ==
-                        rec.children.end()) {
+                    if (!new_lookup.contains(old_c)) {
                         if (old_c.value >= engine.ui_elements.size() ||
                             engine.ui_elements[old_c.value].parent.value != invalid_handle ||
                             !subtree_has_no_reparents(subtree_has_no_reparents, old_c.value)) {
@@ -3123,9 +3161,9 @@ void UiRmlRuntime::sync_tree() {
                 }
                 if (!can_incremental)
                     break;
+                const ChildHandleLookup old_lookup(proj.child_order, rec.children.size());
                 for (const UiElementHandle new_c : rec.children) {
-                    if (std::find(proj.child_order.begin(), proj.child_order.end(), new_c) ==
-                        proj.child_order.end()) {
+                    if (!old_lookup.contains(new_c)) {
                         if (!subtree_is_fresh_detached(subtree_is_fresh_detached, new_c)) {
                             can_incremental = false;
                             break;

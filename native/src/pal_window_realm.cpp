@@ -3284,7 +3284,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 latch_heartbeat();
                 const bool interactive_live_canvas =
                     !fixed_clock && frame_options.frame_budget() == 0 && !latest.empty();
-                bool layout_requested = !layout || polled_any_event || fixed_clock;
+                bool layout_requested =
+                    !layout || polled_any_event || (fixed_clock && presenter_ready);
                 int cur_w = width, cur_h = height;
                 if (!SDL_GetWindowSizeInPixels(window.get(), &cur_w, &cur_h) || cur_w != width ||
                     cur_h != height)
@@ -3394,7 +3395,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     ui_has_visible_anim ? std::max(last_present_ms, last_visible_anim_ms)
                                         : last_hidden_anim_ms;
                 const bool anim_due =
-                    std::isfinite(ui_next_update_due_ms) &&
+                    presenter_ready && std::isfinite(ui_next_update_due_ms) &&
                     (overlapped_tick || !repaint_batch || repaint_batch->ready()) &&
                     now_ms >= ui_next_update_due_ms &&
                     (!throttle_ui_anim || now_ms - anim_anchor_ms >= anim_interval_ms);
@@ -3746,8 +3747,19 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         });
                     }
                 } else if (compositor_clock.available()) {
-                    if (!did_present || (!next_repaint && !overlapped_tick))
+                    if (!did_present &&
+                        (!presenter_ready || (repaint_batch && repaint_batch->ready()))) {
+                        // Avoid busy-spinning on an already-finished repaint batch while the
+                        // presenter is still initializing or temporarily unable to present.
+                        std::unique_lock lock(services->mutex);
+                        services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                            return finished || display_request_pending() ||
+                                   services->hit_point.has_value() ||
+                                   (presenter_ready && compositor_clock.has_latest());
+                        });
+                    } else if (!did_present || (!next_repaint && !overlapped_tick)) {
                         wait_for_compositor_or_request();
+                    }
                 } else {
                     SDL_Delay(1);
                 }

@@ -270,7 +270,7 @@ void for_each_css_declaration(std::string_view source, Callback&& callback,
 inline bool is_inherited_decoration_property(std::string_view name) {
     return name.starts_with("--") || name == "color" || name == "color-scheme" ||
            name == "accent-color" || name == "scrollbar-color" || name == "image-rendering" ||
-           name == "bbl-zero-clip" || name == "clip-path";
+           name == "bbl-zero-clip" || name == "clip-path" || name == "visibility";
 }
 
 inline bool is_inline_transform_property(std::string_view name) {
@@ -1416,6 +1416,13 @@ public:
     Rml::TextureHandle LoadTexture(Rml::Vector2i& texture_dimensions,
                                    const Rml::String& source) override;
 
+    void predecode_textures(std::span<const Rml::String> sources,
+                            UiSystemInterface& system_interface);
+    void clear_predecoded_textures() noexcept { predecoded_textures.clear(); }
+    bool has_live_texture(const std::string& source) const noexcept {
+        return live_texture_sources.contains(source);
+    }
+
 #if BBLITE_UI_INLINE_SVG
     /** The density SVG images rasterize at: the UI context's density-independent pixel ratio. */
     float raster_density = 1.0f;
@@ -1493,6 +1500,7 @@ private:
         bool nearest = false;
         bool raster_image = false;
         bool transform_layer = false;
+        std::string source_key;
         std::vector<UiRenderTexture> filtered_sizes;
 #if BBLITE_UI_INLINE_SVG
         const UiRenderTexture& svg_layer(std::uint64_t& next_id);
@@ -1501,6 +1509,16 @@ private:
         const UiRenderTexture& for_quad(const Geometry& geometry, Rml::Vector2f painted_size,
                                         std::uint64_t& next_id);
     };
+
+    struct PredecodedTexture {
+        Rml::Vector2i dimensions{};
+        std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+        bool nearest = false;
+        bool raster_image = false;
+        bool transform_layer = false;
+    };
+    std::unordered_map<std::string, PredecodedTexture> predecoded_textures;
+    std::unordered_map<std::string, std::size_t> live_texture_sources;
 
     struct RetainedCanvasTexture {
         Rml::TextureHandle handle{};
@@ -1799,12 +1817,95 @@ struct UiRmlRuntime {
                              const UiMediaCondition& media) const;
     bool style_rule_media_matches(const UiStyleRule& rule) const;
 
+    struct SimpleSelectorMatch {
+        bool active = false;
+        std::string tag;
+        std::string id;
+        std::vector<std::string> classes;
+
+        bool matches(const Rml::Element& element) const {
+            if (!element.GetContext() || element.GetTagName() == "#text" ||
+                element.GetPseudoElement() != Rml::Element::PseudoElement::None)
+                return false;
+            if (!id.empty() && element.GetId() != id)
+                return false;
+            if (!tag.empty() && !ascii_iequals(element.GetTagName(), tag))
+                return false;
+            for (const std::string& cls : classes) {
+                if (!element.IsClassSet(cls))
+                    return false;
+            }
+            return true;
+        }
+
+        static SimpleSelectorMatch from_rule(const UiStyleRule& rule) {
+            SimpleSelectorMatch out;
+            if (rule.container_max_width >= 0.0 || rule.hover || rule.active || rule.focus_visible)
+                return out;
+            switch (rule.selector) {
+            case UiStyleSelectorKind::Id:
+                if (!rule.primary.empty()) {
+                    out.active = true;
+                    out.id = rule.primary;
+                }
+                return out;
+            case UiStyleSelectorKind::Class:
+                if (!rule.primary.empty()) {
+                    out.active = true;
+                    out.classes.push_back(rule.primary);
+                }
+                return out;
+            case UiStyleSelectorKind::TagClass:
+                if (!rule.tag.empty() && !rule.primary.empty()) {
+                    out.active = true;
+                    out.tag = rule.tag;
+                    out.classes.push_back(rule.primary);
+                }
+                return out;
+            case UiStyleSelectorKind::CompoundClass:
+                if (!rule.primary.empty() && !rule.secondary.empty()) {
+                    out.active = true;
+                    out.classes.push_back(rule.primary);
+                    out.classes.push_back(rule.secondary);
+                }
+                return out;
+            case UiStyleSelectorKind::Sequence: {
+                if (rule.sequence.size() != 1 || rule.sequence[0].tests.empty())
+                    return out;
+                for (const UiSelectorTest& test : rule.sequence[0].tests) {
+                    if (test.kind == UiSelectorTestKind::Tag && !test.name.empty()) {
+                        if (!out.tag.empty() && !ascii_iequals(out.tag, test.name))
+                            return {};
+                        out.tag = test.name;
+                    } else if (test.kind == UiSelectorTestKind::Id && !test.name.empty()) {
+                        if (!out.id.empty() && out.id != test.name)
+                            return {};
+                        out.id = test.name;
+                    } else if (test.kind == UiSelectorTestKind::Class && !test.name.empty()) {
+                        out.classes.push_back(test.name);
+                    } else {
+                        return {};
+                    }
+                }
+                out.active = true;
+                return out;
+            }
+            case UiStyleSelectorKind::ClassDescendantTag:
+            case UiStyleSelectorKind::TagChildClass:
+            case UiStyleSelectorKind::IdDescendantClass:
+                return out;
+            }
+            return out;
+        }
+    };
+
     struct CachedPrivateStyleRule {
         std::size_t rule_order = 0;
         std::uint32_t specificity = 0;
         std::string private_declarations;
         bool declares_pointer_events = false;
         bool uses_interaction_state = false;
+        SimpleSelectorMatch simple_match{};
         UiOrientation orientation = UiOrientation::Any;
         UiViewportBounds viewport{};
         UiMediaCondition media{};
@@ -1817,6 +1918,7 @@ struct UiRmlRuntime {
         std::optional<UiGeneratedContent> content{};
         bool absolute_inline = false;
         bool uses_interaction_state = false;
+        SimpleSelectorMatch simple_match{};
         UiOrientation orientation = UiOrientation::Any;
         UiViewportBounds viewport{};
         UiMediaCondition media{};
@@ -2431,6 +2533,35 @@ struct UiRmlRuntime {
         Rml::SharedPtr<Rml::StyleSheetContainer> sheet;
     };
     std::unordered_map<std::string, CachedStyleChunk> cached_style_chunks;
+    struct CachedStyleRulePrep {
+        std::string origin_selector;
+        std::string full_selector;
+        std::string public_style;
+        std::string private_declarations;
+        std::uint32_t specificity = 0;
+        bool declares_pointer_events = false;
+        bool uses_interaction_state = false;
+        bool generated_abs_inline = false;
+        bool has_absolute_inline = false;
+        bool has_scrollbar_style = false;
+        bool svg_external_inputs = false;
+        bool observes_focus_within = false;
+        bool declares_decoration = false;
+        bool declares_inherited_or_clip = false;
+        SimpleSelectorMatch simple_match{};
+        std::vector<std::string> animation_declarations;
+    };
+    struct CachedStyleElementPrep {
+        std::uint32_t generation = 0;
+        std::uint64_t record_revision = 0;
+        std::size_t rule_count = 0;
+        bool overlay = false;
+        bool has_media_conditions = false;
+        std::vector<CachedStyleRulePrep> rules;
+        std::string static_raw_chunk;
+        std::vector<std::string> selector_attrs;
+    };
+    std::unordered_map<std::uint32_t, CachedStyleElementPrep> cached_style_elements;
     std::string cached_ua_raw;
     std::string cached_ua_projected;
     Rml::SharedPtr<Rml::StyleSheetContainer> cached_ua_sheet;
