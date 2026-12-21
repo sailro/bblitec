@@ -685,7 +685,7 @@ void preload_shader_variant_slots(GpuState& state, std::span<const std::uint32_t
         out.fragment_textures = build_shader_stage_texture_slots(info, out.fragment);
     };
 #if BBLITE_WORKERS
-    if (pending.size() > 1u && !detail::on_native_worker) {
+    if (pending.size() > 1u) {
         std::vector<std::function<void()>> jobs;
         jobs.reserve(pending.size());
         for (std::size_t index = 0; index < pending.size(); ++index)
