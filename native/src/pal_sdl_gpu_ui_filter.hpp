@@ -6,6 +6,7 @@
 #include "pal_sdl_gpu_shared.hpp"
 
 #include <deque>
+#include <span>
 
 namespace bbl::pal {
 
@@ -260,7 +261,7 @@ inline void render_ui_composite_sdl_gpu(
     SDL_GPUTextureFormat format, SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices,
     SDL_GPUSampler* sampler, std::span<SDL_GPUGraphicsPipeline* const> composite_pipelines,
     UiFilterSdlResources& resources, const UiRenderFrame& frame, std::size_t index,
-    const SDL_Rect* destination_scissor = nullptr) {
+    std::span<const SDL_Rect> destination_scissors = {}) {
     const auto draw_composite_quad = [&](SDL_GPUTexture* destination,
                                          SDL_GPUTexture* sampled_texture,
                                          const UiLayerComposite& composite) {
@@ -278,8 +279,6 @@ inline void render_ui_composite_sdl_gpu(
             sdl_ui_viewport(static_cast<std::uint32_t>(destination_rect.width),
                             static_cast<std::uint32_t>(destination_rect.height));
         SDL_SetGPUViewport(pass, &viewport);
-        if (destination_scissor)
-            SDL_SetGPUScissor(pass, destination_scissor);
         const auto projection =
             ui_ortho_projection(static_cast<std::uint32_t>(destination_rect.width),
                                 static_cast<std::uint32_t>(destination_rect.height));
@@ -287,13 +286,22 @@ inline void render_ui_composite_sdl_gpu(
         SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(), sizeof(projection));
         SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
                                                  sizeof(translation));
-        for (auto pipeline : composite_pipelines) {
-            SDL_BindGPUGraphicsPipeline(pass, pipeline);
-            SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
-            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-            SDL_BindGPUFragmentSamplers(pass, 0, &texture, 1);
-            SDL_DrawGPUIndexedPrimitives(pass, composite.index_count, 1, composite.first_index, 0,
-                                         0);
+        const auto draw_quad = [&] {
+            for (auto pipeline : composite_pipelines) {
+                SDL_BindGPUGraphicsPipeline(pass, pipeline);
+                SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
+                SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                SDL_BindGPUFragmentSamplers(pass, 0, &texture, 1);
+                SDL_DrawGPUIndexedPrimitives(pass, composite.index_count, 1,
+                                             composite.first_index, 0, 0);
+            }
+        };
+        // Disjoint scissors: the quad lands once on each destination pixel they cover.
+        if (destination_scissors.empty())
+            draw_quad();
+        for (const SDL_Rect& scissor : destination_scissors) {
+            SDL_SetGPUScissor(pass, &scissor);
+            draw_quad();
         }
         pass.end();
     };
