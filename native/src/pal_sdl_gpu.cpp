@@ -962,7 +962,7 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::ui
     if (clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, false) &&
         clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
         return nullptr;
-    const bool track_lazy = state.track_frame0_lazy_pso && !detail::on_native_worker;
+    const bool track_lazy = state.track_frame0_lazy_pso && !bbl::pal::detail::on_native_worker;
     const double lazy_start = track_lazy ? monotonic_milliseconds() : 0.0;
     ensure_shader_variant(state, variant);
     const ShaderTaskPipeline& tp = state.shader_task_pipelines.at(variant);
@@ -1030,7 +1030,7 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
     if (clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, false) &&
         clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
         return nullptr;
-    const bool track_lazy = state.track_frame0_lazy_pso && !detail::on_native_worker;
+    const bool track_lazy = state.track_frame0_lazy_pso && !bbl::pal::detail::on_native_worker;
     const double lazy_start = track_lazy ? monotonic_milliseconds() : 0.0;
     ensure_shader_variant(state, variant);
     const ShaderTaskPipeline& tp = state.shader_task_pipelines.at(variant);
