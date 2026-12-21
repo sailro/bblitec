@@ -11,6 +11,10 @@
 #define ZLIB_CONST
 #include <zlib.h>
 
+#if defined(BBLITE_HAS_LIBDEFLATE) && BBLITE_HAS_LIBDEFLATE
+#include <libdeflate.h>
+#endif
+
 namespace bbl::pal {
 namespace {
 
@@ -20,6 +24,9 @@ constexpr std::size_t output_buffer = 64u * 1024u;
 constexpr std::size_t large_inflate_threshold = 64u * 1024u;
 constexpr std::size_t large_inflate_chunk = 4u * 1024u * 1024u;
 constexpr std::size_t max_inflate_reserve = 256u * 1024u * 1024u;
+#if defined(BBLITE_HAS_LIBDEFLATE) && BBLITE_HAS_LIBDEFLATE
+constexpr std::size_t max_libdeflate_buffer = std::size_t{1024u} * 1024u * 1024u;
+#endif
 /** Headroom past gzip ISIZE so zlib can consume the 8-byte trailer without growing the vector. */
 constexpr std::size_t inflate_trailer_headroom = 64u;
 /** Chromium's CompressionStream deflate level. */
@@ -177,8 +184,70 @@ private:
         return fallback;
     }
 
+#if defined(BBLITE_HAS_LIBDEFLATE) && BBLITE_HAS_LIBDEFLATE
+    struct LibdeflateDecompressorDeleter {
+        void operator()(libdeflate_decompressor* decompressor) const noexcept {
+            libdeflate_free_decompressor(decompressor);
+        }
+    };
+
+    bool try_libdeflate_inflate(std::span<const std::uint8_t> input,
+                                std::deque<std::vector<std::uint8_t>>& output) {
+        std::unique_ptr<libdeflate_decompressor, LibdeflateDecompressorDeleter> decompressor(
+            libdeflate_alloc_decompressor());
+        if (!decompressor)
+            return false;
+
+        std::size_t capacity = reserve_hint(input);
+        std::vector<std::uint8_t> out;
+        for (;;) {
+            out.resize(capacity);
+            std::size_t actual_in = 0;
+            std::size_t actual_out = 0;
+            libdeflate_result result = LIBDEFLATE_BAD_DATA;
+            if (bits_ == window_bits + 16) {
+                result = libdeflate_gzip_decompress_ex(decompressor.get(), input.data(),
+                                                       input.size(), out.data(), out.size(),
+                                                       &actual_in, &actual_out);
+            } else if (bits_ == window_bits) {
+                result = libdeflate_zlib_decompress_ex(decompressor.get(), input.data(),
+                                                       input.size(), out.data(), out.size(),
+                                                       &actual_in, &actual_out);
+            } else if (bits_ == -window_bits) {
+                result = libdeflate_deflate_decompress_ex(decompressor.get(), input.data(),
+                                                          input.size(), out.data(), out.size(),
+                                                          &actual_in, &actual_out);
+            } else {
+                return false;
+            }
+
+            if (result == LIBDEFLATE_SUCCESS && actual_in == input.size()) {
+                if (actual_out > 0) {
+                    out.resize(actual_out);
+                    output.push_back(std::move(out));
+                }
+                started_ = true;
+                ended_ = true;
+                return true;
+            }
+            if (result == LIBDEFLATE_INSUFFICIENT_SPACE && capacity < max_libdeflate_buffer) {
+                capacity = capacity <= max_libdeflate_buffer / 2u ? capacity * 2u
+                                                                  : max_libdeflate_buffer;
+                continue;
+            }
+            // Partial streaming chunk, multi-member gzip, trailing junk, invalid data, or output
+            // exceeding max_libdeflate_buffer: fall back transparently to streaming zlib.
+            return false;
+        }
+    }
+#endif
+
     void inflate_into_single_buffer(std::span<const std::uint8_t> input, int mode,
                                     std::deque<std::vector<std::uint8_t>>& output) {
+#if defined(BBLITE_HAS_LIBDEFLATE) && BBLITE_HAS_LIBDEFLATE
+        if (!started_ && try_libdeflate_inflate(input, output))
+            return;
+#endif
         constexpr std::size_t slice = (std::numeric_limits<uInt>::max)();
         std::vector<std::uint8_t> combined;
         combined.reserve(reserve_hint(input));

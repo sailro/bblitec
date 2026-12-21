@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,11 +19,15 @@
 #define JSON_USE_IMPLICIT_CONVERSIONS 0
 #endif
 #include <nlohmann/json.hpp>
+#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#include <yyjson.h>
+#endif
 
 namespace bbl::ts {
 
 namespace detail {
 class JsonValueSaxConsumer;
+struct YyjsonConverter;
 }
 
 using ArrayBuffer = js::ArrayBuffer;
@@ -78,6 +83,7 @@ public:
     private:
         friend class JsonValue;
         friend class detail::JsonValueSaxConsumer;
+        friend struct detail::YyjsonConverter;
 
         void push_unsorted(std::string key, JsonValue value);
         void finalize();
@@ -296,6 +302,90 @@ inline void JsonValue::write_json(js::JsonWriter& writer) const {
     }
 }
 
+#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+
+namespace detail {
+
+/** Strict RFC 8259 yyjson DOM -> `JsonValue` converter with explicit recursion guard. */
+struct YyjsonConverter {
+    static constexpr std::size_t max_depth = 512u;
+
+    [[nodiscard]] static JsonValue convert(yyjson_val* value, std::size_t depth) {
+        if (depth > max_depth)
+            throw std::runtime_error("JSON parse error: maximum nesting depth exceeded.");
+        if (!value)
+            throw std::runtime_error("JSON parse error: null value node.");
+        switch (yyjson_get_type(value)) {
+        case YYJSON_TYPE_NULL:
+            return JsonValue();
+        case YYJSON_TYPE_BOOL:
+            return JsonValue(JsonValue::Storage{yyjson_get_bool(value)});
+        case YYJSON_TYPE_NUM:
+            return JsonValue(JsonValue::Storage{yyjson_get_num(value)});
+        case YYJSON_TYPE_STR: {
+            const char* ptr = yyjson_get_str(value);
+            const std::size_t len = yyjson_get_len(value);
+            return JsonValue(JsonValue::Storage{std::string(ptr ? ptr : "", len)});
+        }
+        case YYJSON_TYPE_ARR: {
+            JsonValue::Array arr;
+            const std::size_t count = yyjson_arr_size(value);
+            if (count > 0) {
+                arr.reserve(count);
+                std::size_t idx = 0;
+                std::size_t max = 0;
+                yyjson_val* elem = nullptr;
+                yyjson_arr_foreach(value, idx, max, elem) {
+                    arr.push_back(convert(elem, depth + 1));
+                }
+            }
+            return JsonValue(JsonValue::Storage{std::move(arr)});
+        }
+        case YYJSON_TYPE_OBJ: {
+            JsonValue::Object obj;
+            const std::size_t count = yyjson_obj_size(value);
+            if (count > 0) {
+                obj.reserve(count);
+                std::size_t idx = 0;
+                std::size_t max = 0;
+                yyjson_val* key = nullptr;
+                yyjson_val* val = nullptr;
+                yyjson_obj_foreach(value, idx, max, key, val) {
+                    const char* key_ptr = yyjson_get_str(key);
+                    const std::size_t key_len = yyjson_get_len(key);
+                    obj.push_unsorted(std::string(key_ptr ? key_ptr : "", key_len),
+                                      convert(val, depth + 1));
+                }
+                obj.finalize();
+            }
+            return JsonValue(JsonValue::Storage{std::move(obj)});
+        }
+        default:
+            throw std::runtime_error("Unsupported JSON value kind.");
+        }
+    }
+};
+
+} // namespace detail
+
+inline JsonValue json_parse(std::string_view text) {
+    if (text.empty())
+        throw std::runtime_error("JSON parse error: unexpected end of input at position 0.");
+    yyjson_read_err err{};
+    std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+        yyjson_read_opts(const_cast<char*>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr,
+                         &err),
+        &yyjson_doc_free);
+    if (!doc) {
+        throw std::runtime_error(std::string("JSON parse error: ") +
+                                 (err.msg ? err.msg : "invalid JSON") + " at position " +
+                                 std::to_string(err.pos) + ".");
+    }
+    return detail::YyjsonConverter::convert(yyjson_doc_get_root(doc.get()), 0);
+}
+
+#else
+
 namespace detail {
 
 /** Direct nlohmann::json SAX consumer building `JsonValue` in one pass with no intermediate DOM. */
@@ -397,6 +487,8 @@ inline JsonValue json_parse(std::string_view text) {
     nlohmann::json::sax_parse(text, &consumer);
     return consumer.take_root();
 }
+
+#endif
 
 template <typename T> class Promise {
 public:

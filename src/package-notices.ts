@@ -64,7 +64,7 @@ export function linkedPortNotices(request: NoticeRequest): PortNotice[] {
     const ports: PortNotice[] = [];
     if (!cache("BBLITE_SDL_DIR"))
         ports.push({ name: "SDL3.txt", port: "sdl3" });
-    // The features native/CMakeLists.txt links nlohmann-json for.
+    // The features native/CMakeLists.txt links nlohmann-json and yyjson for.
     if (
         [
             "export:gltf",
@@ -74,8 +74,10 @@ export function linkedPortNotices(request: NoticeRequest): PortNotice[] {
             "environment:env",
             "data:json",
         ].some(has)
-    )
+    ) {
         ports.push({ name: "nlohmann-json.txt", port: "nlohmann-json" });
+        ports.push({ name: "yyjson.txt", port: "yyjson" });
+    }
     if (
         request.platform === "macos" ||
         request.platform === "ios" ||
@@ -121,8 +123,10 @@ export function linkedPortNotices(request: NoticeRequest): PortNotice[] {
         ports.push({ name: "ICU.txt", port: "icu" });
     if (has("platform:http") && unix)
         ports.push({ name: "curl.txt", port: "curl" });
-    if (has("platform:compression"))
+    if (has("platform:compression")) {
         ports.push({ name: "zlib.txt", port: "zlib" });
+        ports.push({ name: "libdeflate.txt", port: "libdeflate" });
+    }
     if (has("platform:meshopt"))
         ports.push({ name: "meshoptimizer.txt", port: "meshoptimizer" });
     if (has("storage:indexeddb"))

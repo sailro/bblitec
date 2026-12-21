@@ -315,6 +315,8 @@ const nativeFixtureBuildOptions: ReadonlyMap<string, string> = new Map([
     ["BBLITE_HAS_SDL_GPU", "0"],
     ["BBLITE_HAS_DAWN", "0"],
     ["BBLITE_DAWN_DXC", "0"],
+    ["BBLITE_HAS_YYJSON", "0"],
+    ["BBLITE_HAS_LIBDEFLATE", "0"],
     ["BT_THREADSAFE", "1"],
 ]);
 const nativeFixtureReach: FeatureMacroReach = {
@@ -485,7 +487,7 @@ export function nativeFixtureArguments(
         return arguments_;
     const tableMacros = new Set(featureMacros.map((row) => row.macro));
     const overrides = new Map<string, boolean>();
-    const defined = new Set<string>();
+    const defined = new Map<string, string | undefined>();
     const rest: string[] = [];
     for (let index = 0; index < compile.length; ++index) {
         const argument = compile[index]!;
@@ -503,7 +505,7 @@ export function nativeFixtureArguments(
                 if (!definition[1]) ++index;
                 continue;
             }
-            if (spelled) defined.add(spelled);
+            if (spelled) defined.set(spelled, value);
         }
         const include = /^[/-](?:external:)?I(.*)$/.exec(argument);
         const path = include && (include[1] || compile[index + 1]);
@@ -518,6 +520,37 @@ export function nativeFixtureArguments(
         }
         rest.push(argument);
     }
+    const compileOnly = compile.some((argument) =>
+        /^[/-](?:c|Zs)$/.test(argument),
+    );
+    const linksYyjson = arguments_.some((argument) =>
+        /(?:^|[\\/])yyjson\.lib$/i.test(argument),
+    );
+    const linksLibdeflate = arguments_.some((argument) =>
+        /(?:^|[\\/])deflate(?:static)?\.lib$/i.test(argument),
+    );
+    const extraLibs: string[] = [];
+    if (!compileOnly) {
+        if (
+            !linksYyjson &&
+            defined.has("BBLITE_HAS_YYJSON") &&
+            defined.get("BBLITE_HAS_YYJSON") !== "0"
+        ) {
+            const yyjsonLib = join(nativeFixtureVcpkgRoot, "lib/yyjson.lib");
+            if (existsSync(yyjsonLib)) extraLibs.push(yyjsonLib);
+        }
+        if (
+            !linksLibdeflate &&
+            defined.has("BBLITE_HAS_LIBDEFLATE") &&
+            defined.get("BBLITE_HAS_LIBDEFLATE") !== "0"
+        ) {
+            const deflateLib = [
+                join(nativeFixtureVcpkgRoot, "lib/deflate.lib"),
+                join(nativeFixtureVcpkgRoot, "lib/deflatestatic.lib"),
+            ].find((candidate) => existsSync(candidate));
+            if (deflateLib) extraLibs.push(deflateLib);
+        }
+    }
     const clang = isClangCl(tools);
     const product = productCompileOptions();
     const macroFolder = fixtureMacroFolder(overrides);
@@ -528,11 +561,18 @@ export function nativeFixtureArguments(
         `/FI${join(macroFolder, fixtureMacroPrelude)}`,
         ...[...nativeFixtureBuildOptions]
             .filter(([name]) => !defined.has(name))
-            .map(([name, value]) => `/D${name}=${value}`),
+            .map(([name, value]) => {
+                if (name === "BBLITE_HAS_YYJSON" && linksYyjson)
+                    return `/D${name}=1`;
+                if (name === "BBLITE_HAS_LIBDEFLATE" && linksLibdeflate)
+                    return `/D${name}=1`;
+                return `/D${name}=${value}`;
+            }),
         ...(clang ? ["/DBT_USE_SSE", "/DBT_NO_SIMD_OPERATOR_OVERLOADS"] : []),
         ...rest,
         `/I${productIncludes[0]}`,
         `/external:I${productIncludes[1]}`,
+        ...extraLibs,
         ...arguments_.slice(compile.length),
     ];
 }

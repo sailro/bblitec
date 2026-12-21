@@ -10,8 +10,8 @@
   ],
   "features": {
     "json": {
-      "description": "nlohmann-json for scenes reaching loader:gltf, loader:babylon, environment:env, or data:json.",
-      "dependencies": ["nlohmann-json"]
+      "description": "nlohmann-json and yyjson for scenes reaching loader:gltf, loader:babylon, environment:env, or data:json.",
+      "dependencies": ["nlohmann-json", "yyjson"]
     },
     "sdl": {
       "description": "SDL3 from vcpkg, for builds without a trimmed SDL artifact (BBLITE_SDL_DIR).",
@@ -26,8 +26,8 @@
       "dependencies": [{"name":"curl", "platform":"!windows"}]
     },
     "compression": {
-      "description": "zlib for CompressionStream and DecompressionStream (platform:compression).",
-      "dependencies": ["zlib"]
+      "description": "zlib and libdeflate for CompressionStream and DecompressionStream (platform:compression).",
+      "dependencies": ["zlib", "libdeflate"]
     },
     "locale": {
       "description": "ICU Unicode normalization and collation where the operating system does not supply ICU.",
