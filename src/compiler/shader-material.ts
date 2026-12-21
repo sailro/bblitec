@@ -12,6 +12,7 @@ import {
     isShaderSystemMatrix,
     lowerWgslShaderProgram,
     shaderSystemMatrices,
+    shaderSystemUniformType,
 } from "../shader-ir.js";
 import {
     shaderSamplerDeclarations,
@@ -270,7 +271,11 @@ export function typedShaderUniform(
     hasDefault: boolean,
     fail: (message: string) => never,
 ): { readonly signature: string; readonly components: number } {
-    if (!hasDefault && isShaderSystemMatrix(name) && type === "mat4x4<f32>")
+    if (
+        !hasDefault &&
+        isShaderSystemMatrix(name) &&
+        type === shaderSystemUniformType(name)
+    )
         return { signature: name, components: 0 };
     const components = hasDefault ? typeComponents(type) : 0;
     if (hasDefault && components === 0)

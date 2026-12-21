@@ -4,6 +4,7 @@
  * program properties on the view) into compile-time derived shader variants dispatched
  * via `bbl::derive_shader_material_view`.
  */
+import { types } from "node:util";
 import ts from "typescript";
 import {
     runApplicationModel,
@@ -26,9 +27,13 @@ import {
     type CompiledShaderSampler,
     type CompiledShaderStorageBuffer,
 } from "../compiler/types.js";
+import { shaderVariantsOf } from "../compiler/values/model.js";
 import {
+    isShaderSystemMatrix,
+    lowerWgslShaderProgram,
     reflectWgslModule,
     reflectWgslStruct,
+    shaderSystemUniformType,
     wgslAttributeInteger,
     wgslEntryPoints,
 } from "../shader-ir.js";
@@ -207,23 +212,9 @@ function findViewDerivingFunctions(state: ReachState): ViewDerivingCandidate[] {
             if (engineCallName(expr) !== "createMaterialView") return;
             if (expr.kind !== "call" || expr.arguments.length < 1) return;
             const srcArg = unview(expr.arguments[0]!.value);
-            // Resolve `const src = material as ShaderMaterial;` -> parameter index.
-            let current: IrExpression = srcArg;
-            for (let hop = 0; hop < 4 && current.kind === "local"; hop++) {
-                const paramIdx = fn.parameters.findIndex(
-                    (p) =>
-                        p.local ===
-                        (current as { kind: "local"; local: IrLocal }).local,
-                );
-                if (paramIdx >= 0) {
-                    sourceParamIndex = paramIdx;
-                    break;
-                }
-                const init = localInitializer(current.local);
-                if (!init) break;
-                current = unview(init);
-            }
-            if (sourceParamIndex < 0) return;
+            const paramIdx = traceLocalParam(fn, srcArg);
+            if (paramIdx < 0) return;
+            sourceParamIndex = paramIdx;
             // Find the local initialized with this `createMaterialView` call.
             for (const local of fn.locals) {
                 const init = localInitializer(local);
@@ -436,80 +427,508 @@ export function weakMapSetSites(
     return sites;
 }
 
-/** Collects `WeakMap` side tables keyed by `ShaderMaterial`: declaration -> (variantId -> value). */
+function unwrapViewAwait(expr: IrExpression): IrExpression {
+    let cur = unview(expr);
+    while (cur.kind === "await") cur = unview(cur.value);
+    return cur;
+}
+
+/** Traces `expr` through non-reassigned local aliases inside `fn` to a parameter index, or -1. */
+function traceLocalParam(fn: IrFunction, expr: IrExpression): number {
+    let current = unwrapViewAwait(expr);
+    for (let hop = 0; hop < 4 && current.kind === "local"; hop++) {
+        const paramIdx = fn.parameters.findIndex(
+            (p) =>
+                p.local ===
+                (current as { kind: "local"; local: IrLocal }).local,
+        );
+        if (paramIdx >= 0) return paramIdx;
+        if (current.local.reassigned) break;
+        const init = localInitializer(current.local);
+        if (!init) break;
+        current = unwrapViewAwait(init);
+    }
+    return -1;
+}
+
+/** Resolves all expressions an object property `objExpr.<fieldName>` may evaluate to. */
+function resolveObjectFieldExprs(
+    objExpr: IrExpression,
+    fieldName: string,
+    depth: number,
+    seen: Set<IrExpression>,
+): IrExpression[] {
+    const obj = unwrapViewAwait(objExpr);
+    if (depth <= 0 || seen.has(obj)) return [];
+    seen.add(obj);
+    const direct = objectField(obj, fieldName);
+    if (direct) return [direct];
+    if (obj.kind === "conditional") {
+        return [
+            ...resolveObjectFieldExprs(obj.then, fieldName, depth - 1, seen),
+            ...resolveObjectFieldExprs(
+                obj.otherwise,
+                fieldName,
+                depth - 1,
+                seen,
+            ),
+        ];
+    }
+    if (obj.kind === "local" && !obj.local.reassigned) {
+        const init = localInitializer(obj.local);
+        if (init)
+            return resolveObjectFieldExprs(init, fieldName, depth - 1, seen);
+    }
+    if (obj.kind === "call" && obj.callee.kind === "function") {
+        const callee = obj.callee.function;
+        if (!callee.async && !callee.generator) {
+            const out: IrExpression[] = [];
+            walker(
+                () => {},
+                (stmt) => {
+                    if (stmt.kind === "return" && stmt.value) {
+                        out.push(
+                            ...resolveObjectFieldExprs(
+                                stmt.value,
+                                fieldName,
+                                depth - 1,
+                                seen,
+                            ),
+                        );
+                    }
+                },
+            ).block(callee.body);
+            return out;
+        }
+    }
+    return [];
+}
+
+/** Purely resolves every reached shader variant name that `expr` may evaluate to. */
+function resolveMaterialVariants(
+    state: ReachState,
+    expr: IrExpression,
+    depth: number,
+    seen: Set<IrExpression>,
+): Set<string> {
+    const out = new Set<string>();
+    const addVariants = (names: Iterable<string> | undefined): void => {
+        if (!names) return;
+        for (const name of names) out.add(name);
+    };
+    const read = unwrapViewAwait(expr);
+    addVariants(state.materialExprVariants.get(expr));
+    addVariants(state.materialExprVariants.get(read));
+    const atRun = state.atRunTime.get(read);
+    if (atRun?.kind === "material") addVariants(shaderVariantsOf(atRun.value));
+    if (out.size > 0 || depth <= 0 || seen.has(read)) return out;
+    seen.add(read);
+
+    if (read.kind === "conditional") {
+        addVariants(resolveMaterialVariants(state, read.then, depth, seen));
+        addVariants(
+            resolveMaterialVariants(state, read.otherwise, depth, seen),
+        );
+        return out;
+    }
+    if (read.kind === "logical") {
+        if (read.operator === "??" || read.operator === "||") {
+            addVariants(resolveMaterialVariants(state, read.left, depth, seen));
+        }
+        addVariants(resolveMaterialVariants(state, read.right, depth, seen));
+        return out;
+    }
+    if (read.kind === "sequence" && read.expressions.length > 0) {
+        addVariants(
+            resolveMaterialVariants(
+                state,
+                read.expressions[read.expressions.length - 1]!,
+                depth,
+                seen,
+            ),
+        );
+        return out;
+    }
+    if (read.kind === "local") {
+        const init = localInitializer(read.local);
+        if (init) {
+            addVariants(resolveMaterialVariants(state, init, depth - 1, seen));
+        }
+        if (read.local.reassigned) {
+            walker((e) => {
+                if (
+                    e.kind === "assign" &&
+                    e.target.kind === "local" &&
+                    e.target.local === read.local
+                ) {
+                    addVariants(
+                        resolveMaterialVariants(
+                            state,
+                            e.value,
+                            depth - 1,
+                            seen,
+                        ),
+                    );
+                }
+            }).block(read.local.function.body);
+        }
+        const ownerFn = read.local.function;
+        const paramIdx = ownerFn.parameters.findIndex(
+            (p) => p.local === read.local,
+        );
+        if (paramIdx >= 0) {
+            const sites = state.callSites.get(ownerFn) ?? [];
+            for (const site of sites) {
+                if (site.kind !== "call") continue;
+                const arg = site.arguments[paramIdx];
+                if (arg && !arg.spread) {
+                    addVariants(
+                        resolveMaterialVariants(
+                            state,
+                            arg.value,
+                            depth - 1,
+                            seen,
+                        ),
+                    );
+                } else if (ownerFn.parameters[paramIdx]?.initializer) {
+                    addVariants(
+                        resolveMaterialVariants(
+                            state,
+                            ownerFn.parameters[paramIdx]!.initializer!,
+                            depth - 1,
+                            seen,
+                        ),
+                    );
+                }
+            }
+        }
+        return out;
+    }
+    if (read.kind === "property") {
+        const fieldExprs = resolveObjectFieldExprs(
+            read.object,
+            read.name,
+            depth,
+            new Set(),
+        );
+        for (const fieldExpr of fieldExprs) {
+            addVariants(
+                resolveMaterialVariants(state, fieldExpr, depth - 1, seen),
+            );
+        }
+        if (out.size === 0) {
+            const bound = state.walk.boundValue(read);
+            if (bound?.kind === "material")
+                addVariants(shaderVariantsOf(bound.value));
+        }
+        return out;
+    }
+    if (read.kind === "call" && read.callee.kind === "function") {
+        const callee = read.callee.function;
+        if (!callee.async && !callee.generator) {
+            walker(
+                () => {},
+                (stmt) => {
+                    if (stmt.kind === "return" && stmt.value) {
+                        addVariants(
+                            resolveMaterialVariants(
+                                state,
+                                stmt.value,
+                                depth - 1,
+                                seen,
+                            ),
+                        );
+                    }
+                },
+            ).block(callee.body);
+        }
+    }
+    return out;
+}
+
+/** Resolves a WeakMap entry value expression, falling back to partial object fields if needed. */
+function resolveWeakMapValue(
+    expr: IrExpression,
+    checker: ts.TypeChecker,
+    depth: number,
+): unknown {
+    let resolved = closedGenerationValue(expr, checker);
+    if (resolved === UNKNOWN_AT_GENERATION) {
+        resolved = generationValue(expr);
+    }
+    if (resolved !== UNKNOWN_AT_GENERATION) return resolved;
+    if (depth <= 0) return UNKNOWN_AT_GENERATION;
+    const read = unview(expr);
+    if (read.kind === "local" && !read.local.reassigned) {
+        const init = localInitializer(read.local);
+        if (init) return resolveWeakMapValue(init, checker, depth - 1);
+    }
+    if (read.kind === "object") {
+        const out: Record<string, unknown> = {};
+        let count = 0;
+        for (let i = 0; i < read.layout.fields.length; i++) {
+            const field = read.layout.fields[i]!;
+            const valExpr = read.fields[i];
+            if (!valExpr) continue;
+            const fieldVal = resolveWeakMapValue(valExpr, checker, depth - 1);
+            if (fieldVal !== UNKNOWN_AT_GENERATION) {
+                out[field.name] = fieldVal;
+                count++;
+            }
+        }
+        return count > 0 ? out : UNKNOWN_AT_GENERATION;
+    }
+    if (read.kind === "object-members") {
+        const out: Record<string, unknown> = {};
+        let count = 0;
+        for (const member of read.members) {
+            if (member.kind !== "field") continue;
+            const field = read.layout.fields[member.field];
+            if (!field) continue;
+            const fieldVal = resolveWeakMapValue(
+                member.value,
+                checker,
+                depth - 1,
+            );
+            if (fieldVal !== UNKNOWN_AT_GENERATION) {
+                out[field.name] = fieldVal;
+                count++;
+            }
+        }
+        return count > 0 ? out : UNKNOWN_AT_GENERATION;
+    }
+    return UNKNOWN_AT_GENERATION;
+}
+
+/** Collects `WeakMap` side tables keyed by `ShaderMaterial`: declaration -> (variantId -> distinct values). */
 function collectShaderWeakMapTables(
     state: ReachState,
     variantIdByName: ReadonlyMap<string, number>,
-): Map<ts.Declaration, Map<number, unknown>> {
-    const tables = new Map<ts.Declaration, Map<number, unknown>>();
-    const weakMaps = moduleScopeWeakMaps(state.program);
+    weakMaps: ReadonlyMap<IrLocal, IrExpression>,
+): Map<ts.Declaration, Map<number, unknown[]>> {
+    const tables = new Map<ts.Declaration, Map<number, unknown[]>>();
+    const seenKeys = new Map<ts.Declaration, Map<number, Set<string>>>();
     if (weakMaps.size === 0) return tables;
 
     const recordEntry = (
         mapLocal: IrLocal,
         variantNames: Iterable<string>,
-        valueExpr: IrExpression,
-        substitutions?: ReadonlyMap<IrLocal, IrExpression>,
+        resolved: unknown,
     ): void => {
         const decl = mapLocal.declaration as ts.Declaration | undefined;
         if (!decl) return;
-        const expr =
-            substitutions && substitutions.size > 0
-                ? substituteLocals(valueExpr, substitutions)
-                : valueExpr;
-        let resolved = closedGenerationValue(expr, state.checker);
-        if (resolved === UNKNOWN_AT_GENERATION) {
-            resolved = generationValue(expr);
+        let valueKey: string;
+        try {
+            valueKey = JSON.stringify(resolved) ?? String(resolved);
+        } catch {
+            valueKey = String(resolved);
         }
-        if (resolved === UNKNOWN_AT_GENERATION) return;
         let table = tables.get(decl);
         if (!table) {
             table = new Map();
             tables.set(decl, table);
         }
+        let declSeen = seenKeys.get(decl);
+        if (!declSeen) {
+            declSeen = new Map();
+            seenKeys.set(decl, declSeen);
+        }
         for (const name of variantNames) {
             const id = variantIdByName.get(name);
-            if (id !== undefined) table.set(id, resolved);
+            if (id === undefined) continue;
+            let idSeen = declSeen.get(id);
+            if (!idSeen) {
+                idSeen = new Set();
+                declSeen.set(id, idSeen);
+            }
+            if (idSeen.has(valueKey)) continue;
+            idSeen.add(valueKey);
+            let list = table.get(id);
+            if (!list) {
+                list = [];
+                table.set(id, list);
+            }
+            list.push(resolved);
         }
     };
 
-    for (const setSite of weakMapSetSites(state.program, weakMaps)) {
-        const { fn, mapLocal, keyExpr: keyArg, valueExpr: valArg } = setSite;
-        // Case 1: direct `weakMap.set(material, value)` where `material` has recorded variants.
-        const directVariants = state.materialExprVariants.get(keyArg);
-        if (directVariants && directVariants.size > 0) {
-            recordEntry(mapLocal, directVariants, valArg);
-            continue;
-        }
-        // Case 2: 1-hop registration helper `registerX(material, ...)` calling `weakMap.set(param, val)`.
-        const keyUnviewed = unview(keyArg);
-        if (keyUnviewed.kind !== "local") continue;
-        const keyParamIndex = fn.parameters.findIndex(
-            (p) => p.local === keyUnviewed.local,
-        );
-        if (keyParamIndex < 0) continue;
-        const sites = state.callSites.get(fn) ?? [];
-        for (const callSite of sites) {
-            if (callSite.kind !== "call") continue;
-            const matSiteArg = callSite.arguments[keyParamIndex];
-            if (!matSiteArg || matSiteArg.spread) continue;
-            const variants = state.materialExprVariants.get(matSiteArg.value);
-            if (!variants || variants.size === 0) continue;
-            const subs = new Map<IrLocal, IrExpression>();
-            for (let i = 0; i < fn.parameters.length; i++) {
-                if (i === keyParamIndex) continue;
-                const param = fn.parameters[i]!;
-                const arg = callSite.arguments[i];
-                if (arg && !arg.spread) {
-                    subs.set(param.local, arg.value);
-                } else if (param.initializer) {
-                    subs.set(param.local, param.initializer);
-                }
+    const traceSet = (
+        mapLocal: IrLocal,
+        fn: IrFunction | undefined,
+        keyExpr: IrExpression,
+        valueExpr: IrExpression,
+        depth: number,
+        visitedFns: Set<IrFunction>,
+    ): void => {
+        const keyParamIndex = fn ? traceLocalParam(fn, keyExpr) : -1;
+        if (fn && keyParamIndex >= 0 && depth > 0 && !visitedFns.has(fn)) {
+            const nextVisited = new Set(visitedFns);
+            nextVisited.add(fn);
+            // Inline a non-reassigned local value declared inside `fn` before parameter substitution.
+            let bodyValue = valueExpr;
+            const unviewedVal = unview(bodyValue);
+            if (
+                unviewedVal.kind === "local" &&
+                !unviewedVal.local.reassigned &&
+                unviewedVal.local.function === fn &&
+                !fn.parameters.some((p) => p.local === unviewedVal.local)
+            ) {
+                const init = localInitializer(unviewedVal.local);
+                if (init) bodyValue = init;
             }
-            recordEntry(mapLocal, variants, valArg, subs);
+            const sites = state.callSites.get(fn) ?? [];
+            for (const callSite of sites) {
+                if (callSite.kind !== "call") continue;
+                const matSiteArg = callSite.arguments[keyParamIndex];
+                if (!matSiteArg || matSiteArg.spread) continue;
+                const subs = new Map<IrLocal, IrExpression>();
+                for (let i = 0; i < fn.parameters.length; i++) {
+                    if (i === keyParamIndex) continue;
+                    const param = fn.parameters[i]!;
+                    const arg = callSite.arguments[i];
+                    const explicitUndefined =
+                        arg &&
+                        !arg.spread &&
+                        param.initializer !== undefined &&
+                        closedGenerationValue(arg.value, state.checker) ===
+                            undefined;
+                    if (arg && !arg.spread && !explicitUndefined) {
+                        subs.set(param.local, arg.value);
+                    } else if (param.initializer) {
+                        subs.set(
+                            param.local,
+                            subs.size > 0
+                                ? substituteLocals(param.initializer, subs)
+                                : param.initializer,
+                        );
+                    }
+                }
+                const nextValue =
+                    subs.size > 0
+                        ? substituteLocals(bodyValue, subs)
+                        : bodyValue;
+                const callerFn = findEnclosingFunction(state, callSite);
+                traceSet(
+                    mapLocal,
+                    callerFn,
+                    matSiteArg.value,
+                    nextValue,
+                    depth - 1,
+                    nextVisited,
+                );
+            }
+            return;
         }
+        const variants = resolveMaterialVariants(state, keyExpr, 4, new Set());
+        if (variants.size === 0) return;
+        const resolved = resolveWeakMapValue(valueExpr, state.checker, 4);
+        if (resolved === UNKNOWN_AT_GENERATION) return;
+        recordEntry(mapLocal, variants, resolved);
+    };
+
+    for (const setSite of weakMapSetSites(state.program, weakMaps)) {
+        traceSet(
+            setSite.mapLocal,
+            setSite.fn,
+            setSite.keyExpr,
+            setSite.valueExpr,
+            4,
+            new Set(),
+        );
     }
     return tables;
+}
+
+/** Finds all module-scope WeakMap declarations reachable from `fn` (directly or via helpers). */
+function findReferencedWeakMapDecls(
+    fn: IrFunction,
+    weakMaps: ReadonlyMap<IrLocal, IrExpression>,
+): Set<ts.Declaration> {
+    const referenced = new Set<ts.Declaration>();
+    if (weakMaps.size === 0) return referenced;
+    const visited = new Set<IrFunction>();
+    const visit = (targetFn: IrFunction, depth: number): void => {
+        if (depth < 0 || visited.has(targetFn)) return;
+        visited.add(targetFn);
+        walker((expr) => {
+            if (expr.kind === "local" && weakMaps.has(expr.local)) {
+                const decl = expr.local.declaration as
+                    ts.Declaration | undefined;
+                if (decl) referenced.add(decl);
+            } else if (
+                depth > 0 &&
+                expr.kind === "call" &&
+                expr.callee.kind === "function"
+            ) {
+                visit(expr.callee.function, depth - 1);
+            }
+        }).block(targetFn.body);
+    };
+    visit(fn, 6);
+    return referenced;
+}
+
+interface WeakMapLookupLocal {
+    readonly local: IrLocal;
+    readonly kind: "get" | "has";
+}
+
+/** Finds top-level non-reassigned locals in `fn` holding `weakMap.get(source)` or `weakMap.has(source)` before any `return viewLocal`. */
+function findWeakMapLookupLocals(
+    fn: IrFunction,
+    viewLocal: IrLocal,
+    sourceParamIndex: number,
+    weakMaps: ReadonlyMap<IrLocal, IrExpression>,
+): Map<ts.Declaration, WeakMapLookupLocal> {
+    const lookups = new Map<ts.Declaration, WeakMapLookupLocal>();
+    if (weakMaps.size === 0) return lookups;
+    for (const stmt of fn.body.statements) {
+        let returnsView = false;
+        walker(
+            () => {},
+            (s) => {
+                if (s.kind === "return" && s.value) {
+                    const v = unview(s.value);
+                    if (v.kind === "local" && v.local === viewLocal) {
+                        returnsView = true;
+                    }
+                }
+            },
+        ).block({ statements: [stmt] });
+        if (returnsView) break;
+        if (
+            stmt.kind !== "declare" ||
+            stmt.local.reassigned ||
+            !stmt.initializer
+        )
+            continue;
+        const init = unview(stmt.initializer);
+        if (
+            init.kind !== "call" ||
+            init.callee.kind !== "intrinsic" ||
+            (init.callee.name !== "WeakMap.prototype.get" &&
+                init.callee.name !== "WeakMap.prototype.has") ||
+            !init.callee.receiver ||
+            init.arguments.length !== 1 ||
+            init.arguments[0]!.spread
+        )
+            continue;
+        const recv = unview(init.callee.receiver);
+        if (recv.kind !== "local" || !weakMaps.has(recv.local)) continue;
+        if (traceLocalParam(fn, init.arguments[0]!.value) !== sourceParamIndex)
+            continue;
+        const decl = recv.local.declaration as ts.Declaration | undefined;
+        if (decl && !lookups.has(decl)) {
+            lookups.set(decl, {
+                local: stmt.local,
+                kind:
+                    init.callee.name === "WeakMap.prototype.has"
+                        ? "has"
+                        : "get",
+            });
+        }
+    }
+    return lookups;
 }
 
 /** Builds a runtime-faithful plain `ShaderMaterial` stand-in object for a recorded shader variant. */
@@ -528,7 +947,12 @@ function buildSourceMaterialStandIn(
         const sig = program.uniforms[i]!;
         const colon = sig.indexOf(":");
         if (colon < 0) {
-            uniformDecls.push({ name: sig, type: "mat4x4<f32>" });
+            uniformDecls.push({
+                name: sig,
+                type: isShaderSystemMatrix(sig)
+                    ? shaderSystemUniformType(sig)
+                    : "mat4x4<f32>",
+            });
             continue;
         }
         const name = sig.slice(0, colon);
@@ -574,9 +998,11 @@ function buildSourceMaterialStandIn(
         samplerDecls,
         storageBufferDecls,
         needAlphaBlending: program.needAlphaBlending,
+        blendMode: program.blendMode,
         needAlphaTesting: program.needAlphaTesting,
         backFaceCulling: program.backFaceCulling,
         depthWrite: program.depthWrite,
+        depthOnlyFragment: program.depthOnlyFragment ?? false,
         _uniformValues: uniformValues,
         _textureSlots: textureSlots,
         _storageBufferSlots: storageBufferSlots,
@@ -592,7 +1018,9 @@ function ownDescriptorValue(
 ): { present: boolean; value: unknown } {
     const desc = Object.getOwnPropertyDescriptor(obj, key);
     if (!desc) return { present: false, value: undefined };
-    return { present: true, value: desc.value };
+    if ("value" in desc) return { present: true, value: desc.value };
+    if (desc.get) return { present: true, value: desc.get.call(obj) };
+    return { present: true, value: undefined };
 }
 
 /** Converts a derived view object's own properties over `base` into `SceneShaderProgramOptions`. */
@@ -609,6 +1037,10 @@ function buildDerivedProgramOptions(
     const ownDepthOnly = ownDescriptorValue(view, "depthOnlyFragment");
     const ownBlend = ownDescriptorValue(view, "blend");
     const ownTransmissive = ownDescriptorValue(view, "transmissive");
+    const ownNeedAlphaBlending = ownDescriptorValue(view, "needAlphaBlending");
+    const ownNeedAlphaTesting = ownDescriptorValue(view, "needAlphaTesting");
+    const ownBackFaceCulling = ownDescriptorValue(view, "backFaceCulling");
+    const ownDepthWrite = ownDescriptorValue(view, "depthWrite");
 
     if (
         !ownVertex.present &&
@@ -619,7 +1051,11 @@ function buildDerivedProgramOptions(
         !ownStorageDecls.present &&
         !ownDepthOnly.present &&
         !ownBlend.present &&
-        !ownTransmissive.present
+        !ownTransmissive.present &&
+        !ownNeedAlphaBlending.present &&
+        !ownNeedAlphaTesting.present &&
+        !ownBackFaceCulling.present &&
+        !ownDepthWrite.present
     ) {
         return undefined;
     }
@@ -690,22 +1126,34 @@ function buildDerivedProgramOptions(
                 if (inherited) nextDefaults.push(inherited);
             }
         }
-        // Preserve any trailing lifted uniforms from `base` if `vertexSource` wasn't replaced.
-        if (!ownVertex.present && (base.liftedUniforms ?? 0) > 0) {
+        // Preserve any trailing lifted uniforms from `base` still referenced by either stage.
+        if ((base.liftedUniforms ?? 0) > 0) {
             const liftedStart =
                 base.uniforms.length - (base.liftedUniforms ?? 0);
+            const declaredNames = new Set(
+                nextUniforms.map((s) =>
+                    s.includes(":") ? s.slice(0, s.indexOf(":")) : s,
+                ),
+            );
+            let preservedLifted = 0;
             for (let i = liftedStart; i < base.uniforms.length; i++) {
                 const sig = base.uniforms[i]!;
-                nextUniforms.push(sig);
                 const colon = sig.indexOf(":");
+                const uName = colon > 0 ? sig.slice(0, colon) : sig;
+                if (declaredNames.has(uName)) continue;
+                if (
+                    !vertexSource.includes(uName) &&
+                    !fragmentSource.includes(uName)
+                )
+                    continue;
+                nextUniforms.push(sig);
                 if (colon > 0) {
-                    const inherited = baseDefaultByName.get(
-                        sig.slice(0, colon),
-                    );
+                    const inherited = baseDefaultByName.get(uName);
                     if (inherited) nextDefaults.push(inherited);
                 }
+                preservedLifted++;
             }
-            liftedUniforms = base.liftedUniforms;
+            liftedUniforms = preservedLifted > 0 ? preservedLifted : undefined;
         } else {
             liftedUniforms = undefined;
         }
@@ -771,14 +1219,33 @@ function buildDerivedProgramOptions(
     }
 
     let blend: CompiledShaderProgram["blend"] = base.blend;
-    let needAlphaBlending = base.needAlphaBlending;
+    let needAlphaBlending =
+        ownNeedAlphaBlending.present &&
+        typeof ownNeedAlphaBlending.value === "boolean"
+            ? ownNeedAlphaBlending.value
+            : base.needAlphaBlending;
     if (ownBlend.present && ownBlend.value !== undefined) {
         const fail = (msg: string): never => {
             throw new Error(msg);
         };
         blend = knownBlendState(ownBlend.value as GenerationValue, fail);
-        needAlphaBlending = true;
+        if (!ownNeedAlphaBlending.present) needAlphaBlending = true;
     }
+
+    const needAlphaTesting =
+        ownNeedAlphaTesting.present &&
+        typeof ownNeedAlphaTesting.value === "boolean"
+            ? ownNeedAlphaTesting.value
+            : base.needAlphaTesting;
+    const backFaceCulling =
+        ownBackFaceCulling.present &&
+        typeof ownBackFaceCulling.value === "boolean"
+            ? ownBackFaceCulling.value
+            : base.backFaceCulling;
+    const depthWrite =
+        ownDepthWrite.present && typeof ownDepthWrite.value === "boolean"
+            ? ownDepthWrite.value
+            : base.depthWrite;
 
     const depthOnlyFragment =
         ownDepthOnly.present && typeof ownDepthOnly.value === "boolean"
@@ -809,9 +1276,9 @@ function buildDerivedProgramOptions(
         needAlphaBlending,
         blendMode: base.blendMode,
         ...(blend ? { blend } : {}),
-        needAlphaTesting: base.needAlphaTesting,
-        backFaceCulling: base.backFaceCulling,
-        depthWrite: base.depthWrite,
+        needAlphaTesting,
+        backFaceCulling,
+        depthWrite,
         ...(base.depthCompare !== undefined
             ? { depthCompare: base.depthCompare }
             : {}),
@@ -834,6 +1301,7 @@ function buildDerivedProgramOptions(
             ? { depthBiasSlopeScale: base.depthBiasSlopeScale }
             : {}),
     };
+    lowerWgslShaderProgram({ name: "derived", ...options });
     return { options, transmissive };
 }
 
@@ -849,8 +1317,8 @@ function detectRuntimeUniforms(
     if (
         !desc1.present ||
         !desc2.present ||
-        !(desc1.value instanceof Map) ||
-        !(desc2.value instanceof Map)
+        !types.isMap(desc1.value) ||
+        !types.isMap(desc2.value)
     ) {
         return [];
     }
@@ -874,18 +1342,73 @@ function detectRuntimeUniforms(
             { kind: "const"; value: number } | { kind: "param"; local: IrLocal }
         > = [];
         let usesParam = false;
+        let valid = true;
         for (let i = 0; i < v1.length; i++) {
             const a = Number(v1[i]);
             const b = Number(v2[i]);
             if (a === 1 && b === 2) {
                 lanes.push({ kind: "param", local: runtimeParamLocal });
                 usesParam = true;
-            } else {
+            } else if (a === b && Number.isFinite(a)) {
                 lanes.push({ kind: "const", value: a });
+            } else {
+                valid = false;
+                break;
             }
         }
-        if (usesParam) {
+        if (usesParam && valid) {
             out.push({ name, lanes });
+        }
+    }
+    return out;
+}
+
+/** Extracts any own uniform values added to `view._uniformValues` whose values differ from `defaults`. */
+function detectConstantUniformOverrides(
+    baseUniformNames: ReadonlySet<string>,
+    defaults: ReadonlyArray<{
+        readonly name: string;
+        readonly values: readonly number[];
+    }>,
+    view: object,
+    alreadyCovered: ReadonlySet<string>,
+): ShaderViewRuntimeUniform[] {
+    const desc = ownDescriptorValue(view, "_uniformValues");
+    if (!desc.present || !types.isMap(desc.value)) return [];
+    const defaultByName = new Map(defaults.map((d) => [d.name, d.values]));
+    const map = desc.value as ReadonlyMap<unknown, unknown>;
+    const out: ShaderViewRuntimeUniform[] = [];
+    for (const [name, slot] of map.entries()) {
+        if (
+            typeof name !== "string" ||
+            baseUniformNames.has(name) ||
+            alreadyCovered.has(name)
+        )
+            continue;
+        if (!slot || typeof slot !== "object") continue;
+        const val = (slot as { value?: ArrayLike<number> }).value;
+        if (!val || val.length === 0) continue;
+        const nums: number[] = [];
+        let finite = true;
+        for (let i = 0; i < val.length; i++) {
+            const n = Number(val[i]);
+            if (!Number.isFinite(n)) {
+                finite = false;
+                break;
+            }
+            nums.push(n);
+        }
+        if (!finite) continue;
+        const def = defaultByName.get(name);
+        const matchesDefault =
+            def !== undefined &&
+            def.length === nums.length &&
+            def.every((d, i) => d === nums[i]);
+        if (!matchesDefault) {
+            out.push({
+                name,
+                lanes: nums.map((value) => ({ kind: "const", value })),
+            });
         }
     }
     return out;
@@ -908,11 +1431,23 @@ export function lowerShaderMaterialViews(state: ReachState): void {
     for (let i = 0; i < basePrograms.length; i++) {
         variantIdByName.set(basePrograms[i]!.name, i);
     }
-    const weakMapTables = collectShaderWeakMapTables(state, variantIdByName);
+    const weakMaps = moduleScopeWeakMaps(state.program);
+    const weakMapTables = collectShaderWeakMapTables(
+        state,
+        variantIdByName,
+        weakMaps,
+    );
     const sourceFiles = state.compilerProgram.getSourceFiles();
 
     for (const candidate of candidates) {
         const { fn, viewLocal, sourceParamIndex } = candidate;
+        const referencedWeakMaps = findReferencedWeakMapDecls(fn, weakMaps);
+        const weakMapLookupLocals = findWeakMapLookupLocals(
+            fn,
+            viewLocal,
+            sourceParamIndex,
+            weakMaps,
+        );
         const paramCount = fn.parameters.length;
         const discreteParams: Array<{
             readonly index: number;
@@ -982,6 +1517,7 @@ export function lowerShaderMaterialViews(state: ReachState): void {
             baseId: number,
             combo: ReadonlyMap<number, number | string | boolean>,
             runtimeOverrides: ReadonlyMap<number, number>,
+            weakMapEntries: ReadonlyMap<ts.Declaration, unknown>,
         ):
             | {
                   view: object;
@@ -1036,11 +1572,10 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                     return undefined;
                 },
                 declarationStandIn: (decl) => {
-                    const table = weakMapTables.get(decl);
-                    if (!table) return undefined;
+                    if (!weakMapTables.has(decl)) return undefined;
                     const wm = new WeakMap<object, unknown>();
-                    if (table.has(baseId)) {
-                        wm.set(sourceObj, table.get(baseId));
+                    if (weakMapEntries.has(decl)) {
+                        wm.set(sourceObj, weakMapEntries.get(decl));
                     }
                     return wm;
                 },
@@ -1065,80 +1600,389 @@ export function lowerShaderMaterialViews(state: ReachState): void {
             }
         };
 
-        for (const combo of combos) {
-            for (let baseId = 0; baseId < basePrograms.length; baseId++) {
-                const run1Overrides = new Map<number, number>();
-                for (const idx of runtimeNumberParams)
-                    run1Overrides.set(idx, 1);
-                const run1 = runForVariant(baseId, combo, run1Overrides);
-                if (!run1) continue;
-                let derived:
-                    | {
-                          options: SceneShaderProgramOptions;
-                          transmissive: boolean;
-                      }
-                    | undefined;
-                try {
-                    derived = buildDerivedProgramOptions(run1.base, run1.view);
-                } catch {
-                    continue;
-                }
-                if (!derived) continue;
+        interface EvaluatedOutcome {
+            readonly derived: {
+                readonly options: SceneShaderProgramOptions;
+                readonly transmissive: boolean;
+            };
+            readonly runtimeUniforms: ShaderViewRuntimeUniform[];
+            readonly fingerprint: string;
+        }
 
-                let runtimeUniforms: ShaderViewRuntimeUniform[] = [];
-                if (runtimeNumberParams.length === 1) {
-                    const rtIdx = runtimeNumberParams[0]!;
-                    const run2Overrides = new Map<number, number>([[rtIdx, 2]]);
-                    const run2 = runForVariant(baseId, combo, run2Overrides);
-                    if (run2) {
-                        const baseUniformNames = new Set(
-                            run1.base.uniforms.map((s) =>
-                                s.includes(":")
-                                    ? s.slice(0, s.indexOf(":"))
-                                    : s,
-                            ),
-                        );
-                        runtimeUniforms = detectRuntimeUniforms(
-                            baseUniformNames,
-                            run1.view,
-                            run2.view,
-                            fn.parameters[rtIdx]!.local,
-                        );
+        type EvaluatedViewResult =
+            | { readonly kind: "no-view" }
+            | { readonly kind: "unmodified" }
+            | { readonly kind: "derived"; readonly outcome: EvaluatedOutcome };
+
+        const sameEvaluatedViewResult = (
+            a: EvaluatedViewResult,
+            b: EvaluatedViewResult,
+        ): boolean =>
+            a.kind === b.kind &&
+            (a.kind !== "derived" ||
+                (b.kind === "derived" &&
+                    a.outcome.fingerprint === b.outcome.fingerprint));
+
+        const evaluateOutcome = (
+            baseId: number,
+            combo: ReadonlyMap<number, number | string | boolean>,
+            weakMapEntries: ReadonlyMap<ts.Declaration, unknown>,
+        ): EvaluatedViewResult => {
+            const run1Overrides = new Map<number, number>();
+            for (const idx of runtimeNumberParams) run1Overrides.set(idx, 1);
+            const run1 = runForVariant(
+                baseId,
+                combo,
+                run1Overrides,
+                weakMapEntries,
+            );
+            if (!run1) return { kind: "no-view" };
+            let derived:
+                | {
+                      options: SceneShaderProgramOptions;
+                      transmissive: boolean;
+                  }
+                | undefined;
+            try {
+                derived = buildDerivedProgramOptions(run1.base, run1.view);
+            } catch {
+                return { kind: "unmodified" };
+            }
+            if (!derived) return { kind: "unmodified" };
+
+            const baseUniformNames = new Set(
+                run1.base.uniforms.map((s) =>
+                    s.includes(":") ? s.slice(0, s.indexOf(":")) : s,
+                ),
+            );
+            let runtimeUniforms: ShaderViewRuntimeUniform[] = [];
+            if (runtimeNumberParams.length === 1) {
+                const rtIdx = runtimeNumberParams[0]!;
+                const run2Overrides = new Map<number, number>([[rtIdx, 2]]);
+                const run2 = runForVariant(
+                    baseId,
+                    combo,
+                    run2Overrides,
+                    weakMapEntries,
+                );
+                if (run2) {
+                    runtimeUniforms = detectRuntimeUniforms(
+                        baseUniformNames,
+                        run1.view,
+                        run2.view,
+                        fn.parameters[rtIdx]!.local,
+                    );
+                }
+            }
+            const coveredUniforms = new Set(runtimeUniforms.map((u) => u.name));
+            const constOverrides = detectConstantUniformOverrides(
+                baseUniformNames,
+                derived.options.uniformDefaults,
+                run1.view,
+                coveredUniforms,
+            );
+            if (constOverrides.length > 0) {
+                runtimeUniforms = [...runtimeUniforms, ...constOverrides];
+            }
+            const fingerprint = JSON.stringify({
+                options: derived.options,
+                transmissive: derived.transmissive,
+                runtimeUniforms: runtimeUniforms.map((u) => ({
+                    name: u.name,
+                    lanes: u.lanes.map((lane) =>
+                        lane.kind === "param"
+                            ? { kind: "param", id: lane.local.id }
+                            : lane,
+                    ),
+                })),
+            });
+            return {
+                kind: "derived",
+                outcome: { derived, runtimeUniforms, fingerprint },
+            };
+        };
+
+        const registerOutcome = (
+            baseId: number,
+            outcome: EvaluatedOutcome,
+            guards: ShaderViewDerivationEntry["discreteGuards"],
+        ): void => {
+            let reached: { name: string; id: number };
+            try {
+                reached = reachSceneShaderProgram(
+                    { sceneManifest: state.sceneManifest },
+                    undefined,
+                    outcome.derived.options,
+                    fn.declaration,
+                    {
+                        name: (m) => {
+                            throw new Error(m);
+                        },
+                        uniforms: (m) => {
+                            throw new Error(m);
+                        },
+                    },
+                );
+            } catch {
+                return;
+            }
+            entries.push({
+                sourceVariantId: baseId,
+                derivedVariantId: reached.id,
+                transmissive: outcome.derived.transmissive,
+                discreteGuards: guards,
+                runtimeUniforms: outcome.runtimeUniforms,
+            });
+        };
+
+        const emptyWeakMapEntries = new Map<ts.Declaration, unknown>();
+
+        for (const combo of combos) {
+            const baseGuards = discreteParams
+                .filter((dp) => dp.values.length > 1)
+                .map((dp) => ({
+                    paramIndex: dp.index,
+                    local: dp.local,
+                    value: combo.get(dp.index)!,
+                }));
+
+            for (let baseId = 0; baseId < basePrograms.length; baseId++) {
+                const matchingTables: Array<{
+                    readonly decl: ts.Declaration;
+                    readonly values: readonly unknown[];
+                }> = [];
+                for (const [decl, table] of weakMapTables) {
+                    if (!referencedWeakMaps.has(decl)) continue;
+                    const values = table.get(baseId);
+                    if (values && values.length > 0) {
+                        matchingTables.push({ decl, values });
                     }
                 }
 
-                let reached: { name: string; id: number };
-                try {
-                    reached = reachSceneShaderProgram(
-                        { sceneManifest: state.sceneManifest },
-                        undefined,
-                        derived.options,
-                        fn.declaration,
-                        {
-                            name: (m) => {
-                                throw new Error(m);
-                            },
-                            uniforms: (m) => {
-                                throw new Error(m);
-                            },
-                        },
+                if (matchingTables.length === 0) {
+                    const evaluated = evaluateOutcome(
+                        baseId,
+                        combo,
+                        emptyWeakMapEntries,
                     );
-                } catch {
+                    if (evaluated.kind === "derived") {
+                        registerOutcome(baseId, evaluated.outcome, baseGuards);
+                    }
                     continue;
                 }
-                entries.push({
-                    sourceVariantId: baseId,
-                    derivedVariantId: reached.id,
-                    transmissive: derived.transmissive,
-                    discreteGuards: discreteParams
-                        .filter((dp) => dp.values.length > 1)
-                        .map((dp) => ({
-                            paramIndex: dp.index,
-                            local: dp.local,
-                            value: combo.get(dp.index)!,
-                        })),
-                    runtimeUniforms,
-                });
+
+                // Evaluate the bounded Cartesian combination of every participating
+                // WeakMap's presence/absence and recorded values, guarding every
+                // participating table that affects the outcome at `return view`.
+                const MAX_WEAKMAP_TABLES = 4;
+                const MAX_WEAKMAP_EVALUATIONS = 64;
+                if (matchingTables.length > MAX_WEAKMAP_TABLES) continue;
+                let totalEvaluations = 1;
+                for (const table of matchingTables) {
+                    totalEvaluations *= table.values.length + 1;
+                    if (totalEvaluations > MAX_WEAKMAP_EVALUATIONS) break;
+                }
+                if (totalEvaluations > MAX_WEAKMAP_EVALUATIONS) continue;
+
+                const maskCount = 1 << matchingTables.length;
+                const maskOutcomes: EvaluatedViewResult[] = [];
+                let hasConflict = false;
+
+                for (let mask = 0; mask < maskCount; mask++) {
+                    const presentIndices: number[] = [];
+                    for (let i = 0; i < matchingTables.length; i++) {
+                        if ((mask & (1 << i)) !== 0) presentIndices.push(i);
+                    }
+                    const maskState: {
+                        result: EvaluatedViewResult | undefined;
+                        conflict: boolean;
+                    } = { result: undefined, conflict: false };
+                    const entryMap = new Map<ts.Declaration, unknown>();
+
+                    const visitValues = (pos: number): void => {
+                        if (maskState.conflict) return;
+                        if (pos === presentIndices.length) {
+                            const evaluated = evaluateOutcome(
+                                baseId,
+                                combo,
+                                entryMap,
+                            );
+                            if (!maskState.result) {
+                                maskState.result = evaluated;
+                            } else if (
+                                !sameEvaluatedViewResult(
+                                    maskState.result,
+                                    evaluated,
+                                )
+                            ) {
+                                maskState.conflict = true;
+                            }
+                            return;
+                        }
+                        const table = matchingTables[presentIndices[pos]!]!;
+                        for (const val of table.values) {
+                            entryMap.set(table.decl, val);
+                            visitValues(pos + 1);
+                            if (maskState.conflict) return;
+                        }
+                        entryMap.delete(table.decl);
+                    };
+
+                    visitValues(0);
+                    if (maskState.conflict || !maskState.result) {
+                        hasConflict = true;
+                        break;
+                    }
+                    maskOutcomes.push(maskState.result);
+                }
+
+                if (hasConflict) {
+                    // Registered with conflicting WeakMap payloads for the same variant
+                    // and presence state; do not emit a guessed case.
+                    continue;
+                }
+                if (!maskOutcomes.some((m) => m.kind === "derived")) {
+                    continue;
+                }
+
+                const guardLocals: Array<IrLocal | undefined> =
+                    matchingTables.map((t) => {
+                        const lookup = weakMapLookupLocals.get(t.decl);
+                        if (!lookup) return undefined;
+                        if (
+                            lookup.kind === "get" &&
+                            !t.values.every((v) => Boolean(v))
+                        ) {
+                            return undefined;
+                        }
+                        return lookup.local;
+                    });
+
+                interface GuardBucket {
+                    readonly bits: readonly boolean[];
+                    readonly outcome: EvaluatedOutcome;
+                }
+
+                const partitionByGuards = (
+                    guardIndices: readonly number[],
+                ): GuardBucket[] | undefined => {
+                    const bucketCount = 1 << guardIndices.length;
+                    const derivedBuckets: GuardBucket[] = [];
+                    // Emit all-true combinations before false combinations so single-guard
+                    // chains spell `if (local == true) ... else if (local == false) ...`.
+                    for (let assign = bucketCount - 1; assign >= 0; assign--) {
+                        let bucketOutcome: EvaluatedViewResult | undefined;
+                        for (let mask = 0; mask < maskCount; mask++) {
+                            let matches = true;
+                            for (let g = 0; g < guardIndices.length; g++) {
+                                const maskBit =
+                                    (mask & (1 << guardIndices[g]!)) !== 0;
+                                const assignBit =
+                                    (assign &
+                                        (1 <<
+                                            (guardIndices.length - 1 - g))) !==
+                                    0;
+                                if (maskBit !== assignBit) {
+                                    matches = false;
+                                    break;
+                                }
+                            }
+                            if (!matches) continue;
+                            const m = maskOutcomes[mask]!;
+                            if (m.kind === "no-view") continue;
+                            if (!bucketOutcome) {
+                                bucketOutcome = m;
+                            } else if (
+                                !sameEvaluatedViewResult(bucketOutcome, m)
+                            ) {
+                                return undefined;
+                            }
+                        }
+                        if (bucketOutcome?.kind === "derived") {
+                            const bits: boolean[] = [];
+                            for (let g = 0; g < guardIndices.length; g++) {
+                                bits.push(
+                                    (assign &
+                                        (1 <<
+                                            (guardIndices.length - 1 - g))) !==
+                                        0,
+                                );
+                            }
+                            derivedBuckets.push({
+                                bits,
+                                outcome: bucketOutcome.outcome,
+                            });
+                        }
+                    }
+                    return derivedBuckets;
+                };
+
+                const guardableIndices: number[] = [];
+                for (let i = 0; i < matchingTables.length; i++) {
+                    if (guardLocals[i]) guardableIndices.push(i);
+                }
+
+                const pickSubset = (
+                    size: number,
+                    start: number,
+                    current: number[],
+                ):
+                    | {
+                          readonly guards: readonly number[];
+                          readonly buckets: readonly GuardBucket[];
+                      }
+                    | undefined => {
+                    if (current.length === size) {
+                        const buckets = partitionByGuards(current);
+                        return buckets
+                            ? { guards: current.slice(), buckets }
+                            : undefined;
+                    }
+                    for (
+                        let i = start;
+                        i <= guardableIndices.length - (size - current.length);
+                        i++
+                    ) {
+                        current.push(guardableIndices[i]!);
+                        const found = pickSubset(size, i + 1, current);
+                        current.pop();
+                        if (found) return found;
+                    }
+                    return undefined;
+                };
+
+                let chosen:
+                    | {
+                          readonly guards: readonly number[];
+                          readonly buckets: readonly GuardBucket[];
+                      }
+                    | undefined;
+                for (
+                    let size = 0;
+                    size <= guardableIndices.length && !chosen;
+                    size++
+                ) {
+                    chosen = pickSubset(size, 0, []);
+                }
+
+                if (!chosen) {
+                    // Outcome depends on a WeakMap without a usable runtime lookup local;
+                    // skip cleanly rather than conflating or omitting guards.
+                    continue;
+                }
+
+                for (const bucket of chosen.buckets) {
+                    const guards: ShaderViewDerivationEntry["discreteGuards"] =
+                        [
+                            ...baseGuards,
+                            ...chosen.guards.map((tableIdx, g) => ({
+                                paramIndex: -1,
+                                local: guardLocals[tableIdx]!,
+                                value: bucket.bits[g]!,
+                            })),
+                        ];
+                    registerOutcome(baseId, bucket.outcome, guards);
+                }
             }
         }
 
@@ -1159,22 +2003,37 @@ export function spellShaderViewDerivationCpp(
     viewCpp: string,
     paramAs: (local: IrLocal, want: "number" | "boolean" | "string") => string,
 ): string[] {
-    // Group entries by discrete guard signature so each guard arm gets one `switch`.
-    const groups = new Map<
+    // Partition entries by the set of guarded locals first so each distinct
+    // guard set gets its own independent `switch` or `if / else if` chain.
+    const chains = new Map<
         string,
-        {
-            guards: ShaderViewDerivationEntry["discreteGuards"];
-            cases: ShaderViewDerivationEntry[];
-        }
+        Map<
+            string,
+            {
+                guards: ShaderViewDerivationEntry["discreteGuards"];
+                cases: ShaderViewDerivationEntry[];
+            }
+        >
     >();
     for (const entry of derivation.entries) {
-        const key = entry.discreteGuards
-            .map((g) => `${g.paramIndex}=${JSON.stringify(g.value)}`)
+        const guardSetKey = entry.discreteGuards
+            .map((g) => `${g.paramIndex}:${g.local.id}`)
+            .join(",");
+        let groups = chains.get(guardSetKey);
+        if (!groups) {
+            groups = new Map();
+            chains.set(guardSetKey, groups);
+        }
+        const valueKey = entry.discreteGuards
+            .map(
+                (g) =>
+                    `${g.paramIndex}:${g.local.id}=${JSON.stringify(g.value)}`,
+            )
             .join("&&");
-        let group = groups.get(key);
+        let group = groups.get(valueKey);
         if (!group) {
             group = { guards: entry.discreteGuards, cases: [] };
-            groups.set(key, group);
+            groups.set(valueKey, group);
         }
         group.cases.push(entry);
     }
@@ -1183,43 +2042,45 @@ export function spellShaderViewDerivationCpp(
     lines.push(
         `{ const std::uint32_t bbl_view_src = bbl::shader_material_view_variant(${engineCpp}, ${viewCpp});`,
     );
-    let firstGroup = true;
-    for (const { guards, cases } of groups.values()) {
-        if (guards.length > 0) {
-            const cond = guards
-                .map((g) => {
-                    const expr =
-                        typeof g.value === "number"
-                            ? `${paramAs(g.local, "number")} == ${Number.isInteger(g.value) ? `${g.value}.0` : String(g.value)}`
-                            : typeof g.value === "boolean"
-                              ? `${paramAs(g.local, "boolean")} == ${g.value ? "true" : "false"}`
-                              : `${paramAs(g.local, "string")} == std::string(${stringLiteral(g.value)})`;
-                    return guards.length > 1 ? `(${expr})` : expr;
-                })
-                .join(" && ");
-            lines.push(`${firstGroup ? "if" : "else if"} (${cond}) {`);
+    for (const groups of chains.values()) {
+        let firstGroup = true;
+        for (const { guards, cases } of groups.values()) {
+            if (guards.length > 0) {
+                const cond = guards
+                    .map((g) => {
+                        const expr =
+                            typeof g.value === "number"
+                                ? `${paramAs(g.local, "number")} == ${Number.isInteger(g.value) ? `${g.value}.0` : String(g.value)}`
+                                : typeof g.value === "boolean"
+                                  ? `${paramAs(g.local, "boolean")} == ${g.value ? "true" : "false"}`
+                                  : `${paramAs(g.local, "string")} == std::string(${stringLiteral(g.value)})`;
+                        return guards.length > 1 ? `(${expr})` : expr;
+                    })
+                    .join(" && ");
+                lines.push(`${firstGroup ? "if" : "else if"} (${cond}) {`);
+            }
+            lines.push("switch (bbl_view_src) {");
+            for (const c of cases) {
+                const extraUniforms = c.runtimeUniforms
+                    .map((u) => {
+                        const laneExprs = u.lanes.map((lane) =>
+                            lane.kind === "param"
+                                ? paramAs(lane.local, "number")
+                                : Number.isInteger(lane.value)
+                                  ? `${lane.value}.0`
+                                  : String(lane.value),
+                        );
+                        return `bbl::set_shader_uniform(${engineCpp}, ${viewCpp}, ${stringLiteral(u.name)}, std::array<double, ${laneExprs.length}>{${laneExprs.join(", ")}});`;
+                    })
+                    .join(" ");
+                lines.push(
+                    `case ${c.sourceVariantId}u: bbl::derive_shader_material_view(${engineCpp}, ${viewCpp}, ${c.derivedVariantId}u, ${c.transmissive ? "true" : "false"});${extraUniforms ? ` ${extraUniforms}` : ""} break;`,
+                );
+            }
+            lines.push("default: break; }");
+            if (guards.length > 0) lines.push("}");
+            firstGroup = false;
         }
-        lines.push("switch (bbl_view_src) {");
-        for (const c of cases) {
-            const extraUniforms = c.runtimeUniforms
-                .map((u) => {
-                    const laneExprs = u.lanes.map((lane) =>
-                        lane.kind === "param"
-                            ? paramAs(lane.local, "number")
-                            : Number.isInteger(lane.value)
-                              ? `${lane.value}.0`
-                              : String(lane.value),
-                    );
-                    return `bbl::set_shader_uniform(${engineCpp}, ${viewCpp}, ${stringLiteral(u.name)}, std::array<double, ${laneExprs.length}>{${laneExprs.join(", ")}});`;
-                })
-                .join(" ");
-            lines.push(
-                `case ${c.sourceVariantId}u: bbl::derive_shader_material_view(${engineCpp}, ${viewCpp}, ${c.derivedVariantId}u, ${c.transmissive ? "true" : "false"});${extraUniforms ? ` ${extraUniforms}` : ""} break;`,
-            );
-        }
-        lines.push("default: break; }");
-        if (guards.length > 0) lines.push("}");
-        firstGroup = false;
     }
     lines.push("}");
     return lines;

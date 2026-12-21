@@ -18670,6 +18670,703 @@ void main();
     );
 });
 
+test("derives WeakMap-registered ShaderMaterial views across multi-hop helpers, runtime uniforms, getters, and depthOnlyFragment", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    isShaderMaterial,
+    isStandardMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type MaterialView,
+    type ShaderMaterial,
+    type ShaderUniformDecl,
+} from "babylon-lite";
+
+interface SurfaceContract {
+    input: "VertexOutput" | "CustomVaryings";
+    surface: "terrain" | "prop";
+}
+const contracts = new WeakMap<Material, SurfaceContract>();
+
+function registerSurface(
+    material: ShaderMaterial,
+    surface: SurfaceContract["surface"],
+    input: SurfaceContract["input"] = "VertexOutput",
+): void {
+    const target = material;
+    contracts.set(target, { input, surface });
+}
+
+function registerPropSurface(material: ShaderMaterial): void {
+    registerSurface(material, "prop");
+}
+
+const INSTANCE_FIELD = "@location(13) @interpolate(flat) tagInstance: u32,";
+const TAG_BASE_UNIFORM: ShaderUniformDecl = {
+    name: "uTagBase",
+    type: "vec4<f32>",
+    defaultValue: [1, 0, 0, 0],
+};
+
+function withInstanceField(source: string, input: SurfaceContract["input"]): string {
+    const entry = \`struct \${input} {\`;
+    if (source.split(entry).length !== 2) throw new Error("expected one struct");
+    if (source.includes("@location(13)")) throw new Error("occupied");
+    return source.replace(entry, \`\${entry}\\n  \${INSTANCE_FIELD}\`);
+}
+
+function captureVertex(source: string, input: SurfaceContract["input"]): string {
+    const sig = \`fn mainVertex(input: VertexInput) -> \${input}\`;
+    const entry = \`@vertex \${sig}\`;
+    if (source.split(entry).length !== 2) throw new Error("expected vertex");
+    const body = withInstanceField(source, input).replace(
+        entry,
+        \`fn visibleVertex(input: VertexInput) -> \${input}\`,
+    );
+    return \`\${body}\\n@vertex fn mainVertex(input: VertexInput, @builtin(instance_index) inst: u32) -> \${input} {
+  var out = visibleVertex(input);
+  out.tagInstance = inst;
+  return out;
+}\`;
+}
+
+function captureFragment(
+    source: string,
+    contract: SurfaceContract,
+    depthOnly = false,
+): string {
+    const sig = \`fn mainFragment(input: \${contract.input}) -> @location(0) vec4<f32>\`;
+    const entry = \`@fragment \${sig}\`;
+    if (source.split(entry).length !== 2) throw new Error("expected fragment");
+    const frag = (
+        depthOnly ? source : withInstanceField(source, contract.input)
+    ).replace(entry, \`fn visibleSurface(input: \${contract.input}) -> vec4<f32>\`);
+    if (depthOnly) {
+        return \`\${frag}\\n@fragment fn mainFragment(input: \${contract.input}) {
+  _ = visibleSurface(input);
+}\`;
+    }
+    return \`\${frag}\\n@fragment \${sig} {
+  _ = visibleSurface(input);
+  let id = u32(shaderUniforms.uTagBase.x) + input.tagInstance;
+  return vec4<f32>(f32(id & 255u) / 255.0, 0.0, 0.0, 1.0);
+}\`;
+}
+
+interface UniformSlot {
+    decl: ShaderUniformDecl;
+    value: Float32Array;
+}
+type UniformState = ShaderMaterial & {
+    _uniformValues: Map<string, UniformSlot>;
+    _uniformVersion: number;
+    _resourceVersion: number;
+    _uboVersion: number;
+};
+
+function viewRevision(readSource: () => number): PropertyDescriptor {
+    let seen = readSource();
+    let revision = seen;
+    return {
+        get: () => {
+            const cur = readSource();
+            if (cur !== seen) {
+                seen = cur;
+                revision++;
+            }
+            return revision;
+        },
+        set: () => {
+            revision++;
+        },
+        enumerable: true,
+        configurable: true,
+    };
+}
+
+function withTagBaseUniform(
+    view: ShaderMaterial & MaterialView,
+    source: ShaderMaterial,
+    base: number,
+): void {
+    if (!Number.isInteger(base) || base < 1 || base > 0xffffff) {
+        throw new RangeError("invalid tag base");
+    }
+    const src = source as UniformState;
+    const uniformValues = new Map<string, UniformSlot>(src._uniformValues);
+    uniformValues.set(TAG_BASE_UNIFORM.name, {
+        decl: TAG_BASE_UNIFORM,
+        value: Float32Array.of(base, 0, 0, 0),
+    });
+    Object.defineProperties(view, {
+        uniformDecls: {
+            value: [
+                ...source.uniformDecls.filter((d) => d.name !== TAG_BASE_UNIFORM.name),
+                TAG_BASE_UNIFORM,
+            ],
+            enumerable: true,
+            configurable: true,
+        },
+        _uniformValues: { value: uniformValues, enumerable: true, configurable: true },
+        _uniformVersion: viewRevision(() => src._uniformVersion),
+        _resourceVersion: viewRevision(() => src._resourceVersion),
+        _uboVersion: viewRevision(() => src._uboVersion),
+    });
+}
+
+const CLEAR_MASK: GPUBlendState = {
+    color: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+    alpha: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+};
+
+function deriveDepthOnlyView(material: Material): ShaderMaterial | null {
+    const contract = contracts.get(material);
+    if (!contract) return null;
+    const source = material as ShaderMaterial;
+    if (source.needAlphaBlending) return null;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial & MaterialView;
+    Object.defineProperties(view, {
+        fragmentSource: { value: captureFragment(source.fragmentSource, contract, true) },
+        depthOnlyFragment: { value: true },
+    });
+    return view;
+}
+
+function deriveSurfaceTagView(material: Material, tagBase = 1): Material | null {
+    if (isStandardMaterial(material)) return material;
+    const contract = contracts.get(material);
+    if (!contract && !isShaderMaterial(material)) return null;
+    const source = material as ShaderMaterial;
+    if (!contract && source.depthWrite && !source.needAlphaBlending) return null;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial & MaterialView;
+    if (contract && !source.needAlphaBlending) {
+        Object.defineProperty(view, "vertexSource", {
+            value: captureVertex(source.vertexSource, contract.input),
+            configurable: true,
+        });
+        Object.defineProperty(view, "fragmentSource", {
+            value: captureFragment(source.fragmentSource, contract, false),
+            configurable: true,
+        });
+        withTagBaseUniform(view, source, tagBase);
+    } else {
+        Object.defineProperty(view, "blend", {
+            value: CLEAR_MASK,
+            configurable: true,
+        });
+    }
+    Object.defineProperty(view, "transmissive", { value: false, configurable: true });
+    return view;
+}
+
+function makePropMaterial(tint: number): { material: ShaderMaterial } {
+    const material = createShaderMaterial({
+        vertexSource: \`struct VertexOutput {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vWorldPos: vec3<f32>,
+};
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vWorldPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOutput {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vWorldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vWorldPos + shaderSystem.cameraPosition * 0.0 + shaderUniforms.uTint.rgb, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: [
+            "worldViewProjection",
+            "cameraPosition",
+            { name: "uTint", type: "vec4<f32>", defaultValue: [tint, 0, 0, 1] },
+        ],
+        samplers: [],
+    });
+    return { material };
+}
+
+function makeTerrainMaterial(): ShaderMaterial {
+    const material = createShaderMaterial({
+        vertexSource: \`struct CustomVaryings {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vPos: vec3<f32>,
+};
+@vertex fn mainVertex(input: VertexInput) -> CustomVaryings {
+  var out: CustomVaryings;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct CustomVaryings {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: CustomVaryings) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+    });
+    registerSurface(material, "terrain", "CustomVaryings");
+    return material;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const propA = makePropMaterial(Math.random());
+    const propB = makePropMaterial(Math.random());
+    registerPropSurface(propA.material);
+    registerPropSurface(propB.material);
+    const terrain = makeTerrainMaterial();
+    const mask = createShaderMaterial({
+        vertexSource: \`struct VertexOutput { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOutput { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+        depthWrite: false,
+    });
+    const dynamicBase = Math.floor(Math.random() * 100) + 1;
+    const v1 = deriveSurfaceTagView(propA.material, dynamicBase);
+    const v2 = deriveSurfaceTagView(terrain, dynamicBase);
+    const v3 = deriveSurfaceTagView(mask);
+    const d1 = deriveDepthOnlyView(propA.material);
+    const d2 = deriveDepthOnlyView(terrain);
+    void v1;
+    void v2;
+    void v3;
+    void d1;
+    void d2;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-weakmap-capture.ts" },
+    );
+    // Both view functions must emit derived cases (including depthOnlyFragment and runtime uniform updates).
+    const deriveMatches =
+        cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.ok(
+        deriveMatches.length >= 5,
+        `expected derived cases for registered prop, terrain, mask, and depth-only views, found ${deriveMatches.length}`,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_shader_uniform\([^,]+,\s*[^,]+,\s*"uTagBase",\s*std::array<double,\s*4>\{[^}]+,\s*0\.0,\s*0\.0,\s*0\.0\}\)/,
+        "runtime number parameter updates uTagBase uniform on derived view",
+    );
+    assert.ok(
+        manifest.customShaderPrograms.some(
+            (program) =>
+                program.uniforms.includes("uTagBase:vec4<f32>") &&
+                program.uniforms.includes("cameraPosition") &&
+                !program.uniforms.includes("cameraPosition:vec3<f32>") &&
+                program.vertexSource.includes("tagInstance: u32"),
+        ),
+        "derived capture shader adds uTagBase, preserves cameraPosition as a system uniform, and injects u32 varying",
+    );
+    assert.ok(
+        manifest.customShaderPrograms.some(
+            (program) =>
+                program.depthOnlyFragment === true &&
+                program.fragmentSource.includes("visibleSurface(input)"),
+        ),
+        "depth-only derived view registers a depthOnlyFragment shader program",
+    );
+});
+
+test("guards conditional WeakMap ShaderMaterial view derivations on runtime WeakMap lookup", () => {
+    const { cpp } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    isShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+const contracts = new WeakMap<Material, { tag: string }>();
+
+function makeSharedVariant(registerIt: boolean): ShaderMaterial {
+    const material = createShaderMaterial({
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+        depthWrite: false,
+    });
+    if (registerIt) contracts.set(material, { tag: "receiver" });
+    return material;
+}
+
+const CLEAR_MASK: GPUBlendState = {
+    color: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+    alpha: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+};
+
+function deriveConditionalView(material: Material): Material | null {
+    const contract = contracts.get(material);
+    if (!contract && !isShaderMaterial(material)) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    if (contract) {
+        Object.defineProperty(view, "fragmentSource", {
+            value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}\`,
+            configurable: true,
+        });
+    } else {
+        Object.defineProperty(view, "blend", {
+            value: CLEAR_MASK,
+            configurable: true,
+        });
+    }
+    return view;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const a = makeSharedVariant(Math.random() > 0.5);
+    const b = makeSharedVariant(false);
+    const va = deriveConditionalView(a);
+    const vb = deriveConditionalView(b);
+    void va;
+    void vb;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-conditional-weakmap.ts" },
+    );
+    assert.match(cpp, /if \([^)]*contract[^)]*== true\)/);
+    assert.match(cpp, /else if \([^)]*contract[^)]*== false\)/);
+});
+
+test("keeps per-call ShaderMaterial variants separate across a shared multi-variant factory and WeakMap contracts", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+interface VariantContract {
+    label: "alpha" | "beta";
+}
+const contracts = new WeakMap<Material, VariantContract>();
+
+function makeMaterial(kind: "alpha" | "beta" | "plain"): ShaderMaterial {
+    return createShaderMaterial({
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, \${kind === "alpha" ? "0.2" : kind === "beta" ? "0.6" : "1.0"});
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+    });
+}
+
+function registerContract(
+    material: ShaderMaterial,
+    label: VariantContract["label"],
+): void {
+    contracts.set(material, { label });
+}
+
+function deriveTaggedView(material: Material): Material | null {
+    const contract = contracts.get(material);
+    if (!contract) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const color =
+        contract.label === "alpha"
+            ? "vec4<f32>(0.25, 0.0, 0.0, 1.0)"
+            : "vec4<f32>(0.0, 0.75, 0.0, 1.0)";
+    Object.defineProperty(view, "fragmentSource", {
+        value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return \${color};
+}\`,
+        configurable: true,
+    });
+    return view;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const matAlpha = makeMaterial("alpha");
+    const matBeta = makeMaterial("beta");
+    const matPlain = makeMaterial("plain");
+    registerContract(matAlpha, "alpha");
+    registerContract(matBeta, "beta");
+    const va = deriveTaggedView(matAlpha);
+    const vb = deriveTaggedView(matBeta);
+    const vp = deriveTaggedView(matPlain);
+    void va;
+    void vb;
+    void vp;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-shared-factory-variants.ts" },
+    );
+    const deriveMatches =
+        cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.equal(
+        deriveMatches.length,
+        2,
+        `expected exactly two derived cases (alpha and beta, excluding unregistered plain), found ${deriveMatches.length}`,
+    );
+    assert.match(
+        cpp,
+        /case 0u: bbl::derive_shader_material_view\([^,]+,\s*[^,]+,\s*3u,/,
+    );
+    assert.match(
+        cpp,
+        /case 1u: bbl::derive_shader_material_view\([^,]+,\s*[^,]+,\s*4u,/,
+    );
+    assert.doesNotMatch(cpp, /case 2u:/);
+    assert.ok(
+        manifest.customShaderPrograms[3]?.fragmentSource.includes(
+            "vec4<f32>(0.25, 0.0, 0.0, 1.0)",
+        ),
+        "alpha variant derives its own contract fragment",
+    );
+    assert.ok(
+        manifest.customShaderPrograms[4]?.fragmentSource.includes(
+            "vec4<f32>(0.0, 0.75, 0.0, 1.0)",
+        ),
+        "beta variant derives its own contract fragment",
+    );
+});
+
+test("guards multi-WeakMap ShaderMaterial view derivations across all participating tables and skips unguarded or conflicting combinations", () => {
+    const multiSource = (body: string, registerExtra = "") => `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+const primaryMap = new WeakMap<Material, { mode: string }>();
+const secondaryMap = new WeakMap<Material, { color: string }>();
+
+function makeShared(
+    withPrimary: boolean,
+    withSecondary: boolean,
+): ShaderMaterial {
+    const material = createShaderMaterial({
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+    });
+    if (withPrimary) primaryMap.set(material, { mode: "primary" });
+    if (withSecondary) {
+        secondaryMap.set(material, { color: "vec4<f32>(0.0, 0.0, 1.0, 1.0)" });
+    }
+    return material;
+}
+
+${body}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const a = makeShared(Math.random() > 0.5, Math.random() > 0.5);
+    const b = makeShared(false, false);
+    ${registerExtra}
+    const va = deriveMultiView(a);
+    const vb = deriveMultiView(b);
+    void va;
+    void vb;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`;
+
+    // 1. Both WeakMaps have top-level lookup locals: all 3 derived combinations are guarded on both locals.
+    const guarded = compileIrSource(
+        multiSource(`function deriveMultiView(material: Material): Material | null {
+    const primary = primaryMap.get(material);
+    const secondary = secondaryMap.get(material);
+    if (!primary && !secondary) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const color =
+        primary && secondary
+            ? "vec4<f32>(1.0, 1.0, 0.0, 1.0)"
+            : primary
+              ? "vec4<f32>(1.0, 0.0, 0.0, 1.0)"
+              : secondary!.color;
+    Object.defineProperty(view, "fragmentSource", {
+        value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return \${color};
+}\`,
+        configurable: true,
+    });
+    return view;
+}`),
+        { fileName: "shader-material-view-multi-weakmap-guarded.ts" },
+    );
+    const guardedDerives =
+        guarded.cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.equal(guardedDerives.length, 3);
+    assert.match(
+        guarded.cpp,
+        /if \(\([^)]*primary[^)]*== true\) && \([^)]*secondary[^)]*== true\)\)/,
+    );
+    assert.match(
+        guarded.cpp,
+        /else if \(\([^)]*primary[^)]*== true\) && \([^)]*secondary[^)]*== false\)\)/,
+    );
+    assert.match(
+        guarded.cpp,
+        /else if \(\([^)]*primary[^)]*== false\) && \([^)]*secondary[^)]*== true\)\)/,
+    );
+
+    // 2. Secondary WeakMap affects the outcome without a top-level lookup local: skip cleanly without conflation.
+    const unguardedSecondary = compileIrSource(
+        multiSource(`function readSecondary(material: Material): { color: string } | undefined {
+    return secondaryMap.get(material);
+}
+function deriveMultiView(material: Material): Material | null {
+    const primary = primaryMap.get(material);
+    if (!primary && !readSecondary(material)) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const color =
+        primary && readSecondary(material)
+            ? "vec4<f32>(1.0, 1.0, 0.0, 1.0)"
+            : primary
+              ? "vec4<f32>(1.0, 0.0, 0.0, 1.0)"
+              : readSecondary(material)!.color;
+    Object.defineProperty(view, "fragmentSource", {
+        value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return \${color};
+}\`,
+        configurable: true,
+    });
+    return view;
+}`),
+        { fileName: "shader-material-view-multi-weakmap-unguarded.ts" },
+    );
+    assert.doesNotMatch(
+        unguardedSecondary.cpp,
+        /bbl::derive_shader_material_view\(/,
+    );
+
+    // 3. Secondary WeakMap has conflicting payloads for the same variant: skip cleanly instead of picking values[0].
+    const conflictingSecondary = compileIrSource(
+        multiSource(
+            `function deriveMultiView(material: Material): Material | null {
+    const primary = primaryMap.get(material);
+    const secondary = secondaryMap.get(material);
+    if (!primary || !secondary) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    Object.defineProperty(view, "fragmentSource", {
+        value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return \${secondary.color};
+}\`,
+        configurable: true,
+    });
+    return view;
+}`,
+            `const c = makeShared(true, false);
+    secondaryMap.set(c, { color: "vec4<f32>(0.0, 1.0, 0.0, 1.0)" });
+    const vc = deriveMultiView(c);
+    void vc;`,
+        ),
+        { fileName: "shader-material-view-multi-weakmap-conflict.ts" },
+    );
+    assert.doesNotMatch(
+        conflictingSecondary.cpp,
+        /bbl::derive_shader_material_view\(/,
+    );
+});
+
 function compilePick(body: string, publicDir?: string) {
     return compileIrSource(
         `import { createEngine, createSceneContext, createGpuPicker, pickAsync, type Mesh, type PickDiscardRule } from "babylon-lite";
