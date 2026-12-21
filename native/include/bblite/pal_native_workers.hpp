@@ -127,6 +127,17 @@ public:
     /** The most threads it runs at once. */
     std::size_t capacity() const noexcept { return limit_.load(std::memory_order_relaxed); }
 
+    /** Approximate number of workers currently idle or still spawnable (less queued work). */
+    std::size_t idle_count() const noexcept {
+        const std::size_t idle = idle_atomic_.load(std::memory_order_relaxed);
+        const std::size_t live = live_threads_atomic_.load(std::memory_order_relaxed);
+        const std::size_t limit = limit_.load(std::memory_order_relaxed);
+        const std::size_t queued = queued_atomic_.load(std::memory_order_relaxed);
+        const std::size_t unspawned = limit > live ? limit - live : 0u;
+        const std::size_t available = idle + unspawned;
+        return available > queued ? available - queued : 0u;
+    }
+
     /** Reduce worker capacity when the physics solver activates so overlapping loads do not oversubscribe. */
     void reserve_physics_threads(unsigned count) noexcept {
         const unsigned hardware = std::thread::hardware_concurrency();
@@ -145,9 +156,13 @@ public:
                 throw std::logic_error("Native workers are shutting down.");
             exited = take_exited();
             // Every idle thread already has queued work waiting for it.
-            if (queue_.size() >= idle_ && threads_.size() < limit_.load(std::memory_order_relaxed))
+            if (queue_.size() >= idle_ && threads_.size() < limit_.load(std::memory_order_relaxed)) {
                 threads_.emplace_back([this] { serve(); });
+                ++live_threads_;
+                live_threads_atomic_.store(live_threads_, std::memory_order_relaxed);
+            }
             queue_.push_back(std::move(item));
+            queued_atomic_.store(queue_.size(), std::memory_order_relaxed);
         }
         wake_.notify_one();
     }
@@ -165,18 +180,26 @@ private:
         std::unique_lock lock(mutex_);
         for (;;) {
             ++idle_;
+            idle_atomic_.store(idle_, std::memory_order_relaxed);
             const bool woken =
                 wake_.wait_for(lock, idle_exit, [&] { return stopping_ || !queue_.empty(); });
             --idle_;
-            if (stopping_)
+            idle_atomic_.store(idle_, std::memory_order_relaxed);
+            if (stopping_) {
+                --live_threads_;
+                live_threads_atomic_.store(live_threads_, std::memory_order_relaxed);
                 return;
+            }
             if (!woken) {
                 // Joined by the next submission, or at exit.
+                --live_threads_;
+                live_threads_atomic_.store(live_threads_, std::memory_order_relaxed);
                 exited_.push_back(std::this_thread::get_id());
                 return;
             }
             auto item = std::move(queue_.front());
             queue_.pop_front();
+            queued_atomic_.store(queue_.size(), std::memory_order_relaxed);
             lock.unlock();
             item->run();
             item.reset();
@@ -204,7 +227,11 @@ private:
     std::vector<JoiningThread> threads_;
     std::vector<std::thread::id> exited_;
     std::size_t idle_ = 0;
+    std::size_t live_threads_ = 0;
     bool stopping_ = false;
+    std::atomic<std::size_t> idle_atomic_{0};
+    std::atomic<std::size_t> live_threads_atomic_{0};
+    std::atomic<std::size_t> queued_atomic_{0};
     std::atomic<std::size_t> limit_{2};
 };
 

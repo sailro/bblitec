@@ -6,6 +6,7 @@ public:
     explicit GltfLoadPromise(T value) : result_(std::in_place_index<1>, std::move(value)) {}
     explicit operator bool() const { return result_.index() != 0; }
     bool fulfilled() const { return result_.index() == 1; }
+    /** Non-destructive await: returns a shared reference so multiple consumers may read without moving or recomputing. */
     const T& get() const {
         if (result_.index() == 0) throw std::runtime_error("Cannot await an absent glTF promise.");
         if (const auto* error = std::get_if<2>(&result_)) std::rethrow_exception(*error);

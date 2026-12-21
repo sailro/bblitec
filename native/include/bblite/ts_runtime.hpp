@@ -307,6 +307,8 @@ public:
     using string_t = nlohmann::json::string_t;
     using binary_t = nlohmann::json::binary_t;
 
+    JsonValueSaxConsumer() { stack_.reserve(16); }
+
     bool null() { return push_value(JsonValue()); }
     bool boolean(bool val) { return push_value(JsonValue(JsonValue::Storage{val})); }
     bool number_integer(number_integer_t val) {
@@ -390,7 +392,7 @@ private:
 
 } // namespace detail
 
-inline JsonValue json_parse(const std::string& text) {
+inline JsonValue json_parse(std::string_view text) {
     detail::JsonValueSaxConsumer consumer;
     nlohmann::json::sax_parse(text, &consumer);
     return consumer.take_root();

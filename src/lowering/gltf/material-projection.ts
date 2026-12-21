@@ -532,15 +532,27 @@ std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(const Jso
     }
     return pairs;
 }
-/** The material inputs prepare_gltf settled off the realm, for load_material to take. */
+/** One staged glTF material settled off the realm, ready for store_material_record. */
+struct GltfPreparedMaterial {
+    MaterialRecord record;
+    std::size_t source_material_index = 0;
+    GltfPbrValue source_properties;
+};
+/** The material inputs prepare_gltf settled off the realm, for load_gltf to consume. */
 struct GltfPreparedMaterials {
-    /** Each document image's embedded bytes. */
+    /** Each document image's embedded (or pre-decoded RGBA) bytes; read non-destructively so shared images never recopy/redecode. */
     std::vector<GltfLoadPromise<TextureData>> images;
     /** compositeOrm bitmaps by metallic-roughness and occlusion image index. */
     std::map<std::pair<std::size_t, std::size_t>, GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>> orm_composites;
+    /** Staged planned materials, in mesh_plan.materials order. */
+    std::vector<GltfLoadPromise<GltfPreparedMaterial>> staged_materials;
+    /** Settled header validation for KHR_materials_variants scheduling metadata. */
+    GltfLoadPromise<bool> variant_plan_check;
+    /** Staged variant materials, in variant_plan.materials order. */
+    std::vector<GltfLoadPromise<MaterialRecord>> staged_variant_materials;
+    bool materials_staged = false;
 };
-MaterialHandle load_material(
-    Engine& engine,
+MaterialRecord build_gltf_material(
     const JsonObject& material_json,
     const GltfCoreMaterial& core,
     const ts::ArrayBuffer& buffer,
@@ -561,7 +573,7 @@ MaterialHandle load_material(
     bool variant_material = false,
     GltfPbrValue* source_properties = nullptr,
     bool base_color_module = false,
-    GltfPreparedMaterials* prepared = nullptr) {
+    const GltfPreparedMaterials* prepared = nullptr) {
     static_cast<void>(material_json);
     MaterialRecord material;
 ${pbrMaterialRecordSeedCpp("material", "    ")}
@@ -598,7 +610,8 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
     const auto decode = [&](const GltfMaterialImage& image) {
         if (image->decoded) return *image->decoded;
         if (!decode_image) throw std::runtime_error("Missing glTF bitmap decoder.");
-        return decode_image(image_data(buffer, container, views, images, image->index));
+        return decode_image(read_prepared(prepared ? &prepared->images : nullptr, image->index,
+            [&] { return image_data(buffer, container, views, images, image->index); }));
     };
     context.composite_orm = [&](const GltfMaterialImage& mr, const GltfMaterialImage& occ) -> std::shared_ptr<const pal::DecodedImage> {
         if (prepared && !mr->decoded && !occ->decoded) {
@@ -657,7 +670,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
                 result.rgba_height = static_cast<std::uint32_t>(image.height);
             } else {
                 const auto index = texture.image->index;
-                result = take_prepared(prepared ? &prepared->images : nullptr, index,
+                result = read_prepared(prepared ? &prepared->images : nullptr, index,
                     [&] { return image_data(buffer, container, views, images, index); });
             }
         }
@@ -806,6 +819,6 @@ ${
     }
     ${materialTexture("anisotropy_transform")}
     if (source_properties) *source_properties = props;
-    return store_material_record(engine, std::move(material));
+    return material;
 }`;
 }

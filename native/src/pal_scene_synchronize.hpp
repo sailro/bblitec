@@ -385,11 +385,20 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
         auto shared = std::make_shared<SharedDecode>();
         shared->sources = std::move(sources);
         shared->decode_indices.reserve(shared->sources.size());
+        std::size_t inline_rgba_bytes = 0;
+        constexpr std::size_t inline_predecoded_budget = 256u * 1024u;
         for (std::size_t i = 0; i < shared->sources.size(); ++i) {
             const TextureData& data = shared->sources[i].data;
             if (!data.float_texels && data.compressed.mips.empty()) {
+                const bool predecoded_rgba = data.rgba_width && data.rgba_height &&
+                                             !data.invert_y && !data.premultiply_alpha;
                 if (!data.has_image()) {
                     // Build 1x1 fallback texels inline so fallback-only batches skip worker wakeup.
+                    shared->sources[i].decoded =
+                        decode_uploadable_image(data, shared->sources[i].fallback);
+                } else if (predecoded_rgba &&
+                           data.bytes.size() <= inline_predecoded_budget - inline_rgba_bytes) {
+                    inline_rgba_bytes += data.bytes.size();
                     shared->sources[i].decoded =
                         decode_uploadable_image(data, shared->sources[i].fallback);
                 } else {
@@ -558,12 +567,19 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
         upstream::require_shader_external_textures(engine, *checked);
 #endif
     auto textures = prepare_scene_textures(engine, std::move(plans), cache, prepare, native);
-    while (textures.advance())
-        co_yield false;
-    const auto prepared = textures.result();
 #if BBLITE_WORKERS
-    // Parallel pure-CPU vertex packing & shared-geometry hashing for unique (geometry, mesh) pairs
-    // before GPU buffer uploads run on this thread.
+    // Kick off scene texture decode/GPU upload asynchronously so pure-CPU vertex prepacking
+    // overlaps with texture preparation instead of waiting serially. Both operate on disjoint
+    // immutable state: `prepare_scene_textures` reads materials/textures, while prepacking
+    // reads immutable `engine.geometries` / `engine.meshes` and writes per-task outputs.
+    bool textures_pending = false;
+    if (native && !detail::on_native_worker) {
+        FrameDriver::SuspendSetupPark suspend_park;
+        textures_pending = textures.advance();
+    } else {
+        while (textures.advance())
+            co_yield false;
+    }
     PrepackedSceneMeshMap prepacked_meshes;
     if (native && !detail::on_native_worker) {
         struct PrepackTask {
@@ -577,7 +593,7 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
         std::unordered_map<PrepackedSceneMeshKey, std::size_t, PrepackedSceneMeshKeyHash>
             task_index;
         std::size_t total_vertices = 0;
-        constexpr std::size_t parallel_prepack_min_vertices = 4096u;
+        constexpr std::size_t parallel_prepack_min_vertices = 512u;
         const auto collect_plan = [&](const upstream::RenderPlan& rows) {
             for (const upstream::RenderItem& item : rows.items) {
                 const ModelGeometry& geometry = engine.geometries[item.geometry];
@@ -607,60 +623,87 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
         collect_plan(plan);
         for (const upstream::RenderPlan& overlay : overlays)
             collect_plan(overlay);
-        if (tasks.size() >= 2u && total_vertices >= 2u * parallel_prepack_min_vertices) {
+        const bool run_parallel_prepack =
+            tasks.size() >= 2u && total_vertices >= 2u * parallel_prepack_min_vertices;
+        const bool run_overlap_prepack = textures_pending && !tasks.empty();
+        if (run_parallel_prepack || run_overlap_prepack) {
             const std::size_t worker_count =
-                std::min(tasks.size(), NativeWorkers::instance().capacity());
-            if (worker_count >= 2u) {
-                struct SharedPack {
-                    std::vector<PrepackTask> tasks;
-                    std::atomic<std::size_t> next{0};
-                };
-                auto shared = std::make_shared<SharedPack>();
-                shared->tasks = std::move(tasks);
-                const auto drain = [shared] {
-                    for (;;) {
-                        const std::size_t index =
-                            shared->next.fetch_add(1, std::memory_order_relaxed);
-                        if (index >= shared->tasks.size())
-                            break;
-                        PrepackTask& task = shared->tasks[index];
-                        task.result.vertices = mesh_gpu_vertices(*task.geometry, *task.mesh);
-                        if (task.need_identity) {
-                            task.result.identity = shared_geometry_identity(
-                                task.result.vertices, mesh_gpu_indices(*task.geometry));
-                        }
+                run_parallel_prepack ? std::min(tasks.size(), NativeWorkers::instance().capacity())
+                                     : 1u;
+            struct SharedPack {
+                std::vector<PrepackTask> tasks;
+                std::atomic<std::size_t> next{0};
+            };
+            auto shared = std::make_shared<SharedPack>();
+            shared->tasks = std::move(tasks);
+            const auto run_one = [](PrepackTask& task) {
+                task.result.vertices = mesh_gpu_vertices(*task.geometry, *task.mesh);
+                if (task.need_identity) {
+                    task.result.identity = shared_geometry_identity(
+                        task.result.vertices, mesh_gpu_indices(*task.geometry));
+                }
+            };
+            const auto worker_drain = [shared, run_one] {
+                for (;;) {
+                    const std::size_t index =
+                        shared->next.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= shared->tasks.size())
+                        break;
+                    run_one(shared->tasks[index]);
+                }
+            };
+            // Run synchronously with cooperative work-stealing so no worker thread can
+            // ever outlive raw pointers into `engine.geometries` / `engine.meshes`.
+            const std::size_t helper_count = worker_count > 1u ? worker_count - 1u : 0u;
+            std::vector<NativeWork<void>> pending;
+            pending.reserve(helper_count);
+            std::exception_ptr first_error;
+            try {
+                for (std::size_t helper = 0; helper < helper_count; ++helper)
+                    pending.push_back(start_native_work(worker_drain));
+                for (;;) {
+                    const std::size_t index =
+                        shared->next.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= shared->tasks.size())
+                        break;
+                    run_one(shared->tasks[index]);
+                    // Non-blocking poll so texture Phase 1 -> Phase 2 GPU upload transitions
+                    // immediately without waiting for all vertex prepacking to finish.
+                    if (textures_pending) {
+                        FrameDriver::SuspendSetupPark suspend_park;
+                        textures_pending = textures.advance();
                     }
-                };
-                // Run synchronously with cooperative work-stealing so no worker thread can
-                // ever outlive raw pointers into `engine.geometries` / `engine.meshes`.
-                const std::size_t helper_count = worker_count - 1u;
-                std::vector<NativeWork<void>> pending;
-                pending.reserve(helper_count);
-                std::exception_ptr first_error;
+                }
+            } catch (...) {
+                if (!first_error)
+                    first_error = std::current_exception();
+                textures_pending = false;
+            }
+            for (NativeWork<void>& work : pending) {
                 try {
-                    for (std::size_t helper = 0; helper < helper_count; ++helper)
-                        pending.push_back(start_native_work(drain));
-                    drain();
+                    work.get();
                 } catch (...) {
                     if (!first_error)
                         first_error = std::current_exception();
                 }
-                for (NativeWork<void>& work : pending) {
-                    try {
-                        work.get();
-                    } catch (...) {
-                        if (!first_error)
-                            first_error = std::current_exception();
-                    }
-                }
-                if (first_error)
-                    std::rethrow_exception(first_error);
-                prepacked_meshes.reserve(shared->tasks.size());
-                for (PrepackTask& task : shared->tasks)
-                    prepacked_meshes.emplace(task.key, std::move(task.result));
             }
+            if (first_error)
+                std::rethrow_exception(first_error);
+            prepacked_meshes.reserve(shared->tasks.size());
+            for (PrepackTask& task : shared->tasks)
+                prepacked_meshes.emplace(task.key, std::move(task.result));
         }
     }
+    while (textures_pending) {
+        textures_pending = textures.advance();
+        if (textures_pending)
+            co_yield false;
+    }
+    const auto prepared = textures.result();
+#else
+    while (textures.advance())
+        co_yield false;
+    const auto prepared = textures.result();
 #endif
     StartupWorkBudget budget;
     for (std::size_t layer = 0; layer <= overlays.size(); ++layer) {

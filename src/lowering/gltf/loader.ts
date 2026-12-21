@@ -192,7 +192,7 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer);
 #include <bblite/upstream/gltf_glb_parser.hpp>
 
 #include <stdexcept>
-#include <string>
+#include <string_view>
 
 namespace bbl::upstream {
 
@@ -207,19 +207,28 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer) {
         throw std::runtime_error("First GLB chunk is not JSON");
     }
     const std::size_t json_offset = offset + 8;
-    ts::Uint8Array json_bytes(buffer, json_offset, json_length);
-    std::string json_string = ts::TextDecoder{}.decode(json_bytes);
-    while (!json_string.empty() && (json_string.back() == '\\0' || json_string.back() == ' ')) {
-        json_string.pop_back();
+    if (json_offset > buffer.byte_length() || json_length > buffer.byte_length() - json_offset) {
+        throw std::runtime_error("Truncated GLB chunk.");
     }
-    ts::JsonValue json = ts::json_parse(json_string);
+    std::string_view json_view(
+        reinterpret_cast<const char*>(buffer.data() + json_offset), json_length);
+    if (json_view.size() >= 3 &&
+        static_cast<unsigned char>(json_view[0]) == 0xEF &&
+        static_cast<unsigned char>(json_view[1]) == 0xBB &&
+        static_cast<unsigned char>(json_view[2]) == 0xBF) {
+        json_view.remove_prefix(3);
+    }
+    while (!json_view.empty() && (json_view.back() == '\\0' || json_view.back() == ' ')) {
+        json_view.remove_suffix(1);
+    }
+    ts::JsonValue json = ts::json_parse(json_view);
     offset += 8 + json_length;
     const std::size_t bin_length = view.get_uint32(offset, true);
     if (view.get_uint32(offset + 4, true) != ${hex(binType)}) {
         throw std::runtime_error("Second GLB chunk is not BIN");
     }
     const std::size_t bin_offset = offset + 8;
-    if (json_offset + json_length > buffer.byte_length() || bin_offset + bin_length > buffer.byte_length()) {
+    if (bin_offset > buffer.byte_length() || bin_length > buffer.byte_length() - bin_offset) {
         throw std::runtime_error("Truncated GLB chunk.");
     }
     return ParsedGlbContainer{std::move(json), json_offset, json_length, bin_offset, bin_length};
