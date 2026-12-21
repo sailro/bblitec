@@ -16362,7 +16362,7 @@ class ProgramEmitter {
                         );
                         return as({
                             // A native struct's field holds functions reading no `this`.
-                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(receiver.held) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
+                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(this.unwrapNativeHeld(receiver.held)) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
                             held: "value",
                         });
                     }
@@ -16425,7 +16425,7 @@ class ProgramEmitter {
                             node,
                         );
                         return as({
-                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
+                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(this.unwrapNativeHeld(receiver.held)) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
                             held: "value",
                         });
                     }

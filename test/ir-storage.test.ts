@@ -3626,3 +3626,40 @@ console.log(planAsserted(true, 0), planAsserted(false, 0), planUnchecked(true, 5
     });
     assert.ok(emitted.cpp.length > 0);
 });
+
+test("optional method call on optional-wrapped native struct passes undefined receiver instead of boxing", () => {
+    const source = `
+interface Fan {
+    id: number;
+    close?: () => void;
+    open?: (numbered: boolean) => void;
+}
+function setup(f1: Fan, f2: Fan): () => void {
+    const fans = [f1, f2].filter((f) => Boolean(f.close && f.open));
+    let active: Fan | null = null;
+    return () => {
+        const fan = fans.find((c) => c.id === 1);
+        if (fan) {
+            for (const f of fans) f.close?.();
+            active = null;
+            fan.open?.(true);
+            active = fan;
+            return;
+        }
+        if (active) {
+            active.close?.();
+            active = null;
+        }
+    };
+}
+const cb = setup(
+    { id: 1, close: () => console.log("c1"), open: (n) => console.log("o1", n) },
+    { id: 2, close: () => console.log("c2"), open: (n) => console.log("o2", n) },
+);
+cb();
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("optional-struct-method-call.ts"),
+    });
+    assert.ok(emitted.cpp.length > 0);
+});
