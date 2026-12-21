@@ -85,8 +85,10 @@ const dxil = {
     magic: [0x44, 0x58, 0x42, 0x43],
 } as const;
 
-function activeDxilFlags(): readonly string[] {
-    return process.env.BBLITE_DXC_RELAX_FLAGS === "1"
+function activeDxilFlags(
+    environment: NodeJS.ProcessEnv = process.env,
+): readonly string[] {
+    return environment.BBLITE_DXC_RELAX_FLAGS === "1"
         ? dxil.relaxedFlags
         : dxil.flags;
 }
@@ -394,6 +396,7 @@ export async function compileOfflineShaders(
     const pinHash = existsSync(pinPath) ? contentDigest(pinPath) : "missing";
     // The checkout's tool sources too: a directory compiled before they
     // changed is not current, and recompiling it verifies the tool.
+    const dxcFlags = activeDxilFlags(environment);
     const sharedInput = hashEntries([
         target,
         compilerHash,
@@ -401,6 +404,9 @@ export async function compileOfflineShaders(
         implementationHash,
         pinHash,
         tintToolSourceDigest(compilerRepositoryRoot(), tools.cmake),
+        ...(needsDxc && dxcFlags !== dxil.flags
+            ? [`dxc-flags:${dxcFlags.join(",")}`]
+            : []),
     ]);
     const cacheRoot = join(root, "artifacts", "shader-cache");
     mkdirSync(cacheRoot, { recursive: true });
@@ -753,7 +759,6 @@ export async function compileOfflineShaders(
                                 "DXC is required for DXIL shaders.",
                             );
                         const dxcPath = tools.dxc;
-                        const dxcFlags = activeDxilFlags();
                         const key = sha256(
                             `${compilerHash}|dxil|${profile}|${entryPoint}|${dxcFlags.join(",")}|${digestUpper(source)}`,
                         );
