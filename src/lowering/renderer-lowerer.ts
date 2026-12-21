@@ -137,46 +137,66 @@ function assertPinnedFogInfosOrder(): void {
     }
 }
 
-// Keep allocating initializers out of one giant optimizer/exception-cleanup
-// graph. Construct the source pool in its final storage before any variant
-// takes string_views into it. Only first use pays for the calls.
-function shaderTablesCpp(sources: string[], variants: string[]): string {
+interface LoweredShaderSource {
+    readonly expr: string;
+    readonly isConstexprView: boolean;
+}
+
+// Construct each shader variant (and any multi-chunk WGSL source) lazily on
+// first lookup via function-local statics: C++20 guarantees thread-safe
+// initialization, unused variants never allocate at startup, and each variant
+// stays in its own tiny function so optimizer/exception-cleanup graphs stay
+// small.
+function shaderTablesCpp(
+    sources: readonly LoweredShaderSource[],
+    variants: readonly string[],
+): string {
+    if (variants.length === 0) {
+        return `    (void)variant;
+    throw std::runtime_error("Unknown shader variant id.");`;
+    }
     const batchSize = 16;
-    const sourceField = `std::array<std::string, ${sources.length}> shader_sources`;
-    const variantField = `std::array<ShaderVariantInfo, ${variants.length}> shader_variants`;
-    if (Math.max(sources.length, variants.length) <= batchSize) {
-        const pool = sources.length
-            ? `    static const ${sourceField}{{\n${sources.map((row) => `        ${row},`).join("\n")}\n    }};\n`
+    const noinline =
+        Math.max(sources.length, variants.length) > batchSize
+            ? "BBLITE_NOINLINE "
             : "";
-        return `${pool}    static const ${variantField}{{\n${variants.map((row) => `    ${row},`).join("\n")}\n}};`;
-    }
-    const methods: string[] = [];
-    const calls: string[] = [];
-    function initialize(name: string, rows: string[]): void {
-        for (let start = 0; start < rows.length; start += batchSize) {
-            const method = `init_${name}_${start}()`;
-            const assignments = rows
-                .slice(start, start + batchSize)
-                .map(
-                    (row, i) => `            ${name}[${start + i}u] = ${row};`,
-                );
-            methods.push(`        BBLITE_NOINLINE void ${method} {
-${assignments.join("\n")}
-        }`);
-            calls.push(`            ${method};`);
-        }
-    }
-    initialize("shader_sources", sources);
-    initialize("shader_variants", variants);
-    return `    struct ShaderTables {
-${sources.length ? `        ${sourceField};\n` : ""}        ${variantField};
-${methods.join("\n")}
-        ShaderTables() {
-${calls.join("\n")}
-        }
+    const parts: string[] = [];
+    if (sources.length > 0) {
+        const sourceMethods = sources.map((source, index) =>
+            source.isConstexprView
+                ? `        static std::string_view get_${index}() { static constexpr std::string_view value = ${source.expr}; return value; }`
+                : `        ${noinline}static std::string_view get_${index}() { static const std::string value = ${source.expr}; return value; }`,
+        );
+        const sourceRefs = sources.map(
+            (_, index) => `        &ShaderSources::get_${index},`,
+        );
+        parts.push(`    struct ShaderSources {
+${sourceMethods.join("\n")}
     };
-    static const ShaderTables tables;
-    const auto& shader_variants = tables.shader_variants;`;
+    static constexpr std::array<std::string_view (*)(), ${sources.length}> shader_sources{{
+${sourceRefs.join("\n")}
+    }};`);
+    }
+    const variantMethods = variants.map(
+        (row, index) => `        ${noinline}static const ShaderVariantInfo& get_${index}() {
+            static const ShaderVariantInfo info = ${row};
+            return info;
+        }`,
+    );
+    const variantRefs = variants.map(
+        (_, index) => `        &ShaderVariants::get_${index},`,
+    );
+    parts.push(`    struct ShaderVariants {
+${variantMethods.join("\n")}
+    };
+    static constexpr std::array<const ShaderVariantInfo& (*)(), ${variants.length}> shader_variants{{
+${variantRefs.join("\n")}
+    }};
+    if (variant >= shader_variants.size()) {
+        throw std::runtime_error("Unknown shader variant id.");
+    }
+    return shader_variants[variant]();`);
+    return parts.join("\n");
 }
 
 const renderTaskModule = "src/frame-graph/render-task-base.ts";
@@ -1266,18 +1286,26 @@ export class RendererLowerer {
             sourcePool.set(text, id);
             return id;
         };
-        const longStringExpr = (text: string): string => {
+        const loweredSource = (text: string): LoweredShaderSource => {
             const chunkSize = 12000;
-            if (text.length <= chunkSize) return stringLiteral(text);
+            if (text.length <= chunkSize) {
+                return {
+                    expr: stringLiteral(text),
+                    isConstexprView: !text.includes("\u0000"),
+                };
+            }
             const parts: string[] = [];
             for (let offset = 0; offset < text.length; offset += chunkSize)
                 parts.push(
                     stringLiteral(text.slice(offset, offset + chunkSize)),
                 );
-            return `(std::string(${parts[0]!})${parts
-                .slice(1)
-                .map((part) => ` + ${part}`)
-                .join("")})`;
+            return {
+                expr: `(std::string(${parts[0]!})${parts
+                    .slice(1)
+                    .map((part) => ` + ${part}`)
+                    .join("")})`,
+                isConstexprView: false,
+            };
         };
         const shaderVariantEntries = shaderVariantTable.map(
             (info) =>
@@ -1318,8 +1346,8 @@ ${
     shaderDeclarationLists
         ? `        ${info.liftedUniforms}u,
         {${info.attributes.map((name) => `"${name}"`).join(", ")}},
-        shader_sources[${internSource(info.vertexSource)}u],
-        shader_sources[${internSource(info.fragmentSource)}u],
+        shader_sources[${internSource(info.vertexSource)}u](),
+        shader_sources[${internSource(info.fragmentSource)}u](),
 `
         : ""
 }        ${info.thinInstanceColorOption === undefined ? "js::Nullable<double>{}" : `js::Nullable<double>{${info.thinInstanceColorOption ? "1.0" : "0.0"}}`},
@@ -1336,7 +1364,7 @@ ${
         return {
             shaderVariantCount: shaderVariantEntries.length,
             shaderTables: shaderTablesCpp(
-                [...sourcePool.keys()].map(longStringExpr),
+                [...sourcePool.keys()].map(loweredSource),
                 shaderVariantEntries,
             ),
         };
@@ -2285,12 +2313,7 @@ RenderFeatures build_render_features(
 }
 
 const ShaderVariantInfo& shader_variant_info(std::uint32_t variant) {
-    // Built on first use: its names and layouts allocate.
 ${shaderTables}
-    if (variant >= shader_variants.size()) {
-        throw std::runtime_error("Unknown shader variant id.");
-    }
-    return shader_variants[variant];
 }
 
 RenderDrawLists build_render_draw_lists(

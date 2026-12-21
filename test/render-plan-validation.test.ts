@@ -169,3 +169,61 @@ int main() {
         runFixtureExecutable(executable);
     },
 );
+
+test("shader_variant_info initializes each variant and WGSL source lazily", () => {
+    const lowerer = new RendererLowerer(new LoweringContext());
+    const empty = lowerer.lowerRenderPlan();
+    const emptyFn = cppFunction(
+        empty.source,
+        "const ShaderVariantInfo& shader_variant_info(",
+    );
+    assert.doesNotMatch(
+        emptyFn,
+        /ShaderTables|ShaderVariants|shader_sources|BBLITE_NOINLINE/,
+    );
+    assert.match(
+        emptyFn,
+        /throw std::runtime_error\("Unknown shader variant id\."\);/,
+    );
+
+    const base = reachedFixtureProgram(fixtureShaderProgram("alpha-card"));
+    const shaderPrograms = Array.from({ length: 20 }, (_, i) => ({
+        ...base,
+        name: `variant${i}`,
+        vertexSource: `// ${i}\n${base.vertexSource}`,
+        fragmentSource: "// " + "x".repeat(12004) + "\n" + base.fragmentSource,
+        drawReachable: false,
+    }));
+    const withSources = lowerer.lowerRenderPlan({
+        shaderPrograms,
+        shaderDeclarationLists: true,
+    });
+    const fn = cppFunction(
+        withSources.source,
+        "const ShaderVariantInfo& shader_variant_info(",
+    );
+    assert.doesNotMatch(
+        fn,
+        /struct ShaderTables|init_shader_variants_|init_shader_sources_/,
+    );
+    assert.match(fn, /struct ShaderSources \{/);
+    assert.match(fn, /static constexpr std::string_view value = /);
+    assert.match(
+        fn,
+        /BBLITE_NOINLINE static std::string_view get_\d+\(\) \{ static const std::string value = /,
+    );
+    assert.match(
+        fn,
+        /static constexpr std::array<std::string_view \(\*\)\(\), 21> shader_sources\{\{/,
+    );
+    assert.match(fn, /struct ShaderVariants \{/);
+    assert.match(
+        fn,
+        /BBLITE_NOINLINE static const ShaderVariantInfo& get_19\(\)/,
+    );
+    assert.match(
+        fn,
+        /static constexpr std::array<const ShaderVariantInfo& \(\*\)\(\), 20> shader_variants\{\{/,
+    );
+    assert.match(fn, /return shader_variants\[variant\]\(\);/);
+});

@@ -41,6 +41,10 @@ export class GltfGeometryPacker {
     public readonly bufferViews: JsonObject[];
     private readonly binary: BinaryBuilder;
     private readonly cpuArrays = new Map<Float32Array | Uint32Array, number>();
+    private readonly cpuBufferViews = new Map<
+        ArrayBufferLike,
+        Map<string, number>
+    >();
     private readonly buffers = new Map<
         object,
         { offset: number; views: Map<number, number> }
@@ -141,15 +145,51 @@ export class GltfGeometryPacker {
         return index;
     }
 
-    /** Source CPU owners retain both typed-array and backing-buffer identity. */
+    private cpuBufferView(
+        buffer: ArrayBufferLike,
+        byteOffset: number,
+        byteLength: number,
+        bytes: Uint8Array,
+    ): number {
+        let slices = this.cpuBufferViews.get(buffer);
+        if (!slices) {
+            slices = new Map();
+            this.cpuBufferViews.set(buffer, slices);
+        }
+        const key = `${byteOffset}:${byteLength}`;
+        let view = slices.get(key);
+        if (view === undefined) {
+            const offset = this.binary.append(bytes);
+            view = this.bufferViews.length;
+            this.bufferViews.push({
+                buffer: 0,
+                byteOffset: offset,
+                byteLength: bytes.byteLength,
+            });
+            slices.set(key, view);
+        }
+        return view;
+    }
+
+    /** Source CPU owners pack only their referenced byte range, deduplicated by backing slice. */
     public cpuArray(data: Float32Array | Uint32Array): number {
         const cached = this.cpuArrays.get(data);
         if (cached !== undefined) return cached;
-        const view = this.bufferView(data.buffer, new Uint8Array(data.buffer));
+        const slice = new Uint8Array(
+            data.buffer,
+            data.byteOffset,
+            data.byteLength,
+        );
+        const view = this.cpuBufferView(
+            data.buffer,
+            data.byteOffset,
+            data.byteLength,
+            slice,
+        );
         const index = this.accessors.length;
         this.accessors.push({
             bufferView: view,
-            byteOffset: data.byteOffset,
+            byteOffset: 0,
             count: data.length,
             componentType: data instanceof Float32Array ? 5126 : 5125,
             type: "SCALAR",

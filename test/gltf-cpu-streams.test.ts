@@ -108,7 +108,80 @@ test("packaged glTF CPU streams carry only their asset's bytes", async () => {
     }
 });
 
-test("glTF CPU transport retains subviews, shared backing bytes and private aliases", (t) => {
+test("GltfGeometryPacker.cpuArray packs only the typed-array subrange without copying backing buffer prefixes", () => {
+    const prefixBytes = 65536;
+    const backing = new ArrayBuffer(prefixBytes + 16);
+    new Uint8Array(backing, 0, prefixBytes).fill(0xab);
+    const subview = new Float32Array(backing, prefixBytes, 4);
+    subview.set([1.5, -2.25, 3.75, 4.5]);
+    const sameSlice = new Float32Array(backing, prefixBytes, 4);
+    const indices = new Uint32Array(backing, 32768, 3);
+    indices.set([7, 8, 9]);
+
+    const document: JsonObject = {};
+    const packer = new GltfGeometryPacker(
+        document,
+        new DataView(new ArrayBuffer(0)),
+    );
+    const first = packer.cpuArray(subview);
+    assert.equal(packer.cpuArray(subview), first);
+    assert.equal(packer.bufferViews.length, 1);
+    assert.deepEqual(packer.bufferViews[0], {
+        buffer: 0,
+        byteOffset: 0,
+        byteLength: 16,
+    });
+    assert.deepEqual(packer.accessors[first], {
+        bufferView: 0,
+        byteOffset: 0,
+        count: 4,
+        componentType: 5126,
+        type: "SCALAR",
+    });
+
+    const alias = packer.cpuArray(sameSlice);
+    assert.notEqual(alias, first);
+    assert.equal(packer.bufferViews.length, 1);
+    assert.deepEqual(packer.accessors[alias], {
+        bufferView: 0,
+        byteOffset: 0,
+        count: 4,
+        componentType: 5126,
+        type: "SCALAR",
+    });
+
+    const idx = packer.cpuArray(indices);
+    assert.equal(packer.bufferViews.length, 2);
+    assert.deepEqual(packer.bufferViews[1], {
+        buffer: 0,
+        byteOffset: 16,
+        byteLength: 12,
+    });
+    assert.deepEqual(packer.accessors[idx], {
+        bufferView: 1,
+        byteOffset: 0,
+        count: 3,
+        componentType: 5125,
+        type: "SCALAR",
+    });
+
+    const binary = packer.build();
+    assert.equal(binary.byteLength, 28);
+    const packedDoc: JsonObject = {
+        accessors: packer.accessors,
+        bufferViews: packer.bufferViews,
+    };
+    assert.deepEqual(
+        readPackedGltfAttribute(packedDoc, binary, first),
+        [1.5, -2.25, 3.75, 4.5],
+    );
+    assert.deepEqual(
+        readPackedGltfAttribute(packedDoc, binary, idx),
+        [7, 8, 9],
+    );
+});
+
+test("glTF CPU transport retains subviews, shared slice backing and private aliases", (t) => {
     const tools = optionalNativeFixtureTools(false);
     if (!tools) {
         t.skip("Native compiler unavailable");
@@ -121,9 +194,15 @@ test("glTF CPU transport retains subviews, shared backing bytes and private alia
     );
     const data = new Float32Array([99, 1, 2, 3, 4, 99]);
     const positions = data.subarray(1, 4),
+        sameSlice = new Float32Array(
+            data.buffer,
+            positions.byteOffset,
+            positions.length,
+        ),
         normals = data.subarray(2, 5),
         indices = new Uint32Array([0, 1, 2]);
     const p = packer.cpuArray(positions),
+        u = packer.cpuArray(sameSlice),
         n = packer.cpuArray(normals),
         i = packer.cpuArray(indices);
     assert.equal(packer.cpuArray(positions), p);
@@ -160,7 +239,7 @@ ts::ArrayBuffer binary(std::vector<std::uint8_t>{${[...binary].join(",")}});
 upstream::ParsedGlbContainer container{0,${binary.length}};
 std::vector<BufferViewInfo> views{${views}};
 std::vector<AccessorInfo> accessors{${accessors}};
-const auto cpu=ts::json_parse(R"json({"positions":${p},"normals":${n},"indices":${i}})json");
+const auto cpu=ts::json_parse(R"json({"positions":${p},"uvs":${u},"normals":${n},"indices":${i}})json");
 GltfCpuStreamCache cache;
 Engine engine;
 MeshRecord a;a.cpu_streams=read_gltf_cpu_streams(cpu.as_object(),cache,binary,container,views,accessors);
@@ -168,11 +247,14 @@ MeshRecord b;b.cpu_streams=read_gltf_cpu_streams(cpu.as_object(),cache,binary,co
 const auto ah=store_mesh_record(engine,std::move(a)),bh=store_mesh_record(engine,std::move(b));
 auto pa=mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::positions).value();
 auto pb=mesh_cpu_stream_owner(engine,bh,&MeshCpuStreams::positions).value();
+auto uv=mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::uvs).value();
 auto normal=mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::normals).value();
-assert(pa.identity()==pb.identity());assert(pa.byte_offset()==4);assert(normal.byte_offset()==8);
-assert(pa.buffer().identity()==normal.buffer().identity());assert(pa.buffer().byte_length()==24);
-pa.store(1,77);assert(pb.load(1)==77);assert(normal.load(0)==77);
-assert(!mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::uvs).has_value());
+assert(pa.identity()==pb.identity());assert(pa.identity()!=uv.identity());
+assert(pa.byte_offset()==0);assert(normal.byte_offset()==0);
+assert(pa.buffer().identity()==uv.buffer().identity());assert(pa.buffer().byte_length()==12);
+assert(normal.buffer().byte_length()==12);assert(normal.load(0)==2);
+pa.store(1,77);assert(pb.load(1)==77);assert(uv.load(1)==77);assert(normal.load(0)==2);
+assert(!mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::tangents).has_value());
 auto index=mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::indices).value();assert(index.load(1)==1);
 GltfCpuStreamCache independent;auto other=read_gltf_cpu_streams(cpu.as_object(),independent,binary,container,views,accessors);
 assert(other->positions->identity()!=pa.identity());assert(other->positions->load(1)==2);
