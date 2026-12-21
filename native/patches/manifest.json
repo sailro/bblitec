@@ -245,6 +245,34 @@
     },
     {
       "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-resource-tracking-hash.patch",
+      "purpose": "Per-command-buffer epoch-stamped pointer hash sets and exponential array growth for O(1) D3D12 resource tracking",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-graphics-root-signature-cache.patch",
+      "purpose": "Shared D3D12GraphicsRootSignature cache on D3D12Renderer and preserved root bindings and topology across compatible pipeline switches",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-persistent-uniform-buffers.patch",
+      "purpose": "256 KiB persistently-mapped D3D12 pooled upload uniform buffers without per-acquire Map or per-submit Unmap calls",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-batched-render-pass-barriers.patch",
+      "purpose": "Batched D3D12 ResourceBarrier calls in D3D12_BeginRenderPass and D3D12_EndRenderPass with duplicate-subresource safety",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-storage-array.patch",
       "purpose": "Opt-in whole-array D3D12 compute storage views with matching barriers",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/libsdl-org/SDL/pull/15170" },

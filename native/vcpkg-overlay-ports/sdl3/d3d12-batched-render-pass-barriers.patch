@@ -1,0 +1,446 @@
+Batch D3D12 ResourceBarrier calls across color, resolve, and depth-stencil
+targets in D3D12_BeginRenderPass and D3D12_EndRenderPass (preserving exact
+pre-resolve -> ResolveSubresource -> post-resolve ordering and flushing before
+any duplicate subresource transition), reducing per-pass ResourceBarrier API
+overhead.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index e603ef9..e539957 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -134,6 +134,7 @@
+ #define TRACKED_COMPUTE_PIPELINE_SET_SIZE     256
+ #define STAGING_HEAP_DESCRIPTOR_COUNT         1024
+ #define D3D12_UNIFORM_BUFFER_SIZE             (256 * 1024)
++#define D3D12_RENDER_PASS_BARRIER_BATCH_CAPACITY 32
+ 
+ #define SDL_GPU_SHADERSTAGE_COMPUTE (SDL_GPUShaderStage)2
+ 
+@@ -2030,6 +2031,133 @@ static void D3D12_INTERNAL_TextureTransitionToDefaultUsage(
+     }
+ }
+ 
++typedef struct D3D12BarrierBatch
++{
++    D3D12_RESOURCE_BARRIER barriers[D3D12_RENDER_PASS_BARRIER_BATCH_CAPACITY];
++    Uint32 count;
++} D3D12BarrierBatch;
++
++static void D3D12_INTERNAL_FlushBarrierBatch(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch)
++{
++    if (batch->count > 0) {
++        ID3D12GraphicsCommandList_ResourceBarrier(
++            commandBuffer->graphicsCommandList,
++            batch->count,
++            batch->barriers);
++        batch->count = 0;
++    }
++}
++
++static void D3D12_INTERNAL_QueueResourceBarrier(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES sourceState,
++    D3D12_RESOURCE_STATES destinationState,
++    ID3D12Resource *resource,
++    Uint32 subresourceIndex,
++    bool needsUavBarrier)
++{
++    if (sourceState != destinationState) {
++        for (Uint32 i = 0; i < batch->count; i += 1) {
++            if (batch->barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
++                batch->barriers[i].Transition.pResource == resource &&
++                batch->barriers[i].Transition.Subresource == subresourceIndex) {
++                D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, batch);
++                break;
++            }
++        }
++        if (batch->count >= D3D12_RENDER_PASS_BARRIER_BATCH_CAPACITY) {
++            D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, batch);
++        }
++        batch->barriers[batch->count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        batch->barriers[batch->count].Flags = (D3D12_RESOURCE_BARRIER_FLAGS)0;
++        batch->barriers[batch->count].Transition.StateBefore = sourceState;
++        batch->barriers[batch->count].Transition.StateAfter = destinationState;
++        batch->barriers[batch->count].Transition.pResource = resource;
++        batch->barriers[batch->count].Transition.Subresource = subresourceIndex;
++        batch->count += 1;
++    }
++
++    if (needsUavBarrier) {
++        if (batch->count >= D3D12_RENDER_PASS_BARRIER_BATCH_CAPACITY) {
++            D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, batch);
++        }
++        batch->barriers[batch->count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++        batch->barriers[batch->count].Flags = (D3D12_RESOURCE_BARRIER_FLAGS)0;
++        batch->barriers[batch->count].UAV.pResource = resource;
++        batch->count += 1;
++    }
++}
++
++static void D3D12_INTERNAL_QueueTextureSubresourceBarrier(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES sourceState,
++    D3D12_RESOURCE_STATES destinationState,
++    D3D12TextureSubresource *textureSubresource)
++{
++    bool needsUAVBarrier =
++        (textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE) ||
++        (textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);
++
++    D3D12_INTERNAL_QueueResourceBarrier(
++        commandBuffer,
++        batch,
++        sourceState,
++        destinationState,
++        textureSubresource->parent->resource,
++        textureSubresource->index,
++        needsUAVBarrier);
++
++    if (IsStencilFormat(textureSubresource->parent->container->header.info.format)) {
++        Uint32 planeSubresourceIndex = D3D12_INTERNAL_CalcSubresourceWithPlane(
++            textureSubresource->level,
++            textureSubresource->layer,
++            1,
++            textureSubresource->parent->container->header.info.num_levels,
++            textureSubresource->parent->container->header.info.layer_count_or_depth);
++
++        D3D12_INTERNAL_QueueResourceBarrier(
++            commandBuffer,
++            batch,
++            sourceState,
++            destinationState,
++            textureSubresource->parent->resource,
++            planeSubresourceIndex,
++            needsUAVBarrier);
++    }
++}
++
++static void D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES destinationUsageMode,
++    D3D12TextureSubresource *textureSubresource)
++{
++    D3D12_INTERNAL_QueueTextureSubresourceBarrier(
++        commandBuffer,
++        batch,
++        D3D12_INTERNAL_DefaultTextureResourceState(textureSubresource->parent->container->header.info.usage),
++        destinationUsageMode,
++        textureSubresource);
++}
++
++static void D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES sourceUsageMode,
++    D3D12TextureSubresource *textureSubresource)
++{
++    D3D12_INTERNAL_QueueTextureSubresourceBarrier(
++        commandBuffer,
++        batch,
++        sourceUsageMode,
++        D3D12_INTERNAL_DefaultTextureResourceState(textureSubresource->parent->container->header.info.usage),
++        textureSubresource);
++}
++
+ static D3D12_RESOURCE_STATES D3D12_INTERNAL_DefaultBufferResourceState(
+     D3D12Buffer *buffer)
+ {
+@@ -4498,13 +4626,12 @@ static void D3D12_INTERNAL_CycleActiveTexture(
+     container->activeTexture = texture;
+ }
+ 
+-static D3D12TextureSubresource *D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
++static D3D12TextureSubresource *D3D12_INTERNAL_AcquireWritableTextureSubresource(
+     D3D12CommandBuffer *commandBuffer,
+     D3D12TextureContainer *container,
+     Uint32 layer,
+     Uint32 level,
+-    bool cycle,
+-    D3D12_RESOURCE_STATES destinationUsageMode)
++    bool cycle)
+ {
+     D3D12TextureSubresource *subresource = D3D12_INTERNAL_FetchTextureSubresource(
+         container,
+@@ -4525,6 +4652,24 @@ static D3D12TextureSubresource *D3D12_INTERNAL_PrepareTextureSubresourceForWrite
+             level);
+     }
+ 
++    return subresource;
++}
++
++static D3D12TextureSubresource *D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12TextureContainer *container,
++    Uint32 layer,
++    Uint32 level,
++    bool cycle,
++    D3D12_RESOURCE_STATES destinationUsageMode)
++{
++    D3D12TextureSubresource *subresource = D3D12_INTERNAL_AcquireWritableTextureSubresource(
++        commandBuffer,
++        container,
++        layer,
++        level,
++        cycle);
++
+     D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
+         commandBuffer,
+         destinationUsageMode,
+@@ -4647,90 +4792,109 @@ static void D3D12_BeginRenderPass(
+     }
+ 
+     D3D12_CPU_DESCRIPTOR_HANDLE rtvs[MAX_COLOR_TARGET_BINDINGS];
++    D3D12BarrierBatch barrierBatch;
++    barrierBatch.count = 0;
+ 
+     for (Uint32 i = 0; i < numColorTargets; i += 1) {
+         D3D12TextureContainer *container = (D3D12TextureContainer *)colorTargetInfos[i].texture;
+-        D3D12TextureSubresource *subresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
++        D3D12TextureSubresource *subresource = D3D12_INTERNAL_AcquireWritableTextureSubresource(
+             d3d12CommandBuffer,
+             container,
+             container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? 0 : colorTargetInfos[i].layer_or_depth_plane,
+             colorTargetInfos[i].mip_level,
+-            colorTargetInfos[i].cycle,
+-            D3D12_RESOURCE_STATE_RENDER_TARGET);
+-
+-        Uint32 rtvIndex = container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? colorTargetInfos[i].layer_or_depth_plane : 0;
+-        D3D12_CPU_DESCRIPTOR_HANDLE rtv = subresource->rtvHandles[rtvIndex].cpuHandle;
+-
+-        if (colorTargetInfos[i].load_op == SDL_GPU_LOADOP_CLEAR) {
+-            float clearColor[4];
+-            clearColor[0] = colorTargetInfos[i].clear_color.r;
+-            clearColor[1] = colorTargetInfos[i].clear_color.g;
+-            clearColor[2] = colorTargetInfos[i].clear_color.b;
+-            clearColor[3] = colorTargetInfos[i].clear_color.a;
++            colorTargetInfos[i].cycle);
+ 
+-            ID3D12GraphicsCommandList_ClearRenderTargetView(
+-                d3d12CommandBuffer->graphicsCommandList,
+-                rtv,
+-                clearColor,
+-                0,
+-                NULL);
+-        }
++        D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
++            d3d12CommandBuffer,
++            &barrierBatch,
++            D3D12_RESOURCE_STATE_RENDER_TARGET,
++            subresource);
+ 
+-        rtvs[i] = rtv;
++        Uint32 rtvIndex = container->header.info.type == SDL_GPU_TEXTURETYPE_3D ? colorTargetInfos[i].layer_or_depth_plane : 0;
++        rtvs[i] = subresource->rtvHandles[rtvIndex].cpuHandle;
+         d3d12CommandBuffer->colorTargetSubresources[i] = subresource;
+ 
+         D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, subresource->parent);
+ 
+         if (colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE || colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
+             D3D12TextureContainer *resolveContainer = (D3D12TextureContainer *)colorTargetInfos[i].resolve_texture;
+-            D3D12TextureSubresource *resolveSubresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
++            D3D12TextureSubresource *resolveSubresource = D3D12_INTERNAL_AcquireWritableTextureSubresource(
+                 d3d12CommandBuffer,
+                 resolveContainer,
+                 colorTargetInfos[i].resolve_layer,
+                 colorTargetInfos[i].resolve_mip_level,
+-                colorTargetInfos[i].cycle_resolve_texture,
+-                D3D12_RESOURCE_STATE_RESOLVE_DEST);
++                colorTargetInfos[i].cycle_resolve_texture);
++
++            D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
++                d3d12CommandBuffer,
++                &barrierBatch,
++                D3D12_RESOURCE_STATE_RESOLVE_DEST,
++                resolveSubresource);
+ 
+             d3d12CommandBuffer->colorResolveSubresources[i] = resolveSubresource;
+             D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, resolveSubresource->parent);
+         }
+     }
+ 
+-    D3D12_CPU_DESCRIPTOR_HANDLE dsv;
++    D3D12_CPU_DESCRIPTOR_HANDLE dsv = { 0 };
+     if (depthStencilTargetInfo != NULL) {
+         D3D12TextureContainer *container = (D3D12TextureContainer *)depthStencilTargetInfo->texture;
+-        D3D12TextureSubresource *subresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
++        D3D12TextureSubresource *subresource = D3D12_INTERNAL_AcquireWritableTextureSubresource(
+             d3d12CommandBuffer,
+             container,
+             depthStencilTargetInfo->layer,
+             depthStencilTargetInfo->mip_level,
+-            depthStencilTargetInfo->cycle,
+-            D3D12_RESOURCE_STATE_DEPTH_WRITE);
+-
+-        if (
+-            depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR ||
+-            depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR) {
+-            D3D12_CLEAR_FLAGS clearFlags = (D3D12_CLEAR_FLAGS)0;
+-            if (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR) {
+-                clearFlags |= D3D12_CLEAR_FLAG_DEPTH;
+-            }
+-            if (depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR) {
+-                clearFlags |= D3D12_CLEAR_FLAG_STENCIL;
+-            }
++            depthStencilTargetInfo->cycle);
+ 
+-            ID3D12GraphicsCommandList_ClearDepthStencilView(
++        D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
++            d3d12CommandBuffer,
++            &barrierBatch,
++            D3D12_RESOURCE_STATE_DEPTH_WRITE,
++            subresource);
++
++        dsv = subresource->dsvHandle.cpuHandle;
++        d3d12CommandBuffer->depthStencilTextureSubresource = subresource;
++        D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, subresource->parent);
++    }
++
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
++
++    for (Uint32 i = 0; i < numColorTargets; i += 1) {
++        if (colorTargetInfos[i].load_op == SDL_GPU_LOADOP_CLEAR) {
++            float clearColor[4];
++            clearColor[0] = colorTargetInfos[i].clear_color.r;
++            clearColor[1] = colorTargetInfos[i].clear_color.g;
++            clearColor[2] = colorTargetInfos[i].clear_color.b;
++            clearColor[3] = colorTargetInfos[i].clear_color.a;
++
++            ID3D12GraphicsCommandList_ClearRenderTargetView(
+                 d3d12CommandBuffer->graphicsCommandList,
+-                subresource->dsvHandle.cpuHandle,
+-                clearFlags,
+-                depthStencilTargetInfo->clear_depth,
+-                depthStencilTargetInfo->clear_stencil,
++                rtvs[i],
++                clearColor,
+                 0,
+                 NULL);
+         }
++    }
+ 
+-        dsv = subresource->dsvHandle.cpuHandle;
+-        d3d12CommandBuffer->depthStencilTextureSubresource = subresource;
+-        D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, subresource->parent);
++    if (depthStencilTargetInfo != NULL &&
++        (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR ||
++         depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR)) {
++        D3D12_CLEAR_FLAGS clearFlags = (D3D12_CLEAR_FLAGS)0;
++        if (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR) {
++            clearFlags |= D3D12_CLEAR_FLAG_DEPTH;
++        }
++        if (depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR) {
++            clearFlags |= D3D12_CLEAR_FLAG_STENCIL;
++        }
++
++        ID3D12GraphicsCommandList_ClearDepthStencilView(
++            d3d12CommandBuffer->graphicsCommandList,
++            dsv,
++            clearFlags,
++            depthStencilTargetInfo->clear_depth,
++            depthStencilTargetInfo->clear_stencil,
++            0,
++            NULL);
+     }
+ 
+     ID3D12GraphicsCommandList_OMSetRenderTargets(
+@@ -5936,39 +6100,58 @@ static void D3D12_EndRenderPass(
+     SDL_GPUCommandBuffer *commandBuffer)
+ {
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
++    D3D12BarrierBatch barrierBatch;
+     Uint32 i;
+ 
++    barrierBatch.count = 0;
++
++    // Pre-resolve transitions (batched)
++    for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
++        if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL &&
++            d3d12CommandBuffer->colorResolveSubresources[i] != NULL) {
++            D3D12_INTERNAL_QueueTextureSubresourceBarrier(
++                d3d12CommandBuffer,
++                &barrierBatch,
++                D3D12_RESOURCE_STATE_RENDER_TARGET,
++                D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
++                d3d12CommandBuffer->colorTargetSubresources[i]);
++        }
++    }
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
++
++    // Executes resolves after all pre-resolve transitions have been submitted
++    for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
++        if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL &&
++            d3d12CommandBuffer->colorResolveSubresources[i] != NULL) {
++            ID3D12GraphicsCommandList_ResolveSubresource(
++                d3d12CommandBuffer->graphicsCommandList,
++                d3d12CommandBuffer->colorResolveSubresources[i]->parent->resource,
++                d3d12CommandBuffer->colorResolveSubresources[i]->index,
++                d3d12CommandBuffer->colorTargetSubresources[i]->parent->resource,
++                d3d12CommandBuffer->colorTargetSubresources[i]->index,
++                SDLToD3D12_TextureFormat[d3d12CommandBuffer->colorTargetSubresources[i]->parent->container->header.info.format]);
++        }
++    }
++
++    // Post-resolve, non-resolved color, and depth-stencil transitions (batched)
+     for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
+         if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL) {
+             if (d3d12CommandBuffer->colorResolveSubresources[i] != NULL) {
+-                // Resolving requires some extra barriers
+-                D3D12_INTERNAL_TextureSubresourceBarrier(
+-                    d3d12CommandBuffer,
+-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+-                    D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+-                    d3d12CommandBuffer->colorTargetSubresources[i]
+-                );
+-
+-                ID3D12GraphicsCommandList_ResolveSubresource(
+-                    d3d12CommandBuffer->graphicsCommandList,
+-                    d3d12CommandBuffer->colorResolveSubresources[i]->parent->resource,
+-                    d3d12CommandBuffer->colorResolveSubresources[i]->index,
+-                    d3d12CommandBuffer->colorTargetSubresources[i]->parent->resource,
+-                    d3d12CommandBuffer->colorTargetSubresources[i]->index,
+-                    SDLToD3D12_TextureFormat[d3d12CommandBuffer->colorTargetSubresources[i]->parent->container->header.info.format]);
+-
+-                D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
++                D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+                     d3d12CommandBuffer,
++                    &barrierBatch,
+                     D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                     d3d12CommandBuffer->colorTargetSubresources[i]);
+ 
+-                D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
++                D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+                     d3d12CommandBuffer,
++                    &barrierBatch,
+                     D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                     d3d12CommandBuffer->colorResolveSubresources[i]);
+             } else {
+-                D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
++                D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+                     d3d12CommandBuffer,
++                    &barrierBatch,
+                     D3D12_RESOURCE_STATE_RENDER_TARGET,
+                     d3d12CommandBuffer->colorTargetSubresources[i]);
+             }
+@@ -5976,14 +6159,17 @@ static void D3D12_EndRenderPass(
+     }
+ 
+     if (d3d12CommandBuffer->depthStencilTextureSubresource != NULL) {
+-        D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
++        D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+             d3d12CommandBuffer,
++            &barrierBatch,
+             D3D12_RESOURCE_STATE_DEPTH_WRITE,
+             d3d12CommandBuffer->depthStencilTextureSubresource);
+ 
+         d3d12CommandBuffer->depthStencilTextureSubresource = NULL;
+     }
+ 
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
++
+     d3d12CommandBuffer->currentGraphicsPipeline = NULL;
+ 
+     ID3D12GraphicsCommandList_OMSetRenderTargets(
