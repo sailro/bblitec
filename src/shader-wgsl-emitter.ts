@@ -804,30 +804,41 @@ export function fragmentDiscards(fragment: ShaderModule): boolean {
 
 export type NoDiscardGuardOp = "gt" | "ge" | "lt" | "le" | "ne" | "eq";
 
+export type NoDiscardGuardSource = "uniform" | "storage_scalar" | "storage_all";
+
 export interface NoDiscardGuard {
-    /** Byte offset of the scalar `f32` lane in the fragment uniform block. */
+    /** Byte offset of the scalar `f32` lane in the fragment uniform block or storage buffer (0 for `storage_all`). */
     readonly byteOffset: number;
     /** Comparison under which `discard;` MAY execute (`val <op> value` or `isnan(val)`). */
     readonly op: NoDiscardGuardOp;
-    /** Clause index (`0..3`): guards sharing a clause are AND-ed; all clauses must be dead. */
+    /** Clause index (`0..7`): guards sharing a clause are AND-ed; all clauses must be dead. */
     readonly clause: number;
-    /** Finite numeric literal compared against the uniform lane. */
+    /** Finite numeric literal compared against the guarded lane(s). */
     readonly value: number;
+    /** Data source (omitted / `"uniform"` for fragment uniform block). */
+    readonly source?: NoDiscardGuardSource;
+    /** Declared storage-buffer slot index when `source` is `"storage_scalar"` or `"storage_all"`. */
+    readonly storageSlot?: number;
 }
 
 export interface NoDiscardSpecialization {
     /** Specialized program whose fragment stage contains no `discard;`. */
     readonly program: ShaderIrProgram;
-    /** Compact DNF guard table (0..4 entries) proving `discard;` cannot execute. */
+    /** Compact DNF guard table (0..8 entries) proving `discard;` cannot execute. */
     readonly guards: readonly NoDiscardGuard[];
 }
 
-interface GuardPredicate {
+interface ScalarSourceOrigin {
+    readonly source: NoDiscardGuardSource;
     readonly byteOffset: number;
+    readonly storageSlot?: number;
+    /** When set, refers to a helper parameter index rather than a uniform or storage buffer. */
+    readonly paramIndex?: number;
+}
+
+interface GuardPredicate extends ScalarSourceOrigin {
     readonly op: NoDiscardGuardOp;
     readonly value: number;
-    /** When set, refers to a helper parameter index rather than the fragment uniform block. */
-    readonly paramIndex?: number;
 }
 
 type GuardCondition =
@@ -841,24 +852,21 @@ type GuardCondition =
 type ScalarVectorType = "f32" | "vec2<f32>" | "vec3<f32>" | "vec4<f32>";
 
 type LocalBinding =
-    | {
-          readonly kind: "uniform";
-          readonly byteOffset: number;
+    | (ScalarSourceOrigin & {
+          readonly kind: "scalarSource";
           readonly type: ScalarVectorType;
-          readonly paramIndex?: number;
-      }
-    | {
-          readonly kind: "clampedUniform";
-          readonly byteOffset: number;
+      })
+    | (ScalarSourceOrigin & {
+          readonly kind: "clampedSource";
           readonly min: number;
           readonly max: number;
-          readonly paramIndex?: number;
-      }
-    | {
-          readonly kind: "intCastUniform";
-          readonly byteOffset: number;
-          readonly paramIndex?: number;
-      }
+      })
+    | (ScalarSourceOrigin & {
+          readonly kind: "intCastSource";
+          readonly castKind: "i32" | "u32";
+          /** True when the cast wraps `x + c` with `0 <= fround(c) < 1`, so only `x == 0 => cast == 0` holds. */
+          readonly hasUnitBias?: boolean;
+      })
     | {
           readonly kind: "unitInterval";
       }
@@ -872,6 +880,21 @@ type LocalBinding =
           readonly mayBeFalse: GuardCondition;
       };
 
+type VertexFlatValue =
+    | (ScalarSourceOrigin & {
+          readonly kind: "scalarSource";
+          readonly type: ScalarVectorType;
+      })
+    | (ScalarSourceOrigin & {
+          readonly kind: "clampedSource";
+          readonly min: number;
+          readonly max: number;
+      })
+    | {
+          readonly kind: "number";
+          readonly value: number;
+      };
+
 interface HelperAnalysis {
     readonly hasSideEffect: boolean;
     readonly isVoid: boolean;
@@ -883,40 +906,134 @@ interface HelperAnalysis {
     };
 }
 
-const MAX_NO_DISCARD_GUARDS = 4;
+const MAX_NO_DISCARD_GUARDS = 8;
 
 const NEVER_GUARD: GuardCondition = { kind: "never" };
 const ANY_GUARD: GuardCondition = { kind: "any" };
+
+function parseFloatStorageArrayType(type: string):
+    | { readonly elementType: ScalarVectorType; readonly stride: number }
+    | undefined {
+    const trimmed = type.replace(/\s+/g, "");
+    switch (trimmed) {
+        case "array<f32>":
+            return { elementType: "f32", stride: 4 };
+        case "array<vec2<f32>>":
+        case "array<vec2f>":
+            return { elementType: "vec2<f32>", stride: 8 };
+        case "array<vec3<f32>>":
+        case "array<vec3f>":
+            return { elementType: "vec3<f32>", stride: 16 };
+        case "array<vec4<f32>>":
+        case "array<vec4f>":
+            return { elementType: "vec4<f32>", stride: 16 };
+        default:
+            return undefined;
+    }
+}
+
+function sameScalarSourceOrigin(
+    a: ScalarSourceOrigin,
+    b: ScalarSourceOrigin,
+): boolean {
+    return (
+        a.source === b.source &&
+        a.paramIndex === b.paramIndex &&
+        a.storageSlot === b.storageSlot &&
+        a.byteOffset === b.byteOffset
+    );
+}
 
 function guardPredicateKey(predicate: GuardPredicate): string {
     const normalizedValue = Object.is(predicate.value, -0)
         ? 0
         : predicate.value;
     const owner =
-        predicate.paramIndex !== undefined ? `p${predicate.paramIndex}` : "u";
+        predicate.paramIndex !== undefined
+            ? `p${predicate.paramIndex}`
+            : predicate.source === "uniform"
+              ? "u"
+              : `${predicate.source}:${predicate.storageSlot ?? 0}`;
     return `${owner}:${predicate.byteOffset}:${predicate.op}:${normalizedValue}`;
 }
 
 function sameGuardPredicate(a: GuardPredicate, b: GuardPredicate): boolean {
     return (
-        a.paramIndex === b.paramIndex &&
-        a.byteOffset === b.byteOffset &&
+        sameScalarSourceOrigin(a, b) &&
         a.op === b.op &&
         (Object.is(a.value, -0) ? 0 : a.value) ===
             (Object.is(b.value, -0) ? 0 : b.value)
     );
 }
 
+/**
+ * True when predicate `stronger` logically implies predicate `weaker` for all
+ * non-NaN values (so `stronger && weaker === stronger` and `¬weaker => ¬stronger`).
+ */
+function predicateImplies(
+    stronger: GuardPredicate,
+    weaker: GuardPredicate,
+): boolean {
+    if (!sameScalarSourceOrigin(stronger, weaker)) return false;
+    if (sameGuardPredicate(stronger, weaker)) return true;
+    const p = Object.is(stronger.value, -0) ? 0 : stronger.value;
+    const q = Object.is(weaker.value, -0) ? 0 : weaker.value;
+    switch (stronger.op) {
+        case "gt":
+            return (
+                (weaker.op === "gt" ||
+                    weaker.op === "ge" ||
+                    weaker.op === "ne") &&
+                p >= q
+            );
+        case "ge":
+            if (weaker.op === "ge") return p >= q;
+            return (weaker.op === "gt" || weaker.op === "ne") && p > q;
+        case "lt":
+            return (
+                (weaker.op === "lt" ||
+                    weaker.op === "le" ||
+                    weaker.op === "ne") &&
+                p <= q
+            );
+        case "le":
+            if (weaker.op === "le") return p <= q;
+            return (weaker.op === "lt" || weaker.op === "ne") && p < q;
+        case "eq":
+            switch (weaker.op) {
+                case "eq":
+                    return p === q;
+                case "ne":
+                    return p !== q;
+                case "gt":
+                    return p > q;
+                case "ge":
+                    return p >= q;
+                case "lt":
+                    return p < q;
+                case "le":
+                    return p <= q;
+            }
+        case "ne":
+            return weaker.op === "ne" && p === q;
+    }
+}
+
 function singleGuardCondition(predicate: GuardPredicate): GuardCondition {
     return { kind: "clauses", clauses: [[predicate]] };
 }
 
-function clauseIsSubset(
-    smaller: readonly GuardPredicate[],
-    larger: readonly GuardPredicate[],
+/**
+ * True when every predicate in `weakerClause` is implied by at least one
+ * predicate in `strongerClause`, so `strongerClause => weakerClause` (and
+ * therefore `¬weakerClause => ¬strongerClause`).
+ */
+function clauseImplies(
+    strongerClause: readonly GuardPredicate[],
+    weakerClause: readonly GuardPredicate[],
 ): boolean {
-    return smaller.every((predicate) =>
-        larger.some((candidate) => sameGuardPredicate(predicate, candidate)),
+    return weakerClause.every((weaker) =>
+        strongerClause.some((stronger) => predicateImplies(stronger, weaker)),
     );
 }
 
@@ -935,11 +1052,27 @@ function simplifyClauses(
                 unique.push(predicate);
             }
         }
-        deduped.push(unique);
+        // Within a conjunction, drop any predicate implied by a strictly
+        // stronger sibling on the same source (e.g. `x > 0.001 && x > 0.0`
+        // simplifies to `x > 0.001`).
+        const tightened: GuardPredicate[] = [];
+        for (let i = 0; i < unique.length; ++i) {
+            const candidate = unique[i]!;
+            let impliedByOther = false;
+            for (let j = 0; j < unique.length; ++j) {
+                if (i === j) continue;
+                if (predicateImplies(unique[j]!, candidate)) {
+                    impliedByOther = true;
+                    break;
+                }
+            }
+            if (!impliedByOther) tightened.push(candidate);
+        }
+        deduped.push(tightened);
     }
     if (deduped.length === 0) return NEVER_GUARD;
-    // Drop any clause subsumed by a strictly smaller (or identical earlier) clause:
-    // A || (A && B) === A.
+    // Drop any clause subsumed by a weaker (or identical earlier) clause:
+    // A || B === A whenever B => A.
     const minimal: GuardPredicate[][] = [];
     for (let i = 0; i < deduped.length; ++i) {
         const candidate = deduped[i]!;
@@ -947,11 +1080,10 @@ function simplifyClauses(
         for (let j = 0; j < deduped.length; ++j) {
             if (i === j) continue;
             const other = deduped[j]!;
-            if (
-                (other.length < candidate.length ||
-                    (other.length === candidate.length && j < i)) &&
-                clauseIsSubset(other, candidate)
-            ) {
+            const candidateImpliesOther = clauseImplies(candidate, other);
+            if (!candidateImpliesOther) continue;
+            const otherImpliesCandidate = clauseImplies(other, candidate);
+            if (!otherImpliesCandidate || j < i) {
                 subsumed = true;
                 break;
             }
@@ -1098,10 +1230,10 @@ function swizzleComponentIndex(ch: string): number {
     }
 }
 
-function applyUniformSwizzle(
-    ref: Extract<LocalBinding, { kind: "uniform" }>,
+function applyScalarSourceSwizzle(
+    ref: Extract<LocalBinding, { kind: "scalarSource" }>,
     member: string,
-): Extract<LocalBinding, { kind: "uniform" }> | undefined {
+): Extract<LocalBinding, { kind: "scalarSource" }> | undefined {
     const maxWidth = vectorWidth(ref.type);
     if (member.length === 0 || member.length > 4) return undefined;
     const indices: number[] = [];
@@ -1110,16 +1242,31 @@ function applyUniformSwizzle(
         if (idx < 0 || idx >= maxWidth) return undefined;
         indices.push(idx);
     }
+    const nextType = vectorTypeOfWidth(indices.length);
+    if (!nextType) return undefined;
+    if (ref.source === "storage_all") {
+        return {
+            kind: "scalarSource",
+            source: "storage_all",
+            byteOffset: 0,
+            ...(ref.storageSlot !== undefined
+                ? { storageSlot: ref.storageSlot }
+                : {}),
+            type: nextType,
+        };
+    }
     // Single lane or contiguous lane slice (e.g. `.xy`, `.zw`).
     for (let i = 1; i < indices.length; ++i) {
         if (indices[i] !== indices[i - 1]! + 1) return undefined;
     }
-    const nextType = vectorTypeOfWidth(indices.length);
-    if (!nextType) return undefined;
     return {
-        kind: "uniform",
+        kind: "scalarSource",
+        source: ref.source,
         byteOffset: ref.byteOffset + indices[0]! * 4,
         type: nextType,
+        ...(ref.storageSlot !== undefined
+            ? { storageSlot: ref.storageSlot }
+            : {}),
         ...(ref.paramIndex !== undefined ? { paramIndex: ref.paramIndex } : {}),
     };
 }
@@ -1462,7 +1609,7 @@ function isProvablyFalseUnderClauses(
     if (condition.kind === "never") return true;
     if (condition.kind === "any") return false;
     return condition.clauses.every((clause) =>
-        activeClauses.some((active) => clauseIsSubset(active, clause)),
+        activeClauses.some((active) => clauseImplies(clause, active)),
     );
 }
 
@@ -1503,11 +1650,28 @@ function flattenClausesToGuards(
     for (let clauseIndex = 0; clauseIndex < trimmed.length; ++clauseIndex) {
         for (const predicate of trimmed[clauseIndex]!) {
             if (predicate.paramIndex !== undefined) return undefined;
+            if (
+                predicate.source !== "uniform" &&
+                (predicate.storageSlot === undefined ||
+                    predicate.storageSlot < 0 ||
+                    predicate.storageSlot > 0xff)
+            ) {
+                return undefined;
+            }
             guards.push({
-                byteOffset: predicate.byteOffset,
+                byteOffset:
+                    predicate.source === "storage_all"
+                        ? 0
+                        : predicate.byteOffset,
                 op: predicate.op,
                 clause: clauseIndex,
                 value: Object.is(predicate.value, -0) ? 0 : predicate.value,
+                ...(predicate.source !== "uniform"
+                    ? {
+                          source: predicate.source,
+                          storageSlot: predicate.storageSlot!,
+                      }
+                    : {}),
             });
         }
     }
@@ -1834,84 +1998,220 @@ function collectReferencedHelperNames(
     return reachable;
 }
 
-/**
- * Generic uniform-guarded no-discard fragment specialization.
- *
- * Proves from the fragment stage's typed WGSL AST and reflected uniform-block
- * byte offsets whether every reachable `discard;` is guarded by scalar uniform
- * comparisons (directly, via local aliases, or through boolean/void helpers).
- * When all `discard;` sites are soundly covered within 4 guards, emits a
- * discard-free fragment specialization with provably dead guards folded so
- * downstream Tint/DXC IR DCE strips dead helpers and storage bindings.
- */
-export function specializeNoDiscardFragment(
-    program: ShaderIrProgram,
-    defines: readonly { name: string; value: boolean | number }[] = [],
-): NoDiscardSpecialization | undefined {
-    const fragment = program.fragment;
-    if (fragmentWritesDepth(fragment) || !fragmentDiscards(fragment))
-        return undefined;
+function sameVertexFlatValue(
+    a: VertexFlatValue | undefined,
+    b: VertexFlatValue | undefined,
+): boolean {
+    if (!a || !b || a.kind !== b.kind) return false;
+    switch (a.kind) {
+        case "number":
+            return (
+                b.kind === "number" &&
+                (Object.is(a.value, -0) ? 0 : a.value) ===
+                    (Object.is(b.value, -0) ? 0 : b.value)
+            );
+        case "scalarSource":
+            return (
+                b.kind === "scalarSource" &&
+                a.type === b.type &&
+                sameScalarSourceOrigin(a, b)
+            );
+        case "clampedSource":
+            return (
+                b.kind === "clampedSource" &&
+                a.min === b.min &&
+                a.max === b.max &&
+                sameScalarSourceOrigin(a, b)
+            );
+    }
+}
 
-    const block = program.reflection.uniformBlocks.find(
-        (candidate) => candidate.stage === "fragment",
-    );
-    const customFields = new Map<
-        string,
-        Extract<LocalBinding, { kind: "uniform" }>
-    >();
-    const systemFields = new Map<
-        string,
-        Extract<LocalBinding, { kind: "uniform" }>
-    >();
-    if (block) {
-        for (const member of block.members) {
-            if (isScalarVectorType(member.type)) {
-                customFields.set(member.name, {
-                    kind: "uniform",
-                    byteOffset: member.offset,
+interface FlatVaryingBindings {
+    readonly directParams: ReadonlyMap<string, VertexFlatValue>;
+    readonly structFields: ReadonlyMap<string, VertexFlatValue>;
+}
+
+/**
+ * Traces `@interpolate(flat)` vertex-to-fragment varyings back to compile-time
+ * constants or read-only float storage buffers in the paired vertex stage.
+ * Non-flat varyings, unassigned paths, or disagreeing branches return nothing.
+ */
+function analyzeFlatVertexVaryings(
+    program: ShaderIrProgram,
+    defines: readonly { name: string; value: boolean | number }[],
+): FlatVaryingBindings {
+    const directParams = new Map<string, VertexFlatValue>();
+    const structFields = new Map<string, VertexFlatValue>();
+
+    interface FragmentFlatTarget {
+        readonly location: number;
+        readonly paramName: string;
+        readonly memberName?: string;
+        readonly type: ScalarVectorType;
+    }
+    const fragmentTargets: FragmentFlatTarget[] = [];
+    for (const parameter of program.fragment.entryPoint.parameters) {
+        if (
+            parameter.attribute?.kind === "location" &&
+            parameter.attribute.interpolation?.includes("flat") &&
+            isScalarVectorType(parameter.type)
+        ) {
+            fragmentTargets.push({
+                location: Number(parameter.attribute.value),
+                paramName: parameter.name,
+                type: parameter.type,
+            });
+            continue;
+        }
+        if (parameter.attribute) continue;
+        const structure = program.fragment.structs.find(
+            (candidate) => candidate.name === parameter.type,
+        );
+        for (const member of structure?.members ?? []) {
+            if (
+                member.attribute?.kind === "location" &&
+                member.attribute.interpolation?.includes("flat") &&
+                isScalarVectorType(member.type)
+            ) {
+                fragmentTargets.push({
+                    location: Number(member.attribute.value),
+                    paramName: parameter.name,
+                    memberName: member.name,
                     type: member.type,
                 });
             }
         }
-        for (let i = 0; i < block.systemMatrices.length; ++i) {
-            const name = block.systemMatrices[i]!;
-            const sysType = shaderSystemUniformType(name);
-            const offset = block.systemOffsets[i];
-            if (offset !== undefined && isScalarVectorType(sysType)) {
-                systemFields.set(name, {
-                    kind: "uniform",
-                    byteOffset: offset,
-                    type: sysType,
-                });
-            }
-        }
+    }
+    if (fragmentTargets.length === 0) {
+        return { directParams, structFields };
     }
 
-    const storageBufferNames = new Set(
-        program.reflection.storageBuffers
-            .filter((buffer) => buffer.fragment)
-            .map((buffer) => buffer.name),
-    );
-    const privateNames = new Set(
-        (fragment.privates ?? []).map((variable) => variable.name),
-    );
-    const helpers = new Map<string, HelperAnalysis>();
+    const vertex = program.vertex;
+    const returnType = vertex.entryPoint.returnType;
+    if (!returnType) return { directParams, structFields };
 
-    const evalNumber = (
+    interface VertexLocationOutput {
+        readonly direct: boolean;
+        readonly memberName?: string;
+        readonly memberIndex?: number;
+        readonly type: ScalarVectorType;
+    }
+    const vertexOutputs = new Map<number, VertexLocationOutput>();
+    if (
+        vertex.entryPoint.returnAttribute?.kind === "location" &&
+        isScalarVectorType(returnType)
+    ) {
+        const interp = vertex.entryPoint.returnAttribute.interpolation;
+        if (!interp || interp.includes("flat")) {
+            vertexOutputs.set(Number(vertex.entryPoint.returnAttribute.value), {
+                direct: true,
+                type: returnType,
+            });
+        }
+    } else if (!vertex.entryPoint.returnAttribute) {
+        const returnStruct = vertex.structs.find(
+            (candidate) => candidate.name === returnType,
+        );
+        if (returnStruct) {
+            returnStruct.members.forEach((member, memberIndex) => {
+                if (
+                    member.attribute?.kind === "location" &&
+                    isScalarVectorType(member.type) &&
+                    (!member.attribute.interpolation ||
+                        member.attribute.interpolation.includes("flat"))
+                ) {
+                    vertexOutputs.set(Number(member.attribute.value), {
+                        direct: false,
+                        memberName: member.name,
+                        memberIndex,
+                        type: member.type,
+                    });
+                }
+            });
+        }
+    }
+    const wantedLocations = new Set<number>();
+    for (const target of fragmentTargets) {
+        const vOut = vertexOutputs.get(target.location);
+        if (vOut && vOut.type === target.type) {
+            wantedLocations.add(target.location);
+        }
+    }
+    if (wantedLocations.size === 0) {
+        return { directParams, structFields };
+    }
+
+    const vertexStorageBuffers = new Map<
+        string,
+        {
+            readonly storageSlot: number;
+            readonly elementType: ScalarVectorType;
+            readonly stride: number;
+        }
+    >();
+    program.reflection.storageBuffers.forEach((buffer, slotIndex) => {
+        if (!buffer.vertex || slotIndex > 0xff) return;
+        const parsed = parseFloatStorageArrayType(buffer.type);
+        if (parsed) {
+            vertexStorageBuffers.set(buffer.name, {
+                storageSlot: slotIndex,
+                elementType: parsed.elementType,
+                stride: parsed.stride,
+            });
+        }
+    });
+
+    interface VertexFlowState {
+        readonly vars: Map<string, VertexFlatValue>;
+        readonly fields: Map<string, VertexFlatValue>;
+    }
+
+    const cloneState = (state: VertexFlowState): VertexFlowState => ({
+        vars: new Map(state.vars),
+        fields: new Map(state.fields),
+    });
+
+    const clearRoot = (state: VertexFlowState, root: string): void => {
+        state.vars.delete(root);
+        const prefix = `${root}.`;
+        for (const key of [...state.fields.keys()]) {
+            if (key.startsWith(prefix)) state.fields.delete(key);
+        }
+    };
+
+    const joinStates = (
+        a: VertexFlowState,
+        b: VertexFlowState,
+    ): VertexFlowState => {
+        const vars = new Map<string, VertexFlatValue>();
+        for (const [key, val] of a.vars) {
+            if (sameVertexFlatValue(val, b.vars.get(key))) vars.set(key, val);
+        }
+        const fields = new Map<string, VertexFlatValue>();
+        for (const [key, val] of a.fields) {
+            if (sameVertexFlatValue(val, b.fields.get(key)))
+                fields.set(key, val);
+        }
+        return { vars, fields };
+    };
+
+    const vertexHelpers = new Map<string, VertexFlatValue>();
+
+    const evalVertexNumber = (
         expression: ShaderExpression,
-        env: ReadonlyMap<string, LocalBinding>,
+        state: VertexFlowState,
     ): number | undefined => {
         switch (expression.kind) {
             case "number":
                 return parseWgslNumericLiteral(expression.value);
             case "unary": {
                 if (expression.operator !== "-") return undefined;
-                const inner = evalNumber(expression.operand, env);
+                const inner = evalVertexNumber(expression.operand, state);
                 return inner === undefined ? undefined : -inner;
             }
             case "call": {
                 if (expression.arguments.length !== 1) return undefined;
-                const inner = evalNumber(expression.arguments[0]!, env);
+                const inner = evalVertexNumber(expression.arguments[0]!, state);
                 if (inner === undefined) return undefined;
                 if (expression.name === "f32") return inner;
                 if (expression.name === "i32" && Number.isInteger(inner))
@@ -1926,12 +2226,707 @@ export function specializeNoDiscardFragment(
             }
             case "path": {
                 if (expression.parts.length !== 1) return undefined;
-                const bound = env.get(expression.parts[0]!);
+                const bound = state.vars.get(expression.parts[0]!);
                 return bound?.kind === "number" ? bound.value : undefined;
             }
             case "binary": {
-                const left = evalNumber(expression.left, env);
-                const right = evalNumber(expression.right, env);
+                const left = evalVertexNumber(expression.left, state);
+                const right = evalVertexNumber(expression.right, state);
+                if (left === undefined || right === undefined) return undefined;
+                let value: number;
+                switch (expression.operator) {
+                    case "+":
+                        value = left + right;
+                        break;
+                    case "-":
+                        value = left - right;
+                        break;
+                    case "*":
+                        value = left * right;
+                        break;
+                    default:
+                        return undefined;
+                }
+                return Number.isFinite(value) ? value : undefined;
+            }
+            default:
+                return undefined;
+        }
+    };
+
+    const evalVertexValue = (
+        expression: ShaderExpression,
+        state: VertexFlowState,
+    ): VertexFlatValue | undefined => {
+        const num = evalVertexNumber(expression, state);
+        if (num !== undefined) return { kind: "number", value: num };
+        switch (expression.kind) {
+            case "path": {
+                const [head, ...rest] = expression.parts;
+                if (!head) return undefined;
+                if (rest.length === 0) return state.vars.get(head);
+                const fieldVal = state.fields.get(`${head}.${rest[0]!}`);
+                if (fieldVal) {
+                    if (rest.length === 1) return fieldVal;
+                    if (fieldVal.kind !== "scalarSource") return undefined;
+                    let current:
+                        | Extract<LocalBinding, { kind: "scalarSource" }>
+                        | undefined = fieldVal;
+                    for (let i = 1; i < rest.length && current; ++i) {
+                        current = applyScalarSourceSwizzle(current, rest[i]!);
+                    }
+                    return current;
+                }
+                const varVal = state.vars.get(head);
+                if (varVal?.kind === "scalarSource") {
+                    let current:
+                        | Extract<LocalBinding, { kind: "scalarSource" }>
+                        | undefined = varVal;
+                    for (const part of rest) {
+                        current = applyScalarSourceSwizzle(current, part);
+                        if (!current) return undefined;
+                    }
+                    return current;
+                }
+                return undefined;
+            }
+            case "member": {
+                if (
+                    expression.expression.kind === "path" &&
+                    expression.expression.parts.length === 1
+                ) {
+                    const fieldVal = state.fields.get(
+                        `${expression.expression.parts[0]!}.${expression.member}`,
+                    );
+                    if (fieldVal) return fieldVal;
+                }
+                const base = evalVertexValue(expression.expression, state);
+                if (!base || base.kind !== "scalarSource") return undefined;
+                return applyScalarSourceSwizzle(base, expression.member);
+            }
+            case "index": {
+                if (
+                    expression.expression.kind === "path" &&
+                    expression.expression.parts.length === 1
+                ) {
+                    const buf = vertexStorageBuffers.get(
+                        expression.expression.parts[0]!,
+                    );
+                    if (buf) {
+                        const idx = evalVertexNumber(expression.index, state);
+                        if (
+                            idx !== undefined &&
+                            Number.isInteger(idx) &&
+                            idx >= 0 &&
+                            idx * buf.stride <= 0xffff
+                        ) {
+                            return {
+                                kind: "scalarSource",
+                                source: "storage_scalar",
+                                storageSlot: buf.storageSlot,
+                                byteOffset: idx * buf.stride,
+                                type: buf.elementType,
+                            };
+                        }
+                        return {
+                            kind: "scalarSource",
+                            source: "storage_all",
+                            storageSlot: buf.storageSlot,
+                            byteOffset: 0,
+                            type: buf.elementType,
+                        };
+                    }
+                }
+                const base = evalVertexValue(expression.expression, state);
+                if (!base || base.kind !== "scalarSource") return undefined;
+                const width = vectorWidth(base.type);
+                if (width <= 1) return undefined;
+                const idx = evalVertexNumber(expression.index, state);
+                if (
+                    base.source === "storage_scalar" &&
+                    idx !== undefined &&
+                    Number.isInteger(idx) &&
+                    idx >= 0 &&
+                    idx < width &&
+                    base.byteOffset + idx * 4 <= 0xffff
+                ) {
+                    return {
+                        kind: "scalarSource",
+                        source: "storage_scalar",
+                        byteOffset: base.byteOffset + idx * 4,
+                        type: "f32",
+                        ...(base.storageSlot !== undefined
+                            ? { storageSlot: base.storageSlot }
+                            : {}),
+                    };
+                }
+                if (
+                    base.source === "storage_all" ||
+                    base.source === "storage_scalar"
+                ) {
+                    return {
+                        kind: "scalarSource",
+                        source: "storage_all",
+                        byteOffset: 0,
+                        type: "f32",
+                        ...(base.storageSlot !== undefined
+                            ? { storageSlot: base.storageSlot }
+                            : {}),
+                    };
+                }
+                return undefined;
+            }
+            case "call": {
+                if (
+                    expression.name === "f32" &&
+                    expression.arguments.length === 1
+                ) {
+                    return evalVertexValue(expression.arguments[0]!, state);
+                }
+                if (
+                    expression.name === "saturate" &&
+                    expression.arguments.length === 1
+                ) {
+                    const inner = evalVertexValue(
+                        expression.arguments[0]!,
+                        state,
+                    );
+                    if (inner?.kind === "scalarSource" && inner.type === "f32") {
+                        return {
+                            kind: "clampedSource",
+                            source: inner.source,
+                            byteOffset: inner.byteOffset,
+                            min: 0,
+                            max: 1,
+                            ...(inner.storageSlot !== undefined
+                                ? { storageSlot: inner.storageSlot }
+                                : {}),
+                        };
+                    }
+                    if (inner?.kind === "clampedSource") {
+                        const min = Math.max(inner.min, 0);
+                        const max = Math.min(inner.max, 1);
+                        if (min <= max) return { ...inner, min, max };
+                    }
+                    return undefined;
+                }
+                if (
+                    expression.name === "clamp" &&
+                    expression.arguments.length === 3
+                ) {
+                    const lo = evalVertexNumber(expression.arguments[1]!, state);
+                    const hi = evalVertexNumber(expression.arguments[2]!, state);
+                    if (lo === undefined || hi === undefined || lo > hi)
+                        return undefined;
+                    const inner = evalVertexValue(
+                        expression.arguments[0]!,
+                        state,
+                    );
+                    if (inner?.kind === "scalarSource" && inner.type === "f32") {
+                        return {
+                            kind: "clampedSource",
+                            source: inner.source,
+                            byteOffset: inner.byteOffset,
+                            min: lo,
+                            max: hi,
+                            ...(inner.storageSlot !== undefined
+                                ? { storageSlot: inner.storageSlot }
+                                : {}),
+                        };
+                    }
+                    if (inner?.kind === "clampedSource") {
+                        const min = Math.max(inner.min, lo);
+                        const max = Math.min(inner.max, hi);
+                        if (min <= max) return { ...inner, min, max };
+                    }
+                    return undefined;
+                }
+                return vertexHelpers.get(expression.name);
+            }
+            default:
+                return undefined;
+        }
+    };
+
+    const invalidatePointerArgs = (
+        expression: ShaderExpression,
+        state: VertexFlowState,
+    ): void => {
+        switch (expression.kind) {
+            case "unary":
+                if (expression.operator === "&") {
+                    const root = rootPathName(expression.operand);
+                    if (root !== undefined) clearRoot(state, root);
+                }
+                invalidatePointerArgs(expression.operand, state);
+                break;
+            case "binary":
+                invalidatePointerArgs(expression.left, state);
+                invalidatePointerArgs(expression.right, state);
+                break;
+            case "call":
+            case "construct":
+                for (const arg of expression.arguments)
+                    invalidatePointerArgs(arg, state);
+                break;
+            case "index":
+                invalidatePointerArgs(expression.expression, state);
+                invalidatePointerArgs(expression.index, state);
+                break;
+            case "member":
+                invalidatePointerArgs(expression.expression, state);
+                break;
+            default:
+                break;
+        }
+    };
+
+    const walkVertexStatements = (
+        statements: readonly ShaderStatement[],
+        initialState: VertexFlowState,
+        onReturn: (
+            value: ShaderExpression | undefined,
+            state: VertexFlowState,
+        ) => void,
+    ): { readonly state: VertexFlowState; readonly exited: boolean } => {
+        let state = cloneState(initialState);
+        for (const statement of statements) {
+            switch (statement.kind) {
+                case "let":
+                case "const": {
+                    invalidatePointerArgs(statement.value, state);
+                    const val = evalVertexValue(statement.value, state);
+                    clearRoot(state, statement.name);
+                    if (val) state.vars.set(statement.name, val);
+                    break;
+                }
+                case "var": {
+                    if (statement.value)
+                        invalidatePointerArgs(statement.value, state);
+                    const val = statement.value
+                        ? evalVertexValue(statement.value, state)
+                        : undefined;
+                    clearRoot(state, statement.name);
+                    if (val) state.vars.set(statement.name, val);
+                    break;
+                }
+                case "assign": {
+                    invalidatePointerArgs(statement.target, state);
+                    invalidatePointerArgs(statement.value, state);
+                    if (
+                        !statement.operator &&
+                        statement.target.kind === "path" &&
+                        statement.target.parts.length === 1
+                    ) {
+                        const targetName = statement.target.parts[0]!;
+                        const val = evalVertexValue(statement.value, state);
+                        clearRoot(state, targetName);
+                        if (val) state.vars.set(targetName, val);
+                    } else if (
+                        !statement.operator &&
+                        statement.target.kind === "path" &&
+                        statement.target.parts.length === 2
+                    ) {
+                        const [base, field] = statement.target.parts;
+                        const val = evalVertexValue(statement.value, state);
+                        state.vars.delete(base!);
+                        const key = `${base!}.${field!}`;
+                        if (val) state.fields.set(key, val);
+                        else state.fields.delete(key);
+                    } else if (
+                        !statement.operator &&
+                        statement.target.kind === "member" &&
+                        statement.target.expression.kind === "path" &&
+                        statement.target.expression.parts.length === 1
+                    ) {
+                        const base = statement.target.expression.parts[0]!;
+                        const val = evalVertexValue(statement.value, state);
+                        state.vars.delete(base);
+                        const key = `${base}.${statement.target.member}`;
+                        if (val) state.fields.set(key, val);
+                        else state.fields.delete(key);
+                    } else {
+                        const root = rootPathName(statement.target);
+                        if (root !== undefined) clearRoot(state, root);
+                    }
+                    break;
+                }
+                case "increment": {
+                    invalidatePointerArgs(statement.target, state);
+                    const root = rootPathName(statement.target);
+                    if (root !== undefined) clearRoot(state, root);
+                    break;
+                }
+                case "expression":
+                case "assert":
+                    invalidatePointerArgs(statement.value, state);
+                    break;
+                case "return":
+                    if (statement.value)
+                        invalidatePointerArgs(statement.value, state);
+                    onReturn(statement.value, state);
+                    return { state, exited: true };
+                case "block": {
+                    const inner = walkVertexStatements(
+                        statement.statements,
+                        state,
+                        onReturn,
+                    );
+                    state = inner.state;
+                    if (inner.exited) return { state, exited: true };
+                    break;
+                }
+                case "if": {
+                    invalidatePointerArgs(statement.condition, state);
+                    const thenRes = walkVertexStatements(
+                        statement.statements,
+                        state,
+                        onReturn,
+                    );
+                    const elseRes = statement.alternative
+                        ? walkVertexStatements(
+                              statement.alternative,
+                              state,
+                              onReturn,
+                          )
+                        : { state: cloneState(state), exited: false };
+                    if (thenRes.exited && elseRes.exited) {
+                        return { state, exited: true };
+                    }
+                    if (thenRes.exited) {
+                        state = elseRes.state;
+                    } else if (elseRes.exited) {
+                        state = thenRes.state;
+                    } else {
+                        state = joinStates(thenRes.state, elseRes.state);
+                    }
+                    break;
+                }
+                case "for":
+                case "while":
+                case "loop":
+                case "switch": {
+                    const mutatedInControl = new Set<string>();
+                    collectMutatedLocals([statement], mutatedInControl);
+                    for (const name of mutatedInControl) {
+                        clearRoot(state, name);
+                    }
+                    if (statement.kind === "for") {
+                        walkVertexStatements(
+                            statement.statements,
+                            state,
+                            onReturn,
+                        );
+                    } else if (statement.kind === "while") {
+                        walkVertexStatements(
+                            statement.statements,
+                            state,
+                            onReturn,
+                        );
+                    } else if (statement.kind === "loop") {
+                        walkVertexStatements(
+                            statement.statements,
+                            state,
+                            onReturn,
+                        );
+                    } else {
+                        for (const clause of statement.clauses) {
+                            walkVertexStatements(
+                                clause.statements,
+                                state,
+                                onReturn,
+                            );
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        return { state, exited: false };
+    };
+
+    const vertexModuleState: VertexFlowState = {
+        vars: new Map(),
+        fields: new Map(),
+    };
+    for (const define of defines) {
+        if (typeof define.value === "number" && Number.isFinite(define.value)) {
+            vertexModuleState.vars.set(define.name, {
+                kind: "number",
+                value: define.value,
+            });
+        }
+    }
+    for (const constant of vertex.constants ?? []) {
+        const val = evalVertexValue(constant.value, vertexModuleState);
+        if (val) vertexModuleState.vars.set(constant.name, val);
+    }
+
+    const { sorted: sortedVertexFunctions } = sortFunctionsByCallGraph(
+        vertex.functions ?? [],
+    );
+    for (const fn of sortedVertexFunctions) {
+        if (!fn.returnType || !isScalarVectorType(fn.returnType)) continue;
+        const fnStart = cloneState(vertexModuleState);
+        for (const parameter of fn.parameters) {
+            clearRoot(fnStart, parameter.name);
+        }
+        let sawReturn = false;
+        let commonReturn: VertexFlatValue | undefined;
+        let consistent = true;
+        walkVertexStatements(fn.statements, fnStart, (retExpr, retState) => {
+            const val = retExpr
+                ? evalVertexValue(retExpr, retState)
+                : undefined;
+            if (!sawReturn) {
+                sawReturn = true;
+                commonReturn = val;
+                if (!val) consistent = false;
+            } else if (!sameVertexFlatValue(commonReturn, val)) {
+                consistent = false;
+                commonReturn = undefined;
+            }
+        });
+        if (sawReturn && consistent && commonReturn) {
+            vertexHelpers.set(fn.name, commonReturn);
+        }
+    }
+
+    const entryStart = cloneState(vertexModuleState);
+    for (const parameter of vertex.entryPoint.parameters) {
+        clearRoot(entryStart, parameter.name);
+    }
+    let sawEntryReturn = false;
+    const commonOutputs = new Map<number, VertexFlatValue>();
+    walkVertexStatements(
+        vertex.entryPoint.statements,
+        entryStart,
+        (retExpr, retState) => {
+            const currentOutputs = new Map<number, VertexFlatValue>();
+            if (retExpr) {
+                for (const location of wantedLocations) {
+                    const vOut = vertexOutputs.get(location)!;
+                    let resolved: VertexFlatValue | undefined;
+                    if (vOut.direct) {
+                        resolved = evalVertexValue(retExpr, retState);
+                    } else if (
+                        retExpr.kind === "path" &&
+                        retExpr.parts.length === 1 &&
+                        vOut.memberName !== undefined
+                    ) {
+                        resolved = retState.fields.get(
+                            `${retExpr.parts[0]!}.${vOut.memberName}`,
+                        );
+                    } else if (
+                        retExpr.kind === "call" &&
+                        retExpr.name === returnType &&
+                        vOut.memberIndex !== undefined &&
+                        vOut.memberIndex < retExpr.arguments.length
+                    ) {
+                        resolved = evalVertexValue(
+                            retExpr.arguments[vOut.memberIndex]!,
+                            retState,
+                        );
+                    }
+                    if (resolved) currentOutputs.set(location, resolved);
+                }
+            }
+            if (!sawEntryReturn) {
+                sawEntryReturn = true;
+                for (const [loc, val] of currentOutputs) {
+                    commonOutputs.set(loc, val);
+                }
+            } else {
+                for (const [loc, prev] of [...commonOutputs.entries()]) {
+                    if (!sameVertexFlatValue(prev, currentOutputs.get(loc))) {
+                        commonOutputs.delete(loc);
+                    }
+                }
+            }
+        },
+    );
+
+    if (!sawEntryReturn) return { directParams, structFields };
+    for (const target of fragmentTargets) {
+        const value = commonOutputs.get(target.location);
+        if (!value) continue;
+        if (target.memberName !== undefined) {
+            structFields.set(`${target.paramName}.${target.memberName}`, value);
+        } else {
+            directParams.set(target.paramName, value);
+        }
+    }
+    return { directParams, structFields };
+}
+
+/**
+ * Generic uniform- and read-only-storage-guarded no-discard fragment specialization.
+ *
+ * Proves from the shader program's typed WGSL AST and reflected uniform-block /
+ * storage-buffer layout whether every reachable `discard;` is guarded by scalar
+ * uniform comparisons, read-only storage-buffer scalar/range checks (directly or
+ * through `@interpolate(flat)` vertex varyings), local aliases, `for`-loop entry
+ * bounds, or boolean/void helpers. When all `discard;` sites are soundly covered
+ * within 8 guards, emits a discard-free fragment specialization with provably
+ * dead guards folded so downstream Tint/DXC IR DCE strips dead helpers and
+ * storage bindings.
+ */
+export function specializeNoDiscardFragment(
+    program: ShaderIrProgram,
+    defines: readonly { name: string; value: boolean | number }[] = [],
+): NoDiscardSpecialization | undefined {
+    const fragment = program.fragment;
+    if (fragmentWritesDepth(fragment) || !fragmentDiscards(fragment))
+        return undefined;
+
+    const block = program.reflection.uniformBlocks.find(
+        (candidate) => candidate.stage === "fragment",
+    );
+    const customFields = new Map<
+        string,
+        Extract<LocalBinding, { kind: "scalarSource" }>
+    >();
+    const systemFields = new Map<
+        string,
+        Extract<LocalBinding, { kind: "scalarSource" }>
+    >();
+    if (block) {
+        for (const member of block.members) {
+            if (isScalarVectorType(member.type)) {
+                customFields.set(member.name, {
+                    kind: "scalarSource",
+                    source: "uniform",
+                    byteOffset: member.offset,
+                    type: member.type,
+                });
+            }
+        }
+        for (let i = 0; i < block.systemMatrices.length; ++i) {
+            const name = block.systemMatrices[i]!;
+            const sysType = shaderSystemUniformType(name);
+            const offset = block.systemOffsets[i];
+            if (offset !== undefined && isScalarVectorType(sysType)) {
+                systemFields.set(name, {
+                    kind: "scalarSource",
+                    source: "uniform",
+                    byteOffset: offset,
+                    type: sysType,
+                });
+            }
+        }
+    }
+
+    const fragmentStorageBuffers = new Map<
+        string,
+        {
+            readonly storageSlot: number;
+            readonly elementType: ScalarVectorType;
+            readonly stride: number;
+        }
+    >();
+    program.reflection.storageBuffers.forEach((buffer, slotIndex) => {
+        if (!buffer.fragment || slotIndex > 0xff) return;
+        const parsed = parseFloatStorageArrayType(buffer.type);
+        if (parsed) {
+            fragmentStorageBuffers.set(buffer.name, {
+                storageSlot: slotIndex,
+                elementType: parsed.elementType,
+                stride: parsed.stride,
+            });
+        }
+    });
+
+    const flatVaryings = analyzeFlatVertexVaryings(program, defines);
+
+    const storageBufferNames = new Set(
+        program.reflection.storageBuffers
+            .filter((buffer) => buffer.fragment)
+            .map((buffer) => buffer.name),
+    );
+    const privateNames = new Set(
+        (fragment.privates ?? []).map((variable) => variable.name),
+    );
+    const helpers = new Map<string, HelperAnalysis>();
+
+    const evalNumber = (
+        expression: ShaderExpression,
+        env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
+    ): number | undefined => {
+        switch (expression.kind) {
+            case "number":
+                return parseWgslNumericLiteral(expression.value);
+            case "unary": {
+                if (expression.operator !== "-") return undefined;
+                const inner = evalNumber(
+                    expression.operand,
+                    env,
+                    allowEntryVaryings,
+                );
+                return inner === undefined ? undefined : -inner;
+            }
+            case "call": {
+                if (expression.arguments.length !== 1) return undefined;
+                const inner = evalNumber(
+                    expression.arguments[0]!,
+                    env,
+                    allowEntryVaryings,
+                );
+                if (inner === undefined) return undefined;
+                if (expression.name === "f32") return inner;
+                if (expression.name === "i32" && Number.isInteger(inner))
+                    return inner;
+                if (
+                    expression.name === "u32" &&
+                    Number.isInteger(inner) &&
+                    inner >= 0
+                )
+                    return inner;
+                return undefined;
+            }
+            case "path": {
+                if (expression.parts.length === 1) {
+                    const bound = env.get(expression.parts[0]!);
+                    return bound?.kind === "number" ? bound.value : undefined;
+                }
+                if (allowEntryVaryings && expression.parts.length === 2) {
+                    const fieldVal = flatVaryings.structFields.get(
+                        `${expression.parts[0]!}.${expression.parts[1]!}`,
+                    );
+                    return fieldVal?.kind === "number"
+                        ? fieldVal.value
+                        : undefined;
+                }
+                return undefined;
+            }
+            case "member": {
+                if (
+                    allowEntryVaryings &&
+                    expression.expression.kind === "path" &&
+                    expression.expression.parts.length === 1
+                ) {
+                    const fieldVal = flatVaryings.structFields.get(
+                        `${expression.expression.parts[0]!}.${expression.member}`,
+                    );
+                    return fieldVal?.kind === "number"
+                        ? fieldVal.value
+                        : undefined;
+                }
+                return undefined;
+            }
+            case "binary": {
+                const left = evalNumber(
+                    expression.left,
+                    env,
+                    allowEntryVaryings,
+                );
+                const right = evalNumber(
+                    expression.right,
+                    env,
+                    allowEntryVaryings,
+                );
                 if (left === undefined || right === undefined) return undefined;
                 let value: number;
                 switch (expression.operator) {
@@ -1957,11 +2952,12 @@ export function specializeNoDiscardFragment(
         }
     };
 
-    const resolveUniform = (
+    const resolveScalarSource = (
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ):
-        | Extract<LocalBinding, { kind: "uniform" | "intCastUniform" }>
+        | Extract<LocalBinding, { kind: "scalarSource" | "intCastSource" }>
         | undefined => {
         switch (expression.kind) {
             case "path": {
@@ -1976,21 +2972,38 @@ export function specializeNoDiscardFragment(
                               systemFields.get(fieldName))
                             : systemFields.get(fieldName);
                     for (let i = 1; i < rest.length && current; ++i) {
-                        current = applyUniformSwizzle(current, rest[i]!);
+                        current = applyScalarSourceSwizzle(current, rest[i]!);
                     }
                     return current;
                 }
+                if (allowEntryVaryings && rest.length >= 1) {
+                    const varying = flatVaryings.structFields.get(
+                        `${head}.${rest[0]!}`,
+                    );
+                    if (varying?.kind === "scalarSource") {
+                        let current:
+                            | Extract<LocalBinding, { kind: "scalarSource" }>
+                            | undefined = varying;
+                        for (let i = 1; i < rest.length && current; ++i) {
+                            current = applyScalarSourceSwizzle(
+                                current,
+                                rest[i]!,
+                            );
+                        }
+                        return current;
+                    }
+                }
                 const bound = env.get(head);
                 if (!bound) return undefined;
-                if (bound.kind === "intCastUniform") {
+                if (bound.kind === "intCastSource") {
                     return rest.length === 0 ? bound : undefined;
                 }
-                if (bound.kind === "uniform") {
+                if (bound.kind === "scalarSource") {
                     let current:
-                        | Extract<LocalBinding, { kind: "uniform" }>
+                        | Extract<LocalBinding, { kind: "scalarSource" }>
                         | undefined = bound;
                     for (const part of rest) {
-                        current = applyUniformSwizzle(current, part);
+                        current = applyScalarSourceSwizzle(current, part);
                         if (!current) return undefined;
                     }
                     return current;
@@ -1998,44 +3011,199 @@ export function specializeNoDiscardFragment(
                 return undefined;
             }
             case "member": {
-                const base = resolveUniform(expression.expression, env);
-                if (!base || base.kind !== "uniform") return undefined;
-                return applyUniformSwizzle(base, expression.member);
+                if (
+                    allowEntryVaryings &&
+                    expression.expression.kind === "path" &&
+                    expression.expression.parts.length === 1
+                ) {
+                    const varying = flatVaryings.structFields.get(
+                        `${expression.expression.parts[0]!}.${expression.member}`,
+                    );
+                    if (varying?.kind === "scalarSource") return varying;
+                }
+                const base = resolveScalarSource(
+                    expression.expression,
+                    env,
+                    allowEntryVaryings,
+                );
+                if (!base || base.kind !== "scalarSource") return undefined;
+                return applyScalarSourceSwizzle(base, expression.member);
             }
             case "index": {
-                const base = resolveUniform(expression.expression, env);
-                if (!base || base.kind !== "uniform") return undefined;
-                const idx = evalNumber(expression.index, env);
                 if (
-                    idx === undefined ||
-                    !Number.isInteger(idx) ||
-                    idx < 0 ||
-                    idx >= vectorWidth(base.type)
-                )
-                    return undefined;
-                return {
-                    kind: "uniform",
-                    byteOffset: base.byteOffset + idx * 4,
-                    type: "f32",
-                    ...(base.paramIndex !== undefined
-                        ? { paramIndex: base.paramIndex }
-                        : {}),
-                };
+                    expression.expression.kind === "path" &&
+                    expression.expression.parts.length === 1
+                ) {
+                    const buf = fragmentStorageBuffers.get(
+                        expression.expression.parts[0]!,
+                    );
+                    if (buf) {
+                        const idx = evalNumber(
+                            expression.index,
+                            env,
+                            allowEntryVaryings,
+                        );
+                        if (
+                            idx !== undefined &&
+                            Number.isInteger(idx) &&
+                            idx >= 0 &&
+                            idx * buf.stride <= 0xffff
+                        ) {
+                            return {
+                                kind: "scalarSource",
+                                source: "storage_scalar",
+                                storageSlot: buf.storageSlot,
+                                byteOffset: idx * buf.stride,
+                                type: buf.elementType,
+                            };
+                        }
+                        return {
+                            kind: "scalarSource",
+                            source: "storage_all",
+                            storageSlot: buf.storageSlot,
+                            byteOffset: 0,
+                            type: buf.elementType,
+                        };
+                    }
+                }
+                const base = resolveScalarSource(
+                    expression.expression,
+                    env,
+                    allowEntryVaryings,
+                );
+                if (!base || base.kind !== "scalarSource") return undefined;
+                const width = vectorWidth(base.type);
+                if (width <= 1) return undefined;
+                const idx = evalNumber(
+                    expression.index,
+                    env,
+                    allowEntryVaryings,
+                );
+                if (base.source === "storage_all") {
+                    return {
+                        kind: "scalarSource",
+                        source: "storage_all",
+                        byteOffset: 0,
+                        type: "f32",
+                        ...(base.storageSlot !== undefined
+                            ? { storageSlot: base.storageSlot }
+                            : {}),
+                    };
+                }
+                if (
+                    idx !== undefined &&
+                    Number.isInteger(idx) &&
+                    idx >= 0 &&
+                    idx < width
+                ) {
+                    return {
+                        kind: "scalarSource",
+                        source: base.source,
+                        byteOffset: base.byteOffset + idx * 4,
+                        type: "f32",
+                        ...(base.storageSlot !== undefined
+                            ? { storageSlot: base.storageSlot }
+                            : {}),
+                        ...(base.paramIndex !== undefined
+                            ? { paramIndex: base.paramIndex }
+                            : {}),
+                    };
+                }
+                if (base.source === "storage_scalar") {
+                    return {
+                        kind: "scalarSource",
+                        source: "storage_all",
+                        byteOffset: 0,
+                        type: "f32",
+                        ...(base.storageSlot !== undefined
+                            ? { storageSlot: base.storageSlot }
+                            : {}),
+                    };
+                }
+                return undefined;
             }
             case "call": {
                 if (expression.arguments.length !== 1) return undefined;
-                const inner = resolveUniform(expression.arguments[0]!, env);
-                if (!inner || inner.kind !== "uniform" || inner.type !== "f32")
+                const arg = expression.arguments[0]!;
+                const inner = resolveScalarSource(arg, env, allowEntryVaryings);
+                if (
+                    inner &&
+                    inner.kind === "scalarSource" &&
+                    inner.type === "f32"
+                ) {
+                    if (expression.name === "f32") return inner;
+                    if (expression.name === "u32" || expression.name === "i32") {
+                        return {
+                            kind: "intCastSource",
+                            castKind: expression.name,
+                            source: inner.source,
+                            byteOffset: inner.byteOffset,
+                            ...(inner.storageSlot !== undefined
+                                ? { storageSlot: inner.storageSlot }
+                                : {}),
+                            ...(inner.paramIndex !== undefined
+                                ? { paramIndex: inner.paramIndex }
+                                : {}),
+                        };
+                    }
                     return undefined;
-                if (expression.name === "f32") return inner;
-                if (expression.name === "u32" || expression.name === "i32") {
-                    return {
-                        kind: "intCastUniform",
-                        byteOffset: inner.byteOffset,
-                        ...(inner.paramIndex !== undefined
-                            ? { paramIndex: inner.paramIndex }
-                            : {}),
-                    };
+                }
+                // Sound rounding bias `i32(x + c)` / `u32(x + c)` with `0 <= fround(c) < 1`:
+                // when `x == 0.0`, `0.0 + c < 1.0`, so `i32(x + c) == 0` and `u32(x + c) == 0u`.
+                if (
+                    (expression.name === "u32" || expression.name === "i32") &&
+                    arg.kind === "binary" &&
+                    arg.operator === "+"
+                ) {
+                    const leftSrc = resolveScalarSource(
+                        arg.left,
+                        env,
+                        allowEntryVaryings,
+                    );
+                    const rightSrc = resolveScalarSource(
+                        arg.right,
+                        env,
+                        allowEntryVaryings,
+                    );
+                    const leftNum = evalNumber(
+                        arg.left,
+                        env,
+                        allowEntryVaryings,
+                    );
+                    const rightNum = evalNumber(
+                        arg.right,
+                        env,
+                        allowEntryVaryings,
+                    );
+                    const src =
+                        leftSrc?.kind === "scalarSource" &&
+                        leftSrc.type === "f32" &&
+                        rightNum !== undefined
+                            ? { sourceRef: leftSrc, bias: rightNum }
+                            : rightSrc?.kind === "scalarSource" &&
+                                rightSrc.type === "f32" &&
+                                leftNum !== undefined
+                              ? { sourceRef: rightSrc, bias: leftNum }
+                              : undefined;
+                    if (
+                        src &&
+                        src.bias >= 0 &&
+                        Math.fround(src.bias) < 1
+                    ) {
+                        return {
+                            kind: "intCastSource",
+                            castKind: expression.name,
+                            hasUnitBias: true,
+                            source: src.sourceRef.source,
+                            byteOffset: src.sourceRef.byteOffset,
+                            ...(src.sourceRef.storageSlot !== undefined
+                                ? { storageSlot: src.sourceRef.storageSlot }
+                                : {}),
+                            ...(src.sourceRef.paramIndex !== undefined
+                                ? { paramIndex: src.sourceRef.paramIndex }
+                                : {}),
+                        };
+                    }
                 }
                 return undefined;
             }
@@ -2065,105 +3233,171 @@ export function specializeNoDiscardFragment(
         }
     };
 
-    const validPredicateOffset = (
-        byteOffset: number,
-        paramIndex: number | undefined,
-    ): boolean =>
-        byteOffset >= 0 &&
-        byteOffset % 4 === 0 &&
-        (paramIndex !== undefined || byteOffset <= 0xffff);
+    const validOrigin = (origin: ScalarSourceOrigin): boolean => {
+        if (origin.source === "storage_all") {
+            return (
+                origin.paramIndex === undefined &&
+                origin.storageSlot !== undefined &&
+                origin.storageSlot >= 0 &&
+                origin.storageSlot <= 0xff
+            );
+        }
+        if (
+            origin.source === "storage_scalar" &&
+            (origin.storageSlot === undefined ||
+                origin.storageSlot < 0 ||
+                origin.storageSlot > 0xff)
+        ) {
+            return false;
+        }
+        return (
+            origin.byteOffset >= 0 &&
+            origin.byteOffset % 4 === 0 &&
+            (origin.paramIndex !== undefined || origin.byteOffset <= 0xffff)
+        );
+    };
 
     const makePredicateCondition = (
-        byteOffset: number,
+        origin: ScalarSourceOrigin,
         op: NoDiscardGuardOp,
         value: number,
-        paramIndex: number | undefined,
     ): GuardCondition =>
         singleGuardCondition({
-            byteOffset,
+            source: origin.source,
+            byteOffset: origin.source === "storage_all" ? 0 : origin.byteOffset,
             op,
             value,
-            ...(paramIndex !== undefined ? { paramIndex } : {}),
+            ...(origin.storageSlot !== undefined
+                ? { storageSlot: origin.storageSlot }
+                : {}),
+            ...(origin.paramIndex !== undefined
+                ? { paramIndex: origin.paramIndex }
+                : {}),
         });
 
-    const applyClampToUniform = (
+    const applyClampToSource = (
         innerExpr: ShaderExpression,
         lo: number,
         hi: number,
         env: ReadonlyMap<string, LocalBinding>,
-    ): Extract<LocalBinding, { kind: "clampedUniform" }> | undefined => {
-        const raw = resolveUniform(innerExpr, env);
-        if (raw && raw.kind === "uniform" && raw.type === "f32") {
+        allowEntryVaryings: boolean,
+    ): Extract<LocalBinding, { kind: "clampedSource" }> | undefined => {
+        const raw = resolveScalarSource(innerExpr, env, allowEntryVaryings);
+        if (raw && raw.kind === "scalarSource" && raw.type === "f32") {
             return {
-                kind: "clampedUniform",
+                kind: "clampedSource",
+                source: raw.source,
                 byteOffset: raw.byteOffset,
                 min: lo,
                 max: hi,
+                ...(raw.storageSlot !== undefined
+                    ? { storageSlot: raw.storageSlot }
+                    : {}),
                 ...(raw.paramIndex !== undefined
                     ? { paramIndex: raw.paramIndex }
                     : {}),
             };
         }
-        const clamped = resolveClampedUniform(innerExpr, env);
+        const clamped = resolveClampedSource(
+            innerExpr,
+            env,
+            allowEntryVaryings,
+        );
         if (clamped) {
             const min = Math.max(clamped.min, lo);
             const max = Math.min(clamped.max, hi);
             if (min <= max) {
                 return {
-                    kind: "clampedUniform",
-                    byteOffset: clamped.byteOffset,
+                    ...clamped,
                     min,
                     max,
-                    ...(clamped.paramIndex !== undefined
-                        ? { paramIndex: clamped.paramIndex }
-                        : {}),
                 };
             }
         }
         return undefined;
     };
 
-    const resolveClampedUniform = (
+    const resolveClampedSource = (
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
-    ): Extract<LocalBinding, { kind: "clampedUniform" }> | undefined => {
+        allowEntryVaryings: boolean,
+    ): Extract<LocalBinding, { kind: "clampedSource" }> | undefined => {
         switch (expression.kind) {
             case "path": {
-                if (expression.parts.length !== 1) return undefined;
-                const bound = env.get(expression.parts[0]!);
-                return bound?.kind === "clampedUniform" ? bound : undefined;
+                if (expression.parts.length === 1) {
+                    const bound = env.get(expression.parts[0]!);
+                    return bound?.kind === "clampedSource" ? bound : undefined;
+                }
+                if (allowEntryVaryings && expression.parts.length === 2) {
+                    const varying = flatVaryings.structFields.get(
+                        `${expression.parts[0]!}.${expression.parts[1]!}`,
+                    );
+                    return varying?.kind === "clampedSource"
+                        ? varying
+                        : undefined;
+                }
+                return undefined;
+            }
+            case "member": {
+                if (
+                    allowEntryVaryings &&
+                    expression.expression.kind === "path" &&
+                    expression.expression.parts.length === 1
+                ) {
+                    const varying = flatVaryings.structFields.get(
+                        `${expression.expression.parts[0]!}.${expression.member}`,
+                    );
+                    return varying?.kind === "clampedSource"
+                        ? varying
+                        : undefined;
+                }
+                return undefined;
             }
             case "call": {
                 if (
                     expression.name === "f32" &&
                     expression.arguments.length === 1
                 ) {
-                    return resolveClampedUniform(expression.arguments[0]!, env);
+                    return resolveClampedSource(
+                        expression.arguments[0]!,
+                        env,
+                        allowEntryVaryings,
+                    );
                 }
                 if (
                     expression.name === "saturate" &&
                     expression.arguments.length === 1
                 ) {
-                    return applyClampToUniform(
+                    return applyClampToSource(
                         expression.arguments[0]!,
                         0,
                         1,
                         env,
+                        allowEntryVaryings,
                     );
                 }
                 if (
                     expression.name === "clamp" &&
                     expression.arguments.length === 3
                 ) {
-                    const lo = evalNumber(expression.arguments[1]!, env);
-                    const hi = evalNumber(expression.arguments[2]!, env);
+                    const lo = evalNumber(
+                        expression.arguments[1]!,
+                        env,
+                        allowEntryVaryings,
+                    );
+                    const hi = evalNumber(
+                        expression.arguments[2]!,
+                        env,
+                        allowEntryVaryings,
+                    );
                     if (lo === undefined || hi === undefined || lo > hi)
                         return undefined;
-                    return applyClampToUniform(
+                    return applyClampToSource(
                         expression.arguments[0]!,
                         lo,
                         hi,
                         env,
+                        allowEntryVaryings,
                     );
                 }
                 return undefined;
@@ -2176,6 +3410,7 @@ export function specializeNoDiscardFragment(
     const isUnitIntervalComponentwise = (
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ): boolean => {
         if (expression.kind !== "call") return false;
         if (
@@ -2185,8 +3420,16 @@ export function specializeNoDiscardFragment(
             return true;
         }
         if (expression.name === "clamp" && expression.arguments.length === 3) {
-            const lo = evalNumber(expression.arguments[1]!, env);
-            const hi = evalNumber(expression.arguments[2]!, env);
+            const lo = evalNumber(
+                expression.arguments[1]!,
+                env,
+                allowEntryVaryings,
+            );
+            const hi = evalNumber(
+                expression.arguments[2]!,
+                env,
+                allowEntryVaryings,
+            );
             return (
                 lo !== undefined &&
                 hi !== undefined &&
@@ -2202,8 +3445,9 @@ export function specializeNoDiscardFragment(
     const isUnitIntervalExpr = (
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ): boolean => {
-        const numeric = evalNumber(expression, env);
+        const numeric = evalNumber(expression, env, allowEntryVaryings);
         if (numeric !== undefined) return numeric >= 0 && numeric <= 1;
         switch (expression.kind) {
             case "path": {
@@ -2211,11 +3455,18 @@ export function specializeNoDiscardFragment(
                     const bound = env.get(expression.parts[0]!);
                     if (!bound) return false;
                     if (bound.kind === "unitInterval") return true;
-                    if (bound.kind === "clampedUniform")
+                    if (bound.kind === "clampedSource")
                         return bound.min >= 0 && bound.max <= 1;
                     if (bound.kind === "number")
                         return bound.value >= 0 && bound.value <= 1;
                     return false;
+                }
+                if (allowEntryVaryings && expression.parts.length === 2) {
+                    const varying = flatVaryings.structFields.get(
+                        `${expression.parts[0]!}.${expression.parts[1]!}`,
+                    );
+                    if (varying?.kind === "clampedSource")
+                        return varying.min >= 0 && varying.max <= 1;
                 }
                 if (
                     expression.parts.length === 2 &&
@@ -2230,25 +3481,52 @@ export function specializeNoDiscardFragment(
                 return (
                     expression.member.length === 1 &&
                     swizzleComponentIndex(expression.member) >= 0 &&
-                    isUnitIntervalExpr(expression.expression, env)
+                    isUnitIntervalExpr(
+                        expression.expression,
+                        env,
+                        allowEntryVaryings,
+                    )
                 );
             case "index":
-                return isUnitIntervalComponentwise(expression.expression, env);
+                return isUnitIntervalComponentwise(
+                    expression.expression,
+                    env,
+                    allowEntryVaryings,
+                );
             case "call": {
-                if (isUnitIntervalComponentwise(expression, env)) return true;
+                if (
+                    isUnitIntervalComponentwise(
+                        expression,
+                        env,
+                        allowEntryVaryings,
+                    )
+                )
+                    return true;
                 if (
                     expression.name === "f32" &&
                     expression.arguments.length === 1
                 ) {
-                    return isUnitIntervalExpr(expression.arguments[0]!, env);
+                    return isUnitIntervalExpr(
+                        expression.arguments[0]!,
+                        env,
+                        allowEntryVaryings,
+                    );
                 }
                 if (
                     (expression.name === "min" || expression.name === "max") &&
                     expression.arguments.length === 2
                 ) {
                     return (
-                        isUnitIntervalExpr(expression.arguments[0]!, env) &&
-                        isUnitIntervalExpr(expression.arguments[1]!, env)
+                        isUnitIntervalExpr(
+                            expression.arguments[0]!,
+                            env,
+                            allowEntryVaryings,
+                        ) &&
+                        isUnitIntervalExpr(
+                            expression.arguments[1]!,
+                            env,
+                            allowEntryVaryings,
+                        )
                     );
                 }
                 return helpers.get(expression.name)?.returnsUnitInterval === true;
@@ -2256,16 +3534,24 @@ export function specializeNoDiscardFragment(
             case "binary":
                 return (
                     expression.operator === "*" &&
-                    isUnitIntervalExpr(expression.left, env) &&
-                    isUnitIntervalExpr(expression.right, env)
+                    isUnitIntervalExpr(
+                        expression.left,
+                        env,
+                        allowEntryVaryings,
+                    ) &&
+                    isUnitIntervalExpr(
+                        expression.right,
+                        env,
+                        allowEntryVaryings,
+                    )
                 );
             default:
                 return false;
         }
     };
 
-    const compareClampedUniformToConstant = (
-        clamped: Extract<LocalBinding, { kind: "clampedUniform" }>,
+    const compareClampedSourceToConstant = (
+        clamped: Extract<LocalBinding, { kind: "clampedSource" }>,
         op: NoDiscardGuardOp,
         value: number,
     ):
@@ -2274,11 +3560,10 @@ export function specializeNoDiscardFragment(
               readonly mayBeFalse: GuardCondition;
           }
         | undefined => {
-        if (!validPredicateOffset(clamped.byteOffset, clamped.paramIndex))
-            return undefined;
-        const { min: lo, max: hi, byteOffset, paramIndex } = clamped;
+        if (!validOrigin(clamped)) return undefined;
+        const { min: lo, max: hi } = clamped;
         const pred = (pOp: NoDiscardGuardOp, pVal: number): GuardCondition =>
-            makePredicateCondition(byteOffset, pOp, pVal, paramIndex);
+            makePredicateCondition(clamped, pOp, pVal);
         switch (op) {
             case "gt":
                 if (lo <= value && value < hi)
@@ -2345,16 +3630,17 @@ export function specializeNoDiscardFragment(
         }
     };
 
-    const resolveScalarUniformOrClamped = (
+    const resolveScalarOrClamped = (
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ):
-        | Extract<LocalBinding, { kind: "uniform" | "clampedUniform" }>
+        | Extract<LocalBinding, { kind: "scalarSource" | "clampedSource" }>
         | undefined => {
-        const uniform = resolveUniform(expression, env);
-        if (uniform && uniform.kind === "uniform" && uniform.type === "f32")
-            return uniform;
-        return resolveClampedUniform(expression, env);
+        const src = resolveScalarSource(expression, env, allowEntryVaryings);
+        if (src && src.kind === "scalarSource" && src.type === "f32")
+            return src;
+        return resolveClampedSource(expression, env, allowEntryVaryings);
     };
 
     /**
@@ -2365,31 +3651,23 @@ export function specializeNoDiscardFragment(
      *   `false` when `u <= 0.0` -> guard `u > 0.0`.
      * Non-strict `<=` / `>=` are refused because `1.0 <= 1.0` and `0.0 >= 0.0` can be true.
      */
-    const compareScalarUniformToUnitInterval = (
-        candidate: Extract<LocalBinding, { kind: "uniform" | "clampedUniform" }>,
+    const compareScalarSourceToUnitInterval = (
+        candidate: Extract<
+            LocalBinding,
+            { kind: "scalarSource" | "clampedSource" }
+        >,
         op: NoDiscardGuardOp,
     ): GuardCondition | undefined => {
-        if (!validPredicateOffset(candidate.byteOffset, candidate.paramIndex))
-            return undefined;
+        if (!validOrigin(candidate)) return undefined;
         if (op === "lt") {
-            if (candidate.kind === "uniform" || candidate.max >= 1) {
-                return makePredicateCondition(
-                    candidate.byteOffset,
-                    "lt",
-                    1,
-                    candidate.paramIndex,
-                );
+            if (candidate.kind === "scalarSource" || candidate.max >= 1) {
+                return makePredicateCondition(candidate, "lt", 1);
             }
             return undefined;
         }
         if (op === "gt") {
-            if (candidate.kind === "uniform" || candidate.min <= 0) {
-                return makePredicateCondition(
-                    candidate.byteOffset,
-                    "gt",
-                    0,
-                    candidate.paramIndex,
-                );
+            if (candidate.kind === "scalarSource" || candidate.min <= 0) {
+                return makePredicateCondition(candidate, "gt", 0);
             }
             return undefined;
         }
@@ -2400,6 +3678,7 @@ export function specializeNoDiscardFragment(
         condition: GuardCondition,
         callArgs: readonly ShaderExpression[],
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ): GuardCondition => {
         if (condition.kind !== "clauses") return condition;
         const resultClauses: GuardPredicate[][] = [];
@@ -2413,46 +3692,63 @@ export function specializeNoDiscardFragment(
                 }
                 const arg = callArgs[predicate.paramIndex];
                 if (!arg) continue;
-                const argNum = evalNumber(arg, env);
+                const argNum = evalNumber(arg, env, allowEntryVaryings);
                 if (argNum !== undefined && predicate.byteOffset === 0) {
-                    if (!evalNumericComparison(argNum, predicate.op, predicate.value)) {
+                    if (
+                        !evalNumericComparison(
+                            argNum,
+                            predicate.op,
+                            predicate.value,
+                        )
+                    ) {
                         clauseImpossible = true;
                         break;
                     }
                     continue;
                 }
-                const argUniform = resolveUniform(arg, env);
+                const argSource = resolveScalarSource(
+                    arg,
+                    env,
+                    allowEntryVaryings,
+                );
                 if (
-                    argUniform &&
-                    argUniform.kind === "uniform" &&
+                    argSource &&
+                    argSource.kind === "scalarSource" &&
                     predicate.byteOffset >= 0 &&
                     predicate.byteOffset % 4 === 0 &&
                     predicate.byteOffset + 4 <=
-                        vectorWidth(argUniform.type) * 4
+                        vectorWidth(argSource.type) * 4
                 ) {
-                    const nextOffset =
-                        argUniform.byteOffset + predicate.byteOffset;
-                    if (
-                        validPredicateOffset(
-                            nextOffset,
-                            argUniform.paramIndex,
-                        )
-                    ) {
+                    const nextOrigin: ScalarSourceOrigin = {
+                        source: argSource.source,
+                        byteOffset:
+                            argSource.source === "storage_all"
+                                ? 0
+                                : argSource.byteOffset + predicate.byteOffset,
+                        ...(argSource.storageSlot !== undefined
+                            ? { storageSlot: argSource.storageSlot }
+                            : {}),
+                        ...(argSource.paramIndex !== undefined
+                            ? { paramIndex: argSource.paramIndex }
+                            : {}),
+                    };
+                    if (validOrigin(nextOrigin)) {
                         nextClause.push({
-                            byteOffset: nextOffset,
+                            ...nextOrigin,
                             op: predicate.op,
                             value: predicate.value,
-                            ...(argUniform.paramIndex !== undefined
-                                ? { paramIndex: argUniform.paramIndex }
-                                : {}),
                         });
                     }
                     continue;
                 }
                 if (predicate.byteOffset === 0) {
-                    const argClamped = resolveClampedUniform(arg, env);
+                    const argClamped = resolveClampedSource(
+                        arg,
+                        env,
+                        allowEntryVaryings,
+                    );
                     if (argClamped) {
-                        const compared = compareClampedUniformToConstant(
+                        const compared = compareClampedSourceToConstant(
                             argClamped,
                             predicate.op,
                             predicate.value,
@@ -2486,6 +3782,7 @@ export function specializeNoDiscardFragment(
     const analyzeBoolExpr = (
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ): {
         readonly mayBeTrue: GuardCondition;
         readonly mayBeFalse: GuardCondition;
@@ -2511,7 +3808,11 @@ export function specializeNoDiscardFragment(
             }
             case "unary": {
                 if (expression.operator !== "!") return unknown;
-                const inner = analyzeBoolExpr(expression.operand, env);
+                const inner = analyzeBoolExpr(
+                    expression.operand,
+                    env,
+                    allowEntryVaryings,
+                );
                 return {
                     mayBeTrue: inner.mayBeFalse,
                     mayBeFalse: inner.mayBeTrue,
@@ -2525,11 +3826,13 @@ export function specializeNoDiscardFragment(
                             helper.boolResult.mayBeTrue,
                             expression.arguments,
                             env,
+                            allowEntryVaryings,
                         ),
                         mayBeFalse: instantiateGuardCondition(
                             helper.boolResult.mayBeFalse,
                             expression.arguments,
                             env,
+                            allowEntryVaryings,
                         ),
                     };
                 }
@@ -2537,16 +3840,32 @@ export function specializeNoDiscardFragment(
             }
             case "binary": {
                 if (expression.operator === "&&") {
-                    const left = analyzeBoolExpr(expression.left, env);
-                    const right = analyzeBoolExpr(expression.right, env);
+                    const left = analyzeBoolExpr(
+                        expression.left,
+                        env,
+                        allowEntryVaryings,
+                    );
+                    const right = analyzeBoolExpr(
+                        expression.right,
+                        env,
+                        allowEntryVaryings,
+                    );
                     return {
                         mayBeTrue: andGuard(left.mayBeTrue, right.mayBeTrue),
                         mayBeFalse: orGuard(left.mayBeFalse, right.mayBeFalse),
                     };
                 }
                 if (expression.operator === "||") {
-                    const left = analyzeBoolExpr(expression.left, env);
-                    const right = analyzeBoolExpr(expression.right, env);
+                    const left = analyzeBoolExpr(
+                        expression.left,
+                        env,
+                        allowEntryVaryings,
+                    );
+                    const right = analyzeBoolExpr(
+                        expression.right,
+                        env,
+                        allowEntryVaryings,
+                    );
                     return {
                         mayBeTrue: orGuard(left.mayBeTrue, right.mayBeTrue),
                         mayBeFalse: andGuard(left.mayBeFalse, right.mayBeFalse),
@@ -2556,8 +3875,16 @@ export function specializeNoDiscardFragment(
                 if (!op) return unknown;
 
                 // Constant numeric comparison.
-                const leftNum = evalNumber(expression.left, env);
-                const rightNum = evalNumber(expression.right, env);
+                const leftNum = evalNumber(
+                    expression.left,
+                    env,
+                    allowEntryVaryings,
+                );
+                const rightNum = evalNumber(
+                    expression.right,
+                    env,
+                    allowEntryVaryings,
+                );
                 if (leftNum !== undefined && rightNum !== undefined) {
                     return evalNumericComparison(leftNum, op, rightNum)
                         ? alwaysTrue
@@ -2566,8 +3893,16 @@ export function specializeNoDiscardFragment(
 
                 // Boolean equality against true/false literals (e.g. `helper() == true`).
                 if (op === "eq" || op === "ne") {
-                    const leftBool = analyzeBoolExpr(expression.left, env);
-                    const rightBool = analyzeBoolExpr(expression.right, env);
+                    const leftBool = analyzeBoolExpr(
+                        expression.left,
+                        env,
+                        allowEntryVaryings,
+                    );
+                    const rightBool = analyzeBoolExpr(
+                        expression.right,
+                        env,
+                        allowEntryVaryings,
+                    );
                     const isConstTrue = (b: typeof leftBool): boolean =>
                         b.mayBeFalse.kind === "never" &&
                         b.mayBeTrue.kind === "any";
@@ -2608,81 +3943,156 @@ export function specializeNoDiscardFragment(
                     }
                 }
 
-                // Pure or clamped uniform scalar vs finite numeric constant comparison.
-                const leftUniform = resolveUniform(expression.left, env);
-                const rightUniform = resolveUniform(expression.right, env);
-                const leftClamped = resolveClampedUniform(expression.left, env);
-                const rightClamped = resolveClampedUniform(
+                // Pure, clamped, or integer-cast scalar source vs finite numeric constant comparison.
+                const leftSource = resolveScalarSource(
+                    expression.left,
+                    env,
+                    allowEntryVaryings,
+                );
+                const rightSource = resolveScalarSource(
                     expression.right,
                     env,
+                    allowEntryVaryings,
                 );
-                let uniformRef:
+                const leftClamped = resolveClampedSource(
+                    expression.left,
+                    env,
+                    allowEntryVaryings,
+                );
+                const rightClamped = resolveClampedSource(
+                    expression.right,
+                    env,
+                    allowEntryVaryings,
+                );
+                let sourceRef:
                     | Extract<
                           LocalBinding,
                           {
                               kind:
-                                  | "uniform"
-                                  | "intCastUniform"
-                                  | "clampedUniform";
+                                  | "scalarSource"
+                                  | "intCastSource"
+                                  | "clampedSource";
                           }
                       >
                     | undefined;
                 let constantValue: number | undefined;
                 let normalizedOp = op;
-                if ((leftUniform ?? leftClamped) && rightNum !== undefined) {
-                    uniformRef = leftUniform ?? leftClamped;
+                if ((leftSource ?? leftClamped) && rightNum !== undefined) {
+                    sourceRef = leftSource ?? leftClamped;
                     constantValue = rightNum;
                 } else if (
-                    (rightUniform ?? rightClamped) &&
+                    (rightSource ?? rightClamped) &&
                     leftNum !== undefined
                 ) {
-                    uniformRef = rightUniform ?? rightClamped;
+                    sourceRef = rightSource ?? rightClamped;
                     constantValue = leftNum;
                     normalizedOp = flipGuardOp(op);
                 }
-                if (uniformRef && constantValue !== undefined) {
-                    if (uniformRef.kind === "clampedUniform") {
+                if (sourceRef && constantValue !== undefined) {
+                    if (sourceRef.kind === "clampedSource") {
                         return (
-                            compareClampedUniformToConstant(
-                                uniformRef,
+                            compareClampedSourceToConstant(
+                                sourceRef,
                                 normalizedOp,
                                 constantValue,
                             ) ?? unknown
                         );
                     }
-                    if (
-                        !validPredicateOffset(
-                            uniformRef.byteOffset,
-                            uniformRef.paramIndex,
-                        )
-                    ) {
+                    if (!validOrigin(sourceRef)) {
                         return unknown;
                     }
-                    if (uniformRef.kind === "uniform") {
-                        if (uniformRef.type !== "f32") return unknown;
+                    if (sourceRef.kind === "scalarSource") {
+                        if (sourceRef.type !== "f32") return unknown;
                         return {
                             mayBeTrue: makePredicateCondition(
-                                uniformRef.byteOffset,
+                                sourceRef,
                                 normalizedOp,
                                 constantValue,
-                                uniformRef.paramIndex,
                             ),
                             mayBeFalse: makePredicateCondition(
-                                uniformRef.byteOffset,
+                                sourceRef,
                                 negateGuardOp(normalizedOp),
                                 constantValue,
-                                uniformRef.paramIndex,
                             ),
                         };
                     }
-                    // Sound zero checks over `u32(u)` / `i32(u)`: when `!(u != 0.0)`
-                    // (and non-NaN), `u == 0.0`, so `u32(0.0) == 0u` is guaranteed.
-                    const neZero = makePredicateCondition(
-                        uniformRef.byteOffset,
-                        "ne",
-                        0,
-                        uniformRef.paramIndex,
-                    );
+                    // Integer-cast comparisons over `i32(x)` / `u32(x)` (and biased `x + c`).
+                    const neZero = makePredicateCondition(sourceRef, "ne", 0);
+                    if (!sourceRef.hasUnitBias && sourceRef.castKind === "i32") {
+                        // In WGSL, `i32(f32)` is only defined for finite inputs in
+                        // `[-2147483648.0, 2147483648.0)` (`[-2^31, 2^31)`, both exact f32s);
+                        // out-of-range values and `±Inf` produce an indeterminate `i32`, so
+                        // each range inequality includes the opposite out-of-range tail clause.
+                        const I32_MIN_F32 = -2147483648;
+                        const I32_MAX_EXCL_F32 = 2147483648;
+                        const intSource = sourceRef;
+                        const i32RangeGuard = (
+                            rangeOp: NoDiscardGuardOp,
+                            value: number,
+                            outOfRangeOp: "lt" | "ge",
+                        ): GuardCondition =>
+                            orGuard(
+                                makePredicateCondition(
+                                    intSource,
+                                    rangeOp,
+                                    value,
+                                ),
+                                makePredicateCondition(
+                                    intSource,
+                                    outOfRangeOp,
+                                    outOfRangeOp === "lt"
+                                        ? I32_MIN_F32
+                                        : I32_MAX_EXCL_F32,
+                                ),
+                            );
+                        if (
+                            (constantValue === 0 && normalizedOp === "gt") ||
+                            (constantValue === 1 && normalizedOp === "ge")
+                        ) {
+                            return {
+                                mayBeTrue: i32RangeGuard("ge", 1, "lt"),
+                                mayBeFalse: i32RangeGuard("lt", 1, "ge"),
+                            };
+                        }
+                        if (
+                            (constantValue === 0 && normalizedOp === "le") ||
+                            (constantValue === 1 && normalizedOp === "lt")
+                        ) {
+                            return {
+                                mayBeTrue: i32RangeGuard("lt", 1, "ge"),
+                                mayBeFalse: i32RangeGuard("ge", 1, "lt"),
+                            };
+                        }
+                        if (constantValue === 0) {
+                            if (normalizedOp === "lt") {
+                                return {
+                                    mayBeTrue: i32RangeGuard("le", -1, "ge"),
+                                    mayBeFalse: i32RangeGuard("gt", -1, "lt"),
+                                };
+                            }
+                            if (normalizedOp === "ge") {
+                                return {
+                                    mayBeTrue: i32RangeGuard("gt", -1, "lt"),
+                                    mayBeFalse: i32RangeGuard("le", -1, "ge"),
+                                };
+                            }
+                            if (normalizedOp === "eq") {
+                                return {
+                                    mayBeTrue: ANY_GUARD,
+                                    mayBeFalse: neZero,
+                                };
+                            }
+                            if (normalizedOp === "ne") {
+                                return {
+                                    mayBeTrue: neZero,
+                                    mayBeFalse: ANY_GUARD,
+                                };
+                            }
+                        }
+                        return unknown;
+                    }
+                    // Sound zero checks over `u32(x)` or biased `i32/u32(x + c)`: when
+                    // `!(x != 0.0)` (and non-NaN), `x == 0.0`, so the cast is guaranteed 0.
                     if (constantValue === 0) {
                         if (normalizedOp === "eq" || normalizedOp === "le") {
                             return { mayBeTrue: ANY_GUARD, mayBeFalse: neZero };
@@ -2701,25 +4111,41 @@ export function specializeNoDiscardFragment(
                     return unknown;
                 }
 
-                // Strict comparison between a scalar/clamped uniform and a `[0, 1]`-bounded expression.
-                const leftScalar = resolveScalarUniformOrClamped(
+                // Strict comparison between a scalar/clamped source and a `[0, 1]`-bounded expression.
+                const leftScalar = resolveScalarOrClamped(
                     expression.left,
                     env,
+                    allowEntryVaryings,
                 );
-                const rightScalar = resolveScalarUniformOrClamped(
+                const rightScalar = resolveScalarOrClamped(
                     expression.right,
                     env,
+                    allowEntryVaryings,
                 );
                 let unitBoundTrue: GuardCondition | undefined;
-                if (leftScalar && isUnitIntervalExpr(expression.right, env)) {
-                    const bound = compareScalarUniformToUnitInterval(
+                if (
+                    leftScalar &&
+                    isUnitIntervalExpr(
+                        expression.right,
+                        env,
+                        allowEntryVaryings,
+                    )
+                ) {
+                    const bound = compareScalarSourceToUnitInterval(
                         leftScalar,
                         op,
                     );
                     if (bound) unitBoundTrue = bound;
                 }
-                if (rightScalar && isUnitIntervalExpr(expression.left, env)) {
-                    const bound = compareScalarUniformToUnitInterval(
+                if (
+                    rightScalar &&
+                    isUnitIntervalExpr(
+                        expression.left,
+                        env,
+                        allowEntryVaryings,
+                    )
+                ) {
+                    const bound = compareScalarSourceToUnitInterval(
                         rightScalar,
                         flipGuardOp(op),
                     );
@@ -2745,17 +4171,26 @@ export function specializeNoDiscardFragment(
     const bindingForInitializer = (
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ): LocalBinding | undefined => {
-        const uniform = resolveUniform(expression, env);
-        if (uniform) return uniform;
-        const clampedUniform = resolveClampedUniform(expression, env);
-        if (clampedUniform) return clampedUniform;
-        const numberValue = evalNumber(expression, env);
+        const src = resolveScalarSource(expression, env, allowEntryVaryings);
+        if (src) return src;
+        const clamped = resolveClampedSource(
+            expression,
+            env,
+            allowEntryVaryings,
+        );
+        if (clamped) return clamped;
+        const numberValue = evalNumber(expression, env, allowEntryVaryings);
         if (numberValue !== undefined)
             return { kind: "number", value: numberValue };
-        if (isUnitIntervalExpr(expression, env))
+        if (isUnitIntervalExpr(expression, env, allowEntryVaryings))
             return { kind: "unitInterval" };
-        const boolSummary = analyzeBoolExpr(expression, env);
+        const boolSummary = analyzeBoolExpr(
+            expression,
+            env,
+            allowEntryVaryings,
+        );
         if (
             boolSummary.mayBeTrue.kind !== "any" ||
             boolSummary.mayBeFalse.kind !== "any"
@@ -2773,6 +4208,7 @@ export function specializeNoDiscardFragment(
         expression: ShaderExpression,
         reach: GuardCondition,
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ): GuardCondition => {
         let result = NEVER_GUARD;
         switch (expression.kind) {
@@ -2787,6 +4223,7 @@ export function specializeNoDiscardFragment(
                                 helper.discardCond,
                                 expression.arguments,
                                 env,
+                                allowEntryVaryings,
                             ),
                         ),
                     );
@@ -2794,7 +4231,12 @@ export function specializeNoDiscardFragment(
                 for (const arg of expression.arguments) {
                     result = orGuard(
                         result,
-                        collectExpressionDiscards(arg, reach, env),
+                        collectExpressionDiscards(
+                            arg,
+                            reach,
+                            env,
+                            allowEntryVaryings,
+                        ),
                     );
                 }
                 return result;
@@ -2803,20 +4245,36 @@ export function specializeNoDiscardFragment(
                 for (const arg of expression.arguments) {
                     result = orGuard(
                         result,
-                        collectExpressionDiscards(arg, reach, env),
+                        collectExpressionDiscards(
+                            arg,
+                            reach,
+                            env,
+                            allowEntryVaryings,
+                        ),
                     );
                 }
                 return result;
             case "binary":
                 return orGuard(
-                    collectExpressionDiscards(expression.left, reach, env),
-                    collectExpressionDiscards(expression.right, reach, env),
+                    collectExpressionDiscards(
+                        expression.left,
+                        reach,
+                        env,
+                        allowEntryVaryings,
+                    ),
+                    collectExpressionDiscards(
+                        expression.right,
+                        reach,
+                        env,
+                        allowEntryVaryings,
+                    ),
                 );
             case "unary":
                 return collectExpressionDiscards(
                     expression.operand,
                     reach,
                     env,
+                    allowEntryVaryings,
                 );
             case "index":
                 return orGuard(
@@ -2824,14 +4282,21 @@ export function specializeNoDiscardFragment(
                         expression.expression,
                         reach,
                         env,
+                        allowEntryVaryings,
                     ),
-                    collectExpressionDiscards(expression.index, reach, env),
+                    collectExpressionDiscards(
+                        expression.index,
+                        reach,
+                        env,
+                        allowEntryVaryings,
+                    ),
                 );
             case "member":
                 return collectExpressionDiscards(
                     expression.expression,
                     reach,
                     env,
+                    allowEntryVaryings,
                 );
             default:
                 return NEVER_GUARD;
@@ -2854,9 +4319,44 @@ export function specializeNoDiscardFragment(
         }
     }
     for (const constant of fragment.constants ?? []) {
-        const binding = bindingForInitializer(constant.value, moduleEnv);
+        const binding = bindingForInitializer(constant.value, moduleEnv, false);
         if (binding) moduleEnv.set(constant.name, binding);
     }
+
+    const extractForEntryBinding = (
+        initializer: ShaderStatement | undefined,
+        env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
+    ):
+        | { readonly name: string; readonly binding: LocalBinding }
+        | undefined => {
+        if (!initializer) return undefined;
+        if (initializer.kind === "var" && initializer.value) {
+            const binding = bindingForInitializer(
+                initializer.value,
+                env,
+                allowEntryVaryings,
+            );
+            return binding ? { name: initializer.name, binding } : undefined;
+        }
+        if (
+            initializer.kind === "assign" &&
+            !initializer.operator &&
+            initializer.target.kind === "path" &&
+            initializer.target.parts.length === 1 &&
+            !privateNames.has(initializer.target.parts[0]!)
+        ) {
+            const binding = bindingForInitializer(
+                initializer.value,
+                env,
+                allowEntryVaryings,
+            );
+            return binding
+                ? { name: initializer.target.parts[0]!, binding }
+                : undefined;
+        }
+        return undefined;
+    };
 
     const analyzeBody = (
         statements: readonly ShaderStatement[],
@@ -2870,6 +4370,7 @@ export function specializeNoDiscardFragment(
         readonly returnFalse: GuardCondition;
         readonly returnsUnitInterval: boolean;
     } => {
+        const allowEntryVaryings = !bindSymbolicParams;
         const mutated = new Set<string>();
         collectMutatedLocals(statements, mutated);
         let discardCond: GuardCondition = NEVER_GUARD;
@@ -2899,11 +4400,13 @@ export function specializeNoDiscardFragment(
                                 statement.value,
                                 reach,
                                 env,
+                                allowEntryVaryings,
                             ),
                         );
                         const binding = bindingForInitializer(
                             statement.value,
                             env,
+                            allowEntryVaryings,
                         );
                         if (binding) env.set(statement.name, binding);
                         else env.delete(statement.name);
@@ -2917,6 +4420,7 @@ export function specializeNoDiscardFragment(
                                     statement.value,
                                     reach,
                                     env,
+                                    allowEntryVaryings,
                                 ),
                             );
                         }
@@ -2924,6 +4428,7 @@ export function specializeNoDiscardFragment(
                             const binding = bindingForInitializer(
                                 statement.value,
                                 env,
+                                allowEntryVaryings,
                             );
                             if (binding) env.set(statement.name, binding);
                             else env.delete(statement.name);
@@ -2940,11 +4445,13 @@ export function specializeNoDiscardFragment(
                                     statement.target,
                                     reach,
                                     env,
+                                    allowEntryVaryings,
                                 ),
                                 collectExpressionDiscards(
                                     statement.value,
                                     reach,
                                     env,
+                                    allowEntryVaryings,
                                 ),
                             ),
                         );
@@ -2956,6 +4463,7 @@ export function specializeNoDiscardFragment(
                                 statement.target,
                                 reach,
                                 env,
+                                allowEntryVaryings,
                             ),
                         );
                         break;
@@ -2967,6 +4475,7 @@ export function specializeNoDiscardFragment(
                                 statement.value,
                                 reach,
                                 env,
+                                allowEntryVaryings,
                             ),
                         );
                         break;
@@ -2975,7 +4484,11 @@ export function specializeNoDiscardFragment(
                             sawReturn = true;
                             if (
                                 !statement.value ||
-                                !isUnitIntervalExpr(statement.value, env)
+                                !isUnitIntervalExpr(
+                                    statement.value,
+                                    env,
+                                    allowEntryVaryings,
+                                )
                             ) {
                                 allReturnsUnitInterval = false;
                             }
@@ -2987,12 +4500,14 @@ export function specializeNoDiscardFragment(
                                     statement.value,
                                     reach,
                                     env,
+                                    allowEntryVaryings,
                                 ),
                             );
                             if (trackBoolReturns) {
                                 const returned = analyzeBoolExpr(
                                     statement.value,
                                     env,
+                                    allowEntryVaryings,
                                 );
                                 returnTrue = orGuard(
                                     returnTrue,
@@ -3018,9 +4533,14 @@ export function specializeNoDiscardFragment(
                                 statement.condition,
                                 reach,
                                 env,
+                                allowEntryVaryings,
                             ),
                         );
-                        const cond = analyzeBoolExpr(statement.condition, env);
+                        const cond = analyzeBoolExpr(
+                            statement.condition,
+                            env,
+                            allowEntryVaryings,
+                        );
                         const thenReach = andGuard(reach, cond.mayBeTrue);
                         const elseReach = andGuard(reach, cond.mayBeFalse);
                         walk(statement.statements, thenReach, env);
@@ -3041,6 +4561,11 @@ export function specializeNoDiscardFragment(
                     }
                     case "for": {
                         const loopEnv = new Map(env);
+                        const initEntryBinding = extractForEntryBinding(
+                            statement.initializer,
+                            loopEnv,
+                            allowEntryVaryings,
+                        );
                         if (statement.initializer) {
                             walk([statement.initializer], reach, loopEnv);
                             if (
@@ -3050,6 +4575,7 @@ export function specializeNoDiscardFragment(
                                 const binding = bindingForInitializer(
                                     statement.initializer.value,
                                     loopEnv,
+                                    allowEntryVaryings,
                                 );
                                 if (binding)
                                     loopEnv.set(
@@ -3059,6 +4585,14 @@ export function specializeNoDiscardFragment(
                                 else loopEnv.delete(statement.initializer.name);
                             } else if (statement.initializer.kind === "var") {
                                 loopEnv.delete(statement.initializer.name);
+                            } else if (
+                                statement.initializer.kind === "assign" &&
+                                statement.initializer.target.kind === "path" &&
+                                statement.initializer.target.parts.length === 1
+                            ) {
+                                loopEnv.delete(
+                                    statement.initializer.target.parts[0]!,
+                                );
                             }
                         }
                         if (statement.condition) {
@@ -3068,14 +4602,33 @@ export function specializeNoDiscardFragment(
                                     statement.condition,
                                     reach,
                                     loopEnv,
+                                    allowEntryVaryings,
                                 ),
                             );
                         }
+                        // The loop body can execute at least once only if `condition`
+                        // holds on the first iteration (with the initializer's value).
+                        const condPure =
+                            statement.condition !== undefined &&
+                            !expressionCallsSideEffectHelper(
+                                statement.condition,
+                                helpers,
+                            );
+                        const firstIterEnv =
+                            condPure && initEntryBinding
+                                ? new Map(loopEnv).set(
+                                      initEntryBinding.name,
+                                      initEntryBinding.binding,
+                                  )
+                                : loopEnv;
                         const bodyReach = statement.condition
                             ? andGuard(
                                   reach,
-                                  analyzeBoolExpr(statement.condition, loopEnv)
-                                      .mayBeTrue,
+                                  analyzeBoolExpr(
+                                      statement.condition,
+                                      firstIterEnv,
+                                      allowEntryVaryings,
+                                  ).mayBeTrue,
                               )
                             : reach;
                         walk(statement.statements, bodyReach, loopEnv);
@@ -3090,11 +4643,16 @@ export function specializeNoDiscardFragment(
                                 statement.condition,
                                 reach,
                                 env,
+                                allowEntryVaryings,
                             ),
                         );
                         const bodyReach = andGuard(
                             reach,
-                            analyzeBoolExpr(statement.condition, env).mayBeTrue,
+                            analyzeBoolExpr(
+                                statement.condition,
+                                env,
+                                allowEntryVaryings,
+                            ).mayBeTrue,
                         );
                         walk(statement.statements, bodyReach, env);
                         break;
@@ -3110,6 +4668,7 @@ export function specializeNoDiscardFragment(
                                     statement.breakIf,
                                     reach,
                                     env,
+                                    allowEntryVaryings,
                                 ),
                             );
                         }
@@ -3121,6 +4680,7 @@ export function specializeNoDiscardFragment(
                                 statement.selector,
                                 reach,
                                 env,
+                                allowEntryVaryings,
                             ),
                         );
                         for (const clause of statement.clauses) {
@@ -3142,11 +4702,19 @@ export function specializeNoDiscardFragment(
                 !mutated.has(parameter.name)
             ) {
                 rootEnv.set(parameter.name, {
-                    kind: "uniform",
+                    kind: "scalarSource",
+                    source: "uniform",
                     paramIndex: i,
                     byteOffset: 0,
                     type: parameter.type,
                 });
+            } else if (allowEntryVaryings) {
+                const flatParam = flatVaryings.directParams.get(parameter.name);
+                if (flatParam && !mutated.has(parameter.name)) {
+                    rootEnv.set(parameter.name, flatParam);
+                } else {
+                    rootEnv.delete(parameter.name);
+                }
             } else {
                 rootEnv.delete(parameter.name);
             }
@@ -3230,9 +4798,14 @@ export function specializeNoDiscardFragment(
     const rewriteExpr = (
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
+        allowEntryVaryings: boolean,
     ): ShaderExpression => {
         if (!expressionCallsSideEffectHelper(expression, helpers)) {
-            const boolSummary = analyzeBoolExpr(expression, env);
+            const boolSummary = analyzeBoolExpr(
+                expression,
+                env,
+                allowEntryVaryings,
+            );
             if (
                 boolSummary.mayBeTrue.kind !== "any" &&
                 isProvablyFalseUnderClauses(
@@ -3256,32 +4829,52 @@ export function specializeNoDiscardFragment(
             case "binary":
                 return {
                     ...expression,
-                    left: rewriteExpr(expression.left, env),
-                    right: rewriteExpr(expression.right, env),
+                    left: rewriteExpr(expression.left, env, allowEntryVaryings),
+                    right: rewriteExpr(
+                        expression.right,
+                        env,
+                        allowEntryVaryings,
+                    ),
                 };
             case "unary":
                 return {
                     ...expression,
-                    operand: rewriteExpr(expression.operand, env),
+                    operand: rewriteExpr(
+                        expression.operand,
+                        env,
+                        allowEntryVaryings,
+                    ),
                 };
             case "call":
             case "construct":
                 return {
                     ...expression,
                     arguments: expression.arguments.map((arg) =>
-                        rewriteExpr(arg, env),
+                        rewriteExpr(arg, env, allowEntryVaryings),
                     ),
                 };
             case "index":
                 return {
                     ...expression,
-                    expression: rewriteExpr(expression.expression, env),
-                    index: rewriteExpr(expression.index, env),
+                    expression: rewriteExpr(
+                        expression.expression,
+                        env,
+                        allowEntryVaryings,
+                    ),
+                    index: rewriteExpr(
+                        expression.index,
+                        env,
+                        allowEntryVaryings,
+                    ),
                 };
             case "member":
                 return {
                     ...expression,
-                    expression: rewriteExpr(expression.expression, env),
+                    expression: rewriteExpr(
+                        expression.expression,
+                        env,
+                        allowEntryVaryings,
+                    ),
                 };
             default:
                 return expression;
@@ -3291,6 +4884,7 @@ export function specializeNoDiscardFragment(
     const rewriteBody = (
         statements: readonly ShaderStatement[],
         parameterNames: readonly string[],
+        allowEntryVaryings: boolean,
     ): ShaderStatement[] => {
         const mutated = new Set<string>();
         collectMutatedLocals(statements, mutated);
@@ -3324,6 +4918,7 @@ export function specializeNoDiscardFragment(
                                             callee.discardCond,
                                             statement.value.arguments,
                                             env,
+                                            allowEntryVaryings,
                                         ),
                                         activeClauses,
                                     ));
@@ -3331,7 +4926,11 @@ export function specializeNoDiscardFragment(
                         }
                         out.push({
                             ...statement,
-                            value: rewriteExpr(statement.value, env),
+                            value: rewriteExpr(
+                                statement.value,
+                                env,
+                                allowEntryVaryings,
+                            ),
                         });
                         break;
                     }
@@ -3340,8 +4939,13 @@ export function specializeNoDiscardFragment(
                         const binding = bindingForInitializer(
                             statement.value,
                             env,
+                            allowEntryVaryings,
                         );
-                        const value = rewriteExpr(statement.value, env);
+                        const value = rewriteExpr(
+                            statement.value,
+                            env,
+                            allowEntryVaryings,
+                        );
                         if (binding) env.set(statement.name, binding);
                         else env.delete(statement.name);
                         out.push({ ...statement, value });
@@ -3350,10 +4954,18 @@ export function specializeNoDiscardFragment(
                     case "var": {
                         const binding =
                             !mutated.has(statement.name) && statement.value
-                                ? bindingForInitializer(statement.value, env)
+                                ? bindingForInitializer(
+                                      statement.value,
+                                      env,
+                                      allowEntryVaryings,
+                                  )
                                 : undefined;
                         const value = statement.value
-                            ? rewriteExpr(statement.value, env)
+                            ? rewriteExpr(
+                                  statement.value,
+                                  env,
+                                  allowEntryVaryings,
+                              )
                             : undefined;
                         if (binding) env.set(statement.name, binding);
                         else env.delete(statement.name);
@@ -3365,20 +4977,36 @@ export function specializeNoDiscardFragment(
                     case "assign":
                         out.push({
                             ...statement,
-                            target: rewriteExpr(statement.target, env),
-                            value: rewriteExpr(statement.value, env),
+                            target: rewriteExpr(
+                                statement.target,
+                                env,
+                                allowEntryVaryings,
+                            ),
+                            value: rewriteExpr(
+                                statement.value,
+                                env,
+                                allowEntryVaryings,
+                            ),
                         });
                         break;
                     case "increment":
                         out.push({
                             ...statement,
-                            target: rewriteExpr(statement.target, env),
+                            target: rewriteExpr(
+                                statement.target,
+                                env,
+                                allowEntryVaryings,
+                            ),
                         });
                         break;
                     case "assert":
                         out.push({
                             ...statement,
-                            value: rewriteExpr(statement.value, env),
+                            value: rewriteExpr(
+                                statement.value,
+                                env,
+                                allowEntryVaryings,
+                            ),
                         });
                         break;
                     case "return":
@@ -3386,7 +5014,11 @@ export function specializeNoDiscardFragment(
                             statement.value
                                 ? {
                                       ...statement,
-                                      value: rewriteExpr(statement.value, env),
+                                      value: rewriteExpr(
+                                          statement.value,
+                                          env,
+                                          allowEntryVaryings,
+                                      ),
                                   }
                                 : statement,
                         );
@@ -3411,6 +5043,7 @@ export function specializeNoDiscardFragment(
                         const condSummary = analyzeBoolExpr(
                             statement.condition,
                             env,
+                            allowEntryVaryings,
                         );
                         if (
                             pureCond &&
@@ -3451,7 +5084,11 @@ export function specializeNoDiscardFragment(
                             if (alwaysReturns(thenBranch)) return out;
                             break;
                         }
-                        const condition = rewriteExpr(statement.condition, env);
+                        const condition = rewriteExpr(
+                            statement.condition,
+                            env,
+                            allowEntryVaryings,
+                        );
                         const thenBranch = rewriteList(
                             statement.statements,
                             env,
@@ -3476,9 +5113,11 @@ export function specializeNoDiscardFragment(
                     }
                     case "for": {
                         const loopEnv = new Map(env);
-                        const initializer = statement.initializer
-                            ? rewriteList([statement.initializer], loopEnv)[0]
-                            : undefined;
+                        const initEntryBinding = extractForEntryBinding(
+                            statement.initializer,
+                            loopEnv,
+                            allowEntryVaryings,
+                        );
                         if (statement.initializer) {
                             if (
                                 statement.initializer.kind === "let" ||
@@ -3487,6 +5126,7 @@ export function specializeNoDiscardFragment(
                                 const binding = bindingForInitializer(
                                     statement.initializer.value,
                                     loopEnv,
+                                    allowEntryVaryings,
                                 );
                                 if (binding)
                                     loopEnv.set(
@@ -3496,10 +5136,80 @@ export function specializeNoDiscardFragment(
                                 else loopEnv.delete(statement.initializer.name);
                             } else if (statement.initializer.kind === "var") {
                                 loopEnv.delete(statement.initializer.name);
+                            } else if (
+                                statement.initializer.kind === "assign" &&
+                                statement.initializer.target.kind === "path" &&
+                                statement.initializer.target.parts.length === 1
+                            ) {
+                                loopEnv.delete(
+                                    statement.initializer.target.parts[0]!,
+                                );
                             }
                         }
+                        const condPure =
+                            statement.condition !== undefined &&
+                            !expressionCallsSideEffectHelper(
+                                statement.condition,
+                                helpers,
+                            );
+                        const firstIterEnv =
+                            condPure && initEntryBinding
+                                ? new Map(loopEnv).set(
+                                      initEntryBinding.name,
+                                      initEntryBinding.binding,
+                                  )
+                                : loopEnv;
+                        if (
+                            statement.condition &&
+                            condPure &&
+                            isProvablyFalseUnderClauses(
+                                analyzeBoolExpr(
+                                    statement.condition,
+                                    firstIterEnv,
+                                    allowEntryVaryings,
+                                ).mayBeTrue,
+                                activeClauses,
+                            )
+                        ) {
+                            if (statement.initializer) {
+                                const initIsLocalDecl =
+                                    statement.initializer.kind === "var" ||
+                                    statement.initializer.kind === "let" ||
+                                    statement.initializer.kind === "const";
+                                if (!initIsLocalDecl) {
+                                    out.push(
+                                        ...rewriteList(
+                                            [statement.initializer],
+                                            env,
+                                        ),
+                                    );
+                                } else if (
+                                    statementsCallSideEffectHelperOrWritePrivate(
+                                        [statement.initializer],
+                                        privateNames,
+                                        helpers,
+                                    )
+                                ) {
+                                    out.push({
+                                        kind: "block",
+                                        statements: rewriteList(
+                                            [statement.initializer],
+                                            env,
+                                        ),
+                                    });
+                                }
+                            }
+                            break;
+                        }
+                        const initializer = statement.initializer
+                            ? rewriteList([statement.initializer], env)[0]
+                            : undefined;
                         const condition = statement.condition
-                            ? rewriteExpr(statement.condition, loopEnv)
+                            ? rewriteExpr(
+                                  statement.condition,
+                                  loopEnv,
+                                  allowEntryVaryings,
+                              )
                             : undefined;
                         const update = statement.update
                             ? rewriteList([statement.update], loopEnv)[0]
@@ -3519,7 +5229,11 @@ export function specializeNoDiscardFragment(
                     case "while":
                         out.push({
                             kind: "while",
-                            condition: rewriteExpr(statement.condition, env),
+                            condition: rewriteExpr(
+                                statement.condition,
+                                env,
+                                allowEntryVaryings,
+                            ),
                             statements: rewriteList(statement.statements, env),
                         });
                         break;
@@ -3540,6 +5254,7 @@ export function specializeNoDiscardFragment(
                                       breakIf: rewriteExpr(
                                           statement.breakIf,
                                           env,
+                                          allowEntryVaryings,
                                       ),
                                   }
                                 : {}),
@@ -3548,7 +5263,11 @@ export function specializeNoDiscardFragment(
                     case "switch":
                         out.push({
                             kind: "switch",
-                            selector: rewriteExpr(statement.selector, env),
+                            selector: rewriteExpr(
+                                statement.selector,
+                                env,
+                                allowEntryVaryings,
+                            ),
                             clauses: statement.clauses.map((clause) => ({
                                 ...clause,
                                 statements: rewriteList(clause.statements, env),
@@ -3565,6 +5284,13 @@ export function specializeNoDiscardFragment(
 
         const rootEnv = new Map(moduleEnv);
         for (const parameterName of parameterNames) {
+            if (allowEntryVaryings) {
+                const flatParam = flatVaryings.directParams.get(parameterName);
+                if (flatParam && !mutated.has(parameterName)) {
+                    rootEnv.set(parameterName, flatParam);
+                    continue;
+                }
+            }
             rootEnv.delete(parameterName);
         }
         return rewriteList(statements, rootEnv);
@@ -3599,6 +5325,7 @@ export function specializeNoDiscardFragment(
         const rewrittenStatements = rewriteBody(
             fn.statements,
             fn.parameters.map((parameter) => parameter.name),
+            false,
         );
         const calledDiscarding = new Set<string>();
         collectDirectHelperCallsInStatements(
@@ -3634,6 +5361,7 @@ export function specializeNoDiscardFragment(
     const rewrittenEntryStatements = rewriteBody(
         fragment.entryPoint.statements,
         fragment.entryPoint.parameters.map((parameter) => parameter.name),
+        true,
     );
     const provisionalFragment: ShaderModule = {
         ...fragment,

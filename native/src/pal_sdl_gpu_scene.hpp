@@ -701,14 +701,146 @@ struct ShaderStageTextureSlots {
     std::vector<std::size_t> storage_buffers;
 };
 
+/** Cached `[min, max]` f32 summary for one read-only storage buffer slot/version. */
+struct StorageFloatRangeCache {
+    std::uint64_t version = 0;
+    std::uint32_t generation = 0;
+    float min_value = 0.0f;
+    float max_value = 0.0f;
+    bool has_nan = true;
+    bool valid = false;
+};
+
+struct ShaderStorageGuardView {
+    const Engine::StorageBufferRecord* record = nullptr;
+    StorageBufferHandle handle{};
+};
+
+[[nodiscard]] inline ShaderStorageGuardView
+resolve_shader_guard_storage(const Engine& engine, const MaterialRecord& material,
+                             const upstream::ShaderVariantInfo& info,
+                             std::uint32_t declared_slot) {
+    if (declared_slot >= info.storage_buffers.size())
+        return {};
+    if (material.shader_view_slots &&
+        declared_slot >= material.shader_view_slots->storage_buffers.size())
+        return {};
+    const auto owner = shader_slot_owner(engine, material, ShaderDeclarationList::storage_buffers,
+                                         declared_slot);
+    if (owner.slot >= owner.material.shader_storage_buffers.size())
+        return {};
+    const StorageBufferHandle handle = owner.material.shader_storage_buffers[owner.slot];
+    const Engine::StorageBufferRecord* record = handle_find(engine.storage_buffers, handle);
+    if (!record || record->disposed || record->writable ||
+        (record->gpu && !record->has_shadow) || record->bytes.empty()) {
+        return {};
+    }
+    return {record, handle};
+}
+
+[[nodiscard]] inline bool
+read_storage_float_range(std::vector<StorageFloatRangeCache>& cache_vec,
+                         StorageBufferHandle handle, const Engine::StorageBufferRecord& record,
+                         float& min_out, float& max_out) {
+    if (record.bytes.size() < sizeof(float) || (record.bytes.size() % sizeof(float)) != 0u)
+        return false;
+    if (handle.value >= cache_vec.size()) {
+        cache_vec.resize(static_cast<std::size_t>(handle.value) + 1u);
+    }
+    StorageFloatRangeCache& cache = cache_vec[handle.value];
+    if (!cache.valid || cache.version != record.version ||
+        cache.generation != record.generation) {
+        const std::size_t count = record.bytes.size() / sizeof(float);
+        const std::uint8_t* ptr = record.bytes.data();
+        float first = 0.0f;
+        std::memcpy(&first, ptr, sizeof(float));
+        bool has_nan = std::isnan(first);
+        float min_v = first;
+        float max_v = first;
+        if (!has_nan) {
+            for (std::size_t i = 1u; i < count; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, ptr + i * sizeof(float), sizeof(float));
+                if (std::isnan(v)) {
+                    has_nan = true;
+                    break;
+                }
+                if (v < min_v)
+                    min_v = v;
+                if (v > max_v)
+                    max_v = v;
+            }
+        }
+        cache.version = record.version;
+        cache.generation = record.generation;
+        cache.min_value = min_v;
+        cache.max_value = max_v;
+        cache.has_nan = has_nan;
+        cache.valid = true;
+    }
+    if (cache.has_nan)
+        return false;
+    min_out = cache.min_value;
+    max_out = cache.max_value;
+    return true;
+}
+
+[[nodiscard]] inline bool
+evaluate_scalar_guard_may_discard(upstream::NoDiscardGuardOp op, float v, float target,
+                                  bool& valid_op) noexcept {
+    valid_op = true;
+    switch (op) {
+    case upstream::NoDiscardGuardOp::gt:
+        return v > target;
+    case upstream::NoDiscardGuardOp::ge:
+        return v >= target;
+    case upstream::NoDiscardGuardOp::lt:
+        return v < target;
+    case upstream::NoDiscardGuardOp::le:
+        return v <= target;
+    case upstream::NoDiscardGuardOp::ne:
+        return v != target;
+    case upstream::NoDiscardGuardOp::eq:
+        return v == target;
+    default:
+        valid_op = false;
+        return true;
+    }
+}
+
+[[nodiscard]] inline bool
+evaluate_range_guard_may_discard(upstream::NoDiscardGuardOp op, float min_v, float max_v,
+                                 float target, bool& valid_op) noexcept {
+    valid_op = true;
+    switch (op) {
+    case upstream::NoDiscardGuardOp::gt:
+        return max_v > target;
+    case upstream::NoDiscardGuardOp::ge:
+        return max_v >= target;
+    case upstream::NoDiscardGuardOp::lt:
+        return min_v < target;
+    case upstream::NoDiscardGuardOp::le:
+        return min_v <= target;
+    case upstream::NoDiscardGuardOp::ne:
+        return min_v != target || max_v != target;
+    case upstream::NoDiscardGuardOp::eq:
+        return min_v <= target && target <= max_v;
+    default:
+        valid_op = false;
+        return true;
+    }
+}
+
 /**
  * Returns true iff `info` has a specialized `.nodiscard.frag` variant AND every
- * discard-guard clause is provably dead (at least one in-bounds, non-NaN scalar
- * uniform comparison in each clause evaluates to false) for `uniform_bytes`.
+ * discard-guard clause is provably dead (at least one in-bounds, non-NaN uniform
+ * or read-only storage-buffer comparison in each clause evaluates to false).
  */
 [[nodiscard]] inline bool
-can_use_no_discard_variant(const upstream::ShaderVariantInfo& info,
-                           std::span<const std::uint8_t> uniform_bytes) noexcept {
+can_use_no_discard_variant(std::vector<StorageFloatRangeCache>& storage_range_cache,
+                           const Engine& engine, const MaterialRecord& material,
+                           const upstream::ShaderVariantInfo& info,
+                           std::span<const std::uint8_t> uniform_bytes) {
     if (!info.has_no_discard_variant)
         return false;
     const std::size_t count = (std::min)(
@@ -719,41 +851,54 @@ can_use_no_discard_variant(const upstream::ShaderVariantInfo& info,
     std::uint8_t dead_mask = 0u;
     for (std::size_t i = 0; i < count; ++i) {
         const upstream::NoDiscardGuard& g = info.no_discard_guards[i];
-        if (g.clause >= 4u)
+        if (g.clause >= 8u)
             return false;
         const auto bit = static_cast<std::uint8_t>(1u << g.clause);
         clause_mask |= bit;
         if ((dead_mask & bit) != 0u)
             continue;
-        if (static_cast<std::size_t>(g.byte_offset) + sizeof(float) > uniform_bytes.size())
-            continue;
-        float v = 0.0f;
-        std::memcpy(&v, uniform_bytes.data() + g.byte_offset, sizeof(float));
-        if (std::isnan(v))
-            continue;
+        const auto op = static_cast<upstream::NoDiscardGuardOp>(g.op);
+        const auto source = static_cast<upstream::NoDiscardGuardSource>(g.source);
+        bool valid_op = true;
         bool may_discard = true;
-        switch (static_cast<upstream::NoDiscardGuardOp>(g.op)) {
-        case upstream::NoDiscardGuardOp::gt:
-            may_discard = (v > g.value);
-            break;
-        case upstream::NoDiscardGuardOp::ge:
-            may_discard = (v >= g.value);
-            break;
-        case upstream::NoDiscardGuardOp::lt:
-            may_discard = (v < g.value);
-            break;
-        case upstream::NoDiscardGuardOp::le:
-            may_discard = (v <= g.value);
-            break;
-        case upstream::NoDiscardGuardOp::ne:
-            may_discard = (v != g.value);
-            break;
-        case upstream::NoDiscardGuardOp::eq:
-            may_discard = (v == g.value);
-            break;
-        default:
+        if (source == upstream::NoDiscardGuardSource::uniform) {
+            if (static_cast<std::size_t>(g.byte_offset) + sizeof(float) > uniform_bytes.size())
+                continue;
+            float v = 0.0f;
+            std::memcpy(&v, uniform_bytes.data() + g.byte_offset, sizeof(float));
+            if (std::isnan(v))
+                continue;
+            may_discard = evaluate_scalar_guard_may_discard(op, v, g.value, valid_op);
+        } else if (source == upstream::NoDiscardGuardSource::storage_scalar) {
+            const ShaderStorageGuardView view =
+                resolve_shader_guard_storage(engine, material, info, g.storage_slot);
+            if (!view.record ||
+                static_cast<std::size_t>(g.byte_offset) + sizeof(float) >
+                    view.record->bytes.size()) {
+                continue;
+            }
+            float v = 0.0f;
+            std::memcpy(&v, view.record->bytes.data() + g.byte_offset, sizeof(float));
+            if (std::isnan(v))
+                continue;
+            may_discard = evaluate_scalar_guard_may_discard(op, v, g.value, valid_op);
+        } else if (source == upstream::NoDiscardGuardSource::storage_all) {
+            const ShaderStorageGuardView view =
+                resolve_shader_guard_storage(engine, material, info, g.storage_slot);
+            if (!view.record)
+                continue;
+            float min_v = 0.0f;
+            float max_v = 0.0f;
+            if (!read_storage_float_range(storage_range_cache, view.handle, *view.record, min_v,
+                                          max_v)) {
+                continue;
+            }
+            may_discard = evaluate_range_guard_may_discard(op, min_v, max_v, g.value, valid_op);
+        } else {
             return false;
         }
+        if (!valid_op)
+            return false;
         if (!may_discard)
             dead_mask |= bit;
     }
@@ -1148,6 +1293,7 @@ struct GpuState : SdlGpuDevice {
     StageTextureBindingScratch shader_texture_binding_scratch;
     using StorageBuffer = VersionedGpuBuffer<SDL_GPUBuffer*>;
     std::vector<StorageBuffer> storage_buffers;
+    std::vector<StorageFloatRangeCache> storage_float_ranges;
     // The mesh buffers a released mesh leaves for the next one's upload;
     // `release(GpuState&)` empties it after the meshes go.
     SdlKeptBuffers kept_buffers;

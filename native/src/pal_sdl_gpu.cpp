@@ -285,23 +285,50 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
         upstream::shader_variant_info(draw_item.shader_variant);
     if (!shader_info.has_no_discard_variant)
         return false;
-    if (shader_info.no_discard_guard_count == 0u)
+    const std::size_t guard_count = (std::min)(
+        static_cast<std::size_t>(shader_info.no_discard_guard_count),
+        shader_info.no_discard_guards.size());
+    if (guard_count == 0u)
         return true;
-    if (!shader_info.fragment.present)
-        return false;
-    if (!shader_info.fragment.system_uniforms.empty()) {
-        draw_matrices_out.emplace(scene, engine, handle_at(engine.meshes, draw_item.mesh),
-                                  pass_matrices);
-        pass_matrices_out = shader_packet_published_matrices(
-            draw_item.shader_packet, draw_matrices_out->apply(pass_matrices));
+    bool needs_frag_uniforms = false;
+    for (std::size_t i = 0; i < guard_count; ++i) {
+        if (static_cast<upstream::NoDiscardGuardSource>(shader_info.no_discard_guards[i].source) ==
+            upstream::NoDiscardGuardSource::uniform) {
+            needs_frag_uniforms = true;
+            break;
+        }
     }
-    frag_block_out = resolve_shader_stage_block(
-        state, engine, draw_item.material, *material, draw_item.shader_variant,
-        shader_info.fragment, pass_matrices_out ? &*pass_matrices_out : nullptr, true);
-    const std::span<const std::uint8_t> uniform_bytes{
-        reinterpret_cast<const std::uint8_t*>(frag_block_out->data),
-        frag_block_out->float_count * sizeof(float)};
-    return can_use_no_discard_variant(shader_info, uniform_bytes);
+    std::span<const std::uint8_t> uniform_bytes{};
+    if (needs_frag_uniforms) {
+        if (!shader_info.fragment.present)
+            return false;
+        if (!shader_info.fragment.system_uniforms.empty()) {
+            draw_matrices_out.emplace(scene, engine, handle_at(engine.meshes, draw_item.mesh),
+                                      pass_matrices);
+            pass_matrices_out = shader_packet_published_matrices(
+                draw_item.shader_packet, draw_matrices_out->apply(pass_matrices));
+        }
+        frag_block_out = resolve_shader_stage_block(
+            state, engine, draw_item.material, *material, draw_item.shader_variant,
+            shader_info.fragment, pass_matrices_out ? &*pass_matrices_out : nullptr, true);
+        uniform_bytes = {reinterpret_cast<const std::uint8_t*>(frag_block_out->data),
+                         frag_block_out->float_count * sizeof(float)};
+    }
+    return can_use_no_discard_variant(state.storage_float_ranges, engine, *material, shader_info,
+                                      uniform_bytes);
+}
+
+[[nodiscard]] bool sdl_command_draws_now(const upstream::RenderDrawCommand& draw,
+                                         const Engine& engine,
+                                         const std::vector<GpuMesh>& meshes) {
+    if (!upstream::render_item_draws_now(draw.item, engine))
+        return false;
+    if (draw.item_index >= meshes.size())
+        return false;
+    const GpuMesh& mesh = meshes[draw.item_index];
+    if (!mesh.indirect_args && (mesh.index_count == 0u || mesh.instance_count() == 0u))
+        return false;
+    return true;
 }
 
 void encode_shader_material_draw(GpuState& state, SDL_GPUCommandBuffer* command,
@@ -412,6 +439,7 @@ void release(GpuState& state) {
         }
     }
     state.storage_buffers.clear();
+    state.storage_float_ranges.clear();
 #if BBLITE_HAS_BILLBOARDS
     for (BillboardPass& billboard : state.billboard_passes) {
         release_billboard_pass(state.device, billboard);
@@ -4200,6 +4228,8 @@ public:
                                                 ,
                                                 const SdlThinCullPassOverrides* thin_cull = nullptr
 #endif
+                                                ,
+                                                bool transparent_bindings_synced = false
                     ) {
                         const bool opaque_bindings_synced =
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
@@ -4212,9 +4242,11 @@ public:
                                                      draw_pass_matrices, draw_meshes,
                                                      bind_thin_buffers);
                         }
-                        update_material_bindings(draw_context, engine, draw_lists.transparent,
-                                                 draw_pass_matrices, draw_meshes,
-                                                 bind_thin_buffers);
+                        if (!transparent_bindings_synced) {
+                            update_material_bindings(draw_context, engine, draw_lists.transparent,
+                                                     draw_pass_matrices, draw_meshes,
+                                                     bind_thin_buffers);
+                        }
                         // Composed materials must use the render task's sample count,
                         // just as custom materials do, rather than the main target's.
                         [[maybe_unused]] const auto task_samples =
@@ -4695,12 +4727,22 @@ public:
                         } else
 #endif
                             if (pass_breaks && resume_pass) {
-                            pal::draw_split_list(engine, *pass_breaks, draw_lists.transparent,
-                                                 draw_list, [&] {
-                                                     task_pass = (*resume_pass)();
-                                                     bound_pipeline = nullptr;
-                                                     state.pass_uniforms.reset();
-                                                 });
+                            if (!pass_breaks->enabled()) {
+                                draw_list(draw_lists.transparent);
+                            } else {
+                                for (const upstream::RenderDrawCommand& draw_cmd :
+                                     draw_lists.transparent.commands) {
+                                    if (!sdl_command_draws_now(draw_cmd, engine, draw_meshes))
+                                        continue;
+                                    if (pass_breaks->before(
+                                            handle_find(engine.materials, draw_cmd.item.material))) {
+                                        task_pass = (*resume_pass)();
+                                        bound_pipeline = nullptr;
+                                        state.pass_uniforms.reset();
+                                    }
+                                    draw_one(draw_cmd, nullptr);
+                                }
+                            }
                         } else {
                             draw_list(draw_lists.transparent);
                         }
@@ -5429,9 +5471,26 @@ public:
                                 !task.render.split_linear_opaque && graph_scene.volumetric_fog &&
                                 task_camera && target.color && pass_depth.depth;
 #endif
+                            bool transparent_bindings_synced = false;
+                            std::size_t transmission_splits = 0u;
+                            if (pass_breaks.enabled()) {
+                                update_material_bindings(graph_scene, engine,
+                                                         pass_draw_lists.transparent,
+                                                         task_pass_matrices, graph_meshes,
+                                                         bind_thin_buffers);
+                                transparent_bindings_synced = true;
+                                pal::TaskPassBreaks split_probe = pass_breaks;
+                                for (const upstream::RenderDrawCommand& draw_cmd :
+                                     pass_draw_lists.transparent.commands) {
+                                    if (sdl_command_draws_now(draw_cmd, engine, graph_meshes) &&
+                                        split_probe.before(handle_find(engine.materials,
+                                                                       draw_cmd.item.material))) {
+                                        ++transmission_splits;
+                                    }
+                                }
+                            }
                             std::size_t remaining_splits =
-                                pass_breaks.count(pass_draw_lists.transparent, engine) +
-                                (will_run_volumetric_fog ? 1u : 0u);
+                                transmission_splits + (will_run_volumetric_fog ? 1u : 0u);
                             const SDL_GPUStoreOp final_color_store_op = target_info.store_op;
                             SDL_GPUTexture* const final_resolve_texture =
                                 target_info.resolve_texture;
@@ -5542,6 +5601,8 @@ public:
                                        ,
                                        &color_thin_cull
 #endif
+                                       ,
+                                       transparent_bindings_synced
                             );
                             if (task.render.scene_stages && !task.render.split_linear_opaque) {
 #if BBLITE_HAS_TEXT
@@ -6760,6 +6821,10 @@ public:
                     }
                     const upstream::RenderItem& item = draw.item;
                     GpuMesh& mesh = (*pass_meshes)[draw.item_index];
+                    if (!mesh.indirect_args &&
+                        (mesh.index_count == 0u || mesh.instance_count() == 0u)) {
+                        return;
+                    }
                     pass_drawn = true;
                     const MaterialRecord* material = handle_find(engine.materials, item.material);
 #if BBLITE_RENDERER_TRANSMISSION

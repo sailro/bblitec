@@ -1369,13 +1369,13 @@ ${
                   : `
         true,
         static_cast<std::uint8_t>(${info.noDiscard.guards.length}u),
-        std::array<NoDiscardGuard, 4>{${
+        std::array<NoDiscardGuard, 8>{${
             info.noDiscard.guards.length === 0
                 ? ""
                 : `{${info.noDiscard.guards
                       .map(
                           (guard) =>
-                              `NoDiscardGuard{static_cast<std::uint16_t>(${guard.byteOffset}u), static_cast<std::uint8_t>(NoDiscardGuardOp::${guard.op}), static_cast<std::uint8_t>(${guard.clause}u), ${floatLiteral(guard.value)}}`,
+                              `NoDiscardGuard{static_cast<std::uint16_t>(${guard.byteOffset}u), static_cast<std::uint8_t>(NoDiscardGuardOp::${guard.op}), static_cast<std::uint8_t>(${guard.clause}u), ${floatLiteral(guard.value)}, static_cast<std::uint8_t>(NoDiscardGuardSource::${guard.source ?? "uniform"}), static_cast<std::uint8_t>(${guard.storageSlot ?? 0}u)}`,
                       )
                       .join(", ")}}`
         }},`
@@ -1748,11 +1748,19 @@ enum class NoDiscardGuardOp : std::uint8_t {
     eq = 5,
 };
 
+enum class NoDiscardGuardSource : std::uint8_t {
+    uniform = 0,
+    storage_scalar = 1,
+    storage_all = 2,
+};
+
 struct NoDiscardGuard {
     std::uint16_t byte_offset = 0;
     std::uint8_t op = 0;
     std::uint8_t clause = 0;
     float value = 0.0f;
+    std::uint8_t source = 0;
+    std::uint8_t storage_slot = 0;
 };
 
 struct ShaderVariantInfo {
@@ -1808,7 +1816,7 @@ ${
     bool depth_only_fragment = ${shaderDefaults.depthOnlyFragment};
     bool has_no_discard_variant = false;
     std::uint8_t no_discard_guard_count = 0;
-    std::array<NoDiscardGuard, 4> no_discard_guards{};
+    std::array<NoDiscardGuard, 8> no_discard_guards{};
 };
 
 constexpr std::uint32_t shader_variant_count() {
