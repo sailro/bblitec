@@ -841,14 +841,14 @@ export function lowerShaderPacketCameraInitialization(
             [
                 "engine.canvas.width",
                 {
-                    cpp: "static_cast<double>(scene.engine->options.width)",
+                    cpp: "bbl::canvas_backing_width(*scene.engine)",
                     type: "scalar",
                 },
             ],
             [
                 "engine.canvas.height",
                 {
-                    cpp: "static_cast<double>(scene.engine->options.height)",
+                    cpp: "bbl::canvas_backing_height(*scene.engine)",
                     type: "scalar",
                 },
             ],

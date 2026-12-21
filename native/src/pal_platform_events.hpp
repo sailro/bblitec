@@ -1058,6 +1058,7 @@ inline bool update_engine_canvas_metrics(Engine& engine, int width, int height,
 inline bool sync_engine_canvas_extent(SDL_Window* window, Engine& engine) {
     if (const auto* offscreen = OffscreenRun::current()) {
         // The pin's render loop resizes each surface at the head of every frame.
+        bbl::ensure_canvas_box(engine);
         if (engine.update_surface_layout)
             engine.update_surface_layout(engine);
         else if (engine.resize_surface)

@@ -329,9 +329,9 @@ render_target_get(Engine& engine, RenderTargetHandle handle, std::string_view ke
         return box_engine(GpuTextureView{tex, tex.object});
     }
     if (key == "_width")
-        return Value(static_cast<double>(rec.swapchain || !rec.width ? engine.options.width : rec.width));
+        return Value(rec.swapchain || !rec.width ? canvas_backing_width(engine) : static_cast<double>(rec.width));
     if (key == "_height")
-        return Value(static_cast<double>(rec.swapchain || !rec.height ? engine.options.height : rec.height));
+        return Value(rec.swapchain || !rec.height ? canvas_backing_height(engine) : static_cast<double>(rec.height));
     return std::nullopt;
 }
 
@@ -359,9 +359,9 @@ stored_engine_get(const StoredEngine& se, std::string_view key) {
     if (key == "canvas")
         return box_engine(engine_canvas(e));
     if (key == "width")
-        return Value(static_cast<double>(e.options.width));
+        return Value(canvas_backing_width(e));
     if (key == "height")
-        return Value(static_cast<double>(e.options.height));
+        return Value(canvas_backing_height(e));
     if (key == "format")
         return Value(std::string("bgra8unorm"));
     if (key == "_renderFn") {
@@ -750,8 +750,8 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
     if (key == "width" || key == "height") {
         if (engine.ir_realm_canvas && engine.ir_realm_canvas->value == ui.value)
-            return Value(static_cast<double>(key == "width" ? engine.options.width
-                                                            : engine.options.height));
+            return Value(key == "width" ? canvas_backing_width(engine)
+                                        : canvas_backing_height(engine));
         const auto* rec = handle_find(ui_engine.ui_elements, ui);
         if (!rec)
             return std::nullopt;

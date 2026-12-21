@@ -46,6 +46,7 @@ inline void destroy_engine_device(Engine& engine) {
 #endif
     engine.device_disposed = true;
     engine.renderer_restart_requested = false;
+    engine.ensure_canvas_box = {};
     engine.native_resource_owners.clear();
     if (engine.device_recovery) {
         engine.device_recovery->disposed = true;

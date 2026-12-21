@@ -6375,6 +6375,11 @@ struct Engine {
     /** SDL window coordinates to browser client coordinates (CSS pixels). */
     double canvas_window_to_client_scale = 1.0;
     /**
+     * Resolves a deferred initial CSS canvas box before any size read observes
+     * pre-seeded viewport dimensions. Empty once resolved or on teardown.
+     */
+    std::function<void()> ensure_canvas_box;
+    /**
      * An input method composition is open: from a non-empty text edit until it commits, empties,
      * the window loses focus or its text input stops (`pal::observe_text_composition`).
      */
@@ -6871,6 +6876,37 @@ struct Engine {
 };
 
 /**
+ * Resolves a deferred initial CSS canvas box before any size read observes
+ * pre-seeded viewport dimensions. Once cleared, this is a single null check.
+ */
+inline void ensure_canvas_box(Engine& engine) {
+    if (engine.ensure_canvas_box) [[unlikely]] {
+        auto resolve = std::exchange(engine.ensure_canvas_box, {});
+        resolve();
+    }
+}
+
+/** Surface canvas CSS client size (`clientWidth`/`clientHeight`), resolving any deferred box. */
+[[nodiscard]] inline double canvas_client_width(Engine& engine) {
+    ensure_canvas_box(engine);
+    return engine.canvas_client_width;
+}
+[[nodiscard]] inline double canvas_client_height(Engine& engine) {
+    ensure_canvas_box(engine);
+    return engine.canvas_client_height;
+}
+
+/** Surface canvas backing-store extent (`width`/`height`), resolving any deferred box. */
+[[nodiscard]] inline double canvas_backing_width(Engine& engine) {
+    ensure_canvas_box(engine);
+    return static_cast<double>(engine.options.width);
+}
+[[nodiscard]] inline double canvas_backing_height(Engine& engine) {
+    ensure_canvas_box(engine);
+    return static_cast<double>(engine.options.height);
+}
+
+/**
  * One property a program adds to engine objects of one kind, a JavaScript own
  * property the pin's type does not declare: the value each object that has it
  * holds, by the object's identity (`engine_object_identity`). An object with
@@ -6916,6 +6952,7 @@ inline void evict_engine_disposed_state(Engine& engine) {
     engine.mesh_identities.clear();
     engine.ir_tables.clear();
     engine.ir_realm_canvas.reset();
+    engine.ensure_canvas_box = {};
 }
 
 /** The value an object holds, or the absent value where it has no such property. */
@@ -7348,6 +7385,7 @@ inline RenderTexture retained_render_texture(Engine& engine, RenderTextureRef re
     if (reference.source == RenderTextureSource::transmission_depth &&
         transmission_uses_geometry_depth(handle_at(engine.frame_tasks, reference.task))) {
         // Geometry attachments are built at the frame extent, not the colour target's descriptor size.
+        ensure_canvas_box(engine);
         facade.width = static_cast<std::uint32_t>(engine.options.width);
         facade.height = static_cast<std::uint32_t>(engine.options.height);
     }
@@ -8554,6 +8592,7 @@ inline void install_surface_resize(Engine& engine, void (*resize_surface)(Engine
 
 /** `resizeEngine`: native frame heads refresh extents; an installed resize runs here too. */
 inline void resize_engine(Engine& engine) {
+    ensure_canvas_box(engine);
     if (engine.resize_surface)
         engine.resize_surface(engine);
 }
@@ -9569,11 +9608,12 @@ template <class Visit> void visit_composited_scenes(const Engine& engine, Visit 
  * store, which `setSurfaceSize` and each frame's `_refreshScRT` keep it at. Another target's is
  * its frame-graph-built attachment's, which no native record holds.
  */
-[[nodiscard]] inline double swapchain_render_target_extent(const Engine& engine,
+[[nodiscard]] inline double swapchain_render_target_extent(Engine& engine,
                                                            RenderTargetHandle target, bool height) {
     if (!is_swapchain_target(engine, target))
         throw std::runtime_error(
             "RenderTarget._width and _height are read only on the swapchain target.");
+    ensure_canvas_box(engine);
     return static_cast<double>(height ? engine.options.height : engine.options.width);
 }
 

@@ -442,12 +442,12 @@ const RENDER_TARGET_PROPERTIES: readonly DynamicPropertyEntry[] = [
     },
     {
         keys: ["_width"],
-        get: "Value(static_cast<double>(rec.swapchain || !rec.width ? engine.options.width : rec.width))",
+        get: "Value(rec.swapchain || !rec.width ? canvas_backing_width(engine) : static_cast<double>(rec.width))",
         has: "always",
     },
     {
         keys: ["_height"],
-        get: "Value(static_cast<double>(rec.swapchain || !rec.height ? engine.options.height : rec.height))",
+        get: "Value(rec.swapchain || !rec.height ? canvas_backing_height(engine) : static_cast<double>(rec.height))",
         has: "always",
     },
 ];
@@ -469,12 +469,12 @@ const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
     { keys: ["canvas"], get: "box_engine(engine_canvas(e))", has: "always" },
     {
         keys: ["width"],
-        get: "Value(static_cast<double>(e.options.width))",
+        get: "Value(canvas_backing_width(e))",
         has: "always",
     },
     {
         keys: ["height"],
-        get: "Value(static_cast<double>(e.options.height))",
+        get: "Value(canvas_backing_height(e))",
         has: "always",
     },
     {
@@ -911,8 +911,8 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["width", "height"],
         getBody: [
             "if (engine.ir_realm_canvas && engine.ir_realm_canvas->value == ui.value)",
-            '    return Value(static_cast<double>(key == "width" ? engine.options.width',
-            "                                                    : engine.options.height));",
+            '    return Value(key == "width" ? canvas_backing_width(engine)',
+            "                                : canvas_backing_height(engine));",
             "const auto* rec = handle_find(ui_engine.ui_elements, ui);",
             "if (!rec)",
             "    return std::nullopt;",

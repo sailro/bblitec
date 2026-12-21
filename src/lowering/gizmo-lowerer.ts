@@ -4826,8 +4826,8 @@ void attach_camera_gizmo_to_camera(
     record.frustum_built = true;
     Scene& scene = layer_record(engine, record.layer).scene;
     const CameraRecord& cam = ${recordAt("engine.cameras", "camera")};
-    const double canvas_width = engine.canvas_client_width;
-    const double canvas_height = engine.canvas_client_height;
+    const double canvas_width = bbl::canvas_client_width(engine);
+    const double canvas_height = bbl::canvas_client_height(engine);
     const double aspect = ${cameraMath.expression(this.context.variableInitializer(cameraFactory, "aspect"))};
     for (const GizmoFrustumEdge& edge : gizmo_frustum_geometry(
              cam.fov, aspect, cam.near_plane, cam.far_plane)) {

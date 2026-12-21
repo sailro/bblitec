@@ -788,7 +788,7 @@ bool end_page_fullscreen(WindowServices& services, SDL_Window* window, PageFulls
 /** The display's latest pointer states on the current realm's document. */
 void adopt_window_pointer_states();
 
-struct WindowDocument {
+struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
     explicit WindowDocument(std::shared_ptr<WindowServices> host, EngineOptions options)
         : host(std::move(host)) {
         // An engine-less Window application never creates an engine.
@@ -822,8 +822,10 @@ struct WindowDocument {
                 throw std::logic_error("A Window canvas read requires its owning realm.");
             auto& doc = current_document();
             if (const auto target = doc.input_targets.find(element.value);
-                target != doc.input_targets.end() && target->second.canvas_box_pending)
-                static_cast<void>(window_element_size(element));
+                target != doc.input_targets.end()) {
+                if (const auto canvas_engine = target->second.engine.lock())
+                    bbl::ensure_canvas_box(*canvas_engine);
+            }
             const auto canvas = window_canvas(element);
             return std::pair{static_cast<double>(canvas->width()),
                              static_cast<double>(canvas->height())};
@@ -1411,7 +1413,37 @@ struct WindowSurface {
     std::shared_ptr<bool> disposed;
 };
 
+void apply_engine_canvas_box(Engine& engine, double client_width, double client_height,
+                             double pixel_ratio) {
+    engine.ensure_canvas_box = {};
+    engine.canvas_client_width = client_width;
+    engine.canvas_client_height = client_height;
+    // Keep the engine canvas backing store and `canvas.width`/`height`
+    // synchronized immediately so DOM `resize` listeners and early size reads
+    // observe the real CSS box.
+    if (engine.resize_surface) {
+        engine.resize_surface(engine);
+    } else if (engine.offscreen_run && engine.dom_canvas && client_width > 0.0 &&
+               client_height > 0.0) {
+        const double dpr = pixel_ratio > 0.0 ? pixel_ratio : 1.0;
+        const double scale = std::min(dpr, surface_max_device_pixel_ratio(engine));
+        const auto w = static_cast<std::int32_t>(client_width * scale);
+        const auto h = static_cast<std::int32_t>(client_height * scale);
+        if (w > 0 && h > 0) {
+            const auto extent = engine.offscreen_run->extent();
+            const auto target_w = static_cast<std::uint32_t>(w);
+            const auto target_h = static_cast<std::uint32_t>(h);
+            if (target_w != extent.width || target_h != extent.height)
+                engine.offscreen_run->resize(target_w, target_h);
+            const auto updated = engine.offscreen_run->extent();
+            engine.options.width = static_cast<int>(updated.width);
+            engine.options.height = static_cast<int>(updated.height);
+        }
+    }
+}
+
 void update_window_surfaces(Engine& engine, std::vector<WindowSurface>& surfaces) {
+    bbl::ensure_canvas_box(engine);
     if (surfaces.empty()) {
         if (engine.resize_surface)
             engine.resize_surface(engine);
@@ -1487,6 +1519,30 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
         if (entry->first < doc.engine.ui_elements.size())
             doc.engine.ui_elements[entry->first].client_rect_requested = true;
         target.canvas_box_pending = true;
+        const auto element = ui_element_handle_at(doc.engine, entry->first);
+        engine->ensure_canvas_box =
+            [weak_doc = doc.weak_from_this(), weak_engine = std::weak_ptr<Engine>(engine),
+             element]() {
+                const auto locked_doc = weak_doc.lock();
+                const auto locked_engine = weak_engine.lock();
+                if (!locked_doc || !locked_engine || document != locked_doc.get())
+                    return;
+                const auto current_target = locked_doc->input_targets.find(element.value);
+                if (current_target == locked_doc->input_targets.end() ||
+                    !current_target->second.canvas_box_pending)
+                    return;
+                const auto box = window_element_size(element);
+                // `window_element_size` publishes to the display and invokes `apply_host_layout`,
+                // which clears `canvas_box_pending` and resizes the engine surface. Sync here as
+                // well in case the layout snapshot was already equal to `doc.layout`.
+                if (const auto refreshed = locked_doc->input_targets.find(element.value);
+                    refreshed != locked_doc->input_targets.end() &&
+                    refreshed->second.canvas_box_pending) {
+                    refreshed->second.canvas_box_pending = false;
+                    const double dpr = locked_doc->layout ? locked_doc->layout->pixel_ratio : 1.0;
+                    apply_engine_canvas_box(*locked_engine, box.width, box.height, dpr);
+                }
+            };
     } else {
         const auto box = window_element_size({entry->first});
         engine->canvas_client_width = box.width;
@@ -1836,26 +1892,24 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
             apply_style(record, laid.style);
         }
     }
-    for (const auto& [index, canvas] : doc.canvases) {
-        if (index >= layout->elements.size())
-            continue;
-        const auto& box = layout->elements[index].rectangle;
-        const auto target = doc.input_targets.find(index);
-        const auto engine =
-            target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
-        if (engine) {
-            if (target->second.engine_canvas) {
-                target->second.canvas_box_pending = false;
-                engine->canvas_client_width = box.width / layout->pixel_ratio;
-                engine->canvas_client_height = box.height / layout->pixel_ratio;
-                // Keep the engine canvas backing store and `canvas.width`/`height`
-                // synchronized immediately so DOM `resize` listeners observe the new size.
-                if (engine->resize_surface)
-                    engine->resize_surface(*engine);
+    if (!layout->preseeded) {
+        for (const auto& [index, canvas] : doc.canvases) {
+            if (index >= layout->elements.size())
+                continue;
+            const auto& box = layout->elements[index].rectangle;
+            const auto target = doc.input_targets.find(index);
+            const auto engine =
+                target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
+            if (engine) {
+                if (target->second.engine_canvas) {
+                    target->second.canvas_box_pending = false;
+                    apply_engine_canvas_box(*engine, box.width / layout->pixel_ratio,
+                                            box.height / layout->pixel_ratio, layout->pixel_ratio);
+                }
+            } else if (box.width > 0 && box.height > 0) {
+                canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
+                                      static_cast<std::uint32_t>(std::round(box.height)));
             }
-        } else if (box.width > 0 && box.height > 0) {
-            canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
-                                  static_cast<std::uint32_t>(std::round(box.height)));
         }
     }
 }
@@ -2362,16 +2416,24 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (frame_options.frame_delta_ms > 0)
                         loop.use_fixed_animation_time(frame_options.frame_delta_ms);
 #endif
-                    WindowDocument owner(services, options);
-                    document = &owner;
+                    auto owner = std::make_shared<WindowDocument>(services, options);
+                    document = owner.get();
                     struct Reset {
-                        ~Reset() { document = nullptr; }
-                    } reset;
+                        WindowDocument& doc;
+                        ~Reset() {
+                            for (auto& [index, target] : doc.input_targets) {
+                                static_cast<void>(index);
+                                if (const auto engine = target.engine.lock())
+                                    engine->ensure_canvas_box = {};
+                            }
+                            document = nullptr;
+                        }
+                    } reset{*owner};
                     WorkerRealm realm(loop, {}, services);
                     realm.provide_host_accessor(HostAccessor::device_pixel_ratio,
                                                 window_device_pixel_ratio);
-                    ApplicationErrors errors(loop, owner.engine);
-                    owner.errors = &errors;
+                    ApplicationErrors errors(loop, owner->engine);
+                    owner->errors = &errors;
                     loop.on_rendering_update(render_window_document);
                     realm.on_platform_event([services](std::unique_ptr<ExternalEvent> packet) {
                         if (const auto* pointer = dynamic_cast<WindowPointerEvent*>(packet.get())) {

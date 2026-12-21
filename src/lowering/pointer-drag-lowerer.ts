@@ -368,6 +368,7 @@ std::optional<Vec3d> drag_pointer_hit(PointerDragDispatcher& state, const Platfo
     const Scene& scene = utility_layer_scene(engine, state.layer);
     if (scene.camera.value >= engine.cameras.size()) return std::nullopt;
     const auto& camera = ${recordAt("engine.cameras", "scene.camera")};
+    bbl::ensure_canvas_box(engine);
     const double width = engine.options.width, height = engine.options.height;
     const auto viewport = upstream::resolve_camera_viewport(camera, width, height);
     if (viewport.width == 0 || viewport.height == 0) return std::nullopt;
