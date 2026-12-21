@@ -1205,7 +1205,7 @@ public:
         // Empty once recorded: submitting first submits the staged writes, which may be these.
         uploads_.clear();
         texture_uploads_.clear();
-        bytes_size_ = 0;
+        trim_idle_capacity(std::exchange(bytes_size_, std::size_t{0}));
     }
 
     /** Drops the staged writes to a buffer being released: nothing can read them. */
@@ -1222,6 +1222,27 @@ public:
     }
 
 private:
+    /**
+     * Returns the staging and the transfer buffer a burst grew, once `trim_after_records`
+     * records in a row each used at most a quarter of them: a first frame staging a scene's
+     * whole instance data must not pin that much memory for the run. Both regrow on demand.
+     */
+    void trim_idle_capacity(std::size_t used) {
+        const std::size_t capacity = std::max(bytes_capacity_, transfer_capacity_);
+        if (capacity <= trim_floor || used > capacity / 4u) {
+            idle_records_ = 0;
+            return;
+        }
+        if (++idle_records_ < trim_after_records)
+            return;
+        idle_records_ = 0;
+        bytes_.reset();
+        bytes_capacity_ = 0;
+        // SDL defers the release past the copy pass just recorded from it.
+        SDL_ReleaseGPUTransferBuffer(device, std::exchange(transfer_, nullptr));
+        transfer_capacity_ = 0;
+    }
+
     /** The kept transfer buffer, grown to hold `size` bytes and never below its initial 64 KiB. */
     void ensure_transfer(std::size_t size) {
         if (transfer_ && transfer_capacity_ >= size)
@@ -1285,6 +1306,18 @@ private:
             throw std::runtime_error("SDL buffer write exceeds the native API size range.");
         if (size == 0)
             return nullptr;
+        // A write inside the range the latest staged upload already gives this buffer replaces
+        // those bytes where they are staged: a buffer created zero-filled and then written, as
+        // `createBuffer` followed by `queue.writeBuffer` is, uploads once.
+        if (!uploads_.empty()) {
+            const StagedUpload& latest = uploads_.back();
+            if (latest.buffer == buffer && (latest.cycle || !cycle) &&
+                destination_offset >= latest.destination_offset) {
+                const std::size_t skipped = destination_offset - latest.destination_offset;
+                if (skipped <= latest.size && size <= latest.size - skipped)
+                    return bytes_.get() + latest.offset + skipped;
+            }
+        }
         const std::size_t offset = reserve(size, 4);
         uploads_.push_back(StagedUpload{
             .buffer = buffer,
@@ -1353,6 +1386,10 @@ private:
     std::unique_ptr<std::uint8_t[]> bytes_;
     std::size_t bytes_size_ = 0;
     std::size_t bytes_capacity_ = 0;
+    // Capacity at or below the floor is kept however little of it a record uses.
+    static constexpr std::size_t trim_floor = std::size_t{1} << 20u;
+    static constexpr std::uint32_t trim_after_records = 64;
+    std::uint32_t idle_records_ = 0;
 };
 
 /** Stages the storage-buffer writes on `batch`'s device into it (`SdlStagedWrites`). */

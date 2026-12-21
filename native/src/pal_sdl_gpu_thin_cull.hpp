@@ -16,7 +16,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -43,24 +42,11 @@ static_assert(offsetof(ThinCullParams, local_sphere) == 160);
 static_assert(offsetof(ThinCullParams, count) == 176);
 static_assert(offsetof(ThinCullParams, bounds_pad) == 180);
 
-struct SdlThinCullKey {
-    std::uint32_t pass_handle = invalid_handle;
-    std::uint32_t pass_layer = 0;
-    std::uint32_t mesh_handle = invalid_handle;
-    bool operator==(const SdlThinCullKey&) const noexcept = default;
-};
-
-struct SdlThinCullKeyHash {
-    std::size_t operator()(const SdlThinCullKey& key) const noexcept {
-        std::size_t h = std::hash<std::uint32_t>{}(key.pass_handle);
-        h ^= std::hash<std::uint32_t>{}(key.pass_layer) +
-             static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (h << 6u) + (h >> 2u);
-        h ^= std::hash<std::uint32_t>{}(key.mesh_handle) +
-             static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (h << 6u) + (h >> 2u);
-        return h;
-    }
-};
-
+/**
+ * One mesh's cull outputs, shared by every pass that culls it. A pass's cull and the draws
+ * reading it are recorded back to back, so a later pass rewrites the same buffers in place:
+ * the command stream orders the write after the earlier pass's reads.
+ */
 struct SdlThinCullEntry {
     OwnedSdlBuffer visible_matrices{};
     OwnedSdlBuffer visible_colors{};
@@ -69,7 +55,7 @@ struct SdlThinCullEntry {
 };
 
 struct SdlThinCullJob {
-    SdlThinCullKey key{};
+    std::uint32_t mesh_handle = invalid_handle;
     std::uint32_t first_item = (std::numeric_limits<std::uint32_t>::max)();
     SDL_GPUBuffer* src_matrices = nullptr;
     SDL_GPUBuffer* src_colors = nullptr;
@@ -118,7 +104,8 @@ struct GpuThinCullState {
     std::shared_ptr<SdlComputePipeline> pipeline_color{};
     SdlThinCullPipelineLayout layout_no_color{};
     SdlThinCullPipelineLayout layout_color{};
-    std::unordered_map<SdlThinCullKey, SdlThinCullEntry, SdlThinCullKeyHash> entries{};
+    /** Keyed by mesh handle. */
+    std::unordered_map<std::uint32_t, SdlThinCullEntry> entries{};
     std::vector<SDL_GPUBuffer*> scratch_ro{};
     std::vector<SDL_GPUStorageBufferReadWriteBinding> scratch_rw{};
     std::vector<SdlThinCullJob> scratch_jobs{};
@@ -353,8 +340,8 @@ inline const SdlComputePipeline& thin_cull_pipeline(GpuThinCullState& cull_state
 template <class BindBuffers>
 inline SdlThinCullPassOverrides
 run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
-                           const Scene& draw_context, Engine& engine, std::uint32_t pass_handle,
-                           std::uint32_t pass_layer, const std::array<float, 16>& view_projection,
+                           const Scene& draw_context, Engine& engine,
+                           const std::array<float, 16>& view_projection,
                            const ShaderPassMatrices& pass_matrices,
                            const upstream::RenderDrawList& opaque_list,
                            std::vector<GpuMesh>& draw_meshes, BindBuffers bind_thin_buffers,
@@ -398,6 +385,21 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
     auto& job_items = cull_state.scratch_job_items;
     jobs.clear();
     job_items.clear();
+
+    // Sizes a mesh's shared outputs; a buffer it replaces leaves this frame's reusable culls.
+    const auto ensure_entry = [&](SdlThinCullEntry& entry, std::uint32_t capacity, bool has_color) {
+        const SDL_GPUBuffer* const matrices = entry.visible_matrices.get();
+        const SDL_GPUBuffer* const colors = entry.visible_colors.get();
+        detail::ensure_thin_cull_entry_buffers(state.device, entry, capacity, has_color);
+        const bool matrices_replaced = matrices && matrices != entry.visible_matrices.get();
+        const bool colors_replaced = colors && colors != entry.visible_colors.get();
+        if (!matrices_replaced && !colors_replaced)
+            return;
+        std::erase_if(cull_state.frame_completed, [&](const SdlThinCullCompleted& prev) {
+            return (matrices_replaced && prev.visible_matrices == matrices) ||
+                   (colors_replaced && prev.visible_colors == colors);
+        });
+    };
 
     constexpr std::uint32_t kNoNextItem = (std::numeric_limits<std::uint32_t>::max)();
     const auto add_job_item = [&](SdlThinCullJob& job, std::size_t item_index) {
@@ -443,15 +445,15 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
 #else
         (void)allow_colors;
 #endif
-        const SdlThinCullKey key{pass_handle, pass_layer, draw.item.mesh.value};
-        auto existing = std::find_if(jobs.begin(), jobs.end(),
-                                     [&](const SdlThinCullJob& queued) { return queued.key == key; });
+        const std::uint32_t mesh_handle = draw.item.mesh.value;
+        auto existing = std::find_if(jobs.begin(), jobs.end(), [&](const SdlThinCullJob& queued) {
+            return queued.mesh_handle == mesh_handle;
+        });
         if (existing != jobs.end()) {
             add_job_item(*existing, draw.item_index);
             if (has_color && !existing->has_color) {
-                SdlThinCullEntry& entry = cull_state.entries[key];
-                detail::ensure_thin_cull_entry_buffers(state.device, entry,
-                                                       existing->target_capacity, true);
+                SdlThinCullEntry& entry = cull_state.entries[mesh_handle];
+                ensure_entry(entry, existing->target_capacity, true);
                 existing->src_colors = src_colors;
                 existing->dst_colors = entry.visible_colors.get();
                 existing->color_version = mesh.thin_pool->color_version;
@@ -480,7 +482,7 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         const auto completed = std::find_if(
             cull_state.frame_completed.begin(), cull_state.frame_completed.end(),
             [&](const SdlThinCullCompleted& prev) {
-                if (prev.mesh_handle != draw.item.mesh.value ||
+                if (prev.mesh_handle != mesh_handle ||
                     prev.src_matrices != mesh.instances || prev.index_count != mesh.index_count ||
                     (has_color && (!prev.has_color || prev.src_colors != src_colors))) {
                     return false;
@@ -510,14 +512,17 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
             mesh.thin_pool->capacity > 0.0 ? gpu_u32(gpu_size(mesh.thin_pool->capacity)) : 0u;
         const std::uint32_t target_capacity = (std::max)(instance_count, pool_capacity);
 
-        SdlThinCullEntry& entry = cull_state.entries[key];
-        detail::ensure_thin_cull_entry_buffers(state.device, entry, target_capacity, has_color);
+        SdlThinCullEntry& entry = cull_state.entries[mesh_handle];
+        ensure_entry(entry, target_capacity, has_color);
 
+        // In place, like the dispatch's own writes: cycling would allocate a backing buffer
+        // for every pass that culls the mesh in this command buffer.
         const std::array<std::uint32_t, 5> reset_args{mesh.index_count, 0u, 0u, 0u, 0u};
-        cull_state.uploads.update(entry.indirect_args.get(), reset_args.data(), sizeof(reset_args));
+        cull_state.uploads.update(entry.indirect_args.get(), 0u, reset_args.data(),
+                                  sizeof(reset_args));
 
         SdlThinCullJob job{};
-        job.key = key;
+        job.mesh_handle = mesh_handle;
         add_job_item(job, draw.item_index);
         job.src_matrices = mesh.instances;
         job.src_colors = src_colors;
@@ -560,14 +565,14 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         cull_state.scratch_ro.assign(layout.ro_count, nullptr);
         cull_state.scratch_rw.assign(layout.rw_count, {});
         cull_state.scratch_ro[layout.src_matrices_slot] = job.src_matrices;
-        // Overwritten output streams (`dst_matrices`, `dst_colors`) can cycle safely if
-        // referenced earlier in this command buffer; `dst_args` must not cycle because it
-        // preserves the reset indirect command uploaded in the batched copy pass above.
-        cull_state.scratch_rw[layout.dst_matrices_slot] = {job.dst_matrices, true, 0, 0, 0};
+        // No output cycles: `dst_args` keeps the reset indirect command uploaded in the batched
+        // copy pass above, and the streams are rewritten in place after the reads of the
+        // earlier passes sharing them (`SdlThinCullEntry`).
+        cull_state.scratch_rw[layout.dst_matrices_slot] = {job.dst_matrices, false, 0, 0, 0};
         cull_state.scratch_rw[layout.dst_args_slot] = {job.dst_args, false, 0, 0, 0};
         if (job.has_color) {
             cull_state.scratch_ro[layout.src_colors_slot] = job.src_colors;
-            cull_state.scratch_rw[layout.dst_colors_slot] = {job.dst_colors, true, 0, 0, 0};
+            cull_state.scratch_rw[layout.dst_colors_slot] = {job.dst_colors, false, 0, 0, 0};
         }
 
         SdlGpuWriteDevice{}.write_compute_uniform(
@@ -594,7 +599,7 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
                    (job.dst_colors != nullptr && prev.visible_colors == job.dst_colors);
         });
         cull_state.frame_completed.push_back(SdlThinCullCompleted{
-            job.key.mesh_handle,
+            job.mesh_handle,
             job.src_matrices,
             job.src_colors,
             job.index_count,

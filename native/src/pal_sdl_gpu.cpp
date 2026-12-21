@@ -5441,9 +5441,8 @@ public:
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                                 const SdlThinCullPassOverrides shadow_thin_cull =
                                     run_sdl_thin_instance_cull(
-                                        state, command, graph_scene, engine, handle.value,
-                                        task.render.depth_layer, caster_view_projection,
-                                        caster_pass_matrices,
+                                        state, command, graph_scene, engine,
+                                        caster_view_projection, caster_pass_matrices,
                                         handle_at(task_draw_lists, handle).opaque, graph_meshes,
                                         bind_thin_buffers, /*allow_colors=*/false);
 #endif
@@ -5609,8 +5608,7 @@ public:
                                 const SdlThinCullPassOverrides depth_thin_cull =
                                     task_camera
                                         ? run_sdl_thin_instance_cull(
-                                              state, command, graph_scene, engine, handle.value,
-                                              task.render.depth_layer, task_matrix,
+                                              state, command, graph_scene, engine, task_matrix,
                                               task_pass_matrices,
                                               handle_at(task_draw_lists, handle).opaque,
                                               graph_meshes, bind_thin_buffers,
@@ -5886,9 +5884,9 @@ public:
                             const SdlThinCullPassOverrides color_thin_cull =
                                 task_camera
                                     ? run_sdl_thin_instance_cull(
-                                          state, command, graph_scene, engine, handle.value,
-                                          task.render.depth_layer, task_matrix, task_pass_matrices,
-                                          pass_draw_lists.opaque, graph_meshes, bind_thin_buffers)
+                                          state, command, graph_scene, engine, task_matrix,
+                                          task_pass_matrices, pass_draw_lists.opaque, graph_meshes,
+                                          bind_thin_buffers)
                                     : SdlThinCullPassOverrides{};
 #endif
                             auto color_timing = sdl_timed_pass(command, timing_sequence.pass());
@@ -6137,8 +6135,8 @@ public:
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                             const SdlThinCullPassOverrides geometry_thin_cull =
                                 run_sdl_thin_instance_cull(
-                                    state, command, graph_scene, engine, handle.value, 0u,
-                                    geometry_matrix, geometry_pass_matrices,
+                                    state, command, graph_scene, engine, geometry_matrix,
+                                    geometry_pass_matrices,
                                     handle_at(task_draw_lists, handle).opaque, graph_meshes,
                                     bind_thin_buffers);
 #endif
@@ -7082,9 +7080,8 @@ public:
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
             const SdlThinCullPassOverrides main_thin_cull =
                 camera ? run_sdl_thin_instance_cull(
-                             state, command, scene, engine, invalid_handle, 0u, matrix,
-                             frame_pass_matrices, render_plan.draw_lists.opaque, state.meshes,
-                             bind_thin_buffers)
+                             state, command, scene, engine, matrix, frame_pass_matrices,
+                             render_plan.draw_lists.opaque, state.meshes, bind_thin_buffers)
                        : SdlThinCullPassOverrides{};
 #endif
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color_info, 1, &depth_info)};
