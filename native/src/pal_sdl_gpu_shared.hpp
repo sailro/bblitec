@@ -1041,6 +1041,35 @@ inline void upload_2d_texture_into(SDL_GPUDevice* device, SDL_GPUTexture* textur
 }
 
 /**
+ * What the storage-buffer creates and writes of one profiled interval cost, as
+ * `[cpu][frame0-thin-sync]` reports them under `BBLITE_CPU_PROFILE=1`.
+ */
+struct SdlStorageWriteProfile {
+    /** Intervals billed. */
+    std::uint32_t calls = 0;
+    /** `SDL_CreateGPUBuffer` calls and their time. */
+    std::uint32_t create_count = 0;
+    double create_ms = 0.0;
+    /** Staging of the created buffers' first contents. */
+    double fill_ms = 0.0;
+    /** `queue.writeBuffer` calls, their source bytes and their staging time. */
+    std::uint32_t write_count = 0;
+    std::uint64_t write_bytes = 0;
+    double write_ms = 0.0;
+    /** Bytes added to the frame's upload, and the writes that added none (folded). */
+    std::uint64_t staged_bytes = 0;
+    std::uint32_t folded_count = 0;
+    /** Bytes of zero fill actually written. */
+    std::uint64_t zeroed_bytes = 0;
+};
+
+/** The profile this thread's storage-buffer transport bills; null outside a profiled interval. */
+inline SdlStorageWriteProfile*& active_sdl_storage_write_profile() noexcept {
+    static thread_local SdlStorageWriteProfile* profile = nullptr;
+    return profile;
+}
+
+/**
  * Collect small buffer creates and rewrites into one SDL_GPU copy pass.
  *
  * Dynamic scenes can add or animate hundreds of independent meshes in one
@@ -1078,7 +1107,7 @@ public:
 
     /**
      * Create a buffer and reserve staging storage for the caller to fill directly.
-     * `out_staging` is invalidated by any subsequent staging call on this batch.
+     * `out_staging` is valid until the batch is recorded.
      */
     SDL_GPUBuffer* upload_uninitialized(SDL_GPUBufferUsageFlags usage, std::size_t size,
                                         void*& out_staging) {
@@ -1098,7 +1127,7 @@ public:
 
     /**
      * Reserve whole-buffer cycled staging storage for the caller to fill directly.
-     * The returned pointer is invalidated by any subsequent staging call on this batch.
+     * The returned pointer is valid until the batch is recorded.
      */
     void* update_uninitialized(SDL_GPUBuffer* buffer, std::size_t size) {
         return stage_uninitialized(buffer, 0u, size, true);
@@ -1119,6 +1148,24 @@ public:
     }
 
     /**
+     * A new buffer's first contents: `initial`, then zeros to `size`, as WebGPU clears a new
+     * buffer. The zeros are owed until the next staging: a write folded into this upload, as
+     * `queue.writeBuffer` right after `createBuffer` is, zeroes only the bytes it leaves.
+     */
+    void fill_new_buffer(SDL_GPUBuffer* buffer, std::size_t size,
+                         std::span<const std::uint8_t> initial) {
+        if (!buffer || initial.size() > size)
+            throw std::runtime_error("SDL buffer fill has no resource or exceeds its size.");
+        gpu_u32(size);
+        if (size == 0)
+            return;
+        std::uint8_t* const destination = stage_upload(buffer, 0u, size, false);
+        if (!initial.empty())
+            std::memcpy(destination, initial.data(), initial.size());
+        owed_zero_ = {initial.size(), size};
+    }
+
+    /**
      * Tightly packed RGBA8 rows into a texture's base level, uploaded in the
      * same copy pass as the batch's buffers (`queue.writeTexture`).
      */
@@ -1127,10 +1174,9 @@ public:
                                std::span<const std::uint8_t> texels) {
         if (!texture || texels.size() != static_cast<std::size_t>(width) * height * 4u)
             throw std::runtime_error("SDL texture write has no resource or matching texels.");
-        // The placement alignment a texture copy source keeps on every driver.
-        const std::size_t offset = reserve(texels.size(), 512);
-        std::memcpy(bytes_.get() + offset, texels.data(), texels.size());
-        texture_uploads_.push_back({texture, offset, x, y, width, height, false});
+        const Staged staged = reserve(texels.size(), texture_alignment);
+        std::memcpy(staged.bytes, texels.data(), texels.size());
+        texture_uploads_.push_back({texture, staged.offset, x, y, width, height, false});
     }
 
     /**
@@ -1143,14 +1189,17 @@ public:
             throw std::runtime_error("SDL texture write has no resource or source bytes.");
         if (byte_size == 0 || width == 0 || height == 0)
             return;
-        const std::size_t offset = reserve(byte_size, 512);
-        std::memcpy(bytes_.get() + offset, data, byte_size);
-        texture_uploads_.push_back({texture, offset, 0, 0, width, height, cycle});
+        const Staged staged = reserve(byte_size, texture_alignment);
+        std::memcpy(staged.bytes, data, byte_size);
+        texture_uploads_.push_back({texture, staged.offset, 0, 0, width, height, cycle});
     }
 
     // The queue's `submit(commandBuffers)` stays visible beside the batch's own.
     using SdlGpuWriteDevice::submit;
     std::size_t pending_bytes() const noexcept { return bytes_size_; }
+    /** Writes folded into an upload already staged, and zero-fill bytes written, since creation. */
+    std::uint64_t folded_writes() const noexcept { return folded_writes_; }
+    std::uint64_t zeroed_bytes() const noexcept { return zeroed_bytes_; }
     void submit() {
         if (uploads_.empty() && texture_uploads_.empty())
             return;
@@ -1169,14 +1218,19 @@ public:
     void record(SDL_GPUCommandBuffer* command) {
         if (uploads_.empty() && texture_uploads_.empty())
             return;
+        settle_zero_fill();
         ensure_transfer(bytes_size_);
         // Cycling hands back a fresh backing store when the previous
         // submit still reads the kept transfer buffer, which is what
         // makes reuse across submits safe.
-        void* mapped = SDL_MapGPUTransferBuffer(device, transfer_, true);
+        auto* const mapped =
+            static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(device, transfer_, true));
         if (!mapped)
             gpu_error("SDL_MapGPUTransferBuffer buffer batch");
-        std::memcpy(mapped, bytes_.get(), bytes_size_);
+        for (const StagingChunk& chunk : chunks_) {
+            if (chunk.used > 0)
+                std::memcpy(mapped + chunk.transfer_offset, chunk.bytes.get(), chunk.used);
+        }
         SDL_UnmapGPUTransferBuffer(device, transfer_);
 
         SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
@@ -1205,11 +1259,15 @@ public:
         // Empty once recorded: submitting first submits the staged writes, which may be these.
         uploads_.clear();
         texture_uploads_.clear();
-        trim_idle_capacity(std::exchange(bytes_size_, std::size_t{0}));
+        const std::size_t used = std::exchange(bytes_size_, std::size_t{0});
+        recycle_staging();
+        trim_idle_capacity(used);
     }
 
     /** Drops the staged writes to a buffer being released: nothing can read them. */
     void discard(const SDL_GPUBuffer* buffer) noexcept {
+        if (!uploads_.empty() && uploads_.back().buffer == buffer)
+            owed_zero_ = {};
         std::erase_if(uploads_,
                       [buffer](const StagedUpload& upload) { return upload.buffer == buffer; });
     }
@@ -1236,7 +1294,7 @@ private:
         if (++idle_records_ < trim_after_records)
             return;
         idle_records_ = 0;
-        bytes_.reset();
+        chunks_.clear();
         bytes_capacity_ = 0;
         // SDL defers the release past the copy pass just recorded from it.
         SDL_ReleaseGPUTransferBuffer(device, std::exchange(transfer_, nullptr));
@@ -1292,10 +1350,7 @@ private:
                                 {static_cast<const std::uint8_t*>(data), size});
     }
 
-    /**
-     * Reserve staging storage for a buffer upload. The returned pointer is
-     * invalidated by any subsequent staging call on this batch.
-     */
+    /** Reserve staging storage for a buffer upload, valid until the batch is recorded. */
     void* stage_uninitialized(SDL_GPUBuffer* buffer, std::size_t destination_offset,
                               std::size_t size, bool cycle) {
         if (!buffer)
@@ -1314,19 +1369,29 @@ private:
             if (latest.buffer == buffer && (latest.cycle || !cycle) &&
                 destination_offset >= latest.destination_offset) {
                 const std::size_t skipped = destination_offset - latest.destination_offset;
-                if (skipped <= latest.size && size <= latest.size - skipped)
-                    return bytes_.get() + latest.offset + skipped;
+                if (skipped <= latest.size && size <= latest.size - skipped) {
+                    ++folded_writes_;
+                    settle_zero_fill(skipped, skipped + size);
+                    return latest.bytes + skipped;
+                }
             }
         }
-        const std::size_t offset = reserve(size, 4);
+        return stage_upload(buffer, destination_offset, size, cycle);
+    }
+
+    /** A new staged upload of `size` bytes, which the caller fills. */
+    std::uint8_t* stage_upload(SDL_GPUBuffer* buffer, std::size_t destination_offset,
+                               std::size_t size, bool cycle) {
+        const Staged staged = reserve(size, 4);
         uploads_.push_back(StagedUpload{
             .buffer = buffer,
-            .offset = offset,
+            .bytes = staged.bytes,
+            .offset = staged.offset,
             .destination_offset = destination_offset,
             .size = size,
             .cycle = cycle,
         });
-        return bytes_.get() + offset;
+        return staged.bytes;
     }
 
     void stage(SDL_GPUBuffer* buffer, std::size_t destination_offset, const void* data,
@@ -1335,26 +1400,79 @@ private:
             std::memcpy(dst, data, size);
     }
 
-    /** Room for `size` staged bytes at an `alignment` offset, which it returns. */
-    std::size_t reserve(std::size_t size, std::size_t alignment) {
-        const std::size_t offset = (bytes_size_ + alignment - 1) & ~(alignment - 1);
-        const std::size_t required = gpu_u32(offset + size);
-        if (required > bytes_capacity_) {
-            // Grow like a vector, but without the value-initialization
-            // `resize` performs: a streaming frame stages several megabytes
-            // of vertices that the memcpy below overwrites in full, and the
-            // memset the standard container would run first was a third
-            // pass over every byte for nothing.
-            const std::size_t capacity = std::max(required, bytes_capacity_ * 2);
-            auto grown = std::make_unique_for_overwrite<std::uint8_t[]>(capacity);
-            if (bytes_size_ > 0) {
-                std::memcpy(grown.get(), bytes_.get(), bytes_size_);
+    /**
+     * Writes the zeros the latest upload still owes (`fill_new_buffer`), but for the range
+     * `[written_begin, written_end)` of it that the caller overwrites.
+     */
+    void settle_zero_fill(std::size_t written_begin = 0, std::size_t written_end = 0) {
+        if (owed_zero_.begin >= owed_zero_.end)
+            return;
+        const OwedZeroFill owed = std::exchange(owed_zero_, {});
+        std::uint8_t* const bytes = uploads_.back().bytes;
+        const auto zero = [&](std::size_t begin, std::size_t end) {
+            if (end > begin) {
+                std::memset(bytes + begin, 0, end - begin);
+                zeroed_bytes_ += end - begin;
             }
-            bytes_ = std::move(grown);
-            bytes_capacity_ = capacity;
+        };
+        zero(owed.begin, std::clamp(written_begin, owed.begin, owed.end));
+        zero(std::clamp(written_end, owed.begin, owed.end), owed.end);
+    }
+
+    /** Staged bytes and their offset in the transfer buffer. */
+    struct Staged {
+        std::size_t offset = 0;
+        std::uint8_t* bytes = nullptr;
+    };
+
+    /** Room for `size` staged bytes at an `alignment` offset of the transfer buffer. */
+    Staged reserve(std::size_t size, std::size_t alignment) {
+        // Any staging but a fold ends the latest upload's claim on its owed zeros.
+        settle_zero_fill();
+        if (!chunks_.empty()) {
+            StagingChunk& tail = chunks_.back();
+            const std::size_t start = (tail.used + alignment - 1) & ~(alignment - 1);
+            if (start <= tail.capacity && size <= tail.capacity - start) {
+                const std::size_t offset = tail.transfer_offset + start;
+                bytes_size_ = gpu_u32(offset + size);
+                tail.used = start + size;
+                return {offset, tail.bytes.get() + start};
+            }
         }
+        // Staging the tail cannot hold opens a block as large as everything staged so far, so
+        // the capacity doubles like a vector's while the bytes already staged stay where they
+        // are: a first frame staging a scene's whole instance data would otherwise copy them
+        // again at every growth. Blocks are allocated without the value-initialization a
+        // container would run: every staged byte is overwritten in full.
+        const std::size_t offset =
+            (bytes_size_ + texture_alignment - 1) & ~(texture_alignment - 1);
+        const std::size_t required = gpu_u32(offset + size);
+        add_chunk(std::max({size, bytes_capacity_, minimum_chunk}), offset);
+        chunks_.back().used = size;
         bytes_size_ = required;
-        return offset;
+        return {offset, chunks_.back().bytes.get()};
+    }
+
+    void add_chunk(std::size_t capacity, std::size_t transfer_offset) {
+        chunks_.push_back(StagingChunk{
+            .bytes = std::make_unique_for_overwrite<std::uint8_t[]>(capacity),
+            .capacity = capacity,
+            .used = 0,
+            .transfer_offset = transfer_offset,
+        });
+        bytes_capacity_ += capacity;
+    }
+
+    /** Empties the staging for the next record, as one block when a burst left several. */
+    void recycle_staging() {
+        if (chunks_.size() == 1) {
+            chunks_.front().used = 0;
+            chunks_.front().transfer_offset = 0;
+        } else if (!chunks_.empty()) {
+            const std::size_t capacity = std::exchange(bytes_capacity_, std::size_t{0});
+            chunks_.clear();
+            add_chunk(capacity, 0);
+        }
     }
 
     struct StagedTextureUpload {
@@ -1369,6 +1487,8 @@ private:
 
     struct StagedUpload {
         SDL_GPUBuffer* buffer = nullptr;
+        // Where the upload's bytes are staged, and their offset in the transfer buffer.
+        std::uint8_t* bytes = nullptr;
         std::size_t offset = 0;
         std::size_t destination_offset = 0;
         std::size_t size = 0;
@@ -1381,11 +1501,31 @@ private:
     std::size_t transfer_capacity_ = 0;
     std::vector<StagedUpload> uploads_;
     std::vector<StagedTextureUpload> texture_uploads_;
-    // The staged bytes of one submit; grown without initialization (see
-    // `stage`) and reused across submits like the transfer buffer.
-    std::unique_ptr<std::uint8_t[]> bytes_;
+    /** One block of staged bytes. Blocks never move, so staged bytes keep their address. */
+    struct StagingChunk {
+        std::unique_ptr<std::uint8_t[]> bytes;
+        std::size_t capacity = 0;
+        // The bytes staged in the block, and its first byte's offset in the transfer buffer.
+        std::size_t used = 0;
+        std::size_t transfer_offset = 0;
+    };
+    /** A range of the latest upload's bytes that reads zero but is not written yet. */
+    struct OwedZeroFill {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+    };
+    // The placement alignment a texture copy source keeps on every driver; a block starts on
+    // it, so an offset aligned within a block is aligned in the transfer buffer.
+    static constexpr std::size_t texture_alignment = 512;
+    static constexpr std::size_t minimum_chunk = 65536;
+    // The staged bytes of one submit (`reserve`), reused across submits like the transfer
+    // buffer: the transfer bytes they span, and the blocks' capacity.
+    std::vector<StagingChunk> chunks_;
     std::size_t bytes_size_ = 0;
     std::size_t bytes_capacity_ = 0;
+    OwedZeroFill owed_zero_;
+    std::uint64_t folded_writes_ = 0;
+    std::uint64_t zeroed_bytes_ = 0;
     // Capacity at or below the floor is kept however little of it a record uses.
     static constexpr std::size_t trim_floor = std::size_t{1} << 20u;
     static constexpr std::uint32_t trim_after_records = 64;

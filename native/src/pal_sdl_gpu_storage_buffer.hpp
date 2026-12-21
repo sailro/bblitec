@@ -2,7 +2,6 @@
 
 #include "pal_sdl_gpu_shared.hpp"
 #include <bblite/pal_storage_buffer.hpp>
-#include <cstring>
 #include <limits>
 
 namespace bbl::pal {
@@ -20,6 +19,32 @@ struct SdlUniformBuffer final : StorageBufferAllocation {
         std::copy(source.begin(), source.end(),
                   bytes.begin() + static_cast<std::ptrdiff_t>(offset));
     }
+};
+
+/** Bills one staging into `uploads` to the thread's active storage write profile, if any. */
+class SdlProfiledStaging {
+public:
+    explicit SdlProfiledStaging(const GpuBufferUploadBatch& uploads) noexcept : uploads_(uploads) {
+        if (profile_)
+            start_ms_ = monotonic_milliseconds();
+    }
+    [[nodiscard]] SdlStorageWriteProfile* profile() const noexcept { return profile_; }
+    /** Bills the staging's bytes to the profile, which is not null, and returns its time. */
+    [[nodiscard]] double finish() const noexcept {
+        profile_->staged_bytes += uploads_.pending_bytes() - pending_bytes_;
+        profile_->folded_count +=
+            static_cast<std::uint32_t>(uploads_.folded_writes() - folded_writes_);
+        profile_->zeroed_bytes += uploads_.zeroed_bytes() - zeroed_bytes_;
+        return monotonic_milliseconds() - start_ms_;
+    }
+
+private:
+    SdlStorageWriteProfile* const profile_ = active_sdl_storage_write_profile();
+    const GpuBufferUploadBatch& uploads_;
+    const std::size_t pending_bytes_ = uploads_.pending_bytes();
+    const std::uint64_t folded_writes_ = uploads_.folded_writes();
+    const std::uint64_t zeroed_bytes_ = uploads_.zeroed_bytes();
+    double start_ms_ = 0.0;
 };
 
 struct SdlStorageBuffer final : StorageBufferAllocation {
@@ -40,10 +65,17 @@ struct SdlStorageBuffer final : StorageBufferAllocation {
     void write_buffer_bytes(std::size_t offset, std::span<const std::uint8_t> bytes) override {
         if (!buffer)
             throw std::runtime_error("GPU buffer has been destroyed.");
-        if (auto* staged = SdlStagedWrites::batch_for(device); staged && !bytes.empty())
+        if (auto* staged = SdlStagedWrites::batch_for(device); staged && !bytes.empty()) {
+            const SdlProfiledStaging profiled{*staged};
             staged->update(buffer, offset, bytes.data(), bytes.size());
-        else
+            if (SdlStorageWriteProfile* const profile = profiled.profile()) {
+                ++profile->write_count;
+                profile->write_bytes += bytes.size();
+                profile->write_ms += profiled.finish();
+            }
+        } else {
             write_sdl_gpu_buffer(device, buffer, offset, bytes);
+        }
     }
 };
 
@@ -82,27 +114,29 @@ create_sdl_gpu_storage_buffer(SDL_GPUDevice* device, const StorageBufferDescript
     SDL_GPUBufferCreateInfo descriptor{};
     descriptor.usage = usage;
     descriptor.size = static_cast<Uint32>(options.byte_length);
+    SdlStorageWriteProfile* const profile = active_sdl_storage_write_profile();
+    const double create_start_ms = profile ? monotonic_milliseconds() : 0.0;
     allocation->buffer = SDL_CreateGPUBuffer(device, &descriptor);
+    if (profile) {
+        ++profile->create_count;
+        profile->create_ms += monotonic_milliseconds() - create_start_ms;
+    }
     if (!allocation->buffer)
         gpu_error("SDL_CreateGPUBuffer storage");
     if (!options.label.empty())
         SDL_SetGPUBufferName(device, allocation->buffer, options.label.c_str());
     if (options.byte_length != 0) {
-        // The one upload is filled in the batch's own staging: the initial bytes are copied
-        // once and only the bytes beyond them are cleared.
-        const auto stage = [&](GpuBufferUploadBatch& uploads) {
-            auto* destination = static_cast<std::uint8_t*>(
-                uploads.update_uninitialized(allocation->buffer, 0u, options.byte_length));
-            if (!initial_bytes.empty())
-                std::memcpy(destination, initial_bytes.data(), initial_bytes.size());
-            std::memset(destination + initial_bytes.size(), 0,
-                        options.byte_length - initial_bytes.size());
-        };
+        // The one upload is filled in the batch's own staging (`fill_new_buffer`): the initial
+        // bytes are copied once, and the bytes beyond them are cleared unless the write that
+        // follows the creation replaces them.
         if (auto* staged = SdlStagedWrites::batch_for(device)) {
-            stage(*staged);
+            const SdlProfiledStaging profiled{*staged};
+            staged->fill_new_buffer(allocation->buffer, options.byte_length, initial_bytes);
+            if (profile)
+                profile->fill_ms += profiled.finish();
         } else {
             GpuBufferUploadBatch uploads(device);
-            stage(uploads);
+            uploads.fill_new_buffer(allocation->buffer, options.byte_length, initial_bytes);
             uploads.submit();
         }
     }

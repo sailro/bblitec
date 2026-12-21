@@ -1281,6 +1281,8 @@ public:
         return ms_[static_cast<std::size_t>(slot)];
     }
 
+    [[nodiscard]] bool running() const noexcept { return running_; }
+
 private:
     Slot enter(Slot next) noexcept {
         const double now = monotonic_milliseconds();
@@ -1300,8 +1302,60 @@ private:
  * material binding synchronization, thin-instance culling and shader-material draw binding.
  */
 enum class Frame0EncodeDetail : std::uint8_t { none, thin_sync, thin_cull, mat_bind, count };
-using Frame0EncodeDetails =
-    SdlExclusiveStopwatch<Frame0EncodeDetail, static_cast<std::size_t>(Frame0EncodeDetail::count)>;
+
+/**
+ * The stopwatch over those parts. While `thin_sync` is the open part, the thread's
+ * storage-buffer creates and writes are billed to `thin_sync_writes()`, which
+ * `[cpu][frame0-thin-sync]` reports.
+ */
+class Frame0EncodeDetails {
+    using Stopwatch = SdlExclusiveStopwatch<Frame0EncodeDetail,
+                                            static_cast<std::size_t>(Frame0EncodeDetail::count)>;
+
+public:
+    class Scope {
+    public:
+        Scope(Frame0EncodeDetails& owner, Frame0EncodeDetail detail) noexcept
+            : time_(owner.time_.scope(detail)), billed_(owner.time_.running()) {
+            if (!billed_)
+                return;
+            const bool thin_sync = detail == Frame0EncodeDetail::thin_sync;
+            if (thin_sync)
+                ++owner.thin_sync_writes_.calls;
+            previous_ = std::exchange(active_sdl_storage_write_profile(),
+                                      thin_sync ? &owner.thin_sync_writes_ : nullptr);
+        }
+        ~Scope() {
+            if (billed_)
+                active_sdl_storage_write_profile() = previous_;
+        }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+
+    private:
+        Stopwatch::Scope time_;
+        bool billed_;
+        SdlStorageWriteProfile* previous_ = nullptr;
+    };
+
+    /** Bills the time until the scope closes to `detail`. */
+    [[nodiscard]] Scope scope(Frame0EncodeDetail detail) noexcept { return Scope{*this, detail}; }
+
+    void begin(double now) noexcept {
+        time_.begin(now);
+        thin_sync_writes_ = {};
+    }
+    bool finish(double now) noexcept { return time_.finish(now); }
+
+    [[nodiscard]] double ms(Frame0EncodeDetail detail) const noexcept { return time_.ms(detail); }
+    [[nodiscard]] const SdlStorageWriteProfile& thin_sync_writes() const noexcept {
+        return thin_sync_writes_;
+    }
+
+private:
+    Stopwatch time_;
+    SdlStorageWriteProfile thin_sync_writes_;
+};
 
 /** How one frame's shader draws that have a `.nodiscard.frag` variant were encoded. */
 struct NoDiscardDrawCounters {

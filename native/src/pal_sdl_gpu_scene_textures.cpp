@@ -32,17 +32,59 @@ SDL_GPUTextureFormat compressed_texture_format(std::string_view name) {
                              "'.");
 }
 
-SDL_GPUTexture* upload_compressed_texture(SDL_GPUDevice* device,
-                                          const CompressedTexture& compressed) {
+namespace {
+
+/** A single-sample 2D texture's creation, the shape every material image takes. */
+SDL_GPUTextureCreateInfo material_texture_info(SDL_GPUTextureFormat format,
+                                               SDL_GPUTextureUsageFlags usage, Uint32 width,
+                                               Uint32 height, Uint32 levels) {
     SDL_GPUTextureCreateInfo texture_info{};
     texture_info.type = SDL_GPU_TEXTURETYPE_2D;
-    texture_info.format = compressed_texture_format(compressed.format);
-    texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    texture_info.width = compressed.width;
-    texture_info.height = compressed.height;
+    texture_info.format = format;
+    texture_info.usage = usage;
+    texture_info.width = width;
+    texture_info.height = height;
     texture_info.layer_count_or_depth = 1;
-    texture_info.num_levels = static_cast<Uint32>(compressed.mips.size());
+    texture_info.num_levels = levels;
     texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    return texture_info;
+}
+
+SDL_GPUTextureCreateInfo float_texture_info(std::uint32_t width, std::uint32_t height) {
+    return material_texture_info(SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT,
+                                 SDL_GPU_TEXTUREUSAGE_SAMPLER, width, height, 1);
+}
+
+SDL_GPUTextureCreateInfo compressed_texture_info(const CompressedTexture& compressed) {
+    return material_texture_info(compressed_texture_format(compressed.format),
+                                 SDL_GPU_TEXTUREUSAGE_SAMPLER, compressed.width,
+                                 compressed.height, static_cast<Uint32>(compressed.mips.size()));
+}
+
+/** A decoded RGBA image's texture: a full mip chain, rendered into by its generation. */
+SDL_GPUTextureCreateInfo decoded_image_texture_info(const DecodedImage& image, bool srgb) {
+    const auto width = static_cast<std::uint32_t>(image.width);
+    const auto height = static_cast<std::uint32_t>(image.height);
+    return material_texture_info(
+        srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, width, height,
+        full_mip_chain(width, height));
+}
+
+/** The packaged compressed variant `device` samples; it queries the device, so never a worker. */
+const CompressedTexture& supported_compressed_texture(SDL_GPUDevice* device,
+                                                      const TextureData& texture_data) {
+    return select_compressed_texture(texture_data, [&](std::string_view format) {
+        return SDL_GPUTextureSupportsFormat(device, compressed_texture_format(format),
+                                            SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    });
+}
+
+} // namespace
+
+SDL_GPUTexture* upload_compressed_texture(SDL_GPUDevice* device,
+                                          const CompressedTexture& compressed) {
+    const SDL_GPUTextureCreateInfo texture_info = compressed_texture_info(compressed);
     OwnedSdlTexture texture_owner{SDL_CreateGPUTexture(device, &texture_info), {device}};
     auto* texture = texture_owner.get();
     if (!texture)
@@ -75,15 +117,7 @@ SDL_GPUTexture* upload_compressed_texture(SDL_GPUDevice* device,
 
 SDL_GPUTexture* create_float_texture(SDL_GPUDevice* device, std::uint32_t width,
                                      std::uint32_t height, const char* label) {
-    SDL_GPUTextureCreateInfo texture_info{};
-    texture_info.type = SDL_GPU_TEXTURETYPE_2D;
-    texture_info.format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
-    texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    texture_info.width = width;
-    texture_info.height = height;
-    texture_info.layer_count_or_depth = 1;
-    texture_info.num_levels = 1;
-    texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    const SDL_GPUTextureCreateInfo texture_info = float_texture_info(width, height);
     SDL_GPUTexture* texture = SDL_CreateGPUTexture(device, &texture_info);
     if (!texture)
         gpu_error(label);
@@ -108,12 +142,7 @@ SDL_GPUTexture* upload_texture(SDL_GPUDevice* device, const TextureData& texture
     // encoding flag has nothing to select: the container states which of
     // the two views its blocks decode through.
     if (!texture_data.compressed.mips.empty()) {
-        const auto& compressed =
-            select_compressed_texture(texture_data, [&](std::string_view format) {
-                return SDL_GPUTextureSupportsFormat(device, compressed_texture_format(format),
-                                                    SDL_GPU_TEXTURETYPE_2D,
-                                                    SDL_GPU_TEXTUREUSAGE_SAMPLER);
-            });
+        const auto& compressed = supported_compressed_texture(device, texture_data);
         if (size)
             *size = {compressed.width, compressed.height};
         return upload_compressed_texture(device, compressed);
@@ -121,17 +150,7 @@ SDL_GPUTexture* upload_texture(SDL_GPUDevice* device, const TextureData& texture
     const DecodedImage image = decode_uploadable_image(texture_data, fallback);
     if (size)
         *size = {static_cast<std::uint32_t>(image.width), static_cast<std::uint32_t>(image.height)};
-    SDL_GPUTextureCreateInfo texture_info{};
-    texture_info.type = SDL_GPU_TEXTURETYPE_2D;
-    texture_info.format =
-        srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-    texture_info.width = image.width;
-    texture_info.height = image.height;
-    texture_info.layer_count_or_depth = 1;
-    texture_info.num_levels = full_mip_chain(static_cast<std::uint32_t>(image.width),
-                                             static_cast<std::uint32_t>(image.height));
-    texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    const SDL_GPUTextureCreateInfo texture_info = decoded_image_texture_info(image, srgb);
     OwnedSdlTexture texture_owner{SDL_CreateGPUTexture(device, &texture_info), {device}};
     auto* texture = texture_owner.get();
     if (!texture)
@@ -357,86 +376,152 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
 #endif
     };
 
-    for (std::size_t source_index = 0; source_index < sources.size(); ++source_index) {
-        const PreparedSceneTextureSource& source = sources[source_index];
+    // One source's texture, resolved on the calling thread before it is created.
+    struct TexturePlan {
+        SDL_GPUTextureCreateInfo info{};
+        const char* create_operation = "SDL_CreateGPUTexture";
+        // The block-compressed variant the device samples, when the source packages one.
+        const CompressedTexture* compressed = nullptr;
+        // The image decoded here, when the source carries none.
+        std::optional<DecodedImage> local_decoded;
+    };
+    const auto plan_texture = [device](const PreparedSceneTextureSource& source) {
+        TexturePlan plan;
         const TextureData& texture_data = source.data;
         if (const auto& texels = texture_data.float_texels) {
-            OwnedSdlTexture texture{create_float_texture(device, texels->width, texels->height,
-                                                         "SDL_CreateGPUTexture float material"),
-                                    {device}};
-            const std::size_t upload_bytes = texels->rgba.size() * sizeof(float);
-            const SDL_GPUTextureRegion region{
-                texture.get(), 0, 0, 0, 0, 0, texels->width, texels->height, 1};
-            stage_and_upload(texels->rgba.data(), std::nullopt, upload_bytes, region, texels->width,
-                             texels->height);
-            results.push_back(std::move(texture));
-            continue;
+            plan.info = float_texture_info(texels->width, texels->height);
+            plan.create_operation = "SDL_CreateGPUTexture float material";
+        } else if (!texture_data.compressed.mips.empty()) {
+            plan.compressed = &supported_compressed_texture(device, texture_data);
+            plan.info = compressed_texture_info(*plan.compressed);
+            plan.create_operation = "SDL_CreateGPUTexture compressed";
+        } else {
+            if (!source.decoded)
+                plan.local_decoded = decode_uploadable_image(texture_data, source.fallback);
+            plan.info = decoded_image_texture_info(
+                source.decoded ? *source.decoded : *plan.local_decoded, source.srgb);
         }
-        if (!texture_data.compressed.mips.empty()) {
-            const auto& compressed =
-                select_compressed_texture(texture_data, [&](std::string_view format) {
-                    return SDL_GPUTextureSupportsFormat(device, compressed_texture_format(format),
-                                                        SDL_GPU_TEXTURETYPE_2D,
-                                                        SDL_GPU_TEXTUREUSAGE_SAMPLER);
-                });
-            SDL_GPUTextureCreateInfo texture_info{};
-            texture_info.type = SDL_GPU_TEXTURETYPE_2D;
-            texture_info.format = compressed_texture_format(compressed.format);
-            texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-            texture_info.width = compressed.width;
-            texture_info.height = compressed.height;
-            texture_info.layer_count_or_depth = 1;
-            texture_info.num_levels = static_cast<Uint32>(compressed.mips.size());
-            texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-            OwnedSdlTexture texture{SDL_CreateGPUTexture(device, &texture_info), {device}};
-            if (!texture)
-                gpu_error("SDL_CreateGPUTexture compressed");
-            for (std::size_t level = 0; level < compressed.mips.size(); ++level) {
-                const CompressedMipLevel& mip = compressed.mips[level];
+        return plan;
+    };
+    // The only step of a source that runs on a worker; `gpu_error` reads the failing thread's
+    // own SDL error.
+    const auto create_texture = [device](const TexturePlan& plan) {
+        OwnedSdlTexture texture{SDL_CreateGPUTexture(device, &plan.info), {device}};
+        if (!texture)
+            gpu_error(plan.create_operation);
+        return texture;
+    };
+    const auto stage_texture = [&](const PreparedSceneTextureSource& source, TexturePlan& plan,
+                                   SDL_GPUTexture* texture) {
+        if (const auto& texels = source.data.float_texels) {
+            const SDL_GPUTextureRegion region{
+                texture, 0, 0, 0, 0, 0, texels->width, texels->height, 1};
+            stage_and_upload(texels->rgba.data(), std::nullopt,
+                             texels->rgba.size() * sizeof(float), region, texels->width,
+                             texels->height);
+            return;
+        }
+        if (const CompressedTexture* compressed = plan.compressed) {
+            for (std::size_t level = 0; level < compressed->mips.size(); ++level) {
+                const CompressedMipLevel& mip = compressed->mips[level];
                 const CompressedMipCopy& geometry = mip.copy;
                 const Uint32 extent_w = metal ? mip.width : geometry.width;
                 const Uint32 extent_h = metal ? mip.height : geometry.height;
                 const SDL_GPUTextureRegion region{
-                    texture.get(), static_cast<Uint32>(level), 0, 0, 0, 0, extent_w, extent_h, 1};
+                    texture, static_cast<Uint32>(level), 0, 0, 0, 0, extent_w, extent_h, 1};
                 stage_and_upload(mip.bytes.data(), std::nullopt, mip.bytes.size(), region,
                                  geometry.width ? geometry.width : extent_w,
                                  geometry.height ? geometry.height : extent_h);
             }
-            results.push_back(std::move(texture));
-            continue;
+            return;
         }
-        std::optional<DecodedImage> local_decoded;
-        const DecodedImage* image = nullptr;
-        if (source.decoded) {
-            image = &*source.decoded;
-        } else {
-            local_decoded = decode_uploadable_image(texture_data, source.fallback);
-            image = &*local_decoded;
-        }
-        SDL_GPUTextureCreateInfo texture_info{};
-        texture_info.type = SDL_GPU_TEXTURETYPE_2D;
-        texture_info.format = source.srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
-                                          : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-        texture_info.width = static_cast<Uint32>(image->width);
-        texture_info.height = static_cast<Uint32>(image->height);
-        texture_info.layer_count_or_depth = 1;
-        texture_info.num_levels = full_mip_chain(static_cast<std::uint32_t>(image->width),
-                                                 static_cast<std::uint32_t>(image->height));
-        texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        OwnedSdlTexture texture{SDL_CreateGPUTexture(device, &texture_info), {device}};
-        if (!texture)
-            gpu_error("SDL_CreateGPUTexture");
+        const SDL_GPUTextureCreateInfo& texture_info = plan.info;
         const SDL_GPUTextureRegion region{
-            texture.get(), 0, 0, 0, 0, 0, texture_info.width, texture_info.height, 1};
-        const std::size_t image_bytes = image->rgba.size();
-        const void* image_ptr = local_decoded ? nullptr : image->rgba.data();
-        stage_and_upload(image_ptr, std::move(local_decoded), image_bytes, region,
+            texture, 0, 0, 0, 0, 0, texture_info.width, texture_info.height, 1};
+        const std::size_t image_bytes =
+            (source.decoded ? *source.decoded : *plan.local_decoded).rgba.size();
+        const void* image_ptr = source.decoded ? source.decoded->rgba.data() : nullptr;
+        stage_and_upload(image_ptr, std::move(plan.local_decoded), image_bytes, region,
                          texture_info.width, texture_info.height);
         if (texture_info.num_levels > 1) {
             mipmaps.push_back(
-                {texture.get(), texture_info.width, texture_info.height, texture_info.num_levels});
+                {texture, texture_info.width, texture_info.height, texture_info.num_levels});
         }
+    };
+
+    // Every source's plan, once its textures were created ahead of the staging below.
+    std::vector<TexturePlan> plans;
+#if BBLITE_WORKERS
+    // D3D12 commits a driver resource per texture and waits on the kernel for each, which a
+    // scene's material images otherwise pay one after another. Its device creates resources
+    // and views from any thread and SDL locks the descriptor pool they share; the other
+    // backends keep the one-thread order below.
+    constexpr std::size_t parallel_create_min_sources = 8u;
+    if (!detail::on_native_worker && sources.size() >= parallel_create_min_sources &&
+        SDL_strcmp(SDL_GetGPUDeviceDriver(device), "direct3d12") == 0) {
+        const std::size_t worker_count =
+            std::min({std::size_t{8}, NativeWorkers::instance().capacity(), sources.size()});
+        if (worker_count > 1u) {
+            plans.reserve(sources.size());
+            for (const PreparedSceneTextureSource& source : sources)
+                plans.push_back(plan_texture(source));
+            // A failure leaves the textures already created to `results`, which releases them.
+            results.resize(sources.size());
+            struct SharedCreate {
+                std::atomic<std::size_t> next{0};
+                std::atomic<bool> failed{false};
+            };
+            auto shared = std::make_shared<SharedCreate>();
+            const auto drain = [shared, create_texture,
+                                planned = std::span<const TexturePlan>{plans},
+                                created = std::span<OwnedSdlTexture>{results}] {
+                while (!shared->failed.load(std::memory_order_relaxed)) {
+                    const std::size_t index = shared->next.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= planned.size())
+                        break;
+                    try {
+                        created[index] = create_texture(planned[index]);
+                    } catch (...) {
+                        shared->failed.store(true, std::memory_order_relaxed);
+                        throw;
+                    }
+                }
+            };
+            const std::size_t helper_count = worker_count - 1u;
+            std::vector<NativeWork<void>> helpers;
+            helpers.reserve(helper_count);
+            std::exception_ptr first_error;
+            try {
+                for (std::size_t helper = 0; helper < helper_count; ++helper)
+                    helpers.push_back(start_native_work(drain));
+                drain();
+            } catch (...) {
+                shared->failed.store(true, std::memory_order_relaxed);
+                first_error = std::current_exception();
+            }
+            for (NativeWork<void>& work : helpers) {
+                try {
+                    work.get();
+                } catch (...) {
+                    if (!first_error)
+                        first_error = std::current_exception();
+                }
+            }
+            if (first_error)
+                std::rethrow_exception(first_error);
+        }
+    }
+#endif
+
+    for (std::size_t source_index = 0; source_index < sources.size(); ++source_index) {
+        const PreparedSceneTextureSource& source = sources[source_index];
+        if (!plans.empty()) {
+            stage_texture(source, plans[source_index], results[source_index].get());
+            continue;
+        }
+        TexturePlan plan = plan_texture(source);
+        OwnedSdlTexture texture = create_texture(plan);
+        stage_texture(source, plan, texture.get());
         results.push_back(std::move(texture));
     }
 

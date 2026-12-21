@@ -1160,6 +1160,120 @@ namespace {
     return "pass";
 }
 
+/**
+ * The one-shot `[gpu][scene-draws]` breakdown under `BBLITE_GPU_PASS_PROFILE=1`: what the
+ * compiler-owned default scene pass (`RenderTaskOptions::scene_stages`) draws on frame
+ * `report_frame`, one of the frames `[gpu][passes]` times, grouped by material family
+ * (`kind`, the `upstream::RenderMaterialKind` enumerator), shader variant, discard-free
+ * fragment (`nd`) and blending. An instance count is the thin-instance pool's, so a
+ * GPU-culled draw (`culled`) counts its instances before culling.
+ */
+class SdlSceneDrawProfile {
+public:
+    static constexpr long report_frame = 900;
+
+    /** Collects the draws encoded until it closes. */
+    class Scope {
+    public:
+        explicit Scope(SdlSceneDrawProfile* owner) noexcept : owner_(owner) {
+            if (owner_)
+                owner_->collecting_ = true;
+        }
+        ~Scope() {
+            if (owner_)
+                owner_->collecting_ = false;
+        }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+
+    private:
+        SdlSceneDrawProfile* owner_;
+    };
+
+    /** A collecting scope when `task` is the default scene pass of the reported frame. */
+    [[nodiscard]] Scope scope(long frame, const FrameTaskRecord& task) noexcept {
+        const bool collect = frame == report_frame && !reported_ &&
+                             task.kind == FrameTaskKind::render && task.render.scene_stages &&
+                             SdlGpuPassProfiler::enabled();
+        return Scope{collect ? this : nullptr};
+    }
+
+    [[nodiscard]] bool collecting() const noexcept { return collecting_; }
+
+    void add(upstream::RenderMaterialKind kind, std::uint32_t variant, bool no_discard,
+             bool alpha_blend, bool gpu_culled, std::uint32_t index_count,
+             std::uint32_t instances) {
+        auto group = std::find_if(groups_.begin(), groups_.end(), [&](const Group& candidate) {
+            return candidate.kind == kind && candidate.variant == variant &&
+                   candidate.no_discard == no_discard && candidate.alpha_blend == alpha_blend;
+        });
+        if (group == groups_.end()) {
+            group = groups_.insert(groups_.end(), Group{.kind = kind,
+                                                        .variant = variant,
+                                                        .no_discard = no_discard,
+                                                        .alpha_blend = alpha_blend});
+        }
+        ++group->draws;
+        group->instances += instances;
+        group->indices += std::uint64_t{index_count} * instances;
+        if (gpu_culled)
+            ++group->culled;
+    }
+
+    /** Prints the collected frame, once; nothing on any other frame. */
+    void report() {
+        if (groups_.empty())
+            return;
+        reported_ = true;
+        std::uint64_t draws = 0;
+        std::uint64_t instances = 0;
+        std::uint64_t indices = 0;
+        for (const Group& group : groups_) {
+            draws += group.draws;
+            instances += group.instances;
+            indices += group.indices;
+        }
+        std::stable_sort(groups_.begin(), groups_.end(), [](const Group& a, const Group& b) {
+            return a.indices > b.indices;
+        });
+        const auto count = [](std::uint64_t value) {
+            return static_cast<unsigned long long>(value);
+        };
+        std::fprintf(stderr,
+                     "[gpu][scene-draws] frame=%ld total_draws=%llu total_instances=%llu "
+                     "total_indices=%llu groups=%zu\n",
+                     report_frame, count(draws), count(instances), count(indices),
+                     groups_.size());
+        constexpr std::size_t printed_groups = 15;
+        for (std::size_t index = 0; index < std::min(groups_.size(), printed_groups); ++index) {
+            const Group& group = groups_[index];
+            std::fprintf(stderr,
+                         "  kind=%u variant=%u nd=%d blend=%d culled=%llu draws=%llu inst=%llu "
+                         "idx=%llu\n",
+                         static_cast<unsigned>(group.kind), group.variant,
+                         group.no_discard ? 1 : 0, group.alpha_blend ? 1 : 0, count(group.culled),
+                         count(group.draws), count(group.instances), count(group.indices));
+        }
+        groups_.clear();
+    }
+
+private:
+    struct Group {
+        upstream::RenderMaterialKind kind{};
+        std::uint32_t variant = 0;
+        bool no_discard = false;
+        bool alpha_blend = false;
+        std::uint64_t draws = 0;
+        std::uint64_t instances = 0;
+        std::uint64_t indices = 0;
+        std::uint64_t culled = 0;
+    };
+
+    std::vector<Group> groups_;
+    bool collecting_ = false;
+    bool reported_ = false;
+};
+
 /** Cached local-space bounding sphere of a mesh's thin-instance pool, refreshed on version change. */
 [[nodiscard]] bool compute_thin_pool_local_bounding_sphere(
     const GpuMesh& mesh, const std::array<float, 4>& local_sphere, std::array<float, 4>& out) {
@@ -1512,7 +1626,10 @@ class SdlSceneRun {
      * The one-shot `[cpu][frame0-enc]` breakdown of `frame == 0`'s `uploaded -> encoded`
      * interval under `BBLITE_CPU_PROFILE=1`. Each instant is billed to the innermost open
      * phase, so the phases sum to that frame's `enc_ms`; the `Frame0EncodeDetail` fields
-     * that follow them are parts of those phases, not further terms of the sum.
+     * that follow them are parts of those phases, not further terms of the sum. A
+     * `[cpu][frame0-thin-sync]` line then splits `thin_sync_ms` into `SDL_CreateGPUBuffer`
+     * (`create_buf_ms`), the staging of the created buffers' first contents (`fill_ms`) and of
+     * their writes (`write_ms`), and the pinned synchronization around them (`other_ms`).
      */
     class Frame0EncodeProfile {
     public:
@@ -1557,6 +1674,18 @@ class SdlSceneRun {
                          details.ms(Frame0EncodeDetail::thin_sync),
                          details.ms(Frame0EncodeDetail::thin_cull),
                          details.ms(Frame0EncodeDetail::mat_bind));
+            const SdlStorageWriteProfile& writes = details.thin_sync_writes();
+            std::fprintf(stderr,
+                         "[cpu][frame0-thin-sync] calls=%u create_buf_n=%u create_buf_ms=%.3f "
+                         "write_n=%u write_ms=%.3f staged_bytes=%llu folded_n=%u fill_ms=%.3f "
+                         "write_bytes=%llu zeroed_bytes=%llu other_ms=%.3f\n",
+                         writes.calls, writes.create_count, writes.create_ms, writes.write_count,
+                         writes.write_ms, static_cast<unsigned long long>(writes.staged_bytes),
+                         writes.folded_count, writes.fill_ms,
+                         static_cast<unsigned long long>(writes.write_bytes),
+                         static_cast<unsigned long long>(writes.zeroed_bytes),
+                         details.ms(Frame0EncodeDetail::thin_sync) - writes.create_ms -
+                             writes.fill_ms - writes.write_ms);
         }
 
     private:
@@ -1606,6 +1735,7 @@ class SdlSceneRun {
         OffscreenRun* offscreen = nullptr;
         SdlFramePresentation presentation;
         SdlGpuPassProfiler gpu_pass_profiler;
+        SdlSceneDrawProfile scene_draw_profile;
         upstream::RenderPlan render_plan;
         std::vector<upstream::RenderPlan> overlay_plans;
         std::vector<std::uint64_t> overlay_topology_versions;
@@ -4770,6 +4900,22 @@ public:
                                 const upstream::RenderItem& draw_item = draw.item;
                                 const MaterialRecord* material =
                                     handle_find(engine.materials, draw_item.material);
+                                // `[gpu][scene-draws]`: this draw, on the frame that collects it.
+                                const auto profile_scene_draw = [&](std::size_t variant,
+                                                                    bool no_discard) {
+                                    if (!data_.scene_draw_profile.collecting())
+                                        return;
+                                    data_.scene_draw_profile.add(
+                                        draw_item.material_kind,
+                                        static_cast<std::uint32_t>(variant), no_discard,
+                                        draw_item.bucket == upstream::RenderBucket::alpha_blend,
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                                        thin_cull && thin_cull->find(draw.item_index) != nullptr,
+#else
+                                        false,
+#endif
+                                        mesh.index_count, mesh.instance_count());
+                                };
 #if BBLITE_HAS_TAA
                                 if (deferred &&
                                     draw_item.material_kind !=
@@ -4806,6 +4952,7 @@ public:
                                                 .c_str());
                                     }
                                     ensure_pinned_slots(state, pinned_variant);
+                                    profile_scene_draw(pinned_variant, false);
                                     draw_pinned_variant(
                                         state, command, task_pass, draw_context, engine,
                                         pass_scene_block, pass_lights_block, draw, mesh, material,
@@ -4866,6 +5013,7 @@ public:
                                              standard_variant_request(draw_context, engine, draw))
                                                 .c_str());
                                     }
+                                    profile_scene_draw(standard_variant, false);
                                     draw_standard_variant(
                                         state, command, task_pass, draw_context, engine,
                                         pass_scene_block, pass_lights_block, draw, mesh, material,
@@ -4921,6 +5069,7 @@ public:
                                                                    bind_thin_buffers);
                                     }
 #endif
+                                    profile_scene_draw(draw_item.shader_variant, false);
                                     draw_node_variant(
                                         state, command, task_pass, draw_context, engine,
                                         pass_scene_block, pass_lights_block, draw, mesh,
@@ -4975,6 +5124,7 @@ public:
                                 bind_mesh_vertex_buffers(task_pass, mesh, &state.pass_uniforms);
                                 state.pass_uniforms.bind_index_buffer(task_pass, mesh.indices);
                                 ++state.pass_uniforms.counters.draws;
+                                profile_scene_draw(draw_item.shader_variant, use_no_discard);
                                 encode_sdl_gpu_indexed_draw(
                                     task_pass, mesh.index_count,
                                     mesh.indirect_args ? 0u : mesh.instance_count(),
@@ -5278,6 +5428,8 @@ public:
                         const auto task_phase = enc_profile.scope(frame0_task_phase(task));
                         const auto pass_profile_scope = data_.gpu_pass_profiler.scope(
                             command, [&]() -> std::string { return gpu_pass_profile_name(task); });
+                        const auto scene_draws_scope =
+                            data_.scene_draw_profile.scope(data_.frame, task);
 #if BBLITE_HAS_TAA
                         if (temporal && task.kind != FrameTaskKind::render &&
                             task.kind != FrameTaskKind::post_process &&
@@ -7671,6 +7823,7 @@ public:
                 gpu_error("SDL_SubmitGPUCommandBuffer frame graph");
             }
             data_.gpu_pass_profiler.end_frame();
+            data_.scene_draw_profile.report();
             frozen_capture_ = {capture_frame ? capture_texture : nullptr, width, height};
         } else {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
