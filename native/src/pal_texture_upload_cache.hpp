@@ -12,26 +12,39 @@
 namespace bbl::pal {
 
 inline std::uint64_t texture_bytes_hash(std::span<const std::uint8_t> bytes) noexcept {
-    // 64-bit word-at-a-time FNV-1a / splitmix-style mixer, always paired with exact byte
-    // comparison in `same_texture_image` so hash collisions never alias distinct textures.
+    // Fast bounded-work hash over head, strided interior, and tail, always paired with exact
+    // byte comparison in `same_texture_image` so collisions never alias distinct textures.
     std::uint64_t hash = 0xcbf29ce484222325ULL ^ static_cast<std::uint64_t>(bytes.size());
-    const std::uint8_t* ptr = bytes.data();
-    std::size_t remaining = bytes.size();
-    while (remaining >= sizeof(std::uint64_t)) {
-        std::uint64_t word = 0;
-        std::memcpy(&word, ptr, sizeof(word));
-        hash ^= word;
-        hash *= 0x100000001b3ULL;
-        hash ^= hash >> 32;
-        ptr += sizeof(std::uint64_t);
-        remaining -= sizeof(std::uint64_t);
-    }
-    if (remaining > 0) {
-        std::uint64_t tail = 0;
-        std::memcpy(&tail, ptr, remaining);
-        hash ^= tail;
-        hash *= 0x100000001b3ULL;
-        hash ^= hash >> 32;
+    const auto mix_span = [&hash](const std::uint8_t* ptr, std::size_t len) noexcept {
+        while (len >= sizeof(std::uint64_t)) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, ptr, sizeof(word));
+            hash ^= word;
+            hash *= 0x100000001b3ULL;
+            hash ^= hash >> 32;
+            ptr += sizeof(std::uint64_t);
+            len -= sizeof(std::uint64_t);
+        }
+        if (len > 0) {
+            std::uint64_t tail = 0;
+            std::memcpy(&tail, ptr, len);
+            hash ^= tail;
+            hash *= 0x100000001b3ULL;
+            hash ^= hash >> 32;
+        }
+    };
+    constexpr std::size_t edge_bytes = 256u;
+    constexpr std::size_t sample_words = 64u;
+    if (bytes.size() <= edge_bytes * 2u + sample_words * sizeof(std::uint64_t)) {
+        mix_span(bytes.data(), bytes.size());
+    } else {
+        mix_span(bytes.data(), edge_bytes);
+        const std::size_t interior = bytes.size() - edge_bytes * 2u - sizeof(std::uint64_t);
+        const std::size_t step = interior / sample_words;
+        for (std::size_t i = 0; i < sample_words; ++i) {
+            mix_span(bytes.data() + edge_bytes + i * step, sizeof(std::uint64_t));
+        }
+        mix_span(bytes.data() + bytes.size() - edge_bytes, edge_bytes);
     }
     hash *= 0xff51afd7ed558ccdULL;
     hash ^= hash >> 33;
