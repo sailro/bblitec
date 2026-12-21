@@ -8,6 +8,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     classMethod,
+    type IrArgument,
     type IrCallee,
     type IrClass,
     type IrClosedMethodTarget,
@@ -2160,58 +2161,74 @@ export function analyzeNativeAllocations(
                 `returned by ${fn.name || "an async function"} (${site(fn.declaration)}), whose promise is held as a value`,
             );
 
-    // The DataViews the program makes (`new DataView(buffer, offset,
-    // length)`) of an ArrayBuffer or of a typed array's buffer, at number
-    // offsets: native ones read their bytes through getters alone, so
-    // no ArrayBuffer object is asked of a native typed array.
+    // The views the program makes (`new DataView(buffer, offset, length)`,
+    // `new Int32Array(buffer, offset, length)`) of an ArrayBuffer or of a
+    // typed array's buffer, at number offsets: native ones reach their
+    // bytes alone, so no ArrayBuffer object is asked of a native typed
+    // array.
     // An ArrayBuffer, not a SharedArrayBuffer.
     const arrayBuffer = (value: IrExpression): boolean =>
         unionMembers(value.type).every(
             (member) => member.getSymbol()?.getName() === "ArrayBuffer",
         );
+    // A view's offset and length: numbers.
+    const numberBounds = (bounds: readonly IrArgument[]): boolean =>
+        bounds.length <= 2 &&
+        bounds.every(
+            (argument) =>
+                !argument.spread &&
+                representationOf(checker, argument.value.type, bakedVideos)
+                    .kind === "number",
+        );
     const viewedBuffers = new Set<IrExpression>();
-    const dataViews: [TypedSite, IrExpression | undefined][] = [];
+    // Each view native code makes of a typed array's buffer, with that
+    // typed array.
+    const bufferViews: [TypedSite, IrExpression][] = [];
     for (const fn of program.functions)
         if (reachableFunctions.has(fn))
             walkFunction(fn, (value) => {
-                if (value.kind !== "new-intrinsic" || value.name !== DATA_VIEW)
+                if (value.kind !== "new-intrinsic") return;
+                const typed = typedSites.get(value.node);
+                if (!typed) return;
+                const [buffer, ...rest] = value.arguments;
+                const read =
+                    buffer && !buffer.spread ? unview(buffer.value) : undefined;
+                const owner =
+                    read?.kind === "property" &&
+                    read.name === "buffer" &&
+                    !read.optional &&
+                    typedArrayClassElementCpp(
+                        read.object.type.getSymbol()?.getName() ?? "",
+                    )
+                        ? read
+                        : undefined;
+                if (value.name !== DATA_VIEW) {
+                    // A typed array viewing a typed array's buffer (the
+                    // views the typed-array walk below supports).
+                    if (
+                        owner &&
+                        buffer &&
+                        arrayBuffer(buffer.value) &&
+                        numberBounds(rest)
+                    ) {
+                        viewedBuffers.add(owner);
+                        bufferViews.push([typed, owner.object]);
+                    }
                     return;
-            const typed = typedSites.get(value.node);
-            if (!typed) return;
-            const [buffer, ...rest] = value.arguments;
-            const read =
-                buffer && !buffer.spread ? unview(buffer.value) : undefined;
-            const owner =
-                read?.kind === "property" &&
-                read.name === "buffer" &&
-                !read.optional &&
-                typedArrayClassElementCpp(
-                    read.object.type.getSymbol()?.getName() ?? "",
-                )
-                    ? read
-                    : undefined;
-            if (owner) viewedBuffers.add(owner);
-            const supported =
-                buffer !== undefined &&
-                (owner !== undefined ||
-                    (!buffer.spread && arrayBuffer(buffer.value))) &&
-                rest.length <= 2 &&
-                rest.every(
-                    (argument) =>
-                        !argument.spread &&
-                        representationOf(
-                            checker,
-                            argument.value.type,
-                            bakedVideos,
-                        ).kind === "number",
-                );
-            if (supported) dataViews.push([typed, owner?.object]);
-            else
-                escape(
-                    typed,
-                    "a DataView of a source native code does not view",
-                );
-        });
+                }
+                if (owner) viewedBuffers.add(owner);
+                const supported =
+                    buffer !== undefined &&
+                    (owner !== undefined ||
+                        (!buffer.spread && arrayBuffer(buffer.value))) &&
+                    numberBounds(rest);
+                if (!supported)
+                    escape(
+                        typed,
+                        "a DataView of a source native code does not view",
+                    );
+                else if (owner) bufferViews.push([typed, owner.object]);
+            });
 
     const {
         typedCopies,
@@ -3191,16 +3208,7 @@ export function analyzeNativeAllocations(
                 source !== undefined &&
                 !source.spread &&
                 arrayBuffer(source.value) &&
-                rest.length <= 2 &&
-                rest.every(
-                    (argument) =>
-                        !argument.spread &&
-                        representationOf(
-                            checker,
-                            argument.value.type,
-                            bakedVideos,
-                        ).kind === "number",
-                );
+                numberBounds(rest);
             const numericSource =
                 source !== undefined &&
                 !source.spread &&
@@ -3937,13 +3945,13 @@ export function analyzeNativeAllocations(
                             member,
                             `a member of class ${cls.name}, held dynamically`,
                         );
-        // A DataView held dynamically reads its typed array's buffer
-        // object, which only a dynamic typed array has.
-        for (const [viewSite, owner] of dataViews)
-            if (owner && escaped.has(find(viewSite)))
+        // A view held dynamically reads its typed array's buffer object,
+        // which only a dynamic typed array has.
+        for (const [viewSite, owner] of bufferViews)
+            if (escaped.has(find(viewSite)))
                 escapeAll(
                     holds(owner),
-                    "a typed array whose buffer a dynamic DataView reads",
+                    "a typed array whose buffer a dynamic view reads",
                 );
         for (const [copy, source] of copiedFrom) {
             const sourceEscaped = holds(source).some(

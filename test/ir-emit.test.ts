@@ -4633,3 +4633,48 @@ console.log(run(0, 3), run(1, 3), run(2, 3));
         source,
     );
 });
+
+test("keeps a typed array native while a typed array views its buffer, as Node does", (t) => {
+    const source = `
+const hashFloats = new Float64Array(2);
+const hashLanes = new Int32Array(hashFloats.buffer);
+function hash(x: number, z: number): number {
+    hashFloats[0] = x;
+    hashFloats[1] = z;
+    return (hashLanes[0]! ^ hashLanes[1]!) + (hashLanes[2]! ^ hashLanes[3]!);
+}
+function bits(): number {
+    const f = new Float64Array(2);
+    const i = new Int32Array(f.buffer);
+    f[0] = 1.5;
+    return i[0]! | i[1]!;
+}
+function ranges(): string {
+    const f = new Float64Array(2);
+    const high = new Uint8Array(f.buffer, 12, 4);
+    const words = new Uint16Array(f.buffer, f.byteOffset + 8);
+    high[3] = 0x40;
+    high[2] = 0x08;
+    return [f[1]!, f.length, f.byteLength, f.byteOffset, high.byteOffset, high.length, words.length, words[3]!].join(",");
+}
+console.log(bits(), hash(1.5, -2.25), hash(0, 0), ranges());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "typed-buffer-view.ts",
+    });
+    // The viewed arrays stay native: neither a dynamic element store nor a
+    // dynamic buffer read.
+    assert.doesNotMatch(cpp, /bbl::ir::set_element/);
+    assert.doesNotMatch(cpp, /bbl::ir::native_typed_view</);
+    assert.match(cpp, /bbl::js::TypedArray<double>>? g\w*_hashFloats\b/);
+    assert.match(cpp, /bbl::js::TypedArray<std::int32_t>\([^;]*\.buffer\(\)\)/);
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<std::uint8_t>\([^;]*\.buffer\(\), 12\.0, 4\.0\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<std::uint16_t>\([^;]*\.buffer\(\), [^;]*\)/,
+    );
+    return expectNodeOutput(t, "typed-buffer-view", cpp, source);
+});

@@ -11449,6 +11449,54 @@ class ProgramEmitter {
               : this.negateTest(this.nullish(current, "nullish")).cpp;
     }
 
+    /**
+     * The native typed array whose buffer a view's `buffer` argument reads
+     * (`bytes.buffer`): its buffer is its bytes, no ArrayBuffer object.
+     */
+    private nativeBufferOwner(
+        buffer: IrArgument | undefined,
+    ): IrExpression | undefined {
+        if (!buffer || buffer.spread) return undefined;
+        const read = unview(buffer.value);
+        return read.kind === "property" &&
+            read.name === "buffer" &&
+            typedOf(this.unwrapNativeHeld(this.heldOf(read.object)))
+            ? read.object
+            : undefined;
+    }
+
+    /**
+     * A view of `source` at its number `bounds` (an offset, a length),
+     * evaluated in order: what `view` spells of the source and of the
+     * bounds, each led by a comma.
+     */
+    private nativeBufferView(
+        source: IrExpression,
+        bounds: readonly (IrArgument | undefined)[],
+        scope: Scope,
+        node: ts.Node,
+        view: (source: Spelled, bounds: string) => Spelled,
+    ): Spelled {
+        const viewed = this.presentNativeOperand(
+            this.operand(source, scope),
+            node,
+        );
+        const numbers = bounds
+            .filter((argument) => argument !== undefined)
+            .map((argument) => this.operand(argument.value, scope));
+        return this.sequenced([viewed, ...numbers], ([bytes, ...values]) =>
+            view(
+                { cpp: bytes!, held: viewed.held },
+                values
+                    .map(
+                        (value, index) =>
+                            `, ${this.convert(value, numbers[index]!.held, "number", node)}`,
+                    )
+                    .join(""),
+            ),
+        );
+    }
+
     /** `new DataView(buffer, offset, length)` held natively (`bbl::ir::native_data_view`). */
     private nativeDataView(
         args: readonly IrArgument[],
@@ -11458,29 +11506,44 @@ class ProgramEmitter {
         const [buffer, offset, length] = args;
         if (!buffer || buffer.spread)
             return refuse(node, "A native DataView views a buffer.");
-        // A native typed array's buffer is its bytes, no ArrayBuffer object.
-        const read = unview(buffer.value);
-        const owner =
-            read.kind === "property" &&
-            read.name === "buffer" &&
-            typedOf(this.unwrapNativeHeld(this.heldOf(read.object)))
-                ? read.object
-                : undefined;
-        const source = this.presentNativeOperand(
-            this.operand(owner ?? buffer.value, scope),
+        const owner = this.nativeBufferOwner(buffer);
+        return this.nativeBufferView(
+            owner ?? buffer.value,
+            [offset, length],
+            scope,
             node,
+            (bytes, bounds) => ({
+                cpp: `bbl::ir::native_data_view(${
+                    owner
+                        ? `${bytes.cpp}.buffer()`
+                        : `bbl::ir::array_buffer_of(${this.boxed(bytes, node)}, "DataView")`
+                }${bounds})`,
+                held: "dataview",
+            }),
         );
-        const bounds = [offset, length]
-            .filter((argument) => argument !== undefined)
-            .map((argument) => this.operand(argument.value, scope));
-        return this.sequenced([source, ...bounds], ([bytes, ...values]) => ({
-            cpp: `bbl::ir::native_data_view(${
-                owner
-                    ? `${bytes!}.buffer()`
-                    : `bbl::ir::array_buffer_of(${this.boxed({ cpp: bytes!, held: source.held }, node)}, "DataView")`
-            }${values.map((value, index) => `, ${this.convert(value, bounds[index]!.held, "number", node)}`).join("")})`,
-            held: "dataview",
-        }));
+    }
+
+    /**
+     * `new Int32Array(floats.buffer, offset, length)` held natively as
+     * `result`, of a native typed array `owner`: a view sharing its bytes.
+     */
+    private nativeTypedView(
+        owner: IrExpression,
+        bounds: readonly IrArgument[],
+        result: Held,
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        return this.nativeBufferView(
+            owner,
+            bounds,
+            scope,
+            node,
+            (bytes, numbers) => ({
+                cpp: `${this.heldType(result)}(${bytes.cpp}.buffer()${numbers})`,
+                held: result,
+            }),
+        );
     }
 
     /**
@@ -17484,6 +17547,23 @@ class ProgramEmitter {
         // A native DataView: of a typed array's buffer, or of an ArrayBuffer.
         if (!receiver && result === "dataview")
             return this.nativeDataView(args, scope, node);
+        // A native typed array viewing a native typed array's buffer.
+        const viewedTyped =
+            !receiver &&
+            typedOf(result) !== undefined &&
+            typedArrayClassElementCpp(name) !== undefined &&
+            args.length <= 3 &&
+            args.every((argument) => !argument.spread)
+                ? this.nativeBufferOwner(args[0])
+                : undefined;
+        if (viewedTyped)
+            return this.nativeTypedView(
+                viewedTyped,
+                args.slice(1),
+                result,
+                scope,
+                node,
+            );
         // A dynamic typed array of a native array's or typed array's elements.
         const [source] = args;
         const dynamicTyped =
