@@ -1,0 +1,688 @@
+Place small D3D12 resources in shared heaps. Every CreateCommittedResource is
+a kernel allocation of its own, which dominates the creation of the hundreds
+of vertex buffers, index buffers and textures a scene starts with. GPU buffers
+and single-sample, non-swapchain textures whose allocation is at most 4 MiB
+with an alignment of at most 64 KiB are now created by CreatePlacedResource in
+a slab of their resource heap tier 1 class: buffers (16 MiB slabs), render and
+depth targets, and other textures (32 MiB slabs each). Anything else, and any
+resource whose heap or placement fails, is committed as before.
+
+A slab keeps its free spans sorted and merged on 64 KiB blocks. A range is
+claimed under placedHeapLock before the resource is created, and returns to
+the slab only after the resource is released, which the deferred destruction
+does once no command list uses it: two live resources never share blocks, so
+no aliasing barrier is needed. An emptied slab is released when another slab
+of its class has room, and D3D12_INTERNAL_DestroyRenderer releases the rest.
+
+D3D12 requires a placed render or depth target to be cleared, discarded or
+wholly copied to before any other use. A new one is queued, and the next
+D3D12_INTERNAL_Submit or D3D12_Wait discards the queue in a command list
+executed ahead of its own work, so no command list using the texture reaches
+the queue first. The texture is not destroyed before placedInitFence reports
+that discard executed; its reference count is left alone, so cycling is not
+affected.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 7dea357..78e29c9 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -139,6 +139,12 @@
+ #define D3D12_LAZY_STATE_INITIAL_RESOURCE_CAPACITY    128
+ #define D3D12_LAZY_STATE_INITIAL_DIRTY_CAPACITY       128
+ #define D3D12_LAZY_STATE_INVALID_INDEX                UINT32_MAX
++// Buffers and single-sample textures up to the maximum allocation size are placed in shared heaps
++#define D3D12_PLACED_RESOURCE_MAX_SIZE                (4 * 1024 * 1024)
++#define D3D12_PLACED_BUFFER_SLAB_SIZE                 (16 * 1024 * 1024)
++#define D3D12_PLACED_TEXTURE_SLAB_SIZE                (32 * 1024 * 1024)
++// Free spans never touch each other, so half the 64 KiB blocks of the largest slab bounds their count
++#define D3D12_PLACED_SLAB_MAX_FREE_SPANS              (D3D12_PLACED_TEXTURE_SLAB_SIZE / D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT / 2)
+ 
+ #define SDL_GPU_SHADERSTAGE_COMPUTE (SDL_GPUShaderStage)2
+ 
+@@ -183,6 +189,7 @@ static const IID D3D_IID_ID3D12Device = { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x
+ static const IID D3D_IID_ID3D12CommandQueue = { 0x0ec870a6, 0x5d7e, 0x4c22, { 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed } };
+ static const IID D3D_IID_ID3D12DescriptorHeap = { 0x8efb471d, 0x616c, 0x4f49, { 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 } };
+ static const IID D3D_IID_ID3D12Resource = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
++static const IID D3D_IID_ID3D12Heap = { 0x6b3b2502, 0x6e51, 0x45b3, { 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3 } };
+ static const IID D3D_IID_ID3D12CommandAllocator = { 0x6102dee4, 0xaf59, 0x4b09, { 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24 } };
+ static const IID D3D_IID_ID3D12CommandList = { 0x7116d91c, 0xe7e4, 0x47ce, { 0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5 } };
+ static const IID D3D_IID_ID3D12GraphicsCommandList = { 0x5b160d0f, 0xac1b, 0x4185, { 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 } };
+@@ -210,6 +217,27 @@ typedef enum D3D12BufferType
+     D3D12_BUFFER_TYPE_DOWNLOAD
+ } D3D12BufferType;
+ 
++// Resource heap tier 1 keeps buffers, render and depth targets, and other textures in heaps of their own
++typedef enum D3D12PlacedHeapClass
++{
++    D3D12_PLACED_HEAP_CLASS_BUFFER,
++    D3D12_PLACED_HEAP_CLASS_TEXTURE,
++    D3D12_PLACED_HEAP_CLASS_TARGET_TEXTURE,
++    D3D12_PLACED_HEAP_CLASS_COUNT
++} D3D12PlacedHeapClass;
++
++static const D3D12_HEAP_FLAGS D3D12_PlacedHeapFlags[D3D12_PLACED_HEAP_CLASS_COUNT] = {
++    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
++    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
++    D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES
++};
++
++static const Uint64 D3D12_PlacedSlabSize[D3D12_PLACED_HEAP_CLASS_COUNT] = {
++    D3D12_PLACED_BUFFER_SLAB_SIZE,
++    D3D12_PLACED_TEXTURE_SLAB_SIZE,
++    D3D12_PLACED_TEXTURE_SLAB_SIZE
++};
++
+ // Conversions
+ 
+ static SDL_GPUTextureFormat SwapchainCompositionToSDLTextureFormat[] = {
+@@ -832,6 +860,46 @@ typedef struct D3D12TextureSubresource
+     D3D12StagingDescriptor dsvHandle; // NULL if not a depth stencil target
+ } D3D12TextureSubresource;
+ 
++typedef struct D3D12PlacedSpan
++{
++    Uint64 offset;
++    Uint64 size;
++} D3D12PlacedSpan;
++
++// One heap that the small resources of a heap class are placed in
++typedef struct D3D12PlacedSlab
++{
++    D3D12Renderer *renderer;
++    D3D12PlacedHeapClass heapClass;
++    ID3D12Heap *heap;
++
++    // Sorted by offset, and adjacent spans are merged
++    D3D12PlacedSpan freeSpans[D3D12_PLACED_SLAB_MAX_FREE_SPANS];
++    Uint32 freeSpanCount;
++} D3D12PlacedSlab;
++
++typedef struct D3D12PlacedHeapPool
++{
++    D3D12PlacedSlab **slabs;
++    Uint32 slabCount;
++    Uint32 slabCapacity;
++} D3D12PlacedHeapPool;
++
++// The heap range of a placed resource; slab is NULL for a committed resource
++typedef struct D3D12PlacedAllocation
++{
++    D3D12PlacedSlab *slab;
++    D3D12PlacedSpan span;
++} D3D12PlacedAllocation;
++
++// A placed render or depth target that no command list has discarded yet
++typedef struct D3D12PlacedTextureInit
++{
++    D3D12Texture *texture;
++    D3D12_RESOURCE_STATES defaultState;
++    D3D12_RESOURCE_STATES discardState;
++} D3D12PlacedTextureInit;
++
+ struct D3D12Texture
+ {
+     D3D12TextureContainer *container;
+@@ -841,6 +909,8 @@ struct D3D12Texture
+     Uint32 subresourceCount; /* layerCount * num_levels */
+ 
+     ID3D12Resource *resource;
++    D3D12PlacedAllocation placed;
++    Uint64 placedInitSerial; // value of the renderer's placedInitFence once the texture is discarded, 0 if it needs no discard
+     D3D12StagingDescriptor srvHandle;
+ 
+     SDL_AtomicInt referenceCount;
+@@ -997,6 +1067,18 @@ struct D3D12Renderer
+     Uint32 graphicsRootSignatureCacheCount;
+     Uint32 graphicsRootSignatureCacheCapacity;
+ 
++    // Placed resources
++
++    D3D12PlacedHeapPool placedHeapPools[D3D12_PLACED_HEAP_CLASS_COUNT];
++
++    // Placed render and depth targets that the next submission or wait discards first
++    D3D12PlacedTextureInit *placedTextureInits;
++    Uint32 placedTextureInitCount;
++    Uint32 placedTextureInitCapacity;
++    ID3D12Fence *placedInitFence;
++    Uint64 placedInitSerial; // value placedInitFence was last asked to signal
++    bool submittingPlacedInits;
++
+     // Deferred resource releasing
+ 
+     D3D12Buffer **buffersToDestroy;
+@@ -1027,6 +1109,7 @@ struct D3D12Renderer
+     SDL_Mutex *fenceLock;
+     SDL_Mutex *disposeLock;
+     SDL_Mutex *rootSignatureLock;
++    SDL_Mutex *placedHeapLock;
+ };
+ 
+ typedef struct D3D12SamplerTableCacheEntry
+@@ -1289,6 +1372,7 @@ struct D3D12Buffer
+     Uint32 containerIndex;
+ 
+     ID3D12Resource *handle;
++    D3D12PlacedAllocation placed;
+     D3D12StagingDescriptor uavDescriptor;
+     D3D12StagingDescriptor srvDescriptor;
+     D3D12StagingDescriptor cbvDescriptor;
+@@ -1327,6 +1411,7 @@ struct D3D12UniformBuffer
+ static void D3D12_ReleaseWindow(SDL_GPURenderer *driverData, SDL_Window *window);
+ static bool D3D12_Wait(SDL_GPURenderer *driverData);
+ static bool D3D12_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GPUFence *const *fences, Uint32 numFences);
++static bool D3D12_INTERNAL_Submit(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUFence **acquiredFence);
+ static void D3D12_INTERNAL_ReleaseBlitPipelines(SDL_GPURenderer *driverData);
+ 
+ // Helpers
+@@ -1424,6 +1509,74 @@ static void D3D12_INTERNAL_ReleaseStagingDescriptorHandle(
+     }
+ }
+ 
++/* Returns the heap range of a placed resource to its slab. The resource must
++ * already be released: the range is free for another resource at once.
++ */
++static void D3D12_INTERNAL_ReleasePlacedAllocation(
++    D3D12PlacedAllocation *allocation)
++{
++    D3D12PlacedSlab *slab = allocation->slab;
++    D3D12Renderer *renderer;
++    D3D12PlacedHeapPool *pool;
++    D3D12PlacedSpan *spans;
++    Uint32 i = 0;
++    bool mergesPrevious, mergesNext;
++
++    if (slab == NULL) {
++        return;
++    }
++    allocation->slab = NULL;
++
++    renderer = slab->renderer;
++    pool = &renderer->placedHeapPools[slab->heapClass];
++    spans = slab->freeSpans;
++
++    SDL_LockMutex(renderer->placedHeapLock);
++
++    while (i < slab->freeSpanCount && spans[i].offset < allocation->span.offset) {
++        i += 1;
++    }
++    mergesPrevious = i > 0 && spans[i - 1].offset + spans[i - 1].size == allocation->span.offset;
++    mergesNext = i < slab->freeSpanCount && allocation->span.offset + allocation->span.size == spans[i].offset;
++
++    if (mergesPrevious && mergesNext) {
++        spans[i - 1].size += allocation->span.size + spans[i].size;
++        SDL_memmove(&spans[i], &spans[i + 1], (slab->freeSpanCount - i - 1) * sizeof(D3D12PlacedSpan));
++        slab->freeSpanCount -= 1;
++    } else if (mergesPrevious) {
++        spans[i - 1].size += allocation->span.size;
++    } else if (mergesNext) {
++        spans[i].offset = allocation->span.offset;
++        spans[i].size += allocation->span.size;
++    } else {
++        SDL_memmove(&spans[i + 1], &spans[i], (slab->freeSpanCount - i) * sizeof(D3D12PlacedSpan));
++        spans[i] = allocation->span;
++        slab->freeSpanCount += 1;
++    }
++
++    // An emptied slab stays only while no other slab of its class has room
++    if (spans[0].size == D3D12_PlacedSlabSize[slab->heapClass]) {
++        Uint32 slabIndex = 0;
++        bool otherSlabHasRoom = false;
++
++        for (i = 0; i < pool->slabCount; i += 1) {
++            if (pool->slabs[i] == slab) {
++                slabIndex = i;
++            } else if (pool->slabs[i]->freeSpanCount > 0) {
++                otherSlabHasRoom = true;
++            }
++        }
++        if (otherSlabHasRoom) {
++            pool->slabs[slabIndex] = pool->slabs[pool->slabCount - 1];
++            pool->slabCount -= 1;
++            ID3D12Heap_Release(slab->heap);
++            SDL_free(slab);
++        }
++    }
++
++    SDL_UnlockMutex(renderer->placedHeapLock);
++}
++
+ static void D3D12_INTERNAL_DestroyBuffer(
+     D3D12Buffer *buffer)
+ {
+@@ -1447,6 +1600,7 @@ static void D3D12_INTERNAL_DestroyBuffer(
+     if (buffer->handle) {
+         ID3D12Resource_Release(buffer->handle);
+     }
++    D3D12_INTERNAL_ReleasePlacedAllocation(&buffer->placed);
+     SDL_free(buffer);
+ }
+ 
+@@ -1519,6 +1673,7 @@ static void D3D12_INTERNAL_DestroyTexture(
+     if (texture->resource) {
+         ID3D12Resource_Release(texture->resource);
+     }
++    D3D12_INTERNAL_ReleasePlacedAllocation(&texture->placed);
+ 
+     SDL_free(texture);
+ }
+@@ -1779,6 +1934,20 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
+     renderer->graphicsRootSignatureCacheCount = 0;
+     renderer->graphicsRootSignatureCacheCapacity = 0;
+ 
++    // Release placed resource heaps
++    for (Uint32 i = 0; i < D3D12_PLACED_HEAP_CLASS_COUNT; i += 1) {
++        for (Uint32 j = 0; j < renderer->placedHeapPools[i].slabCount; j += 1) {
++            ID3D12Heap_Release(renderer->placedHeapPools[i].slabs[j]->heap);
++            SDL_free(renderer->placedHeapPools[i].slabs[j]);
++        }
++        SDL_free(renderer->placedHeapPools[i].slabs);
++    }
++    SDL_free(renderer->placedTextureInits);
++    if (renderer->placedInitFence) {
++        ID3D12Fence_Release(renderer->placedInitFence);
++        renderer->placedInitFence = NULL;
++    }
++
+     // Clean up allocations
+     SDL_free(renderer->availableCommandBuffers);
+     SDL_free(renderer->submittedCommandBuffers);
+@@ -1865,6 +2034,7 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
+     SDL_DestroyMutex(renderer->fenceLock);
+     SDL_DestroyMutex(renderer->disposeLock);
+     SDL_DestroyMutex(renderer->rootSignatureLock);
++    SDL_DestroyMutex(renderer->placedHeapLock);
+     SDL_free(renderer->semantic);
+     SDL_free(renderer);
+ }
+@@ -4320,6 +4490,189 @@ static SDL_GPUShader *D3D12_CreateShader(
+     return (SDL_GPUShader *)shader;
+ }
+ 
++// Adds a slab to the pool of a heap class. The caller holds placedHeapLock.
++static D3D12PlacedSlab *D3D12_INTERNAL_CreatePlacedSlab(
++    D3D12Renderer *renderer,
++    D3D12PlacedHeapClass heapClass)
++{
++    D3D12PlacedHeapPool *pool = &renderer->placedHeapPools[heapClass];
++    D3D12PlacedSlab *slab;
++    D3D12_HEAP_DESC heapDesc;
++    HRESULT res;
++
++    if (pool->slabCount == pool->slabCapacity) {
++        Uint32 slabCapacity = pool->slabCapacity ? pool->slabCapacity * 2 : 4;
++        D3D12PlacedSlab **slabs = (D3D12PlacedSlab **)SDL_realloc(
++            pool->slabs,
++            slabCapacity * sizeof(D3D12PlacedSlab *));
++        if (!slabs) {
++            return NULL;
++        }
++        pool->slabs = slabs;
++        pool->slabCapacity = slabCapacity;
++    }
++
++    slab = (D3D12PlacedSlab *)SDL_calloc(1, sizeof(D3D12PlacedSlab));
++    if (!slab) {
++        return NULL;
++    }
++
++    heapDesc.SizeInBytes = D3D12_PlacedSlabSize[heapClass];
++    heapDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++    heapDesc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
++    heapDesc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
++    heapDesc.Properties.CreationNodeMask = 0; // We don't do multi-adapter operation
++    heapDesc.Properties.VisibleNodeMask = 0;  // We don't do multi-adapter operation
++    heapDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++    heapDesc.Flags = D3D12_PlacedHeapFlags[heapClass];
++
++    res = ID3D12Device_CreateHeap(
++        renderer->device,
++        &heapDesc,
++        D3D_GUID(D3D_IID_ID3D12Heap),
++        (void **)&slab->heap);
++    if (FAILED(res)) {
++        SDL_free(slab);
++        return NULL;
++    }
++
++    slab->renderer = renderer;
++    slab->heapClass = heapClass;
++    slab->freeSpans[0].offset = 0;
++    slab->freeSpans[0].size = heapDesc.SizeInBytes;
++    slab->freeSpanCount = 1;
++
++    pool->slabs[pool->slabCount] = slab;
++    pool->slabCount += 1;
++
++    return slab;
++}
++
++/* Creates a small buffer or single-sample texture in a slab of its heap class:
++ * one CreatePlacedResource in place of the kernel allocation that every
++ * committed resource costs. Returns NULL, with the allocation left unset, when
++ * the resource does not qualify or cannot be placed: the caller then creates
++ * it committed.
++ */
++static ID3D12Resource *D3D12_INTERNAL_CreatePlacedResource(
++    D3D12Renderer *renderer,
++    const D3D12_RESOURCE_DESC *desc,
++    D3D12_RESOURCE_STATES initialState,
++    const D3D12_CLEAR_VALUE *clearValue,
++    D3D12PlacedAllocation *allocation)
++{
++    D3D12PlacedHeapClass heapClass =
++        desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_PLACED_HEAP_CLASS_BUFFER :
++        (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ? D3D12_PLACED_HEAP_CLASS_TARGET_TEXTURE :
++        D3D12_PLACED_HEAP_CLASS_TEXTURE;
++    D3D12PlacedHeapPool *pool = &renderer->placedHeapPools[heapClass];
++    D3D12_RESOURCE_ALLOCATION_INFO allocationInfo;
++    D3D12PlacedSlab *slab = NULL;
++    Uint32 spanIndex = 0;
++    ID3D12Resource *resource;
++    Uint64 size;
++    HRESULT res;
++
++    D3D_CALL_RET(renderer->device, GetResourceAllocationInfo, &allocationInfo, 0, 1, desc);
++    if (allocationInfo.SizeInBytes == 0 ||
++        allocationInfo.SizeInBytes == SDL_MAX_UINT64 ||
++        allocationInfo.SizeInBytes > D3D12_PLACED_RESOURCE_MAX_SIZE ||
++        allocationInfo.Alignment > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
++        return NULL;
++    }
++
++    // Spans start and end on 64 KiB blocks, which every alignment accepted above divides
++    size = (allocationInfo.SizeInBytes + D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT - 1) &
++           ~(Uint64)(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT - 1);
++
++    // The range is claimed under the lock, so no two resources are ever placed on the same blocks
++    SDL_LockMutex(renderer->placedHeapLock);
++
++    for (Uint32 i = 0; slab == NULL && i < pool->slabCount; i += 1) {
++        for (Uint32 j = 0; j < pool->slabs[i]->freeSpanCount; j += 1) {
++            if (pool->slabs[i]->freeSpans[j].size >= size) {
++                slab = pool->slabs[i];
++                spanIndex = j;
++                break;
++            }
++        }
++    }
++    if (slab == NULL) {
++        slab = D3D12_INTERNAL_CreatePlacedSlab(renderer, heapClass);
++    }
++    if (slab != NULL) {
++        D3D12PlacedSpan *span = &slab->freeSpans[spanIndex];
++
++        allocation->slab = slab;
++        allocation->span.offset = span->offset;
++        allocation->span.size = size;
++
++        span->offset += size;
++        span->size -= size;
++        if (span->size == 0) {
++            SDL_memmove(span, span + 1, (slab->freeSpanCount - spanIndex - 1) * sizeof(D3D12PlacedSpan));
++            slab->freeSpanCount -= 1;
++        }
++    }
++
++    SDL_UnlockMutex(renderer->placedHeapLock);
++
++    if (slab == NULL) {
++        return NULL;
++    }
++
++    res = ID3D12Device_CreatePlacedResource(
++        renderer->device,
++        slab->heap,
++        allocation->span.offset,
++        desc,
++        initialState,
++        clearValue,
++        D3D_GUID(D3D_IID_ID3D12Resource),
++        (void **)&resource);
++    if (FAILED(res)) {
++        D3D12_INTERNAL_ReleasePlacedAllocation(allocation);
++        return NULL;
++    }
++
++    return resource;
++}
++
++/* A committed render or depth target can be used as created, but a placed one
++ * must first be cleared, discarded or wholly copied to: its heap range holds
++ * whatever the last resource left there. The texture is queued for the discard
++ * that the next submission or wait executes ahead of every command list that
++ * can use it.
++ */
++static void D3D12_INTERNAL_QueuePlacedTextureInit(
++    D3D12Renderer *renderer,
++    D3D12Texture *texture,
++    D3D12_RESOURCE_STATES defaultState,
++    D3D12_RESOURCE_STATES discardState)
++{
++    D3D12PlacedTextureInit *init;
++
++    SDL_LockMutex(renderer->placedHeapLock);
++
++    EXPAND_ARRAY_IF_NEEDED(
++        renderer->placedTextureInits,
++        D3D12PlacedTextureInit,
++        renderer->placedTextureInitCount + 1,
++        renderer->placedTextureInitCapacity,
++        (renderer->placedTextureInitCount + 1) * 2);
++
++    init = &renderer->placedTextureInits[renderer->placedTextureInitCount];
++    init->texture = texture;
++    init->defaultState = defaultState;
++    init->discardState = discardState;
++    renderer->placedTextureInitCount += 1;
++
++    // Until the fence reaches this value the queue or a command list refers to the texture
++    texture->placedInitSerial = renderer->placedInitSerial + 1;
++
++    SDL_UnlockMutex(renderer->placedHeapLock);
++}
++
+ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
+     D3D12Renderer *renderer,
+     const SDL_GPUTextureCreateInfo *createinfo,
+@@ -4415,7 +4768,15 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
+ 
+     initialState = isSwapchainTexture ? D3D12_RESOURCE_STATE_PRESENT : D3D12_INTERNAL_DefaultTextureResourceState(createinfo->usage);
+ 
+-    res = ID3D12Device_CreateCommittedResource(
++    // Swapchain and multisample textures are always committed
++    handle = (isSwapchainTexture || isMultisample) ? NULL : D3D12_INTERNAL_CreatePlacedResource(
++        renderer,
++        &desc,
++        initialState,
++        useClearValue ? &clearValue : NULL,
++        &texture->placed);
++
++    res = handle != NULL ? S_OK : ID3D12Device_CreateCommittedResource(
+         renderer->device,
+         &heapProperties,
+         heapFlags,
+@@ -4625,6 +4986,15 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
+         }
+     }
+ 
++    if (texture->placed.slab != NULL &&
++        (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))) {
++        D3D12_INTERNAL_QueuePlacedTextureInit(
++            renderer,
++            texture,
++            initialState,
++            (createinfo->usage & SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET) ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET);
++    }
++
+     D3D12_INTERNAL_SetResourceName(
+         renderer,
+         texture->resource,
+@@ -4769,7 +5139,15 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
+     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+     desc.Flags = resourceFlags;
+ 
+-    res = ID3D12Device_CreateCommittedResource(
++    // Upload, download and uniform buffers are always committed
++    handle = type != D3D12_BUFFER_TYPE_GPU ? NULL : D3D12_INTERNAL_CreatePlacedResource(
++        renderer,
++        &desc,
++        initialState,
++        NULL,
++        &buffer->placed);
++
++    res = handle != NULL ? S_OK : ID3D12Device_CreateCommittedResource(
+         renderer->device,
+         &heapProperties,
+         heapFlags,
+@@ -9498,7 +9876,10 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
+     }
+ 
+     for (Sint32 i = renderer->texturesToDestroyCount - 1; i >= 0; i -= 1) {
+-        if (SDL_GetAtomicInt(&renderer->texturesToDestroy[i]->referenceCount) == 0) {
++        // A placed render or depth target also waits for its queued or executing discard
++        if (SDL_GetAtomicInt(&renderer->texturesToDestroy[i]->referenceCount) == 0 &&
++            (renderer->texturesToDestroy[i]->placedInitSerial == 0 ||
++             ID3D12Fence_GetCompletedValue(renderer->placedInitFence) >= renderer->texturesToDestroy[i]->placedInitSerial)) {
+             D3D12_INTERNAL_DestroyTexture(
+                 renderer->texturesToDestroy[i]);
+ 
+@@ -9714,6 +10095,85 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+     return true;
+ }
+ 
++/* Discards the queued placed render and depth targets in a command list of
++ * their own, executed before the caller's: no command list that uses one of
++ * them can reach the queue ahead of its discard. The caller holds submitLock,
++ * which also guards submittingPlacedInits.
++ */
++static bool D3D12_INTERNAL_InitializePlacedTextures(
++    D3D12Renderer *renderer)
++{
++    D3D12CommandBuffer *commandBuffer;
++    D3D12BarrierBatch barrierBatch;
++    bool queued, result;
++
++    // The submission of the discards themselves leaves later textures to the next one
++    if (renderer->submittingPlacedInits) {
++        return true;
++    }
++
++    SDL_LockMutex(renderer->placedHeapLock);
++    queued = renderer->placedTextureInitCount > 0;
++    SDL_UnlockMutex(renderer->placedHeapLock);
++    if (!queued) {
++        return true;
++    }
++
++    commandBuffer = (D3D12CommandBuffer *)D3D12_AcquireCommandBuffer((SDL_GPURenderer *)renderer);
++    if (commandBuffer == NULL) {
++        return false;
++    }
++    barrierBatch.count = 0;
++
++    SDL_LockMutex(renderer->placedHeapLock);
++
++    for (Uint32 i = 0; i < renderer->placedTextureInitCount; i += 1) {
++        D3D12PlacedTextureInit *init = &renderer->placedTextureInits[i];
++
++        D3D12_INTERNAL_QueueResourceBarrier(
++            commandBuffer,
++            &barrierBatch,
++            init->defaultState,
++            init->discardState,
++            init->texture->resource,
++            (Uint32)D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++            false);
++        D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, &barrierBatch);
++
++        ID3D12GraphicsCommandList_DiscardResource(
++            commandBuffer->graphicsCommandList,
++            init->texture->resource,
++            NULL);
++
++        D3D12_INTERNAL_QueueResourceBarrier(
++            commandBuffer,
++            &barrierBatch,
++            init->discardState,
++            init->defaultState,
++            init->texture->resource,
++            (Uint32)D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++            false);
++    }
++    D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, &barrierBatch);
++
++    renderer->placedTextureInitCount = 0;
++    renderer->placedInitSerial += 1;
++
++    SDL_UnlockMutex(renderer->placedHeapLock);
++
++    renderer->submittingPlacedInits = true;
++    result = D3D12_INTERNAL_Submit((SDL_GPUCommandBuffer *)commandBuffer, NULL);
++    renderer->submittingPlacedInits = false;
++
++    // Signaled behind the discards, the fence lets their textures be destroyed again
++    ID3D12CommandQueue_Signal(
++        renderer->commandQueue,
++        renderer->placedInitFence,
++        renderer->placedInitSerial);
++
++    return result;
++}
++
+ static bool D3D12_INTERNAL_Submit(
+     SDL_GPUCommandBuffer *commandBuffer,
+     SDL_GPUFence **acquiredFence)
+@@ -9725,6 +10185,11 @@ static bool D3D12_INTERNAL_Submit(
+ 
+     SDL_LockMutex(renderer->submitLock);
+ 
++    if (!D3D12_INTERNAL_InitializePlacedTextures(renderer)) {
++        SDL_UnlockMutex(renderer->submitLock);
++        return false;
++    }
++
+     // Restore all lazily tracked dirty resources to their default states before closing
+     D3D12_INTERNAL_RestoreAllLazyResourceStates(d3d12CommandBuffer);
+ 
+@@ -9940,6 +10405,14 @@ static bool D3D12_Wait(
+ 
+     SDL_LockMutex(renderer->submitLock);
+ 
++    if (!D3D12_INTERNAL_InitializePlacedTextures(renderer)) {
++        D3D12_ReleaseFence(
++            (SDL_GPURenderer *)renderer,
++            (SDL_GPUFence *)fence);
++        SDL_UnlockMutex(renderer->submitLock);
++        return false;
++    }
++
+     if (renderer->commandQueue) {
+         // Insert a signal into the end of the command queue...
+         ID3D12CommandQueue_Signal(
+@@ -11288,6 +11761,19 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+         return NULL;
+     }
+ 
++    // Placed resources
++    res = ID3D12Device_CreateFence(
++        renderer->device,
++        0,
++        D3D12_FENCE_FLAG_NONE,
++        D3D_GUID(D3D_IID_ID3D12Fence),
++        (void **)&renderer->placedInitFence);
++    if (FAILED(res)) {
++        D3D12_INTERNAL_SetError(renderer, "Could not create the placed texture fence", res);
++        D3D12_INTERNAL_DestroyRenderer(renderer);
++        return NULL;
++    }
++
+     // Locks
+     renderer->acquireCommandBufferLock = SDL_CreateMutex();
+     renderer->acquireUniformBufferLock = SDL_CreateMutex();
+@@ -11296,6 +11782,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+     renderer->fenceLock = SDL_CreateMutex();
+     renderer->disposeLock = SDL_CreateMutex();
+     renderer->rootSignatureLock = SDL_CreateMutex();
++    renderer->placedHeapLock = SDL_CreateMutex();
+ 
+     renderer->debug_mode = debugMode;
+     renderer->allowedFramesInFlight = 2;

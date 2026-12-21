@@ -126,3 +126,19 @@ test(
         );
     },
 );
+
+// GPU buffers and single-sample textures of at most 4 MiB are placed in heap
+// slabs. The fixture fails on a D3D12 debug layer error or warning, on a D3D12
+// object that outlives the device, and when no released heap range is reused.
+test(
+    "SDL D3D12 placed resources keep their contents as heap ranges are reused",
+    { skip: !nativeTools },
+    () => {
+        const output = resolve("artifacts/test-sdl-placed-heaps");
+        mkdirSync(output, { recursive: true });
+        assert.match(
+            sdlCheck(output, "sdl-placed-heaps-check")([]),
+            /168 buffers and 120 textures kept their contents in placed heaps; [1-9]\d* of 56 buffers reused released heap ranges/,
+        );
+    },
+);

@@ -377,6 +377,13 @@
       "variants": ["vcpkg", "trimmed"]
     },
     {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-placed-resource-heaps.patch",
+      "purpose": "D3D12 GPU buffers and single-sample textures of at most 4 MiB placed in per-class heap slabs instead of committed one by one, with new placed render and depth targets discarded ahead of the next submission",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
       "library": "sdl3-image",
       "file": "native/vcpkg-overlay-ports/sdl3-image/dependencies.diff",
       "purpose": "vcpkg's dependency discovery for SDL_image codecs",
