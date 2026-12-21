@@ -304,7 +304,7 @@ struct VatFloatBits {
         VatFloatBits moved = *this;
         return moved += count;
     }
-    friend VatFloatBits operator+(
+    [[maybe_unused]] friend VatFloatBits operator+(
         difference_type count,
         const VatFloatBits& from) {
         return from + count;
