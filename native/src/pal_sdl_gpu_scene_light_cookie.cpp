@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -266,6 +267,32 @@ void prepare_light_cookie_pipeline_jobs(GpuState& state, const Engine& engine,
         jobs.emplace_back(
             [device, lcs_ptr] { lcs_ptr->blit_program = build_sdl_light_cookie_blit(device); });
     }
+}
+
+void prewarm_light_cookie_resources(GpuState& state, const Engine& engine, const Scene& scene) {
+    GpuLightCookieState& lcs = ensure_light_cookie_state(state);
+    // The first frame's update over a copy: it uploads each cookie's source through
+    // `is_srgb` and names the array that update asks for, while the kept state still
+    // sees every layer as new and copies it on its own frame.
+    LightCookieCpuState probe = lcs.cpu;
+    LightCookieUpdateResult upd{};
+    try {
+        upd = probe.update(engine, scene, [&](const StoredTexture& tex) {
+            return resolve_sdl_cookie_source(state, lcs, tex).second;
+        });
+    } catch (const std::runtime_error&) {
+        // A cookie the update refuses is its frame's to report, with that frame's values.
+        return;
+    }
+    if (!upd.needs_realloc)
+        return;
+    // `ensure_light_cookie_state` already made the single 1x1 layer.
+    if (probe.allocated_resolution > 1u || upd.required_capacity > 1u)
+        lcs.array_texture = create_sdl_cookie_array(state.device, probe.allocated_resolution,
+                                                    upd.required_capacity);
+    lcs.cpu.allocated_capacity = probe.allocated_capacity;
+    lcs.cpu.allocated_resolution = probe.allocated_resolution;
+    ++lcs.cpu.structure_version;
 }
 
 void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& scene,

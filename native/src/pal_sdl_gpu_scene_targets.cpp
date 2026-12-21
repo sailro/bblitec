@@ -941,6 +941,30 @@ void prepare_task_transmission_pipeline_jobs(GpuState& state, const Engine& engi
     }
 }
 
+void prewarm_task_transmissions(GpuState& state, const Engine& engine) {
+    for (std::uint32_t index = 0; index < engine.frame_tasks.size(); ++index) {
+        const FrameTaskRecord& task = engine.frame_tasks[index];
+        if (task.disposed || task.slot_retired || task.kind != FrameTaskKind::render ||
+            !frame_task_executes(task) || !task.transmission)
+            continue;
+        if (task.render.target.value >= engine.render_targets.size() ||
+            task.render.target.value >= state.render_targets.size() ||
+            engine.render_targets[task.render.target.value].retired)
+            continue;
+        // What `prepare_task_transmission` refuses, and a depth another owner or a
+        // geometry task supplies at the grab, stay the first frame's.
+        if (pal::resolve_render_target(engine, task.render.target, pal::task_target_user(task))
+                .swapchain)
+            continue;
+        if (task.transmission->grab_depth.value_or(false) &&
+            (transmission_uses_geometry_depth(task) ||
+             render_task_depth_target(task.render) != task.render.target))
+            continue;
+        static_cast<void>(
+            prepare_task_transmission(state, engine, TaskHandle{index, task.generation}));
+    }
+}
+
 void encode_task_transmission_grab(GpuState& state, const Engine& engine,
                                    SDL_GPUCommandBuffer* command, TaskHandle task) {
     SDL_GPUTexture* depth_texture = nullptr;

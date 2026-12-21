@@ -1162,28 +1162,14 @@ public:
             gpu_error("SDL_SubmitGPUCommandBuffer buffer batch");
     }
 
+    /** Create the initial transfer buffer ahead of the first staged write. */
+    void prewarm() { ensure_transfer(0); }
+
     /** Record into the caller's command, leaving submission to the frame owner. */
     void record(SDL_GPUCommandBuffer* command) {
         if (uploads_.empty() && texture_uploads_.empty())
             return;
-        if (transfer_capacity_ < bytes_size_) {
-            if (transfer_) {
-                SDL_ReleaseGPUTransferBuffer(device, transfer_);
-                transfer_ = nullptr;
-            }
-            const std::size_t grown =
-                std::min<std::size_t>(transfer_capacity_ * 2u, std::numeric_limits<Uint32>::max());
-            const std::size_t next_capacity =
-                std::max<std::size_t>(bytes_size_, std::max<std::size_t>(65536u, grown));
-            SDL_GPUTransferBufferCreateInfo transfer_info{};
-            transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-            transfer_info.size = gpu_u32(next_capacity);
-            transfer_ = SDL_CreateGPUTransferBuffer(device, &transfer_info);
-            if (!transfer_) {
-                gpu_error("SDL_CreateGPUTransferBuffer buffer batch");
-            }
-            transfer_capacity_ = next_capacity;
-        }
+        ensure_transfer(bytes_size_);
         // Cycling hands back a fresh backing store when the previous
         // submit still reads the kept transfer buffer, which is what
         // makes reuse across submits safe.
@@ -1236,6 +1222,28 @@ public:
     }
 
 private:
+    /** The kept transfer buffer, grown to hold `size` bytes and never below its initial 64 KiB. */
+    void ensure_transfer(std::size_t size) {
+        if (transfer_ && transfer_capacity_ >= size)
+            return;
+        if (transfer_) {
+            SDL_ReleaseGPUTransferBuffer(device, transfer_);
+            transfer_ = nullptr;
+        }
+        const std::size_t grown =
+            std::min<std::size_t>(transfer_capacity_ * 2u, std::numeric_limits<Uint32>::max());
+        const std::size_t next_capacity =
+            std::max<std::size_t>(size, std::max<std::size_t>(65536u, grown));
+        SDL_GPUTransferBufferCreateInfo transfer_info{};
+        transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transfer_info.size = gpu_u32(next_capacity);
+        transfer_ = SDL_CreateGPUTransferBuffer(device, &transfer_info);
+        if (!transfer_) {
+            gpu_error("SDL_CreateGPUTransferBuffer buffer batch");
+        }
+        transfer_capacity_ = next_capacity;
+    }
+
     struct Destination final : GpuObject {
         GpuBufferUploadBatch& batch;
         SDL_GPUBuffer* buffer;

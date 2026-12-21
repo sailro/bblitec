@@ -1498,9 +1498,114 @@ class SdlSceneRun {
         }
     };
 
+    /**
+     * The one-shot `[cpu][frame0-enc]` breakdown of `frame == 0`'s `uploaded -> encoded`
+     * interval under `BBLITE_CPU_PROFILE=1`. Each instant is billed to the innermost open
+     * phase, so the phases sum to that frame's `enc_ms`; a scope of an inactive profile is
+     * one untaken branch.
+     */
+    class Frame0EncodeProfile {
+    public:
+        enum Phase : std::uint8_t {
+            other,
+            fg_tex,
+            shadows,
+            cookies,
+            compute_prefix,
+            external,
+            vol_fog,
+            draw,
+            effects,
+            ui,
+            phase_count,
+        };
+
+        class Scope {
+        public:
+            Scope(Frame0EncodeProfile* profile, Phase phase) noexcept : profile_(profile) {
+                if (profile_)
+                    previous_ = profile_->enter(phase);
+            }
+            ~Scope() { end(); }
+            Scope(const Scope&) = delete;
+            Scope& operator=(const Scope&) = delete;
+            /** Closes the phase ahead of the scope's end. */
+            void end() noexcept {
+                if (profile_)
+                    profile_->enter(previous_);
+                profile_ = nullptr;
+            }
+
+        private:
+            Frame0EncodeProfile* profile_;
+            Phase previous_ = other;
+        };
+
+        /** Bills the time until the scope closes to `phase`. */
+        [[nodiscard]] Scope scope(Phase phase) noexcept {
+            return Scope{active_ ? this : nullptr, phase};
+        }
+
+        /** Opens the interval at the frame's `uploaded` stamp. */
+        void begin(double uploaded) noexcept {
+            ms_ = {};
+            current_ = other;
+            start_ = mark_ = uploaded;
+            active_ = true;
+        }
+
+        /** Closes the interval at the frame's `encoded` stamp and prints its one line. */
+        void finish(double encoded) {
+            if (!active_)
+                return;
+            active_ = false;
+            ms_[current_] += encoded - mark_;
+            std::fprintf(stderr,
+                         "[cpu][frame0-enc] total_ms=%.3f fg_tex_ms=%.3f shadows_ms=%.3f "
+                         "cookies_ms=%.3f compute_prefix_ms=%.3f external_ms=%.3f vol_fog_ms=%.3f "
+                         "draw_ms=%.3f effects_ms=%.3f ui_ms=%.3f other_ms=%.3f\n",
+                         encoded - start_, ms_[fg_tex], ms_[shadows], ms_[cookies],
+                         ms_[compute_prefix], ms_[external], ms_[vol_fog], ms_[draw], ms_[effects],
+                         ms_[ui], ms_[other]);
+        }
+
+    private:
+        Phase enter(Phase next) noexcept {
+            const double now = monotonic_milliseconds();
+            ms_[current_] += now - mark_;
+            mark_ = now;
+            return std::exchange(current_, next);
+        }
+
+        bool active_ = false;
+        Phase current_ = other;
+        double start_ = 0.0;
+        double mark_ = 0.0;
+        std::array<double, phase_count> ms_{};
+    };
+
+    /** The frame-0 encode phase a frame task's encoding is billed to. */
+    static Frame0EncodeProfile::Phase frame0_task_phase(const FrameTaskRecord& task) noexcept {
+        switch (task.kind) {
+        case FrameTaskKind::render:
+            return task.render.shadow_generator.value != invalid_handle
+                       ? Frame0EncodeProfile::shadows
+                       : Frame0EncodeProfile::draw;
+        case FrameTaskKind::geometry:
+        case FrameTaskKind::linear_transparent:
+            return Frame0EncodeProfile::draw;
+        case FrameTaskKind::linear_after_opaque:
+        case FrameTaskKind::volumetric_fog_dust:
+            return Frame0EncodeProfile::vol_fog;
+        default:
+            return Frame0EncodeProfile::effects;
+        }
+    }
+
     struct State : FrameSession {
         const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
         CpuStartupMark cpu_startup_mark{cpu_profile, "sdl"};
+        Frame0EncodeProfile frame0_enc;
         const std::vector<std::shared_ptr<Scene>> active_registered_scenes =
             composited_scenes(engine);
         const std::shared_ptr<Scene> active_scene = active_registered_scenes.front();
@@ -1985,9 +2090,11 @@ class SdlSceneRun {
     }
 
     /**
-     * Pre-create render-thread frame-0 textures, static effect passes, and billboard
-     * passes during `setup()` after `create_frame_graph_textures()` and `draw-pipelines`
-     * so `frame == 0` `encode()` avoids synchronous texture creation and upload stalls.
+     * Pre-create render-thread frame-0 textures, samplers, buffers, static effect passes,
+     * and billboard passes during `setup()` after `create_frame_graph_textures()` and
+     * `draw-pipelines` so `frame == 0` `encode()` avoids synchronous resource creation
+     * and upload stalls. Nothing here runs application code: external renderables bind
+     * (`ExternalRenderablePass::follow`) on their first frame.
      */
     void prewarm_frame0_resources([[maybe_unused]] std::uint32_t fg_width,
                                   [[maybe_unused]] std::uint32_t fg_height) {
@@ -2060,6 +2167,40 @@ class SdlSceneRun {
         prewarm_volumetric_fog_resources(state, engine, active_registered_scenes, fg_width,
                                          fg_height);
 #endif
+#if BBLITE_SHADOW_RECEIVERS
+        prewarm_shadow_resources(state, engine);
+#endif
+#if BBLITE_RENDER_TASK_TRANSMISSION
+        prewarm_task_transmissions(state, engine);
+#endif
+#if BBLITE_LIGHT_COOKIES
+        prewarm_light_cookie_resources(state, engine, data_.scene);
+#endif
+#if BBLITE_EXTERNAL_RENDERABLES
+        // The staging the renderables' first queue writes and zero fills copy from, on the
+        // WebGPU device the application already made.
+        if (auto* const webgpu = dynamic_cast<SdlWebGpuDevice*>(engine.webgpu_device.get());
+            webgpu && webgpu->device_identity() == state.device &&
+            std::any_of(active_registered_scenes.begin(), active_registered_scenes.end(),
+                        [](const std::shared_ptr<Scene>& active_scene) {
+                            return active_scene && active_scene->state &&
+                                   !active_scene->state->external_renderables.empty();
+                        })) {
+            prewarm_sdl_webgpu_uploads(*webgpu->owner);
+        }
+#endif
+    }
+
+    /**
+     * One empty command buffer, so the driver's first-submit initialization is `setup()`'s
+     * rather than the first frame's.
+     */
+    void submit_warmup_command() {
+        SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(data_.resources.state.device)};
+        if (!command)
+            gpu_error("SDL_AcquireGPUCommandBuffer warmup");
+        if (!command.submit())
+            gpu_error("SDL_SubmitGPUCommandBuffer warmup");
     }
 
     /** Every task's draw lists, or only those of `only`. */
@@ -3335,6 +3476,7 @@ public:
         }
         cpu_startup_mark("draw-pipelines");
         prewarm_frame0_resources(fg_width, fg_height);
+        submit_warmup_command();
         cpu_startup_mark("frame0-resources");
 
 #if BBLITE_HAS_TEXT
@@ -3356,6 +3498,7 @@ public:
         // shares one copy-pass submission instead of paying a
         // transfer-buffer create/release per frame.
         data_.frame_buffer_uploads.emplace(state.device);
+        data_.frame_buffer_uploads->prewarm();
 #if BBLITE_DEVICE_RECOVERY
         data_.draw_count_scope.emplace(engine);
 #endif
@@ -3953,7 +4096,9 @@ public:
                 (!data.engine.render_targets.empty() &&
                  (data.resources.state.render_targets.size() != data.engine.render_targets.size() ||
                   data.resources.state.render_targets_version !=
-                      data.engine.render_targets_version));
+                      data.engine.render_targets_version ||
+                  data.resources.state.frame_graph_width != frame.width ||
+                  data.resources.state.frame_graph_height != frame.height));
             if (need_fg_refresh) {
                 if (!data.engine.render_targets.empty())
                     create_frame_graph_textures(data.resources.state, data.engine,
@@ -3962,6 +4107,8 @@ public:
                 refresh_active_shadow_task_meshes();
                 rebuild_task_draw_lists();
 #endif
+                // What `setup()` pre-created for the targets this refresh replaced.
+                prewarm_frame0_resources(frame.width, frame.height);
             }
             std::vector<std::function<void()>> jobs;
             std::vector<std::uint32_t> shader_variants_to_load;
@@ -3986,6 +4133,8 @@ public:
         }
 #endif
         frame.uploaded = data.cpu_profile ? monotonic_milliseconds() : 0.0;
+        if (data.cpu_profile && data.frame == 0)
+            data.frame0_enc.begin(frame.uploaded);
     }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
@@ -4043,6 +4192,8 @@ public:
         [[maybe_unused]] const bool linear_scene_enabled =
             transmission_enabled || volumetric_fog_enabled;
         [[maybe_unused]] auto& state = data_.resources.state;
+        Frame0EncodeProfile& enc_profile = data_.frame0_enc;
+        using EncPhase = Frame0EncodeProfile;
         struct ScopedLazyPsoTrack {
             GpuState& tracked;
             bool active = false;
@@ -4118,7 +4269,8 @@ public:
         swapchain_opaque = scene_pass_clear_color(scene).a >= 1.0f;
 #if BBLITE_COMPUTE_FRAME_GRAPH
         SdlGpuCommand surface_command{nullptr};
-        if (compute_frame_prefix_deferred(engine)) {
+        if (const auto prefix_phase = enc_profile.scope(EncPhase::compute_prefix);
+            compute_frame_prefix_deferred(engine)) {
             surface_command = std::move(command);
             command = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(state.device)};
             if (!command)
@@ -4144,15 +4296,21 @@ public:
 #endif
         current_frame().graph = scene.has_frame_passes();
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
-        current_frame().ui_frame = &record_ui_rml_frame(*data_.resources.ui_runtime, width, height);
-        current_frame().present_swapchain = swapchain;
-        swapchain = state.ui_readable_surface.target(
-            state.device, swapchain, swapchain_format, width, height,
-            ui_frame_reads_target(*current_frame().ui_frame) &&
-                !(capture_frame && data_.frame_options.capture_ui));
+        {
+            const auto ui_phase = enc_profile.scope(EncPhase::ui);
+            current_frame().ui_frame =
+                &record_ui_rml_frame(*data_.resources.ui_runtime, width, height);
+            current_frame().present_swapchain = swapchain;
+            swapchain = state.ui_readable_surface.target(
+                state.device, swapchain, swapchain_format, width, height,
+                ui_frame_reads_target(*current_frame().ui_frame) &&
+                    !(capture_frame && data_.frame_options.capture_ui));
+        }
 #endif
-        if (!engine.render_targets.empty())
+        if (!engine.render_targets.empty()) {
+            const auto fg_tex_phase = enc_profile.scope(EncPhase::fg_tex);
             create_frame_graph_textures(state, engine, swapchain_format, width, height);
+        }
 
         // Every registered scene's frame graph (`whole_frame`), or, after a
         // direct scene pass, what each later scene records.
@@ -4203,6 +4361,7 @@ public:
                         graph_scene, engine, geometry_pass_camera(engine, graph_scene),
                         graph_extent.width, graph_extent.height);
 #if BBLITE_SHADOW_RECEIVERS
+                    auto shadows_phase = enc_profile.scope(EncPhase::shadows);
                     update_shadow_generators(state, graph_scene, engine, frame_buffer_uploads);
                     if (const std::vector<TaskHandle> moved =
                             take_moved_task_lists(state.shadow_refresh);
@@ -4222,6 +4381,7 @@ public:
                     // buffer; publish that rewrite before any caster or colour
                     // draw in this command buffer reads it.
                     sync_shader_storage_buffers(state, engine, frame_buffer_uploads);
+                    shadows_phase.end();
 #endif
                     // Pre-stage steady-frame geometry task params so they share the
                     // single pre-graph transfer map and copy pass instead of opening
@@ -4994,7 +5154,10 @@ public:
                     if (graph_layer == 0)
                         data_.gpu_pass_profiler.begin_frame(state.device, data_.frame);
 #if BBLITE_LIGHT_COOKIES
-                    prepare_light_cookies(state, engine, graph_scene, command);
+                    {
+                        const auto cookies_phase = enc_profile.scope(EncPhase::cookies);
+                        prepare_light_cookies(state, engine, graph_scene, command);
+                    }
 #endif
                     const auto& frame_passes = graph_scene.frame_passes();
                     const RenderTargetHandle linear_scene_color_target =
@@ -5106,6 +5269,7 @@ public:
                         const auto timing_scope = timing_sequence.scoped_task(engine, handle);
 #if BBLITE_COMPUTE_FRAME_GRAPH
                         if (task.kind == FrameTaskKind::compute) {
+                            const auto prefix_phase = enc_profile.scope(EncPhase::compute_prefix);
                             if (surface_command) {
                                 if (!command.submit())
                                     gpu_error("SDL_SubmitGPUCommandBuffer shadow prefix");
@@ -5122,6 +5286,7 @@ public:
                             continue;
                         }
 #endif
+                        const auto task_phase = enc_profile.scope(frame0_task_phase(task));
                         const auto pass_profile_scope = data_.gpu_pass_profiler.scope(
                             command, [&]() -> std::string { return gpu_pass_profile_name(task); });
 #if BBLITE_HAS_TAA
@@ -5614,6 +5779,7 @@ public:
                             }
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
+                            auto external_phase = enc_profile.scope(EncPhase::external);
 #if BBLITE_PINNED_MATERIALS
                             // The task's block, which its draws push, written before its
                             // external renderables' group reads it.
@@ -5651,6 +5817,7 @@ public:
                                           open_task_frame);
                             if (task_frame)
                                 task_frame->encode(command);
+                            external_phase.end();
 #else
                         const ExternalRenderablePass* const task_externals = nullptr;
 #endif
@@ -5658,6 +5825,7 @@ public:
                             if ((task.render.scene_stages ||
                                  task.render.volumetric_fog_after_opaque) &&
                                 graph_scene.volumetric_fog) {
+                                const auto fog_phase = enc_profile.scope(EncPhase::vol_fog);
                                 prepare_volumetric_fog_surfaces_before_opaque(state, engine,
                                                                               graph_scene, command);
                             }
@@ -5782,6 +5950,7 @@ public:
                             const auto after_opaque_fog = [&]() -> SDL_GPURenderPass* {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
                                 if (will_run_volumetric_fog) {
+                                    const auto fog_phase = enc_profile.scope(EncPhase::vol_fog);
                                     task_pass.end();
                                     record_volumetric_fog_phase(
                                         state, engine, graph_scene, *task_camera, command,
@@ -6812,6 +6981,7 @@ public:
                                  clear_color.a}
                     : SDL_FColor{clear_color.r, clear_color.g, clear_color.b, clear_color.a};
             const SdlOptimizedClear scene_color_clear{scene_clear_color, std::nullopt};
+            auto fg_tex_phase = enc_profile.scope(EncPhase::fg_tex);
             if (capture_frame || linear_scene_enabled) {
                 create_color(state,
                              linear_scene_enabled ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
@@ -6833,11 +7003,16 @@ public:
                                                    : swapchain_format,
                               width, height, scene_color_clear);
             create_depth(state, width, height);
+            fg_tex_phase.end();
 #if BBLITE_LIGHT_COOKIES
-            prepare_light_cookies(state, engine, scene, command);
+            {
+                const auto cookies_phase = enc_profile.scope(EncPhase::cookies);
+                prepare_light_cookies(state, engine, scene, command);
+            }
 #endif
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
             if (volumetric_fog_enabled) {
+                const auto fog_phase = enc_profile.scope(EncPhase::vol_fog);
                 prepare_volumetric_fog_surfaces_before_opaque(state, engine, scene, command);
             }
 #endif
@@ -6892,6 +7067,7 @@ public:
 #if BBLITE_EXTERNAL_RENDERABLES
             // External renderables bind to this pass's target, update, and encode
             // their batches' compute into the frame's command buffer before the pass.
+            auto external_phase = enc_profile.scope(EncPhase::external);
             std::shared_ptr<SdlWebGpuCommandEncoder> external_frame;
             const auto open_external_frame = [&]() -> GpuCommandEncoderHandle {
                 external_frame =
@@ -6913,7 +7089,9 @@ public:
                 open_external_frame);
             if (external_frame)
                 external_frame->encode(command);
+            external_phase.end();
 #endif
+            auto draw_phase = enc_profile.scope(EncPhase::draw);
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
             const SdlThinCullPassOverrides main_thin_cull =
                 camera ? run_sdl_thin_instance_cull(
@@ -6998,6 +7176,7 @@ public:
 #endif
             const auto draw_external = [&]([[maybe_unused]] std::size_t index) {
 #if BBLITE_EXTERNAL_RENDERABLES
+                const auto external_draw_phase = enc_profile.scope(EncPhase::external);
                 if (externals->draw(
                         SdlWebGpuDevice::lend_render_pass(externals->lent, command, pass,
                                                           split_pass ? &pass_drawn : nullptr,
@@ -7286,6 +7465,7 @@ public:
                 case upstream::RenderStage::transparent:
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
                     if (volumetric_fog_enabled && camera) {
+                        const auto fog_phase = enc_profile.scope(EncPhase::vol_fog);
                         restart_scene_pass([&] {
                             record_volumetric_fog_phase(state, engine, scene, *camera, command,
                                                         color_info.texture, state.depth, width,
@@ -7358,9 +7538,11 @@ public:
 #if BBLITE_HAS_TEXT || BBLITE_NODE_GEOMETRY_VARIANTS > 0
             capture_render_state();
 #endif
+            draw_phase.end();
             visible_color = capture_frame ? state.color : swapchain;
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
             if (linear_scene_enabled) {
+                const auto effects_phase = enc_profile.scope(EncPhase::effects);
                 encode_sdl_image_processing(state, command, scene,
                                             state.per_sample_image_processing ? state.msaa_color
                                                                               : state.color);
@@ -7379,6 +7561,7 @@ public:
             // colour, in registration order. Rendering before the blit keeps
             // screenshots and presentation on the same composed image.
             if (!engine.sprite_renderer_contexts().empty()) {
+                const auto sprites_phase = enc_profile.scope(EncPhase::draw);
                 for (const SpriteRendererHandle handle : engine.sprite_renderer_contexts()) {
                     if (handle.value >= sprite_passes.size()) {
                         throw std::runtime_error("A SpriteRenderer created after the scene frame "
@@ -7468,9 +7651,11 @@ public:
             if (!ui_target) {
                 throw std::runtime_error("Frame graph did not present a native UI target.");
             }
+            auto ui_phase = data_.frame0_enc.scope(Frame0EncodeProfile::ui);
             render_sprite_ui_sdl_gpu_frame(state.device, command, ui_target, swapchain_format,
                                            state.ui, *current_frame().ui_frame, nullptr, nullptr,
                                            state.ui_samples);
+            ui_phase.end();
             if (ui_target != swapchain) {
                 // The graph presented before the overlay was recorded.
                 // Present the same composite that the explicit UI
@@ -7488,6 +7673,7 @@ public:
                 encode_sdl_gpu_timestamp(command, *frame_timer);
             present_readable_surface();
             current_frame().encoded = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
+            data_.frame0_enc.finish(current_frame().encoded);
             if (current_frame().capture_save && !capture_texture) {
                 throw std::runtime_error("Frame graph did not present a capture source.");
             }
@@ -7507,6 +7693,7 @@ public:
             if (capture_frame && capture_ui) {
                 // Render the UI into the readback texture, then present that
                 // exact result below.
+                const auto ui_phase = data_.frame0_enc.scope(Frame0EncodeProfile::ui);
                 render_sprite_ui_sdl_gpu_frame(
                     state.device, command, visible_color, swapchain_format, state.ui,
                     *current_frame().ui_frame, nullptr, nullptr, state.ui_samples);
@@ -7526,6 +7713,7 @@ public:
                 // A canvas-only attribution capture omits the UI from
                 // `visible_color` but still draws it over the presented
                 // swapchain.
+                const auto ui_phase = data_.frame0_enc.scope(Frame0EncodeProfile::ui);
                 render_sprite_ui_sdl_gpu_frame(state.device, command, swapchain, swapchain_format,
                                                state.ui, *current_frame().ui_frame, nullptr,
                                                nullptr, state.ui_samples);
@@ -7535,6 +7723,7 @@ public:
                 encode_sdl_gpu_timestamp(command, *frame_timer);
             present_readable_surface();
             current_frame().encoded = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
+            data_.frame0_enc.finish(current_frame().encoded);
             if (current_frame().capture_save) {
                 save_texture_png(state.device, command, visible_color, swapchain_format, width,
                                  height, screenshot_path);

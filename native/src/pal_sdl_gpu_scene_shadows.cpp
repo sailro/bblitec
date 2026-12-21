@@ -16,6 +16,7 @@ inline namespace sdl_scene {
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_SHADOW_RECEIVERS && BBLITE_SHADOWS_ESM
 namespace {
 SDL_GPUGraphicsPipeline* build_esm_blur_pipeline(SDL_GPUDevice* device, std::uint32_t esm_index) {
+    const ScopedSdlLazyPsoBuild lazy_pso_track;
     const upstream::EsmShadowResources& resources = upstream::esm_shadow_resources[esm_index];
     const std::string stem = "shadow-blur-" + std::to_string(esm_index);
     // The `.slots` sidecars are the only authority on which register each
@@ -138,33 +139,9 @@ void run_esm_blur(GpuState& state, SDL_GPUCommandBuffer* command, std::uint32_t 
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_SHADOW_RECEIVERS
-void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engine,
-                              GpuBufferUploadBatch& uploads) {
-    if (engine.shadow_generators.empty())
-        return;
-    for (std::size_t index = 0; index < state.shadow_generators.size(); ++index) {
-        if (engine.shadow_generators[index].map_target.value != invalid_handle)
-            continue;
-        auto& retired = state.shadow_generators[index];
-        if (retired.info)
-            SDL_ReleaseGPUBuffer(state.device, retired.info);
-        retired = {};
-    }
-#if BBLITE_SHADOWS_ESM
-    mark_active_esm_maps(engine, state.active_esm_maps, state.esm_blurs.size());
-    for (std::uint32_t index = 0; index < state.esm_blurs.size(); ++index) {
-        if (!state.active_esm_maps[index])
-            state.esm_blurs[index].clear(state.device);
-    }
-#endif
-    if (state.shadow_generators.size() < engine.shadow_generators.size()) {
-        state.shadow_generators.resize(engine.shadow_generators.size());
-    }
-    state.shadow_light_slots.assign(scene.lights.size(), invalid_handle);
-    for_each_shadow_generator(scene, engine,
-                              [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
-                                  state.shadow_light_slots[slot] = handle.value;
-                              });
+namespace {
+/** The comparison (PCF) and filtering (ESM) samplers every receiver binds, created once. */
+void ensure_shadow_samplers(GpuState& state) {
     if (!state.shadow_comparison_sampler) {
         SDL_GPUSamplerCreateInfo info{};
         // The pinned PCF generator's own sampler: a comparison sampler under
@@ -210,6 +187,54 @@ void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engin
             gpu_error("SDL_CreateGPUSampler shadow filtering");
         }
     }
+}
+} // namespace
+
+void prewarm_shadow_resources(GpuState& state, const Engine& engine) {
+    if (engine.shadow_generators.empty())
+        return;
+    ensure_shadow_samplers(state);
+#if BBLITE_SHADOWS_ESM
+    // The generators `mark_active_esm_maps` keeps: any other blur is cleared by the first update.
+    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
+        if (generator.filter != ShadowFilter::esm_directional ||
+            generator.map_target.value >= state.render_targets.size())
+            continue;
+        if (SDL_GPUTexture* const source =
+                handle_at(state.render_targets, generator.map_target).color)
+            static_cast<void>(ensure_esm_blur(state, generator, source));
+    }
+#endif
+}
+
+void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engine,
+                              GpuBufferUploadBatch& uploads) {
+    if (engine.shadow_generators.empty())
+        return;
+    for (std::size_t index = 0; index < state.shadow_generators.size(); ++index) {
+        if (engine.shadow_generators[index].map_target.value != invalid_handle)
+            continue;
+        auto& retired = state.shadow_generators[index];
+        if (retired.info)
+            SDL_ReleaseGPUBuffer(state.device, retired.info);
+        retired = {};
+    }
+#if BBLITE_SHADOWS_ESM
+    mark_active_esm_maps(engine, state.active_esm_maps, state.esm_blurs.size());
+    for (std::uint32_t index = 0; index < state.esm_blurs.size(); ++index) {
+        if (!state.active_esm_maps[index])
+            state.esm_blurs[index].clear(state.device);
+    }
+#endif
+    if (state.shadow_generators.size() < engine.shadow_generators.size()) {
+        state.shadow_generators.resize(engine.shadow_generators.size());
+    }
+    state.shadow_light_slots.assign(scene.lights.size(), invalid_handle);
+    for_each_shadow_generator(scene, engine,
+                              [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
+                                  state.shadow_light_slots[slot] = handle.value;
+                              });
+    ensure_shadow_samplers(state);
     pal::refresh_shadow_generators(
         scene, engine, state.shadow_refresh,
         [&](const ShadowGeneratorRecord& generator, ShadowGeneratorHandle handle, std::size_t,

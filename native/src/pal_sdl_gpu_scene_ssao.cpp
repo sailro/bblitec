@@ -13,6 +13,7 @@
 #include "pal_sdl_gpu_timestamp.hpp"
 #include "pal_sdl_gpu_webgpu.hpp"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
@@ -173,6 +174,14 @@ SDL_GPUSampler* ssao_sampler(GpuSsaoState& ssao, bool min_linear, bool mag_linea
     if (!slot)
         gpu_error("SDL_CreateGPUSampler SSAO");
     return slot.get();
+}
+
+/** `enablePbrSsao`'s neutral visibility, uploaded on first use. */
+SDL_GPUTexture* ssao_neutral(GpuSsaoState& ssao) {
+    if (!ssao.neutral)
+        ssao.neutral = OwnedSdlTexture{
+            upload_texture(ssao.device, TextureData{}, false, {255, 255, 255, 255}), {ssao.device}};
+    return ssao.neutral.get();
 }
 
 /** A plan sampler. */
@@ -560,22 +569,14 @@ GpuSsaoState& ssao_state(GpuState& state) {
 
 void prewarm_ssao_resources(GpuState& state, const Engine& engine, std::uint32_t width,
                             std::uint32_t height) {
-    bool any_ssao_task = false;
-    for (const FrameTaskRecord& record : engine.frame_tasks) {
-        if (!record.disposed && !record.slot_retired && record.kind == FrameTaskKind::ssao) {
-            any_ssao_task = true;
-            break;
-        }
-    }
-    if (!any_ssao_task)
+    // A disposed task's slot still names the neutral texture its PBR plugin samples.
+    if (std::none_of(
+            engine.frame_tasks.begin(), engine.frame_tasks.end(),
+            [](const FrameTaskRecord& record) { return record.kind == FrameTaskKind::ssao; }))
         return;
 
     GpuSsaoState& ssao = ssao_state(state);
-    if (!ssao.neutral) {
-        ssao.neutral = OwnedSdlTexture{
-            upload_texture(ssao.device, TextureData{}, false, {255, 255, 255, 255}),
-            {ssao.device}};
-    }
+    static_cast<void>(ssao_neutral(ssao));
     for (bool min_linear : {false, true}) {
         for (bool mag_linear : {false, true})
             static_cast<void>(ssao_sampler(ssao, min_linear, mag_linear));
@@ -713,10 +714,7 @@ SdlDynamicPluginBinding ssao_pbr_binding(GpuState& state, const Engine& engine,
     const SsaoPbrSampling sampling = ssao_pbr_sampling(engine, material, ssao.tasks, pass);
     if (sampling.use_output)
         return {{ssao_output_texture(state, engine, sampling.task), nearest}, sampling.version};
-    if (!ssao.neutral)
-        ssao.neutral = OwnedSdlTexture{
-            upload_texture(ssao.device, TextureData{}, false, {255, 255, 255, 255}), {ssao.device}};
-    return {{ssao.neutral.get(), nearest}, sampling.version};
+    return {{ssao_neutral(ssao), nearest}, sampling.version};
 }
 
 [[maybe_unused]] const bool ssao_owner_registered =

@@ -198,6 +198,27 @@ inline void record_sdl_webgpu_uploads(SdlWebGpuOwner& owner, SDL_GPUCommandBuffe
     owner.upload_used = 0;
     owner.upload_cycle = true;
 }
+/** A fresh upload ring holding at least `count` bytes: 4 MiB, or twice the one it replaces. */
+inline void grow_sdl_webgpu_upload_ring(SdlWebGpuOwner& owner, std::uint64_t count) {
+    auto* device = owner.live_device();
+    owner.unmap_upload_ring();
+    const std::uint64_t capacity = std::max<std::uint64_t>(
+        {std::uint64_t{4} << 20, std::uint64_t{owner.upload_capacity} * 2, count});
+    SDL_GPUTransferBufferCreateInfo info{};
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    info.size = gpu_u32(static_cast<std::size_t>(capacity));
+    owner.upload_ring = owner.adopt<SdlWebGpuTransferLease>(
+        SDL_CreateGPUTransferBuffer(device, &info), "SDL_CreateGPUTransferBuffer uploads");
+    owner.upload_capacity = info.size;
+    owner.upload_used = 0;
+    owner.upload_cycle = false;
+}
+/** The upload ring and the largest zero bytes, created ahead of the first staged write. */
+inline void prewarm_sdl_webgpu_uploads(SdlWebGpuOwner& owner) {
+    if (!owner.upload_ring)
+        grow_sdl_webgpu_upload_ring(owner, 0);
+    ensure_sdl_webgpu_zeros(owner, 1u << 20);
+}
 /** Submits the staged uploads on a command buffer of their own. */
 inline void submit_sdl_webgpu_uploads(SdlWebGpuOwner& owner) {
     if (owner.uploads.empty())
@@ -224,19 +245,8 @@ inline std::uint32_t stage_sdl_webgpu_upload(SdlWebGpuOwner& owner,
     };
     if (owner.upload_ring && aligned() + count > owner.upload_capacity && !owner.uploads.empty())
         submit_sdl_webgpu_uploads(owner);
-    if (!owner.upload_ring || aligned() + count > owner.upload_capacity) {
-        owner.unmap_upload_ring();
-        const std::uint64_t capacity = std::max<std::uint64_t>(
-            {std::uint64_t{4} << 20, std::uint64_t{owner.upload_capacity} * 2, count});
-        SDL_GPUTransferBufferCreateInfo info{};
-        info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        info.size = gpu_u32(static_cast<std::size_t>(capacity));
-        owner.upload_ring = owner.adopt<SdlWebGpuTransferLease>(
-            SDL_CreateGPUTransferBuffer(device, &info), "SDL_CreateGPUTransferBuffer uploads");
-        owner.upload_capacity = info.size;
-        owner.upload_used = 0;
-        owner.upload_cycle = false;
-    }
+    if (!owner.upload_ring || aligned() + count > owner.upload_capacity)
+        grow_sdl_webgpu_upload_ring(owner, count);
     const auto start = static_cast<std::uint32_t>(aligned());
     if (!owner.upload_mapped) {
         owner.upload_mapped = static_cast<std::uint8_t*>(
@@ -1283,6 +1293,7 @@ struct SdlWebGpuDevice : GpuDevice {
                 ->code,
             *descriptor.fragment->entry_point, "frag");
         auto* device = owner->live_device();
+        const ScopedSdlLazyPsoBuild lazy_pso_track;
         PinnedStage vertex = load_sdl_webgpu_stage(vertex_stem, [&] {
             return load_pinned_stage(device, vertex_stem, SDL_GPU_SHADERSTAGE_VERTEX);
         });

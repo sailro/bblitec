@@ -590,6 +590,22 @@ build_sdl_fog_dust_draw(SDL_GPUDevice* device, const std::string& prefix,
     return {std::move(draw_vertex_slots), std::move(draw_pipeline)};
 }
 
+/** The dust instance's visible-mote buffer, sized for `count` motes in capacity steps. */
+void ensure_sdl_fog_dust_visible(GpuState& state, SdlFogDustInstance& dinst, std::uint32_t count) {
+    constexpr std::uint32_t kMaxSdlVisible = 4u * 1024u * 1024u;
+    const std::uint32_t wanted =
+        (std::min)(((count + kFogDustCapacityStep - 1u) / kFogDustCapacityStep) *
+                       kFogDustCapacityStep,
+                   kMaxSdlVisible);
+    if (!dinst.visible || dinst.capacity != wanted) {
+        dinst.visible = create_sdl_storage_buffer(state.device, static_cast<Uint32>(wanted * 16u),
+                                                  SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                                                      SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
+                                                  "SDL_CreateGPUBuffer fog-dust-visible");
+        dinst.capacity = wanted;
+    }
+}
+
 } // namespace
 
 void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
@@ -803,9 +819,20 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
 void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
                                       const std::vector<std::shared_ptr<Scene>>& scenes,
                                       std::uint32_t fg_width, std::uint32_t fg_height) {
+    SdlGpuCommand command{nullptr};
+    const auto ensure_command = [&]() -> SDL_GPUCommandBuffer* {
+        if (!command) {
+            command = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(state.device)};
+            if (!command)
+                gpu_error("SDL_AcquireGPUCommandBuffer volumetric fog prewarm");
+        }
+        return command.get();
+    };
     for (const std::shared_ptr<Scene>& scene : scenes) {
         if (!scene || !scene->state || !scene->volumetric_fog)
             continue;
+        // The fallbacks every fog scene's surfaces bind, with their one upload submit.
+        GpuVolumetricFogState& vfs = ensure_volumetric_fog_state(state);
         const VolumetricFogHandle handle = *scene->volumetric_fog;
         if (handle.value >= engine.volumetric_fogs.size())
             continue;
@@ -867,7 +894,52 @@ void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
             inst.cpu.temporal_reset = true;
             inst.cpu.params_initialized = false;
         }
+
+        // `prepare_volumetric_fog_frame`'s mask walk, ahead of the fog's first frame: that
+        // frame commits its volumes block whether or not it uploads a mask.
+        if (fog.volumes_enabled && fog.volume_mask_count > 0 && !inst.cpu.volumes_initialized) {
+            if (inst.volume_masks.size() < fog.volume_mask_count)
+                inst.volume_masks.resize(fog.volume_mask_count);
+            std::vector<std::uint64_t>& uploaded = inst.cpu.uploaded_volume_mask_ids;
+            if (uploaded.size() < fog.volume_mask_count)
+                uploaded.resize(fog.volume_mask_count, 0);
+            for (const FogVolumeHandle volume_handle : fog.volumes) {
+                if (volume_handle.value >= engine.fog_volumes.size())
+                    continue;
+                const FogVolumeRecord& volume = engine.fog_volumes[volume_handle.value];
+                if (volume.mask_slot == 0 || volume.mask_slot > fog.volume_mask_count ||
+                    !volume.density_mask_texture)
+                    continue;
+                const std::size_t idx = volume.mask_slot - 1u;
+                if (uploaded[idx] == volume.density_mask_texture->identity)
+                    continue;
+                inst.volume_masks[idx] = create_sdl_3d_r8unorm(
+                    state.device, ensure_command(), *volume.density_mask_texture,
+                    "SDL_CreateGPUTexture fog-volume-mask");
+                uploaded[idx] = volume.density_mask_texture->identity;
+            }
+        }
+
+        for (const TaskHandle task_handle : scene->frame_passes()) {
+            if (task_handle.value >= engine.frame_tasks.size())
+                continue;
+            const FrameTaskRecord& task = handle_at(engine.frame_tasks, task_handle);
+            if (task.disposed || task.slot_retired ||
+                task.kind != FrameTaskKind::volumetric_fog_dust || !frame_task_executes(task) ||
+                task.volumetric_fog_dust.fog != handle)
+                continue;
+            // The task's first-frame mote count, from copies its time and drift advance on.
+            VolumetricFogDustCpuState probe_cpu{};
+            auto probe = task.volumetric_fog_dust;
+            const VolumetricFogDustPrep prep =
+                prepare_volumetric_fog_dust(probe_cpu, probe, 0.0, target_w, target_h);
+            if (prep.active)
+                ensure_sdl_fog_dust_visible(state, vfs.dust_instances[task_handle.value],
+                                            prep.count);
+        }
     }
+    if (command && !command.submit())
+        gpu_error("SDL_SubmitGPUCommandBuffer volumetric fog prewarm");
 }
 
 void prepare_volumetric_fog_surfaces_before_opaque(GpuState& state, const Engine& engine,
@@ -1425,18 +1497,7 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
             "SDL_CreateGPUBuffer fog-dust-draw");
     }
 
-    constexpr std::uint32_t kMaxSdlVisible = 4u * 1024u * 1024u;
-    const std::uint32_t wanted =
-        (std::min)(((prep.count + kFogDustCapacityStep - 1u) / kFogDustCapacityStep) *
-                       kFogDustCapacityStep,
-                   kMaxSdlVisible);
-    if (!dinst.visible || dinst.capacity != wanted) {
-        dinst.visible = create_sdl_storage_buffer(state.device, static_cast<Uint32>(wanted * 16u),
-                                                  SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
-                                                      SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
-                                                  "SDL_CreateGPUBuffer fog-dust-visible");
-        dinst.capacity = wanted;
-    }
+    ensure_sdl_fog_dust_visible(state, dinst, prep.count);
 
     const std::array<std::uint32_t, 4> reset_args{4u, 0u, 0u, 0u};
     vfs.uploads.update(dinst.draw_args.get(), reset_args.data(),

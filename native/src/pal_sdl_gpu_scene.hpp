@@ -2009,6 +2009,8 @@ void encode_task_transmission_grab(GpuState& state, const Engine& engine,
 void prepare_task_transmission_pipeline_jobs(GpuState& state, const Engine& engine,
                                              std::vector<std::function<void()>>& jobs,
                                              bool include_disabled = false);
+/** Pre-create the grab textures of each executing task whose creation refuses nothing. */
+void prewarm_task_transmissions(GpuState& state, const Engine& engine);
 /** A material slot's binding of a task grab's colour or depth. */
 SDL_GPUTextureSamplerBinding task_transmission_binding(GpuState& state, const Engine& engine,
                                                        const RenderTextureRef& reference);
@@ -2587,6 +2589,9 @@ void run_esm_blur(GpuState& state, SDL_GPUCommandBuffer* command, std::uint32_t 
 void prepare_esm_blur_pipeline_jobs(GpuState& state, const Engine& engine,
                                     std::vector<std::function<void()>>& jobs);
 #endif
+
+/** Pre-create the receiver samplers and each active ESM generator's blur during setup. */
+void prewarm_shadow_resources(GpuState& state, const Engine& engine);
 
 void update_shadow_generators(GpuState& state, const Scene& scene, Engine& engine,
                               GpuBufferUploadBatch& uploads);
@@ -3199,7 +3204,7 @@ void record_screen_space_task(GpuState& state, Engine& engine, TaskHandle handle
 /** Enqueue parallel compilation of every SSAO program not yet built. */
 void prepare_ssao_pipeline_jobs(GpuState& state, std::vector<std::function<void()>>& jobs);
 
-/** Pre-create neutral SSAO texture, samplers, and active task textures/buffers during setup. */
+/** Pre-create the neutral SSAO texture, samplers, and active task textures/buffers during setup. */
 void prewarm_ssao_resources(GpuState& state, const Engine& engine, std::uint32_t width,
                             std::uint32_t height);
 
@@ -3265,7 +3270,10 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
                                           const std::vector<std::shared_ptr<Scene>>& scenes,
                                           std::vector<std::function<void()>>& jobs,
                                           bool include_disabled = false);
-/** Pre-create active volumetric fog 3D froxel volumes and surface buffers during setup. */
+/**
+ * Pre-create active volumetric fog 3D froxel volumes, surface buffers, volume masks and dust
+ * instance buffers during setup.
+ */
 void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
                                       const std::vector<std::shared_ptr<Scene>>& scenes,
                                       std::uint32_t fg_width, std::uint32_t fg_height);
@@ -3302,6 +3310,11 @@ void prepare_light_cookie_pipeline_jobs(GpuState& state, const Engine& engine,
                                         const std::vector<std::shared_ptr<Scene>>& scenes,
                                         std::vector<std::function<void()>>& jobs,
                                         bool include_disabled = false);
+/**
+ * Pre-create the light-cookie state, upload the cookie sources `scene` binds and allocate the
+ * array its first frame copies them into.
+ */
+void prewarm_light_cookie_resources(GpuState& state, const Engine& engine, const Scene& scene);
 void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& scene,
                            SDL_GPUCommandBuffer* command);
 std::pair<SDL_GPUTexture*, SDL_GPUSampler*> light_cookie_active_texture(GpuState& state);
