@@ -77,7 +77,7 @@ export class VatLowerer {
 
 #include <algorithm>
 ${options.prepared ? "#include <array>\n" : ""}#include <cmath>
-${options.prepared ? "#include <cstring>\n#include <iterator>\n" : ""}#include <limits>
+${options.prepared ? "#include <compare>\n#include <cstring>\n#include <iterator>\n" : ""}#include <limits>
 #include <stdexcept>
 ${options.prepared ? "#include <unordered_map>\n" : ""}
 namespace bbl {
@@ -293,10 +293,32 @@ struct VatFloatBits {
         ++*this;
         return before;
     }
+    VatFloatBits& operator-=(difference_type count) { return *this += -count; }
+    VatFloatBits& operator--() { return *this -= 1; }
+    VatFloatBits operator--(int) {
+        const VatFloatBits before = *this;
+        --*this;
+        return before;
+    }
+    VatFloatBits operator+(difference_type count) const {
+        VatFloatBits moved = *this;
+        return moved += count;
+    }
+    friend VatFloatBits operator+(
+        difference_type count,
+        const VatFloatBits& from) {
+        return from + count;
+    }
+    VatFloatBits operator-(difference_type count) const {
+        VatFloatBits moved = *this;
+        return moved -= count;
+    }
     difference_type operator-(const VatFloatBits& other) const {
         return (at - other.at) / stride;
     }
-    bool operator==(const VatFloatBits& other) const { return at == other.at; }
+    float operator[](difference_type index) const { return *(*this + index); }
+    // Orders by address, and declares the matching equality.
+    auto operator<=>(const VatFloatBits&) const = default;
 };
 
 // Where sharing looks for a payload's equal: its width and length, then a
