@@ -1,7 +1,11 @@
 #pragma once
 #include <bblite/pal_construction.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <span>
@@ -85,5 +89,100 @@ void advance_performance_milliseconds(double delta_ms);
  * BBLITE_MEM_PROFILE uses this to measure whether a long run's memory settles.
  */
 std::size_t process_working_set_bytes();
+
+/**
+ * Lightweight Phase 2 cold-startup telemetry gated on `BBLITE_CPU_PROFILE=1`.
+ * Header-only and `steady_clock`-backed so standalone test fixtures that do
+ * not link `pal.cpp` incur zero external symbol dependencies, and non-profiled
+ * runs pay only a single relaxed boolean check.
+ */
+struct BootProfile {
+    bool enabled = false;
+    std::atomic<std::uint64_t> window_start_us{0};
+    std::atomic<std::uint64_t> presenter_us{0};
+    std::atomic<std::uint64_t> ui_rml_us{0};
+    std::atomic<std::uint64_t> gltf_count{0};
+    std::atomic<std::uint64_t> gltf_us{0};
+    std::atomic<std::uint64_t> file_tex_count{0};
+    std::atomic<std::uint64_t> file_tex_us{0};
+    std::atomic<std::uint64_t> decode_image_count{0};
+    std::atomic<std::uint64_t> decode_image_us{0};
+
+    BootProfile() noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        const char* value = std::getenv("BBLITE_CPU_PROFILE");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        enabled = value && value[0] == '1' && value[1] == '\0';
+    }
+
+    [[nodiscard]] static std::uint64_t now_us() noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    struct ScopeTimer {
+        std::atomic<std::uint64_t>* target_us = nullptr;
+        std::atomic<std::uint64_t>* target_count = nullptr;
+        std::uint64_t started_us = 0;
+
+        ScopeTimer(bool active, std::atomic<std::uint64_t>& us,
+                   std::atomic<std::uint64_t>* count = nullptr) noexcept
+            : target_us(active ? &us : nullptr),
+              target_count(active ? count : nullptr),
+              started_us(active ? now_us() : 0) {}
+        ~ScopeTimer() noexcept {
+            if (!target_us)
+                return;
+            const std::uint64_t now = now_us();
+            if (now > started_us)
+                target_us->fetch_add(now - started_us, std::memory_order_relaxed);
+            if (target_count)
+                target_count->fetch_add(1, std::memory_order_relaxed);
+        }
+        ScopeTimer(const ScopeTimer&) = delete;
+        ScopeTimer& operator=(const ScopeTimer&) = delete;
+    };
+
+    void record_window_start() noexcept {
+        if (!enabled)
+            return;
+        window_start_us.store(now_us(), std::memory_order_relaxed);
+    }
+
+    void report(const char* stage) const noexcept {
+        if (!enabled)
+            return;
+        const std::uint64_t start = window_start_us.load(std::memory_order_relaxed);
+        const std::uint64_t now = now_us();
+        const double window_to_stage_ms =
+            (start != 0 && now >= start) ? static_cast<double>(now - start) / 1000.0 : 0.0;
+        const auto to_ms = [](const std::atomic<std::uint64_t>& us) noexcept {
+            return static_cast<double>(us.load(std::memory_order_relaxed)) / 1000.0;
+        };
+        std::fprintf(
+            stderr,
+            "[cpu][boot] stage=%s window_to_stage_ms=%.3f presenter_ms=%.3f ui_rml_ms=%.3f "
+            "gltf_n=%llu gltf_ms=%.3f file_tex_n=%llu file_tex_ms=%.3f "
+            "decode_n=%llu decode_ms=%.3f\n",
+            stage, window_to_stage_ms, to_ms(presenter_us), to_ms(ui_rml_us),
+            static_cast<unsigned long long>(gltf_count.load(std::memory_order_relaxed)),
+            to_ms(gltf_us),
+            static_cast<unsigned long long>(file_tex_count.load(std::memory_order_relaxed)),
+            to_ms(file_tex_us),
+            static_cast<unsigned long long>(decode_image_count.load(std::memory_order_relaxed)),
+            to_ms(decode_image_us));
+    }
+};
+
+inline BootProfile& boot_profile() noexcept {
+    static BootProfile instance;
+    return instance;
+}
 
 } // namespace bbl::pal

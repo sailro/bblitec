@@ -99,6 +99,8 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
     };
     return run_native_job<AssetHandle>(
         [path = std::move(path)] {
+            auto& boot = boot_profile();
+            const BootProfile::ScopeTimer timer(boot.enabled, boot.gltf_us, &boot.gltf_count);
             try {
                 auto file = read_gltf(path);
                 prepare_gltf(*file);
@@ -108,6 +110,8 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
             }
         },
         [owner](Read read) {
+            auto& boot = boot_profile();
+            const BootProfile::ScopeTimer timer(boot.enabled, boot.gltf_us);
             if (owner->device_disposed)
                 throw std::runtime_error("Cannot load an asset into a disposed engine.");
             if (read.error)
@@ -150,9 +154,14 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, Textur
     FileTexture texture = file_texture_record(engine, sampler, invert_y, srgb, premultiply_alpha);
     load->result = run_native_job<StoredTexture>(
         [source = std::move(source), texture = std::move(texture)]() mutable {
+            auto& boot = boot_profile();
+            const BootProfile::ScopeTimer timer(boot.enabled, boot.file_tex_us,
+                                                &boot.file_tex_count);
             return decode_file_texture(std::move(texture), texture_image_bytes(source));
         },
         [owner, key = std::move(key)](FileTexture texture) {
+            auto& boot = boot_profile();
+            const BootProfile::ScopeTimer timer(boot.enabled, boot.file_tex_us);
             return StoredTexture{cache_file_texture(*owner, key, std::move(texture))};
         });
     // Either outcome ends the pending load; a success is in the cache first.

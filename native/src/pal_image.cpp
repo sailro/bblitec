@@ -196,6 +196,9 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
 // decodes right rather than the PAL rebuilding its palette afterwards.
 DecodedImage decode_image(std::span<const std::uint8_t> bytes) {
 #if BBLITE_HAS_IMAGE_DECODER
+    auto& boot = boot_profile();
+    const BootProfile::ScopeTimer decode_timer(boot.enabled, boot.decode_image_us,
+                                               &boot.decode_image_count);
 #if defined(_WIN32)
     // Decode PNG/JPEG lock-free via thread-local Windows WIC directly into RGBA32;
     // any unsupported or exotic format falls back to the locked SDL_image path below.

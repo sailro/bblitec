@@ -577,15 +577,18 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
         std::unordered_map<PrepackedSceneMeshKey, std::size_t, PrepackedSceneMeshKeyHash>
             task_index;
         std::size_t total_vertices = 0;
+        constexpr std::size_t parallel_prepack_min_vertices = 4096u;
         const auto collect_plan = [&](const upstream::RenderPlan& rows) {
             for (const upstream::RenderItem& item : rows.items) {
                 const ModelGeometry& geometry = engine.geometries[item.geometry];
+                const std::size_t vcount = mesh_gpu_vertex_count(geometry);
+                if (vcount < parallel_prepack_min_vertices)
+                    continue;
                 const MeshRecord& mesh_record = handle_at(engine.meshes, item.mesh);
                 bool gpu_deform = false;
 #if BBLITE_GPU_DEFORMATION
                 gpu_deform = mesh_record.gpu_deformation;
 #endif
-                const std::size_t vcount = mesh_gpu_vertex_count(geometry);
                 const bool need_identity =
                     item.material_kind == upstream::RenderMaterialKind::shader &&
                     geometry.attribute_version == 0 && geometry.index_version == 0 &&
@@ -604,7 +607,7 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
         collect_plan(plan);
         for (const upstream::RenderPlan& overlay : overlays)
             collect_plan(overlay);
-        if (tasks.size() >= 2u && total_vertices >= 2048u) {
+        if (tasks.size() >= 2u && total_vertices >= 2u * parallel_prepack_min_vertices) {
             const std::size_t worker_count =
                 std::min(tasks.size(), NativeWorkers::instance().capacity());
             if (worker_count >= 2u) {
@@ -673,7 +676,7 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
 #endif
                 uploaded.push_back(upload(item));
             }
-            if (budget.exhausted()) {
+            if (budget.exhausted(250.0)) {
                 co_yield false;
                 budget.resume();
             }

@@ -422,6 +422,10 @@ public:
                code == device_loss_entry;
     }
 
+    [[nodiscard]] bool has_pending(const Engine& engine) const noexcept {
+        return engine.input_replay_next_frame < entries_.size();
+    }
+
     void dispatch(long frame, SDL_Window* window, Engine& engine) {
 #if BBLITE_WORKERS
         if (OffscreenRun::current())

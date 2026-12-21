@@ -76,6 +76,25 @@ public:
             gpu_error("SDL_WaitAndAcquireGPUSwapchainTexture Window");
         if (!swapchain || width == 0 || height == 0)
             return false;
+        if (ui.width != width || ui.height != height) {
+            // Swapchain resized between UI recording and acquisition; clear the acquired
+            // swapchain texture and return false so the window realm re-records UI at the
+            // new extent instead of issuing an MSAA ResolveSubresource with mismatched sizes.
+            SDL_GPUColorTargetInfo clear_target{};
+            clear_target.texture = swapchain;
+            clear_target.load_op = SDL_GPU_LOADOP_CLEAR;
+            clear_target.store_op = SDL_GPU_STOREOP_STORE;
+            clear_target.clear_color = SDL_FColor{0, 0, 0, 1};
+            SdlRenderPass pass{SDL_BeginGPURenderPass(command, &clear_target, 1, nullptr)};
+            if (!pass)
+                gpu_error("SDL_BeginGPURenderPass Window resize clear");
+            pass.end();
+            Fence fence(command.submit_with_fence(), {device_.get()});
+            if (!fence)
+                gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence Window resize clear");
+            in_flight_.push_back({std::move(fence), {}});
+            return false;
+        }
         const double swapchain_acquired = cpu_profile_ ? monotonic_milliseconds() : 0;
         const auto format = SDL_GetGPUSwapchainTextureFormat(device_.get(), window_);
         const auto find_external_frame = [&](std::uint64_t id) -> const WindowCanvasFrame* {
@@ -136,7 +155,7 @@ public:
                                        external_texture, cpu_profile_ ? &ui_sample : nullptr,
                                        ui_samples_, destination_clear, ui_changed, true,
                                        overlay_plan ? &*overlay_plan : nullptr,
-                                       sdl_offscreen_image_format);
+                                       sdl_offscreen_image_format, width, height);
         const double ui_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
         UiSdlReadableSurface::present(command, destination, swapchain, width, height);
         const double blit_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;

@@ -2251,6 +2251,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         const GpuBackend& backend = selected_gpu_backend();
         std::shared_ptr<WindowPresenter> presenter;
         const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
+        if (cpu_profile)
+            boot_profile().record_window_start();
         // A frame budget or capture bounds the run: a clock that stops ticking fails it.
         WindowFrameClock compositor_clock(cpu_profile, capture_frame_count != 0 ||
                                                            frame_options.frame_budget() > 0);
@@ -2494,6 +2496,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             // while RmlUi initializes; any layout query waits on `services->wake` until ready.
             if (!presenter) {
                 try {
+                    auto& boot = boot_profile();
+                    const BootProfile::ScopeTimer presenter_timer(boot.enabled, boot.presenter_us);
                     presenter = backend.create_window_presenter
                                     ? backend.create_window_presenter(window.get())
                                     : nullptr;
@@ -2512,6 +2516,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()));
             }
             try {
+                auto& boot = boot_profile();
+                const BootProfile::ScopeTimer ui_rml_timer(boot.enabled, boot.ui_rml_us);
                 ui.reset(
                     create_ui_rml_runtime(display, window.get(), options.width, options.height));
                 set_ui_rml_lazy_client_rects(*ui, true);
@@ -3409,20 +3415,27 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool defer_ui_only_present =
                     canvas_in_flight && !presentation_pending && !capture &&
                     (monotonic_milliseconds() - last_present_ms < defer_ui_present_cap_ms);
+                const bool focus_changed =
+                    recorded_canvas_focused != display.canvas_focused ||
+                    recorded_ui_focus_visible != display.ui_focus_visible ||
+                    recorded_focused_element != display.ui_focused_element;
                 const bool skip_redundant_present =
                     (hold_ui && !have_ui) ||
                     (!fixed_clock && frame_options.frame_budget() == 0 && !capture &&
-                     !frames.empty() && !frozen && !presentation_pending &&
-                     (hold_ui || !ui_mutated_since_present || defer_ui_only_present));
+                     !presentation_pending &&
+                     ((!frames.empty() && !frozen &&
+                       (hold_ui || !ui_mutated_since_present || defer_ui_only_present)) ||
+                      (frames.empty() && have_ui && presented > 0 &&
+                       frame_options.screenshot_path.empty() &&
+                       !input_replay.has_pending(display) && !focus_changed &&
+                       (hold_ui || !ui_mutated_since_present))));
                 bool did_present = false;
                 double record_ms = 0, present_ms = 0;
                 if (presenter_ready && !skip_redundant_present) {
                     const double record_started = cpu_profile ? monotonic_milliseconds() : 0;
                     const bool must_record_ui =
-                        !hold_ui && (!have_ui || ui_mutated_since_present || capture ||
-                                     recorded_canvas_focused != display.canvas_focused ||
-                                     recorded_ui_focus_visible != display.ui_focus_visible ||
-                                     recorded_focused_element != display.ui_focused_element);
+                        !hold_ui &&
+                        (!have_ui || ui_mutated_since_present || capture || focus_changed);
                     // A synchronous measurement can expose intermediate boxes.
                     // Only the completed frame may change the stationary hit.
                     if (must_record_ui)

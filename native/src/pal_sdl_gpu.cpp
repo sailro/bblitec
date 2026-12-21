@@ -1103,6 +1103,280 @@ class SdlSceneRun {
     /** The run scene's `scene_camera`. */
     CameraRecord* active_camera() { return scene_camera(data_.engine, data_.scene); }
 
+#if BBLITE_SHADOW_RECEIVERS
+    /** Populate shadow generator caster task draw lists before draw-list rebuilds. */
+    void refresh_active_shadow_task_meshes() {
+        for (const std::shared_ptr<Scene>& active_scene : data_.active_registered_scenes) {
+            if (!active_scene)
+                continue;
+            for_each_shadow_generator(
+                *active_scene, data_.engine,
+                [&](ShadowGeneratorHandle handle, LightHandle, std::size_t) {
+                    refresh_shadow_task_meshes(data_.engine, handle, false);
+                });
+        }
+    }
+#endif
+
+    /**
+     * Enqueue frame-graph, compute, shadow, SSR, and volumetric-fog pipeline builds
+     * for parallel compilation alongside mesh draw pipelines (`setup()` and `frame=0`
+     * topology updates).
+     */
+    void collect_extra_pipeline_jobs(
+        [[maybe_unused]] std::vector<std::function<void()>>& extra_pipeline_jobs) {
+        [[maybe_unused]] auto& state = data_.resources.state;
+        [[maybe_unused]] auto& engine = data_.engine;
+        [[maybe_unused]] const auto& active_registered_scenes = data_.active_registered_scenes;
+        [[maybe_unused]] const auto swapchain_format = data_.swapchain_format;
+#if BBLITE_HAS_EFFECT_TASK || BBLITE_DEPTH_RESOLVE_TASK || BBLITE_HAS_POST_PROCESS ||              \
+    BBLITE_HAS_SCREEN_SPACE || BBLITE_HAS_SSAO
+        // Pre-warm lazy frame-graph pipelines in parallel alongside mesh draw pipelines
+        // via `extra_pipeline_jobs` so `frame=0` avoids serial D3D12 PSO compilation stalls.
+        {
+#if BBLITE_HAS_EFFECT_TASK
+            struct EffectPipelineKey {
+                std::uint32_t variant = 0;
+                SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+                std::uint32_t samples = 1;
+                bool operator==(const EffectPipelineKey&) const noexcept = default;
+            };
+            std::vector<EffectPipelineKey> queued_effects;
+            const auto enqueue_effect = [&](std::uint32_t variant, SDL_GPUTextureFormat fmt,
+                                            std::uint32_t samples) {
+                if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID)
+                    return;
+                const EffectPipelineKey key{variant, fmt, samples};
+                if (std::find(queued_effects.begin(), queued_effects.end(), key) !=
+                        queued_effects.end() ||
+                    find_cached_effect_pipeline(state.effect_pipeline_cache, variant, fmt, samples))
+                    return;
+                queued_effects.push_back(key);
+                const std::size_t slot = state.effect_pipeline_cache.size();
+                state.effect_pipeline_cache.emplace_back();
+                extra_pipeline_jobs.emplace_back([&state, slot, variant, fmt, samples] {
+                    state.effect_pipeline_cache[slot] =
+                        create_effect_pipeline_entry(state.device, variant, fmt, samples);
+                });
+            };
+#endif
+#if BBLITE_DEPTH_RESOLVE_TASK
+            const auto enqueue_depth_resolve = [&](SDL_GPUTextureFormat fmt) {
+                if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID)
+                    return;
+                for (const auto& existing : state.depth_resolve_pipelines) {
+                    if (existing.first == fmt)
+                        return;
+                }
+                const std::size_t slot = state.depth_resolve_pipelines.size();
+                state.depth_resolve_pipelines.emplace_back(
+                    fmt, OwnedSdlPipeline{nullptr, {state.device}});
+                extra_pipeline_jobs.emplace_back([&state, slot, fmt] {
+                    state.depth_resolve_pipelines[slot].second =
+                        build_depth_resolve_pipeline(state.device, fmt);
+                });
+            };
+#endif
+#if BBLITE_HAS_POST_PROCESS
+            const auto enqueue_post_process = [&](const FrameTaskRecord& task) {
+                const pal::TargetUser user = pal::task_target_user(task);
+                for (const PostProcessPassOptions& pass : task.post_process.passes) {
+                    if (pass.output_target.value >= engine.render_targets.size() ||
+                        pass.output_target.value >= state.render_targets.size() ||
+                        pass.shader_index >= upstream::post_process_shader_infos.size())
+                        continue;
+                    const RenderTargetRecord& output_record =
+                        pal::resolve_render_target(engine, pass.output_target, user);
+                    const std::uint32_t module_index =
+                        upstream::post_process_shader_infos[pass.shader_index].module_index;
+                    const SDL_GPUTextureFormat fmt =
+                        handle_at(state.render_targets, pass.output_target).color_format;
+                    if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID)
+                        continue;
+                    const SDL_GPUSampleCount samples = target_sample_count(state, output_record);
+                    const std::uint32_t alpha_mode = pass.alpha_mode;
+                    const bool already = std::any_of(
+                        state.post_process_programs.begin(), state.post_process_programs.end(),
+                        [&](const GpuPostProcessProgram& program) {
+                            return program.module_index == module_index && program.format == fmt &&
+                                   program.samples == samples && program.alpha_mode == alpha_mode;
+                        });
+                    if (already)
+                        continue;
+                    const std::size_t slot = state.post_process_programs.size();
+                    GpuPostProcessProgram placeholder;
+                    placeholder.module_index = module_index;
+                    placeholder.format = fmt;
+                    placeholder.samples = samples;
+                    placeholder.alpha_mode = alpha_mode;
+                    state.post_process_programs.push_back(std::move(placeholder));
+                    extra_pipeline_jobs.emplace_back(
+                        [&state, slot, module_index, fmt, samples, alpha_mode] {
+                            state.post_process_programs[slot] = build_sdl_gpu_post_process_program(
+                                state.device, module_index, fmt, samples, alpha_mode);
+                        });
+                }
+            };
+#endif
+#if BBLITE_HAS_SSAO
+            bool ssao_queued = false;
+#endif
+            for (const std::shared_ptr<Scene>& active_scene : active_registered_scenes) {
+                if (!active_scene || !active_scene->state)
+                    continue;
+                for (const TaskHandle handle : active_scene->frame_passes()) {
+                    if (handle.value >= engine.frame_tasks.size())
+                        continue;
+                    const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
+                    if (!frame_task_executes(task))
+                        continue;
+#if BBLITE_HAS_EFFECT_TASK
+                    if (task.kind == FrameTaskKind::effect &&
+                        task.effect.effect.value < engine.effect_wrappers.size() &&
+                        task.effect.target.value < engine.render_targets.size() &&
+                        task.effect.target.value < state.render_targets.size()) {
+                        const EffectWrapperRecord& wrapper =
+                            handle_at(engine.effect_wrappers, task.effect.effect);
+                        if (wrapper.variant < upstream::effect_variants.size()) {
+                            const pal::TargetUser user = pal::task_target_user(task);
+                            const RenderTargetRecord& target_record =
+                                pal::resolve_render_target(engine, task.effect.target, user);
+                            const GpuRenderTarget& effect_output = pal::resolve_gpu_target(
+                                engine, state.render_targets, task.effect.target, user);
+                            const SDL_GPUTextureFormat fmt = target_record.swapchain
+                                                                 ? swapchain_format
+                                                                 : effect_output.color_format;
+                            const std::uint32_t samples =
+                                gpu_sample_count_value(target_sample_count(state, target_record));
+                            enqueue_effect(wrapper.variant, fmt, samples);
+                        }
+                        continue;
+                    }
+#endif
+#if BBLITE_DEPTH_RESOLVE_TASK
+                    if (task.kind == FrameTaskKind::depth_resolve &&
+                        task.depth_resolve.target.value < state.render_targets.size()) {
+                        enqueue_depth_resolve(
+                            handle_at(state.render_targets, task.depth_resolve.target)
+                                .depth_format);
+                        continue;
+                    }
+                    if (task.kind == FrameTaskKind::msaa_resolve &&
+                        task.msaa_resolve.resolve_depth &&
+                        task.msaa_resolve.source_texture.value < engine.render_targets.size() &&
+                        task.msaa_resolve.depth_target.value < state.render_targets.size()) {
+                        const RenderTargetRecord& src_rec = pal::resolve_render_target(
+                            engine, task.msaa_resolve.source_texture, pal::task_target_user(task));
+                        if (target_sample_count(state, src_rec) != SDL_GPU_SAMPLECOUNT_1) {
+                            enqueue_depth_resolve(
+                                handle_at(state.render_targets, task.msaa_resolve.depth_target)
+                                    .depth_format);
+                        }
+                        continue;
+                    }
+#endif
+#if BBLITE_HAS_POST_PROCESS
+                    if (task.kind == FrameTaskKind::post_process) {
+                        enqueue_post_process(task);
+                        continue;
+                    }
+#endif
+#if BBLITE_HAS_SCREEN_SPACE
+                    if (task.kind == FrameTaskKind::screen_space &&
+                        task.screen_space.plan < upstream::screen_space_plan_infos.size()) {
+                        const upstream::ScreenSpacePlanInfo& plan =
+                            upstream::screen_space_plan_infos.at(task.screen_space.plan);
+                        for (std::size_t pass_idx = 0; pass_idx < plan.pass_count; ++pass_idx) {
+                            const std::uint32_t stage = plan.passes[pass_idx].stage;
+                            const bool already = std::any_of(
+                                state.screen_space_programs.begin(),
+                                state.screen_space_programs.end(),
+                                [&](const GpuScreenSpaceProgram& program) {
+                                    return program.stage == stage;
+                                });
+                            if (already)
+                                continue;
+                            const std::size_t slot = state.screen_space_programs.size();
+                            GpuScreenSpaceProgram placeholder;
+                            placeholder.stage = stage;
+                            state.screen_space_programs.push_back(std::move(placeholder));
+                            extra_pipeline_jobs.emplace_back([&state, slot, stage] {
+                                state.screen_space_programs[slot] =
+                                    build_screen_space_program(state, stage);
+                            });
+                        }
+#if BBLITE_HAS_POST_PROCESS
+                        enqueue_post_process(task);
+#endif
+                        continue;
+                    }
+#endif
+#if BBLITE_HAS_SSAO
+                    if (task.kind == FrameTaskKind::ssao && !ssao_queued) {
+                        prepare_ssao_pipeline_jobs(state, extra_pipeline_jobs);
+                        ssao_queued = true;
+                        continue;
+                    }
+#endif
+                }
+            }
+        }
+#endif
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+        {
+            bool need_cull_no_color = false;
+#if BBLITE_GPU_INSTANCE_COLORS
+            bool need_cull_color = false;
+#endif
+            for (const MeshRecord& mesh : engine.meshes) {
+                if (mesh.thin_instances && mesh.thin_instances->gpu_culling_enabled) {
+                    need_cull_no_color = true;
+#if BBLITE_GPU_INSTANCE_COLORS
+                    if (mesh.thin_instances->colors || mesh.thin_instances->color_gpu_buffer)
+                        need_cull_color = true;
+#endif
+                }
+            }
+            if (need_cull_no_color
+#if BBLITE_GPU_INSTANCE_COLORS
+                || need_cull_color
+#endif
+            ) {
+                if (!state.thin_cull)
+                    state.thin_cull.reset(new GpuThinCullState(state.device));
+                GpuThinCullState& cull_state = *state.thin_cull;
+                if (need_cull_no_color && !cull_state.pipeline_no_color) {
+                    extra_pipeline_jobs.emplace_back([&cull_state] {
+                        static_cast<void>(
+                            bbl::pal::sdl_scene::detail::thin_cull_pipeline(cull_state, false));
+                    });
+                }
+#if BBLITE_GPU_INSTANCE_COLORS
+                if (need_cull_color && !cull_state.pipeline_color) {
+                    extra_pipeline_jobs.emplace_back([&cull_state] {
+                        static_cast<void>(
+                            bbl::pal::sdl_scene::detail::thin_cull_pipeline(cull_state, true));
+                    });
+                }
+#endif
+            }
+        }
+#endif
+#if BBLITE_RENDER_TASK_TRANSMISSION
+        prepare_task_transmission_pipeline_jobs(state, engine, extra_pipeline_jobs);
+#endif
+#if BBLITE_SHADOW_RECEIVERS && BBLITE_SHADOWS_ESM
+        prepare_esm_blur_pipeline_jobs(state, engine, extra_pipeline_jobs);
+#endif
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+        prepare_ssr_pipeline_jobs(state, engine, extra_pipeline_jobs);
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+        prepare_volumetric_fog_pipeline_jobs(state, engine, active_registered_scenes,
+                                             extra_pipeline_jobs);
+#endif
+    }
+
     /** Every task's draw lists, or only those of `only`. */
     void rebuild_task_draw_lists(const std::vector<TaskHandle>* only = nullptr) {
         [[maybe_unused]] auto& engine = data_.engine;
@@ -1300,6 +1574,8 @@ public:
 
     Iteration<bool> setup() {
         StartupWorkBudget startup_budget;
+        if (data_.cpu_profile)
+            boot_profile().report("setup_start");
         [[maybe_unused]] auto& engine = data_.engine;
         [[maybe_unused]] auto& frame_options = data_.frame_options;
         [[maybe_unused]] auto& cpu_startup_mark = data_.cpu_startup_mark;
@@ -1924,7 +2200,7 @@ public:
             state.overlay_meshes, overlay_topology_versions, state.shared_material_images,
             prepare_images, [&](const upstream::RenderItem& item) {
                 GpuMesh mesh = upload_sdl_gpu_scene_mesh(state, engine, item, &startup_uploads);
-                if (startup_uploads.pending_bytes() >= 64u * 1024u * 1024u)
+                if (startup_uploads.pending_bytes() >= 16u * 1024u * 1024u)
                     startup_uploads.submit();
                 return mesh;
             });
@@ -1935,17 +2211,7 @@ public:
         task_draw_lists.resize(engine.frame_tasks.size());
 
 #if BBLITE_SHADOW_RECEIVERS
-        // Populate shadow generator caster task draw lists before `rebuild_task_draw_lists()`
-        // so `prepare_scene_pipelines()` compiles all shadow caster PSOs in parallel during
-        // setup instead of serially on frame=0.
-        for (const std::shared_ptr<Scene>& active_scene : active_registered_scenes) {
-            if (!active_scene)
-                continue;
-            for_each_shadow_generator(*active_scene, engine,
-                                      [&](ShadowGeneratorHandle handle, LightHandle, std::size_t) {
-                                          refresh_shadow_task_meshes(engine, handle, false);
-                                      });
-        }
+        refresh_active_shadow_task_meshes();
 #endif
         rebuild_task_draw_lists();
         cpu_startup_mark("draw-lists-ready");
@@ -1953,264 +2219,21 @@ public:
         synced_draw_list_epoch = engine.draw_list_epoch;
         synced_material_family_mask = scene.material_family_mask;
 
-        if (!engine.render_targets.empty())
-            create_frame_graph_textures(state, engine, swapchain_format,
-                                        static_cast<std::uint32_t>(engine.options.width),
-                                        static_cast<std::uint32_t>(engine.options.height));
+        if (!engine.render_targets.empty()) {
+            auto [fg_width, fg_height] = data_.presentation.extent(offscreen, state.window, engine);
+            if (fg_width <= 0 || fg_height <= 0) {
+                fg_width = engine.options.width;
+                fg_height = engine.options.height;
+            }
+            if (fg_width > 0 && fg_height > 0)
+                create_frame_graph_textures(state, engine, swapchain_format,
+                                            static_cast<std::uint32_t>(fg_width),
+                                            static_cast<std::uint32_t>(fg_height));
+        }
         {
             std::vector<std::function<void()>> background_jobs;
             std::vector<std::function<void()>> extra_pipeline_jobs;
-#if BBLITE_HAS_EFFECT_TASK || BBLITE_DEPTH_RESOLVE_TASK || BBLITE_HAS_POST_PROCESS ||              \
-    BBLITE_HAS_SCREEN_SPACE || BBLITE_HAS_SSAO
-            // Pre-warm lazy frame-graph pipelines in parallel alongside mesh draw pipelines
-            // via `extra_pipeline_jobs` so `frame=0` avoids serial D3D12 PSO compilation stalls.
-            {
-#if BBLITE_HAS_EFFECT_TASK
-                struct EffectPipelineKey {
-                    std::uint32_t variant = 0;
-                    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
-                    std::uint32_t samples = 1;
-                    bool operator==(const EffectPipelineKey&) const noexcept = default;
-                };
-                std::vector<EffectPipelineKey> queued_effects;
-                const auto enqueue_effect = [&](std::uint32_t variant, SDL_GPUTextureFormat fmt,
-                                                std::uint32_t samples) {
-                    if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID)
-                        return;
-                    const EffectPipelineKey key{variant, fmt, samples};
-                    if (std::find(queued_effects.begin(), queued_effects.end(), key) !=
-                            queued_effects.end() ||
-                        find_cached_effect_pipeline(state.effect_pipeline_cache, variant, fmt,
-                                                    samples))
-                        return;
-                    queued_effects.push_back(key);
-                    const std::size_t slot = state.effect_pipeline_cache.size();
-                    state.effect_pipeline_cache.emplace_back();
-                    extra_pipeline_jobs.emplace_back([&state, slot, variant, fmt, samples] {
-                        state.effect_pipeline_cache[slot] =
-                            create_effect_pipeline_entry(state.device, variant, fmt, samples);
-                    });
-                };
-#endif
-#if BBLITE_DEPTH_RESOLVE_TASK
-                const auto enqueue_depth_resolve = [&](SDL_GPUTextureFormat fmt) {
-                    if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID)
-                        return;
-                    for (const auto& existing : state.depth_resolve_pipelines) {
-                        if (existing.first == fmt)
-                            return;
-                    }
-                    const std::size_t slot = state.depth_resolve_pipelines.size();
-                    state.depth_resolve_pipelines.emplace_back(
-                        fmt, OwnedSdlPipeline{nullptr, {state.device}});
-                    extra_pipeline_jobs.emplace_back([&state, slot, fmt] {
-                        state.depth_resolve_pipelines[slot].second =
-                            build_depth_resolve_pipeline(state.device, fmt);
-                    });
-                };
-#endif
-#if BBLITE_HAS_POST_PROCESS
-                const auto enqueue_post_process = [&](const FrameTaskRecord& task) {
-                    const pal::TargetUser user = pal::task_target_user(task);
-                    for (const PostProcessPassOptions& pass : task.post_process.passes) {
-                        if (pass.output_target.value >= engine.render_targets.size() ||
-                            pass.output_target.value >= state.render_targets.size() ||
-                            pass.shader_index >= upstream::post_process_shader_infos.size())
-                            continue;
-                        const RenderTargetRecord& output_record =
-                            pal::resolve_render_target(engine, pass.output_target, user);
-                        const std::uint32_t module_index =
-                            upstream::post_process_shader_infos[pass.shader_index].module_index;
-                        const SDL_GPUTextureFormat fmt =
-                            handle_at(state.render_targets, pass.output_target).color_format;
-                        if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID)
-                            continue;
-                        const SDL_GPUSampleCount samples =
-                            target_sample_count(state, output_record);
-                        const std::uint32_t alpha_mode = pass.alpha_mode;
-                        const bool already = std::any_of(
-                            state.post_process_programs.begin(), state.post_process_programs.end(),
-                            [&](const GpuPostProcessProgram& program) {
-                                return program.module_index == module_index &&
-                                       program.format == fmt && program.samples == samples &&
-                                       program.alpha_mode == alpha_mode;
-                            });
-                        if (already)
-                            continue;
-                        const std::size_t slot = state.post_process_programs.size();
-                        GpuPostProcessProgram placeholder;
-                        placeholder.module_index = module_index;
-                        placeholder.format = fmt;
-                        placeholder.samples = samples;
-                        placeholder.alpha_mode = alpha_mode;
-                        state.post_process_programs.push_back(std::move(placeholder));
-                        extra_pipeline_jobs.emplace_back(
-                            [&state, slot, module_index, fmt, samples, alpha_mode] {
-                                state.post_process_programs[slot] =
-                                    build_sdl_gpu_post_process_program(state.device, module_index,
-                                                                       fmt, samples, alpha_mode);
-                            });
-                    }
-                };
-#endif
-#if BBLITE_HAS_SSAO
-                bool ssao_queued = false;
-#endif
-                for (const std::shared_ptr<Scene>& active_scene : active_registered_scenes) {
-                    if (!active_scene || !active_scene->state)
-                        continue;
-                    for (const TaskHandle handle : active_scene->frame_passes()) {
-                        if (handle.value >= engine.frame_tasks.size())
-                            continue;
-                        const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
-                        if (!frame_task_executes(task))
-                            continue;
-#if BBLITE_HAS_EFFECT_TASK
-                        if (task.kind == FrameTaskKind::effect &&
-                            task.effect.effect.value < engine.effect_wrappers.size() &&
-                            task.effect.target.value < engine.render_targets.size() &&
-                            task.effect.target.value < state.render_targets.size()) {
-                            const EffectWrapperRecord& wrapper =
-                                handle_at(engine.effect_wrappers, task.effect.effect);
-                            if (wrapper.variant < upstream::effect_variants.size()) {
-                                const pal::TargetUser user = pal::task_target_user(task);
-                                const RenderTargetRecord& target_record =
-                                    pal::resolve_render_target(engine, task.effect.target, user);
-                                const GpuRenderTarget& effect_output = pal::resolve_gpu_target(
-                                    engine, state.render_targets, task.effect.target, user);
-                                const SDL_GPUTextureFormat fmt = target_record.swapchain
-                                                                     ? swapchain_format
-                                                                     : effect_output.color_format;
-                                const std::uint32_t samples = gpu_sample_count_value(
-                                    target_sample_count(state, target_record));
-                                enqueue_effect(wrapper.variant, fmt, samples);
-                            }
-                            continue;
-                        }
-#endif
-#if BBLITE_DEPTH_RESOLVE_TASK
-                        if (task.kind == FrameTaskKind::depth_resolve &&
-                            task.depth_resolve.target.value < state.render_targets.size()) {
-                            enqueue_depth_resolve(
-                                handle_at(state.render_targets, task.depth_resolve.target)
-                                    .depth_format);
-                            continue;
-                        }
-                        if (task.kind == FrameTaskKind::msaa_resolve &&
-                            task.msaa_resolve.resolve_depth &&
-                            task.msaa_resolve.source_texture.value < engine.render_targets.size() &&
-                            task.msaa_resolve.depth_target.value < state.render_targets.size()) {
-                            const RenderTargetRecord& src_rec = pal::resolve_render_target(
-                                engine, task.msaa_resolve.source_texture,
-                                pal::task_target_user(task));
-                            if (target_sample_count(state, src_rec) != SDL_GPU_SAMPLECOUNT_1) {
-                                enqueue_depth_resolve(
-                                    handle_at(state.render_targets, task.msaa_resolve.depth_target)
-                                        .depth_format);
-                            }
-                            continue;
-                        }
-#endif
-#if BBLITE_HAS_POST_PROCESS
-                        if (task.kind == FrameTaskKind::post_process) {
-                            enqueue_post_process(task);
-                            continue;
-                        }
-#endif
-#if BBLITE_HAS_SCREEN_SPACE
-                        if (task.kind == FrameTaskKind::screen_space &&
-                            task.screen_space.plan < upstream::screen_space_plan_infos.size()) {
-                            const upstream::ScreenSpacePlanInfo& plan =
-                                upstream::screen_space_plan_infos.at(task.screen_space.plan);
-                            for (std::size_t pass_idx = 0; pass_idx < plan.pass_count; ++pass_idx) {
-                                const std::uint32_t stage = plan.passes[pass_idx].stage;
-                                const bool already = std::any_of(
-                                    state.screen_space_programs.begin(),
-                                    state.screen_space_programs.end(),
-                                    [&](const GpuScreenSpaceProgram& program) {
-                                        return program.stage == stage;
-                                    });
-                                if (already)
-                                    continue;
-                                const std::size_t slot = state.screen_space_programs.size();
-                                GpuScreenSpaceProgram placeholder;
-                                placeholder.stage = stage;
-                                state.screen_space_programs.push_back(std::move(placeholder));
-                                extra_pipeline_jobs.emplace_back([&state, slot, stage] {
-                                    state.screen_space_programs[slot] =
-                                        build_screen_space_program(state, stage);
-                                });
-                            }
-#if BBLITE_HAS_POST_PROCESS
-                            enqueue_post_process(task);
-#endif
-                            continue;
-                        }
-#endif
-#if BBLITE_HAS_SSAO
-                        if (task.kind == FrameTaskKind::ssao && !ssao_queued) {
-                            prepare_ssao_pipeline_jobs(state, extra_pipeline_jobs);
-                            ssao_queued = true;
-                            continue;
-                        }
-#endif
-                    }
-                }
-            }
-#endif
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-            {
-                bool need_cull_no_color = false;
-#if BBLITE_GPU_INSTANCE_COLORS
-                bool need_cull_color = false;
-#endif
-                for (const MeshRecord& mesh : engine.meshes) {
-                    if (mesh.thin_instances && mesh.thin_instances->gpu_culling_enabled) {
-                        need_cull_no_color = true;
-#if BBLITE_GPU_INSTANCE_COLORS
-                        if (mesh.thin_instances->colors || mesh.thin_instances->color_gpu_buffer)
-                            need_cull_color = true;
-#endif
-                    }
-                }
-                if (need_cull_no_color
-#if BBLITE_GPU_INSTANCE_COLORS
-                    || need_cull_color
-#endif
-                ) {
-                    if (!state.thin_cull)
-                        state.thin_cull.reset(new GpuThinCullState(state.device));
-                    GpuThinCullState& cull_state = *state.thin_cull;
-                    if (need_cull_no_color && !cull_state.pipeline_no_color) {
-                        extra_pipeline_jobs.emplace_back([&cull_state] {
-                            static_cast<void>(
-                                bbl::pal::sdl_scene::detail::thin_cull_pipeline(cull_state, false));
-                        });
-                    }
-#if BBLITE_GPU_INSTANCE_COLORS
-                    if (need_cull_color && !cull_state.pipeline_color) {
-                        extra_pipeline_jobs.emplace_back([&cull_state] {
-                            static_cast<void>(
-                                bbl::pal::sdl_scene::detail::thin_cull_pipeline(cull_state, true));
-                        });
-                    }
-#endif
-                }
-            }
-#endif
-#if BBLITE_RENDER_TASK_TRANSMISSION
-            prepare_task_transmission_pipeline_jobs(state, engine, extra_pipeline_jobs);
-#endif
-#if BBLITE_SHADOW_RECEIVERS && BBLITE_SHADOWS_ESM
-            prepare_esm_blur_pipeline_jobs(state, engine, extra_pipeline_jobs);
-#endif
-#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
-            prepare_ssr_pipeline_jobs(state, engine, extra_pipeline_jobs);
-#endif
-#if BBLITE_RENDERER_VOLUMETRIC_FOG
-            prepare_volumetric_fog_pipeline_jobs(state, engine, active_registered_scenes,
-                                                 extra_pipeline_jobs);
-#endif
+            collect_extra_pipeline_jobs(extra_pipeline_jobs);
 #if BBLITE_PINNED_BACKGROUNDS
             // The background arms read the environment uploaded above and write
             // only `background_arms`.
@@ -2844,44 +2867,32 @@ public:
                                      data.camera_trace_state,
                                      data.pass_blocks};
         current_frame().topology_updated = synchronize_scene(sync, hooks).topology_updated;
+        if (data.cpu_profile && data.frame == 0)
+            boot_profile().report("frame0_sync");
 #if BBLITE_WORKERS
         if (data.frame == 0 && current_frame().topology_updated) {
+            if (!data.engine.render_targets.empty())
+                create_frame_graph_textures(data.resources.state, data.engine,
+                                            data.swapchain_format, frame.width, frame.height);
+#if BBLITE_SHADOW_RECEIVERS
+            refresh_active_shadow_task_meshes();
+            rebuild_task_draw_lists();
+#endif
             std::vector<std::function<void()>> jobs;
-            const auto& rt_gpu = data.resources.state.render_targets;
             for (std::size_t layer = 0; layer < data.active_registered_scenes.size(); ++layer) {
                 const Scene& layer_scene = *data.active_registered_scenes[layer];
-                const upstream::RenderPlan& layer_plan =
-                    layer == 0 ? data.render_plan : data.overlay_plans[layer - 1];
-                auto tasks = layer_scene.frame_passes();
-                if (tasks.empty())
-                    tasks.push_back({});
-                for (const TaskHandle handle : tasks) {
-                    const FrameTaskRecord* task = nullptr;
-                    if (handle.value != invalid_handle) {
-                        if (handle.value >= data.engine.frame_tasks.size() ||
-                            handle.value >= data.task_draw_lists.size())
-                            continue;
-                        task = &handle_at(data.engine.frame_tasks, handle);
-                        if (!frame_task_executes(*task) ||
-                            (task->kind != FrameTaskKind::render &&
-                             task->kind != FrameTaskKind::geometry))
-                            continue;
-                        if (task->kind == FrameTaskKind::geometry &&
-                            upstream::geometry_task_skips(
-                                geometry_pass_camera(data.engine, layer_scene)))
-                            continue;
-                        if (task->kind == FrameTaskKind::render &&
-                            (task->render.target.value >= rt_gpu.size() ||
-                             render_task_depth_target(task->render).value >= rt_gpu.size()))
-                            continue;
-                    }
-                    const auto& lists =
-                        task ? handle_at(data.task_draw_lists, handle) : layer_plan.draw_lists;
-                    for (const auto* list : {&lists.opaque, &lists.transparent})
-                        for (const auto& draw : list->commands)
-                            prepare_pipeline(layer_scene, draw, task, jobs);
-                }
+                auto pipelines = prepare_scene_pipeline_draws(
+                    data.engine, layer_scene,
+                    layer == 0 ? data.render_plan : data.overlay_plans[layer - 1],
+                    [&](TaskHandle handle) -> const upstream::RenderDrawLists& {
+                        return handle_at(data.task_draw_lists, handle);
+                    },
+                    [&](const upstream::RenderDrawCommand& draw, const FrameTaskRecord* task) {
+                        prepare_pipeline(layer_scene, draw, task, jobs);
+                    });
+                while (pipelines.advance()) {}
             }
+            collect_extra_pipeline_jobs(jobs);
             run_parallel_native_jobs(std::move(jobs));
         }
 #endif

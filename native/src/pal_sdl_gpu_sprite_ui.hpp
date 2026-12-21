@@ -613,7 +613,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
     std::optional<SDL_FColor> destination_clear = std::nullopt, bool geometry_dirty = true,
     bool clear_destination = false,
     [[maybe_unused]] const UiOverlayPlan* precomputed_overlay_plan = nullptr,
-    [[maybe_unused]] SDL_GPUTextureFormat external_canvas_format = SDL_GPU_TEXTUREFORMAT_INVALID) {
+    [[maybe_unused]] SDL_GPUTextureFormat external_canvas_format = SDL_GPU_TEXTUREFORMAT_INVALID,
+    std::uint32_t destination_width = 0, std::uint32_t destination_height = 0) {
     const double started = cpu_sample ? monotonic_milliseconds() : 0;
     const auto clear_target_pass = [&](SDL_GPUTexture* clear_tex, SDL_FColor color) {
         SDL_GPUColorTargetInfo clear_info{};
@@ -907,11 +908,17 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                               {}};
                 auto& run_layer = bucketed_group ? scoped_group.layer : ui.layer;
                 const SDL_GPUViewport layer_viewport = sdl_ui_viewport(width, height);
+                const bool destination_size_matches =
+                    draw_target != target ||
+                    ((destination_width == 0 || destination_width == width) &&
+                     (destination_height == 0 || destination_height == height));
                 policy.segment(
                     frame, draw_begin, draw_end, layer_samples.has_value(),
                     draw_target == segment_root, segment_clear.has_value(), has_external,
                     ui.textures,
                     [&](std::size_t run, std::size_t run_end, UiRunComposition composition) {
+                        if (composition == UiRunComposition::direct && !destination_size_matches)
+                            composition = UiRunComposition::layered;
                         const bool layered = composition == UiRunComposition::layered;
                         SDL_GPUGraphicsPipeline* const texture_pipeline =
                             composition == UiRunComposition::blend ? target_pipeline

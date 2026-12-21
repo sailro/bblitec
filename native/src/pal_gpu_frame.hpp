@@ -490,10 +490,11 @@ class StartupWorkBudget {
     double started_ = monotonic_milliseconds();
 
 public:
-    bool exhausted() const {
+    bool exhausted(double limit_ms = 16.0) const {
 #if BBLITE_WORKERS
-        return monotonic_milliseconds() - started_ >= 16.0;
+        return monotonic_milliseconds() - started_ >= limit_ms;
 #else
+        (void)limit_ms;
         return false;
 #endif
     }
