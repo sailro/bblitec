@@ -1,8 +1,10 @@
-Size D3D12 pooled upload uniform buffers to 256 KiB and keep them persistently
-mapped across acquisitions and submits (unmapping once in DestroyBuffer),
-eliminating per-acquire Map, rollover Unmap, and per-submit Unmap overhead.
+Size D3D12 pooled upload uniform buffers to 256 KiB, drop the unused staging CBV
+view creation (uniform slots bind via root CBV descriptors and D3D12 rejects CBV
+views larger than 64 KiB), and keep pooled uniform buffers persistently mapped
+across acquisitions and submits (unmapping once in DestroyBuffer), eliminating
+per-acquire Map, rollover Unmap, and per-submit Unmap overhead.
 diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
-index c4f49f0..e603ef9 100644
+index 1e9c583..eeb3ed4 100644
 --- a/src/gpu/d3d12/SDL_gpu_d3d12.c
 +++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
 @@ -133,6 +133,7 @@
@@ -13,7 +15,38 @@ index c4f49f0..e603ef9 100644
  
  #define SDL_GPU_SHADERSTAGE_COMPUTE (SDL_GPUShaderStage)2
  
-@@ -4842,10 +4843,11 @@ static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
+@@ -3995,7 +3996,6 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
+     ID3D12Resource *handle;
+     D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc;
+     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
+-    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
+     D3D12_HEAP_PROPERTIES heapProperties;
+     D3D12_RESOURCE_DESC desc;
+     D3D12_HEAP_FLAGS heapFlags = (D3D12_HEAP_FLAGS)0;
+@@ -4136,22 +4136,6 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
+             buffer->srvDescriptor.cpuHandle);
+     }
+ 
+-    // FIXME: we may not need a CBV since we use root descriptors
+-    if (type == D3D12_BUFFER_TYPE_UNIFORM) {
+-        D3D12_INTERNAL_AssignStagingDescriptorHandle(
+-            renderer,
+-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+-            &buffer->cbvDescriptor);
+-
+-        cbvDesc.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(handle);
+-        cbvDesc.SizeInBytes = size;
+-
+-        // Create CBV
+-        ID3D12Device_CreateConstantBufferView(
+-            renderer->device,
+-            &cbvDesc,
+-            buffer->cbvDescriptor.cpuHandle);
+-    }
+ 
+     buffer->virtualAddress = 0;
+     if (type == D3D12_BUFFER_TYPE_GPU || type == D3D12_BUFFER_TYPE_UNIFORM) {
+@@ -4842,10 +4826,11 @@ static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
          uniformBuffer->buffer = D3D12_INTERNAL_CreateBuffer(
              renderer,
              0,
@@ -26,7 +59,7 @@ index c4f49f0..e603ef9 100644
              SDL_UnlockMutex(renderer->acquireUniformBufferLock);
              return NULL;
          }
-@@ -4856,12 +4858,19 @@ static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
+@@ -4856,12 +4841,19 @@ static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
      uniformBuffer->drawOffset = 0;
      uniformBuffer->writeOffset = 0;
  
@@ -52,7 +85,7 @@ index c4f49f0..e603ef9 100644
  
      D3D12_INTERNAL_TrackUniformBuffer(commandBuffer, uniformBuffer);
  
-@@ -4872,6 +4881,9 @@ static void D3D12_INTERNAL_ReturnUniformBufferToPool(
+@@ -4872,6 +4864,9 @@ static void D3D12_INTERNAL_ReturnUniformBufferToPool(
      D3D12Renderer *renderer,
      D3D12UniformBuffer *uniformBuffer)
  {
@@ -62,7 +95,7 @@ index c4f49f0..e603ef9 100644
      if (renderer->uniformBufferPoolCount >= renderer->uniformBufferPoolCapacity) {
          renderer->uniformBufferPoolCapacity *= 2;
          renderer->uniformBufferPool = (D3D12UniformBuffer **)SDL_realloc(
-@@ -4892,6 +4904,11 @@ static void D3D12_INTERNAL_PushUniformData(
+@@ -4893,6 +4888,11 @@ static void D3D12_INTERNAL_PushUniformData(
      D3D12UniformBuffer *uniformBuffer;
      Uint32 blockSize;
  
@@ -74,7 +107,7 @@ index c4f49f0..e603ef9 100644
      if (shaderStage == SDL_GPU_SHADERSTAGE_VERTEX) {
          if (commandBuffer->vertexUniformBuffers[slotIndex] == NULL) {
              commandBuffer->vertexUniformBuffers[slotIndex] = D3D12_INTERNAL_AcquireUniformBufferFromPool(
-@@ -4915,20 +4932,21 @@ static void D3D12_INTERNAL_PushUniformData(
+@@ -4916,20 +4916,21 @@ static void D3D12_INTERNAL_PushUniformData(
          return;
      }
  
@@ -103,7 +136,7 @@ index c4f49f0..e603ef9 100644
  
          uniformBuffer->drawOffset = 0;
          uniformBuffer->writeOffset = 0;
-@@ -8573,27 +8591,6 @@ static bool D3D12_Submit(
+@@ -8573,27 +8574,6 @@ static bool D3D12_Submit(
  
      SDL_LockMutex(renderer->submitLock);
  
