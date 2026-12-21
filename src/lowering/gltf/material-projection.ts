@@ -820,5 +820,34 @@ ${
     ${materialTexture("anisotropy_transform")}
     if (source_properties) *source_properties = props;
     return material;
+}
+MaterialHandle load_material(
+    Engine& engine,
+    const JsonObject& material_json,
+    const GltfCoreMaterial& core,
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const JsonArray& images,
+    const JsonArray& textures,
+    const JsonArray& samplers,
+    const GltfImageFetcher& extension_fetcher,
+    bool base_color_definition,
+    const GltfPbrValue& features = GltfPbrValue::array({}),
+    bool extended_material = false,
+    bool texture_wrap = false,
+    bool sampled_material = false,
+    GltfTextureCache* texture_cache = nullptr,
+    GltfSamplerContext* sampler_context = nullptr,
+    const std::function<pal::DecodedImage(const TextureData&)>& decode_image = {},
+    bool variant_material = false,
+    GltfPbrValue* source_properties = nullptr,
+    bool base_color_module = false,
+    const GltfPreparedMaterials* prepared = nullptr) {
+    return store_material_record(engine, build_gltf_material(
+        material_json, core, buffer, container, views, images, textures, samplers,
+        extension_fetcher, base_color_definition, features, extended_material,
+        texture_wrap, sampled_material, texture_cache, sampler_context, decode_image,
+        variant_material, source_properties, base_color_module, prepared));
 }`;
 }

@@ -10,6 +10,7 @@ import {
     packagedGltfMeshPlan,
 } from "../src/gltf-mesh-plan.js";
 import { gltfNodeLights } from "../src/pinned-material-arms.js";
+import { gltfLoadPromise } from "../src/lowering/gltf/load-promise.js";
 import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { buildGlb } from "./glb-fixture.js";
@@ -349,7 +350,19 @@ test("native light transport preserves source worlds, registration aliases and n
 #include <fstream>
 namespace bbl {
 using JsonObject = ts::JsonValue::Object;
-${["const ts::JsonValue& required(", "const ts::JsonValue* optional(", "std::size_t unsigned_value(", "struct AnimatedLightBinding {"].map((signature) => cppFunction(loader, signature) + (signature.startsWith("struct") ? ";" : "")).join("\n")}
+${gltfLoadPromise}
+${[
+    "const ts::JsonValue& required(",
+    "const ts::JsonValue* optional(",
+    "std::size_t unsigned_value(",
+    "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
+    "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
+    "struct AnimatedLightBinding {",
+    "struct PreparedGltfLight {",
+    "template <typename Accessors, typename ReadMatrix> PreparedGltfLight prepare_gltf_light(",
+]
+    .map((signature) => cppFunction(loader, signature) + (signature.startsWith("struct") ? ";" : ""))
+    .join("\n")}
 struct WorldView { std::string type = "VEC4"; int component_type = 5126; std::size_t count = 4; std::array<float, 16> matrix{}; };
 void check(const nlohmann::json& input) {
     const auto document = ts::JsonValue::from_native(input.at("plan"));
@@ -360,6 +373,7 @@ void check(const nlohmann::json& input) {
         for (std::size_t i = 0; i < matrix.size(); ++i) matrix[i] = std::bit_cast<float>(world.at("bits")[i].get<std::uint32_t>());
     }
     const auto read_matrix = [](const WorldView& world, std::size_t index) { assert(index == 0); return world.matrix; };
+    struct { std::vector<GltfLoadPromise<PreparedGltfLight>> lights; } file;
     Engine engine; engine.lights.resize(2); AssetRecord asset;
     std::vector<AnimatedLightBinding> light_node_bindings;
 ${cppSection(loader, "    std::vector<LightHandle> loaded_lights;", "    const auto animation_runtime =")}

@@ -2047,8 +2047,8 @@ struct PreparedAnimationScope {
     PreparedAnimationScope& operator=(const PreparedAnimationScope&) = delete;
 };
 
-// Niebloid function objects suppress ADL into `gltf_anim_raw` (whose types appear
-// in the parameter list of `read_gltf_animation_pose`), avoiding overload ambiguity.
+// Niebloid function objects suppress ADL into gltf_anim_raw (whose types appear
+// in the parameter list of read_gltf_animation_pose), avoiding overload ambiguity.
 struct ReadGltfAnimationBindingsFn {
     template <class ReadMatrices>
     GltfAnimationBindingPlan operator()(const ts::JsonValue& source,
@@ -2128,10 +2128,11 @@ struct PreparedGltfLight {
     std::optional<std::size_t> node;
 };
 
+template <typename Accessors, typename ReadMatrix>
 PreparedGltfLight prepare_gltf_light(
     const JsonObject& prepared,
-    const std::vector<AccessorInfo>& accessors,
-    const GltfMatrixReader& read_matrix) {
+    const Accessors& accessors,
+    const ReadMatrix& read_matrix) {
     PreparedGltfLight out;
     LightRecord& light = out.record;
     const auto& type = required(prepared, "kind").as_string();
@@ -2469,8 +2470,8 @@ namespace {
  * Because prepare_gltf_products() itself runs on a NativeWorkers thread, we
  * NEVER wait on unstarted queued helpers: the caller drains the same atomic
  * cursor and waits ONLY on helpers that already entered execution (active > 0).
- * Helper submission is gated by `NativeWorkers::idle_count()` so concurrent
- * `Promise.all(urls.map(loadGltf))` batches do not submit dead helper tasks
+ * Helper submission is gated by NativeWorkers::idle_count() so concurrent
+ * Promise.all(urls.map(loadGltf)) batches do not submit dead helper tasks
  * or contend on the worker pool mutex when all threads are already busy.
  */
 template <typename Fn>

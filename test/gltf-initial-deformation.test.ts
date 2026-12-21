@@ -346,6 +346,11 @@ test("native initial deformation carries the source palette and static morph wei
     }).source;
     const file = resolve(directory, "check.cpp"),
         executable = resolve(directory, "check.exe");
+    const readInitialJoints = cppSection(
+        loader,
+        "    if (meta.deformed_geometry && planned_skin) {",
+        "    return meta;",
+    );
     const initialize = cppSection(
         loader,
         "                bbl::handle_at(engine.meshes, mesh_handle)\n                    .gpu_deformation = true;",
@@ -366,14 +371,18 @@ namespace bbl {
 using Matrix = std::array<float, 16>;
 using JsonObject = ts::JsonValue::Object;
 ${["const ts::JsonValue& required(", "const ts::JsonValue* optional(", "std::size_t unsigned_value(", "void publish_gltf_deformation("].map((signature) => cppFunction(loader, signature)).join("\n")}
+${cppFunction(loader, "struct PreparedGltfMeshMeta {")};
 void check(const nlohmann::json& input) {
     const auto doc = ts::JsonValue::from_native(input.at("mesh")); const auto& planned = doc.as_object();
     const auto* planned_skin = optional(planned, "skin"); const auto* planned_morph = optional(planned, "morph");
     const bool animated = input.at("animated").get<bool>();
-    ${loader.match(/const bool deformed_geometry =[^;]+;/)![0]}
-    assert(deformed_geometry);
-    Matrix mesh_world{}; for (std::size_t i = 0; i < 16; ++i)
-        mesh_world[i] = std::bit_cast<float>(input.at("worldBits")[i].get<std::uint32_t>());
+    PreparedGltfMeshMeta meta;
+    meta.has_skin = planned_skin != nullptr;
+    meta.has_morph = planned_morph != nullptr;
+    ${loader.match(/meta\.deformed_geometry =[^;]+;/)![0]}
+    assert(meta.deformed_geometry);
+    for (std::size_t i = 0; i < 16; ++i)
+        meta.mesh_world[i] = std::bit_cast<float>(input.at("worldBits")[i].get<std::uint32_t>());
     struct Accessor { std::string type = "VEC4"; int component_type = 5126; std::size_t count = 0; std::vector<float> values; };
     std::map<std::size_t, Accessor> accessors;
     if (planned_skin) { auto& view = accessors[unsigned_value(required(planned_skin->as_object(), "matrices"))];
@@ -381,10 +390,15 @@ void check(const nlohmann::json& input) {
         view.count = view.values.size() / 4; }
     const auto read_matrix = [](const Accessor& view, std::size_t bone) { Matrix result{};
         std::copy_n(view.values.begin() + bone * 16, 16, result.begin()); return result; };
+    const int buffer = 0, container = 0, views = 0;
+    const auto fast_packed_float_stream = [](int, int, int, const Accessor&, std::size_t, std::size_t) -> const std::uint8_t* { return nullptr; };
+${readInitialJoints}
     Engine engine; engine.geometries.emplace_back(); engine.meshes.emplace_back();
     engine.meshes[0].geometry = 0; const MeshHandle mesh_handle{0, 0};
-    const auto morph_default_weights = input.at("weights").get<std::vector<float>>();
-    if (deformed_geometry) {
+    meta.morph_default_weights = input.at("weights").get<std::vector<float>>();
+    const auto& mesh_world = meta.mesh_world;
+    const auto& morph_default_weights = meta.morph_default_weights;
+    if (meta.deformed_geometry) {
 ${initialize}
     }
     const auto& result = engine.meshes[0]; assert(result.gpu_deformation);
