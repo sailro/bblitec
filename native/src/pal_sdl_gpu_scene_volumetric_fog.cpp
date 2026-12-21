@@ -23,8 +23,10 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace bbl::pal {
@@ -128,31 +130,73 @@ struct SdlFogComputeBindings {
         Uint32 size = 0;
         SDL_GPUBuffer* storage_buffer = nullptr;
     };
-    std::unordered_map<std::uint64_t, BytesRef> uniforms{};
-    std::unordered_map<std::uint64_t, SDL_GPUTexture*> textures{};
-    std::unordered_map<std::uint64_t, SDL_GPUSampler*> samplers{};
-    std::unordered_map<std::uint64_t, SDL_GPUTexture*> rw_textures{};
-    std::unordered_map<std::uint64_t, SDL_GPUBuffer*> rw_buffers{};
+    std::vector<std::pair<std::uint64_t, BytesRef>> uniforms{};
+    std::vector<std::pair<std::uint64_t, SDL_GPUTexture*>> textures{};
+    std::vector<std::pair<std::uint64_t, SDL_GPUSampler*>> samplers{};
+    std::vector<std::pair<std::uint64_t, SDL_GPUTexture*>> rw_textures{};
+    std::vector<std::pair<std::uint64_t, SDL_GPUBuffer*>> rw_buffers{};
 
     static std::uint64_t key(std::uint32_t group, std::uint32_t binding) noexcept {
         return (static_cast<std::uint64_t>(group) << 32u) | binding;
     }
 
+    void clear() noexcept {
+        uniforms.clear();
+        textures.clear();
+        samplers.clear();
+        rw_textures.clear();
+        rw_buffers.clear();
+    }
+
+    template <class T>
+    static void set_entry(std::vector<std::pair<std::uint64_t, T>>& entries, std::uint64_t k,
+                          T value) {
+        for (auto& [ek, ev] : entries) {
+            if (ek == k) {
+                ev = value;
+                return;
+            }
+        }
+        entries.emplace_back(k, value);
+    }
+
+    template <class T>
+    static const T& find_at(const std::vector<std::pair<std::uint64_t, T>>& entries,
+                            std::uint64_t k) {
+        for (const auto& [ek, ev] : entries) {
+            if (ek == k)
+                return ev;
+        }
+        throw std::out_of_range("Missing volumetric fog compute binding");
+    }
+
     void add_uniform(std::uint32_t g, std::uint32_t b, const void* data, Uint32 size,
                      SDL_GPUBuffer* storage = nullptr) {
-        uniforms[key(g, b)] = {data, size, storage};
+        set_entry(uniforms, key(g, b), BytesRef{data, size, storage});
     }
     void add_texture(std::uint32_t g, std::uint32_t b, SDL_GPUTexture* tex) {
-        textures[key(g, b)] = tex;
+        set_entry(textures, key(g, b), tex);
     }
     void add_sampler(std::uint32_t g, std::uint32_t b, SDL_GPUSampler* samp) {
-        samplers[key(g, b)] = samp;
+        set_entry(samplers, key(g, b), samp);
     }
     void add_rw_texture(std::uint32_t g, std::uint32_t b, SDL_GPUTexture* tex) {
-        rw_textures[key(g, b)] = tex;
+        set_entry(rw_textures, key(g, b), tex);
     }
     void add_rw_buffer(std::uint32_t g, std::uint32_t b, SDL_GPUBuffer* buf) {
-        rw_buffers[key(g, b)] = buf;
+        set_entry(rw_buffers, key(g, b), buf);
+    }
+
+    const BytesRef& uniform_at(std::uint64_t k) const { return find_at(uniforms, k); }
+    SDL_GPUTexture* texture_at(std::uint64_t k) const { return find_at(textures, k); }
+    SDL_GPUTexture* rw_texture_at(std::uint64_t k) const { return find_at(rw_textures, k); }
+    SDL_GPUBuffer* rw_buffer_at(std::uint64_t k) const { return find_at(rw_buffers, k); }
+    SDL_GPUSampler* find_sampler(std::uint64_t k) const noexcept {
+        for (const auto& [ek, ev] : samplers) {
+            if (ek == k)
+                return ev;
+        }
+        return nullptr;
     }
 };
 
@@ -295,6 +339,8 @@ struct GpuVolumetricFogState {
     std::unordered_map<std::uint32_t, SdlFogDustInstance> dust_instances{};
     std::unordered_map<SdlFogDemotedKey, SdlFogDemotedBuffer, SdlFogDemotedKeyHash>
         demoted_uniform_buffers{};
+    SdlComputeBindingScratch dispatch_scratch{};
+    std::array<SdlFogComputeBindings, 4> pass_bindings{};
 
     explicit GpuVolumetricFogState(SDL_GPUDevice* dev) : device(dev), uploads(dev) {}
 };
@@ -303,59 +349,69 @@ void release_sdl_volumetric_fog_state(GpuVolumetricFogState* ptr) noexcept { del
 
 namespace {
 
+void stage_sdl_fog_demoted_uniforms(GpuVolumetricFogState& vfs, const SdlComputePipeline& pipeline,
+                                    const SdlFogComputeBindings& bindings) {
+    for (const auto& slot : pipeline.slots) {
+        if (slot.kind != 'r')
+            continue;
+        const std::uint64_t k = SdlFogComputeBindings::key(slot.group, slot.binding);
+        const auto& u = bindings.uniform_at(k);
+        if (u.storage_buffer)
+            continue;
+        SdlFogDemotedBuffer& cached = vfs.demoted_uniform_buffers[{&pipeline, k}];
+        if (!cached.buffer || cached.capacity < u.size) {
+            cached.buffer = create_sdl_storage_buffer(
+                vfs.device, u.size, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                "SDL_CreateGPUBuffer fog demoted uniform");
+            cached.capacity = u.size;
+        }
+        vfs.uploads.update(cached.buffer.get(), u.data, u.size);
+    }
+}
+
 void dispatch_sdl_fog_compute(GpuVolumetricFogState& vfs, SDL_GPUCommandBuffer* command,
                               const SdlComputePipeline& pipeline,
                               const SdlFogComputeBindings& bindings, std::uint32_t wx,
                               std::uint32_t wy, std::uint32_t wz) {
-    std::vector<SDL_GPUTextureSamplerBinding> sampled(pipeline.counts[0],
-                                                      {nullptr, pipeline.fallback_sampler});
-    std::vector<SDL_GPUTexture*> ro_textures(pipeline.counts[1], nullptr);
-    std::vector<SDL_GPUBuffer*> ro_buffers(pipeline.counts[2], nullptr);
-    std::vector<SDL_GPUStorageTextureReadWriteBinding> rw_textures(pipeline.counts[3]);
-    std::vector<SDL_GPUStorageBufferReadWriteBinding> rw_buffers(pipeline.counts[4]);
+    auto& [sampled, ro_textures, ro_buffers, rw_textures, rw_buffers] = vfs.dispatch_scratch;
+    sampled.assign(pipeline.counts[0], {nullptr, pipeline.fallback_sampler});
+    ro_textures.assign(pipeline.counts[1], nullptr);
+    ro_buffers.assign(pipeline.counts[2], nullptr);
+    rw_textures.assign(pipeline.counts[3], {});
+    rw_buffers.assign(pipeline.counts[4], {});
 
     for (const auto& slot : pipeline.slots) {
         const std::uint64_t k = SdlFogComputeBindings::key(slot.group, slot.binding);
         if (slot.kind == 'b') {
-            const auto& u = bindings.uniforms.at(k);
+            const auto& u = bindings.uniform_at(k);
             SDL_PushGPUComputeUniformData(command, slot.index, u.data, u.size);
         } else if (slot.kind == 'r') {
-            const auto& u = bindings.uniforms.at(k);
+            const auto& u = bindings.uniform_at(k);
             if (u.storage_buffer) {
                 ro_buffers.at(slot.index) = u.storage_buffer;
             } else {
-                SdlFogDemotedBuffer& cached = vfs.demoted_uniform_buffers[{&pipeline, k}];
-                if (!cached.buffer || cached.capacity < u.size) {
-                    cached.buffer = create_sdl_storage_buffer(
-                        vfs.device, u.size, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
-                        "SDL_CreateGPUBuffer fog demoted uniform");
-                    cached.capacity = u.size;
-                }
-                vfs.uploads.update(cached.buffer.get(), u.data, u.size);
-                ro_buffers.at(slot.index) = cached.buffer.get();
+                ro_buffers.at(slot.index) =
+                    vfs.demoted_uniform_buffers.at({&pipeline, k}).buffer.get();
             }
         } else if (slot.kind == 't') {
             auto& pair = sampled.at(slot.index);
-            pair.texture = bindings.textures.at(k);
+            pair.texture = bindings.texture_at(k);
             if (slot.sampler_group >= 0) {
                 const std::uint64_t sk =
                     SdlFogComputeBindings::key(static_cast<std::uint32_t>(slot.sampler_group),
                                                static_cast<std::uint32_t>(slot.sampler_binding));
-                auto it = bindings.samplers.find(sk);
-                if (it != bindings.samplers.end() && it->second) {
-                    pair.sampler = it->second;
+                if (SDL_GPUSampler* samp = bindings.find_sampler(sk)) {
+                    pair.sampler = samp;
                 }
             }
         } else if (slot.kind == 'i') {
-            ro_textures.at(slot.index) = bindings.textures.at(k);
+            ro_textures.at(slot.index) = bindings.texture_at(k);
         } else if (slot.kind == 'j') {
-            rw_textures.at(slot.index) = {bindings.rw_textures.at(k), 0, 0, true, 0, 0, 0};
+            rw_textures.at(slot.index) = {bindings.rw_texture_at(k), 0, 0, true, 0, 0, 0};
         } else if (slot.kind == 'w') {
-            rw_buffers.at(slot.index) = {bindings.rw_buffers.at(k), false, 0, 0, 0};
+            rw_buffers.at(slot.index) = {bindings.rw_buffer_at(k), false, 0, 0, 0};
         }
     }
-
-    vfs.uploads.record(command);
 
     SdlComputePass pass{SDL_BeginGPUComputePass(
         command, rw_textures.empty() ? nullptr : rw_textures.data(),
@@ -875,6 +931,10 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
     const auto sun_shadow = prep.sun_shadow;
     const bool reset = prep.reset;
 
+    const bool update_transparency_buffers = fog.transparency_enabled && inst.integrated.texture &&
+                                             inst.params_storage_buffer &&
+                                             inst.transfer_control_buffer;
+
     if (prep.run_volume) {
         std::array<float, 32> temporal_data{};
         if (fog.temporal_reprojection) {
@@ -885,13 +945,25 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
         inst.cpu.uploaded_params = inst.cpu.params_data;
         inst.cpu.params_initialized = true;
 
+        struct FogComputePass {
+            const SdlComputePipeline* pipeline = nullptr;
+            std::size_t binding_index = 0;
+            std::uint32_t wx = 0;
+            std::uint32_t wy = 0;
+            std::uint32_t wz = 0;
+        };
+        std::array<FogComputePass, 4> passes{};
+        std::size_t pass_count = 0;
+
         // 1. Self-shadow march
+        bool update_self_shadow_surface = false;
         if (fog.self_shadow_enabled) {
             const VolumetricFogSelfShadowPrep ss_prep =
                 prepare_volumetric_fog_self_shadow(inst.cpu, fog, engine, camera);
-            const bool mapping_changed = ss_prep.mapping_changed;
             if (ss_prep.active) {
-                SdlFogComputeBindings b{};
+                const std::size_t bidx = pass_count;
+                SdlFogComputeBindings& b = vfs.pass_bindings[bidx];
+                b.clear();
                 b.add_uniform(0, 0, inst.cpu.params_data.data(), 68 * 4);
                 if (fog.volumes_enabled && !inst.cpu.volumes_data.empty()) {
                     b.add_uniform(
@@ -911,24 +983,17 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
                 b.add_rw_texture(0, 73, inst.self_shadow_volume.texture.get());
                 b.add_uniform(0, 74, inst.cpu.self_shadow_space.data(), 16 * 4);
                 const std::uint32_t wg = (inst.self_shadow_res + 7u) / 8u;
-                dispatch_sdl_fog_compute(vfs, command, *inst.self_shadow_pipeline, b, wg, wg, 1u);
-                if (fog.self_shadow_surfaces && mapping_changed) {
-                    const std::size_t count = inst.cpu.self_shadow_surface_ready ? 15u : 16u;
-                    for (std::size_t i = 0; i < count; ++i) {
-                        inst.self_shadow_surface_space_data[i] = inst.cpu.self_shadow_space[i];
-                    }
-                    if (!inst.cpu.self_shadow_surface_ready) {
-                        inst.cpu.self_shadow_surface_strength = inst.cpu.self_shadow_space[15];
-                    }
-                    inst.cpu.self_shadow_surface_ready = true;
-                    inst.self_shadow_surface_space_dirty = true;
-                }
+                passes[pass_count++] = {inst.self_shadow_pipeline.get(), bidx, wg, wg, 1u};
+                stage_sdl_fog_demoted_uniforms(vfs, *inst.self_shadow_pipeline, b);
+                update_self_shadow_surface = fog.self_shadow_surfaces && ss_prep.mapping_changed;
             }
         }
 
         // 2. Injection pass
         {
-            SdlFogComputeBindings b{};
+            const std::size_t bidx = pass_count;
+            SdlFogComputeBindings& b = vfs.pass_bindings[bidx];
+            b.clear();
             b.add_uniform(0, 0, inst.cpu.params_data.data(), 68 * 4);
             b.add_rw_texture(0, 1, inst.injected.texture.get());
             if (fog.volumes_enabled && !inst.cpu.volumes_data.empty()) {
@@ -1021,8 +1086,9 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
                 b.add_sampler(0, 82, cookie_samp);
             }
 #endif
-            dispatch_sdl_fog_compute(vfs, command, *inst.inject_pipeline, b, (grid.width + 7u) / 8u,
-                                     (grid.height + 7u) / 8u, grid.depth);
+            passes[pass_count++] = {inst.inject_pipeline.get(), bidx, (grid.width + 7u) / 8u,
+                                    (grid.height + 7u) / 8u, grid.depth};
+            stage_sdl_fog_demoted_uniforms(vfs, *inst.inject_pipeline, b);
         }
 
         // 3. Temporal reprojection pass
@@ -1035,22 +1101,27 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
             SDL_GPUTexture* write_tex =
                 write_idx == 0 ? inst.history_a.texture.get() : inst.history_b.texture.get();
             const Uint32 temporal_bytes = fog.ray_distance_sampling ? 32u * 4u : 28u * 4u;
-            SdlFogComputeBindings b{};
+            const std::size_t bidx = pass_count;
+            SdlFogComputeBindings& b = vfs.pass_bindings[bidx];
+            b.clear();
             b.add_uniform(0, 0, inst.cpu.params_data.data(), 68 * 4);
             b.add_texture(0, 1, inst.injected.texture.get());
             b.add_texture(0, 2, read_tex);
             b.add_rw_texture(0, 3, write_tex);
             b.add_sampler(0, 4, vfs.linear_sampler.get());
             b.add_uniform(0, 5, temporal_data.data(), temporal_bytes);
-            dispatch_sdl_fog_compute(vfs, command, *inst.temporal_pipeline, b,
-                                     (grid.width + 7u) / 8u, (grid.height + 7u) / 8u, grid.depth);
+            passes[pass_count++] = {inst.temporal_pipeline.get(), bidx, (grid.width + 7u) / 8u,
+                                    (grid.height + 7u) / 8u, grid.depth};
+            stage_sdl_fog_demoted_uniforms(vfs, *inst.temporal_pipeline, b);
             advance_fog_temporal_state(inst.cpu.temporal);
             integrate_input_tex = write_tex;
         }
 
         // 4. Integration pass
         {
-            SdlFogComputeBindings b{};
+            const std::size_t bidx = pass_count;
+            SdlFogComputeBindings& b = vfs.pass_bindings[bidx];
+            b.clear();
             b.add_uniform(0, 0, inst.cpu.params_data.data(), 68 * 4);
             b.add_texture(0, 1, integrate_input_tex);
             b.add_rw_texture(0, 2, inst.integrated.texture.get());
@@ -1107,8 +1178,42 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
                     }
                 }
             }
-            dispatch_sdl_fog_compute(vfs, command, *inst.integrate_pipeline, b,
-                                     (grid.width + 7u) / 8u, (grid.height + 7u) / 8u, 1u);
+            passes[pass_count++] = {inst.integrate_pipeline.get(), bidx, (grid.width + 7u) / 8u,
+                                    (grid.height + 7u) / 8u, 1u};
+            stage_sdl_fog_demoted_uniforms(vfs, *inst.integrate_pipeline, b);
+        }
+
+        if (update_transparency_buffers) {
+            vfs.uploads.update(inst.params_storage_buffer.get(), inst.cpu.params_data.data(), 272);
+            inst.uploaded_params_storage = true;
+            if (!inst.uploaded_transfer_enabled) {
+                inst.transfer_control_data = {1.0f, 0.0f, 0.0f, 0.0f};
+                vfs.uploads.update(inst.transfer_control_buffer.get(),
+                                   inst.transfer_control_data.data(), 16);
+                inst.uploaded_transfer_enabled = true;
+            }
+        }
+
+        // Flush all distinct demoted-uniform (and transparency storage) uploads
+        // in one copy pass before dispatching the compute chain.
+        vfs.uploads.record(command);
+
+        for (std::size_t i = 0; i < pass_count; ++i) {
+            const FogComputePass& p = passes[i];
+            dispatch_sdl_fog_compute(vfs, command, *p.pipeline, vfs.pass_bindings[p.binding_index],
+                                     p.wx, p.wy, p.wz);
+        }
+
+        if (update_self_shadow_surface) {
+            const std::size_t count = inst.cpu.self_shadow_surface_ready ? 15u : 16u;
+            for (std::size_t i = 0; i < count; ++i) {
+                inst.self_shadow_surface_space_data[i] = inst.cpu.self_shadow_space[i];
+            }
+            if (!inst.cpu.self_shadow_surface_ready) {
+                inst.cpu.self_shadow_surface_strength = inst.cpu.self_shadow_space[15];
+            }
+            inst.cpu.self_shadow_surface_ready = true;
+            inst.self_shadow_surface_space_dirty = true;
         }
     }
 
@@ -1121,7 +1226,8 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
                                                inst.cpu.params_data.data(), 68 * 4);
             }
         }
-        std::vector<SDL_GPUTextureSamplerBinding> fs_samplers(comp.fragment_slots.textures.size());
+        auto& fs_samplers = vfs.dispatch_scratch.sampled;
+        fs_samplers.resize(comp.fragment_slots.textures.size());
         for (std::size_t slot = 0; slot < comp.fragment_slots.textures.size(); ++slot) {
             const std::string& tname = comp.fragment_slots.textures[slot];
             if (tname == "sceneDepth") {
@@ -1130,7 +1236,8 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
                 fs_samplers[slot] = {inst.integrated.texture.get(), vfs.linear_sampler.get()};
             }
         }
-        std::vector<SDL_GPUTexture*> fs_storage(comp.fragment_slots.storage_textures.size());
+        auto& fs_storage = vfs.dispatch_scratch.readonly_textures;
+        fs_storage.resize(comp.fragment_slots.storage_textures.size());
         for (std::size_t slot = 0; slot < comp.fragment_slots.storage_textures.size(); ++slot) {
             const std::string& tname = comp.fragment_slots.storage_textures[slot];
             if (tname == "sceneDepth") {
@@ -1159,9 +1266,8 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
         pass.end();
     }
 
-    if (fog.transparency_enabled && inst.integrated.texture && inst.params_storage_buffer &&
-        inst.transfer_control_buffer) {
-        if (prep.run_volume || !inst.uploaded_params_storage) {
+    if (update_transparency_buffers) {
+        if (!inst.uploaded_params_storage) {
             vfs.uploads.update(inst.params_storage_buffer.get(), inst.cpu.params_data.data(), 272);
             inst.uploaded_params_storage = true;
         }
@@ -1254,7 +1360,8 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
     vfs.uploads.update(dinst.draw_args.get(), reset_args.data(),
                        static_cast<Uint32>(sizeof(reset_args)));
 
-    SdlFogComputeBindings b{};
+    SdlFogComputeBindings& b = vfs.pass_bindings[0];
+    b.clear();
     b.add_uniform(0, 0, &scene_block, static_cast<Uint32>(sizeof(scene_block)));
     b.add_uniform(0, 1, dinst.cpu.uniforms.data(), static_cast<Uint32>(sizeof(dinst.cpu.uniforms)));
     b.add_uniform(0, 2, fog_inst.cpu.params_data.data(), 68u * 4u);
@@ -1262,9 +1369,15 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
     b.add_sampler(0, 4, vfs.linear_sampler.get());
     b.add_rw_buffer(0, 5, dinst.draw_args.get());
     b.add_rw_buffer(0, 6, dinst.visible.get());
+    const bool run_clamp = dinst.capacity < prep.count;
+    stage_sdl_fog_demoted_uniforms(vfs, *dinst.cull_pipeline, b);
+    if (run_clamp) {
+        stage_sdl_fog_demoted_uniforms(vfs, *dinst.clamp_pipeline, b);
+    }
+    vfs.uploads.record(command);
     dispatch_sdl_fog_compute(vfs, command, *dinst.cull_pipeline, b, prep.groups_x, prep.groups_y,
                              1u);
-    if (dinst.capacity < prep.count) {
+    if (run_clamp) {
         dispatch_sdl_fog_compute(vfs, command, *dinst.clamp_pipeline, b, 1u, 1u, 1u);
     }
 

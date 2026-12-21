@@ -705,13 +705,22 @@ namespace {
 template <class Resolver>
 void bind_named_fragment_samplers(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
                                   Resolver&& resolve) {
-    if (slots.textures.empty())
+    const std::size_t count = slots.textures.size();
+    if (count == 0)
         return;
+    constexpr std::size_t kStackCapacity = 16;
+    if (count <= kStackCapacity) {
+        std::array<SDL_GPUTextureSamplerBinding, kStackCapacity> bindings{};
+        for (std::size_t i = 0; i < count; ++i)
+            bindings[i] = resolve(slots.textures[i]);
+        SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(), static_cast<Uint32>(count));
+        return;
+    }
     std::vector<SDL_GPUTextureSamplerBinding> bindings;
-    bindings.reserve(slots.textures.size());
+    bindings.reserve(count);
     for (const std::string& name : slots.textures)
         bindings.push_back(resolve(name));
-    SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(), static_cast<Uint32>(bindings.size()));
+    SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(), static_cast<Uint32>(count));
 }
 
 } // namespace

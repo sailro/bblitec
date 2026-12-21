@@ -789,6 +789,8 @@ int main(int argc, const char** argv) {
         tint::hlsl::writer::Options options;
         options.entry_point_name = entry_point;
         options.position_first_interstage = arguments.position_first;
+        options.disable_robustness = true;
+        options.disable_polyfill_integer_div_mod = true;
         options.extensions.polyfill_dot_4x8_packed = true;
         options.extensions.polyfill_pack_unpack_4x8 = true;
         options.compiler = tint::hlsl::writer::Options::Compiler::kDXC_2021;
