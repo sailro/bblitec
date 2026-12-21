@@ -279,7 +279,9 @@ int main() {
     {
         const FileTexture texture = load(check::kind_plain);
         require(texture.width == 1 && texture.height == 2, "the record carries the size");
-        require(texture.data.bytes == check::png(1, 2), "the record keeps the file");
+        require(Bytes(texture.data.bytes.data(),
+                      texture.data.bytes.data() + texture.data.bytes.size()) == check::png(1, 2),
+                "the record keeps the file");
         require(texture_image_texels(texture.data).rgba == flipped, "an upload's texels");
         const SharedImage shared = shared_texture_texels(load(check::kind_plain).data);
         require(shared.width == 1 && shared.height == 2 && *shared.rgba == flipped,

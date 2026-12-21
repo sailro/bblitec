@@ -1161,12 +1161,12 @@ namespace {
 }
 
 /**
- * The one-shot `[gpu][scene-draws]` breakdown under `BBLITE_GPU_PASS_PROFILE=1`: what the
- * compiler-owned default scene pass (`RenderTaskOptions::scene_stages`) draws on frame
- * `report_frame`, one of the frames `[gpu][passes]` times, grouped by material family
- * (`kind`, the `upstream::RenderMaterialKind` enumerator), shader variant, discard-free
- * fragment (`nd`) and blending. An instance count is the thin-instance pool's, so a
- * GPU-culled draw (`culled`) counts its instances before culling.
+ * The one-shot `[gpu][scene-draws]` breakdown under `BBLITE_GPU_PASS_PROFILE=1`: what every
+ * non-shadow render pass draws on frame `report_frame`, one of the frames `[gpu][passes]`
+ * times, grouped by pass label, material family (`kind`, the `upstream::RenderMaterialKind`
+ * enumerator), shader variant, discard-free fragment (`nd`) and blending. An instance count is
+ * the thin-instance pool's, so a GPU-culled draw (`culled`) counts its instances before
+ * culling.
  */
 class SdlSceneDrawProfile {
 public:
@@ -1175,13 +1175,17 @@ public:
     /** Collects the draws encoded until it closes. */
     class Scope {
     public:
-        explicit Scope(SdlSceneDrawProfile* owner) noexcept : owner_(owner) {
-            if (owner_)
+        Scope(SdlSceneDrawProfile* owner, std::string pass_name) noexcept : owner_(owner) {
+            if (owner_) {
+                owner_->current_pass_ = std::move(pass_name);
                 owner_->collecting_ = true;
+            }
         }
         ~Scope() {
-            if (owner_)
+            if (owner_) {
                 owner_->collecting_ = false;
+                owner_->current_pass_.clear();
+            }
         }
         Scope(const Scope&) = delete;
         Scope& operator=(const Scope&) = delete;
@@ -1190,12 +1194,14 @@ public:
         SdlSceneDrawProfile* owner_;
     };
 
-    /** A collecting scope when `task` is the default scene pass of the reported frame. */
-    [[nodiscard]] Scope scope(long frame, const FrameTaskRecord& task) noexcept {
+    /** A collecting scope when `task` is a non-shadow render pass on the reported frame. */
+    template <class NameFn>
+    [[nodiscard]] Scope scope(long frame, const FrameTaskRecord& task, NameFn&& pass_name) {
         const bool collect = frame == report_frame && !reported_ &&
-                             task.kind == FrameTaskKind::render && task.render.scene_stages &&
+                             task.kind == FrameTaskKind::render &&
+                             task.render.shadow_generator.value == invalid_handle &&
                              SdlGpuPassProfiler::enabled();
-        return Scope{collect ? this : nullptr};
+        return Scope{collect ? this : nullptr, collect ? pass_name() : std::string{}};
     }
 
     [[nodiscard]] bool collecting() const noexcept { return collecting_; }
@@ -1204,11 +1210,13 @@ public:
              bool alpha_blend, bool gpu_culled, std::uint32_t index_count,
              std::uint32_t instances) {
         auto group = std::find_if(groups_.begin(), groups_.end(), [&](const Group& candidate) {
-            return candidate.kind == kind && candidate.variant == variant &&
-                   candidate.no_discard == no_discard && candidate.alpha_blend == alpha_blend;
+            return candidate.pass == current_pass_ && candidate.kind == kind &&
+                   candidate.variant == variant && candidate.no_discard == no_discard &&
+                   candidate.alpha_blend == alpha_blend;
         });
         if (group == groups_.end()) {
-            group = groups_.insert(groups_.end(), Group{.kind = kind,
+            group = groups_.insert(groups_.end(), Group{.pass = current_pass_,
+                                                        .kind = kind,
                                                         .variant = variant,
                                                         .no_discard = no_discard,
                                                         .alpha_blend = alpha_blend});
@@ -1248,9 +1256,9 @@ public:
         for (std::size_t index = 0; index < std::min(groups_.size(), printed_groups); ++index) {
             const Group& group = groups_[index];
             std::fprintf(stderr,
-                         "  kind=%u variant=%u nd=%d blend=%d culled=%llu draws=%llu inst=%llu "
-                         "idx=%llu\n",
-                         static_cast<unsigned>(group.kind), group.variant,
+                         "  pass=%s kind=%u variant=%u nd=%d blend=%d culled=%llu draws=%llu "
+                         "inst=%llu idx=%llu\n",
+                         group.pass.c_str(), static_cast<unsigned>(group.kind), group.variant,
                          group.no_discard ? 1 : 0, group.alpha_blend ? 1 : 0, count(group.culled),
                          count(group.draws), count(group.instances), count(group.indices));
         }
@@ -1259,6 +1267,7 @@ public:
 
 private:
     struct Group {
+        std::string pass;
         upstream::RenderMaterialKind kind{};
         std::uint32_t variant = 0;
         bool no_discard = false;
@@ -1270,6 +1279,7 @@ private:
     };
 
     std::vector<Group> groups_;
+    std::string current_pass_;
     bool collecting_ = false;
     bool reported_ = false;
 };
@@ -5428,8 +5438,9 @@ public:
                         const auto task_phase = enc_profile.scope(frame0_task_phase(task));
                         const auto pass_profile_scope = data_.gpu_pass_profiler.scope(
                             command, [&]() -> std::string { return gpu_pass_profile_name(task); });
-                        const auto scene_draws_scope =
-                            data_.scene_draw_profile.scope(data_.frame, task);
+                        const auto scene_draws_scope = data_.scene_draw_profile.scope(
+                            data_.frame, task,
+                            [&]() -> std::string { return gpu_pass_profile_name(task); });
 #if BBLITE_HAS_TAA
                         if (temporal && task.kind != FrameTaskKind::render &&
                             task.kind != FrameTaskKind::post_process &&
