@@ -16,13 +16,25 @@ of its class has room, and D3D12_INTERNAL_DestroyRenderer releases the rest.
 
 D3D12 requires a placed render or depth target to be cleared, discarded or
 wholly copied to before any other use. A new one is queued, and the next
-D3D12_INTERNAL_Submit or D3D12_Wait discards the queue in a command list
-executed ahead of its own work, so no command list using the texture reaches
-the queue first. The texture is not destroyed before placedInitFence reports
-that discard executed; its reference count is left alone, so cycling is not
-affected.
+D3D12_INTERNAL_Submit or D3D12_Wait discards the queue in a command list of
+its own, which it closes and executes on the command queue ahead of its own
+work, so no command list using the texture reaches the command queue first.
+The texture's reference count is left alone, so cycling is not affected:
+placedInitPending marks a texture the queue refers to, and placedInitSerial
+the value placedInitFence reaches once its executed discard has completed.
+A released texture still in the queue leaves it and is destroyed without a
+discard; one whose discard the command queue was given is destroyed once the
+fence reports it, which a removed device does for every value.
+
+A failure before the command queue has the discards leaves them queued for
+the next submission or wait and returns their command buffer to the pool. Once
+it has them, their command buffer is submitted and their textures wait for the
+fence even if a fence signal fails: D3D12_Wait cleans that command buffer and
+signals the fence itself once the command queue is idle. D3D12_Wait drains the
+command queue, cleans the submitted command buffers and destroys what was
+released whether or not its discards succeed.
 diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
-index 7dea357..78e29c9 100644
+index 7dea357..be3776a 100644
 --- a/src/gpu/d3d12/SDL_gpu_d3d12.c
 +++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
 @@ -139,6 +139,12 @@
@@ -121,16 +133,18 @@ index 7dea357..78e29c9 100644
  struct D3D12Texture
  {
      D3D12TextureContainer *container;
-@@ -841,6 +909,8 @@ struct D3D12Texture
+@@ -841,6 +909,10 @@ struct D3D12Texture
      Uint32 subresourceCount; /* layerCount * num_levels */
  
      ID3D12Resource *resource;
 +    D3D12PlacedAllocation placed;
-+    Uint64 placedInitSerial; // value of the renderer's placedInitFence once the texture is discarded, 0 if it needs no discard
++    // Both guarded by the renderer's placedHeapLock
++    bool placedInitPending;  // the renderer's placedTextureInits refers to the texture
++    Uint64 placedInitSerial; // value of the renderer's placedInitFence once the discard given to the queue has executed, 0 if none was
      D3D12StagingDescriptor srvHandle;
  
      SDL_AtomicInt referenceCount;
-@@ -997,6 +1067,18 @@ struct D3D12Renderer
+@@ -997,6 +1069,17 @@ struct D3D12Renderer
      Uint32 graphicsRootSignatureCacheCount;
      Uint32 graphicsRootSignatureCacheCapacity;
  
@@ -143,13 +157,12 @@ index 7dea357..78e29c9 100644
 +    Uint32 placedTextureInitCount;
 +    Uint32 placedTextureInitCapacity;
 +    ID3D12Fence *placedInitFence;
-+    Uint64 placedInitSerial; // value placedInitFence was last asked to signal
-+    bool submittingPlacedInits;
++    Uint64 placedInitSerial; // value placedInitFence was last asked to signal, guarded by placedHeapLock
 +
      // Deferred resource releasing
  
      D3D12Buffer **buffersToDestroy;
-@@ -1027,6 +1109,7 @@ struct D3D12Renderer
+@@ -1027,6 +1110,7 @@ struct D3D12Renderer
      SDL_Mutex *fenceLock;
      SDL_Mutex *disposeLock;
      SDL_Mutex *rootSignatureLock;
@@ -157,7 +170,7 @@ index 7dea357..78e29c9 100644
  };
  
  typedef struct D3D12SamplerTableCacheEntry
-@@ -1289,6 +1372,7 @@ struct D3D12Buffer
+@@ -1289,6 +1373,7 @@ struct D3D12Buffer
      Uint32 containerIndex;
  
      ID3D12Resource *handle;
@@ -165,14 +178,6 @@ index 7dea357..78e29c9 100644
      D3D12StagingDescriptor uavDescriptor;
      D3D12StagingDescriptor srvDescriptor;
      D3D12StagingDescriptor cbvDescriptor;
-@@ -1327,6 +1411,7 @@ struct D3D12UniformBuffer
- static void D3D12_ReleaseWindow(SDL_GPURenderer *driverData, SDL_Window *window);
- static bool D3D12_Wait(SDL_GPURenderer *driverData);
- static bool D3D12_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GPUFence *const *fences, Uint32 numFences);
-+static bool D3D12_INTERNAL_Submit(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUFence **acquiredFence);
- static void D3D12_INTERNAL_ReleaseBlitPipelines(SDL_GPURenderer *driverData);
- 
- // Helpers
 @@ -1424,6 +1509,74 @@ static void D3D12_INTERNAL_ReleaseStagingDescriptorHandle(
      }
  }
@@ -293,7 +298,7 @@ index 7dea357..78e29c9 100644
      SDL_free(renderer->semantic);
      SDL_free(renderer);
  }
-@@ -4320,6 +4490,189 @@ static SDL_GPUShader *D3D12_CreateShader(
+@@ -4320,6 +4490,222 @@ static SDL_GPUShader *D3D12_CreateShader(
      return (SDL_GPUShader *)shader;
  }
  
@@ -473,17 +478,50 @@ index 7dea357..78e29c9 100644
 +    init->defaultState = defaultState;
 +    init->discardState = discardState;
 +    renderer->placedTextureInitCount += 1;
-+
-+    // Until the fence reaches this value the queue or a command list refers to the texture
-+    texture->placedInitSerial = renderer->placedInitSerial + 1;
++    texture->placedInitPending = true;
 +
 +    SDL_UnlockMutex(renderer->placedHeapLock);
++}
++
++/* Retires the discard of a released placed render or depth target that no
++ * command buffer refers to, and returns whether the texture can be destroyed.
++ * A discard still queued is dropped: no command list holds it, and none will
++ * use the texture. One the command queue was given has to execute first. The
++ * caller holds submitLock, so D3D12_INTERNAL_InitializePlacedTextures is not
++ * between recording the queue and giving it to the command queue.
++ */
++static bool D3D12_INTERNAL_RetirePlacedTextureInit(
++    D3D12Renderer *renderer,
++    D3D12Texture *texture)
++{
++    bool executed;
++
++    SDL_LockMutex(renderer->placedHeapLock);
++
++    if (texture->placedInitPending) {
++        for (Uint32 i = 0; i < renderer->placedTextureInitCount; i += 1) {
++            if (renderer->placedTextureInits[i].texture == texture) {
++                renderer->placedTextureInits[i] = renderer->placedTextureInits[renderer->placedTextureInitCount - 1];
++                renderer->placedTextureInitCount -= 1;
++                break;
++            }
++        }
++        texture->placedInitPending = false;
++    }
++
++    // A removed device completes every fence value
++    executed = texture->placedInitSerial == 0 ||
++               ID3D12Fence_GetCompletedValue(renderer->placedInitFence) >= texture->placedInitSerial;
++
++    SDL_UnlockMutex(renderer->placedHeapLock);
++
++    return executed;
 +}
 +
  static D3D12Texture *D3D12_INTERNAL_CreateTexture(
      D3D12Renderer *renderer,
      const SDL_GPUTextureCreateInfo *createinfo,
-@@ -4415,7 +4768,15 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
+@@ -4415,7 +4801,15 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
  
      initialState = isSwapchainTexture ? D3D12_RESOURCE_STATE_PRESENT : D3D12_INTERNAL_DefaultTextureResourceState(createinfo->usage);
  
@@ -500,7 +538,7 @@ index 7dea357..78e29c9 100644
          renderer->device,
          &heapProperties,
          heapFlags,
-@@ -4625,6 +4986,15 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
+@@ -4625,6 +5019,15 @@ static D3D12Texture *D3D12_INTERNAL_CreateTexture(
          }
      }
  
@@ -516,7 +554,7 @@ index 7dea357..78e29c9 100644
      D3D12_INTERNAL_SetResourceName(
          renderer,
          texture->resource,
-@@ -4769,7 +5139,15 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
+@@ -4769,7 +5172,15 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
      desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
      desc.Flags = resourceFlags;
  
@@ -533,43 +571,63 @@ index 7dea357..78e29c9 100644
          renderer->device,
          &heapProperties,
          heapFlags,
-@@ -9498,7 +9876,10 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
+@@ -9498,7 +9909,9 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
      }
  
      for (Sint32 i = renderer->texturesToDestroyCount - 1; i >= 0; i -= 1) {
 -        if (SDL_GetAtomicInt(&renderer->texturesToDestroy[i]->referenceCount) == 0) {
-+        // A placed render or depth target also waits for its queued or executing discard
++        // A placed render or depth target also waits for the discard the command queue was given
 +        if (SDL_GetAtomicInt(&renderer->texturesToDestroy[i]->referenceCount) == 0 &&
-+            (renderer->texturesToDestroy[i]->placedInitSerial == 0 ||
-+             ID3D12Fence_GetCompletedValue(renderer->placedInitFence) >= renderer->texturesToDestroy[i]->placedInitSerial)) {
++            D3D12_INTERNAL_RetirePlacedTextureInit(renderer, renderer->texturesToDestroy[i])) {
              D3D12_INTERNAL_DestroyTexture(
                  renderer->texturesToDestroy[i]);
  
-@@ -9714,6 +10095,85 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+@@ -9714,6 +10127,170 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
      return true;
  }
  
++// Adds a command buffer whose command list the command queue was given to the submitted list
++static void D3D12_INTERNAL_TrackSubmittedCommandBuffer(
++    D3D12Renderer *renderer,
++    D3D12CommandBuffer *commandBuffer)
++{
++    if (renderer->submittedCommandBufferCount + 1 >= renderer->submittedCommandBufferCapacity) {
++        renderer->submittedCommandBufferCapacity = renderer->submittedCommandBufferCount + 1;
++
++        renderer->submittedCommandBuffers = (D3D12CommandBuffer **)SDL_realloc(
++            renderer->submittedCommandBuffers,
++            sizeof(D3D12CommandBuffer *) * renderer->submittedCommandBufferCapacity);
++    }
++
++    renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount] = commandBuffer;
++    renderer->submittedCommandBufferCount += 1;
++}
++
 +/* Discards the queued placed render and depth targets in a command list of
 + * their own, executed before the caller's: no command list that uses one of
-+ * them can reach the queue ahead of its discard. The caller holds submitLock,
-+ * which also guards submittingPlacedInits.
++ * them can reach the command queue ahead of its discard. The caller holds
++ * submitLock.
++ *
++ * A failure before the command queue has the command list leaves the textures
++ * queued for the next submission or wait, and returns the command buffer to
++ * the pool. Once the command queue has it, the command buffer is submitted
++ * and its textures wait for placedInitFence, whatever fails afterwards.
 + */
 +static bool D3D12_INTERNAL_InitializePlacedTextures(
 +    D3D12Renderer *renderer)
 +{
 +    D3D12CommandBuffer *commandBuffer;
 +    D3D12BarrierBatch barrierBatch;
-+    bool queued, result;
-+
-+    // The submission of the discards themselves leaves later textures to the next one
-+    if (renderer->submittingPlacedInits) {
-+        return true;
-+    }
++    ID3D12CommandList *commandLists[1];
++    Uint64 initSerial;
++    Uint32 initCount;
++    bool result = true;
++    HRESULT res;
 +
 +    SDL_LockMutex(renderer->placedHeapLock);
-+    queued = renderer->placedTextureInitCount > 0;
++    initCount = renderer->placedTextureInitCount;
 +    SDL_UnlockMutex(renderer->placedHeapLock);
-+    if (!queued) {
++    if (initCount == 0) {
 +        return true;
 +    }
 +
@@ -579,9 +637,13 @@ index 7dea357..78e29c9 100644
 +    }
 +    barrierBatch.count = 0;
 +
++    /* Only a holder of submitLock removes from the queue, so these entries
++     * stay the first ones while other threads queue the textures they create,
++     * which the next submission or wait discards.
++     */
 +    SDL_LockMutex(renderer->placedHeapLock);
 +
-+    for (Uint32 i = 0; i < renderer->placedTextureInitCount; i += 1) {
++    for (Uint32 i = 0; i < initCount; i += 1) {
 +        D3D12PlacedTextureInit *init = &renderer->placedTextureInits[i];
 +
 +        D3D12_INTERNAL_QueueResourceBarrier(
@@ -610,20 +672,80 @@ index 7dea357..78e29c9 100644
 +    }
 +    D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, &barrierBatch);
 +
-+    renderer->placedTextureInitCount = 0;
++    SDL_UnlockMutex(renderer->placedHeapLock);
++
++    res = ID3D12GraphicsCommandList_Close(commandBuffer->graphicsCommandList);
++    if (SUCCEEDED(res)) {
++        res = ID3D12GraphicsCommandList_QueryInterface(
++            commandBuffer->graphicsCommandList,
++            D3D_GUID(D3D_IID_ID3D12CommandList),
++            (void **)&commandLists[0]);
++    }
++    if (SUCCEEDED(res)) {
++        // Acquired before the command list executes: once the command queue has it, the command buffer has its fence
++        commandBuffer->inFlightFence = D3D12_INTERNAL_AcquireFence(renderer);
++        if (!commandBuffer->inFlightFence) {
++            ID3D12CommandList_Release(commandLists[0]);
++        }
++    }
++    if (!commandBuffer->inFlightFence) {
++        // The command buffer tracks nothing: it returns to the pool, or is destroyed when it cannot be reset
++        if (!D3D12_INTERNAL_CleanCommandBuffer(renderer, commandBuffer, true)) {
++            D3D12_INTERNAL_DestroyCommandBuffer(commandBuffer);
++        }
++        if (FAILED(res)) {
++            D3D12_INTERNAL_SetError(renderer, "Failed to close the placed texture command list!", res);
++        }
++        return false;
++    }
++
++    ID3D12CommandQueue_ExecuteCommandLists(
++        renderer->commandQueue,
++        1,
++        commandLists);
++
++    ID3D12CommandList_Release(commandLists[0]);
++
++    // The command buffer holds the only reference on its fence. Without the signal, D3D12_Wait still cleans it.
++    res = ID3D12CommandQueue_Signal(
++        renderer->commandQueue,
++        commandBuffer->inFlightFence->handle,
++        D3D12_FENCE_SIGNAL_VALUE);
++    if (FAILED(res)) {
++        D3D12_INTERNAL_SetError(renderer, "Failed to enqueue fence signal!", res);
++        result = false;
++    }
++
++    D3D12_INTERNAL_TrackSubmittedCommandBuffer(renderer, commandBuffer);
++
++    SDL_LockMutex(renderer->placedHeapLock);
++
 +    renderer->placedInitSerial += 1;
++    initSerial = renderer->placedInitSerial;
++
++    for (Uint32 i = 0; i < initCount; i += 1) {
++        renderer->placedTextureInits[i].texture->placedInitPending = false;
++        renderer->placedTextureInits[i].texture->placedInitSerial = initSerial;
++    }
++    renderer->placedTextureInitCount -= initCount;
++    SDL_memmove(
++        renderer->placedTextureInits,
++        renderer->placedTextureInits + initCount,
++        renderer->placedTextureInitCount * sizeof(D3D12PlacedTextureInit));
 +
 +    SDL_UnlockMutex(renderer->placedHeapLock);
 +
-+    renderer->submittingPlacedInits = true;
-+    result = D3D12_INTERNAL_Submit((SDL_GPUCommandBuffer *)commandBuffer, NULL);
-+    renderer->submittingPlacedInits = false;
-+
-+    // Signaled behind the discards, the fence lets their textures be destroyed again
-+    ID3D12CommandQueue_Signal(
++    /* Signaled behind the discards, the fence lets their textures be destroyed
++     * again. Without the signal, the next one or D3D12_Wait does.
++     */
++    res = ID3D12CommandQueue_Signal(
 +        renderer->commandQueue,
 +        renderer->placedInitFence,
-+        renderer->placedInitSerial);
++        initSerial);
++    if (FAILED(res)) {
++        D3D12_INTERNAL_SetError(renderer, "Failed to enqueue the placed texture fence signal!", res);
++        result = false;
++    }
 +
 +    return result;
 +}
@@ -631,7 +753,7 @@ index 7dea357..78e29c9 100644
  static bool D3D12_INTERNAL_Submit(
      SDL_GPUCommandBuffer *commandBuffer,
      SDL_GPUFence **acquiredFence)
-@@ -9725,6 +10185,11 @@ static bool D3D12_INTERNAL_Submit(
+@@ -9725,6 +10302,11 @@ static bool D3D12_INTERNAL_Submit(
  
      SDL_LockMutex(renderer->submitLock);
  
@@ -643,22 +765,56 @@ index 7dea357..78e29c9 100644
      // Restore all lazily tracked dirty resources to their default states before closing
      D3D12_INTERNAL_RestoreAllLazyResourceStates(d3d12CommandBuffer);
  
-@@ -9940,6 +10405,14 @@ static bool D3D12_Wait(
+@@ -9801,16 +10383,7 @@ static bool D3D12_INTERNAL_Submit(
+     }
+ 
+     // Mark the command buffer as submitted
+-    if (renderer->submittedCommandBufferCount + 1 >= renderer->submittedCommandBufferCapacity) {
+-        renderer->submittedCommandBufferCapacity = renderer->submittedCommandBufferCount + 1;
+-
+-        renderer->submittedCommandBuffers = (D3D12CommandBuffer **)SDL_realloc(
+-            renderer->submittedCommandBuffers,
+-            sizeof(D3D12CommandBuffer *) * renderer->submittedCommandBufferCapacity);
+-    }
+-
+-    renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount] = d3d12CommandBuffer;
+-    renderer->submittedCommandBufferCount += 1;
++    D3D12_INTERNAL_TrackSubmittedCommandBuffer(renderer, d3d12CommandBuffer);
+ 
+     bool result = true;
+ 
+@@ -9940,6 +10513,9 @@ static bool D3D12_Wait(
  
      SDL_LockMutex(renderer->submitLock);
  
-+    if (!D3D12_INTERNAL_InitializePlacedTextures(renderer)) {
-+        D3D12_ReleaseFence(
-+            (SDL_GPURenderer *)renderer,
-+            (SDL_GPUFence *)fence);
-+        SDL_UnlockMutex(renderer->submitLock);
-+        return false;
-+    }
++    // Whether or not the discards succeed, the command queue is drained and cleaned up after
++    bool result = D3D12_INTERNAL_InitializePlacedTextures(renderer);
 +
      if (renderer->commandQueue) {
          // Insert a signal into the end of the command queue...
          ID3D12CommandQueue_Signal(
-@@ -11288,6 +11761,19 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+@@ -9967,13 +10543,18 @@ static bool D3D12_Wait(
+         (SDL_GPURenderer *)renderer,
+         (SDL_GPUFence *)fence);
+ 
+-    bool result = true;
+-
+     // Clean up
+     for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+         result &= D3D12_INTERNAL_CleanCommandBuffer(renderer, renderer->submittedCommandBuffers[i], false);
+     }
+ 
++    // The command queue is idle: every discard it was given has executed, also one whose fence signal failed
++    SDL_LockMutex(renderer->placedHeapLock);
++    if (ID3D12Fence_GetCompletedValue(renderer->placedInitFence) < renderer->placedInitSerial) {
++        ID3D12Fence_Signal(renderer->placedInitFence, renderer->placedInitSerial);
++    }
++    SDL_UnlockMutex(renderer->placedHeapLock);
++
+     D3D12_INTERNAL_PerformPendingDestroys(renderer);
+ 
+     SDL_UnlockMutex(renderer->submitLock);
+@@ -11288,6 +11869,19 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
          return NULL;
      }
  
@@ -678,7 +834,7 @@ index 7dea357..78e29c9 100644
      // Locks
      renderer->acquireCommandBufferLock = SDL_CreateMutex();
      renderer->acquireUniformBufferLock = SDL_CreateMutex();
-@@ -11296,6 +11782,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+@@ -11296,6 +11890,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
      renderer->fenceLock = SDL_CreateMutex();
      renderer->disposeLock = SDL_CreateMutex();
      renderer->rootSignatureLock = SDL_CreateMutex();

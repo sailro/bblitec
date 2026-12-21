@@ -70,7 +70,9 @@ struct DebugLayer {
         const UINT64 messages = queue->GetNumStoredMessages(debug_all);
         for (UINT64 i = 0; i < messages; ++i) {
             SIZE_T length = 0;
-            queue->GetMessage(debug_all, i, nullptr, &length);
+            if (FAILED(queue->GetMessage(debug_all, i, nullptr, &length)) ||
+                length < sizeof(DXGI_INFO_QUEUE_MESSAGE))
+                continue;
             std::vector<char> bytes(length);
             auto* message = reinterpret_cast<DXGI_INFO_QUEUE_MESSAGE*>(bytes.data());
             if (FAILED(queue->GetMessage(debug_all, i, message, &length)) ||
