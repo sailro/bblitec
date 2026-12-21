@@ -3715,7 +3715,7 @@ class Counter {
 function sink(v: unknown): void {
     console.log(v);
 }
-function run(flag: boolean): number {
+function run(mode: number): number {
     const c1 = new Counter(1);
     const c2 = new Counter(2);
     const a1 = (c: Counter): void => {
@@ -3724,21 +3724,28 @@ function run(flag: boolean): number {
     const a2 = (c: Counter): void => {
         c.bump(2);
     };
-    const maybeCb: ((c: Counter) => void) | false = flag ? a1 : a2;
+    const maybeCb: ((c: Counter) => void) | false =
+        mode === 0 ? false : mode === 1 ? a1 : a2;
+    const isCbFn = typeof maybeCb === "function";
     if (maybeCb) maybeCb(c1);
 
     const g1 = (c: Counter): number => c.bump(1);
     const g2 = (c: Counter): number => c.bump(3);
-    const fnRef: Function = flag ? g1 : g2;
-    const sum = flag ? g1(c2) : g2(c2);
+    const fnRef: Function = mode === 1 ? g1 : g2;
+    const sum = mode === 1 ? g1(c2) : g2(c2);
 
     const u1 = (): number => 10;
     const u2 = (s: string): number => s.length;
-    const box: unknown = flag ? u1 : u2;
+    const box: unknown = mode === 1 ? u1 : u2;
     sink(box);
-    return c1.value + sum + (typeof fnRef === "function" ? 1 : 0);
+    return (
+        c1.value +
+        sum +
+        (isCbFn ? 1 : 0) +
+        (typeof fnRef === "function" ? 1 : 0)
+    );
 }
-console.log(run(true));
+console.log(run(0), run(1), run(2));
 `;
     const prog = createCompilerProgram(
         source,
@@ -3749,11 +3756,18 @@ console.log(run(true));
     const fn = ir.functions.find((f) => f.name === "run")!;
     const c1Local = fn.locals.find((l) => l.name === "c1")!;
     const c2Local = fn.locals.find((l) => l.name === "c2")!;
+    const maybeCbLocal = fn.locals.find((l) => l.name === "maybeCb")!;
     const boxLocal = fn.locals.find((l) => l.name === "box")!;
 
     assert.equal(storage.representation(c1Local).kind, "struct");
     assert.equal(storage.representation(c2Local).kind, "struct");
+    assert.equal(storage.representation(maybeCbLocal).kind, "variant");
     assert.equal(storage.representation(boxLocal).kind, "dynamic");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("closure-grouping-callable-places.ts"),
+    });
+    assert.match(emitted.cpp, /bbl::ir::variant_type_of\(/);
 });
 
 test("unwraps optional native dictionary in elementRead via present_optional", () => {

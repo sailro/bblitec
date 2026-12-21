@@ -2670,6 +2670,9 @@ template <typename T> inline constexpr bool is_js_array_v = false;
 template <typename T> inline constexpr bool is_js_array_v<js::Array<T>> = true;
 template <typename T> inline constexpr bool is_std_tuple_v = false;
 template <typename... Ts> inline constexpr bool is_std_tuple_v<std::tuple<Ts...>> = true;
+template <typename T> struct is_js_function_ref : std::false_type {};
+template <typename Sig> struct is_js_function_ref<js::FunctionRef<Sig>> : std::true_type {};
+template <typename T> inline constexpr bool is_js_function_ref_v = is_js_function_ref<T>::value;
 
 template <typename Left, typename Right>
 [[nodiscard]] bool variant_member_equals(const Left& left, const Right& right) {
@@ -2739,7 +2742,7 @@ template <typename... Ts>
                 return "bigint";
             else if constexpr (std::is_same_v<U, js::JsonValue>)
                 return item.type_of();
-            else if constexpr (detail::is_std_tuple_v<U>)
+            else if constexpr (detail::is_std_tuple_v<U> || detail::is_js_function_ref_v<U>)
                 return "function";
             else
                 return "object";

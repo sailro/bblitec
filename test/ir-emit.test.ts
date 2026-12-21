@@ -4606,3 +4606,30 @@ console.log(
     });
     return expectNodeOutput(t, "struct-array-holes-and-nulls-parity", cpp, source);
 });
+
+test("variant holding FunctionRef and false preserves typeof and invocation parity with Node", (t) => {
+    const source = `
+function run(mode: number, bias: number): string {
+    const add = (x: number): number => x + bias;
+    const mul = (x: number): number => x * bias;
+    const cb: ((x: number) => number) | false =
+        mode === 0 ? false : mode === 1 ? add : mul;
+    const kind = typeof cb;
+    const isFn = typeof cb === "function";
+    const value = typeof cb === "function" ? cb(10) : -1;
+    return kind + ":" + String(isFn) + ":" + String(value);
+}
+console.log(run(0, 3), run(1, 3), run(2, 3));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "variant-function-ref-typeof-parity.ts",
+    });
+    assert.match(cpp, /bbl::js::FunctionRef<double\(double\)>/);
+    assert.match(cpp, /bbl::ir::variant_type_of\(/);
+    return expectNodeOutput(
+        t,
+        "variant-function-ref-typeof-parity",
+        cpp,
+        source,
+    );
+});
