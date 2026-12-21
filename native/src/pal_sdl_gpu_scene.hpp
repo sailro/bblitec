@@ -831,7 +831,9 @@ struct ShaderTaskPipeline {
     SDL_GPUGraphicsPipeline* get(SDL_GPUDevice* device, const ShaderTaskTarget& target, bool cutout,
                                  bool clockwise, SDL_GPUGraphicsPipeline* ordinary,
                                  SDL_GPUGraphicsPipeline* alpha_to_coverage,
-                                 std::mutex* cache_mutex = nullptr, bool no_discard = false) {
+                                 std::mutex* cache_mutex = nullptr, bool no_discard = false,
+                                 std::uint32_t* lazy_count = nullptr,
+                                 double* lazy_ms = nullptr) {
         if (!vertex)
             return nullptr;
         const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -880,10 +882,16 @@ struct ShaderTaskPipeline {
         info.multisample_state.sample_count = target.samples;
         info.multisample_state.enable_alpha_to_coverage = has_color && coverage;
         info.rasterizer_state.front_face = gpu_front_face(clockwise);
+        const double lazy_start = lazy_count ? monotonic_milliseconds() : 0.0;
         OwnedSdlPipeline pipeline{create_sdl_gpu_graphics_pipeline(device, vertex, &info),
                                   {device}};
         if (!pipeline)
             gpu_error("SDL_CreateGPUGraphicsPipeline shader render task");
+        if (lazy_count) {
+            ++(*lazy_count);
+            if (lazy_ms)
+                *lazy_ms += monotonic_milliseconds() - lazy_start;
+        }
         std::unique_lock<std::mutex> lock;
         if (cache_mutex)
             lock = std::unique_lock<std::mutex>(*cache_mutex);
@@ -1122,6 +1130,10 @@ struct GpuState : SdlGpuDevice {
     std::unique_ptr<std::mutex> shader_variant_mutex = std::make_unique<std::mutex>();
     /** Synchronizes concurrent startup pipeline cache lookups/insertions across workers. */
     std::unique_ptr<std::mutex> pipeline_cache_mutex = std::make_unique<std::mutex>();
+    /** Diagnostic counters populated during `frame == 0` `encode()` under `BBLITE_CPU_PROFILE=1`. */
+    bool track_frame0_lazy_pso = false;
+    std::uint32_t frame0_lazy_pso_count = 0;
+    double frame0_lazy_pso_ms = 0.0;
     // What the compaction pass assigned each shader-material stage, by the
     // caller's own block and sampler names. The stage's contents depend on
     // scene code, so this sidecar -- not the WGSL, and not the reflection
@@ -1768,7 +1780,14 @@ inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint3
                                                      upstream::RenderPipelineKind kind,
                                                      const ShaderTaskTarget& target,
                                                      bool no_discard = false) {
+    const bool track_lazy = state.track_frame0_lazy_pso && !bbl::pal::detail::on_native_worker;
+    const bool variant_unloaded =
+        track_lazy && state.shader_materials_enabled && variant < state.shader_variant_count &&
+        state.shader_variant_loaded[variant].load(std::memory_order_acquire) < 2;
+    const double load_start = variant_unloaded ? monotonic_milliseconds() : 0.0;
     ensure_shader_variant(state, variant);
+    if (variant_unloaded)
+        state.frame0_lazy_pso_ms += monotonic_milliseconds() - load_start;
     if (!state.shader_materials_enabled || variant >= state.shader_task_pipelines.size())
         return nullptr;
     const auto& tp = state.shader_task_pipelines.at(variant);
@@ -1785,7 +1804,9 @@ inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint3
     }
     return state.shader_task_pipelines.at(variant).get(
         state.device, target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face, ordinary,
-        a2c, state.pipeline_cache_mutex.get(), effective_no_discard);
+        a2c, state.pipeline_cache_mutex.get(), effective_no_discard,
+        track_lazy ? &state.frame0_lazy_pso_count : nullptr,
+        track_lazy ? &state.frame0_lazy_pso_ms : nullptr);
 }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \

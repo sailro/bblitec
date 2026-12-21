@@ -962,6 +962,8 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::ui
     if (clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, false) &&
         clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
         return nullptr;
+    const bool track_lazy = state.track_frame0_lazy_pso && !detail::on_native_worker;
+    const double lazy_start = track_lazy ? monotonic_milliseconds() : 0.0;
     ensure_shader_variant(state, variant);
     const ShaderTaskPipeline& tp = state.shader_task_pipelines.at(variant);
     if (!tp.vertex || !tp.fragment || tp.depth_only_fragment)
@@ -1009,6 +1011,10 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::ui
              " depth_only=" + std::to_string(info.depth_only_fragment ? 1 : 0))
                 .c_str());
     }
+    if (track_lazy) {
+        ++state.frame0_lazy_pso_count;
+        state.frame0_lazy_pso_ms += monotonic_milliseconds() - lazy_start;
+    }
     std::lock_guard lock(*state.pipeline_cache_mutex);
     if (!cache.at(slot))
         cache.at(slot) = built.release();
@@ -1024,6 +1030,8 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
     if (clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, false) &&
         clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
         return nullptr;
+    const bool track_lazy = state.track_frame0_lazy_pso && !detail::on_native_worker;
+    const double lazy_start = track_lazy ? monotonic_milliseconds() : 0.0;
     ensure_shader_variant(state, variant);
     const ShaderTaskPipeline& tp = state.shader_task_pipelines.at(variant);
     if (!tp.vertex)
@@ -1062,6 +1070,10 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
                            {state.device}};
     if (!built)
         gpu_error("SDL_CreateGPUGraphicsPipeline shader shadow caster");
+    if (track_lazy) {
+        ++state.frame0_lazy_pso_count;
+        state.frame0_lazy_pso_ms += monotonic_milliseconds() - lazy_start;
+    }
     std::lock_guard lock(*state.pipeline_cache_mutex);
     if (!cache.at(slot))
         cache.at(slot) = built.release();
@@ -1950,45 +1962,6 @@ class SdlSceneRun {
         std::unordered_set<Key, KeyHash> seen;
     };
 
-    /**
-     * Predicts which discard mode(s) a ShaderMaterial draw will select at `setup()` / prewarm:
-     * 0 = regular only, 1 = `.nodiscard` only, 2 = both (guard reads a system uniform).
-     */
-    [[nodiscard]] std::uint8_t predict_shader_no_discard_mode(std::uint32_t variant,
-                                                              const MaterialRecord* material) const {
-        const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
-        if (!info.has_no_discard_variant)
-            return 0u;
-        const std::size_t guard_count = (std::min)(
-            static_cast<std::size_t>(info.no_discard_guard_count), info.no_discard_guards.size());
-        if (guard_count == 0u)
-            return 1u;
-        if (!info.fragment.present)
-            return 0u;
-        for (std::size_t i = 0; i < guard_count; ++i) {
-            const std::uint32_t byte_off = info.no_discard_guards[i].byte_offset;
-            bool in_custom = false;
-            for (const auto& g : info.fragment.gather) {
-                const std::uint32_t start = g[0] * 4u;
-                const std::uint32_t end = (g[0] + g[2]) * 4u;
-                if (byte_off >= start && byte_off + 4u <= end) {
-                    in_custom = true;
-                    break;
-                }
-            }
-            if (!in_custom)
-                return 2u;
-        }
-        if (!material)
-            return 0u;
-        std::vector<float> custom_floats;
-        shader_stage_block_gather_custom(info.fragment, *material, custom_floats);
-        const std::span<const std::uint8_t> bytes{
-            reinterpret_cast<const std::uint8_t*>(custom_floats.data()),
-            custom_floats.size() * sizeof(float)};
-        return can_use_no_discard_variant(info, bytes) ? 1u : 0u;
-    }
-
     /** True when the requested ShaderMaterial PSO is already compiled and cached. */
     [[nodiscard]] bool shader_pipeline_is_cached(std::uint32_t variant,
                                                  upstream::RenderPipelineKind kind,
@@ -2033,12 +2006,9 @@ class SdlSceneRun {
     void prepare_pipeline(const Scene& scene, const upstream::RenderDrawCommand& draw,
                           const FrameTaskRecord* task, std::vector<std::function<void()>>& pending,
                           PipelinePrewarmDedup* dedup = nullptr,
-                          std::vector<std::uint32_t>* shader_variants_out = nullptr,
-                          bool shader_only = false) {
+                          std::vector<std::uint32_t>* shader_variants_out = nullptr) {
         auto& state = data_.resources.state;
         const auto& engine = data_.engine;
-        if (shader_only && draw.item.material_kind != upstream::RenderMaterialKind::shader)
-            return;
         const auto ctx = resolve_prepared_pipeline_context(engine, draw, task);
         std::optional<ShaderTaskTarget> target;
         if (task && task->kind == FrameTaskKind::render && !ctx.shadow &&
@@ -2146,12 +2116,12 @@ class SdlSceneRun {
             [&](auto&& prepare, std::size_t variant) {
                 const auto v = static_cast<std::uint32_t>(variant);
                 const bool wants_a2c = pipeline_kind_wants_a2c(ctx.kind);
+                const auto& shader_info = upstream::shader_variant_info(v);
+                const bool uses_custom_fragment =
+                    shader_info.depth_only_fragment ||
+                    (!ctx.shadow_pass &&
+                     (!target || target->color != SDL_GPU_TEXTUREFORMAT_INVALID));
                 const auto enqueue_shader = [&](bool no_discard) {
-                    const auto& shader_info = upstream::shader_variant_info(v);
-                    const bool uses_custom_fragment =
-                        shader_info.depth_only_fragment ||
-                        (!ctx.shadow_pass &&
-                         (!target || target->color != SDL_GPU_TEXTUREFORMAT_INVALID));
                     const bool effective_nd =
                         no_discard && shader_info.has_no_discard_variant && uses_custom_fragment;
                     if (!claim_key(3, variant, wants_a2c, effective_nd ? 1u : 0u, 0))
@@ -2178,11 +2148,16 @@ class SdlSceneRun {
                         }
                     });
                 };
-                const std::uint8_t mode = predict_shader_no_discard_mode(v, ctx.material);
-                if (mode != 1u)
-                    enqueue_shader(false);
-                if (mode != 0u)
+                // Prewarm BOTH `.nodiscard` and regular PSOs in parallel whenever a variant has
+                // runtime-guarded discards so neither `frame == 0` `onBind` uniform updates nor
+                // later runtime fade transitions ever stall the render thread.
+                if (shader_info.has_no_discard_variant && uses_custom_fragment) {
                     enqueue_shader(true);
+                    if (shader_info.no_discard_guard_count > 0u)
+                        enqueue_shader(false);
+                } else {
+                    enqueue_shader(false);
+                }
             });
     }
 
@@ -2195,8 +2170,7 @@ class SdlSceneRun {
                                              PipelinePrewarmDedup& dedup,
                                              std::vector<std::uint32_t>& shader_variants_out,
                                              bool include_disabled_tasks,
-                                             bool include_shadow_casters,
-                                             bool shader_only = false) {
+                                             bool include_shadow_casters) {
         auto& engine = data_.engine;
         const auto visit_draw_lists = [&](const Scene& layer_scene,
                                           const upstream::RenderDrawLists& lists,
@@ -2208,7 +2182,7 @@ class SdlSceneRun {
                         if (!handle_find(engine.materials, draw.item.material))
                             continue;
                         prepare_pipeline(layer_scene, draw, task, jobs, &dedup,
-                                         &shader_variants_out, shader_only);
+                                         &shader_variants_out);
                     }
                 }
             }
@@ -2284,7 +2258,7 @@ class SdlSceneRun {
                         }
                         cmd.pipeline = upstream::render_pipeline_kind(cmd.item);
                         prepare_pipeline(layer_scene, cmd, shadow_task, jobs, &dedup,
-                                         &shader_variants_out, shader_only);
+                                         &shader_variants_out);
                     }
                 }
             }
@@ -2322,9 +2296,10 @@ class SdlSceneRun {
     }
 
 #if BBLITE_WORKERS && BBLITE_SHADOW_RECEIVERS
-    void prewarm_task_handles(const Scene& layer_scene, std::span<const TaskHandle> handles) {
+    std::size_t prewarm_task_handles(const Scene& layer_scene,
+                                     std::span<const TaskHandle> handles) {
         if (handles.empty())
-            return;
+            return 0u;
         const auto& engine = data_.engine;
         std::vector<std::function<void()>> jobs;
         std::vector<std::uint32_t> shader_variants;
@@ -2345,11 +2320,20 @@ class SdlSceneRun {
                 }
             }
         }
+        const bool prev_track =
+            std::exchange(data_.resources.state.track_frame0_lazy_pso, false);
+        struct RestoreTrack {
+            bool& flag;
+            bool previous;
+            ~RestoreTrack() { flag = previous; }
+        } restore_track{data_.resources.state.track_frame0_lazy_pso, prev_track};
         auto module_jobs = build_shader_module_preload_jobs(shader_variants);
         if (!module_jobs.empty())
             run_parallel_native_jobs(std::move(module_jobs));
+        const std::size_t job_count = jobs.size();
         if (!jobs.empty())
             run_parallel_native_jobs(std::move(jobs));
+        return job_count;
     }
 #endif
 
@@ -3045,7 +3029,7 @@ public:
             prepare_images,
             [&](const upstream::RenderItem& item) {
                 GpuMesh mesh = upload_sdl_gpu_scene_mesh(state, engine, item, &startup_uploads);
-                if (startup_uploads.pending_bytes() >= 64u * 1024u * 1024u)
+                if (startup_uploads.pending_bytes() >= 16u * 1024u * 1024u)
                     startup_uploads.submit();
                 return mesh;
             },
@@ -3749,10 +3733,9 @@ public:
             std::vector<std::function<void()>> jobs;
             std::vector<std::uint32_t> shader_variants_to_load;
             PipelinePrewarmDedup prewarm_dedup;
-            const bool shader_only = !need_fg_refresh && !current_frame().topology_updated;
             collect_extended_draw_pipeline_jobs(
                 jobs, prewarm_dedup, shader_variants_to_load,
-                /*include_disabled_tasks=*/false, /*include_shadow_casters=*/true, shader_only);
+                /*include_disabled_tasks=*/false, /*include_shadow_casters=*/true);
             collect_extra_pipeline_jobs(jobs);
             auto module_jobs = build_shader_module_preload_jobs(shader_variants_to_load);
             if (!module_jobs.empty())
@@ -3818,6 +3801,34 @@ public:
         [[maybe_unused]] const bool linear_scene_enabled =
             transmission_enabled || volumetric_fog_enabled;
         [[maybe_unused]] auto& state = data_.resources.state;
+        struct ScopedLazyPsoTrack {
+            GpuState& tracked;
+            bool active = false;
+            ScopedLazyPsoTrack(GpuState& s, bool enable) noexcept : tracked(s), active(enable) {
+                if (active) {
+                    tracked.frame0_lazy_pso_count = 0;
+                    tracked.frame0_lazy_pso_ms = 0.0;
+                    tracked.track_frame0_lazy_pso = true;
+                }
+            }
+            ~ScopedLazyPsoTrack() {
+                if (active)
+                    tracked.track_frame0_lazy_pso = false;
+            }
+        } lazy_pso_track{state, data_.cpu_profile && data_.frame == 0};
+        [[maybe_unused]] const auto track_lazy_pso_growth = [&](const auto& cache, auto&& body) {
+            if (!state.track_frame0_lazy_pso) {
+                body();
+                return;
+            }
+            const std::size_t before = cache.size();
+            const double t0 = monotonic_milliseconds();
+            body();
+            if (const std::size_t after = cache.size(); after > before) {
+                state.frame0_lazy_pso_count += static_cast<std::uint32_t>(after - before);
+                state.frame0_lazy_pso_ms += monotonic_milliseconds() - t0;
+            }
+        };
         const auto bind_thin_buffers = [](GpuMesh& row, const GpuHandle& args) {
             bind_sdl_thin_buffers(row, args);
         };
@@ -3949,7 +3960,13 @@ public:
                         !moved.empty()) {
                         rebuild_task_draw_lists(&moved);
 #if BBLITE_WORKERS
-                        prewarm_task_handles(graph_scene, moved);
+                        const double prewarm_t0 =
+                            state.track_frame0_lazy_pso ? monotonic_milliseconds() : 0.0;
+                        const std::size_t built = prewarm_task_handles(graph_scene, moved);
+                        if (state.track_frame0_lazy_pso && built > 0u) {
+                            state.frame0_lazy_pso_count += static_cast<std::uint32_t>(built);
+                            state.frame0_lazy_pso_ms += monotonic_milliseconds() - prewarm_t0;
+                        }
 #endif
                     }
                     // CSM receiver-data callbacks can rewrite a shader storage
@@ -4387,32 +4404,34 @@ public:
                                                 .c_str());
                                     }
                                     ensure_pinned_slots(state, pinned_variant);
-                                    draw_pinned_variant(
-                                        state, command, task_pass, draw_context, engine,
-                                        pass_scene_block, pass_lights_block, draw, mesh, material,
-                                        pinned_variant, bound_pipeline, geometry_task,
-                                        geometry_params, geometry_params_buffer,
-                                        shadow_generator != nullptr
+                                    track_lazy_pso_growth(state.pinned_pipelines, [&] {
+                                        draw_pinned_variant(
+                                            state, command, task_pass, draw_context, engine,
+                                            pass_scene_block, pass_lights_block, draw, mesh,
+                                            material, pinned_variant, bound_pipeline, geometry_task,
+                                            geometry_params, geometry_params_buffer,
+                                            shadow_generator != nullptr
 #if BBLITE_SHADOWS_ESM
-                                        ,
-                                        shadow_generator && shadow_generator->filter ==
-                                                                ShadowFilter::esm_directional
-                                            ? shadow_generator->esm_index
-                                            : invalid_handle
+                                            ,
+                                            shadow_generator && shadow_generator->filter ==
+                                                                    ShadowFilter::esm_directional
+                                                ? shadow_generator->esm_index
+                                                : invalid_handle
 #else
-                                        ,
-                                        invalid_handle
+                                            ,
+                                            invalid_handle
 #endif
-                                        ,
-                                        task_samples, shader_target, &draw_pass_matrices,
-                                        geometry_task && pass_task
-                                            ? &handle_at(state.geometry_tasks, *pass_task)
-                                            : nullptr
+                                            ,
+                                            task_samples, shader_target, &draw_pass_matrices,
+                                            geometry_task && pass_task
+                                                ? &handle_at(state.geometry_tasks, *pass_task)
+                                                : nullptr
 #if BBLITE_HAS_TAA
-                                        ,
-                                        deferred, deferred_scene
+                                            ,
+                                            deferred, deferred_scene
 #endif
-                                    );
+                                        );
+                                    });
                                     return;
                                 }
 #endif
@@ -4447,33 +4466,35 @@ public:
                                              standard_variant_request(draw_context, engine, draw))
                                                 .c_str());
                                     }
-                                    draw_standard_variant(
-                                        state, command, task_pass, draw_context, engine,
-                                        pass_scene_block, pass_lights_block, draw, mesh, material,
-                                        standard_variant, standard_key.features, bound_pipeline,
-                                        geometry_task, geometry_params,
-                                        material_render_textures(material, material_texture),
-                                        geometry_params_buffer, velocity_history,
-                                        shadow_generator != nullptr
+                                    track_lazy_pso_growth(state.standard_variant_pipelines, [&] {
+                                        draw_standard_variant(
+                                            state, command, task_pass, draw_context, engine,
+                                            pass_scene_block, pass_lights_block, draw, mesh,
+                                            material, standard_variant, standard_key.features,
+                                            bound_pipeline, geometry_task, geometry_params,
+                                            material_render_textures(material, material_texture),
+                                            geometry_params_buffer, velocity_history,
+                                            shadow_generator != nullptr
 #if BBLITE_SHADOWS_ESM
-                                        ,
-                                        shadow_generator && shadow_generator->filter ==
-                                                                ShadowFilter::esm_directional
-                                            ? shadow_generator->esm_index
-                                            : invalid_handle
+                                            ,
+                                            shadow_generator && shadow_generator->filter ==
+                                                                    ShadowFilter::esm_directional
+                                                ? shadow_generator->esm_index
+                                                : invalid_handle
 #else
-                                        ,
-                                        invalid_handle
+                                            ,
+                                            invalid_handle
 #endif
 #if BBLITE_HAS_TAA
-                                        ,
-                                        deferred, deferred_scene
+                                            ,
+                                            deferred, deferred_scene
 #endif
-                                        ,
-                                        task_samples, shader_target,
-                                        geometry_task && pass_task
-                                            ? &handle_at(state.geometry_tasks, *pass_task)
-                                            : nullptr);
+                                            ,
+                                            task_samples, shader_target,
+                                            geometry_task && pass_task
+                                                ? &handle_at(state.geometry_tasks, *pass_task)
+                                                : nullptr);
+                                    });
                                     return;
                                 }
 #else
@@ -4502,21 +4523,23 @@ public:
                                                                    bind_thin_buffers);
                                     }
 #endif
-                                    draw_node_variant(
-                                        state, command, task_pass, draw_context, engine,
-                                        pass_scene_block, pass_lights_block, draw, mesh,
-                                        draw_item.shader_variant, bound_pipeline,
-                                        shadow_generator != nullptr, material,
+                                    track_lazy_pso_growth(state.node_variant_pipelines, [&] {
+                                        draw_node_variant(
+                                            state, command, task_pass, draw_context, engine,
+                                            pass_scene_block, pass_lights_block, draw, mesh,
+                                            draw_item.shader_variant, bound_pipeline,
+                                            shadow_generator != nullptr, material,
 #if BBLITE_SHADOWS_ESM
-                                        shadow_generator && shadow_generator->filter ==
-                                                                ShadowFilter::esm_directional
-                                            ? shadow_generator->esm_index
-                                            : invalid_handle,
+                                            shadow_generator && shadow_generator->filter ==
+                                                                    ShadowFilter::esm_directional
+                                                ? shadow_generator->esm_index
+                                                : invalid_handle,
 #else
-                                        invalid_handle,
+                                            invalid_handle,
 #endif
-                                        geometry_task, geometry_params, geometry_params_buffer,
-                                        shader_target);
+                                            geometry_task, geometry_params, geometry_params_buffer,
+                                            shader_target);
+                                    });
                                     return;
                                 }
 #else
@@ -5757,9 +5780,11 @@ public:
                                     find_cached_effect_pipeline(state.effect_pipeline_cache,
                                                                 variant, fmt, samples);
                                 if (!compiled) {
-                                    compiled = create_effect_pipeline_entry(state.device, variant,
-                                                                            fmt, samples);
-                                    state.effect_pipeline_cache.push_back(compiled);
+                                    track_lazy_pso_growth(state.effect_pipeline_cache, [&] {
+                                        compiled = create_effect_pipeline_entry(
+                                            state.device, variant, fmt, samples);
+                                        state.effect_pipeline_cache.push_back(compiled);
+                                    });
                                 }
                                 pass = create_effect_pass_from_pipeline(
                                     state.device, engine, task.effect.effect, std::move(compiled));
@@ -5810,7 +5835,9 @@ public:
                         if (task.kind == FrameTaskKind::depth_resolve) {
                             const auto resolve_timing =
                                 sdl_timed_pass(command, timing_sequence.pass());
-                            encode_depth_resolve(state, engine, command, task);
+                            track_lazy_pso_growth(state.depth_resolve_pipelines, [&] {
+                                encode_depth_resolve(state, engine, command, task);
+                            });
                             continue;
                         }
 #endif
@@ -5886,20 +5913,24 @@ public:
                                  ++index) {
                                 const auto post_process_timing =
                                     sdl_timed_pass(command, timing_sequence.pass());
-                                record_post_process_pass(state, engine, handle, command, swapchain,
-                                                         swapchain_format, width, height, index,
-                                                         capture_texture, source_texture,
-                                                         target_texture, need_readable_present);
+                                track_lazy_pso_growth(state.post_process_programs, [&] {
+                                    record_post_process_pass(
+                                        state, engine, handle, command, swapchain, swapchain_format,
+                                        width, height, index, capture_texture, source_texture,
+                                        target_texture, need_readable_present);
+                                });
                             }
                             continue;
                         }
 #endif
 #if BBLITE_HAS_SCREEN_SPACE
                         if (task.kind == FrameTaskKind::screen_space) {
-                            record_screen_space_task(
-                                state, engine, handle, command, swapchain, swapchain_format, width,
-                                height, capture_texture, source_texture, target_texture,
-                                need_readable_present);
+                            track_lazy_pso_growth(state.screen_space_programs, [&] {
+                                record_screen_space_task(
+                                    state, engine, handle, command, swapchain, swapchain_format,
+                                    width, height, capture_texture, source_texture, target_texture,
+                                    need_readable_present);
+                            });
                             continue;
                         }
 #endif
@@ -6036,7 +6067,9 @@ public:
                                 else {
                                     const FrameTaskRecord depth_task =
                                         pal::FrameOptions::depth_resolve_task_of(resolve);
-                                    encode_depth_resolve(state, engine, command, depth_task);
+                                    track_lazy_pso_growth(state.depth_resolve_pipelines, [&] {
+                                        encode_depth_resolve(state, engine, command, depth_task);
+                                    });
                                 }
 #endif
                             }
@@ -6778,11 +6811,13 @@ public:
                         ensure_pinned_slots(state, pinned_variant);
                     }
                     if (pinned_variant != npos) {
-                        draw_pinned_variant(state, command, pass, *pass_scene, engine,
-                                            pass_scene_block, pass_lights_block, draw, mesh,
-                                            material, pinned_variant, bound_pipeline, nullptr,
-                                            nullptr, nullptr, false, invalid_handle, {}, {},
-                                            &active_shader_pass);
+                        track_lazy_pso_growth(state.pinned_pipelines, [&] {
+                            draw_pinned_variant(state, command, pass, *pass_scene, engine,
+                                                pass_scene_block, pass_lights_block, draw, mesh,
+                                                material, pinned_variant, bound_pipeline, nullptr,
+                                                nullptr, nullptr, false, invalid_handle, {}, {},
+                                                &active_shader_pass);
+                        });
                         return;
                     }
 #else
@@ -6824,10 +6859,12 @@ public:
                                        standard_variant_request(*pass_scene, engine, draw))
                                           .c_str());
                         }
-                        draw_standard_variant(state, command, pass, *pass_scene, engine,
-                                              pass_scene_block, pass_lights_block, draw, mesh,
-                                              material, standard_variant, standard_key.features,
-                                              bound_pipeline);
+                        track_lazy_pso_growth(state.standard_variant_pipelines, [&] {
+                            draw_standard_variant(state, command, pass, *pass_scene, engine,
+                                                  pass_scene_block, pass_lights_block, draw, mesh,
+                                                  material, standard_variant, standard_key.features,
+                                                  bound_pipeline);
+                        });
                         return;
                     }
 #else
@@ -6853,9 +6890,11 @@ public:
                             synchronize_node_thin_draw(engine, item, mesh, bind_thin_buffers);
                         }
 #endif
-                        draw_node_variant(state, command, pass, *pass_scene, engine,
-                                          pass_scene_block, pass_lights_block, draw, mesh,
-                                          item.shader_variant, bound_pipeline, false, material);
+                        track_lazy_pso_growth(state.node_variant_pipelines, [&] {
+                            draw_node_variant(state, command, pass, *pass_scene, engine,
+                                              pass_scene_block, pass_lights_block, draw, mesh,
+                                              item.shader_variant, bound_pipeline, false, material);
+                        });
                         return;
                     }
 #else
@@ -7297,6 +7336,11 @@ public:
         const long completed_frame = frame - 1;
         data_.frame_rate_profile.complete(completed_frame);
         data_.gpu_pass_profiler.poll();
+        if (cpu_profile && completed_frame == 0) {
+            std::fprintf(stderr, "[cpu][frame0-lazy-pso] count=%u ms=%.3f\n",
+                         static_cast<unsigned>(state.frame0_lazy_pso_count),
+                         state.frame0_lazy_pso_ms);
+        }
         if (cpu_profile && frame_profile_due(completed_frame, end - start)) {
             const std::size_t draw_commands = count_scene_draw_commands(
                 render_plan.draw_lists, task_draw_lists,

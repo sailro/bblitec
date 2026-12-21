@@ -536,3 +536,360 @@ struct VertexOutput {
         );
     }
 });
+
+test("specializes direct clamp/saturate uniform comparisons against fract() in [0, 1]", () => {
+    const directClampLt = lowerWgslShaderProgram(
+        makeProgram({
+            uniforms: ["uOpacity:f32"],
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uOpacity, 0.0, 1.0) < fract(sin(dot(floor(input.position.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        }),
+    );
+    const specializedLt = specializeNoDiscardFragment(directClampLt);
+    assert.ok(specializedLt);
+    assert.deepEqual(specializedLt.guards, [
+        { byteOffset: 0, op: "lt", clause: 0, value: 1 },
+    ]);
+    assert.equal(
+        evaluateNoDiscardGuards(specializedLt.guards, packFloats([1.0])),
+        true,
+    );
+    assert.equal(
+        evaluateNoDiscardGuards(specializedLt.guards, packFloats([1.5])),
+        true,
+    );
+    assert.equal(
+        evaluateNoDiscardGuards(specializedLt.guards, packFloats([0.999])),
+        false,
+    );
+    assert.equal(
+        evaluateNoDiscardGuards(specializedLt.guards, packFloats([Number.NaN])),
+        false,
+    );
+    assert.doesNotMatch(
+        emitNativeWgslProgram(specializedLt.program, "fragment"),
+        /\bdiscard\b/,
+    );
+
+    const reversedSaturateGt = lowerWgslShaderProgram(
+        makeProgram({
+            uniforms: ["uFade:f32"],
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (fract(input.uv.x * 13.7) > saturate(shaderUniforms.uFade)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        }),
+    );
+    const specializedRev = specializeNoDiscardFragment(reversedSaturateGt);
+    assert.ok(specializedRev);
+    assert.deepEqual(specializedRev.guards, [
+        { byteOffset: 0, op: "lt", clause: 0, value: 1 },
+    ]);
+
+    const directClampGt = lowerWgslShaderProgram(
+        makeProgram({
+            uniforms: ["uDissolve:f32"],
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uDissolve, 0.0, 1.0) > fract(input.uv.x * 7.3)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        }),
+    );
+    const specializedGt = specializeNoDiscardFragment(directClampGt);
+    assert.ok(specializedGt);
+    assert.deepEqual(specializedGt.guards, [
+        { byteOffset: 0, op: "gt", clause: 0, value: 0 },
+    ]);
+    assert.equal(
+        evaluateNoDiscardGuards(specializedGt.guards, packFloats([0.0])),
+        true,
+    );
+    assert.equal(
+        evaluateNoDiscardGuards(specializedGt.guards, packFloats([-0.25])),
+        true,
+    );
+    assert.equal(
+        evaluateNoDiscardGuards(specializedGt.guards, packFloats([0.001])),
+        false,
+    );
+});
+
+test("specializes indirect [0, 1]-range helper with scalar-uniform helper parameter substitution", () => {
+    const indirectBoolChain = lowerWgslShaderProgram(
+        makeProgram({
+            uniforms: ["uTint:vec4<f32>", "uOpacity:f32"],
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+fn h(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+}
+fn f(screenXY: vec2<f32>, opacityIn: f32) -> bool {
+    let opacity = clamp(opacityIn, 0.0, 1.0);
+    return (opacity < h(floor(screenXY)));
+}
+fn g(screenXY: vec2<f32>) -> bool {
+    return f(screenXY, shaderUniforms.uOpacity);
+}
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (g(input.position.xy)) {
+        discard;
+    }
+    return shaderUniforms.uTint;
+}
+`,
+        }),
+    );
+
+    const specialized = specializeNoDiscardFragment(indirectBoolChain);
+    assert.ok(specialized);
+    assert.equal(fragmentDiscards(specialized.program.fragment), false);
+    assert.deepEqual(specialized.guards, [
+        { byteOffset: 16, op: "lt", clause: 0, value: 1 },
+    ]);
+    assert.equal(
+        evaluateNoDiscardGuards(
+            specialized.guards,
+            packFloats([1, 1, 1, 1, 1.0]),
+        ),
+        true,
+    );
+    assert.equal(
+        evaluateNoDiscardGuards(
+            specialized.guards,
+            packFloats([1, 1, 1, 1, 0.5]),
+        ),
+        false,
+    );
+
+    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    assert.doesNotMatch(wgsl, /\bdiscard\b/);
+    assert.doesNotMatch(wgsl, /\bfn g\b/);
+    assert.doesNotMatch(wgsl, /\bfn f\b/);
+    assert.doesNotMatch(wgsl, /\bfn h\b/);
+
+    const indirectVoidHelper = lowerWgslShaderProgram(
+        makeProgram({
+            uniforms: ["uParams:vec4<f32>"],
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+fn hash01(p: vec2<f32>) -> f32 {
+    let r = fract(p * 0.1031);
+    return r.x;
+}
+fn maybeDitherDiscard(screenXY: vec2<f32>, opacityIn: f32) {
+    let opacity = saturate(opacityIn);
+    if (opacity < hash01(floor(screenXY))) {
+        discard;
+    }
+}
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    maybeDitherDiscard(input.position.xy, shaderUniforms.uParams.w);
+    return vec4<f32>(1.0);
+}
+`,
+        }),
+    );
+
+    const specializedVoid = specializeNoDiscardFragment(indirectVoidHelper);
+    assert.ok(specializedVoid);
+    assert.deepEqual(specializedVoid.guards, [
+        { byteOffset: 12, op: "lt", clause: 0, value: 1 },
+    ]);
+    const voidWgsl = emitNativeWgslProgram(specializedVoid.program, "fragment");
+    assert.doesNotMatch(voidWgsl, /\bdiscard\b/);
+    assert.doesNotMatch(voidWgsl, /\bmaybeDitherDiscard\b/);
+    assert.doesNotMatch(voidWgsl, /\bhash01\b/);
+});
+
+test("refuses non-strict <= / >=, sub-unit clamp bounds, negated range tests, and unbounded RHS", () => {
+    const cases: Array<{ readonly label: string; readonly fragmentSource: string }> = [
+        {
+            label: "non-strict <= against fract()",
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uOpacity, 0.0, 1.0) <= fract(input.uv.x * 17.0)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        },
+        {
+            label: "non-strict >= against fract()",
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uOpacity, 0.0, 1.0) >= fract(input.uv.x * 17.0)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        },
+        {
+            label: "clamp upper bound 0.9 < 1.0",
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uOpacity, 0.0, 0.9) < fract(input.uv.x * 17.0)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        },
+        {
+            label: "clamp lower bound 0.1 > 0.0 for >",
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uOpacity, 0.1, 1.0) > fract(input.uv.x * 17.0)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        },
+        {
+            label: "unbounded RHS sin()",
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uOpacity, 0.0, 1.0) < sin(input.uv.x * 17.0)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        },
+        {
+            label: "unbounded RHS fract() + 0.1",
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uOpacity, 0.0, 1.0) < (fract(input.uv.x) + 0.1)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        },
+        {
+            label: "helper with one return out of [0, 1]",
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+fn maybeHigh(p: vec2<f32>) -> f32 {
+    if (p.x > 0.5) {
+        return 1.5;
+    }
+    return fract(p.y);
+}
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (clamp(shaderUniforms.uOpacity, 0.0, 1.0) < maybeHigh(input.uv)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        },
+        {
+            label: "negated unit-interval comparison helper",
+            fragmentSource: `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+fn f(p: vec2<f32>, opacityIn: f32) -> bool {
+    return clamp(opacityIn, 0.0, 1.0) < fract(p.x);
+}
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (!f(input.uv, shaderUniforms.uOpacity)) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+`,
+        },
+    ];
+
+    for (const entry of cases) {
+        const lowered = lowerWgslShaderProgram(
+            makeProgram({
+                uniforms: ["uOpacity:f32"],
+                fragmentSource: entry.fragmentSource,
+            }),
+        );
+        assert.equal(
+            specializeNoDiscardFragment(lowered),
+            undefined,
+            `expected ${entry.label} to be refused`,
+        );
+    }
+});

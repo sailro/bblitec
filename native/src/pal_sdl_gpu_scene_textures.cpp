@@ -150,7 +150,7 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
     if (sources.empty())
         return results;
 
-    constexpr std::size_t max_staged_bytes = 128u * 1024u * 1024u;
+    constexpr std::size_t max_staged_bytes = 64u * 1024u * 1024u;
     // 512 bytes satisfies D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as well as Vulkan/Metal.
     constexpr std::size_t staging_alignment = 512u;
     const auto align_up = [](std::size_t value) -> std::size_t {

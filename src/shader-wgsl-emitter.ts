@@ -826,6 +826,8 @@ interface GuardPredicate {
     readonly byteOffset: number;
     readonly op: NoDiscardGuardOp;
     readonly value: number;
+    /** When set, refers to a helper parameter index rather than the fragment uniform block. */
+    readonly paramIndex?: number;
 }
 
 type GuardCondition =
@@ -843,10 +845,22 @@ type LocalBinding =
           readonly kind: "uniform";
           readonly byteOffset: number;
           readonly type: ScalarVectorType;
+          readonly paramIndex?: number;
+      }
+    | {
+          readonly kind: "clampedUniform";
+          readonly byteOffset: number;
+          readonly min: number;
+          readonly max: number;
+          readonly paramIndex?: number;
       }
     | {
           readonly kind: "intCastUniform";
           readonly byteOffset: number;
+          readonly paramIndex?: number;
+      }
+    | {
+          readonly kind: "unitInterval";
       }
     | {
           readonly kind: "number";
@@ -860,7 +874,9 @@ type LocalBinding =
 
 interface HelperAnalysis {
     readonly hasSideEffect: boolean;
+    readonly isVoid: boolean;
     readonly discardCond: GuardCondition;
+    readonly returnsUnitInterval?: boolean;
     readonly boolResult?: {
         readonly mayBeTrue: GuardCondition;
         readonly mayBeFalse: GuardCondition;
@@ -876,11 +892,14 @@ function guardPredicateKey(predicate: GuardPredicate): string {
     const normalizedValue = Object.is(predicate.value, -0)
         ? 0
         : predicate.value;
-    return `${predicate.byteOffset}:${predicate.op}:${normalizedValue}`;
+    const owner =
+        predicate.paramIndex !== undefined ? `p${predicate.paramIndex}` : "u";
+    return `${owner}:${predicate.byteOffset}:${predicate.op}:${normalizedValue}`;
 }
 
 function sameGuardPredicate(a: GuardPredicate, b: GuardPredicate): boolean {
     return (
+        a.paramIndex === b.paramIndex &&
         a.byteOffset === b.byteOffset &&
         a.op === b.op &&
         (Object.is(a.value, -0) ? 0 : a.value) ===
@@ -1101,6 +1120,7 @@ function applyUniformSwizzle(
         kind: "uniform",
         byteOffset: ref.byteOffset + indices[0]! * 4,
         type: nextType,
+        ...(ref.paramIndex !== undefined ? { paramIndex: ref.paramIndex } : {}),
     };
 }
 
@@ -1482,6 +1502,7 @@ function flattenClausesToGuards(
     const guards: NoDiscardGuard[] = [];
     for (let clauseIndex = 0; clauseIndex < trimmed.length; ++clauseIndex) {
         for (const predicate of trimmed[clauseIndex]!) {
+            if (predicate.paramIndex !== undefined) return undefined;
             guards.push({
                 byteOffset: predicate.byteOffset,
                 op: predicate.op,
@@ -1996,6 +2017,9 @@ export function specializeNoDiscardFragment(
                     kind: "uniform",
                     byteOffset: base.byteOffset + idx * 4,
                     type: "f32",
+                    ...(base.paramIndex !== undefined
+                        ? { paramIndex: base.paramIndex }
+                        : {}),
                 };
             }
             case "call": {
@@ -2008,6 +2032,9 @@ export function specializeNoDiscardFragment(
                     return {
                         kind: "intCastUniform",
                         byteOffset: inner.byteOffset,
+                        ...(inner.paramIndex !== undefined
+                            ? { paramIndex: inner.paramIndex }
+                            : {}),
                     };
                 }
                 return undefined;
@@ -2015,6 +2042,445 @@ export function specializeNoDiscardFragment(
             default:
                 return undefined;
         }
+    };
+
+    const evalNumericComparison = (
+        left: number,
+        op: NoDiscardGuardOp,
+        right: number,
+    ): boolean => {
+        switch (op) {
+            case "gt":
+                return left > right;
+            case "ge":
+                return left >= right;
+            case "lt":
+                return left < right;
+            case "le":
+                return left <= right;
+            case "ne":
+                return left !== right;
+            case "eq":
+                return left === right;
+        }
+    };
+
+    const validPredicateOffset = (
+        byteOffset: number,
+        paramIndex: number | undefined,
+    ): boolean =>
+        byteOffset >= 0 &&
+        byteOffset % 4 === 0 &&
+        (paramIndex !== undefined || byteOffset <= 0xffff);
+
+    const makePredicateCondition = (
+        byteOffset: number,
+        op: NoDiscardGuardOp,
+        value: number,
+        paramIndex: number | undefined,
+    ): GuardCondition =>
+        singleGuardCondition({
+            byteOffset,
+            op,
+            value,
+            ...(paramIndex !== undefined ? { paramIndex } : {}),
+        });
+
+    const applyClampToUniform = (
+        innerExpr: ShaderExpression,
+        lo: number,
+        hi: number,
+        env: ReadonlyMap<string, LocalBinding>,
+    ): Extract<LocalBinding, { kind: "clampedUniform" }> | undefined => {
+        const raw = resolveUniform(innerExpr, env);
+        if (raw && raw.kind === "uniform" && raw.type === "f32") {
+            return {
+                kind: "clampedUniform",
+                byteOffset: raw.byteOffset,
+                min: lo,
+                max: hi,
+                ...(raw.paramIndex !== undefined
+                    ? { paramIndex: raw.paramIndex }
+                    : {}),
+            };
+        }
+        const clamped = resolveClampedUniform(innerExpr, env);
+        if (clamped) {
+            const min = Math.max(clamped.min, lo);
+            const max = Math.min(clamped.max, hi);
+            if (min <= max) {
+                return {
+                    kind: "clampedUniform",
+                    byteOffset: clamped.byteOffset,
+                    min,
+                    max,
+                    ...(clamped.paramIndex !== undefined
+                        ? { paramIndex: clamped.paramIndex }
+                        : {}),
+                };
+            }
+        }
+        return undefined;
+    };
+
+    const resolveClampedUniform = (
+        expression: ShaderExpression,
+        env: ReadonlyMap<string, LocalBinding>,
+    ): Extract<LocalBinding, { kind: "clampedUniform" }> | undefined => {
+        switch (expression.kind) {
+            case "path": {
+                if (expression.parts.length !== 1) return undefined;
+                const bound = env.get(expression.parts[0]!);
+                return bound?.kind === "clampedUniform" ? bound : undefined;
+            }
+            case "call": {
+                if (
+                    expression.name === "f32" &&
+                    expression.arguments.length === 1
+                ) {
+                    return resolveClampedUniform(expression.arguments[0]!, env);
+                }
+                if (
+                    expression.name === "saturate" &&
+                    expression.arguments.length === 1
+                ) {
+                    return applyClampToUniform(
+                        expression.arguments[0]!,
+                        0,
+                        1,
+                        env,
+                    );
+                }
+                if (
+                    expression.name === "clamp" &&
+                    expression.arguments.length === 3
+                ) {
+                    const lo = evalNumber(expression.arguments[1]!, env);
+                    const hi = evalNumber(expression.arguments[2]!, env);
+                    if (lo === undefined || hi === undefined || lo > hi)
+                        return undefined;
+                    return applyClampToUniform(
+                        expression.arguments[0]!,
+                        lo,
+                        hi,
+                        env,
+                    );
+                }
+                return undefined;
+            }
+            default:
+                return undefined;
+        }
+    };
+
+    const isUnitIntervalComponentwise = (
+        expression: ShaderExpression,
+        env: ReadonlyMap<string, LocalBinding>,
+    ): boolean => {
+        if (expression.kind !== "call") return false;
+        if (
+            (expression.name === "fract" || expression.name === "saturate") &&
+            expression.arguments.length === 1
+        ) {
+            return true;
+        }
+        if (expression.name === "clamp" && expression.arguments.length === 3) {
+            const lo = evalNumber(expression.arguments[1]!, env);
+            const hi = evalNumber(expression.arguments[2]!, env);
+            return (
+                lo !== undefined &&
+                hi !== undefined &&
+                lo >= 0 &&
+                hi <= 1 &&
+                lo <= hi
+            );
+        }
+        return false;
+    };
+
+    /** True when `expression` is provably either `NaN` or in closed `[0.0, 1.0]`. */
+    const isUnitIntervalExpr = (
+        expression: ShaderExpression,
+        env: ReadonlyMap<string, LocalBinding>,
+    ): boolean => {
+        const numeric = evalNumber(expression, env);
+        if (numeric !== undefined) return numeric >= 0 && numeric <= 1;
+        switch (expression.kind) {
+            case "path": {
+                if (expression.parts.length === 1) {
+                    const bound = env.get(expression.parts[0]!);
+                    if (!bound) return false;
+                    if (bound.kind === "unitInterval") return true;
+                    if (bound.kind === "clampedUniform")
+                        return bound.min >= 0 && bound.max <= 1;
+                    if (bound.kind === "number")
+                        return bound.value >= 0 && bound.value <= 1;
+                    return false;
+                }
+                if (
+                    expression.parts.length === 2 &&
+                    expression.parts[1]!.length === 1 &&
+                    swizzleComponentIndex(expression.parts[1]!) >= 0
+                ) {
+                    return env.get(expression.parts[0]!)?.kind === "unitInterval";
+                }
+                return false;
+            }
+            case "member":
+                return (
+                    expression.member.length === 1 &&
+                    swizzleComponentIndex(expression.member) >= 0 &&
+                    isUnitIntervalExpr(expression.expression, env)
+                );
+            case "index":
+                return isUnitIntervalComponentwise(expression.expression, env);
+            case "call": {
+                if (isUnitIntervalComponentwise(expression, env)) return true;
+                if (
+                    expression.name === "f32" &&
+                    expression.arguments.length === 1
+                ) {
+                    return isUnitIntervalExpr(expression.arguments[0]!, env);
+                }
+                if (
+                    (expression.name === "min" || expression.name === "max") &&
+                    expression.arguments.length === 2
+                ) {
+                    return (
+                        isUnitIntervalExpr(expression.arguments[0]!, env) &&
+                        isUnitIntervalExpr(expression.arguments[1]!, env)
+                    );
+                }
+                return helpers.get(expression.name)?.returnsUnitInterval === true;
+            }
+            case "binary":
+                return (
+                    expression.operator === "*" &&
+                    isUnitIntervalExpr(expression.left, env) &&
+                    isUnitIntervalExpr(expression.right, env)
+                );
+            default:
+                return false;
+        }
+    };
+
+    const compareClampedUniformToConstant = (
+        clamped: Extract<LocalBinding, { kind: "clampedUniform" }>,
+        op: NoDiscardGuardOp,
+        value: number,
+    ):
+        | {
+              readonly mayBeTrue: GuardCondition;
+              readonly mayBeFalse: GuardCondition;
+          }
+        | undefined => {
+        if (!validPredicateOffset(clamped.byteOffset, clamped.paramIndex))
+            return undefined;
+        const { min: lo, max: hi, byteOffset, paramIndex } = clamped;
+        const pred = (pOp: NoDiscardGuardOp, pVal: number): GuardCondition =>
+            makePredicateCondition(byteOffset, pOp, pVal, paramIndex);
+        switch (op) {
+            case "gt":
+                if (lo <= value && value < hi)
+                    return {
+                        mayBeTrue: pred("gt", value),
+                        mayBeFalse: pred("le", value),
+                    };
+                return undefined;
+            case "ge":
+                if (lo < value && value <= hi)
+                    return {
+                        mayBeTrue: pred("ge", value),
+                        mayBeFalse: pred("lt", value),
+                    };
+                return undefined;
+            case "lt":
+                if (lo < value && value <= hi)
+                    return {
+                        mayBeTrue: pred("lt", value),
+                        mayBeFalse: pred("ge", value),
+                    };
+                return undefined;
+            case "le":
+                if (lo <= value && value < hi)
+                    return {
+                        mayBeTrue: pred("le", value),
+                        mayBeFalse: pred("gt", value),
+                    };
+                return undefined;
+            case "eq":
+                if (lo < value && value < hi)
+                    return {
+                        mayBeTrue: pred("eq", value),
+                        mayBeFalse: pred("ne", value),
+                    };
+                if (value === lo && lo < hi)
+                    return {
+                        mayBeTrue: pred("le", lo),
+                        mayBeFalse: pred("gt", lo),
+                    };
+                if (value === hi && lo < hi)
+                    return {
+                        mayBeTrue: pred("ge", hi),
+                        mayBeFalse: pred("lt", hi),
+                    };
+                return undefined;
+            case "ne":
+                if (lo < value && value < hi)
+                    return {
+                        mayBeTrue: pred("ne", value),
+                        mayBeFalse: pred("eq", value),
+                    };
+                if (value === lo && lo < hi)
+                    return {
+                        mayBeTrue: pred("gt", lo),
+                        mayBeFalse: pred("le", lo),
+                    };
+                if (value === hi && lo < hi)
+                    return {
+                        mayBeTrue: pred("lt", hi),
+                        mayBeFalse: pred("ge", hi),
+                    };
+                return undefined;
+        }
+    };
+
+    const resolveScalarUniformOrClamped = (
+        expression: ShaderExpression,
+        env: ReadonlyMap<string, LocalBinding>,
+    ):
+        | Extract<LocalBinding, { kind: "uniform" | "clampedUniform" }>
+        | undefined => {
+        const uniform = resolveUniform(expression, env);
+        if (uniform && uniform.kind === "uniform" && uniform.type === "f32")
+            return uniform;
+        return resolveClampedUniform(expression, env);
+    };
+
+    /**
+     * Sound strict-inequality bound against a `[0.0, 1.0]` (or `NaN`) RHS:
+     * - `u < [0, 1]` (or `clamp(u, lo, hi) < [0, 1]` with `hi >= 1`) is always
+     *   `false` when `u >= 1.0` -> guard `u < 1.0`.
+     * - `u > [0, 1]` (or `clamp(u, lo, hi) > [0, 1]` with `lo <= 0`) is always
+     *   `false` when `u <= 0.0` -> guard `u > 0.0`.
+     * Non-strict `<=` / `>=` are refused because `1.0 <= 1.0` and `0.0 >= 0.0` can be true.
+     */
+    const compareScalarUniformToUnitInterval = (
+        candidate: Extract<LocalBinding, { kind: "uniform" | "clampedUniform" }>,
+        op: NoDiscardGuardOp,
+    ): GuardCondition | undefined => {
+        if (!validPredicateOffset(candidate.byteOffset, candidate.paramIndex))
+            return undefined;
+        if (op === "lt") {
+            if (candidate.kind === "uniform" || candidate.max >= 1) {
+                return makePredicateCondition(
+                    candidate.byteOffset,
+                    "lt",
+                    1,
+                    candidate.paramIndex,
+                );
+            }
+            return undefined;
+        }
+        if (op === "gt") {
+            if (candidate.kind === "uniform" || candidate.min <= 0) {
+                return makePredicateCondition(
+                    candidate.byteOffset,
+                    "gt",
+                    0,
+                    candidate.paramIndex,
+                );
+            }
+            return undefined;
+        }
+        return undefined;
+    };
+
+    const instantiateGuardCondition = (
+        condition: GuardCondition,
+        callArgs: readonly ShaderExpression[],
+        env: ReadonlyMap<string, LocalBinding>,
+    ): GuardCondition => {
+        if (condition.kind !== "clauses") return condition;
+        const resultClauses: GuardPredicate[][] = [];
+        for (const clause of condition.clauses) {
+            const nextClause: GuardPredicate[] = [];
+            let clauseImpossible = false;
+            for (const predicate of clause) {
+                if (predicate.paramIndex === undefined) {
+                    nextClause.push(predicate);
+                    continue;
+                }
+                const arg = callArgs[predicate.paramIndex];
+                if (!arg) continue;
+                const argNum = evalNumber(arg, env);
+                if (argNum !== undefined && predicate.byteOffset === 0) {
+                    if (!evalNumericComparison(argNum, predicate.op, predicate.value)) {
+                        clauseImpossible = true;
+                        break;
+                    }
+                    continue;
+                }
+                const argUniform = resolveUniform(arg, env);
+                if (
+                    argUniform &&
+                    argUniform.kind === "uniform" &&
+                    predicate.byteOffset >= 0 &&
+                    predicate.byteOffset % 4 === 0 &&
+                    predicate.byteOffset + 4 <=
+                        vectorWidth(argUniform.type) * 4
+                ) {
+                    const nextOffset =
+                        argUniform.byteOffset + predicate.byteOffset;
+                    if (
+                        validPredicateOffset(
+                            nextOffset,
+                            argUniform.paramIndex,
+                        )
+                    ) {
+                        nextClause.push({
+                            byteOffset: nextOffset,
+                            op: predicate.op,
+                            value: predicate.value,
+                            ...(argUniform.paramIndex !== undefined
+                                ? { paramIndex: argUniform.paramIndex }
+                                : {}),
+                        });
+                    }
+                    continue;
+                }
+                if (predicate.byteOffset === 0) {
+                    const argClamped = resolveClampedUniform(arg, env);
+                    if (argClamped) {
+                        const compared = compareClampedUniformToConstant(
+                            argClamped,
+                            predicate.op,
+                            predicate.value,
+                        );
+                        if (compared) {
+                            if (compared.mayBeTrue.kind === "never") {
+                                clauseImpossible = true;
+                                break;
+                            }
+                            if (
+                                compared.mayBeTrue.kind === "clauses" &&
+                                compared.mayBeTrue.clauses.length === 1 &&
+                                compared.mayBeTrue.clauses[0]!.length === 1
+                            ) {
+                                nextClause.push(
+                                    compared.mayBeTrue.clauses[0]![0]!,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if (!clauseImpossible) {
+                if (nextClause.length === 0) return ANY_GUARD;
+                resultClauses.push(nextClause);
+            }
+        }
+        return simplifyClauses(resultClauses);
     };
 
     const analyzeBoolExpr = (
@@ -2054,7 +2520,18 @@ export function specializeNoDiscardFragment(
             case "call": {
                 const helper = helpers.get(expression.name);
                 if (helper?.boolResult) {
-                    return helper.boolResult;
+                    return {
+                        mayBeTrue: instantiateGuardCondition(
+                            helper.boolResult.mayBeTrue,
+                            expression.arguments,
+                            env,
+                        ),
+                        mayBeFalse: instantiateGuardCondition(
+                            helper.boolResult.mayBeFalse,
+                            expression.arguments,
+                            env,
+                        ),
+                    };
                 }
                 return unknown;
             }
@@ -2082,19 +2559,9 @@ export function specializeNoDiscardFragment(
                 const leftNum = evalNumber(expression.left, env);
                 const rightNum = evalNumber(expression.right, env);
                 if (leftNum !== undefined && rightNum !== undefined) {
-                    const result =
-                        op === "gt"
-                            ? leftNum > rightNum
-                            : op === "ge"
-                              ? leftNum >= rightNum
-                              : op === "lt"
-                                ? leftNum < rightNum
-                                : op === "le"
-                                  ? leftNum <= rightNum
-                                  : op === "ne"
-                                    ? leftNum !== rightNum
-                                    : leftNum === rightNum;
-                    return result ? alwaysTrue : alwaysFalse;
+                    return evalNumericComparison(leftNum, op, rightNum)
+                        ? alwaysTrue
+                        : alwaysFalse;
                 }
 
                 // Boolean equality against true/false literals (e.g. `helper() == true`).
@@ -2141,70 +2608,132 @@ export function specializeNoDiscardFragment(
                     }
                 }
 
-                // Pure uniform scalar vs finite numeric constant comparison.
+                // Pure or clamped uniform scalar vs finite numeric constant comparison.
                 const leftUniform = resolveUniform(expression.left, env);
                 const rightUniform = resolveUniform(expression.right, env);
+                const leftClamped = resolveClampedUniform(expression.left, env);
+                const rightClamped = resolveClampedUniform(
+                    expression.right,
+                    env,
+                );
                 let uniformRef:
                     | Extract<
                           LocalBinding,
-                          { kind: "uniform" | "intCastUniform" }
+                          {
+                              kind:
+                                  | "uniform"
+                                  | "intCastUniform"
+                                  | "clampedUniform";
+                          }
                       >
                     | undefined;
                 let constantValue: number | undefined;
                 let normalizedOp = op;
-                if (leftUniform && rightNum !== undefined) {
-                    uniformRef = leftUniform;
+                if ((leftUniform ?? leftClamped) && rightNum !== undefined) {
+                    uniformRef = leftUniform ?? leftClamped;
                     constantValue = rightNum;
-                } else if (rightUniform && leftNum !== undefined) {
-                    uniformRef = rightUniform;
+                } else if (
+                    (rightUniform ?? rightClamped) &&
+                    leftNum !== undefined
+                ) {
+                    uniformRef = rightUniform ?? rightClamped;
                     constantValue = leftNum;
                     normalizedOp = flipGuardOp(op);
                 }
-                if (
-                    !uniformRef ||
-                    constantValue === undefined ||
-                    uniformRef.byteOffset < 0 ||
-                    uniformRef.byteOffset > 0xffff ||
-                    uniformRef.byteOffset % 4 !== 0
-                ) {
+                if (uniformRef && constantValue !== undefined) {
+                    if (uniformRef.kind === "clampedUniform") {
+                        return (
+                            compareClampedUniformToConstant(
+                                uniformRef,
+                                normalizedOp,
+                                constantValue,
+                            ) ?? unknown
+                        );
+                    }
+                    if (
+                        !validPredicateOffset(
+                            uniformRef.byteOffset,
+                            uniformRef.paramIndex,
+                        )
+                    ) {
+                        return unknown;
+                    }
+                    if (uniformRef.kind === "uniform") {
+                        if (uniformRef.type !== "f32") return unknown;
+                        return {
+                            mayBeTrue: makePredicateCondition(
+                                uniformRef.byteOffset,
+                                normalizedOp,
+                                constantValue,
+                                uniformRef.paramIndex,
+                            ),
+                            mayBeFalse: makePredicateCondition(
+                                uniformRef.byteOffset,
+                                negateGuardOp(normalizedOp),
+                                constantValue,
+                                uniformRef.paramIndex,
+                            ),
+                        };
+                    }
+                    // Sound zero checks over `u32(u)` / `i32(u)`: when `!(u != 0.0)`
+                    // (and non-NaN), `u == 0.0`, so `u32(0.0) == 0u` is guaranteed.
+                    const neZero = makePredicateCondition(
+                        uniformRef.byteOffset,
+                        "ne",
+                        0,
+                        uniformRef.paramIndex,
+                    );
+                    if (constantValue === 0) {
+                        if (normalizedOp === "eq" || normalizedOp === "le") {
+                            return { mayBeTrue: ANY_GUARD, mayBeFalse: neZero };
+                        }
+                        if (normalizedOp === "ne" || normalizedOp === "gt") {
+                            return { mayBeTrue: neZero, mayBeFalse: ANY_GUARD };
+                        }
+                    } else if (constantValue === 1) {
+                        if (normalizedOp === "ge") {
+                            return { mayBeTrue: neZero, mayBeFalse: ANY_GUARD };
+                        }
+                        if (normalizedOp === "lt") {
+                            return { mayBeTrue: ANY_GUARD, mayBeFalse: neZero };
+                        }
+                    }
                     return unknown;
                 }
-                if (uniformRef.kind === "uniform") {
-                    if (uniformRef.type !== "f32") return unknown;
-                    return {
-                        mayBeTrue: singleGuardCondition({
-                            byteOffset: uniformRef.byteOffset,
-                            op: normalizedOp,
-                            value: constantValue,
-                        }),
-                        mayBeFalse: singleGuardCondition({
-                            byteOffset: uniformRef.byteOffset,
-                            op: negateGuardOp(normalizedOp),
-                            value: constantValue,
-                        }),
-                    };
+
+                // Strict comparison between a scalar/clamped uniform and a `[0, 1]`-bounded expression.
+                const leftScalar = resolveScalarUniformOrClamped(
+                    expression.left,
+                    env,
+                );
+                const rightScalar = resolveScalarUniformOrClamped(
+                    expression.right,
+                    env,
+                );
+                let unitBoundTrue: GuardCondition | undefined;
+                if (leftScalar && isUnitIntervalExpr(expression.right, env)) {
+                    const bound = compareScalarUniformToUnitInterval(
+                        leftScalar,
+                        op,
+                    );
+                    if (bound) unitBoundTrue = bound;
                 }
-                // Sound zero checks over `u32(u)` / `i32(u)`: when `!(u != 0.0)`
-                // (and non-NaN), `u == 0.0`, so `u32(0.0) == 0u` is guaranteed.
-                const neZero = singleGuardCondition({
-                    byteOffset: uniformRef.byteOffset,
-                    op: "ne",
-                    value: 0,
-                });
-                if (constantValue === 0) {
-                    if (normalizedOp === "eq" || normalizedOp === "le") {
-                        return { mayBeTrue: ANY_GUARD, mayBeFalse: neZero };
+                if (rightScalar && isUnitIntervalExpr(expression.left, env)) {
+                    const bound = compareScalarUniformToUnitInterval(
+                        rightScalar,
+                        flipGuardOp(op),
+                    );
+                    if (bound) {
+                        unitBoundTrue = unitBoundTrue
+                            ? andGuard(unitBoundTrue, bound)
+                            : bound;
                     }
-                    if (normalizedOp === "ne" || normalizedOp === "gt") {
-                        return { mayBeTrue: neZero, mayBeFalse: ANY_GUARD };
-                    }
-                } else if (constantValue === 1) {
-                    if (normalizedOp === "ge") {
-                        return { mayBeTrue: neZero, mayBeFalse: ANY_GUARD };
-                    }
-                    if (normalizedOp === "lt") {
-                        return { mayBeTrue: ANY_GUARD, mayBeFalse: neZero };
-                    }
+                }
+                if (unitBoundTrue) {
+                    return {
+                        mayBeTrue: unitBoundTrue,
+                        mayBeFalse: ANY_GUARD,
+                    };
                 }
                 return unknown;
             }
@@ -2219,9 +2748,13 @@ export function specializeNoDiscardFragment(
     ): LocalBinding | undefined => {
         const uniform = resolveUniform(expression, env);
         if (uniform) return uniform;
+        const clampedUniform = resolveClampedUniform(expression, env);
+        if (clampedUniform) return clampedUniform;
         const numberValue = evalNumber(expression, env);
         if (numberValue !== undefined)
             return { kind: "number", value: numberValue };
+        if (isUnitIntervalExpr(expression, env))
+            return { kind: "unitInterval" };
         const boolSummary = analyzeBoolExpr(expression, env);
         if (
             boolSummary.mayBeTrue.kind !== "any" ||
@@ -2239,6 +2772,7 @@ export function specializeNoDiscardFragment(
     const collectExpressionDiscards = (
         expression: ShaderExpression,
         reach: GuardCondition,
+        env: ReadonlyMap<string, LocalBinding>,
     ): GuardCondition => {
         let result = NEVER_GUARD;
         switch (expression.kind) {
@@ -2247,13 +2781,20 @@ export function specializeNoDiscardFragment(
                 if (helper && helper.discardCond.kind !== "never") {
                     result = orGuard(
                         result,
-                        andGuard(reach, helper.discardCond),
+                        andGuard(
+                            reach,
+                            instantiateGuardCondition(
+                                helper.discardCond,
+                                expression.arguments,
+                                env,
+                            ),
+                        ),
                     );
                 }
                 for (const arg of expression.arguments) {
                     result = orGuard(
                         result,
-                        collectExpressionDiscards(arg, reach),
+                        collectExpressionDiscards(arg, reach, env),
                     );
                 }
                 return result;
@@ -2262,24 +2803,36 @@ export function specializeNoDiscardFragment(
                 for (const arg of expression.arguments) {
                     result = orGuard(
                         result,
-                        collectExpressionDiscards(arg, reach),
+                        collectExpressionDiscards(arg, reach, env),
                     );
                 }
                 return result;
             case "binary":
                 return orGuard(
-                    collectExpressionDiscards(expression.left, reach),
-                    collectExpressionDiscards(expression.right, reach),
+                    collectExpressionDiscards(expression.left, reach, env),
+                    collectExpressionDiscards(expression.right, reach, env),
                 );
             case "unary":
-                return collectExpressionDiscards(expression.operand, reach);
+                return collectExpressionDiscards(
+                    expression.operand,
+                    reach,
+                    env,
+                );
             case "index":
                 return orGuard(
-                    collectExpressionDiscards(expression.expression, reach),
-                    collectExpressionDiscards(expression.index, reach),
+                    collectExpressionDiscards(
+                        expression.expression,
+                        reach,
+                        env,
+                    ),
+                    collectExpressionDiscards(expression.index, reach, env),
                 );
             case "member":
-                return collectExpressionDiscards(expression.expression, reach);
+                return collectExpressionDiscards(
+                    expression.expression,
+                    reach,
+                    env,
+                );
             default:
                 return NEVER_GUARD;
         }
@@ -2307,18 +2860,23 @@ export function specializeNoDiscardFragment(
 
     const analyzeBody = (
         statements: readonly ShaderStatement[],
-        parameterNames: readonly string[],
+        parameters: readonly { readonly name: string; readonly type: string }[],
+        bindSymbolicParams: boolean,
         trackBoolReturns: boolean,
+        trackUnitIntervalReturns: boolean,
     ): {
         readonly discardCond: GuardCondition;
         readonly returnTrue: GuardCondition;
         readonly returnFalse: GuardCondition;
+        readonly returnsUnitInterval: boolean;
     } => {
         const mutated = new Set<string>();
         collectMutatedLocals(statements, mutated);
         let discardCond: GuardCondition = NEVER_GUARD;
         let returnTrue: GuardCondition = NEVER_GUARD;
         let returnFalse: GuardCondition = NEVER_GUARD;
+        let sawReturn = false;
+        let allReturnsUnitInterval = true;
 
         const walk = (
             list: readonly ShaderStatement[],
@@ -2337,7 +2895,11 @@ export function specializeNoDiscardFragment(
                     case "const": {
                         discardCond = orGuard(
                             discardCond,
-                            collectExpressionDiscards(statement.value, reach),
+                            collectExpressionDiscards(
+                                statement.value,
+                                reach,
+                                env,
+                            ),
                         );
                         const binding = bindingForInitializer(
                             statement.value,
@@ -2354,6 +2916,7 @@ export function specializeNoDiscardFragment(
                                 collectExpressionDiscards(
                                     statement.value,
                                     reach,
+                                    env,
                                 ),
                             );
                         }
@@ -2376,10 +2939,12 @@ export function specializeNoDiscardFragment(
                                 collectExpressionDiscards(
                                     statement.target,
                                     reach,
+                                    env,
                                 ),
                                 collectExpressionDiscards(
                                     statement.value,
                                     reach,
+                                    env,
                                 ),
                             ),
                         );
@@ -2387,23 +2952,41 @@ export function specializeNoDiscardFragment(
                     case "increment":
                         discardCond = orGuard(
                             discardCond,
-                            collectExpressionDiscards(statement.target, reach),
+                            collectExpressionDiscards(
+                                statement.target,
+                                reach,
+                                env,
+                            ),
                         );
                         break;
                     case "expression":
                     case "assert":
                         discardCond = orGuard(
                             discardCond,
-                            collectExpressionDiscards(statement.value, reach),
+                            collectExpressionDiscards(
+                                statement.value,
+                                reach,
+                                env,
+                            ),
                         );
                         break;
                     case "return":
+                        if (trackUnitIntervalReturns) {
+                            sawReturn = true;
+                            if (
+                                !statement.value ||
+                                !isUnitIntervalExpr(statement.value, env)
+                            ) {
+                                allReturnsUnitInterval = false;
+                            }
+                        }
                         if (statement.value) {
                             discardCond = orGuard(
                                 discardCond,
                                 collectExpressionDiscards(
                                     statement.value,
                                     reach,
+                                    env,
                                 ),
                             );
                             if (trackBoolReturns) {
@@ -2434,6 +3017,7 @@ export function specializeNoDiscardFragment(
                             collectExpressionDiscards(
                                 statement.condition,
                                 reach,
+                                env,
                             ),
                         );
                         const cond = analyzeBoolExpr(statement.condition, env);
@@ -2483,6 +3067,7 @@ export function specializeNoDiscardFragment(
                                 collectExpressionDiscards(
                                     statement.condition,
                                     reach,
+                                    loopEnv,
                                 ),
                             );
                         }
@@ -2504,6 +3089,7 @@ export function specializeNoDiscardFragment(
                             collectExpressionDiscards(
                                 statement.condition,
                                 reach,
+                                env,
                             ),
                         );
                         const bodyReach = andGuard(
@@ -2523,6 +3109,7 @@ export function specializeNoDiscardFragment(
                                 collectExpressionDiscards(
                                     statement.breakIf,
                                     reach,
+                                    env,
                                 ),
                             );
                         }
@@ -2533,6 +3120,7 @@ export function specializeNoDiscardFragment(
                             collectExpressionDiscards(
                                 statement.selector,
                                 reach,
+                                env,
                             ),
                         );
                         for (const clause of statement.clauses) {
@@ -2546,11 +3134,31 @@ export function specializeNoDiscardFragment(
         };
 
         const rootEnv = new Map(moduleEnv);
-        for (const parameterName of parameterNames) {
-            rootEnv.delete(parameterName);
+        for (let i = 0; i < parameters.length; ++i) {
+            const parameter = parameters[i]!;
+            if (
+                bindSymbolicParams &&
+                isScalarVectorType(parameter.type) &&
+                !mutated.has(parameter.name)
+            ) {
+                rootEnv.set(parameter.name, {
+                    kind: "uniform",
+                    paramIndex: i,
+                    byteOffset: 0,
+                    type: parameter.type,
+                });
+            } else {
+                rootEnv.delete(parameter.name);
+            }
         }
         walk(statements, ANY_GUARD, rootEnv);
-        return { discardCond, returnTrue, returnFalse };
+        return {
+            discardCond,
+            returnTrue,
+            returnFalse,
+            returnsUnitInterval:
+                trackUnitIntervalReturns && sawReturn && allReturnsUnitInterval,
+        };
     };
 
     const { sorted: sortedFunctions, cyclic: cyclicFunctions } =
@@ -2558,6 +3166,7 @@ export function specializeNoDiscardFragment(
     for (const fn of cyclicFunctions) {
         helpers.set(fn.name, {
             hasSideEffect: true,
+            isVoid: !fn.returnType,
             discardCond: ANY_GUARD,
         });
     }
@@ -2574,14 +3183,24 @@ export function specializeNoDiscardFragment(
                 helpers,
             );
         const isBoolHelper = fn.returnType === "bool";
+        const isScalarFloatHelper = fn.returnType === "f32";
         const body = analyzeBody(
             fn.statements,
-            fn.parameters.map((parameter) => parameter.name),
+            fn.parameters,
+            true,
             isBoolHelper,
+            isScalarFloatHelper && !hasSideEffect,
         );
         helpers.set(fn.name, {
             hasSideEffect,
+            isVoid: !fn.returnType,
             discardCond: body.discardCond,
+            ...(isScalarFloatHelper &&
+            !hasSideEffect &&
+            body.discardCond.kind === "never" &&
+            body.returnsUnitInterval
+                ? { returnsUnitInterval: true }
+                : {}),
             ...(isBoolHelper && body.discardCond.kind === "never"
                 ? {
                       boolResult: {
@@ -2595,7 +3214,9 @@ export function specializeNoDiscardFragment(
 
     const entryAnalysis = analyzeBody(
         fragment.entryPoint.statements,
-        fragment.entryPoint.parameters.map((parameter) => parameter.name),
+        fragment.entryPoint.parameters,
+        false,
+        false,
         false,
     );
     const flattened = flattenClausesToGuards(entryAnalysis.discardCond);
@@ -2688,12 +3309,25 @@ export function specializeNoDiscardFragment(
                     case "expression": {
                         if (
                             statement.value.kind === "call" &&
-                            noopVoidHelpers.has(statement.value.name) &&
                             !statement.value.arguments.some((arg) =>
                                 expressionCallsSideEffectHelper(arg, helpers),
                             )
                         ) {
-                            break;
+                            const callee = helpers.get(statement.value.name);
+                            const callIsNoop =
+                                noopVoidHelpers.has(statement.value.name) ||
+                                (callee !== undefined &&
+                                    callee.isVoid &&
+                                    !callee.hasSideEffect &&
+                                    isProvablyFalseUnderClauses(
+                                        instantiateGuardCondition(
+                                            callee.discardCond,
+                                            statement.value.arguments,
+                                            env,
+                                        ),
+                                        activeClauses,
+                                    ));
+                            if (callIsNoop) break;
                         }
                         out.push({
                             ...statement,
