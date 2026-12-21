@@ -122,6 +122,91 @@ struct BootProfile {
     std::atomic<std::uint64_t> file_tex_us{0};
     std::atomic<std::uint64_t> decode_image_count{0};
     std::atomic<std::uint64_t> decode_image_us{0};
+    std::atomic<bool> boot_done{false};
+    std::atomic<std::uint64_t> realm_init_us{0};
+    std::atomic<std::uint64_t> realm_wait_us{0};
+    std::atomic<std::uint64_t> realm_task_us{0};
+    std::atomic<std::uint64_t> realm_raf_us{0};
+    std::atomic<std::uint64_t> realm_completion_us{0};
+    std::atomic<std::uint64_t> realm_event_us{0};
+    std::atomic<std::uint64_t> realm_turns{0};
+    std::atomic<std::uint64_t> realm_max_turn_us{0};
+    // High 8 bits: RealmTurnKind; low 56 bits: steady_clock start timestamp in us.
+    std::atomic<std::uint64_t> open_turn_packed{0};
+
+    enum class RealmTurnKind : std::uint8_t {
+        none = 0,
+        init = 1,
+        task = 2,
+        raf = 3,
+        completion = 4,
+        event = 5,
+        wait = 6,
+    };
+
+    static constexpr std::uint64_t open_turn_ts_mask = 0x00FF'FFFF'FFFF'FFFFULL;
+
+    [[nodiscard]] bool profiling_boot() const noexcept {
+        return enabled && !boot_done.load(std::memory_order_relaxed);
+    }
+
+    void finish_boot() noexcept { boot_done.store(true, std::memory_order_relaxed); }
+
+    [[nodiscard]] std::atomic<std::uint64_t>& realm_bucket(RealmTurnKind kind) noexcept {
+        switch (kind) {
+        case RealmTurnKind::init:
+            return realm_init_us;
+        case RealmTurnKind::task:
+            return realm_task_us;
+        case RealmTurnKind::raf:
+            return realm_raf_us;
+        case RealmTurnKind::completion:
+            return realm_completion_us;
+        case RealmTurnKind::wait:
+            return realm_wait_us;
+        case RealmTurnKind::event:
+        case RealmTurnKind::none:
+            return realm_event_us;
+        }
+        return realm_event_us;
+    }
+
+    void record_realm_turn(RealmTurnKind kind, std::uint64_t elapsed_us) noexcept {
+        realm_bucket(kind).fetch_add(elapsed_us, std::memory_order_relaxed);
+        if (kind == RealmTurnKind::wait)
+            return;
+        realm_turns.fetch_add(1, std::memory_order_relaxed);
+        std::uint64_t prev = realm_max_turn_us.load(std::memory_order_relaxed);
+        while (elapsed_us > prev &&
+               !realm_max_turn_us.compare_exchange_weak(prev, elapsed_us,
+                                                        std::memory_order_relaxed)) {}
+    }
+
+    struct RealmTurnTimer {
+        BootProfile* profile = nullptr;
+        RealmTurnKind kind = RealmTurnKind::none;
+        std::uint64_t started_us = 0;
+
+        RealmTurnTimer(BootProfile* p, RealmTurnKind k) noexcept {
+            if (p) {
+                profile = p;
+                kind = k;
+                started_us = now_us();
+                const std::uint64_t packed =
+                    (static_cast<std::uint64_t>(k) << 56) | (started_us & open_turn_ts_mask);
+                p->open_turn_packed.store(packed, std::memory_order_relaxed);
+            }
+        }
+        ~RealmTurnTimer() noexcept {
+            if (!profile)
+                return;
+            profile->open_turn_packed.store(0, std::memory_order_relaxed);
+            const std::uint64_t now = now_us();
+            profile->record_realm_turn(kind, now > started_us ? now - started_us : 0);
+        }
+        RealmTurnTimer(const RealmTurnTimer&) = delete;
+        RealmTurnTimer& operator=(const RealmTurnTimer&) = delete;
+    };
 
     BootProfile() noexcept {
 #if defined(_MSC_VER)
@@ -197,6 +282,59 @@ struct BootProfile {
             to_ms(file_tex_us),
             static_cast<unsigned long long>(decode_image_count.load(std::memory_order_relaxed)),
             to_ms(decode_image_us));
+        std::uint64_t init_us = realm_init_us.load(std::memory_order_relaxed);
+        std::uint64_t wait_us = realm_wait_us.load(std::memory_order_relaxed);
+        std::uint64_t task_us = realm_task_us.load(std::memory_order_relaxed);
+        std::uint64_t raf_us = realm_raf_us.load(std::memory_order_relaxed);
+        std::uint64_t comp_us = realm_completion_us.load(std::memory_order_relaxed);
+        std::uint64_t evt_us = realm_event_us.load(std::memory_order_relaxed);
+        std::uint64_t turns = realm_turns.load(std::memory_order_relaxed);
+        std::uint64_t max_turn_us = realm_max_turn_us.load(std::memory_order_relaxed);
+        const std::uint64_t open_packed = open_turn_packed.load(std::memory_order_relaxed);
+        const auto open_kind = static_cast<RealmTurnKind>(open_packed >> 56);
+        if (open_kind != RealmTurnKind::none) {
+            const std::uint64_t open_start = open_packed & open_turn_ts_mask;
+            const std::uint64_t now_masked = now & open_turn_ts_mask;
+            const std::uint64_t open_elapsed =
+                now_masked > open_start ? now_masked - open_start : 0;
+            switch (open_kind) {
+            case RealmTurnKind::init:
+                init_us += open_elapsed;
+                break;
+            case RealmTurnKind::task:
+                task_us += open_elapsed;
+                break;
+            case RealmTurnKind::raf:
+                raf_us += open_elapsed;
+                break;
+            case RealmTurnKind::completion:
+                comp_us += open_elapsed;
+                break;
+            case RealmTurnKind::event:
+                evt_us += open_elapsed;
+                break;
+            case RealmTurnKind::wait:
+                wait_us += open_elapsed;
+                break;
+            case RealmTurnKind::none:
+                break;
+            }
+            if (open_kind != RealmTurnKind::wait) {
+                ++turns;
+                if (open_elapsed > max_turn_us)
+                    max_turn_us = open_elapsed;
+            }
+        }
+        const auto us_to_ms = [](std::uint64_t us) noexcept {
+            return static_cast<double>(us) / 1000.0;
+        };
+        std::fprintf(
+            stderr,
+            "[cpu][boot-realm] stage=%s init_ms=%.3f wait_ms=%.3f task_ms=%.3f "
+            "raf_ms=%.3f comp_ms=%.3f evt_ms=%.3f turns=%llu max_turn_ms=%.3f\n",
+            stage, us_to_ms(init_us), us_to_ms(wait_us), us_to_ms(task_us), us_to_ms(raf_us),
+            us_to_ms(comp_us), us_to_ms(evt_us), static_cast<unsigned long long>(turns),
+            us_to_ms(max_turn_us));
     }
 };
 

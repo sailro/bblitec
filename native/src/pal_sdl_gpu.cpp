@@ -4086,8 +4086,10 @@ public:
                                      data.camera_trace_state,
                                      data.pass_blocks};
         current_frame().topology_updated = synchronize_scene(sync, hooks).topology_updated;
-        if (data.cpu_profile && data.frame == 0)
+        if (data.cpu_profile && data.frame == 0) {
             boot_profile().report("frame0_sync");
+            boot_profile().finish_boot();
+        }
 #if BBLITE_WORKERS
         if (data.frame == 0) {
             const double prewarm_t0 = data.cpu_profile ? monotonic_milliseconds() : 0.0;

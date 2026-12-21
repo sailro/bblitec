@@ -2422,6 +2422,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 try {
                     const js::RealmScope state;
                     EventLoop loop(services->inbox);
+                    loop.enable_boot_profiling();
 #if !BBLITE_HAS_ENGINE
                     // No engine startup will select this realm's capture clock.
                     if (frame_options.frame_delta_ms > 0)
