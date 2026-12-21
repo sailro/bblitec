@@ -11,6 +11,7 @@
 #include <bblite/pal_native_workers.hpp>
 #include <atomic>
 #include <exception>
+#include <memory>
 #endif
 
 #include "pal_sdl_gpu_scene.hpp"
@@ -177,6 +178,9 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
     std::size_t staging_capacity = 0;
     std::uint8_t* staging_mapped = nullptr;
     std::size_t staging_cursor = 0;
+#if BBLITE_WORKERS
+    std::size_t staged_bytes = 0;
+#endif
     struct UnmapGuard {
         SDL_GPUDevice* device;
         OwnedSdlTransfer& transfer;
@@ -189,57 +193,152 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
         }
     } unmap_guard{device, staging_transfer, staging_mapped};
 
-    SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
-    if (!command)
-        gpu_error("SDL_AcquireGPUCommandBuffer material texture batch");
-    SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
-    if (!copy)
-        gpu_error("SDL_BeginGPUCopyPass material texture batch");
+    struct PendingCopy {
+        const void* bytes = nullptr;
+        std::optional<DecodedImage> owned_decoded;
+        std::size_t offset = 0;
+        std::size_t byte_size = 0;
+        SDL_GPUTextureRegion region{};
+        Uint32 pixels_per_row = 0;
+        Uint32 rows_per_layer = 0;
+    };
     struct PendingMipmap {
         SDL_GPUTexture* texture;
         std::uint32_t width;
         std::uint32_t height;
         std::uint32_t levels;
     };
+    std::vector<PendingCopy> pending_copies;
     std::vector<PendingMipmap> mipmaps;
     const bool metal = SDL_strcmp(SDL_GetGPUDeviceDriver(device), "metal") == 0;
-    const auto flush_batch = [&](bool reopen) {
-        if (staging_mapped && staging_transfer) {
+    const auto flush_batch = [&]() {
+        if (pending_copies.empty() && mipmaps.empty())
+            return;
+        if (!pending_copies.empty()) {
+            staging_mapped = static_cast<std::uint8_t*>(
+                SDL_MapGPUTransferBuffer(device, staging_transfer.get(), true));
+            if (!staging_mapped)
+                gpu_error("SDL_MapGPUTransferBuffer material texture batch");
+            bool copied_parallel = false;
+#if BBLITE_WORKERS
+            constexpr std::size_t parallel_staging_min_bytes = 4u * 1024u * 1024u;
+            constexpr std::size_t parallel_slice_bytes = 512u * 1024u;
+            if (!detail::on_native_worker && staged_bytes >= parallel_staging_min_bytes) {
+                struct CopySlice {
+                    const std::uint8_t* src;
+                    std::uint8_t* dst;
+                    std::size_t size;
+                };
+                struct SharedStagingCopy {
+                    std::vector<CopySlice> slices;
+                    std::atomic<std::size_t> next{0};
+                };
+                auto shared = std::make_shared<SharedStagingCopy>();
+                shared->slices.reserve(pending_copies.size());
+                for (const PendingCopy& pending : pending_copies) {
+                    const auto* src_base = static_cast<const std::uint8_t*>(
+                        pending.owned_decoded ? pending.owned_decoded->rgba.data() : pending.bytes);
+                    std::uint8_t* dst_base = staging_mapped + pending.offset;
+                    for (std::size_t pos = 0; pos < pending.byte_size;
+                         pos += parallel_slice_bytes) {
+                        const std::size_t chunk =
+                            std::min(parallel_slice_bytes, pending.byte_size - pos);
+                        shared->slices.push_back(CopySlice{src_base + pos, dst_base + pos, chunk});
+                    }
+                }
+                if (shared->slices.size() > 1u) {
+                    const std::size_t worker_count =
+                        std::min(shared->slices.size(), NativeWorkers::instance().capacity());
+                    if (worker_count > 1u) {
+                        const auto drain = [shared] {
+                            for (;;) {
+                                const std::size_t index =
+                                    shared->next.fetch_add(1, std::memory_order_relaxed);
+                                if (index >= shared->slices.size())
+                                    break;
+                                const CopySlice& slice = shared->slices[index];
+                                std::memcpy(slice.dst, slice.src, slice.size);
+                            }
+                        };
+                        const std::size_t helper_count = worker_count - 1u;
+                        std::vector<NativeWork<void>> helpers;
+                        helpers.reserve(helper_count);
+                        std::exception_ptr first_error;
+                        try {
+                            for (std::size_t helper = 0; helper < helper_count; ++helper)
+                                helpers.push_back(start_native_work(drain));
+                            drain();
+                        } catch (...) {
+                            if (!first_error)
+                                first_error = std::current_exception();
+                        }
+                        for (NativeWork<void>& work : helpers) {
+                            try {
+                                work.get();
+                            } catch (...) {
+                                if (!first_error)
+                                    first_error = std::current_exception();
+                            }
+                        }
+                        if (first_error)
+                            std::rethrow_exception(first_error);
+                        copied_parallel = true;
+                    }
+                }
+            }
+#endif
+            if (!copied_parallel) {
+                for (const PendingCopy& pending : pending_copies) {
+                    const void* src =
+                        pending.owned_decoded ? pending.owned_decoded->rgba.data() : pending.bytes;
+                    std::memcpy(staging_mapped + pending.offset, src, pending.byte_size);
+                }
+            }
             SDL_UnmapGPUTransferBuffer(device, staging_transfer.get());
             staging_mapped = nullptr;
         }
-        copy.end();
+        SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(device)};
+        if (!command)
+            gpu_error("SDL_AcquireGPUCommandBuffer material texture batch");
+        if (!pending_copies.empty()) {
+            SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
+            if (!copy)
+                gpu_error("SDL_BeginGPUCopyPass material texture batch");
+            for (const PendingCopy& pending : pending_copies) {
+                const SDL_GPUTextureTransferInfo transfer_source{
+                    staging_transfer.get(), gpu_u32(pending.offset), pending.pixels_per_row,
+                    pending.rows_per_layer};
+                SDL_UploadToGPUTexture(copy, &transfer_source, &pending.region, false);
+            }
+            copy.end();
+        }
         for (const PendingMipmap& pending : mipmaps) {
             generate_texture_mipmaps(device, command, pending.texture, pending.width,
                                      pending.height, pending.levels);
         }
-        mipmaps.clear();
         if (!command.submit())
             gpu_error("SDL_SubmitGPUCommandBuffer material texture batch");
+        pending_copies.clear();
+        mipmaps.clear();
         staging_cursor = 0;
-        if (reopen) {
-            command = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(device)};
-            if (!command)
-                gpu_error("SDL_AcquireGPUCommandBuffer material texture batch");
-            copy = SdlCopyPass{SDL_BeginGPUCopyPass(command)};
-            if (!copy)
-                gpu_error("SDL_BeginGPUCopyPass material texture batch");
-        }
+#if BBLITE_WORKERS
+        staged_bytes = 0;
+#endif
     };
 
-    const auto stage_and_upload = [&](const void* bytes, std::size_t byte_size,
-                                      const SDL_GPUTextureRegion& region, Uint32 pixels_per_row,
-                                      Uint32 rows_per_layer) {
+    const auto stage_and_upload = [&](const void* bytes, std::optional<DecodedImage> owned_decoded,
+                                      std::size_t byte_size, const SDL_GPUTextureRegion& region,
+                                      Uint32 pixels_per_row, Uint32 rows_per_layer) {
         if (byte_size == 0)
             return;
         std::size_t offset = align_up(staging_cursor);
         if (!staging_transfer || offset + byte_size > staging_capacity) {
-            if (staging_cursor > 0)
-                flush_batch(true);
+            if (!pending_copies.empty())
+                flush_batch();
             offset = 0;
             if (!staging_transfer || byte_size > staging_capacity) {
-                const std::size_t new_capacity =
-                    align_up(std::max(byte_size, std::max(initial_staging_bytes, staging_alignment)));
+                const std::size_t new_capacity = align_up(
+                    std::max(byte_size, std::max(initial_staging_bytes, staging_alignment)));
                 SDL_GPUTransferBufferCreateInfo info{};
                 info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
                 info.size = gpu_u32(new_capacity);
@@ -250,17 +349,12 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
                 staging_capacity = new_capacity;
             }
         }
-        if (!staging_mapped) {
-            staging_mapped = static_cast<std::uint8_t*>(
-                SDL_MapGPUTransferBuffer(device, staging_transfer.get(), true));
-            if (!staging_mapped)
-                gpu_error("SDL_MapGPUTransferBuffer material texture batch");
-        }
-        std::memcpy(staging_mapped + offset, bytes, byte_size);
+        pending_copies.push_back(PendingCopy{bytes, std::move(owned_decoded), offset, byte_size,
+                                             region, pixels_per_row, rows_per_layer});
         staging_cursor = offset + byte_size;
-        const SDL_GPUTextureTransferInfo source{staging_transfer.get(), gpu_u32(offset),
-                                                pixels_per_row, rows_per_layer};
-        SDL_UploadToGPUTexture(copy, &source, &region, false);
+#if BBLITE_WORKERS
+        staged_bytes += byte_size;
+#endif
     };
 
     for (std::size_t source_index = 0; source_index < sources.size(); ++source_index) {
@@ -273,7 +367,7 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
             const std::size_t upload_bytes = texels->rgba.size() * sizeof(float);
             const SDL_GPUTextureRegion region{
                 texture.get(), 0, 0, 0, 0, 0, texels->width, texels->height, 1};
-            stage_and_upload(texels->rgba.data(), upload_bytes, region, texels->width,
+            stage_and_upload(texels->rgba.data(), std::nullopt, upload_bytes, region, texels->width,
                              texels->height);
             results.push_back(std::move(texture));
             continue;
@@ -304,36 +398,41 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
                 const Uint32 extent_h = metal ? mip.height : geometry.height;
                 const SDL_GPUTextureRegion region{
                     texture.get(), static_cast<Uint32>(level), 0, 0, 0, 0, extent_w, extent_h, 1};
-                stage_and_upload(mip.bytes.data(), mip.bytes.size(), region,
+                stage_and_upload(mip.bytes.data(), std::nullopt, mip.bytes.size(), region,
                                  geometry.width ? geometry.width : extent_w,
                                  geometry.height ? geometry.height : extent_h);
             }
             results.push_back(std::move(texture));
             continue;
         }
-        DecodedImage local_decoded;
-        const DecodedImage& image =
-            source.decoded
-                ? *source.decoded
-                : (local_decoded = decode_uploadable_image(texture_data, source.fallback));
+        std::optional<DecodedImage> local_decoded;
+        const DecodedImage* image = nullptr;
+        if (source.decoded) {
+            image = &*source.decoded;
+        } else {
+            local_decoded = decode_uploadable_image(texture_data, source.fallback);
+            image = &*local_decoded;
+        }
         SDL_GPUTextureCreateInfo texture_info{};
         texture_info.type = SDL_GPU_TEXTURETYPE_2D;
         texture_info.format = source.srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
                                           : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-        texture_info.width = static_cast<Uint32>(image.width);
-        texture_info.height = static_cast<Uint32>(image.height);
+        texture_info.width = static_cast<Uint32>(image->width);
+        texture_info.height = static_cast<Uint32>(image->height);
         texture_info.layer_count_or_depth = 1;
-        texture_info.num_levels = full_mip_chain(static_cast<std::uint32_t>(image.width),
-                                                 static_cast<std::uint32_t>(image.height));
+        texture_info.num_levels = full_mip_chain(static_cast<std::uint32_t>(image->width),
+                                                 static_cast<std::uint32_t>(image->height));
         texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
         OwnedSdlTexture texture{SDL_CreateGPUTexture(device, &texture_info), {device}};
         if (!texture)
             gpu_error("SDL_CreateGPUTexture");
         const SDL_GPUTextureRegion region{
             texture.get(), 0, 0, 0, 0, 0, texture_info.width, texture_info.height, 1};
-        stage_and_upload(image.rgba.data(), image.rgba.size(), region, texture_info.width,
-                         texture_info.height);
+        const std::size_t image_bytes = image->rgba.size();
+        const void* image_ptr = local_decoded ? nullptr : image->rgba.data();
+        stage_and_upload(image_ptr, std::move(local_decoded), image_bytes, region,
+                         texture_info.width, texture_info.height);
         if (texture_info.num_levels > 1) {
             mipmaps.push_back(
                 {texture.get(), texture_info.width, texture_info.height, texture_info.num_levels});
@@ -341,7 +440,7 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
         results.push_back(std::move(texture));
     }
 
-    flush_batch(false);
+    flush_batch();
     return results;
 }
 

@@ -280,7 +280,8 @@ template <typename Resource, typename Prepare>
 Iteration<std::vector<std::shared_ptr<Resource>>>
 prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderPlan*> plans,
                        TextureUploadCache<Resource>& cache, Prepare prepare,
-                       [[maybe_unused]] bool native = true) {
+                       [[maybe_unused]] bool native = true,
+                       [[maybe_unused]] bool inline_upload = false) {
 #if BBLITE_WORKERS
     std::vector<PreparedSceneTextureSource> sources;
     std::unordered_map<std::size_t, std::vector<std::size_t>> dedup_buckets;
@@ -316,53 +317,80 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
     };
     std::unordered_set<VisitedMaterialKey, VisitedMaterialKeyHash> visited_materials;
     static const TextureData empty_texture{};
-    for (const upstream::RenderPlan* plan : plans)
-        for (const upstream::RenderItem& item : plan->items) {
-            const auto* material = handle_find(engine.materials, item.material);
-            if (!material)
-                continue;
-            if (!visited_materials.emplace(VisitedMaterialKey{material, item.material_kind}).second)
-                continue;
-            const bool standard = item.material_kind == upstream::RenderMaterialKind::standard;
-            if (standard || item.material_kind == upstream::RenderMaterialKind::pbr)
-                for (const auto& slot : upstream::material_texture_slots)
-                    if (slot.slot != upstream::material_texture_no_slot) {
-                        const auto* data =
-                            material_slot_texture(*material, slot.source, standard);
-                        const TextureData& image_data = data ? *data : empty_texture;
-                        add(image_data, material_slot_srgb(data, slot.fallback, material, standard),
-                            material_slot_fallback(slot.fallback, material, standard));
+    const auto collect_material = [&](const MaterialRecord* material,
+                                      upstream::RenderMaterialKind kind) {
+        if (!material)
+            return;
+        if (!visited_materials.emplace(VisitedMaterialKey{material, kind}).second)
+            return;
+        const bool standard = kind == upstream::RenderMaterialKind::standard;
+        if (standard || kind == upstream::RenderMaterialKind::pbr)
+            for (const auto& slot : upstream::material_texture_slots)
+                if (slot.slot != upstream::material_texture_no_slot) {
+                    const auto* data = material_slot_texture(*material, slot.source, standard);
+                    const TextureData& image_data = data ? *data : empty_texture;
+                    add(image_data, material_slot_srgb(data, slot.fallback, material, standard),
+                        material_slot_fallback(slot.fallback, material, standard));
+                }
+        if (material->node_material) {
+            for (const auto& texture : material->shader_textures)
+                add(texture.data, texture.data.srgb, {255, 255, 255, 255});
+        } else if (material->shader_material) {
+            if (material->shader_view_slots) {
+                const std::size_t slot_count = material->shader_view_slots->samplers.size();
+                for (std::size_t slot = 0; slot < slot_count; ++slot) {
+                    const auto owner =
+                        shader_slot_owner(engine, *material, ShaderDeclarationList::samplers,
+                                          static_cast<std::uint32_t>(slot));
+                    if (owner.slot < owner.material.shader_textures.size() &&
+                        !shader_slot_binds_per_draw(owner.material, owner.slot)) {
+                        const auto& texture = owner.material.shader_textures[owner.slot];
+                        add(texture.data, texture.data.srgb, {255, 255, 255, 255});
                     }
-            if (material->node_material) {
-                for (const auto& texture : material->shader_textures)
-                    add(texture.data, texture.data.srgb, {255, 255, 255, 255});
-            } else if (material->shader_material) {
-                if (material->shader_view_slots) {
-                    const std::size_t slot_count = material->shader_view_slots->samplers.size();
-                    for (std::size_t slot = 0; slot < slot_count; ++slot) {
-                        const auto owner = shader_slot_owner(
-                            engine, *material, ShaderDeclarationList::samplers,
-                            static_cast<std::uint32_t>(slot));
-                        if (owner.slot < owner.material.shader_textures.size() &&
-                            !shader_slot_binds_per_draw(owner.material, owner.slot)) {
-                            const auto& texture = owner.material.shader_textures[owner.slot];
-                            add(texture.data, texture.data.srgb, {255, 255, 255, 255});
-                        }
-                    }
-                } else {
-                    for (std::size_t slot = 0; slot < material->shader_textures.size(); ++slot) {
-                        if (!shader_slot_binds_per_draw(*material, slot)) {
-                            const auto& texture = material->shader_textures[slot];
-                            add(texture.data, texture.data.srgb, {255, 255, 255, 255});
-                        }
+                }
+            } else {
+                for (std::size_t slot = 0; slot < material->shader_textures.size(); ++slot) {
+                    if (!shader_slot_binds_per_draw(*material, slot)) {
+                        const auto& texture = material->shader_textures[slot];
+                        add(texture.data, texture.data.srgb, {255, 255, 255, 255});
                     }
                 }
             }
-#if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
-            for (const auto& texture : material->plugin_textures)
-                add(texture.data, texture.data.srgb, {255, 255, 255, 255});
-#endif
         }
+#if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
+        for (const auto& texture : material->plugin_textures)
+            add(texture.data, texture.data.srgb, {255, 255, 255, 255});
+#endif
+    };
+    for (const upstream::RenderPlan* plan : plans)
+        for (const upstream::RenderItem& item : plan->items)
+            collect_material(handle_find(engine.materials, item.material), item.material_kind);
+    if (native) {
+        // Also batch textures referenced by render-task material overrides (`task.render_meshes`)
+        // so `retain_task_shader_textures` hits the shared upload cache instead of synchronous
+        // per-texture fallback submits.
+        for (const FrameTaskRecord& task : engine.frame_tasks) {
+            if (task.disposed || task.slot_retired || task.kind != FrameTaskKind::render ||
+                task.render_meshes.empty())
+                continue;
+            for (const RenderTaskMesh& entry : task.render_meshes) {
+                MaterialHandle material_handle = entry.material;
+                if (entry.follows_material) {
+                    if (const auto* mesh = handle_find(engine.meshes, entry.mesh))
+                        material_handle = mesh->material;
+                }
+                const auto* material = handle_find(engine.materials, material_handle);
+                if (!material)
+                    continue;
+                const upstream::RenderMaterialKind kind =
+                    material->shader_material     ? upstream::RenderMaterialKind::shader
+                    : material->node_material     ? upstream::RenderMaterialKind::node
+                    : material->standard_material ? upstream::RenderMaterialKind::standard
+                                                  : upstream::RenderMaterialKind::pbr;
+                collect_material(material, kind);
+            }
+        }
+    }
     if (!sources.empty()) {
         // Phase 1: parallel CPU image decode across NativeWorkers (never waiting inside a worker).
         // Deduplicate decode tasks by image content (`same_texture_image`, independent of `srgb`
@@ -468,19 +496,26 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
         for (const auto& [representative, target] : shared->decode_fanout) {
             shared->sources[target].decoded = shared->sources[representative].decoded;
         }
-        // Phase 2: single batched GPU upload on a native worker, then cache registration on caller.
-        auto upload_signal = std::make_shared<SetupSignal>();
-        auto upload_pending = start_native_work(
-            [shared, prepare = std::move(prepare)] {
-                return prepare(std::span<const PreparedSceneTextureSource>(shared->sources));
-            },
-            [upload_signal] { upload_signal->notify(); });
-        while (!upload_pending.ready()) {
-            if (FrameDriver::park_setup_on(*upload_signal))
-                continue;
-            co_yield false;
+        // Phase 2: single batched GPU upload, then cache registration on caller.
+        // When `inline_upload` is true and the caller is not on a worker, run on the
+        // calling thread so the backend can parallelize staging copies across `NativeWorkers`.
+        std::vector<Resource> uploaded;
+        if (inline_upload && !detail::on_native_worker) {
+            uploaded = prepare(std::span<const PreparedSceneTextureSource>(shared->sources));
+        } else {
+            auto upload_signal = std::make_shared<SetupSignal>();
+            auto upload_pending = start_native_work(
+                [shared, prepare = std::move(prepare)] {
+                    return prepare(std::span<const PreparedSceneTextureSource>(shared->sources));
+                },
+                [upload_signal] { upload_signal->notify(); });
+            while (!upload_pending.ready()) {
+                if (FrameDriver::park_setup_on(*upload_signal))
+                    continue;
+                co_yield false;
+            }
+            uploaded = upload_pending.get();
         }
-        std::vector<Resource> uploaded = upload_pending.get();
         if (uploaded.size() != shared->sources.size()) {
             throw std::runtime_error("Batched scene texture upload returned unexpected count.");
         }
@@ -553,14 +588,15 @@ struct PrepackedSceneMeshScope {
  * the one its plan was built from.
  */
 template <typename Mesh, typename Resource, typename Prepare, typename Upload>
-Iteration<bool> upload_scene_meshes(const Engine& engine,
-                                    const std::vector<std::shared_ptr<Scene>>& layers,
-                                    const upstream::RenderPlan& plan, std::vector<Mesh>& meshes,
-                                    std::vector<upstream::RenderPlan>& overlay_plans,
-                                    std::vector<std::vector<Mesh>>& overlay_meshes,
-                                    std::vector<std::uint64_t>& overlay_versions,
-                                    TextureUploadCache<Resource>& cache, Prepare prepare,
-                                    Upload upload, bool native = true) {
+Iteration<bool>
+upload_scene_meshes(const Engine& engine, const std::vector<std::shared_ptr<Scene>>& layers,
+                    const upstream::RenderPlan& plan, std::vector<Mesh>& meshes,
+                    std::vector<upstream::RenderPlan>& overlay_plans,
+                    std::vector<std::vector<Mesh>>& overlay_meshes,
+                    std::vector<std::uint64_t>& overlay_versions,
+                    TextureUploadCache<Resource>& cache, Prepare prepare, Upload upload,
+                    bool native = true, bool inline_texture_upload = false,
+                    std::vector<std::shared_ptr<Resource>>* retain_prepared = nullptr) {
     std::vector<upstream::RenderPlan> overlays;
     std::vector<std::uint64_t> versions;
     for (std::size_t layer = 1; layer < layers.size(); ++layer) {
@@ -579,7 +615,8 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
     for (const upstream::RenderPlan* checked : plans)
         upstream::require_shader_external_textures(engine, *checked);
 #endif
-    auto textures = prepare_scene_textures(engine, std::move(plans), cache, prepare, native);
+    auto textures = prepare_scene_textures(engine, std::move(plans), cache, prepare, native,
+                                           inline_texture_upload);
 #if BBLITE_WORKERS
     // Kick off scene texture decode/GPU upload asynchronously so pure-CPU vertex prepacking
     // overlaps with texture preparation instead of waiting serially. Both operate on disjoint
@@ -681,8 +718,9 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
                         break;
                     run_one(shared->tasks[index]);
                     // Non-blocking poll so texture Phase 1 -> Phase 2 GPU upload transitions
-                    // immediately without waiting for all vertex prepacking to finish.
-                    if (textures_pending) {
+                    // immediately without waiting for all vertex prepacking to finish (skipped
+                    // when `inline_texture_upload` runs Phase 2 with all workers after prepack).
+                    if (textures_pending && !inline_texture_upload) {
                         FrameDriver::SuspendSetupPark suspend_park;
                         textures_pending = textures.advance();
                     }
@@ -712,11 +750,11 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
         if (textures_pending)
             co_yield false;
     }
-    const auto prepared = textures.result();
+    auto prepared = textures.result();
 #else
     while (textures.advance())
         co_yield false;
-    const auto prepared = textures.result();
+    auto prepared = textures.result();
 #endif
     StartupWorkBudget budget;
     for (std::size_t layer = 0; layer <= overlays.size(); ++layer) {
@@ -743,6 +781,8 @@ Iteration<bool> upload_scene_meshes(const Engine& engine,
             overlay_versions.push_back(versions[layer - 1]);
         }
     }
+    if (retain_prepared)
+        *retain_prepared = std::move(prepared);
     co_return true;
 }
 

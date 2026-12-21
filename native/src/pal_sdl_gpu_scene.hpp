@@ -738,6 +738,8 @@ struct ShaderTaskPipeline {
                                  bool clockwise, SDL_GPUGraphicsPipeline* ordinary,
                                  SDL_GPUGraphicsPipeline* alpha_to_coverage,
                                  std::mutex* cache_mutex = nullptr) {
+        if (!vertex)
+            return nullptr;
         const bool coverage =
             alpha_to_coverage_enabled(cutout, gpu_sample_count_value(target.samples));
         const auto base_depth = base.target_info.has_depth_stencil_target
@@ -748,7 +750,8 @@ struct ShaderTaskPipeline {
         if (target.color == color.format && target.depth == base_depth &&
             target.samples == base.multisample_state.sample_count &&
             depth_compare == base.depth_stencil_state.compare_op) {
-            return coverage ? alpha_to_coverage : ordinary;
+            if (SDL_GPUGraphicsPipeline* fast = coverage ? alpha_to_coverage : ordinary)
+                return fast;
         }
         const auto key = std::make_tuple(target.color, target.depth, target.samples, coverage,
                                          depth_compare, clockwise);
@@ -1007,14 +1010,12 @@ struct GpuState : SdlGpuDevice {
     OwnedSdlShader depth_only_fragment_shader;
     std::vector<ShaderTaskPipeline> shader_task_pipelines;
     // Lazy shader-variant template (`ensure_shader_variant`): variants are
-    // loaded and compiled on first use rather than eagerly at startup.
+    // loaded on first use and pipelines are compiled lazily per target/winding.
     bool shader_materials_enabled = false;
-    bool shader_task_pipelines_enabled = false;
     SDL_GPUGraphicsPipelineCreateInfo shader_base_pipeline_info{};
     SDL_GPUColorTargetDescription shader_base_color_target{};
     std::vector<SDL_GPUVertexBufferDescription> shader_base_vertex_buffers;
     std::vector<SDL_GPUVertexAttribute> shader_base_attributes;
-    std::vector<bool> shader_shadow_variants_reachable;
     std::unique_ptr<std::atomic<std::uint8_t>[]> shader_variant_loaded;
     std::size_t shader_variant_count = 0;
     std::unique_ptr<std::mutex> shader_variant_mutex = std::make_unique<std::mutex>();
@@ -1638,22 +1639,42 @@ struct GpuState : SdlGpuDevice {
 #endif
 };
 
+/** Pre-loads `.slots` sidecars for `variants` (in parallel when `BBLITE_WORKERS` is enabled). */
+void preload_shader_variant_slots(GpuState& state, std::span<const std::uint32_t> variants);
+
 /** Ensures a shader-material variant's `.slots` reflection is loaded without creating GPU shaders. */
 void ensure_shader_variant_slots(GpuState& state, std::uint32_t variant);
 
-/** Ensures a shader-material variant's stages, reflection slots and pipelines are loaded. */
+/** Ensures a shader-material variant's stages, reflection slots and pipeline template are loaded. */
 void ensure_shader_variant(GpuState& state, std::uint32_t variant);
+
+/** Ensures one frame-target shader-material pipeline (`ordinary` or `a2c` at `clockwise`). */
+SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::uint32_t variant,
+                                                        bool clockwise, bool a2c);
+
+/** Ensures one depth-only shadow-caster shader-material pipeline at `clockwise`. */
+SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
+                                                               std::uint32_t variant,
+                                                               bool clockwise);
 
 /** A shader draw's pipeline on a task target, at its kind's front face. */
 inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint32_t variant,
                                                      upstream::RenderPipelineKind kind,
                                                      const ShaderTaskTarget& target) {
     ensure_shader_variant(state, variant);
+    if (!state.shader_materials_enabled || variant >= state.shader_task_pipelines.size())
+        return nullptr;
     const std::size_t slot = shader_pipeline_slot(variant, kind.clockwise_front_face);
+    SDL_GPUGraphicsPipeline* ordinary = nullptr;
+    SDL_GPUGraphicsPipeline* a2c = nullptr;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        ordinary = state.shader_pipelines.at(slot);
+        a2c = state.shader_a2c_pipelines.at(slot);
+    }
     return state.shader_task_pipelines.at(variant).get(
-        state.device, target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face,
-        state.shader_pipelines.at(slot), state.shader_a2c_pipelines.at(slot),
-        state.pipeline_cache_mutex.get());
+        state.device, target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face, ordinary,
+        a2c, state.pipeline_cache_mutex.get());
 }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \

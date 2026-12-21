@@ -352,7 +352,7 @@ void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
             },
             &state.pass_uniforms);
     };
-    ensure_shader_variant(state, variant);
+    ensure_shader_variant_slots(state, variant);
     bind(state.shader_vertex_slots[variant], state.shader_vertex_texture_slots[variant], false,
          "shader vertex");
     bind(state.shader_fragment_slots[variant], state.shader_fragment_texture_slots[variant], true,
