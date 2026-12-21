@@ -1,0 +1,538 @@
+Use D3D12 Root Signature 1.1 with DATA_STATIC_WHILE_SET_AT_EXECUTE on root
+CBVs and SRV descriptor tables, DATA_VOLATILE on UAV descriptor tables, and
+graphics stage deny flags (HULL/DOMAIN/GEOMETRY, plus PIXEL when the fragment
+stage uses no root resources), with fallback to Root Signature 1.0 when
+D3D12SerializeVersionedRootSignature or 1.1 support is unavailable.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index bb61968..4c6eda7 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -106,8 +106,9 @@
+ #define DXGIDEBUG_DLL "libdxvk_dxgidebug.so"
+ #endif
+ 
+-#define D3D12_CREATE_DEVICE_FUNC            "D3D12CreateDevice"
+-#define D3D12_SERIALIZE_ROOT_SIGNATURE_FUNC "D3D12SerializeRootSignature"
++#define D3D12_CREATE_DEVICE_FUNC                      "D3D12CreateDevice"
++#define D3D12_SERIALIZE_ROOT_SIGNATURE_FUNC           "D3D12SerializeRootSignature"
++#define D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE_FUNC "D3D12SerializeVersionedRootSignature"
+ #define CREATE_DXGI_FACTORY1_FUNC           "CreateDXGIFactory1"
+ #define DXGI_GET_DEBUG_INTERFACE_FUNC       "DXGIGetDebugInterface"
+ #define D3D12_GET_DEBUG_INTERFACE_FUNC      "D3D12GetDebugInterface"
+@@ -929,12 +930,14 @@ struct D3D12Renderer
+     SDL_SharedObject *d3d12_dll;
+     ID3D12Device *device;
+     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE pD3D12SerializeRootSignature;
++    PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE pD3D12SerializeVersionedRootSignature;
+     char *semantic;
+     SDL_iconv_t iconv;
+ 
+     ID3D12CommandQueue *commandQueue;
+ 
+     bool debug_mode;
++    bool rootSignature11Supported;
+     bool GPUUploadHeapSupported;
+     bool UnrestrictedBufferTextureCopyPitchSupported;
+     // FIXME: these might not be necessary since we're not using custom heaps
+@@ -2834,18 +2837,129 @@ static void D3D12_INTERNAL_ReturnGPUDescriptorHeapToPool(
+  *
+  * The root parameter indices are created dynamically and stored in the D3D12GraphicsRootSignature struct.
+  */
++static ID3D12RootSignature *D3D12_INTERNAL_SerializeAndCreateRootSignature(
++    D3D12Renderer *renderer,
++    const D3D12_ROOT_PARAMETER1 *rootParameters,
++    Uint32 parameterCount,
++    D3D12_ROOT_SIGNATURE_FLAGS flags)
++{
++    ID3DBlob *serializedRootSignature = NULL;
++    ID3DBlob *errorBlob = NULL;
++    ID3D12RootSignature *rootSignature = NULL;
++    HRESULT res;
++
++    if (renderer->rootSignature11Supported && renderer->pD3D12SerializeVersionedRootSignature != NULL) {
++        D3D12_VERSIONED_ROOT_SIGNATURE_DESC versionedDesc;
++        SDL_zero(versionedDesc);
++        versionedDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
++        versionedDesc.Desc_1_1.NumParameters = parameterCount;
++        versionedDesc.Desc_1_1.pParameters = rootParameters;
++        versionedDesc.Desc_1_1.NumStaticSamplers = 0;
++        versionedDesc.Desc_1_1.pStaticSamplers = NULL;
++        versionedDesc.Desc_1_1.Flags = flags;
++
++        res = renderer->pD3D12SerializeVersionedRootSignature(
++            &versionedDesc,
++            &serializedRootSignature,
++            &errorBlob);
++    } else {
++        D3D12_ROOT_PARAMETER rootParameters10[MAX_ROOT_SIGNATURE_PARAMETERS];
++        D3D12_DESCRIPTOR_RANGE descriptorRanges10[MAX_ROOT_SIGNATURE_PARAMETERS];
++        Uint32 rangeCount10 = 0;
++        SDL_zeroa(rootParameters10);
++        SDL_zeroa(descriptorRanges10);
++
++        SDL_assert(parameterCount <= MAX_ROOT_SIGNATURE_PARAMETERS);
++
++        for (Uint32 i = 0; i < parameterCount; i += 1) {
++            const D3D12_ROOT_PARAMETER1 *src = &rootParameters[i];
++            D3D12_ROOT_PARAMETER *dst = &rootParameters10[i];
++            dst->ParameterType = src->ParameterType;
++            dst->ShaderVisibility = src->ShaderVisibility;
++
++            if (src->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
++                Uint32 numRanges = src->DescriptorTable.NumDescriptorRanges;
++                SDL_assert(rangeCount10 + numRanges <= MAX_ROOT_SIGNATURE_PARAMETERS);
++                dst->DescriptorTable.NumDescriptorRanges = numRanges;
++                dst->DescriptorTable.pDescriptorRanges = &descriptorRanges10[rangeCount10];
++                for (Uint32 r = 0; r < numRanges; r += 1) {
++                    const D3D12_DESCRIPTOR_RANGE1 *srcRange = &src->DescriptorTable.pDescriptorRanges[r];
++                    D3D12_DESCRIPTOR_RANGE *dstRange = &descriptorRanges10[rangeCount10];
++                    dstRange->RangeType = srcRange->RangeType;
++                    dstRange->NumDescriptors = srcRange->NumDescriptors;
++                    dstRange->BaseShaderRegister = srcRange->BaseShaderRegister;
++                    dstRange->RegisterSpace = srcRange->RegisterSpace;
++                    dstRange->OffsetInDescriptorsFromTableStart = srcRange->OffsetInDescriptorsFromTableStart;
++                    rangeCount10 += 1;
++                }
++            } else if (src->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
++                dst->Constants = src->Constants;
++            } else {
++                dst->Descriptor.ShaderRegister = src->Descriptor.ShaderRegister;
++                dst->Descriptor.RegisterSpace = src->Descriptor.RegisterSpace;
++            }
++        }
++
++        D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc;
++        rootSignatureDesc.NumParameters = parameterCount;
++        rootSignatureDesc.pParameters = rootParameters10;
++        rootSignatureDesc.NumStaticSamplers = 0;
++        rootSignatureDesc.pStaticSamplers = NULL;
++        rootSignatureDesc.Flags = flags;
++
++        res = renderer->pD3D12SerializeRootSignature(
++            &rootSignatureDesc,
++            D3D_ROOT_SIGNATURE_VERSION_1,
++            &serializedRootSignature,
++            &errorBlob);
++    }
++
++    if (FAILED(res)) {
++        if (errorBlob) {
++            SET_ERROR("Failed to serialize RootSignature: %s", (const char *)ID3D10Blob_GetBufferPointer(errorBlob));
++            ID3D10Blob_Release(errorBlob);
++        }
++        if (serializedRootSignature) {
++            ID3D10Blob_Release(serializedRootSignature);
++        }
++        return NULL;
++    }
++
++    if (errorBlob) {
++        ID3D10Blob_Release(errorBlob);
++        errorBlob = NULL;
++    }
++
++    res = ID3D12Device_CreateRootSignature(
++        renderer->device,
++        0,
++        ID3D10Blob_GetBufferPointer(serializedRootSignature),
++        ID3D10Blob_GetBufferSize(serializedRootSignature),
++        D3D_GUID(D3D_IID_ID3D12RootSignature),
++        (void **)&rootSignature);
++
++    ID3D10Blob_Release(serializedRootSignature);
++
++    if (FAILED(res)) {
++        D3D12_INTERNAL_SetError(renderer, "Failed to create RootSignature", res);
++        return NULL;
++    }
++
++    return rootSignature;
++}
++
+ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+     D3D12Renderer *renderer,
+     D3D12Shader *vertexShader,
+     D3D12Shader *fragmentShader)
+ {
+     // FIXME: I think the max can be smaller...
+-    D3D12_ROOT_PARAMETER rootParameters[MAX_ROOT_SIGNATURE_PARAMETERS];
+-    D3D12_DESCRIPTOR_RANGE descriptorRanges[MAX_ROOT_SIGNATURE_PARAMETERS];
++    D3D12_ROOT_PARAMETER1 rootParameters[MAX_ROOT_SIGNATURE_PARAMETERS];
++    D3D12_DESCRIPTOR_RANGE1 descriptorRanges[MAX_ROOT_SIGNATURE_PARAMETERS];
+     Uint32 parameterCount = 0;
+     Uint32 rangeCount = 0;
+-    D3D12_DESCRIPTOR_RANGE descriptorRange;
+-    D3D12_ROOT_PARAMETER rootParameter;
++    D3D12_DESCRIPTOR_RANGE1 descriptorRange;
++    D3D12_ROOT_PARAMETER1 rootParameter;
+     D3D12GraphicsRootSignature *d3d12GraphicsRootSignature =
+         (D3D12GraphicsRootSignature *)SDL_calloc(1, sizeof(D3D12GraphicsRootSignature));
+     if (!d3d12GraphicsRootSignature) {
+@@ -2877,9 +2991,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+         descriptorRange.NumDescriptors = vertexShader->num_samplers;
+         descriptorRange.BaseShaderRegister = 0;
+         descriptorRange.RegisterSpace = 0;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -2893,9 +3009,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+         descriptorRange.NumDescriptors = vertexShader->num_samplers;
+         descriptorRange.BaseShaderRegister = 0;
+         descriptorRange.RegisterSpace = 0;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -2912,9 +3030,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+         descriptorRange.NumDescriptors = vertexShader->numStorageTextures;
+         descriptorRange.BaseShaderRegister = vertexShader->num_samplers;
+         descriptorRange.RegisterSpace = 0;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -2932,9 +3052,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+         descriptorRange.NumDescriptors = vertexShader->numStorageBuffers;
+         descriptorRange.BaseShaderRegister = vertexShader->num_samplers + vertexShader->numStorageTextures;
+         descriptorRange.RegisterSpace = 0;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -2947,9 +3069,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+ 
+     // Vertex Uniforms
+     for (Uint32 i = 0; i < vertexShader->numUniformBuffers; i += 1) {
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+         rootParameter.Descriptor.ShaderRegister = i;
+         rootParameter.Descriptor.RegisterSpace = 1;
++        rootParameter.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         rootParameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+         rootParameters[parameterCount] = rootParameter;
+         d3d12GraphicsRootSignature->vertexUniformBufferRootIndex[i] = parameterCount;
+@@ -2962,9 +3086,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+         descriptorRange.NumDescriptors = fragmentShader->num_samplers;
+         descriptorRange.BaseShaderRegister = 0;
+         descriptorRange.RegisterSpace = 2;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -2978,9 +3104,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+         descriptorRange.NumDescriptors = fragmentShader->num_samplers;
+         descriptorRange.BaseShaderRegister = 0;
+         descriptorRange.RegisterSpace = 2;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -2997,9 +3125,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+         descriptorRange.NumDescriptors = fragmentShader->numStorageTextures;
+         descriptorRange.BaseShaderRegister = fragmentShader->num_samplers;
+         descriptorRange.RegisterSpace = 2;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -3016,9 +3146,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+         descriptorRange.NumDescriptors = fragmentShader->numStorageBuffers;
+         descriptorRange.BaseShaderRegister = fragmentShader->num_samplers + fragmentShader->numStorageTextures;
+         descriptorRange.RegisterSpace = 2;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -3031,9 +3163,11 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+ 
+     // Fragment Uniforms
+     for (Uint32 i = 0; i < fragmentShader->numUniformBuffers; i += 1) {
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+         rootParameter.Descriptor.ShaderRegister = i;
+         rootParameter.Descriptor.RegisterSpace = 3;
++        rootParameter.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         rootParameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+         rootParameters[parameterCount] = rootParameter;
+         d3d12GraphicsRootSignature->fragmentUniformBufferRootIndex[i] = parameterCount;
+@@ -3044,44 +3178,24 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+     SDL_assert(parameterCount <= MAX_ROOT_SIGNATURE_PARAMETERS);
+     SDL_assert(rangeCount <= MAX_ROOT_SIGNATURE_PARAMETERS);
+ 
+-    // Create the root signature description
+-    D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc;
+-    rootSignatureDesc.NumParameters = parameterCount;
+-    rootSignatureDesc.pParameters = rootParameters;
+-    rootSignatureDesc.NumStaticSamplers = 0;
+-    rootSignatureDesc.pStaticSamplers = NULL;
+-    rootSignatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+-
+-    // Serialize the root signature
+-    ID3DBlob *serializedRootSignature;
+-    ID3DBlob *errorBlob;
+-    HRESULT res = renderer->pD3D12SerializeRootSignature(&rootSignatureDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serializedRootSignature, &errorBlob);
+-
+-    if (FAILED(res)) {
+-        if (errorBlob) {
+-            SET_ERROR("Failed to serialize RootSignature: %s", (const char *)ID3D10Blob_GetBufferPointer(errorBlob));
+-            ID3D10Blob_Release(errorBlob);
+-        }
+-        D3D12_INTERNAL_DestroyGraphicsRootSignature(d3d12GraphicsRootSignature);
+-        return NULL;
++    D3D12_ROOT_SIGNATURE_FLAGS rootFlags =
++        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
++        D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
++        D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
++        D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
++    if (fragmentShader->num_samplers == 0 &&
++        fragmentShader->numStorageTextures == 0 &&
++        fragmentShader->numStorageBuffers == 0 &&
++        fragmentShader->numUniformBuffers == 0) {
++        rootFlags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
+     }
+ 
+-    // Create the root signature
+-    ID3D12RootSignature *rootSignature;
+-
+-    res = ID3D12Device_CreateRootSignature(
+-        renderer->device,
+-        0,
+-        ID3D10Blob_GetBufferPointer(serializedRootSignature),
+-        ID3D10Blob_GetBufferSize(serializedRootSignature),
+-        D3D_GUID(D3D_IID_ID3D12RootSignature),
+-        (void **)&rootSignature);
+-
+-    if (FAILED(res)) {
+-        if (errorBlob) {
+-            SET_ERROR("Failed to create RootSignature: %s", (const char *)ID3D10Blob_GetBufferPointer(errorBlob));
+-            ID3D10Blob_Release(errorBlob);
+-        }
++    ID3D12RootSignature *rootSignature = D3D12_INTERNAL_SerializeAndCreateRootSignature(
++        renderer,
++        rootParameters,
++        parameterCount,
++        rootFlags);
++    if (!rootSignature) {
+         D3D12_INTERNAL_DestroyGraphicsRootSignature(d3d12GraphicsRootSignature);
+         return NULL;
+     }
+@@ -3198,12 +3312,12 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
+     const SDL_GPUComputePipelineCreateInfo *createInfo)
+ {
+     // FIXME: I think the max can be smaller...
+-    D3D12_ROOT_PARAMETER rootParameters[MAX_ROOT_SIGNATURE_PARAMETERS];
+-    D3D12_DESCRIPTOR_RANGE descriptorRanges[MAX_ROOT_SIGNATURE_PARAMETERS];
++    D3D12_ROOT_PARAMETER1 rootParameters[MAX_ROOT_SIGNATURE_PARAMETERS];
++    D3D12_DESCRIPTOR_RANGE1 descriptorRanges[MAX_ROOT_SIGNATURE_PARAMETERS];
+     Uint32 parameterCount = 0;
+     Uint32 rangeCount = 0;
+-    D3D12_DESCRIPTOR_RANGE descriptorRange;
+-    D3D12_ROOT_PARAMETER rootParameter;
++    D3D12_DESCRIPTOR_RANGE1 descriptorRange;
++    D3D12_ROOT_PARAMETER1 rootParameter;
+     D3D12ComputeRootSignature *d3d12ComputeRootSignature =
+         (D3D12ComputeRootSignature *)SDL_calloc(1, sizeof(D3D12ComputeRootSignature));
+     if (!d3d12ComputeRootSignature) {
+@@ -3230,9 +3344,11 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
+         descriptorRange.NumDescriptors = createInfo->num_samplers;
+         descriptorRange.BaseShaderRegister = 0;
+         descriptorRange.RegisterSpace = 0;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -3246,9 +3362,11 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
+         descriptorRange.NumDescriptors = createInfo->num_samplers;
+         descriptorRange.BaseShaderRegister = 0;
+         descriptorRange.RegisterSpace = 0;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -3264,9 +3382,11 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
+         descriptorRange.NumDescriptors = createInfo->num_readonly_storage_textures;
+         descriptorRange.BaseShaderRegister = createInfo->num_samplers;
+         descriptorRange.RegisterSpace = 0;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -3282,9 +3402,11 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
+         descriptorRange.NumDescriptors = createInfo->num_readonly_storage_buffers;
+         descriptorRange.BaseShaderRegister = createInfo->num_samplers + createInfo->num_readonly_storage_textures;
+         descriptorRange.RegisterSpace = 0;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -3300,9 +3422,11 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
+         descriptorRange.NumDescriptors = createInfo->num_readwrite_storage_textures;
+         descriptorRange.BaseShaderRegister = 0;
+         descriptorRange.RegisterSpace = 1;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -3318,9 +3442,11 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
+         descriptorRange.NumDescriptors = createInfo->num_readwrite_storage_buffers;
+         descriptorRange.BaseShaderRegister = createInfo->num_readwrite_storage_textures;
+         descriptorRange.RegisterSpace = 1;
++        descriptorRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+         descriptorRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+         descriptorRanges[rangeCount] = descriptorRange;
+ 
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rootParameter.DescriptorTable.NumDescriptorRanges = 1;
+         rootParameter.DescriptorTable.pDescriptorRanges = &descriptorRanges[rangeCount];
+@@ -3332,54 +3458,26 @@ static D3D12ComputeRootSignature *D3D12_INTERNAL_CreateComputeRootSignature(
+     }
+ 
+     for (Uint32 i = 0; i < createInfo->num_uniform_buffers; i += 1) {
++        SDL_zero(rootParameter);
+         rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+         rootParameter.Descriptor.ShaderRegister = i;
+         rootParameter.Descriptor.RegisterSpace = 2;
++        rootParameter.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+         rootParameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL; // ALL is used for compute
+         rootParameters[parameterCount] = rootParameter;
+         d3d12ComputeRootSignature->uniformBufferRootIndex[i] = parameterCount;
+         parameterCount += 1;
+     }
+ 
+-    D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc;
+-    rootSignatureDesc.NumParameters = parameterCount;
+-    rootSignatureDesc.pParameters = rootParameters;
+-    rootSignatureDesc.NumStaticSamplers = 0;
+-    rootSignatureDesc.pStaticSamplers = NULL;
+-    rootSignatureDesc.Flags = (D3D12_ROOT_SIGNATURE_FLAGS)0;
+-
+-    ID3DBlob *serializedRootSignature;
+-    ID3DBlob *errorBlob;
+-    HRESULT res = renderer->pD3D12SerializeRootSignature(
+-        &rootSignatureDesc,
+-        D3D_ROOT_SIGNATURE_VERSION_1,
+-        &serializedRootSignature,
+-        &errorBlob);
+-
+-    if (FAILED(res)) {
+-        if (errorBlob) {
+-            SET_ERROR("Failed to serialize RootSignature: %s", (const char *)ID3D10Blob_GetBufferPointer(errorBlob));
+-            ID3D10Blob_Release(errorBlob);
+-        }
+-        D3D12_INTERNAL_DestroyComputeRootSignature(d3d12ComputeRootSignature);
+-        return NULL;
+-    }
+-
+-    ID3D12RootSignature *rootSignature;
+-
+-    res = ID3D12Device_CreateRootSignature(
+-        renderer->device,
+-        0,
+-        ID3D10Blob_GetBufferPointer(serializedRootSignature),
+-        ID3D10Blob_GetBufferSize(serializedRootSignature),
+-        D3D_GUID(D3D_IID_ID3D12RootSignature),
+-        (void **)&rootSignature);
++    SDL_assert(parameterCount <= MAX_ROOT_SIGNATURE_PARAMETERS);
++    SDL_assert(rangeCount <= MAX_ROOT_SIGNATURE_PARAMETERS);
+ 
+-    if (FAILED(res)) {
+-        if (errorBlob) {
+-            SET_ERROR("Failed to create RootSignature: %s", (const char *)ID3D10Blob_GetBufferPointer(errorBlob));
+-            ID3D10Blob_Release(errorBlob);
+-        }
++    ID3D12RootSignature *rootSignature = D3D12_INTERNAL_SerializeAndCreateRootSignature(
++        renderer,
++        rootParameters,
++        parameterCount,
++        (D3D12_ROOT_SIGNATURE_FLAGS)0);
++    if (!rootSignature) {
+         D3D12_INTERNAL_DestroyComputeRootSignature(d3d12ComputeRootSignature);
+         return NULL;
+     }
+@@ -10354,6 +10452,10 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+         SET_STRING_ERROR_AND_RETURN("Could not load function: " D3D12_SERIALIZE_ROOT_SIGNATURE_FUNC, NULL);
+     }
+ 
++    renderer->pD3D12SerializeVersionedRootSignature = (PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE)SDL_LoadFunction(
++        renderer->d3d12_dll,
++        D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE_FUNC);
++
+ #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+     // A device factory allows a D3D12 redistributable provided by the client to be loaded.
+     ID3D12DeviceFactory *factory = NULL;
+@@ -10498,6 +10600,21 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+     renderer->UMA = (bool)architecture.UMA;
+     renderer->UMACacheCoherent = (bool)architecture.CacheCoherentUMA;
+ 
++    // Check Root Signature 1.1 support
++    renderer->rootSignature11Supported = false;
++    if (renderer->pD3D12SerializeVersionedRootSignature != NULL) {
++        D3D12_FEATURE_DATA_ROOT_SIGNATURE rootSigFeature;
++        rootSigFeature.HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
++        res = ID3D12Device_CheckFeatureSupport(
++            renderer->device,
++            D3D12_FEATURE_ROOT_SIGNATURE,
++            &rootSigFeature,
++            sizeof(rootSigFeature));
++        if (SUCCEEDED(res) && rootSigFeature.HighestVersion >= D3D_ROOT_SIGNATURE_VERSION_1_1) {
++            renderer->rootSignature11Supported = true;
++        }
++    }
++
+ #if (defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+     renderer->GPUUploadHeapSupported = false;
+ #else

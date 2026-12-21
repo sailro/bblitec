@@ -342,6 +342,27 @@
       "variants": ["vcpkg", "trimmed"]
     },
     {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-barrier-hygiene.patch",
+      "purpose": "D3D12 UAV barriers only on same-state UNORDERED_ACCESS syncs, skip redundant compute read-to-read transitions, and batch compute and copy pass ResourceBarrier calls",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-discard-resource.patch",
+      "purpose": "D3D12 DiscardResource hints for LOADOP_DONT_CARE, STOREOP_DONT_CARE, and post-resolve transient MSAA STOREOP_RESOLVE targets in legal RENDER_TARGET and DEPTH_WRITE states",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-root-signature-1-1.patch",
+      "purpose": "D3D12 Root Signature 1.1 with DATA_STATIC_WHILE_SET_AT_EXECUTE on root CBVs and SRV tables, DATA_VOLATILE on UAV tables, graphics stage deny flags, and Root Signature 1.0 fallback",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
       "library": "sdl3-image",
       "file": "native/vcpkg-overlay-ports/sdl3-image/dependencies.diff",
       "purpose": "vcpkg's dependency discovery for SDL_image codecs",

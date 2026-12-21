@@ -1,0 +1,256 @@
+Emit D3D12 DiscardResource hints in D3D12_BeginRenderPass and
+D3D12_EndRenderPass for LOADOP_DONT_CARE, STOREOP_DONT_CARE, and post-resolve
+transient MSAA STOREOP_RESOLVE targets while in legal RENDER_TARGET or
+DEPTH_WRITE states, skipping swapchain backbuffers, 3D textures, and partial
+depth-stencil plane discards.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 058e7ac..bb61968 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -1060,6 +1060,9 @@ struct D3D12CommandBuffer
+     D3D12TextureSubresource *colorTargetSubresources[MAX_COLOR_TARGET_BINDINGS];
+     D3D12TextureSubresource *colorResolveSubresources[MAX_COLOR_TARGET_BINDINGS];
+     D3D12TextureSubresource *depthStencilTextureSubresource;
++    bool colorTargetDiscardOnEnd[MAX_COLOR_TARGET_BINDINGS];
++    bool colorTargetDiscardAfterResolve[MAX_COLOR_TARGET_BINDINGS];
++    bool depthStencilDiscardOnEnd;
+     D3D12GraphicsPipeline *currentGraphicsPipeline;
+     D3D12ComputePipeline *currentComputePipeline;
+ 
+@@ -4925,6 +4928,63 @@ static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
+     return buffer;
+ }
+ 
++static bool D3D12_INTERNAL_CanDiscardTextureContainer(
++    const D3D12TextureContainer *container)
++{
++    /* Never discard swapchain backbuffers (!canBeCycled) or 3D textures
++     * (whose depth slices share a single D3D12 subresource). */
++    return container->canBeCycled &&
++           container->header.info.type != SDL_GPU_TEXTURETYPE_3D;
++}
++
++static void D3D12_INTERNAL_DiscardTextureSubresource(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12TextureSubresource *subresource)
++{
++    const SDL_GPUTextureCreateInfo *info = &subresource->parent->container->header.info;
++    D3D12_DISCARD_REGION region;
++
++    if (IsStencilFormat(info->format)) {
++        if (info->num_levels == 1 && info->layer_count_or_depth == 1) {
++            ID3D12GraphicsCommandList_DiscardResource(
++                commandBuffer->graphicsCommandList,
++                subresource->parent->resource,
++                NULL);
++            return;
++        }
++
++        region.NumRects = 0;
++        region.pRects = NULL;
++        region.FirstSubresource = subresource->index;
++        region.NumSubresources = 1;
++        ID3D12GraphicsCommandList_DiscardResource(
++            commandBuffer->graphicsCommandList,
++            subresource->parent->resource,
++            &region);
++
++        region.FirstSubresource = D3D12_INTERNAL_CalcSubresourceWithPlane(
++            subresource->level,
++            subresource->layer,
++            1,
++            info->num_levels,
++            info->layer_count_or_depth);
++        ID3D12GraphicsCommandList_DiscardResource(
++            commandBuffer->graphicsCommandList,
++            subresource->parent->resource,
++            &region);
++        return;
++    }
++
++    region.NumRects = 0;
++    region.pRects = NULL;
++    region.FirstSubresource = subresource->index;
++    region.NumSubresources = 1;
++    ID3D12GraphicsCommandList_DiscardResource(
++        commandBuffer->graphicsCommandList,
++        subresource->parent->resource,
++        &region);
++}
++
+ static void D3D12_BeginRenderPass(
+     SDL_GPUCommandBuffer *commandBuffer,
+     const SDL_GPUColorTargetInfo *colorTargetInfos,
+@@ -4973,6 +5033,10 @@ static void D3D12_BeginRenderPass(
+     D3D12BarrierBatch barrierBatch;
+     barrierBatch.count = 0;
+ 
++    SDL_zeroa(d3d12CommandBuffer->colorTargetDiscardOnEnd);
++    SDL_zeroa(d3d12CommandBuffer->colorTargetDiscardAfterResolve);
++    d3d12CommandBuffer->depthStencilDiscardOnEnd = false;
++
+     for (Uint32 i = 0; i < numColorTargets; i += 1) {
+         D3D12TextureContainer *container = (D3D12TextureContainer *)colorTargetInfos[i].texture;
+         D3D12TextureSubresource *subresource = D3D12_INTERNAL_AcquireWritableTextureSubresource(
+@@ -4992,6 +5056,16 @@ static void D3D12_BeginRenderPass(
+         rtvs[i] = subresource->rtvHandles[rtvIndex].cpuHandle;
+         d3d12CommandBuffer->colorTargetSubresources[i] = subresource;
+ 
++        if (D3D12_INTERNAL_CanDiscardTextureContainer(container)) {
++            if (colorTargetInfos[i].store_op == SDL_GPU_STOREOP_DONT_CARE) {
++                d3d12CommandBuffer->colorTargetDiscardOnEnd[i] = true;
++            } else if (
++                colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE &&
++                D3D12_INTERNAL_DefaultTextureResourceState(container->header.info.usage) == D3D12_RESOURCE_STATE_RENDER_TARGET) {
++                d3d12CommandBuffer->colorTargetDiscardAfterResolve[i] = true;
++            }
++        }
++
+         D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, subresource->parent);
+ 
+         if (colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE || colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
+@@ -5032,6 +5106,16 @@ static void D3D12_BeginRenderPass(
+ 
+         dsv = subresource->dsvHandle.cpuHandle;
+         d3d12CommandBuffer->depthStencilTextureSubresource = subresource;
++        if (D3D12_INTERNAL_CanDiscardTextureContainer(container)) {
++            if (IsStencilFormat(container->header.info.format)) {
++                d3d12CommandBuffer->depthStencilDiscardOnEnd =
++                    (depthStencilTargetInfo->store_op == SDL_GPU_STOREOP_DONT_CARE) &&
++                    (depthStencilTargetInfo->stencil_store_op == SDL_GPU_STOREOP_DONT_CARE);
++            } else {
++                d3d12CommandBuffer->depthStencilDiscardOnEnd =
++                    (depthStencilTargetInfo->store_op == SDL_GPU_STOREOP_DONT_CARE);
++            }
++        }
+         D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, subresource->parent);
+     }
+ 
+@@ -5051,28 +5135,49 @@ static void D3D12_BeginRenderPass(
+                 clearColor,
+                 0,
+                 NULL);
++        } else if (
++            colorTargetInfos[i].load_op == SDL_GPU_LOADOP_DONT_CARE &&
++            D3D12_INTERNAL_CanDiscardTextureContainer((const D3D12TextureContainer *)colorTargetInfos[i].texture)) {
++            D3D12_INTERNAL_DiscardTextureSubresource(
++                d3d12CommandBuffer,
++                d3d12CommandBuffer->colorTargetSubresources[i]);
+         }
+     }
+ 
+-    if (depthStencilTargetInfo != NULL &&
+-        (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR ||
+-         depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR)) {
+-        D3D12_CLEAR_FLAGS clearFlags = (D3D12_CLEAR_FLAGS)0;
+-        if (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR) {
+-            clearFlags |= D3D12_CLEAR_FLAG_DEPTH;
+-        }
+-        if (depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR) {
+-            clearFlags |= D3D12_CLEAR_FLAG_STENCIL;
+-        }
++    if (depthStencilTargetInfo != NULL) {
++        if (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR ||
++            depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR) {
++            D3D12_CLEAR_FLAGS clearFlags = (D3D12_CLEAR_FLAGS)0;
++            if (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_CLEAR) {
++                clearFlags |= D3D12_CLEAR_FLAG_DEPTH;
++            }
++            if (depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_CLEAR) {
++                clearFlags |= D3D12_CLEAR_FLAG_STENCIL;
++            }
+ 
+-        ID3D12GraphicsCommandList_ClearDepthStencilView(
+-            d3d12CommandBuffer->graphicsCommandList,
+-            dsv,
+-            clearFlags,
+-            depthStencilTargetInfo->clear_depth,
+-            depthStencilTargetInfo->clear_stencil,
+-            0,
+-            NULL);
++            ID3D12GraphicsCommandList_ClearDepthStencilView(
++                d3d12CommandBuffer->graphicsCommandList,
++                dsv,
++                clearFlags,
++                depthStencilTargetInfo->clear_depth,
++                depthStencilTargetInfo->clear_stencil,
++                0,
++                NULL);
++        } else {
++            const D3D12TextureContainer *dsContainer =
++                (const D3D12TextureContainer *)depthStencilTargetInfo->texture;
++            if (D3D12_INTERNAL_CanDiscardTextureContainer(dsContainer)) {
++                bool discardDepthStencil = IsStencilFormat(dsContainer->header.info.format)
++                    ? (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_DONT_CARE &&
++                       depthStencilTargetInfo->stencil_load_op == SDL_GPU_LOADOP_DONT_CARE)
++                    : (depthStencilTargetInfo->load_op == SDL_GPU_LOADOP_DONT_CARE);
++                if (discardDepthStencil) {
++                    D3D12_INTERNAL_DiscardTextureSubresource(
++                        d3d12CommandBuffer,
++                        d3d12CommandBuffer->depthStencilTextureSubresource);
++                }
++            }
++        }
+     }
+ 
+     ID3D12GraphicsCommandList_OMSetRenderTargets(
+@@ -6291,6 +6396,22 @@ static void D3D12_EndRenderPass(
+ 
+     barrierBatch.count = 0;
+ 
++    // Discard DONT_CARE targets while still in RENDER_TARGET / DEPTH_WRITE state
++    for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
++        if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL &&
++            d3d12CommandBuffer->colorTargetDiscardOnEnd[i]) {
++            D3D12_INTERNAL_DiscardTextureSubresource(
++                d3d12CommandBuffer,
++                d3d12CommandBuffer->colorTargetSubresources[i]);
++        }
++    }
++    if (d3d12CommandBuffer->depthStencilTextureSubresource != NULL &&
++        d3d12CommandBuffer->depthStencilDiscardOnEnd) {
++        D3D12_INTERNAL_DiscardTextureSubresource(
++            d3d12CommandBuffer,
++            d3d12CommandBuffer->depthStencilTextureSubresource);
++    }
++
+     // Pre-resolve transitions (batched)
+     for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
+         if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL &&
+@@ -6356,6 +6477,16 @@ static void D3D12_EndRenderPass(
+ 
+     D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
+ 
++    // Discard transient MSAA targets whose post-resolve default state is RENDER_TARGET
++    for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
++        if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL &&
++            d3d12CommandBuffer->colorTargetDiscardAfterResolve[i]) {
++            D3D12_INTERNAL_DiscardTextureSubresource(
++                d3d12CommandBuffer,
++                d3d12CommandBuffer->colorTargetSubresources[i]);
++        }
++    }
++
+     d3d12CommandBuffer->currentGraphicsPipeline = NULL;
+ 
+     ID3D12GraphicsCommandList_OMSetRenderTargets(
+@@ -6369,6 +6500,9 @@ static void D3D12_EndRenderPass(
+     SDL_zeroa(d3d12CommandBuffer->colorTargetSubresources);
+     SDL_zeroa(d3d12CommandBuffer->colorResolveSubresources);
+     d3d12CommandBuffer->depthStencilTextureSubresource = NULL;
++    SDL_zeroa(d3d12CommandBuffer->colorTargetDiscardOnEnd);
++    SDL_zeroa(d3d12CommandBuffer->colorTargetDiscardAfterResolve);
++    d3d12CommandBuffer->depthStencilDiscardOnEnd = false;
+ 
+     SDL_zeroa(d3d12CommandBuffer->vertexBuffers);
+     SDL_zeroa(d3d12CommandBuffer->vertexBufferOffsets);
+@@ -8613,6 +8747,9 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
+     SDL_zeroa(commandBuffer->colorTargetSubresources);
+     SDL_zeroa(commandBuffer->colorResolveSubresources);
+     commandBuffer->depthStencilTextureSubresource = NULL;
++    SDL_zeroa(commandBuffer->colorTargetDiscardOnEnd);
++    SDL_zeroa(commandBuffer->colorTargetDiscardAfterResolve);
++    commandBuffer->depthStencilDiscardOnEnd = false;
+ 
+     SDL_zeroa(commandBuffer->vertexBuffers);
+     SDL_zeroa(commandBuffer->vertexBufferOffsets);

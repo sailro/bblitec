@@ -1,0 +1,692 @@
+Improve D3D12 barrier hygiene: emit UAV barriers only on same-state
+UNORDERED_ACCESS -> UNORDERED_ACCESS syncs, skip redundant read-to-read
+transitions when a compute read-only resource's default state already includes
+NON_PIXEL_SHADER_RESOURCE, and batch ResourceBarrier calls across compute
+passes, texture-to-texture copies, and buffer-to-buffer copies.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 1589bc8..058e7ac 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -1900,7 +1900,9 @@ static void D3D12_INTERNAL_ResourceBarrier(
+         numBarriers += 1;
+     }
+ 
+-    if (needsUavBarrier) {
++    if (needsUavBarrier &&
++        sourceState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        destinationState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+         barrierDesc[numBarriers].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+         barrierDesc[numBarriers].Flags = (D3D12_RESOURCE_BARRIER_FLAGS)0;
+         barrierDesc[numBarriers].UAV.pResource = resource;
+@@ -1923,8 +1925,10 @@ static void D3D12_INTERNAL_TextureSubresourceBarrier(
+     D3D12TextureSubresource *textureSubresource)
+ {
+     bool needsUAVBarrier =
+-        (textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE) ||
+-        (textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);
++        sourceState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        destinationState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        ((textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE) ||
++         (textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE));
+ 
+     D3D12_INTERNAL_ResourceBarrier(
+         commandBuffer,
+@@ -1952,7 +1956,7 @@ static void D3D12_INTERNAL_TextureSubresourceBarrier(
+             destinationState,
+             textureSubresource->parent->resource,
+             planeSubresourceIndex,
+-            needsUAVBarrier);
++            false);
+     }
+ }
+ 
+@@ -1993,19 +1997,6 @@ static void D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
+         textureSubresource);
+ }
+ 
+-static void D3D12_INTERNAL_TextureTransitionFromDefaultUsage(
+-    D3D12CommandBuffer *commandBuffer,
+-    D3D12_RESOURCE_STATES destinationUsageMode,
+-    D3D12Texture *texture)
+-{
+-    for (Uint32 i = 0; i < texture->subresourceCount; i += 1) {
+-        D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
+-            commandBuffer,
+-            destinationUsageMode,
+-            &texture->subresources[i]);
+-    }
+-}
+-
+ static void D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+     D3D12CommandBuffer *commandBuffer,
+     D3D12_RESOURCE_STATES sourceUsageMode,
+@@ -2018,19 +2009,6 @@ static void D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+         textureSubresource);
+ }
+ 
+-static void D3D12_INTERNAL_TextureTransitionToDefaultUsage(
+-    D3D12CommandBuffer *commandBuffer,
+-    D3D12_RESOURCE_STATES sourceUsageMode,
+-    D3D12Texture *texture)
+-{
+-    for (Uint32 i = 0; i < texture->subresourceCount; i += 1) {
+-        D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+-            commandBuffer,
+-            sourceUsageMode,
+-            &texture->subresources[i]);
+-    }
+-}
+-
+ typedef struct D3D12BarrierBatch
+ {
+     D3D12_RESOURCE_BARRIER barriers[D3D12_RENDER_PASS_BARRIER_BATCH_CAPACITY];
+@@ -2080,7 +2058,20 @@ static void D3D12_INTERNAL_QueueResourceBarrier(
+         batch->count += 1;
+     }
+ 
+-    if (needsUavBarrier) {
++    if (needsUavBarrier &&
++        sourceState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        destinationState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
++        for (Uint32 i = 0; i < batch->count; i += 1) {
++            if (batch->barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV &&
++                batch->barriers[i].UAV.pResource == resource) {
++                return;
++            }
++            if (batch->barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
++                batch->barriers[i].Transition.pResource == resource) {
++                D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, batch);
++                break;
++            }
++        }
+         if (batch->count >= D3D12_RENDER_PASS_BARRIER_BATCH_CAPACITY) {
+             D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, batch);
+         }
+@@ -2099,8 +2090,10 @@ static void D3D12_INTERNAL_QueueTextureSubresourceBarrier(
+     D3D12TextureSubresource *textureSubresource)
+ {
+     bool needsUAVBarrier =
+-        (textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE) ||
+-        (textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);
++        sourceState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        destinationState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        ((textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE) ||
++         (textureSubresource->parent->container->header.info.usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE));
+ 
+     D3D12_INTERNAL_QueueResourceBarrier(
+         commandBuffer,
+@@ -2126,7 +2119,7 @@ static void D3D12_INTERNAL_QueueTextureSubresourceBarrier(
+             destinationState,
+             textureSubresource->parent->resource,
+             planeSubresourceIndex,
+-            needsUAVBarrier);
++            false);
+     }
+ }
+ 
+@@ -2144,6 +2137,21 @@ static void D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
+         textureSubresource);
+ }
+ 
++static void D3D12_INTERNAL_QueueTextureTransitionFromDefaultUsage(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES destinationUsageMode,
++    D3D12Texture *texture)
++{
++    for (Uint32 i = 0; i < texture->subresourceCount; i += 1) {
++        D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
++            commandBuffer,
++            batch,
++            destinationUsageMode,
++            &texture->subresources[i]);
++    }
++}
++
+ static void D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+     D3D12CommandBuffer *commandBuffer,
+     D3D12BarrierBatch *batch,
+@@ -2158,6 +2166,27 @@ static void D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+         textureSubresource);
+ }
+ 
++static void D3D12_INTERNAL_QueueTextureTransitionToDefaultUsage(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES sourceUsageMode,
++    D3D12Texture *texture)
++{
++    for (Uint32 i = 0; i < texture->subresourceCount; i += 1) {
++        D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
++            commandBuffer,
++            batch,
++            sourceUsageMode,
++            &texture->subresources[i]);
++    }
++}
++
++static bool D3D12_INTERNAL_StateIncludesNonPixelShaderResource(
++    D3D12_RESOURCE_STATES state)
++{
++    return (state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0;
++}
++
+ static D3D12_RESOURCE_STATES D3D12_INTERNAL_DefaultBufferResourceState(
+     D3D12Buffer *buffer)
+ {
+@@ -2198,13 +2227,19 @@ static void D3D12_INTERNAL_BufferBarrier(
+     D3D12_RESOURCE_STATES destinationState,
+     D3D12Buffer *buffer)
+ {
++    D3D12_RESOURCE_STATES effectiveSourceState = buffer->transitioned ? sourceState : D3D12_RESOURCE_STATE_COMMON;
++    bool needsUavBarrier =
++        effectiveSourceState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        destinationState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        (buffer->container->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
++
+     D3D12_INTERNAL_ResourceBarrier(
+         commandBuffer,
+-        buffer->transitioned ? sourceState : D3D12_RESOURCE_STATE_COMMON,
++        effectiveSourceState,
+         destinationState,
+         buffer->handle,
+         0,
+-        buffer->container->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
++        needsUavBarrier);
+ 
+     buffer->transitioned = true;
+ }
+@@ -2233,6 +2268,59 @@ static void D3D12_INTERNAL_BufferTransitionToDefaultUsage(
+         buffer);
+ }
+ 
++static void D3D12_INTERNAL_QueueBufferBarrier(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES sourceState,
++    D3D12_RESOURCE_STATES destinationState,
++    D3D12Buffer *buffer)
++{
++    D3D12_RESOURCE_STATES effectiveSourceState = buffer->transitioned ? sourceState : D3D12_RESOURCE_STATE_COMMON;
++    bool needsUavBarrier =
++        effectiveSourceState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        destinationState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
++        (buffer->container->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
++
++    D3D12_INTERNAL_QueueResourceBarrier(
++        commandBuffer,
++        batch,
++        effectiveSourceState,
++        destinationState,
++        buffer->handle,
++        0,
++        needsUavBarrier);
++
++    buffer->transitioned = true;
++}
++
++static void D3D12_INTERNAL_QueueBufferTransitionFromDefaultUsage(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES destinationState,
++    D3D12Buffer *buffer)
++{
++    D3D12_INTERNAL_QueueBufferBarrier(
++        commandBuffer,
++        batch,
++        D3D12_INTERNAL_DefaultBufferResourceState(buffer),
++        destinationState,
++        buffer);
++}
++
++static void D3D12_INTERNAL_QueueBufferTransitionToDefaultUsage(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BarrierBatch *batch,
++    D3D12_RESOURCE_STATES sourceState,
++    D3D12Buffer *buffer)
++{
++    D3D12_INTERNAL_QueueBufferBarrier(
++        commandBuffer,
++        batch,
++        sourceState,
++        D3D12_INTERNAL_DefaultBufferResourceState(buffer),
++        buffer);
++}
++
+ // Resource tracking
+ 
+ static void D3D12_INTERNAL_ResetTrackedResourceSets(
+@@ -4802,11 +4890,10 @@ static void D3D12_INTERNAL_CycleActiveBuffer(
+     }
+ }
+ 
+-static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
++static D3D12Buffer *D3D12_INTERNAL_AcquireWritableBuffer(
+     D3D12CommandBuffer *commandBuffer,
+     D3D12BufferContainer *container,
+-    bool cycle,
+-    D3D12_RESOURCE_STATES destinationState)
++    bool cycle)
+ {
+     if (
+         cycle &&
+@@ -4816,12 +4903,26 @@ static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
+             container);
+     }
+ 
++    return container->activeBuffer;
++}
++
++static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
++    D3D12CommandBuffer *commandBuffer,
++    D3D12BufferContainer *container,
++    bool cycle,
++    D3D12_RESOURCE_STATES destinationState)
++{
++    D3D12Buffer *buffer = D3D12_INTERNAL_AcquireWritableBuffer(
++        commandBuffer,
++        container,
++        cycle);
++
+     D3D12_INTERNAL_BufferTransitionFromDefaultUsage(
+         commandBuffer,
+         destinationState,
+-        container->activeBuffer);
++        buffer);
+ 
+-    return container->activeBuffer;
++    return buffer;
+ }
+ 
+ static void D3D12_BeginRenderPass(
+@@ -6294,6 +6395,8 @@ static void D3D12_BeginComputePass(
+     Uint32 numStorageBufferBindings)
+ {
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
++    D3D12BarrierBatch barrierBatch;
++    barrierBatch.count = 0;
+ 
+     d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount = numStorageTextureBindings;
+     d3d12CommandBuffer->computeReadWriteStorageBufferCount = numStorageBufferBindings;
+@@ -6306,20 +6409,25 @@ static void D3D12_BeginComputePass(
+         for (Uint32 i = 0; i < numStorageTextureBindings; i += 1) {
+             D3D12TextureContainer *container = (D3D12TextureContainer *)storageTextureBindings[i].texture;
+ 
+-            D3D12TextureSubresource *subresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
++            D3D12TextureSubresource *subresource = D3D12_INTERNAL_AcquireWritableTextureSubresource(
+                 d3d12CommandBuffer,
+                 container,
+                 storageTextureBindings[i].layer,
+                 storageTextureBindings[i].mip_level,
+-                storageTextureBindings[i].cycle,
+-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++                storageTextureBindings[i].cycle);
++
++            D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
++                d3d12CommandBuffer,
++                &barrierBatch,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                subresource);
+ 
+             /* Opt-in whole-array UAVs cover every layer of this mip. */
+             if (subresource->layer == 0 && SDL_GetBooleanProperty(container->header.info.props, "bblite.gpu.texture.storage_array", false)) {
+                 for (Uint32 layer = 1; layer < container->header.info.layer_count_or_depth; ++layer) {
+                     Uint32 index = D3D12_INTERNAL_CalcSubresource(subresource->level, layer, container->header.info.num_levels);
+-                    D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
+-                        d3d12CommandBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
++                        d3d12CommandBuffer, &barrierBatch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                         &subresource->parent->subresources[index]);
+                 }
+             }
+@@ -6337,11 +6445,16 @@ static void D3D12_BeginComputePass(
+         for (Uint32 i = 0; i < numStorageBufferBindings; i += 1) {
+             D3D12BufferContainer *container = (D3D12BufferContainer *)storageBufferBindings[i].buffer;
+ 
+-            D3D12Buffer *buffer = D3D12_INTERNAL_PrepareBufferForWrite(
++            D3D12Buffer *buffer = D3D12_INTERNAL_AcquireWritableBuffer(
+                 d3d12CommandBuffer,
+                 container,
+-                storageBufferBindings[i].cycle,
+-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++                storageBufferBindings[i].cycle);
++
++            D3D12_INTERNAL_QueueBufferTransitionFromDefaultUsage(
++                d3d12CommandBuffer,
++                &barrierBatch,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                buffer);
+ 
+             d3d12CommandBuffer->computeReadWriteStorageBuffers[i] = buffer;
+             d3d12CommandBuffer->computeReadWriteStorageBufferDescriptorHandles[i] = buffer->uavDescriptor.cpuHandle;
+@@ -6351,6 +6464,8 @@ static void D3D12_BeginComputePass(
+                 buffer);
+         }
+     }
++
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
+ }
+ 
+ static void D3D12_BindComputePipeline(
+@@ -6431,24 +6546,34 @@ static void D3D12_BindComputeStorageTextures(
+     Uint32 numBindings)
+ {
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
++    D3D12BarrierBatch barrierBatch;
++    barrierBatch.count = 0;
+ 
+     for (Uint32 i = 0; i < numBindings; i += 1) {
+         D3D12TextureContainer *container = (D3D12TextureContainer *)storageTextures[i];
+ 
+         if (d3d12CommandBuffer->computeReadOnlyStorageTextures[firstSlot + i] != container->activeTexture) {
+-            /* If a different texture was in this slot, transition it back to its default usage */
+-            if (d3d12CommandBuffer->computeReadOnlyStorageTextures[firstSlot + i] != NULL) {
+-                D3D12_INTERNAL_TextureTransitionToDefaultUsage(
++            /* If a different texture was in this slot, transition it back to its default usage if it left default state */
++            D3D12Texture *previousTexture = d3d12CommandBuffer->computeReadOnlyStorageTextures[firstSlot + i];
++            if (previousTexture != NULL &&
++                !D3D12_INTERNAL_StateIncludesNonPixelShaderResource(
++                    D3D12_INTERNAL_DefaultTextureResourceState(previousTexture->container->header.info.usage))) {
++                D3D12_INTERNAL_QueueTextureTransitionToDefaultUsage(
+                     d3d12CommandBuffer,
++                    &barrierBatch,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                    d3d12CommandBuffer->computeReadOnlyStorageTextures[firstSlot + i]);
++                    previousTexture);
+             }
+ 
+-            /* Then transition the new texture and prepare it for binding */
+-            D3D12_INTERNAL_TextureTransitionFromDefaultUsage(
+-                d3d12CommandBuffer,
+-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                container->activeTexture);
++            /* Skip read-to-read transition when the default state already includes NON_PIXEL_SHADER_RESOURCE */
++            if (!D3D12_INTERNAL_StateIncludesNonPixelShaderResource(
++                    D3D12_INTERNAL_DefaultTextureResourceState(container->header.info.usage))) {
++                D3D12_INTERNAL_QueueTextureTransitionFromDefaultUsage(
++                    d3d12CommandBuffer,
++                    &barrierBatch,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    container->activeTexture);
++            }
+ 
+             D3D12_INTERNAL_TrackTexture(
+                 d3d12CommandBuffer,
+@@ -6459,6 +6584,8 @@ static void D3D12_BindComputeStorageTextures(
+             d3d12CommandBuffer->needComputeReadOnlyStorageTextureBind = true;
+         }
+     }
++
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
+ }
+ 
+ static void D3D12_BindComputeStorageBuffers(
+@@ -6468,25 +6595,42 @@ static void D3D12_BindComputeStorageBuffers(
+     Uint32 numBindings)
+ {
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
++    D3D12BarrierBatch barrierBatch;
++    barrierBatch.count = 0;
+ 
+     for (Uint32 i = 0; i < numBindings; i += 1) {
+         D3D12BufferContainer *container = (D3D12BufferContainer *)storageBuffers[i];
+         D3D12Buffer *buffer = container->activeBuffer;
+ 
+         if (d3d12CommandBuffer->computeReadOnlyStorageBuffers[firstSlot + i] != buffer) {
+-            /* If a different buffer was in this slot, transition it back to its default usage */
+-            if (d3d12CommandBuffer->computeReadOnlyStorageBuffers[firstSlot + i] != NULL) {
+-                D3D12_INTERNAL_BufferTransitionToDefaultUsage(
++            /* If a different buffer was in this slot, transition it back to its default usage if it left default state */
++            D3D12Buffer *previousBuffer = d3d12CommandBuffer->computeReadOnlyStorageBuffers[firstSlot + i];
++            if (previousBuffer != NULL &&
++                !D3D12_INTERNAL_StateIncludesNonPixelShaderResource(
++                    D3D12_INTERNAL_DefaultBufferResourceState(previousBuffer))) {
++                D3D12_INTERNAL_QueueBufferTransitionToDefaultUsage(
+                     d3d12CommandBuffer,
++                    &barrierBatch,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                    d3d12CommandBuffer->computeReadOnlyStorageBuffers[firstSlot + i]);
++                    previousBuffer);
+             }
+ 
+-            /* Then transition the new buffer and prepare it for binding */
+-            D3D12_INTERNAL_BufferTransitionFromDefaultUsage(
+-                d3d12CommandBuffer,
+-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                buffer);
++            /* Skip read-to-read transition when the default state already includes NON_PIXEL_SHADER_RESOURCE */
++            D3D12_RESOURCE_STATES defaultState = D3D12_INTERNAL_DefaultBufferResourceState(buffer);
++            if (!D3D12_INTERNAL_StateIncludesNonPixelShaderResource(defaultState)) {
++                D3D12_INTERNAL_QueueBufferTransitionFromDefaultUsage(
++                    d3d12CommandBuffer,
++                    &barrierBatch,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    buffer);
++            } else if (!buffer->transitioned) {
++                D3D12_INTERNAL_QueueBufferBarrier(
++                    d3d12CommandBuffer,
++                    &barrierBatch,
++                    D3D12_RESOURCE_STATE_COMMON,
++                    defaultState,
++                    buffer);
++            }
+ 
+             D3D12_INTERNAL_TrackBuffer(
+                 d3d12CommandBuffer,
+@@ -6497,6 +6641,8 @@ static void D3D12_BindComputeStorageBuffers(
+             d3d12CommandBuffer->needComputeReadOnlyStorageBufferBind = true;
+         }
+     }
++
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
+ }
+ 
+ static void D3D12_PushComputeUniformData(
+@@ -6737,21 +6883,24 @@ static void D3D12_EndComputePass(
+     SDL_GPUCommandBuffer *commandBuffer)
+ {
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
++    D3D12BarrierBatch barrierBatch;
++    barrierBatch.count = 0;
+ 
+     for (Uint32 i = 0; i < d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount; i += 1) {
+         if (d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i]) {
+-            D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
++            D3D12TextureSubresource *subresource = d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i];
++            D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+                 d3d12CommandBuffer,
++                &barrierBatch,
+                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+-                d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i]);
++                subresource);
+ 
+-            D3D12TextureSubresource *subresource = d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i];
+             D3D12TextureContainer *container = subresource->parent->container;
+             if (subresource->layer == 0 && SDL_GetBooleanProperty(container->header.info.props, "bblite.gpu.texture.storage_array", false)) {
+                 for (Uint32 layer = 1; layer < container->header.info.layer_count_or_depth; ++layer) {
+                     Uint32 index = D3D12_INTERNAL_CalcSubresource(subresource->level, layer, container->header.info.num_levels);
+-                    D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+-                        d3d12CommandBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
++                        d3d12CommandBuffer, &barrierBatch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                         &subresource->parent->subresources[index]);
+                 }
+             }
+@@ -6763,8 +6912,9 @@ static void D3D12_EndComputePass(
+ 
+     for (Uint32 i = 0; i < d3d12CommandBuffer->computeReadWriteStorageBufferCount; i += 1) {
+         if (d3d12CommandBuffer->computeReadWriteStorageBuffers[i]) {
+-            D3D12_INTERNAL_BufferTransitionToDefaultUsage(
++            D3D12_INTERNAL_QueueBufferTransitionToDefaultUsage(
+                 d3d12CommandBuffer,
++                &barrierBatch,
+                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                 d3d12CommandBuffer->computeReadWriteStorageBuffers[i]);
+ 
+@@ -6775,10 +6925,15 @@ static void D3D12_EndComputePass(
+ 
+     for (Uint32 i = 0; i < MAX_STORAGE_TEXTURES_PER_STAGE; i += 1) {
+         if (d3d12CommandBuffer->computeReadOnlyStorageTextures[i]) {
+-            D3D12_INTERNAL_TextureTransitionToDefaultUsage(
+-                d3d12CommandBuffer,
+-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                d3d12CommandBuffer->computeReadOnlyStorageTextures[i]);
++            D3D12Texture *texture = d3d12CommandBuffer->computeReadOnlyStorageTextures[i];
++            if (!D3D12_INTERNAL_StateIncludesNonPixelShaderResource(
++                    D3D12_INTERNAL_DefaultTextureResourceState(texture->container->header.info.usage))) {
++                D3D12_INTERNAL_QueueTextureTransitionToDefaultUsage(
++                    d3d12CommandBuffer,
++                    &barrierBatch,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    texture);
++            }
+ 
+             d3d12CommandBuffer->computeReadOnlyStorageTextures[i] = NULL;
+         }
+@@ -6786,15 +6941,22 @@ static void D3D12_EndComputePass(
+ 
+     for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
+         if (d3d12CommandBuffer->computeReadOnlyStorageBuffers[i]) {
+-            D3D12_INTERNAL_BufferTransitionToDefaultUsage(
+-                d3d12CommandBuffer,
+-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                d3d12CommandBuffer->computeReadOnlyStorageBuffers[i]);
++            D3D12Buffer *buffer = d3d12CommandBuffer->computeReadOnlyStorageBuffers[i];
++            if (!D3D12_INTERNAL_StateIncludesNonPixelShaderResource(
++                    D3D12_INTERNAL_DefaultBufferResourceState(buffer))) {
++                D3D12_INTERNAL_QueueBufferTransitionToDefaultUsage(
++                    d3d12CommandBuffer,
++                    &barrierBatch,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    buffer);
++            }
+ 
+             d3d12CommandBuffer->computeReadOnlyStorageBuffers[i] = NULL;
+         }
+     }
+ 
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
++
+     SDL_zeroa(d3d12CommandBuffer->computeSamplerTextureDescriptorHandles);
+     SDL_zeroa(d3d12CommandBuffer->computeSamplerDescriptorHandles);
+ 
+@@ -7104,25 +7266,35 @@ static void D3D12_CopyTextureToTexture(
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+     D3D12_TEXTURE_COPY_LOCATION sourceLocation;
+     D3D12_TEXTURE_COPY_LOCATION destinationLocation;
++    D3D12BarrierBatch barrierBatch;
++    barrierBatch.count = 0;
+ 
+     D3D12TextureSubresource *sourceSubresource = D3D12_INTERNAL_FetchTextureSubresource(
+         (D3D12TextureContainer *)source->texture,
+         source->layer,
+         source->mip_level);
+ 
+-    D3D12TextureSubresource *destinationSubresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
++    D3D12TextureSubresource *destinationSubresource = D3D12_INTERNAL_AcquireWritableTextureSubresource(
+         d3d12CommandBuffer,
+         (D3D12TextureContainer *)destination->texture,
+         destination->layer,
+         destination->mip_level,
+-        cycle,
+-        D3D12_RESOURCE_STATE_COPY_DEST);
++        cycle);
+ 
+-    D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
++    D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
+         d3d12CommandBuffer,
++        &barrierBatch,
++        D3D12_RESOURCE_STATE_COPY_DEST,
++        destinationSubresource);
++
++    D3D12_INTERNAL_QueueTextureSubresourceTransitionFromDefaultUsage(
++        d3d12CommandBuffer,
++        &barrierBatch,
+         D3D12_RESOURCE_STATE_COPY_SOURCE,
+         sourceSubresource);
+ 
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
++
+     sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     sourceLocation.SubresourceIndex = sourceSubresource->index;
+     sourceLocation.pResource = sourceSubresource->parent->resource;
+@@ -7142,16 +7314,20 @@ static void D3D12_CopyTextureToTexture(
+         &sourceLocation,
+         &sourceBox);
+ 
+-    D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
++    D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+         d3d12CommandBuffer,
++        &barrierBatch,
+         D3D12_RESOURCE_STATE_COPY_SOURCE,
+         sourceSubresource);
+ 
+-    D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
++    D3D12_INTERNAL_QueueTextureSubresourceTransitionToDefaultUsage(
+         d3d12CommandBuffer,
++        &barrierBatch,
+         D3D12_RESOURCE_STATE_COPY_DEST,
+         destinationSubresource);
+ 
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
++
+     D3D12_INTERNAL_TrackTexture(
+         d3d12CommandBuffer,
+         sourceSubresource->parent);
+@@ -7171,19 +7347,29 @@ static void D3D12_CopyBufferToBuffer(
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+     D3D12BufferContainer *sourceContainer = (D3D12BufferContainer *)source->buffer;
+     D3D12BufferContainer *destinationContainer = (D3D12BufferContainer *)destination->buffer;
++    D3D12BarrierBatch barrierBatch;
++    barrierBatch.count = 0;
+ 
+     D3D12Buffer *sourceBuffer = sourceContainer->activeBuffer;
+-    D3D12Buffer *destinationBuffer = D3D12_INTERNAL_PrepareBufferForWrite(
++    D3D12Buffer *destinationBuffer = D3D12_INTERNAL_AcquireWritableBuffer(
+         d3d12CommandBuffer,
+         destinationContainer,
+-        cycle,
+-        D3D12_RESOURCE_STATE_COPY_DEST);
++        cycle);
+ 
+-    D3D12_INTERNAL_BufferTransitionFromDefaultUsage(
++    D3D12_INTERNAL_QueueBufferTransitionFromDefaultUsage(
++        d3d12CommandBuffer,
++        &barrierBatch,
++        D3D12_RESOURCE_STATE_COPY_DEST,
++        destinationBuffer);
++
++    D3D12_INTERNAL_QueueBufferTransitionFromDefaultUsage(
+         d3d12CommandBuffer,
++        &barrierBatch,
+         D3D12_RESOURCE_STATE_COPY_SOURCE,
+         sourceBuffer);
+ 
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
++
+     ID3D12GraphicsCommandList_CopyBufferRegion(
+         d3d12CommandBuffer->graphicsCommandList,
+         destinationBuffer->handle,
+@@ -7192,16 +7378,20 @@ static void D3D12_CopyBufferToBuffer(
+         source->offset,
+         size);
+ 
+-    D3D12_INTERNAL_BufferTransitionToDefaultUsage(
++    D3D12_INTERNAL_QueueBufferTransitionToDefaultUsage(
+         d3d12CommandBuffer,
++        &barrierBatch,
+         D3D12_RESOURCE_STATE_COPY_SOURCE,
+         sourceBuffer);
+ 
+-    D3D12_INTERNAL_BufferTransitionToDefaultUsage(
++    D3D12_INTERNAL_QueueBufferTransitionToDefaultUsage(
+         d3d12CommandBuffer,
++        &barrierBatch,
+         D3D12_RESOURCE_STATE_COPY_DEST,
+         destinationBuffer);
+ 
++    D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
++
+     D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, sourceBuffer);
+     D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, destinationBuffer);
+ }
