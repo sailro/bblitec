@@ -4411,12 +4411,16 @@ template <typename T>
     });
 }
 
-/** `values.pop()` of a native array held as an optional: none when empty. */
-template <typename T> std::optional<T> native_pop_optional(js::Array<T>& values) {
+/** `values.pop()` of a native array held as an optional: none when empty (or at a null hole when `NullIsHole`). */
+template <bool NullIsHole = false, typename T> std::optional<T> native_pop_optional(js::Array<T>& values) {
     if (values.empty())
         return std::nullopt;
     T last = std::move(values.back());
     values.pop_back();
+    if constexpr (NullIsHole) {
+        if (!last)
+            return std::nullopt;
+    }
     return last;
 }
 
@@ -4433,12 +4437,16 @@ template <typename T> T native_pop(js::Array<T>& values) {
     return last;
 }
 
-/** `values.shift()` of a native array held as an optional: none when empty. */
-template <typename T> std::optional<T> native_shift_optional(js::Array<T>& values) {
+/** `values.shift()` of a native array held as an optional: none when empty (or at a null hole when `NullIsHole`). */
+template <bool NullIsHole = false, typename T> std::optional<T> native_shift_optional(js::Array<T>& values) {
     if (values.empty())
         return std::nullopt;
     T first = std::move(values.front());
     values.erase(values.begin());
+    if constexpr (NullIsHole) {
+        if (!first)
+            return std::nullopt;
+    }
     return first;
 }
 
@@ -4553,13 +4561,18 @@ template <typename T, typename F> T native_find(js::Array<T> values, F&& callbac
     }
     return T();
 }
-template <typename T, typename F>
+template <bool NullIsHole = false, typename T, typename F>
 std::optional<T> native_find_optional(js::Array<T> values, F&& callback) {
     const auto size = values.size();
     for (std::size_t index = 0; index < size && index < values.size(); ++index) {
         T element = values[index];
-        if (callback(element, static_cast<double>(index)))
+        if (callback(element, static_cast<double>(index))) {
+            if constexpr (NullIsHole) {
+                if (!element)
+                    return std::nullopt;
+            }
             return element;
+        }
     }
     return std::nullopt;
 }
@@ -4730,12 +4743,25 @@ template <typename T> [[nodiscard]] Value native_element(const js::Array<T>& val
         return box_engine(T(values[js::array_index(index)]));
 }
 
-/** A native array's `values[index]` held as a primitive that may be absent: none out of range. */
+/** Converts a non-null struct `Ref<T>` to `std::optional<js::Ref<T>>`, mapping a null hole to `std::nullopt`. */
 template <typename T>
+[[nodiscard]] inline std::optional<js::Ref<T>> optional_nonnull_ref(js::Ref<T> value) {
+    if (!value)
+        return std::nullopt;
+    return value;
+}
+
+/** A native array's `values[index]` held as an optional: none out of range (or at a null hole when `NullIsHole`). */
+template <bool NullIsHole = false, typename T>
 [[nodiscard]] std::optional<T> native_element_optional(const js::Array<T>& values, double index) {
     if (!js::array_has_index(values, index))
         return std::nullopt;
-    return T(values[js::array_index(index)]);
+    T entry(values[js::array_index(index)]);
+    if constexpr (NullIsHole) {
+        if (!entry)
+            return std::nullopt;
+    }
+    return entry;
 }
 
 namespace detail {

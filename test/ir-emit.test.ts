@@ -4527,3 +4527,82 @@ console.log(
     });
     return expectNodeOutput(t, "tuple-array-nonnull-and-both-parity", cpp, source);
 });
+
+test("non-null struct array length growth, sparse writes, pop/shift/find/&&=/for-of holes, and nullable struct arrays match Node", (t) => {
+    const source = `
+interface Host {
+    key: number;
+    visible: boolean;
+}
+interface NullableItem {
+    id: number;
+}
+const hosts: Host[] = [];
+function sync(n: number): string {
+    hosts.length = n;
+    for (let i = 0; i < n; i++) {
+        const host = hosts[i] ?? (hosts[i] = { key: 0, visible: false });
+        host.key = (i + 1) * 10;
+        host.visible = i % 2 === 0;
+    }
+    return hosts.map((h) => h.key + ":" + (h.visible ? "1" : "0")).join(",");
+}
+const first = sync(2);
+const grown = sync(3);
+const shrunk = sync(1);
+const foundHit = hosts.find((h) => h.key === 10)?.key ?? -1;
+const foundMiss = hosts.find((h) => h.key === 999)?.key ?? -1;
+
+const sparse: Host[] = [];
+sparse[2] = { key: 99, visible: true };
+const sparse0 = sparse[0] === undefined ? "hole" : String(sparse[0].key);
+const andAssign = (sparse[0] &&= { key: 5, visible: false });
+const andAssignRes = andAssign === undefined ? "hole" : String(andAssign.key);
+const loopSeen: string[] = [];
+for (let h of sparse) {
+    if (loopSeen.length === 99) h = sparse[5];
+    loopSeen.push(h === undefined ? "hole" : String(h.key));
+}
+const shifted = sparse.shift();
+const shiftRes = shifted === undefined ? "hole" : String(shifted.key);
+sparse.length = 4;
+const popped = sparse.pop();
+const popRes = popped === undefined ? "hole" : String(popped.key);
+
+const nullable: (NullableItem | null)[] = [];
+nullable.push(null);
+nullable.push({ id: 7 });
+nullable.push(null);
+function tag(item: NullableItem | null | undefined): string {
+    if (item === null) return "null";
+    if (item === undefined) return "undef";
+    return String(item.id);
+}
+const n0 = tag(nullable[0]);
+const n1 = tag(nullable[1]);
+const n5 = tag(nullable[5]);
+const nPop = tag(nullable.pop());
+const nShift = tag(nullable.shift());
+console.log(
+    first,
+    grown,
+    shrunk,
+    foundHit,
+    foundMiss,
+    sparse0,
+    andAssignRes,
+    loopSeen.join("/"),
+    shiftRes,
+    popRes,
+    n0,
+    n1,
+    n5,
+    nPop,
+    nShift,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-array-holes-and-nulls-parity.ts",
+    });
+    return expectNodeOutput(t, "struct-array-holes-and-nulls-parity", cpp, source);
+});

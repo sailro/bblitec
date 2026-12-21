@@ -679,6 +679,8 @@ export interface IntrinsicSpelling {
      */
     runtimeLocation():
         { readonly search: string; readonly href: string } | undefined;
+    /** Whether `held` is a native struct whose group never holds null/undefined (`absent === "none"`). */
+    nonNullStruct?(held: Held): boolean;
 }
 
 /** An intrinsic's C++ and how its result is held. */
@@ -917,11 +919,15 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             // Held as a primitive that may be absent: none when empty.
             const result = call.result;
             const optional = result ? optionalOf(result) : undefined;
-            if (optional && heldEquals(optional.value, element))
+            if (optional && heldEquals(optional.value, element)) {
+                const nullHole = spelling.nonNullStruct?.(element)
+                    ? "<true>"
+                    : "";
                 return {
-                    cpp: `bbl::ir::native_pop_optional(${call.receiver!.cpp})`,
+                    cpp: `bbl::ir::native_pop_optional${nullHole}(${call.receiver!.cpp})`,
                     held: result!,
                 };
+            }
             return {
                 cpp: `bbl::ir::native_pop(${call.receiver!.cpp})`,
                 held: element,
@@ -935,11 +941,15 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const element = nativeElements(call, spelling);
             const result = call.result;
             const optional = result ? optionalOf(result) : undefined;
-            if (optional && heldEquals(optional.value, element))
+            if (optional && heldEquals(optional.value, element)) {
+                const nullHole = spelling.nonNullStruct?.(element)
+                    ? "<true>"
+                    : "";
                 return {
-                    cpp: `bbl::ir::native_shift_optional(${call.receiver!.cpp})`,
+                    cpp: `bbl::ir::native_shift_optional${nullHole}(${call.receiver!.cpp})`,
                     held: result!,
                 };
+            }
             return {
                 cpp: `bbl::ir::native_shift(${call.receiver!.cpp})`,
                 held: element,
@@ -1101,12 +1111,19 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 method === "find" &&
                 call.result &&
                 typeof call.result === "object" &&
-                call.result.kind === "optional"
-            )
+                call.result.kind === "optional" &&
+                heldEquals(call.result.value, nativeElements(call, spelling))
+            ) {
+                const nullHole = spelling.nonNullStruct?.(
+                    nativeElements(call, spelling),
+                )
+                    ? "<true>"
+                    : "";
                 return {
-                    cpp: `bbl::ir::native_find_optional(${call.receiver!.cpp}, ${callback!.cpp})`,
+                    cpp: `bbl::ir::native_find_optional${nullHole}(${call.receiver!.cpp}, ${callback!.cpp})`,
                     held: call.result,
                 };
+            }
             if (
                 method === "find" &&
                 structOf(nativeElements(call, spelling)) === undefined

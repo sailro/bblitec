@@ -3663,3 +3663,39 @@ cb();
     });
     assert.ok(emitted.cpp.length > 0);
 });
+
+test("treats null Ref holes as absent for non-null struct arrays while preserving null in nullable struct arrays", () => {
+    const source = `
+interface Host {
+    key: number;
+    visible: boolean;
+}
+interface NullableItem {
+    id: number;
+}
+const hosts: Host[] = [];
+function sync(n: number): number {
+    hosts.length = n;
+    for (let i = 0; i < n; i++) {
+        const host = hosts[i] ?? (hosts[i] = { key: 0, visible: false });
+        host.key = i + 1;
+        host.visible = i % 2 === 0;
+    }
+    return hosts[0]?.key ?? -1;
+}
+const nullable: NullableItem[] = [{ id: 7 }];
+let holder: NullableItem | null = null;
+function readNullable(i: number): string {
+    const item = nullable[i];
+    if (i === 99) holder = item ?? null;
+    if (item === undefined) return "undef";
+    return String(item.id) + String(holder === null);
+}
+console.log(sync(2), readNullable(0), readNullable(5));
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("struct-array-holes-and-nulls.ts"),
+    });
+    assert.match(emitted.cpp, /native_element_optional<true>\(/);
+    assert.match(emitted.cpp, /native_element_optional\(/);
+});

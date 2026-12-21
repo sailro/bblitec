@@ -5353,7 +5353,10 @@ class ProgramEmitter {
             if (toOptional && heldEquals(from, toOptional.value))
                 return optToHandle !== undefined
                     ? `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${cpp})`
-                    : `${this.heldType(to)}(${cpp})`;
+                    : toOptional.absent === "undefined" &&
+                        this.nonNullStruct(from)
+                      ? `bbl::ir::optional_nonnull_ref(${cpp})`
+                      : `${this.heldType(to)}(${cpp})`;
             // Same outer absence tag wrapping/unwrapping an inner optional (e.g.
             // `optional<undefined, T>` <-> `optional<undefined, optional<null, T>>`).
             if (
@@ -10637,11 +10640,13 @@ class ProgramEmitter {
         // A read that may be absent held as its value or none (checked before
         // `structOf` so `optional<undefined, struct>` stays `std::nullopt` out of range).
         const optionalKind = optionalOf(kind);
-        if (optionalKind && heldEquals(optionalKind.value, elements))
+        if (optionalKind && heldEquals(optionalKind.value, elements)) {
+            const nullHole = this.nonNullStruct(elements) ? "<true>" : "";
             return {
-                cpp: `bbl::ir::native_element_optional(${values}, ${key})`,
+                cpp: `bbl::ir::native_element_optional${nullHole}(${values}, ${key})`,
                 held: kind,
             };
+        }
         if (structOf(elements) !== undefined)
             return {
                 cpp: `bbl::ir::native_element_or_none(${values}, ${key})`,
@@ -16588,7 +16593,14 @@ class ProgramEmitter {
                     (expression) => callbackFunction(expression, this.program),
                 )).has(node),
             runtimeLocation: () => this.engineProgram?.runtimeLocation,
+            nonNullStruct: (kind) => this.nonNullStruct(kind),
         };
+    }
+
+    /** Whether `kind` is a native struct whose group admits neither `null` nor `undefined` (so a null `Ref` in an array is a hole). */
+    private nonNullStruct(kind: Held): boolean {
+        const id = structOf(kind);
+        return id !== undefined && this.nativeStruct(id).absent === "none";
     }
     /** The event method calls a reading listener's record serves (`servedEventMethodCalls`), made once. */
     private servedEventCalls: Set<ts.Node> | undefined;
