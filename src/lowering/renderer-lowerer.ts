@@ -29,7 +29,11 @@ import type {
     CompiledShaderProgram,
     GeometryOutputTaskManifest,
 } from "../compiler/types.js";
-import { emitNativeWgslProgram } from "../shader-wgsl-emitter.js";
+import {
+    emitNativeWgslProgram,
+    fragmentModifiesDepthOrDiscards,
+    stripDeadBlendFragment,
+} from "../shader-wgsl-emitter.js";
 import {
     pinnedShaderDefineText,
     shaderPipelineModule,
@@ -1105,10 +1109,17 @@ export class RendererLowerer {
     ) {
         const systemLayout = shaderSystemLayouts(this.context);
         const shaderVariantTable = reachedShaderPrograms.map((program) => {
-            const reflection =
+            const lowered =
                 program.drawReachable === false
                     ? undefined
-                    : lowerWgslShaderProgram(program).reflection;
+                    : stripDeadBlendFragment(
+                          lowerWgslShaderProgram(program),
+                          program.blend,
+                      );
+            const reflection = lowered?.reflection;
+            const fragmentDepthOrDiscard = lowered
+                ? fragmentModifiesDepthOrDiscards(lowered.fragment)
+                : false;
             const samplerDeclarations = shaderSamplerDeclarations(program);
             // Canonical custom-uniform value layout: declaration
             // order, sized by component count. The material record
@@ -1202,6 +1213,7 @@ export class RendererLowerer {
                 depthBias: program.depthBias,
                 depthBiasSlopeScale: program.depthBiasSlopeScale,
                 depthOnlyFragment: program.depthOnlyFragment,
+                fragmentModifiesDepthOrDiscards: fragmentDepthOrDiscard,
                 valueCount,
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
@@ -1317,13 +1329,7 @@ ${
         : ""
 }        ${info.thinInstanceColorOption === undefined ? "js::Nullable<double>{}" : `js::Nullable<double>{${info.thinInstanceColorOption ? "1.0" : "0.0"}}`},
         {${info.system.map((bits) => `${bits}u`).join(", ")}},
-${
-    info.depthBias === undefined &&
-    info.depthBiasSlopeScale === undefined &&
-    info.depthOnlyFragment === undefined
-        ? ""
-        : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},\n`
-}\
+        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment}, ${info.fragmentModifiesDepthOrDiscards},
     }`,
         );
         return {
@@ -1733,6 +1739,7 @@ ${
     std::int32_t depth_bias = ${shaderDefaults.depthBias};
     float depth_bias_slope_scale = ${this.context.floatLiteral(shaderDefaults.depthBiasSlopeScale)};
     bool depth_only_fragment = ${shaderDefaults.depthOnlyFragment};
+    bool fragment_modifies_depth_or_discards = false;
 };
 
 constexpr std::uint32_t shader_variant_count() {
@@ -3152,7 +3159,10 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 throw new Error(
                     `Shader material '${name}' reads joints or weights, which only skinned geometry (GPU deformation) carries.`,
                 );
-            const program = lowerWgslShaderProgram(source);
+            const program = stripDeadBlendFragment(
+                lowerWgslShaderProgram(source),
+                source.blend,
+            );
             // D3D12 links separately compiled signatures by register. Both
             // stages must put position after locations when the fragment
             // does not declare it, including flat-only fragment inputs.

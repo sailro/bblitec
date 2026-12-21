@@ -296,6 +296,14 @@ struct GpuMeshResources {
     SDL_GPUBuffer* instance_colors = nullptr;
 #endif
     std::shared_ptr<ThinInstancePoolData> thin_pool;
+    // Cached local-space bounding sphere of `thin_pool`, refreshed only when
+    // the pool pointer, version, count, or mesh local sphere changes.
+    mutable const ThinInstancePoolData* thin_bounds_pool = nullptr;
+    mutable double thin_bounds_version = -1.0;
+    mutable double thin_bounds_count = -1.0;
+    mutable std::array<float, 4> thin_bounds_local_sphere{};
+    mutable std::array<float, 4> thin_bounds_pooled_sphere{};
+    mutable bool thin_bounds_valid = false;
     GpuHandle instance_owner, instance_color_owner, thin_draw_args, indirect_owner;
     SDL_GPUBuffer* indirect_args = nullptr;
     std::uint32_t instance_count() const {
@@ -683,6 +691,7 @@ struct ShaderTaskTarget {
     SDL_GPUTextureFormat depth;
     SDL_GPUSampleCount samples;
     std::optional<DepthCompare> depth_compare{};
+    bool prepass_equal = false;
 };
 
 /** Reflected texture and storage-buffer slots mapped once to their material declarations. */
@@ -704,7 +713,7 @@ struct ShaderTaskPipeline {
     std::vector<SDL_GPUVertexBufferDescription> buffers;
     std::vector<SDL_GPUVertexAttribute> attributes;
     std::map<std::tuple<SDL_GPUTextureFormat, SDL_GPUTextureFormat, SDL_GPUSampleCount, bool,
-                        SDL_GPUCompareOp, bool>,
+                        SDL_GPUCompareOp, bool, bool>,
              OwnedSdlPipeline>
         pipelines;
 
@@ -734,15 +743,18 @@ struct ShaderTaskPipeline {
         const auto base_depth = base.target_info.has_depth_stencil_target
                                     ? base.target_info.depth_stencil_format
                                     : SDL_GPU_TEXTUREFORMAT_INVALID;
-        const auto depth_compare = target.depth_compare ? gpu_depth_compare(*target.depth_compare)
-                                                        : base.depth_stencil_state.compare_op;
-        if (target.color == color.format && target.depth == base_depth &&
+        const auto depth_compare =
+            target.prepass_equal
+                ? SDL_GPU_COMPAREOP_EQUAL
+                : (target.depth_compare ? gpu_depth_compare(*target.depth_compare)
+                                        : base.depth_stencil_state.compare_op);
+        if (!target.prepass_equal && target.color == color.format && target.depth == base_depth &&
             target.samples == base.multisample_state.sample_count &&
             depth_compare == base.depth_stencil_state.compare_op) {
             return coverage ? alpha_to_coverage : ordinary;
         }
         const auto key = std::make_tuple(target.color, target.depth, target.samples, coverage,
-                                         depth_compare, clockwise);
+                                         depth_compare, clockwise, target.prepass_equal);
         {
             std::unique_lock<std::mutex> lock;
             if (cache_mutex)
@@ -766,7 +778,10 @@ struct ShaderTaskPipeline {
         info.target_info.has_depth_stencil_target = target.depth != SDL_GPU_TEXTUREFORMAT_INVALID;
         info.depth_stencil_state.enable_depth_test &= info.target_info.has_depth_stencil_target;
         info.depth_stencil_state.compare_op = depth_compare;
-        info.depth_stencil_state.enable_depth_write &= info.target_info.has_depth_stencil_target;
+        info.depth_stencil_state.enable_depth_write =
+            target.prepass_equal ? false
+                                 : (info.depth_stencil_state.enable_depth_write &&
+                                    info.target_info.has_depth_stencil_target);
         info.multisample_state.sample_count = target.samples;
         info.multisample_state.enable_alpha_to_coverage = coverage;
         info.rasterizer_state.front_face = gpu_front_face(clockwise);
@@ -1400,6 +1415,7 @@ struct GpuState : SdlGpuDevice {
         const SDL_GPUBuffer* indices = nullptr;
     };
     std::vector<SortedDrawEntry> sorted_draw_order;
+    std::vector<std::uint8_t> prepass_opaque_mask;
 #if BBLITE_PINNED_MATERIAL_VARIANTS
     struct CachedMeshBlock {
         std::uint64_t serial = 0;
@@ -1732,7 +1748,7 @@ SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
 void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                                    [[maybe_unused]] const Scene& scene, const Engine& engine,
                                    MaterialHandle material, std::uint32_t variant,
-                                   const GpuMesh& mesh);
+                                   const GpuMesh& mesh, bool skip_fragment = false);
 
 // Geometry-task helpers shared by the PBR and Standard variant
 // pipelines; the definitions sit with the transmission helpers below.

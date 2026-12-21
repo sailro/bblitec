@@ -2,6 +2,7 @@ import {
     emitShaderWgslPrelude,
     type ShaderWgslPreludeSpec,
 } from "./shader-material-programs.js";
+import type { CompiledBlendState } from "./compiler/types.js";
 import { mapShaderModule, shaderSystemUniformType } from "./shader-ir.js";
 import type {
     ShaderConstant,
@@ -545,6 +546,463 @@ function pruneUnusedVertexOutputs(
             ...vertex.entryPoint,
             returnType: stageOutName,
             statements: rewriteStatements(vertex.entryPoint.statements),
+        },
+    };
+}
+
+function statementsHaveDiscard(statements: readonly ShaderStatement[]): boolean {
+    for (const statement of statements) {
+        switch (statement.kind) {
+            case "discard":
+                return true;
+            case "block":
+                if (statementsHaveDiscard(statement.statements)) return true;
+                break;
+            case "if":
+                if (
+                    statementsHaveDiscard(statement.statements) ||
+                    (statement.alternative &&
+                        statementsHaveDiscard(statement.alternative))
+                )
+                    return true;
+                break;
+            case "for":
+            case "while":
+                if (statementsHaveDiscard(statement.statements)) return true;
+                break;
+            case "loop":
+                if (
+                    statementsHaveDiscard(statement.statements) ||
+                    (statement.continuing &&
+                        statementsHaveDiscard(statement.continuing))
+                )
+                    return true;
+                break;
+            case "switch":
+                if (
+                    statement.clauses.some((clause) =>
+                        statementsHaveDiscard(clause.statements),
+                    )
+                )
+                    return true;
+                break;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+function expressionHasSideEffect(expression: ShaderExpression): boolean {
+    switch (expression.kind) {
+        case "call":
+            if (
+                expression.name === "textureStore" ||
+                expression.name === "storageBarrier" ||
+                expression.name === "workgroupBarrier" ||
+                expression.name === "textureBarrier" ||
+                expression.name.startsWith("atomic")
+            )
+                return true;
+            return expression.arguments.some(expressionHasSideEffect);
+        case "construct":
+            return expression.arguments.some(expressionHasSideEffect);
+        case "binary":
+            return (
+                expressionHasSideEffect(expression.left) ||
+                expressionHasSideEffect(expression.right)
+            );
+        case "unary":
+            return expressionHasSideEffect(expression.operand);
+        case "index":
+            return (
+                expressionHasSideEffect(expression.expression) ||
+                expressionHasSideEffect(expression.index)
+            );
+        case "member":
+            return expressionHasSideEffect(expression.expression);
+        default:
+            return false;
+    }
+}
+
+function rootPathName(expression: ShaderExpression): string | undefined {
+    switch (expression.kind) {
+        case "path":
+            return expression.parts[0];
+        case "member":
+            return rootPathName(expression.expression);
+        case "index":
+            return rootPathName(expression.expression);
+        case "unary":
+            return rootPathName(expression.operand);
+        default:
+            return undefined;
+    }
+}
+
+function statementsHaveSideEffect(
+    statements: readonly ShaderStatement[],
+    storageBufferNames: ReadonlySet<string>,
+): boolean {
+    for (const statement of statements) {
+        switch (statement.kind) {
+            case "assign": {
+                const targetRoot = rootPathName(statement.target);
+                if (
+                    (targetRoot !== undefined &&
+                        storageBufferNames.has(targetRoot)) ||
+                    expressionHasSideEffect(statement.target) ||
+                    expressionHasSideEffect(statement.value)
+                )
+                    return true;
+                break;
+            }
+            case "increment": {
+                const targetRoot = rootPathName(statement.target);
+                if (
+                    (targetRoot !== undefined &&
+                        storageBufferNames.has(targetRoot)) ||
+                    expressionHasSideEffect(statement.target)
+                )
+                    return true;
+                break;
+            }
+            case "expression":
+            case "assert":
+                if (expressionHasSideEffect(statement.value)) return true;
+                break;
+            case "let":
+            case "const":
+                if (expressionHasSideEffect(statement.value)) return true;
+                break;
+            case "var":
+            case "return":
+                if (statement.value && expressionHasSideEffect(statement.value))
+                    return true;
+                break;
+            case "block":
+                if (
+                    statementsHaveSideEffect(
+                        statement.statements,
+                        storageBufferNames,
+                    )
+                )
+                    return true;
+                break;
+            case "if":
+                if (
+                    expressionHasSideEffect(statement.condition) ||
+                    statementsHaveSideEffect(
+                        statement.statements,
+                        storageBufferNames,
+                    ) ||
+                    (statement.alternative &&
+                        statementsHaveSideEffect(
+                            statement.alternative,
+                            storageBufferNames,
+                        ))
+                )
+                    return true;
+                break;
+            case "for":
+                if (
+                    (statement.initializer &&
+                        statementsHaveSideEffect(
+                            [statement.initializer],
+                            storageBufferNames,
+                        )) ||
+                    (statement.condition &&
+                        expressionHasSideEffect(statement.condition)) ||
+                    (statement.update &&
+                        statementsHaveSideEffect(
+                            [statement.update],
+                            storageBufferNames,
+                        )) ||
+                    statementsHaveSideEffect(
+                        statement.statements,
+                        storageBufferNames,
+                    )
+                )
+                    return true;
+                break;
+            case "while":
+                if (
+                    expressionHasSideEffect(statement.condition) ||
+                    statementsHaveSideEffect(
+                        statement.statements,
+                        storageBufferNames,
+                    )
+                )
+                    return true;
+                break;
+            case "loop":
+                if (
+                    statementsHaveSideEffect(
+                        statement.statements,
+                        storageBufferNames,
+                    ) ||
+                    (statement.continuing &&
+                        statementsHaveSideEffect(
+                            statement.continuing,
+                            storageBufferNames,
+                        )) ||
+                    (statement.breakIf &&
+                        expressionHasSideEffect(statement.breakIf))
+                )
+                    return true;
+                break;
+            case "switch":
+                if (
+                    expressionHasSideEffect(statement.selector) ||
+                    statement.clauses.some((clause) =>
+                        statementsHaveSideEffect(
+                            clause.statements,
+                            storageBufferNames,
+                        ),
+                    )
+                )
+                    return true;
+                break;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+function fragmentWritesFragDepth(fragment: ShaderModule): boolean {
+    const entry = fragment.entryPoint;
+    if (
+        entry.returnAttribute?.kind === "builtin" &&
+        entry.returnAttribute.value === "frag_depth"
+    )
+        return true;
+    if (!entry.returnType) return false;
+    const returnStruct = fragment.structs.find(
+        (structure) => structure.name === entry.returnType,
+    );
+    return (
+        returnStruct?.members.some(
+            (member) =>
+                member.attribute?.kind === "builtin" &&
+                member.attribute.value === "frag_depth",
+        ) ?? false
+    );
+}
+
+/** True when the fragment stage can discard pixels or write `@builtin(frag_depth)`. */
+export function fragmentModifiesDepthOrDiscards(
+    fragment: ShaderModule,
+): boolean {
+    return (
+        fragmentWritesFragDepth(fragment) ||
+        statementsHaveDiscard(fragment.entryPoint.statements) ||
+        fragment.helpers.some((helper) =>
+            statementsHaveDiscard(helper.statements),
+        )
+    );
+}
+
+/**
+ * Strip fragment output channels that a custom additive blend state provably
+ * multiplies by zero and never references through destination factors, so
+ * Tint and DXC dead-code-eliminate unreachable lighting, shadow and texture
+ * work (and `pruneUnusedVertexOutputs` drops now-unused vertex outputs).
+ */
+export function stripDeadBlendFragment(
+    program: ShaderIrProgram,
+    blend: CompiledBlendState | undefined,
+): ShaderIrProgram {
+    if (!blend) return program;
+    const [srcColor, dstColor, srcAlpha, dstAlpha] = blend;
+    const usesSrcColor = (factor: string): boolean =>
+        factor === "src" || factor === "one-minus-src";
+    const usesSrcAlpha = (factor: string): boolean =>
+        factor === "src-alpha" ||
+        factor === "one-minus-src-alpha" ||
+        factor === "src-alpha-saturated";
+    const rgbDead =
+        srcColor === "zero" &&
+        !usesSrcColor(dstColor) &&
+        !usesSrcColor(srcAlpha) &&
+        !usesSrcColor(dstAlpha);
+    const alphaDead =
+        srcAlpha === "zero" &&
+        !usesSrcAlpha(dstColor) &&
+        !usesSrcAlpha(dstAlpha);
+    if (!rgbDead && !alphaDead) return program;
+
+    const fragment = program.fragment;
+    const entry = fragment.entryPoint;
+    // Only strip single-RT `@location(0) vec4<f32>` fragments (never MRT or `frag_depth`).
+    if (
+        entry.returnType !== "vec4<f32>" ||
+        entry.returnAttribute?.kind !== "location" ||
+        String(entry.returnAttribute.value) !== "0" ||
+        fragmentWritesFragDepth(fragment)
+    )
+        return program;
+    // Preserve any fragment that writes storage buffers/textures or atomics.
+    const storageBufferNames = new Set(
+        program.reflection.storageBuffers
+            .filter((buffer) => buffer.fragment)
+            .map((buffer) => buffer.name),
+    );
+    if (
+        statementsHaveSideEffect(entry.statements, storageBufferNames) ||
+        fragment.helpers.some((helper) =>
+            statementsHaveSideEffect(helper.statements, storageBufferNames),
+        )
+    )
+        return program;
+
+    const zeroLit: ShaderExpression = { kind: "number", value: "0.0" };
+    const zeroVec4: ShaderExpression = {
+        kind: "construct",
+        type: "vec4<f32>",
+        arguments: [zeroLit, zeroLit, zeroLit, zeroLit],
+    };
+    const entryHasDiscard = statementsHaveDiscard(entry.statements);
+    const helpersHaveDiscard = fragment.helpers.some((helper) =>
+        statementsHaveDiscard(helper.statements),
+    );
+
+    if (rgbDead && alphaDead && !entryHasDiscard && !helpersHaveDiscard) {
+        return {
+            ...program,
+            fragment: {
+                ...fragment,
+                structs: [],
+                helpers: [],
+                entryPoint: {
+                    ...entry,
+                    parameters: [],
+                    statements: [{ kind: "return", value: zeroVec4 }],
+                },
+            },
+        };
+    }
+
+    const localName = "bbl_blend_out";
+    const rewriteReturn = (value: ShaderExpression): ShaderStatement => {
+        if (rgbDead && alphaDead) {
+            if (!helpersHaveDiscard) {
+                return { kind: "return", value: zeroVec4 };
+            }
+            return {
+                kind: "block",
+                statements: [
+                    { kind: "let", name: localName, value },
+                    { kind: "return", value: zeroVec4 },
+                ],
+            };
+        }
+        const masked: ShaderExpression = rgbDead
+            ? {
+                  kind: "construct",
+                  type: "vec4<f32>",
+                  arguments: [
+                      zeroLit,
+                      zeroLit,
+                      zeroLit,
+                      {
+                          kind: "member",
+                          expression: { kind: "path", parts: [localName] },
+                          member: "a",
+                      },
+                  ],
+              }
+            : {
+                  kind: "construct",
+                  type: "vec4<f32>",
+                  arguments: [
+                      {
+                          kind: "member",
+                          expression: { kind: "path", parts: [localName] },
+                          member: "rgb",
+                      },
+                      zeroLit,
+                  ],
+              };
+        return {
+            kind: "block",
+            statements: [
+                { kind: "let", name: localName, value },
+                { kind: "return", value: masked },
+            ],
+        };
+    };
+
+    const rewriteStatements = (
+        statements: ShaderStatement[],
+    ): ShaderStatement[] =>
+        statements.map((statement): ShaderStatement => {
+            switch (statement.kind) {
+                case "return":
+                    return statement.value
+                        ? rewriteReturn(statement.value)
+                        : statement;
+                case "block":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                    };
+                case "if":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                        ...(statement.alternative
+                            ? {
+                                  alternative: rewriteStatements(
+                                      statement.alternative,
+                                  ),
+                              }
+                            : {}),
+                    };
+                case "for":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                    };
+                case "while":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                    };
+                case "loop":
+                    return {
+                        ...statement,
+                        statements: rewriteStatements(statement.statements),
+                        ...(statement.continuing
+                            ? {
+                                  continuing: rewriteStatements(
+                                      statement.continuing,
+                                  ),
+                              }
+                            : {}),
+                    };
+                case "switch":
+                    return {
+                        ...statement,
+                        clauses: statement.clauses.map((clause) => ({
+                            ...clause,
+                            statements: rewriteStatements(clause.statements),
+                        })),
+                    };
+                default:
+                    return statement;
+            }
+        });
+
+    return {
+        ...program,
+        fragment: {
+            ...fragment,
+            entryPoint: {
+                ...entry,
+                statements: rewriteStatements(entry.statements),
+            },
         },
     };
 }
