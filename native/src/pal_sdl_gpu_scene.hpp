@@ -1819,7 +1819,8 @@ struct GpuState : SdlGpuDevice {
     struct SortedDrawEntry {
         std::uint32_t cmd_index = 0;
         std::uint8_t material_kind = 0;
-        // 0 = solid opaque, 1 = alpha-tested / cutout / alpha-to-coverage, 2 = depth-biased opaque.
+        // 0 = solid opaque, 1 = alpha-tested / cutout / alpha-to-coverage or a shader draw whose
+        // discard guards stay live, 2 = depth-biased opaque.
         std::uint8_t tier = 0;
         // Coarse front-to-back camera-space depth bucket (0 in depth-only passes).
         std::uint16_t depth_bucket = 0;
@@ -1829,6 +1830,8 @@ struct GpuState : SdlGpuDevice {
         std::uint32_t material_value = 0;
         const SDL_GPUBuffer* vertices = nullptr;
         const SDL_GPUBuffer* indices = nullptr;
+        // `evaluate_shader_no_discard`'s answer when the sort already evaluated and counted it.
+        std::optional<bool> use_no_discard{};
     };
     std::vector<SortedDrawEntry> sorted_draw_order;
 #if BBLITE_PINNED_MATERIAL_VARIANTS

@@ -272,13 +272,20 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
     state.pass_uniforms.mark_shader_resources(material_handle, resource_variant_key, textures_key);
 }
 
+/**
+ * Whether a shader draw binds its `.nodiscard.frag` variant, counted once per draw in
+ * `state.no_discard_draws`. A `resolved` entry the opaque sort already evaluated carries that
+ * counted answer and leaves the out-parameters empty.
+ */
 [[nodiscard]] bool evaluate_shader_no_discard(
     GpuState& state, const Scene& scene, const Engine& engine,
     const upstream::RenderItem& draw_item, const MaterialRecord* material,
-    const ShaderPassMatrices& pass_matrices,
+    const ShaderPassMatrices& pass_matrices, const GpuState::SortedDrawEntry* resolved,
     std::optional<ShaderDrawMatrices>& draw_matrices_out,
     std::optional<ShaderPassMatrices>& pass_matrices_out,
     std::optional<ResolvedShaderStageBlock>& frag_block_out) {
+    if (resolved && resolved->use_no_discard)
+        return *resolved->use_no_discard;
     if (draw_item.material_kind != upstream::RenderMaterialKind::shader || !material)
         return false;
     const upstream::ShaderVariantInfo& shader_info =
@@ -1433,13 +1440,16 @@ private:
 struct OpaqueSortClass {
     int depth_dir = 0;
     std::uint8_t tier = 0;
+    /** Set for a tier-0 shader draw whose `.nodiscard.frag` guards decide its tier. */
+    const MaterialRecord* guarded_material = nullptr;
 };
 
 template <class DrawList, class DrawFn>
-void draw_sorted_opaque_list(GpuState& state, [[maybe_unused]] const Scene& draw_context,
-                             const Engine& engine, const std::vector<GpuMesh>& draw_meshes,
-                             const DrawList& list, bool depth_only_pass, bool shadow_pass,
-                             bool has_depth, DepthCompare fallback_compare,
+void draw_sorted_opaque_list(GpuState& state, const Scene& draw_context, const Engine& engine,
+                             const std::vector<GpuMesh>& draw_meshes, const DrawList& list,
+                             bool depth_only_pass, bool shadow_pass, bool has_depth,
+                             DepthCompare fallback_compare,
+                             const ShaderPassMatrices& shader_pass_matrices,
                              const std::array<float, 16>* sort_view,
                              [[maybe_unused]] std::size_t geometry_task_shader, DrawFn&& draw_one) {
     const bool sort_active = depth_only_pass || (has_depth && opaque_color_sort_enabled());
@@ -1487,7 +1497,9 @@ void draw_sorted_opaque_list(GpuState& state, [[maybe_unused]] const Scene& draw
                   (material->has_alpha_cutoff && material->alpha_cutoff > 0.0f) ||
                   (material->shader_alpha_cutoff != nullptr &&
                    material->shader_alpha_cutoff(*material) > 0.0)));
-            return {dir, static_cast<std::uint8_t>(is_cutout ? 1u : 0u)};
+            if (is_cutout)
+                return {dir, 1u};
+            return {dir, 0u, info.has_no_discard_variant ? material : nullptr};
         }
         if (pipeline_kind_traits(draw.pipeline).transparent)
             return {};
@@ -1514,8 +1526,16 @@ void draw_sorted_opaque_list(GpuState& state, [[maybe_unused]] const Scene& draw
     bool has_run = false;
     double run_order = 0.0;
     int run_dir = 0;
+    bool run_resolved_stage_blocks = false;
 
     const auto flush_run = [&]() {
+        if (run_resolved_stage_blocks) {
+            // A guard evaluation may re-gather a cached stage block without pushing it, so a
+            // pointer pushed earlier in the pass no longer vouches for that block's bytes.
+            for (auto& stage : state.pass_uniforms.stages)
+                stage.immutable_ptr.fill(nullptr);
+            run_resolved_stage_blocks = false;
+        }
         if (run.size() > 1u) {
             std::sort(run.begin(), run.end(),
                       [](const GpuState::SortedDrawEntry& a, const GpuState::SortedDrawEntry& b) {
@@ -1584,16 +1604,34 @@ void draw_sorted_opaque_list(GpuState& state, [[maybe_unused]] const Scene& draw
             resolved_features = standard_key.features;
         }
 #endif
+        // A shader draw that keeps its discarding fragment sorts with the cutouts, after the
+        // solid draws that fill depth. A command with nothing to draw is left to the draw
+        // loop, which decides whether it counts.
+        std::uint8_t tier = cls.tier;
+        std::optional<bool> use_no_discard;
+        if (cls.guarded_material && sdl_command_draws_now(draw, engine, draw_meshes)) {
+            std::optional<ShaderDrawMatrices> guard_draw_matrices;
+            std::optional<ShaderPassMatrices> guard_pass_matrices;
+            std::optional<ResolvedShaderStageBlock> guard_frag_block;
+            use_no_discard = evaluate_shader_no_discard(
+                state, draw_context, engine, draw.item, cls.guarded_material,
+                shader_pass_matrices, nullptr, guard_draw_matrices, guard_pass_matrices,
+                guard_frag_block);
+            if (guard_frag_block)
+                run_resolved_stage_blocks = true;
+            if (!*use_no_discard)
+                tier = 1u;
+        }
         const GpuMesh& mesh = draw_meshes[draw.item_index];
         std::uint16_t depth_bucket = 0u;
-        if (!shadow_pass && sort_view != nullptr && cls.tier < 2u &&
+        if (!shadow_pass && sort_view != nullptr && tier < 2u &&
             draw.item.mesh.value < engine.meshes.size()) {
             depth_bucket = compute_opaque_depth_bucket(
                 engine, handle_at(engine.meshes, draw.item.mesh), mesh, *sort_view);
         }
-        run.push_back({idx, static_cast<std::uint8_t>(draw.item.material_kind), cls.tier,
+        run.push_back({idx, static_cast<std::uint8_t>(draw.item.material_kind), tier,
                        depth_bucket, draw.pipeline, resolved_variant, resolved_features,
-                       draw.item.material.value, mesh.vertices, mesh.indices});
+                       draw.item.material.value, mesh.vertices, mesh.indices, use_no_discard});
     }
     if (has_run)
         flush_run();
@@ -4899,8 +4937,7 @@ public:
                              shader_target->color == SDL_GPU_TEXTUREFORMAT_INVALID);
                         const auto draw_one =
                             [&](const upstream::RenderDrawCommand& draw,
-                                [[maybe_unused]] const GpuState::SortedDrawEntry* resolved =
-                                    nullptr) {
+                                const GpuState::SortedDrawEntry* resolved = nullptr) {
                                 if (!upstream::render_item_draws_now(draw.item, engine))
                                     return;
                                 if (draw.item_index >= draw_meshes.size()) {
@@ -5108,7 +5145,7 @@ public:
                                 std::optional<ResolvedShaderStageBlock> no_discard_frag_block;
                                 const bool use_no_discard = evaluate_shader_no_discard(
                                     state, draw_context, engine, draw_item, material,
-                                    draw_pass_matrices, no_discard_draw_matrices,
+                                    draw_pass_matrices, resolved, no_discard_draw_matrices,
                                     no_discard_pass_matrices, no_discard_frag_block);
                                 SDL_GPUGraphicsPipeline* pipeline = pipeline_for(
                                     draw.pipeline, draw.item.shader_variant, use_no_discard);
@@ -5160,8 +5197,9 @@ public:
                                     : npos;
                             draw_sorted_opaque_list(state, draw_context, engine, draw_meshes, list,
                                                     depth_only_pass, shadow_generator != nullptr,
-                                                    has_depth, fallback_compare, sort_view,
-                                                    task_shader, draw_one);
+                                                    has_depth, fallback_compare,
+                                                    draw_pass_matrices, sort_view, task_shader,
+                                                    draw_one);
                         };
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
                         // An external binding at its place in either bucket.
@@ -7352,7 +7390,7 @@ public:
                                    *pass_meshes);
             const auto draw_render_one =
                 [&](const upstream::RenderDrawCommand& draw,
-                    [[maybe_unused]] const GpuState::SortedDrawEntry* resolved = nullptr) {
+                    const GpuState::SortedDrawEntry* resolved = nullptr) {
                     if (!upstream::render_item_draws_now(draw.item, engine))
                         return;
                     if (draw.item_index >= (*pass_meshes).size()) {
@@ -7505,7 +7543,7 @@ public:
                     std::optional<ShaderPassMatrices> no_discard_pass_matrices;
                     std::optional<ResolvedShaderStageBlock> no_discard_frag_block;
                     const bool use_no_discard = evaluate_shader_no_discard(
-                        state, *pass_scene, engine, item, material, active_shader_pass,
+                        state, *pass_scene, engine, item, material, active_shader_pass, resolved,
                         no_discard_draw_matrices, no_discard_pass_matrices, no_discard_frag_block);
                     SDL_GPUGraphicsPipeline* pipeline =
                         pipeline_for(draw.pipeline, draw.item.shader_variant, use_no_discard);
@@ -7539,7 +7577,8 @@ public:
                 draw_sorted_opaque_list(state, *pass_scene, engine, *pass_meshes, list,
                                         /*depth_only_pass=*/false, /*shadow_pass=*/false,
                                         /*has_depth=*/true, pal::pass_depth_compare(false),
-                                        camera ? &frame_view : nullptr, npos, draw_render_one);
+                                        active_shader_pass, camera ? &frame_view : nullptr, npos,
+                                        draw_render_one);
             };
 #if BBLITE_PINNED_BACKGROUNDS
             // One background arm over the pass's scene block. Without a
