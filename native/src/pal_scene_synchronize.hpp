@@ -285,7 +285,7 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
     std::vector<PreparedSceneTextureSource> sources;
     std::unordered_map<std::size_t, std::vector<std::size_t>> dedup_buckets;
     const auto add = [&](const TextureData& data, bool srgb, std::array<std::uint8_t, 4> fallback) {
-        if (data.gpu_source || data.render_source || cache.find(data, srgb, fallback))
+        if (data.gpu_source || data.render_source)
             return;
         const std::size_t hash = prepared_texture_source_hash(data, srgb, fallback);
         auto& bucket = dedup_buckets[hash];
@@ -295,16 +295,33 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
                 same_texture_image(data, other.data))
                 return;
         }
+        if (cache.find(data, srgb, fallback))
+            return;
         bucket.push_back(sources.size());
         sources.push_back({data, srgb, fallback, std::nullopt});
     };
     if (!native)
         plans.clear();
+    struct VisitedMaterialKey {
+        const void* material = nullptr;
+        upstream::RenderMaterialKind kind{};
+        bool operator==(const VisitedMaterialKey&) const noexcept = default;
+    };
+    struct VisitedMaterialKeyHash {
+        std::size_t operator()(const VisitedMaterialKey& key) const noexcept {
+            return (static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(key.material)) *
+                    0x9e3779b97f4a7c15ULL) ^
+                   (static_cast<std::size_t>(key.kind) * 0x517cc1b727220a95ULL);
+        }
+    };
+    std::unordered_set<VisitedMaterialKey, VisitedMaterialKeyHash> visited_materials;
     static const TextureData empty_texture{};
     for (const upstream::RenderPlan* plan : plans)
         for (const upstream::RenderItem& item : plan->items) {
             const auto* material = handle_find(engine.materials, item.material);
             if (!material)
+                continue;
+            if (!visited_materials.emplace(VisitedMaterialKey{material, item.material_kind}).second)
                 continue;
             const bool standard = item.material_kind == upstream::RenderMaterialKind::standard;
             if (standard || item.material_kind == upstream::RenderMaterialKind::pbr)
@@ -348,27 +365,49 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
         }
     if (!sources.empty()) {
         // Phase 1: parallel CPU image decode across NativeWorkers (never waiting inside a worker).
+        // Deduplicate decode tasks by image content (`same_texture_image`, independent of `srgb`
+        // and `fallback`) so identical encoded images referenced with different upload keys are
+        // decoded once and fanned out to all matching sources.
         struct SharedDecode {
             std::vector<PreparedSceneTextureSource> sources;
             std::vector<std::size_t> decode_indices;
+            std::vector<std::pair<std::size_t, std::size_t>> decode_fanout;
             std::atomic<std::size_t> next{0};
         };
         auto shared = std::make_shared<SharedDecode>();
         shared->sources = std::move(sources);
         shared->decode_indices.reserve(shared->sources.size());
+        std::unordered_map<std::size_t, std::vector<std::size_t>> decode_content_buckets;
         std::size_t inline_rgba_bytes = 0;
         constexpr std::size_t inline_predecoded_budget = 256u * 1024u;
         for (std::size_t i = 0; i < shared->sources.size(); ++i) {
             const TextureData& data = shared->sources[i].data;
             if (!data.float_texels && data.compressed.mips.empty()) {
-                const bool predecoded_rgba = data.rgba_width && data.rgba_height &&
-                                             !data.invert_y && !data.premultiply_alpha;
                 if (!data.has_image()) {
                     // Build 1x1 fallback texels inline so fallback-only batches skip worker wakeup.
                     shared->sources[i].decoded =
                         decode_uploadable_image(data, shared->sources[i].fallback);
-                } else if (predecoded_rgba &&
-                           data.bytes.size() <= inline_predecoded_budget - inline_rgba_bytes) {
+                    continue;
+                }
+                const std::size_t content_hash =
+                    prepared_texture_source_hash(data, false, {0, 0, 0, 0});
+                auto& content_bucket = decode_content_buckets[content_hash];
+                std::optional<std::size_t> representative;
+                for (const std::size_t candidate : content_bucket) {
+                    if (same_texture_image(data, shared->sources[candidate].data)) {
+                        representative = candidate;
+                        break;
+                    }
+                }
+                if (representative) {
+                    shared->decode_fanout.emplace_back(*representative, i);
+                    continue;
+                }
+                content_bucket.push_back(i);
+                const bool predecoded_rgba = data.rgba_width && data.rgba_height &&
+                                             !data.invert_y && !data.premultiply_alpha;
+                if (predecoded_rgba &&
+                    data.bytes.size() <= inline_predecoded_budget - inline_rgba_bytes) {
                     inline_rgba_bytes += data.bytes.size();
                     shared->sources[i].decoded =
                         decode_uploadable_image(data, shared->sources[i].fallback);
@@ -425,6 +464,9 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
             }
             if (first_error)
                 std::rethrow_exception(first_error);
+        }
+        for (const auto& [representative, target] : shared->decode_fanout) {
+            shared->sources[target].decoded = shared->sources[representative].decoded;
         }
         // Phase 2: single batched GPU upload on a native worker, then cache registration on caller.
         auto upload_signal = std::make_shared<SetupSignal>();
