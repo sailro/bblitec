@@ -973,6 +973,25 @@ if(BBLITE_MINSIZE)
         )
         target_link_options(bblite_native PRIVATE -Wl,--gc-sections)
     endif()
+elseif(MSVC)
+    # Speed builds keep each function and datum in its own section, so the
+    # linker drops and folds what nothing reaches. /DEBUG turns both off
+    # unless they are stated, also when the LINK environment variable
+    # supplies it; they exclude incremental linking.
+    target_compile_options(bblite_core INTERFACE /Gy /Gw)
+    target_link_options(
+        bblite_native
+        PRIVATE "$<$<CONFIG:Release,RelWithDebInfo>:/OPT:REF;/OPT:ICF;/INCREMENTAL:NO>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+       CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        # SSE4.1 rounds in one instruction (roundsd) with the results of the
+        # CRT calls it replaces. x64 only, and nothing wider: FMA, AVX2 and
+        # fast-math change results or the processors the build runs on.
+        target_compile_options(
+            bblite_core INTERFACE "$<$<CONFIG:Release,RelWithDebInfo>:/clang:-msse4.1>"
+        )
+    endif()
 endif()
 if(MSVC)
     # Lowered static data and deep scene builders can exceed Windows'

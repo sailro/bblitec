@@ -16,13 +16,18 @@ import type {
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import { walker, walkFunction } from "./walk.js";
 
-/** Whether a value is a primitive: no conversion of it runs program code. */
-function primitive(value: IrExpression): boolean {
-    return unionMembers(value.type).every((member) =>
+/** Whether a type holds primitives only: no conversion of its values runs program code. */
+export function primitiveType(type: ts.Type): boolean {
+    return unionMembers(type).every((member) =>
         ["number", "string", "boolean", "null", "undefined"].includes(
             valueKindOf(member),
         ),
     );
+}
+
+/** Whether a value is a primitive (`primitiveType`). */
+export function primitiveValue(value: IrExpression): boolean {
+    return primitiveType(value.type);
 }
 
 /** A call of a pure string method (`PURE_STRING_METHODS`) on a primitive string, its arguments primitives. */
@@ -39,7 +44,7 @@ function pureStringCall(value: IrExpression): boolean {
             (member) => valueKindOf(member) === "string",
         ) &&
         value.arguments.every(
-            (argument) => !argument.spread && primitive(argument.value),
+            (argument) => !argument.spread && primitiveValue(argument.value),
         )
     );
 }
@@ -67,7 +72,7 @@ function pureNumberCall(value: IrExpression): boolean {
         (PURE_NUMBER_FUNCTIONS.has(name) ||
             (name.startsWith("Math.") && name !== "Math.random")) &&
         value.arguments.every(
-            (argument) => !argument.spread && primitive(argument.value),
+            (argument) => !argument.spread && primitiveValue(argument.value),
         )
     );
 }

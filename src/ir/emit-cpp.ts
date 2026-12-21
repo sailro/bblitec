@@ -253,6 +253,8 @@ import {
 import {
     accessorNames,
     hasEffects,
+    primitiveType,
+    primitiveValue,
     readsNoState,
     readsRunAccessor,
     statelessFunction,
@@ -1232,86 +1234,491 @@ function plainInitializer(
 }
 
 /**
- * The top-level constants (an initializer of constants and earlier such
- * constants, `plainInitializer`; nothing reassigns them)
- * no code reads before their declaration runs: the statements before it
- * read none of them, and run (call, construct, pass as a callback) only
- * functions that read none of them, each found statically; a call the
- * analysis cannot follow (a method, a function value, an accessor's read)
- * before it leaves the constants after it bound.
+ * The value a top-level initializer of constants has at generation
+ * (`plainInitializer`'s numbers and booleans, through the operators whose
+ * result the language fixes bit for bit): `known` holds the earlier
+ * constants'. Undefined where it is not a finite number or a boolean, or
+ * an operator's result is the platform's (`**`).
  */
-function initializedConstants(program: IrProgram): IrLocal[] {
-    const readers = new Map<IrLocal, Set<IrFunction>>();
-    for (const fn of program.functions)
-        if (fn !== program.entry)
-            walkFunction(fn, (expression) => {
-                if (expression.kind !== "local") return;
-                const known = readers.get(expression.local);
-                if (known) known.add(fn);
-                else readers.set(expression.local, new Set([fn]));
-            });
-    const accessors = accessorNames(program);
-    const ran = new Set<IrFunction>();
-    const read = new Set<IrLocal>();
-    let unknown = false;
-    const runs = (fn: IrFunction): void => {
-        if (ran.has(fn)) return;
-        ran.add(fn);
-        walkFunction(fn, visit);
+function foldedConstant(
+    expression: IrExpression,
+    known: ReadonlyMap<IrLocal, number | boolean>,
+): number | boolean | undefined {
+    const settled = (value: number | boolean): number | boolean | undefined =>
+        typeof value === "number" && !Number.isFinite(value)
+            ? undefined
+            : value;
+    switch (expression.kind) {
+        case "constant":
+            return typeof expression.value === "number" ||
+                typeof expression.value === "boolean"
+                ? settled(expression.value)
+                : undefined;
+        case "view":
+            return foldedConstant(expression.value, known);
+        case "local":
+            return known.get(expression.local);
+        case "unary": {
+            const operand = foldedConstant(expression.operand, known);
+            if (operand === undefined) return undefined;
+            if (expression.operator === "!") return !operand;
+            if (typeof operand !== "number") return undefined;
+            switch (expression.operator) {
+                case "-":
+                    return -operand;
+                case "+":
+                    return operand;
+                case "~":
+                    return ~operand;
+                default:
+                    return undefined;
+            }
+        }
+        case "binary": {
+            const left = foldedConstant(expression.left, known);
+            const right = foldedConstant(expression.right, known);
+            if (typeof left !== "number" || typeof right !== "number")
+                return undefined;
+            switch (expression.operator) {
+                case "+":
+                    return settled(left + right);
+                case "-":
+                    return settled(left - right);
+                case "*":
+                    return settled(left * right);
+                case "/":
+                    return settled(left / right);
+                case "%":
+                    return settled(left % right);
+                case "<<":
+                    return left << right;
+                case ">>":
+                    return left >> right;
+                case ">>>":
+                    return left >>> right;
+                case "&":
+                    return left & right;
+                case "|":
+                    return left | right;
+                case "^":
+                    return left ^ right;
+                case "<":
+                    return left < right;
+                case "<=":
+                    return left <= right;
+                case ">":
+                    return left > right;
+                case ">=":
+                    return left >= right;
+                case "==":
+                case "===":
+                    return left === right;
+                case "!=":
+                case "!==":
+                    return left !== right;
+                default:
+                    return undefined;
+            }
+        }
+        default:
+            return undefined;
+    }
+}
+
+/**
+ * What a function's own code, or one top-level statement, does that decides
+ * which code may have run by a point of the program (`initializedConstants`).
+ */
+interface RunSummary {
+    readonly reads: ReadonlySet<IrLocal>;
+    /** The program functions it runs by name: called or constructed. */
+    readonly runs: ReadonlySet<IrFunction>;
+    /** The function values it makes: a call of a value may run one later. */
+    readonly makes: ReadonlySet<IrFunction>;
+    /** The classes it makes an instance of, or reads as a value: their members become callable. */
+    readonly classes: ReadonlySet<IrClass>;
+    /**
+     * Whether it may run a function value it does not name: a call of a
+     * method or a value, an accessor's read or store, an iteration, a
+     * conversion of an object, a library call handed one.
+     */
+    readonly opaque: boolean;
+}
+
+/** The `RunSummary` of the code `walk` visits. */
+function runSummary(
+    walk: (
+        visit: (expression: IrExpression) => void,
+        visitStatement: (statement: IrStatement) => void,
+    ) => void,
+    accessors: ReadonlySet<string>,
+): RunSummary {
+    const reads = new Set<IrLocal>();
+    const runs = new Set<IrFunction>();
+    const makes = new Set<IrFunction>();
+    const classes = new Set<IrClass>();
+    // A class named to test an instance against: its constructor goes nowhere.
+    const named = new Set<IrExpression>();
+    let opaque = false;
+    const constructs = (cls: IrClass | undefined): void => {
+        for (let current = cls; current; current = current.base)
+            if (current.construct) runs.add(current.construct);
+    };
+    // A key that may name an accessor (`readsRunAccessor`).
+    const keyed = (index: IrExpression): boolean =>
+        !(
+            index.kind === "constant" &&
+            (typeof index.value === "number" ||
+                typeof index.value === "string") &&
+            !accessors.has(String(index.value))
+        );
+    const stores = (target: IrPlace): void => {
+        if (
+            (target.kind === "property" && accessors.has(target.name)) ||
+            (target.kind === "element" && keyed(target.index)) ||
+            (target.kind === "private" &&
+                target.name.member.kind === "accessor")
+        )
+            opaque = true;
+    };
+    // Whether the value a compound store converts first is a primitive:
+    // only a local's type says what its place holds.
+    const holdsPrimitive = (target: IrPlace): boolean =>
+        (target.kind === "local" || target.kind === "static") &&
+        primitiveType(target.local.type);
+    const iterates = (value: IrExpression): void => {
+        if (!isArrayOrTupleType(value.type)) opaque = true;
+    };
+    const spreads = (values: readonly IrArgument[]): void => {
+        for (const value of values) if (value.spread) iterates(value.value);
     };
     const visit = (expression: IrExpression): void => {
-        if (unknown) return;
         switch (expression.kind) {
-            case "call":
-                if (expression.callee.kind === "function")
-                    runs(expression.callee.function);
-                else if (expression.callee.kind !== "intrinsic") unknown = true;
-                for (const argument of expression.arguments) {
-                    const value = unview(argument.value);
-                    if (value.kind === "closure") runs(value.function);
-                }
+            case "local":
+                reads.add(expression.local);
+                return;
+            case "closure":
+                makes.add(expression.function);
+                return;
+            case "class":
+                if (!named.has(expression)) classes.add(expression.class);
                 return;
             case "new":
-                if (expression.class.construct)
-                    runs(expression.class.construct);
+                classes.add(expression.class);
+                constructs(expression.class);
+                spreads(expression.arguments);
                 return;
+            case "new-intrinsic":
+                if (
+                    expression.arguments.some(
+                        (argument) =>
+                            argument.spread || !primitiveValue(argument.value),
+                    )
+                )
+                    opaque = true;
+                return;
+            case "call": {
+                const callee = expression.callee;
+                spreads(expression.arguments);
+                if (callee.kind === "function") runs.add(callee.function);
+                else if (callee.kind === "super") constructs(callee.class);
+                else if (callee.kind === "super-method") {
+                    const method = classMethod(callee.class, callee.name);
+                    if (method) runs.add(method);
+                    else opaque = true;
+                } else if (callee.kind === "intrinsic") {
+                    // A library operation calls what it is handed (a
+                    // callback, an object's conversion), nothing else.
+                    const receiver = callee.receiver;
+                    if (
+                        (receiver !== undefined &&
+                            !primitiveValue(receiver) &&
+                            unview(receiver).kind !== "global") ||
+                        expression.arguments.some(
+                            (argument) => !primitiveValue(argument.value),
+                        )
+                    )
+                        opaque = true;
+                } else opaque = true;
+                return;
+            }
+            case "construct":
             case "await":
             case "yield":
             case "tagged-template":
             case "dynamic-import":
-            case "construct":
             case "super-property":
-                unknown = true;
+            case "iterated":
+            case "object-rest":
+                opaque = true;
                 return;
             case "property":
+                if (accessors.has(expression.name)) opaque = true;
+                return;
             case "element":
-                // A read that may run an accessor (`readsRunAccessor`).
-                if (readsRunAccessor(expression, accessors)) unknown = true;
+                if (keyed(expression.index)) opaque = true;
+                return;
+            case "private": {
+                const member = expression.name.member;
+                if (member.kind === "accessor") opaque = true;
+                else if (member.kind === "method") makes.add(member.function);
+                return;
+            }
+            case "assign": {
+                const operator = expression.operator;
+                stores(expression.target);
+                // A logical operator tests the place's value, no more.
+                if (
+                    operator !== undefined &&
+                    operator !== "&&" &&
+                    operator !== "||" &&
+                    operator !== "??" &&
+                    !(
+                        primitiveValue(expression.value) &&
+                        holdsPrimitive(expression.target)
+                    )
+                )
+                    opaque = true;
+                return;
+            }
+            case "update":
+                stores(expression.target);
+                if (!holdsPrimitive(expression.target)) opaque = true;
+                return;
+            case "delete":
+                stores(expression.target);
+                return;
+            case "binary": {
+                const operator = expression.operator;
+                if (operator === "instanceof") {
+                    const right = unview(expression.right);
+                    if (right.kind === "class") named.add(right);
+                } else if (operator === "in") {
+                    if (!primitiveValue(expression.left)) opaque = true;
+                } else if (
+                    operator !== "===" &&
+                    operator !== "!==" &&
+                    !(
+                        primitiveValue(expression.left) &&
+                        primitiveValue(expression.right)
+                    )
+                )
+                    opaque = true;
+                return;
+            }
+            case "unary":
+                if (
+                    (expression.operator === "-" ||
+                        expression.operator === "+" ||
+                        expression.operator === "~") &&
+                    !primitiveValue(expression.operand)
+                )
+                    opaque = true;
+                return;
+            case "template":
+                if (!expression.values.every(primitiveValue)) opaque = true;
+                return;
+            case "array":
+                spreads(expression.elements);
+                return;
+            case "object-members":
+                for (const member of expression.members) {
+                    if (member.kind === "spread") opaque = true;
+                    else if (member.kind === "accessor") {
+                        if (member.get) makes.add(member.get);
+                        if (member.set) makes.add(member.set);
+                    } else if (
+                        member.kind === "keyed" &&
+                        !primitiveValue(member.key)
+                    )
+                        opaque = true;
+                }
                 return;
         }
     };
-    const result = new Set<IrLocal>();
-    const walk = walker(
-        (expression) => {
-            if (expression.kind === "local") read.add(expression.local);
-            visit(expression);
-        },
-        () => undefined,
-    );
-    for (const statement of program.entry.body.statements) {
-        if (
-            statement.kind === "declare" &&
-            statement.initializer &&
-            plainInitializer(statement.initializer, result) &&
-            !statement.local.reassigned &&
-            !unknown &&
-            !read.has(statement.local) &&
-            ![...(readers.get(statement.local) ?? [])].some((fn) => ran.has(fn))
-        )
-            result.add(statement.local);
-        walk.block({ statements: [statement] });
+    walk(visit, (statement) => {
+        if (statement.kind === "for-of") {
+            if (statement.await) opaque = true;
+            else iterates(statement.iterable);
+        }
+    });
+    return { reads, runs, makes, classes, opaque };
+}
+
+/**
+ * The top-level constants (an initializer of constants and earlier such
+ * constants, `plainInitializer`; nothing reassigns them) no code reads
+ * before their declaration runs, each with its value where generation knows
+ * it (`foldedConstant`).
+ *
+ * The top level runs in order, and each of its statements, like each
+ * function it runs, is taken whole (`RunSummary`). A function runs once the
+ * top level calls it by name, directly or through a function that ran; a
+ * function value runs once code that may call any (`opaque`) follows its
+ * making. The value of a function a top-level binding nothing reassigns
+ * holds is made where the binding is read, and a class's members where the
+ * class is constructed or read as a value: code that ran before a module
+ * was reached names none of its functions, so what it calls reads none of
+ * that module's constants, while a module of an import cycle, or a function
+ * declaration called ahead of the statements it reads, still reaches them.
+ */
+function initializedConstants(program: IrProgram): {
+    readonly initialized: readonly IrLocal[];
+    readonly values: ReadonlyMap<IrLocal, number | boolean>;
+} {
+    const accessors = accessorNames(program);
+    const members = new Map<IrClass, Set<IrFunction>>();
+    const member = (cls: IrClass, fn: IrFunction | undefined): void => {
+        if (!fn) return;
+        const known = members.get(cls);
+        if (known) known.add(fn);
+        else members.set(cls, new Set([fn]));
+    };
+    for (const fn of program.functions) if (fn.owner) member(fn.owner, fn);
+    for (const cls of program.classes) {
+        member(cls, cls.construct);
+        for (const method of cls.methods.values()) member(cls, method);
+        for (const accessor of cls.accessors.values()) {
+            member(cls, accessor.get);
+            member(cls, accessor.set);
+        }
+        for (const method of cls.keyedMethods) member(cls, method.function);
+        for (const name of cls.privates) {
+            if (name.member.kind === "method")
+                member(cls, name.member.function);
+            else if (name.member.kind === "accessor") {
+                member(cls, name.member.get);
+                member(cls, name.member.set);
+            }
+        }
     }
-    return [...result];
+    const summaries = new Map<IrFunction, RunSummary>();
+    const summaryOf = (fn: IrFunction): RunSummary => {
+        let summary = summaries.get(fn);
+        if (!summary) {
+            summary = runSummary(
+                (visit, visitStatement) =>
+                    walkFunction(fn, visit, visitStatement),
+                accessors,
+            );
+            summaries.set(fn, summary);
+        }
+        return summary;
+    };
+    // Whether a call of the function may run a function value: it, or a
+    // function it runs by name, is opaque.
+    const reaches = new Map<IrFunction, boolean>();
+    const reachesOpaque = (fn: IrFunction): boolean => {
+        const known = reaches.get(fn);
+        if (known !== undefined) return known;
+        const seen = new Set([fn]);
+        const open = [fn];
+        for (let at = open.pop(); at; at = open.pop()) {
+            if (reaches.get(at) === true || summaryOf(at).opaque) {
+                reaches.set(fn, true);
+                return true;
+            }
+            if (reaches.get(at) === false) continue;
+            for (const next of summaryOf(at).runs)
+                if (!seen.has(next)) {
+                    seen.add(next);
+                    open.push(next);
+                }
+        }
+        for (const closed of seen) reaches.set(closed, false);
+        return false;
+    };
+
+    const read = new Set<IrLocal>();
+    const ran = new Set<IrFunction>();
+    const made = new Set<IrFunction>();
+    const reached = new Set<IrClass>();
+    /** The function values made and not run. */
+    const waiting = new Set<IrFunction>();
+    /** The function each top-level binding nothing reassigns holds. */
+    const bound = new Map<IrLocal, IrFunction>();
+    const make = (fn: IrFunction): void => {
+        if (made.has(fn) || ran.has(fn)) return;
+        made.add(fn);
+        waiting.add(fn);
+    };
+    const reach = (cls: IrClass | undefined): void => {
+        for (let current = cls; current; current = current.base) {
+            if (reached.has(current)) return;
+            reached.add(current);
+            for (const fn of members.get(current) ?? []) make(fn);
+        }
+    };
+    /**
+     * Runs one top-level statement: what it does, then every function that
+     * runs by name; where any of it is opaque, every function value made
+     * by then, and what those run and make in turn.
+     */
+    const runStatement = (statement: RunSummary): void => {
+        const open: IrFunction[] = [];
+        let callsAny = false;
+        const absorb = (summary: RunSummary): void => {
+            for (const local of summary.reads) {
+                read.add(local);
+                const held = bound.get(local);
+                if (held) make(held);
+            }
+            for (const fn of summary.makes) make(fn);
+            for (const cls of summary.classes) reach(cls);
+            for (const fn of summary.runs) open.push(fn);
+            if (summary.opaque) callsAny = true;
+        };
+        absorb(statement);
+        for (;;) {
+            const fn = open.pop();
+            if (fn) {
+                waiting.delete(fn);
+                if (ran.has(fn)) callsAny ||= reachesOpaque(fn);
+                else {
+                    ran.add(fn);
+                    // A member runs on its class or an instance: `this`
+                    // reaches the class's other members.
+                    reach(fn.owner);
+                    absorb(summaryOf(fn));
+                }
+            } else if (callsAny && waiting.size > 0) {
+                for (const made of waiting) open.push(made);
+                waiting.clear();
+            } else return;
+        }
+    };
+
+    const initialized = new Set<IrLocal>();
+    const values = new Map<IrLocal, number | boolean>();
+    for (const statement of program.entry.body.statements) {
+        if (statement.kind === "declare" && statement.initializer) {
+            const local = statement.local;
+            const initializer = unview(statement.initializer);
+            if (initializer.kind === "closure" && !local.reassigned) {
+                bound.set(local, initializer.function);
+                continue;
+            }
+            if (
+                !local.reassigned &&
+                !read.has(local) &&
+                plainInitializer(statement.initializer, initialized)
+            ) {
+                initialized.add(local);
+                const value = foldedConstant(statement.initializer, values);
+                if (value !== undefined) values.set(local, value);
+            }
+        }
+        runStatement(
+            runSummary(
+                (visit, visitStatement) =>
+                    walker(visit, visitStatement).block({
+                        statements: [statement],
+                    }),
+                accessors,
+            ),
+        );
+    }
+    return { initialized: [...initialized], values };
 }
 
 function isConstant(expression: IrExpression): boolean {
@@ -1410,6 +1817,44 @@ function webHeaders(
     return [...headers];
 }
 
+/** The most statements a function every unit defines inline holds (`inlineLeaf`). */
+const INLINE_LEAF_STATEMENTS = 6;
+
+/** An access site's inline cache: its accessor's name and the cache's kind. */
+interface CacheSite {
+    readonly name: string;
+    readonly kind: "PropertyCache" | "MethodCache";
+}
+
+/** The name of the inline caches of the translation unit at `path` (`siteCacheDeclarations`). */
+function siteCachesName(path: string): string {
+    return `caches_${createHash("sha256").update(path).digest("hex").slice(0, 12)}`;
+}
+
+/**
+ * The declarations of the access sites sharing one block of their thread
+ * (`bbl::ir::SiteCaches`), named `name`: the block, which thread storage
+ * holds by one pointer, then each site's accessor, the sites of a kind
+ * numbered from zero. No site, no declaration.
+ */
+function siteCacheDeclarations(
+    name: string,
+    sites: readonly CacheSite[],
+): { readonly block: string; readonly accessors: readonly string[] } {
+    const counts = { PropertyCache: 0, MethodCache: 0 };
+    const accessors = sites.map(
+        (site) =>
+            `inline bbl::ir::${site.kind}& ${site.name}() { return ${name}::${site.kind === "PropertyCache" ? "property" : "method"}(${counts[site.kind]++}); }`,
+    );
+    return {
+        block:
+            sites.length > 0
+                ? `struct ${name}_sites;\nusing ${name} = bbl::ir::SiteCaches<${name}_sites, ${counts.PropertyCache}, ${counts.MethodCache}>;`
+                : "",
+        accessors,
+    };
+}
+
 function headerIncludes(headers: readonly string[]): string[] {
     return [...new Set(headers)]
         .sort()
@@ -1451,17 +1896,22 @@ class ProgramEmitter {
     private readonly globals = new Set<IrLocal>();
     /** The classes' statics: globals no declaration initializes. */
     private readonly statics = new Set<IrLocal>();
+    /**
+     * The top-level constants generation knows the value of, each with its
+     * C++ value: an `inline constexpr` every unit reads, with no storage,
+     * no initialization and nothing to reset (`initializedConstants`).
+     */
+    private readonly constants = new Map<IrLocal, string>();
     /** The functions taking a receiver: methods, functions reading `this`, and those passing it on. */
     private readonly withSelf = new Set<IrFunction>();
+    /** Each function's answer to `inlineLeaf`: false while it is asked, so one that calls itself is none. */
+    private readonly inlineLeaves = new Map<IrFunction, boolean>();
     private readonly capturedValues = new Map<IrLocal, boolean>();
     private readonly capturingFunctions = new Map<IrLocal, IrFunction[]>();
     /** The string locals read through their code units (`findStringIndexes`). */
     private readonly stringIndexes = new Set<IrLocal>();
     /** The inline caches of the property and method access sites. */
-    private readonly caches: {
-        readonly name: string;
-        readonly decl: string;
-    }[] = [];
+    private readonly caches: CacheSite[] = [];
     /** The library globals read as values, each one namespace-scope function. */
     private readonly globalValues = new Map<string, string>();
     /** The classes' private names, each a `bbl::ir::PrivateName`; a method read as a value has a `bbl::ir::Method` too. */
@@ -1576,9 +2026,19 @@ class ProgramEmitter {
             )
                 this.globals.add(statement.local);
         // A global no code can read before its declaration runs needs no
-        // binding to check: a plain global.
-        for (const local of initializedConstants(program))
-            if (this.globals.has(local)) this.statics.add(local);
+        // binding to check: a plain global, or, where generation knows its
+        // value and storage holds it as that number or boolean, no global.
+        const constants = initializedConstants(program);
+        for (const local of constants.initialized) {
+            if (!this.globals.has(local)) continue;
+            this.statics.add(local);
+            const value = constants.values.get(local);
+            const kind = this.heldOf(local);
+            if (typeof value === "number" && kind === "number")
+                this.constants.set(local, doubleCpp(value));
+            else if (typeof value === "boolean" && kind === "boolean")
+                this.constants.set(local, String(value));
+        }
         this.findReceivers();
         this.findPrivateNames();
         this.accessorNames = accessorNames(program);
@@ -1646,7 +2106,27 @@ class ProgramEmitter {
                 this.lines(cls, () => this.constructionThunk(cls)),
             ),
         );
-        const allUnits = [...fnUnits, ...clsUnits, ...thunkUnits];
+        // The leaves every unit defines with the shared declarations
+        // (`inlineLeaf`), each with its definition; one whose spelling took
+        // a cache or a header stays in its unit.
+        const leafDefinitions = new Map<IrFunction, readonly string[]>();
+        for (const [index, fn] of functions.entries()) {
+            const unit = fnUnits[index]!;
+            if (
+                unit.lines.length > 0 &&
+                unit.cacheStart === unit.cacheEnd &&
+                unit.headers.length === 0 &&
+                this.inlineLeaf(fn)
+            )
+                leafDefinitions.set(fn, unit.lines);
+        }
+        const allUnits = [
+            ...fnUnits.filter(
+                (_, index) => !leafDefinitions.has(functions[index]!),
+            ),
+            ...clsUnits,
+            ...thunkUnits,
+        ];
         const totalDefBytes = allUnits.reduce(
             (sum, u) => sum + u.lines.reduce((s, l) => s + l.length + 1, 0),
             0,
@@ -1724,12 +2204,16 @@ class ProgramEmitter {
             readonly names: readonly string[];
             readonly text: string;
         }[] = [];
+        // A leaf's definition follows every function's declaration, so one
+        // leaf calls another whatever their order.
+        const leafDefinitionEntries: typeof forwardDeclEntries = [];
         for (const fn of functions) {
             const settled = this.storage.settled(fn);
             const tagged = this.isTaggedClosure(fn);
             const fnName = this.functionNames.get(fn)!;
+            const leaf = leafDefinitions.get(fn);
             const lines = this.lines(fn, () => [
-                `${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
+                `${leaf ? "inline " : ""}${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
                 ...(tagged ? [`inline constexpr char ${fnName}_tag = 0;`] : []),
             ]);
             if (lines.length > 0) {
@@ -1740,6 +2224,11 @@ class ProgramEmitter {
                     ],
                     text: lines.join("\n"),
                 });
+                if (leaf)
+                    leafDefinitionEntries.push({
+                        names: [fnName],
+                        text: `inline ${leaf.join("\n").trimEnd()}`,
+                    });
             }
         }
         for (const cls of classes) {
@@ -1781,7 +2270,16 @@ class ProgramEmitter {
                         ? stored
                         : `bbl::ir::Binding<${stored}>`;
                     const name = this.localBaseName(local);
-                    if (this.lazyGlobal(local)) {
+                    const constant = this.constants.get(local);
+                    if (constant !== undefined) {
+                        const decl = `inline constexpr ${stored} ${name} = ${constant};`;
+                        entries.push({
+                            name,
+                            externDecl: decl,
+                            sharedDef: "",
+                            standaloneDef: decl,
+                        });
+                    } else if (this.lazyGlobal(local)) {
                         const body = `${type}& ${name}() { struct Slot { ${type} value{}; }; return bbl::js::realm_scratch<Slot>().value; }`;
                         entries.push({
                             name,
@@ -1816,6 +2314,13 @@ class ProgramEmitter {
             ...this.classShapes.values(),
         ];
 
+        const unitCacheLines = (
+            name: string,
+            sites: readonly CacheSite[],
+        ): string[] => {
+            const { block, accessors } = siteCacheDeclarations(name, sites);
+            return block ? [block, ...accessors] : [];
+        };
         const buildStandalone = (entryLines: readonly string[]): string => {
             const bodySections = [
                 ...this.recordReaders.values(),
@@ -1825,11 +2330,12 @@ class ProgramEmitter {
                           `thread_local bbl::StoredEngine ${STORED_ENGINE_HANDLE_CPP};`,
                       ]
                     : []),
-                ...this.caches.map((c) => c.decl),
+                ...unitCacheLines(siteCachesName("main.cpp"), this.caches),
                 ...this.globalDefinitions.map((g) => g.decl),
                 ...(this.engineProgram?.native.cpp() ?? []),
                 "",
                 ...forwardDeclEntries.map((entry) => entry.text),
+                ...leafDefinitionEntries.map((entry) => entry.text),
                 "",
                 ...classDefs,
                 ...allUnits.flatMap((u) => u.lines),
@@ -1919,47 +2425,45 @@ class ProgramEmitter {
         collectCaches(classDefs);
         collectCaches(this.engineProgram?.native.bodies() ?? []);
 
+        /**
+         * The caches of the unit at `path` no shared definition reaches:
+         * their declarations, and the statement forgetting what they hold.
+         */
         const unitLocalCaches = (
+            path: string,
             units: readonly {
                 readonly cacheStart: number;
                 readonly cacheEnd: number;
             }[],
-        ): { readonly decls: string[]; readonly names: string[] } => {
-            const decls: string[] = [];
-            const names: string[] = [];
-            for (const u of units) {
-                for (let ci = u.cacheStart; ci < u.cacheEnd; ci++) {
-                    const { name, decl } = this.caches[ci]!;
-                    if (!sharedCacheNames.has(name)) {
-                        decls.push(
-                            decl.replace(
-                                /^thread_local /,
-                                "static thread_local ",
-                            ),
-                        );
-                        names.push(name);
-                    }
-                }
-            }
-            return { decls, names };
+        ): UnitCaches => {
+            const sites = units.flatMap((u) =>
+                this.caches
+                    .slice(u.cacheStart, u.cacheEnd)
+                    .filter((site) => !sharedCacheNames.has(site.name)),
+            );
+            const name = siteCachesName(path);
+            return {
+                decls: unitCacheLines(name, sites),
+                reset: sites.length > 0 ? `${name}::reset();` : undefined,
+            };
         };
 
+        interface UnitCaches {
+            readonly decls: readonly string[];
+            readonly reset: string | undefined;
+        }
+        /** The function forgetting a unit's caches, which the entry calls on realm teardown. */
         const resetNameFor = (
             path: string,
-            localCaches: { readonly names: readonly string[] },
+            localCaches: UnitCaches,
         ): string | undefined =>
-            localCaches.names.length > 0
-                ? `reset_caches_${createHash("sha256").update(path).digest("hex").slice(0, 12)}`
-                : undefined;
+            localCaches.reset ? `reset_${siteCachesName(path)}` : undefined;
 
         interface PlannedUnit {
             readonly source: string;
             readonly path: string;
             readonly pieces: readonly UnitPiece[];
-            readonly localCaches: {
-                readonly decls: string[];
-                readonly names: string[];
-            };
+            readonly localCaches: UnitCaches;
             readonly resetName: string | undefined;
         }
         const plannedUnits: PlannedUnit[] = [];
@@ -1967,7 +2471,7 @@ class ProgramEmitter {
             const stem = `sources/${sourceUnitStem(root, source)}`;
             for (const [partIndex, pieces] of parts.entries()) {
                 const path = uniquePath(stem, partIndex);
-                const localCaches = unitLocalCaches(pieces);
+                const localCaches = unitLocalCaches(path, pieces);
                 plannedUnits.push({
                     source,
                     path,
@@ -2082,7 +2586,7 @@ class ProgramEmitter {
                     const stepName = `entry_step_${k}`;
                     entryStepNames.push(stepName);
                     const path = uniquePath("sources/_entry", k);
-                    const localCaches = unitLocalCaches(chunk);
+                    const localCaches = unitLocalCaches(path, chunk);
                     const wrappedPiece: UnitPiece = {
                         source: entryFile,
                         headers: chunk.flatMap((p) => p.headers),
@@ -2116,42 +2620,35 @@ class ProgramEmitter {
         const unitResetNames = plannedUnits
             .map((u) => u.resetName)
             .filter((name): name is string => name !== undefined);
-        const entryLocalCacheStart = entryOutlined
-            ? this.caches.length
-            : entryCacheStart;
-        const entryUnit = {
-            source: entryFile,
-            lines: this.wrapEntry(
-                entryOutlined
-                    ? entryStepNames.map((name) => `${name}();`)
-                    : entryBody,
-                {
-                    skipGlobals: true,
-                    skipAllCaches: true,
-                    extraResets: [
-                        "reset_shared_globals();",
-                        "reset_shared_caches();",
-                        ...unitResetNames.map((name) => `${name}();`),
-                    ],
-                    localCacheStart: entryLocalCacheStart,
-                },
-            ),
-            cacheStart: entryLocalCacheStart,
-            cacheEnd: this.caches.length,
-        };
-        // Re-scan caches that `entryDefinition` may have emitted inside shared definitions.
+        // Re-scan caches that the entry may have emitted inside shared definitions.
         collectCaches(this.globalDefinitions.map((g) => g.decl));
-        const sharedCacheDecls: {
-            readonly name: string;
-            readonly decl: string;
-        }[] = [];
-        const sharedCacheResets: string[] = [];
-        for (const { name, decl } of this.caches) {
-            if (sharedCacheNames.has(name)) {
-                sharedCacheDecls.push({ name, decl: `inline ${decl}` });
-                sharedCacheResets.push(`${name} = {};`);
-            }
-        }
+        const entryLocalCaches = unitLocalCaches("main.cpp", [
+            {
+                cacheStart: entryOutlined
+                    ? this.caches.length
+                    : entryCacheStart,
+                cacheEnd: this.caches.length,
+            },
+        ]);
+        const entryLines = this.wrapEntry(
+            entryOutlined
+                ? entryStepNames.map((name) => `${name}();`)
+                : entryBody,
+            [
+                ...(entryLocalCaches.reset ? [entryLocalCaches.reset] : []),
+                "reset_shared_globals();",
+                "reset_shared_caches();",
+                ...unitResetNames.map((name) => `${name}();`),
+            ],
+        );
+        const sharedCachesName = "caches_shared";
+        const sharedSites = this.caches.filter((site) =>
+            sharedCacheNames.has(site.name),
+        );
+        const sharedCaches = siteCacheDeclarations(
+            sharedCachesName,
+            sharedSites,
+        );
 
         // Index every shared declaration by its declared identifier(s) and phase
         // so each translation unit receives only what it transitively reaches.
@@ -2203,7 +2700,7 @@ class ProgramEmitter {
         const globalBodies: string[] = [];
         for (const g of globalEntries()) {
             addDecl(5, [g.name], g.externDecl);
-            globalBodies.push(g.sharedDef);
+            if (g.sharedDef) globalBodies.push(g.sharedDef);
         }
         if (this.engineProgram?.facts.engineLocal) {
             addDecl(
@@ -2213,9 +2710,10 @@ class ProgramEmitter {
             );
         }
 
-        // Phase 6: shared inline caches.
-        for (const { name, decl } of sharedCacheDecls) {
-            addDecl(6, [name], decl);
+        // Phase 6: shared inline caches, their block first.
+        addDecl(6, [sharedCachesName], sharedCaches.block);
+        for (const [index, site] of sharedSites.entries()) {
+            addDecl(6, [site.name], sharedCaches.accessors[index]!);
         }
 
         // Phase 7: engine native helper prototypes (bodies in `sources/_shared.cpp`).
@@ -2226,6 +2724,11 @@ class ProgramEmitter {
         // Phase 8: function, constructor, and dynamic-thunk forward declarations.
         for (const entry of forwardDeclEntries) {
             addDecl(8, entry.names, entry.text);
+        }
+
+        // Phase 8.5: the inline leaves' definitions.
+        for (const entry of leafDefinitionEntries) {
+            addDecl(8.5, entry.names, entry.text);
         }
 
         // Phase 9: inline library-global helpers (`firstUseGlobal`).
@@ -2367,14 +2870,6 @@ class ProgramEmitter {
         ];
         files.set(headerPath, applicationHpp);
 
-        const sharedGlobalResetStmts: string[] = [];
-        for (const local of this.globals) {
-            if (!this.lazyGlobal(local))
-                sharedGlobalResetStmts.push(`${this.localName(local)} = {};`);
-        }
-        if (this.engineProgram?.facts.engineLocal) {
-            sharedGlobalResetStmts.push(`${STORED_ENGINE_HANDLE_CPP} = {};`);
-        }
         const chunkedResetHelper = (
             fnName: string,
             stmts: readonly string[],
@@ -2402,11 +2897,8 @@ class ProgramEmitter {
                   ]
                 : []),
             ...(this.engineProgram?.native.bodies() ?? []),
-            ...chunkedResetHelper(
-                "reset_shared_globals",
-                sharedGlobalResetStmts,
-            ),
-            ...chunkedResetHelper("reset_shared_caches", sharedCacheResets),
+            ...chunkedResetHelper("reset_shared_globals", this.globalResets()),
+            `void reset_shared_caches() { ${sharedSites.length > 0 ? `${sharedCachesName}::reset(); ` : ""}}`,
         ];
         const sharedInclude = relative(
             dirname(sharedPath),
@@ -2433,9 +2925,7 @@ class ProgramEmitter {
             const unitBodyLines = [
                 ...unit.localCaches.decls,
                 ...(unit.resetName
-                    ? [
-                          `void ${unit.resetName}() { ${unit.localCaches.names.map((c) => `${c} = {};`).join(" ")} }`,
-                      ]
+                    ? [`void ${unit.resetName}() { ${unit.localCaches.reset} }`]
                     : []),
                 ...unit.pieces.flatMap((p) => p.lines),
             ];
@@ -2469,8 +2959,7 @@ class ProgramEmitter {
             });
         }
 
-        const entryLocalCaches = unitLocalCaches([entryUnit]);
-        const entryBodyLines = [...entryLocalCaches.decls, ...entryUnit.lines];
+        const entryBodyLines = [...entryLocalCaches.decls, ...entryLines];
         const mainText = frame
             ? frame.main(
                   this.engineProgram?.facts.realm
@@ -6484,14 +6973,152 @@ class ProgramEmitter {
         });
     }
 
-    /** A new inline cache for an access site, declared thread-local at namespace scope. */
-    private cache(kind: "PropertyCache" | "MethodCache"): string {
+    /**
+     * Whether a function is a small leaf every unit defines `inline`, with
+     * the shared declarations, so a call of it inlines across units: no
+     * receiver, not async or a generator; numbers and booleans in, one
+     * out; at most `INLINE_LEAF_STATEMENTS` statements of branches,
+     * returns and arithmetic over its own locals and the constants every
+     * unit reads (`constants`), calling only `Math` and other such leaves.
+     */
+    private inlineLeaf(fn: IrFunction): boolean {
+        const known = this.inlineLeaves.get(fn);
+        if (known !== undefined) return known;
+        this.inlineLeaves.set(fn, false);
+        const scalar = (kind: Held): boolean =>
+            kind === "number" || kind === "boolean";
+        const own = (local: IrLocal): boolean =>
+            local.function === fn &&
+            !local.captured &&
+            scalar(this.localHeld(local));
+        const expression = (value: IrExpression): boolean => {
+            if (!scalar(this.heldOf(value))) return false;
+            switch (value.kind) {
+                case "constant":
+                    return true;
+                case "view":
+                    return expression(value.value);
+                case "local":
+                    return own(value.local) || this.constants.has(value.local);
+                case "unary":
+                    return (
+                        value.operator !== "typeof" &&
+                        value.operator !== "void" &&
+                        expression(value.operand)
+                    );
+                case "binary":
+                    return (
+                        value.operator !== "in" &&
+                        value.operator !== "instanceof" &&
+                        expression(value.left) &&
+                        expression(value.right)
+                    );
+                case "logical":
+                    return (
+                        value.operator !== "??" &&
+                        expression(value.left) &&
+                        expression(value.right)
+                    );
+                case "conditional":
+                    return (
+                        expression(value.test) &&
+                        expression(value.then) &&
+                        expression(value.otherwise)
+                    );
+                case "assign":
+                    return (
+                        value.target.kind === "local" &&
+                        own(value.target.local) &&
+                        value.operator !== "??" &&
+                        expression(value.value)
+                    );
+                case "update":
+                    return (
+                        value.target.kind === "local" && own(value.target.local)
+                    );
+                case "call": {
+                    const callee = value.callee;
+                    if (
+                        value.optional ||
+                        !value.arguments.every(
+                            (argument) =>
+                                !argument.spread && expression(argument.value),
+                        )
+                    )
+                        return false;
+                    if (callee.kind === "intrinsic")
+                        return (
+                            callee.receiver === undefined &&
+                            callee.name.startsWith("Math.") &&
+                            callee.name !== "Math.random"
+                        );
+                    return (
+                        callee.kind === "function" &&
+                        callee.receiver === undefined &&
+                        value.arguments.length ===
+                            callee.function.parameters.length &&
+                        this.inlineLeaf(callee.function)
+                    );
+                }
+                default:
+                    return false;
+            }
+        };
+        let statements = 0;
+        const block = (body: IrBlock): boolean =>
+            body.statements.every((statement) => {
+                if (++statements > INLINE_LEAF_STATEMENTS) return false;
+                switch (statement.kind) {
+                    case "declare":
+                        return (
+                            own(statement.local) &&
+                            (!statement.initializer ||
+                                expression(statement.initializer))
+                        );
+                    case "expression":
+                        return expression(statement.value);
+                    case "return":
+                        return (
+                            statement.value !== undefined &&
+                            expression(statement.value)
+                        );
+                    case "if":
+                        return (
+                            expression(statement.test) &&
+                            block(statement.then) &&
+                            (!statement.otherwise || block(statement.otherwise))
+                        );
+                    case "block":
+                        return block(statement.body);
+                    default:
+                        return false;
+                }
+            });
+        const answer =
+            fn !== this.program.entry &&
+            !fn.owner &&
+            !fn.async &&
+            !fn.generator &&
+            !this.constructors.has(fn) &&
+            !this.withSelf.has(fn) &&
+            this.storage.reachable(fn) &&
+            scalar(held(this.resultRepresentation(fn))) &&
+            fn.parameters.every(
+                (parameter) =>
+                    !parameter.rest &&
+                    !parameter.initializer &&
+                    own(parameter.local),
+            ) &&
+            block(fn.body);
+        this.inlineLeaves.set(fn, answer);
+        return answer;
+    }
+
+    /** A new inline cache for an access site: its accessor's call (`siteCacheDeclarations`). */
+    private cache(kind: CacheSite["kind"]): string {
         const name = `cache_${this.scopePrefix}${this.caches.length - this.firstCache}`;
-        this.caches.push({
-            name,
-            decl: `thread_local bbl::ir::${kind} ${name};`,
-        });
-        return name;
+        this.caches.push({ name, kind });
+        return `${name}()`;
     }
 
     /**
@@ -7195,48 +7822,32 @@ class ProgramEmitter {
         ];
     }
 
-    /** Statements clearing every non-lazy thread-local global and inline cache on realm teardown. */
-    private realmExitResets(options?: {
-        readonly skipGlobals?: boolean;
-        readonly skipAllCaches?: boolean;
-        readonly extraResets?: readonly string[];
-        readonly localCacheStart?: number;
-    }): string[] {
+    /** Statements clearing every non-lazy thread-local global on realm teardown. */
+    private globalResets(): string[] {
         const resets: string[] = [];
-        const seen = new Set<string>();
-        const reset = (name: string): void => {
-            if (seen.has(name)) return;
-            seen.add(name);
-            resets.push(`${name} = {};`);
-        };
-        if (!options?.skipGlobals) {
-            for (const local of this.globals) {
-                if (!this.lazyGlobal(local)) reset(this.localName(local));
-            }
-            if (this.engineProgram?.facts.engineLocal)
-                reset(STORED_ENGINE_HANDLE_CPP);
-        }
-        const start = options?.skipAllCaches
-            ? (options.localCacheStart ?? this.caches.length)
-            : 0;
-        for (let index = start; index < this.caches.length; ++index)
-            reset(this.caches[index]!.name);
-        if (options?.extraResets) resets.push(...options.extraResets);
+        for (const local of this.globals)
+            if (!this.lazyGlobal(local) && !this.constants.has(local))
+                resets.push(`${this.localName(local)} = {};`);
+        if (this.engineProgram?.facts.engineLocal)
+            resets.push(`${STORED_ENGINE_HANDLE_CPP} = {};`);
         return resets;
     }
 
-    /** Wraps an already-emitted entry body with its realm-exit reset registration. */
+    /**
+     * Wraps an already-emitted entry body with its realm-exit reset
+     * registration: `resets`, by default a single unit's globals and inline
+     * caches.
+     */
     private wrapEntry(
         body: readonly string[],
-        resetOptions?: {
-            readonly skipGlobals?: boolean;
-            readonly skipAllCaches?: boolean;
-            readonly extraResets?: readonly string[];
-            readonly localCacheStart?: number;
-        },
+        resets: readonly string[] = [
+            ...this.globalResets(),
+            ...(this.caches.length > 0
+                ? [`${siteCachesName("main.cpp")}::reset();`]
+                : []),
+        ],
     ): string[] {
         const entry = this.program.entry;
-        const resets = this.realmExitResets(resetOptions);
         const setup =
             resets.length > 0
                 ? [`bbl::ir::on_realm_exit([] { ${resets.join(" ")} });`]
@@ -7252,14 +7863,10 @@ class ProgramEmitter {
     }
 
     /** The entry; a module awaiting at its top level is a coroutine. */
-    private entryDefinition(resetOptions?: {
-        readonly skipAllCaches?: boolean;
-        readonly extraResets?: readonly string[];
-        readonly localCacheStart?: number;
-    }): string[] {
+    private entryDefinition(): string[] {
         const entry = this.program.entry;
         const scope = this.scopeOf(entry, entry.async ? "value" : "void");
-        return this.wrapEntry(this.functionBody(entry, scope), resetOptions);
+        return this.wrapEntry(this.functionBody(entry, scope));
     }
 
     /** Record that an IR `await` at `node` was emitted inside all active tracking scopes. */
@@ -7957,6 +8564,8 @@ class ProgramEmitter {
                 // static method's no read takes, whose promise no value
                 // holds (`IrStorage.settled`).
                 if (this.storage.calledOnly(local)) return [];
+                // A constant every unit reads by value has nothing to run.
+                if (this.constants.has(local)) return [];
                 if (
                     statement.initializer?.kind === "closure" &&
                     this.storage.settled(statement.initializer.function)

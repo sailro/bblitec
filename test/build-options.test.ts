@@ -364,6 +364,27 @@ test("minimal mode has dedicated MSVC and clang-cl size flags", () => {
     assert.match(block, /INTERFACE -Os -ffunction-sections/);
 });
 
+test("speed builds fold what nothing reaches and round with SSE4.1 on x64 clang-cl alone", () => {
+    const cmake = readFileSync("native/CMakeLists.txt", "utf8");
+    const start = cmake.indexOf(
+        "\nelseif(MSVC)",
+        cmake.indexOf("if(BBLITE_MINSIZE)"),
+    );
+    assert.ok(start > 0);
+    const block = cmake.slice(start, cmake.indexOf("\nendif()", start));
+    assert.match(block, /bblite_core INTERFACE \/Gy \/Gw\)/);
+    assert.match(
+        block,
+        /\$<\$<CONFIG:Release,RelWithDebInfo>:\/OPT:REF;\/OPT:ICF;\/INCREMENTAL:NO>/,
+    );
+    assert.match(
+        block,
+        /CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND\s+CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"\)[\s\S]*\/clang:-msse4\.1>/,
+    );
+    assert.equal(cmake.match(/-msse4\.1/g)?.length, 1);
+    assert.doesNotMatch(cmake, /-mfma|-mavx|-ffast-math|\/fp:fast/);
+});
+
 test("the trimmed SDL build has a separate audio-capable variant", () => {
     const script = readFileSync("tools/build-sdl-min.ps1", "utf8");
     assert.match(script, /\[switch\]\$EnableAudio/);

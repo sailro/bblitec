@@ -1994,6 +1994,54 @@ struct MethodCache {
     }
 };
 
+/**
+ * The inline caches of the access sites of one generated translation unit,
+ * which `Unit` names, on one thread: a block of the thread (`js::ThreadBlock`)
+ * made at the unit's first access there, so thread storage holds one pointer
+ * for the unit instead of a cache for each site. The caches own nothing: the
+ * block is freed as it is.
+ */
+template <typename Unit, std::size_t Properties, std::size_t Methods> class SiteCaches {
+public:
+    [[nodiscard]] static PropertyCache& property(std::size_t site) {
+        return block().properties[site];
+    }
+    [[nodiscard]] static MethodCache& method(std::size_t site) { return block().methods[site]; }
+
+    /** Forgets what the thread's sites hold: the shapes they name end with their realm. */
+    static void reset() noexcept {
+        if (block_ != nullptr) {
+            block_->properties.fill({});
+            block_->methods.fill({});
+        }
+    }
+
+private:
+    struct Block final : js::ThreadBlock {
+        std::array<PropertyCache, Properties> properties{};
+        std::array<MethodCache, Methods> methods{};
+    };
+
+    [[nodiscard]] static Block& block() {
+        if (block_ == nullptr) [[unlikely]]
+            create();
+        return *block_;
+    }
+
+    BBLITE_NOINLINE static void create() {
+        auto made = std::make_unique<Block>();
+        const auto retire = [](js::ThreadBlock* held) noexcept {
+            block_ = nullptr;
+            delete static_cast<Block*>(held);
+        };
+        if (!js::adopt_thread_block(*made, retire))
+            throw std::logic_error("An access site ran after its thread retired its caches.");
+        block_ = made.release();
+    }
+
+    inline static thread_local Block* block_ = nullptr;
+};
+
 // ── builtin errors ────────────────────────────────────────────────────
 
 inline const Class error_class{"Error", nullptr, {}, {}, nullptr, {}};

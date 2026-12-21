@@ -432,12 +432,57 @@ template <typename T> struct SharedBlock final : Node {
 };
 } // namespace gc
 
+/**
+ * A heap block one thread owns until it exits. Thread storage is copied whole
+ * for every thread at its start, so a table most threads never touch lives in
+ * a block instead, behind a pointer in thread storage: created at its first
+ * use on the thread and retired with it, newest first.
+ */
+struct ThreadBlock {
+    /** Clears the thread's pointer to the block, then frees it. */
+    using Retire = void (*)(ThreadBlock*) noexcept;
+    ThreadBlock* next = nullptr;
+    Retire retire = nullptr;
+};
+
+namespace detail {
+
+/** Set once the thread retired its blocks: a block made later finds no owner. */
+inline thread_local bool thread_blocks_retired = false;
+
+struct ThreadBlocks {
+    ThreadBlock* newest = nullptr;
+    ~ThreadBlocks() {
+        thread_blocks_retired = true;
+        while (newest != nullptr) {
+            ThreadBlock* block = std::exchange(newest, newest->next);
+            block->retire(block);
+        }
+    }
+};
+
+} // namespace detail
+
+/**
+ * Hands a new block to the thread, which retires it at its exit; false, the
+ * block staying the caller's, once the thread retired its blocks.
+ */
+[[nodiscard]] inline bool adopt_thread_block(ThreadBlock& block,
+                                             ThreadBlock::Retire retire) noexcept {
+    if (detail::thread_blocks_retired)
+        return false;
+    static thread_local detail::ThreadBlocks blocks;
+    block.retire = retire;
+    block.next = std::exchange(blocks.newest, &block);
+    return true;
+}
+
 namespace detail {
 
 /**
- * Heap allocations the thread's recycled lists hold: every kept item (and its
- * retained buffer, if any). Allocation accounting subtracts it, so memory a
- * list keeps for reuse is not counted as outstanding.
+ * Heap allocations the thread's recycled lists hold: each list's own block and
+ * every kept item (and its retained buffer, if any). Allocation accounting
+ * subtracts it, so memory a list keeps for reuse is not counted as outstanding.
  */
 inline thread_local std::size_t recycled_allocations_held = 0;
 
@@ -461,8 +506,7 @@ struct CountedNodeGuard {
  * the cells, records and containers a frame creates and drops reuse their
  * memory instead of reaching the heap each time. `Free` releases an item the
  * list does not keep. An item released on another thread joins that
- * thread's list. Inline fixed storage keeps list creation allocation-free and
- * noexcept.
+ * thread's list. Inline fixed storage keeps a list one allocation.
  */
 template <typename Item, std::size_t Kept, typename Free> struct RecycledList {
     RecycledList() noexcept = default;
@@ -506,18 +550,34 @@ template <typename Item, std::size_t Kept, typename Free> struct RecycledList {
 template <typename List> inline thread_local List* thread_list = nullptr;
 template <typename List> inline thread_local bool thread_list_retired = false;
 
-template <typename List> struct ThreadListOwner {
+template <typename List> struct ThreadListOwner final : ThreadBlock {
     List list;
-    ~ThreadListOwner() {
-        thread_list<List> = nullptr;
-        thread_list_retired<List> = true;
-    }
 };
 
-/** Initializes the thread's recycled list out of line so callers avoid TLS guard bloat. */
+/**
+ * Creates the thread's recycled list, out of line, as a block of the thread
+ * (`ThreadBlock`): one list per item type would otherwise fill thread storage.
+ * Null where no memory is left, or once the thread retired its blocks.
+ */
 template <typename List> [[nodiscard]] BBLITE_NOINLINE List* init_recycled_list() noexcept {
-    static thread_local ThreadListOwner<List> owner;
-    thread_list<List> = &owner.list;
+    auto* owner = new (std::nothrow) ThreadListOwner<List>;
+    if (owner == nullptr)
+        return nullptr;
+    // The pointer clears before the list frees its items: an item whose
+    // release reaches this list again is freed directly.
+    const auto retire = [](ThreadBlock* block) noexcept {
+        thread_list<List> = nullptr;
+        thread_list_retired<List> = true;
+        --recycled_allocations_held;
+        delete static_cast<ThreadListOwner<List>*>(block);
+    };
+    if (!adopt_thread_block(*owner, retire)) {
+        delete owner;
+        thread_list_retired<List> = true;
+        return nullptr;
+    }
+    ++recycled_allocations_held;
+    thread_list<List> = &owner->list;
     return thread_list<List>;
 }
 

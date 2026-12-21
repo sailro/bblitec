@@ -171,11 +171,14 @@ console.log(first([1, 2], 1, item), second([1, 2], 1, item));
     };
     const { cppFiles, cpp } = compile("");
     const caches = [
-        ...cpp.matchAll(/thread_local bbl::ir::PropertyCache (cache_\w+);/g),
-    ].map((m) => m[1]!);
+        ...cpp.matchAll(
+            /inline bbl::ir::PropertyCache& (cache_\w+)\(\) \{ return (caches_\w+)::property\(\d+\); \}/g,
+        ),
+    ];
     assert.ok(caches.length >= 2);
-    assert.equal(new Set(caches).size, caches.length);
-    for (const name of caches) assert.ok(cpp.includes(`${name} = {};`));
+    assert.equal(new Set(caches.map((m) => m[1])).size, caches.length);
+    for (const [, , block] of caches)
+        assert.ok(cpp.includes(`${block}::reset();`));
     assert.ok(cppFiles.has("sources/second.cpp"));
     for (const change of [
         "console.log(item.bonus);",
@@ -200,6 +203,237 @@ console.log(first([1, 2], 1, item), second([1, 2], 1, item));
             flags: OBSERVE_CONSOLE_FLAGS,
         });
     });
+});
+
+test("constants of literals are constexpr whatever ran before them, and one read ahead of its declaration keeps its check", async (t) => {
+    const source = `
+const holder = { value: 3, read() { return this.value; } };
+const dynamic = holder.read();
+const SCALE = 2.5;
+const NEG_ZERO = -0;
+const DOUBLE = SCALE * 2;
+const FLAG = !0;
+const POWER = SCALE ** 2;
+const RATIO = SCALE / 0;
+function early() { return LATE + 1; }
+let failed = "";
+try { early(); } catch { failed = "unset"; }
+const LATE = 7;
+console.log(dynamic, SCALE, Object.is(NEG_ZERO, -0), DOUBLE, FLAG, POWER, RATIO, failed, early());
+`;
+    const { cpp } = compileIrSource(source, { fileName: "constants.ts" });
+    assert.match(cpp, /^inline constexpr double g\d+_SCALE = 2\.5;$/m);
+    assert.match(cpp, /^inline constexpr double g\d+_NEG_ZERO = -0\.0;$/m);
+    assert.match(cpp, /^inline constexpr double g\d+_DOUBLE = 5\.0;$/m);
+    assert.match(cpp, /^inline constexpr bool g\d+_FLAG = true;$/m);
+    // Nothing initializes or resets a constant of the generated code.
+    assert.doesNotMatch(
+        cpp,
+        /g\d+_(?:SCALE|NEG_ZERO|DOUBLE|FLAG)(?:\.init\(|\.ref\(| = \{\})/,
+    );
+    // A power is the platform's, and C++ has no constant of a division by zero.
+    assert.doesNotMatch(cpp, /constexpr \w+ g\d+_(?:POWER|RATIO|LATE)\b/);
+    assert.match(cpp, /^thread_local bbl::ir::Binding<double> g\d+_LATE;$/m);
+    assert.match(cpp, /g\d+_LATE\.ref\("LATE"\)/);
+    await expectNodeOutput(t, "constants", cpp, source);
+
+    // A module of an import cycle runs a function of the module importing
+    // it before that module's statements: the constant it reads keeps its
+    // check, the others of both modules are constants of every unit.
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "constants-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "first.ts"),
+        `
+import { early } from "./second";
+export const READ_EARLY = 3;
+export const FREE = 0.25;
+export function readEarly(): number { return READ_EARLY; }
+export const seen = early;
+`,
+    );
+    writeFileSync(
+        join(root, "second.ts"),
+        `
+import { readEarly } from "./first";
+let found = "";
+try { found = String(readEarly()); } catch { found = "unset"; }
+export const STEP = 0.5;
+export const early = found;
+`,
+    );
+    const cycle = compileIrSource(
+        `
+import { seen, readEarly, READ_EARLY, FREE } from "./first";
+import { STEP } from "./second";
+console.log(seen, readEarly(), READ_EARLY, FREE, STEP);
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    assert.match(
+        cycle.cpp,
+        /^thread_local bbl::ir::Binding<double> g\w+_READ_EARLY;$/m,
+    );
+    assert.match(cycle.cpp, /^inline constexpr double g\w+_FREE = 0\.25;$/m);
+    assert.match(cycle.cpp, /^inline constexpr double g\w+_STEP = 0\.5;$/m);
+    const units = [...cycle.cppFiles.values()].join("\n");
+    assert.match(units, /^inline constexpr double g\w+_FREE = 0\.25;$/m);
+    assert.doesNotMatch(units, /thread_local [^;\n]*g\w+_(?:FREE|STEP)\b/);
+    await t.test("the cycle prints as it runs", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-emit/constants-cycle", cycle.cpp, {
+            expectedOutput: "unset 3 3 0.25 0.5\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
+        });
+    });
+});
+
+test("the access sites of a unit share one block of inline caches their thread makes at its first access", (t) => {
+    const source = `
+class Counter {
+    total = 0;
+    bump(by: number): number { this.total += by; return this.total; }
+}
+const plain: { bonus: number; other?: number } = { bonus: 3, other: 7 };
+delete plain.other;
+const counters: { bump(by: number): number }[] = [new Counter(), { bump: (by: number) => by * 2 }];
+function sum(item: { bonus: number }): number {
+    let total = item.bonus;
+    for (const counter of counters) total += counter.bump(2);
+    return total;
+}
+console.log(sum(plain), sum({ bonus: 1 }), sum(plain));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "site-caches.ts" });
+    assert.doesNotMatch(cpp, /thread_local [^;\n]*Cache\b/);
+    const block =
+        /^using (caches_\w+) = bbl::ir::SiteCaches<\1_sites, (\d+), (\d+)>;$/m.exec(
+            cpp,
+        );
+    assert.ok(block);
+    const [, name, properties, methods] = block;
+    // Each kind's sites index the block from zero, without a gap.
+    for (const [kind, member, count] of [
+        ["PropertyCache", "property", Number(properties)],
+        ["MethodCache", "method", Number(methods)],
+    ] as const) {
+        assert.ok(count > 0, kind);
+        assert.deepEqual(
+            [
+                ...cpp.matchAll(
+                    new RegExp(
+                        `^inline bbl::ir::${kind}& cache_\\d+\\(\\) \\{ return ${name}::${member}\\((\\d+)\\); \\}$`,
+                        "gm",
+                    ),
+                ),
+            ].map((site) => Number(site[1])),
+            Array.from({ length: count }, (_, index) => index),
+        );
+    }
+    assert.match(cpp, /bbl::ir::get\(l\d+_item, "bonus", cache_\d+\(\)\)/);
+    assert.match(
+        cpp,
+        new RegExp(
+            `bbl::ir::on_realm_exit\\(\\[\\] \\{[^\\n]*${name}::reset\\(\\);`,
+        ),
+    );
+    return expectNodeOutput(t, "site-caches", cpp, source);
+});
+
+test("a small function of numbers is defined inline in every unit that calls it or holds it as a value", async (t) => {
+    const source = `
+const HALF = 0.5;
+function clamp01(x: number): number { return x < 0 ? 0 : x > 1 ? 1 : x; }
+function smooth(x: number): number { const t = clamp01(x); return t * t * (3 - 2 * t) * HALF; }
+function count(n: number): number { return n <= 0 ? 0 : 1 + count(n - 1); }
+const apply = (f: (x: number) => number, v: number) => f(v);
+console.log(clamp01(1.5), smooth(0.25), apply(smooth, 0.75), [-1, 0.5, 2].map(clamp01), count(3));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "leaves.ts" });
+    for (const leaf of ["clamp01", "smooth"]) {
+        // Its prototype and its one definition, both inline.
+        const spelled = [
+            ...cpp.matchAll(
+                new RegExp(
+                    `^(inline )?double f\\d+_${leaf}\\(.*\\)( \\{|;)$`,
+                    "gm",
+                ),
+            ),
+        ];
+        assert.deepEqual(
+            spelled.map((match) => [match[1], match[2]]),
+            [
+                ["inline ", ";"],
+                ["inline ", " {"],
+            ],
+            leaf,
+        );
+    }
+    // A function that calls itself stays out of line.
+    assert.match(cpp, /^double f\d+_count\(.*\) \{$/m);
+    assert.doesNotMatch(cpp, /^inline double f\d+_count\(/m);
+    await expectNodeOutput(t, "leaves", cpp, source);
+
+    // Every unit that reaches a leaf, also through another leaf only,
+    // defines it with the constants it reads; no unit defines it out of line.
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "leaves-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "mix.ts"),
+        `
+export const WEIGHT = 0.25;
+export function mix(a: number, b: number, t: number): number { return a + (b - a) * t * WEIGHT; }
+export function blend(x: number): number { return mix(0, 8, x) + 1; }
+`,
+    );
+    writeFileSync(
+        join(root, "sum.ts"),
+        `
+import { blend } from "./mix";
+export function sumBlend(values: number[]): number {
+    let total = 0;
+    for (const value of values) total += blend(value);
+    return total;
+}
+`,
+    );
+    const split = compileIrSource(
+        `
+import { mix, blend } from "./mix";
+import { sumBlend } from "./sum";
+const apply = (f: (x: number) => number, v: number) => f(v);
+console.log(mix(1, 3, 2), apply(blend, 1), sumBlend([0.5, 1]));
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    const sum = split.cppFiles.get("sources/sum.cpp");
+    assert.ok(sum, [...split.cppFiles.keys()].join());
+    const reaching = [...split.cppFiles.values()].filter((unit) =>
+        /f\d+_blend\(/.test(unit),
+    );
+    assert.ok(reaching.length >= 2 && reaching.includes(sum));
+    for (const unit of reaching) {
+        assert.match(unit, /^inline double f\d+_mix\(.*\) \{$/m);
+        assert.match(unit, /^inline double f\d+_blend\(.*\) \{$/m);
+        assert.match(unit, /^inline constexpr double g\w+_WEIGHT = 0\.25;$/m);
+    }
+    assert.doesNotMatch(
+        [...split.cppFiles.values()].join("\n"),
+        /^double f\d+_(?:mix|blend)\(/m,
+    );
+    await t.test(
+        "the units' program prints as it runs",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/leaves-split", split.cpp, {
+                expectedOutput: "2 3 5\n",
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
 });
 
 test("a shared selector re-reads live parameters, short circuits and keeps exceptions", (t) => {
@@ -276,9 +510,9 @@ console.log(a.size + b.id, all.length, all);
     // property site reads through its inline cache.
     assert.match(
         cpp,
-        /bbl::ir::(?:get(?:_in)?|field_number)\(g\d+_a\.ref\("a"\), (?:shape_\d+\(\), \d+, )?"size"(?:, cache_\d+)?\)/,
+        /bbl::ir::(?:get(?:_in)?|field_number)\(g\d+_a\.ref\("a"\), (?:shape_\d+\(\), \d+, )?"size"(?:, cache_\d+\(\))?\)/,
     );
-    assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\)/);
+    assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\(\)\)/);
     return expectNodeOutput(t, "records", cpp, source);
 });
 
