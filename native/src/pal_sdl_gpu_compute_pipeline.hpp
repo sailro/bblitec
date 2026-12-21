@@ -10,6 +10,43 @@
 #include <optional>
 
 namespace bbl::pal {
+
+/**
+ * Render-thread-only sink for frame-0 lazy PSO diagnostics (`BBLITE_CPU_PROFILE=1`).
+ * `NativeWorkers` threads keep their own null thread-local sink, so parallel setup
+ * compilation is never billed as a frame-0 lazy stall.
+ */
+struct SdlFrame0LazyPsoSink {
+    std::uint32_t* count = nullptr;
+    double* ms = nullptr;
+};
+
+inline SdlFrame0LazyPsoSink& active_sdl_frame0_lazy_pso_sink() noexcept {
+    static thread_local SdlFrame0LazyPsoSink sink{};
+    return sink;
+}
+
+class ScopedSdlLazyPsoBuild {
+public:
+    ScopedSdlLazyPsoBuild() noexcept : sink_(active_sdl_frame0_lazy_pso_sink()) {
+        if (sink_.count)
+            start_ms_ = monotonic_milliseconds();
+    }
+    ~ScopedSdlLazyPsoBuild() noexcept {
+        if (sink_.count) {
+            ++(*sink_.count);
+            if (sink_.ms)
+                *sink_.ms += monotonic_milliseconds() - start_ms_;
+        }
+    }
+    ScopedSdlLazyPsoBuild(const ScopedSdlLazyPsoBuild&) = delete;
+    ScopedSdlLazyPsoBuild& operator=(const ScopedSdlLazyPsoBuild&) = delete;
+
+private:
+    SdlFrame0LazyPsoSink sink_{};
+    double start_ms_ = 0.0;
+};
+
 struct SdlComputeGroupLayout final : ComputeGroupLayout {
     explicit SdlComputeGroupLayout(ComputeGroupLayoutDescriptor value)
         : descriptor(std::move(value)) {
@@ -199,6 +236,7 @@ read_sdl_compute_metadata(std::istream& input, SDL_GPUComputePipelineCreateInfo&
 inline std::shared_ptr<SdlComputePipeline>
 load_sdl_gpu_compute_pipeline(SDL_GPUDevice* device, const std::string& artifact,
                               const std::string& entry_point) {
+    const ScopedSdlLazyPsoBuild lazy_pso_track;
     auto result = std::make_shared<SdlComputePipeline>();
     result->device = device;
     const auto supported = SDL_GetGPUShaderFormats(device);

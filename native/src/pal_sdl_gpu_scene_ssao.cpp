@@ -47,6 +47,9 @@ struct SdlSsaoTask : SsaoTaskResources<OwnedSdlTexture, OwnedSdlBuffer> {
      * reuse the existing scratch copy across passes.
      */
     std::vector<std::uint64_t> level_copy_dirty;
+    /** Source extent pre-allocated during setup so frame 0 reuses textures without reallocating. */
+    std::uint32_t prewarmed_width = 0;
+    std::uint32_t prewarmed_height = 0;
 };
 
 /** The bindings one pass encodes, reused across passes and frames. */
@@ -185,6 +188,7 @@ SdlSsaoProgram build_ssao_program(SDL_GPUDevice* device, std::uint32_t index) {
         program.compute = load_sdl_gpu_compute_pipeline(device, std::string(info.stem),
                                                         std::string(info.entry));
     } else {
+        const ScopedSdlLazyPsoBuild lazy_pso_track;
         program.vertex_slots = read_pinned_stage_slots(std::string(info.vertex_stem));
         program.fragment_slots = read_pinned_stage_slots(std::string(info.stem));
         auto vertex = load_shader(device, std::string(info.vertex_stem), SDL_GPU_SHADERSTAGE_VERTEX,
@@ -554,6 +558,94 @@ GpuSsaoState& ssao_state(GpuState& state) {
     return *state.ssao;
 }
 
+void prewarm_ssao_resources(GpuState& state, const Engine& engine, std::uint32_t width,
+                            std::uint32_t height) {
+    bool any_ssao_task = false;
+    for (const FrameTaskRecord& record : engine.frame_tasks) {
+        if (!record.disposed && !record.slot_retired && record.kind == FrameTaskKind::ssao) {
+            any_ssao_task = true;
+            break;
+        }
+    }
+    if (!any_ssao_task)
+        return;
+
+    GpuSsaoState& ssao = ssao_state(state);
+    if (!ssao.neutral) {
+        ssao.neutral = OwnedSdlTexture{
+            upload_texture(ssao.device, TextureData{}, false, {255, 255, 255, 255}),
+            {ssao.device}};
+    }
+    for (bool min_linear : {false, true}) {
+        for (bool mag_linear : {false, true})
+            static_cast<void>(ssao_sampler(ssao, min_linear, mag_linear));
+    }
+    if (width == 0u || height == 0u)
+        return;
+
+    SdlGpuCommand command{nullptr};
+    const auto ensure_command = [&]() -> SDL_GPUCommandBuffer* {
+        if (!command) {
+            command = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(ssao.device)};
+            if (!command)
+                gpu_error("SDL_AcquireGPUCommandBuffer SSAO prewarm");
+        }
+        return command.get();
+    };
+
+    for (std::uint32_t idx = 0; idx < engine.frame_tasks.size(); ++idx) {
+        const FrameTaskRecord& record = engine.frame_tasks[idx];
+        if (record.disposed || record.slot_retired || record.kind != FrameTaskKind::ssao ||
+            !frame_task_executes(record) || !record.ssao.enabled ||
+            record.ssao.plan >= upstream::ssao_plan_infos.size()) {
+            continue;
+        }
+        const upstream::SsaoPlanInfo& plan = upstream::ssao_plan_infos[record.ssao.plan];
+        SsaoTaskOptions probe = record.ssao;
+        const bool half = upstream::ssao_prepare_resolution(probe, width, height);
+        const std::uint32_t mode_idx = ssao_mode_index(plan, probe, half);
+        const upstream::SsaoModeInfo& mode = plan.modes[mode_idx];
+        SdlSsaoTask& task = ssao_task_resources(ssao.tasks, TaskHandle{idx, record.generation});
+        if (task.prewarmed_width == width && task.prewarmed_height == height &&
+            task.textures.size() == plan.textures.size()) {
+            continue;
+        }
+        prepare_ssao_resources(
+            task, plan, mode, width, height, true,
+            [&] {
+                task.level_copies.clear();
+                task.level_copy_dirty.clear();
+            },
+            [&](const upstream::SsaoTextureInfo& info, const SsaoTextureExtent& extent) {
+                return make_ssao_texture(ssao, ensure_command(), info, extent);
+            },
+            [&](const upstream::SsaoBufferInfo& info, std::uint32_t bytes) {
+                return make_ssao_buffer(ssao, ensure_command(), info, bytes);
+            });
+        task.level_copies.resize(plan.textures.size());
+        for (const std::uint32_t tex_index : mode.textures) {
+            const SsaoTextureExtent& chain = task.extents[tex_index];
+            if (chain.levels <= 1u)
+                continue;
+            const std::string_view format = plan.textures[tex_index].format;
+            auto& copies = task.level_copies[tex_index];
+            copies.resize(chain.levels);
+            for (std::uint32_t mip = 0; mip < chain.levels; ++mip) {
+                if (!copies[mip]) {
+                    const SsaoTextureExtent extent = ssao_level_extent(chain, mip);
+                    copies[mip] = create_ssao_texture(ssao.device, format, ssao_read_usage(format),
+                                                      extent.width, extent.height, 1u);
+                }
+            }
+        }
+        task.prewarmed_width = width;
+        task.prewarmed_height = height;
+    }
+
+    if (command && !command.submit())
+        gpu_error("SDL_SubmitGPUCommandBuffer SSAO prewarm");
+}
+
 void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
                       SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth, SDL_GPUTexture* normal,
                       SDL_GPUTexture* velocity, std::uint32_t velocity_width,
@@ -566,8 +658,14 @@ void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
         engine, handle, task, ssao.identities, ssao.device_identity,
         {depth, normal, velocity, velocity_width, velocity_height}, width, height, timing,
         [&](const upstream::SsaoPlanInfo& plan, const upstream::SsaoModeInfo& mode, bool resized) {
+            const bool matches_prewarm = task.prewarmed_width == width &&
+                                         task.prewarmed_height == height &&
+                                         task.textures.size() == plan.textures.size();
+            const bool effective_resized = resized && !matches_prewarm;
+            task.prewarmed_width = 0;
+            task.prewarmed_height = 0;
             prepare_ssao_resources(
-                task, plan, mode, width, height, resized,
+                task, plan, mode, width, height, effective_resized,
                 [&] {
                     task.level_copies.clear();
                     task.level_copy_dirty.clear();

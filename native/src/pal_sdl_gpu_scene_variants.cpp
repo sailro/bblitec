@@ -746,6 +746,7 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
         vertex_slots = state.pinned_vertex_slots[variant];
         fragment_slots = state.pinned_fragment_slots[variant];
     }
+    const ScopedSdlLazyPsoBuild lazy_pso_track;
     const upstream::PbrVariantEntry& entry = upstream::pbr_variants[variant];
     const std::string vertex_name = pinned_stage_name(entry.vertex_shader);
     const std::string fragment_name = pinned_stage_name(entry.fragment_shader);
@@ -1568,6 +1569,7 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
         vertex_slots = state.node_vertex_slots[slot];
         fragment_slots = state.node_fragment_slots[slot];
     }
+    const ScopedSdlLazyPsoBuild lazy_pso_track;
     // The compiled view this slot draws: the graph's own row for a colour
     // or caster slot, the geometry emit's row for a geometry one.
     const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
@@ -2145,6 +2147,7 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
         vertex_slots = state.standard_vertex_slots[variant];
         fragment_slots = state.standard_fragment_slots[variant];
     }
+    const ScopedSdlLazyPsoBuild lazy_pso_track;
     const upstream::StandardVariantEntry& entry = upstream::standard_variants[variant];
     const std::string vertex_name = standard_stage_name(entry.vertex_shader);
     const std::string fragment_name = standard_stage_name(entry.fragment_shader);

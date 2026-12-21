@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -40,6 +41,7 @@
 #include <SDL3/SDL_gpu.h>
 
 #include "pal_gpu_targets.hpp"
+#include "pal_sdl_gpu_commands.hpp"
 #include "pal_sdl_gpu_shared.hpp"
 #include "pal_effect_pixels.hpp"
 
@@ -202,11 +204,131 @@ create_effect_pipeline_entry(SDL_GPUDevice* device, std::uint32_t variant,
     return compiled;
 }
 
+/**
+ * Batches multiple static 2D/3D/solid effect texture uploads into one SDL_GPU
+ * command buffer and copy pass so setup avoids per-texture synchronous submits.
+ */
+class SdlEffectImageUploadBatch {
+public:
+    explicit SdlEffectImageUploadBatch(SDL_GPUDevice* device) noexcept : device_(device) {}
+    SdlEffectImageUploadBatch(const SdlEffectImageUploadBatch&) = delete;
+    SdlEffectImageUploadBatch& operator=(const SdlEffectImageUploadBatch&) = delete;
+
+    OwnedSdlTexture upload(const EffectTextureSlot& slot) {
+        if (slot.pixels_texture) {
+            const auto& texture = *slot.pixels_texture;
+            const SDL_GPUTextureFormat format = texture.srgb
+                                                    ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
+                                                    : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+            if (texture.depth) {
+                return stage(SDL_GPU_TEXTURETYPE_3D, format, texture.width, texture.height,
+                             *texture.depth, texture.rgba.data(), texture.rgba.size(),
+                             "SDL_CreateGPUTexture effect 3D pixels");
+            }
+            return stage(SDL_GPU_TEXTURETYPE_2D, format, texture.width, texture.height, 1u,
+                         texture.rgba.data(), texture.rgba.size(),
+                         "SDL_CreateGPUTexture effect pixels");
+        }
+        return stage(SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 1u, 1u, 1u,
+                     slot.texture.texel.data(), slot.texture.texel.size(),
+                     "SDL_CreateGPUTexture effect solid");
+    }
+
+    void submit() {
+        if (!command_)
+            return;
+        copy_pass_.end();
+        if (!command_.submit())
+            gpu_error("SDL_SubmitGPUCommandBuffer effect image batch");
+        transfers_.clear();
+    }
+
+private:
+    OwnedSdlTexture stage(SDL_GPUTextureType type, SDL_GPUTextureFormat format, std::uint32_t width,
+                          std::uint32_t height, std::uint32_t depth, const void* bytes,
+                          std::size_t byte_size, const char* label) {
+        if (!bytes && byte_size)
+            throw std::runtime_error("SDL effect texture write has no source bytes.");
+        SDL_GPUTextureCreateInfo tex_info{};
+        tex_info.type = type;
+        tex_info.format = format;
+        tex_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        tex_info.width = width;
+        tex_info.height = height;
+        tex_info.layer_count_or_depth = depth;
+        tex_info.num_levels = 1;
+        tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        OwnedSdlTexture texture{SDL_CreateGPUTexture(device_, &tex_info), {device_}};
+        if (!texture)
+            gpu_error(label);
+        if (byte_size > 0) {
+            if (!command_) {
+                command_ = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(device_)};
+                if (!command_)
+                    gpu_error("SDL_AcquireGPUCommandBuffer effect image batch");
+                copy_pass_ = SdlCopyPass{SDL_BeginGPUCopyPass(command_)};
+                if (!copy_pass_)
+                    gpu_error("SDL_BeginGPUCopyPass effect image batch");
+            }
+            SDL_GPUTransferBufferCreateInfo tb_info{};
+            tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            tb_info.size = gpu_u32(byte_size);
+            OwnedSdlTransfer transfer{SDL_CreateGPUTransferBuffer(device_, &tb_info), {device_}};
+            if (!transfer)
+                gpu_error("SDL_CreateGPUTransferBuffer effect image batch");
+            void* mapped = SDL_MapGPUTransferBuffer(device_, transfer.get(), false);
+            if (!mapped)
+                gpu_error("SDL_MapGPUTransferBuffer effect image batch");
+            std::memcpy(mapped, bytes, byte_size);
+            SDL_UnmapGPUTransferBuffer(device_, transfer.get());
+            SDL_GPUTextureTransferInfo src{};
+            src.transfer_buffer = transfer.get();
+            src.offset = 0;
+            src.pixels_per_row = width;
+            src.rows_per_layer = height;
+            SDL_GPUTextureRegion dst{};
+            dst.texture = texture.get();
+            dst.w = width;
+            dst.h = height;
+            dst.d = depth;
+            SDL_UploadToGPUTexture(copy_pass_, &src, &dst, false);
+            transfers_.push_back(std::move(transfer));
+        }
+        return texture;
+    }
+
+    SDL_GPUDevice* device_ = nullptr;
+    std::vector<OwnedSdlTransfer> transfers_;
+    SdlGpuCommand command_{nullptr};
+    SdlCopyPass copy_pass_{nullptr};
+};
+
+/** True when every fragment texture slot referenced by `compiled` is already set on `wrapper`. */
+[[nodiscard]] inline bool effect_pass_bindings_ready(const EffectWrapperRecord& wrapper,
+                                                     const EffectPipelineEntry& compiled) {
+    const PinnedStageSlots& fragment_slots = compiled.fragment_slots;
+    for (const std::string& name : fragment_slots.textures) {
+        const auto declared =
+            std::find_if(fragment_slots.bindings.begin(), fragment_slots.bindings.end(),
+                         [&](const PinnedStageBinding& binding) { return binding.name == name; });
+        if (declared == fragment_slots.bindings.end())
+            return false;
+        const bool found = std::any_of(
+            wrapper.textures.begin(), wrapper.textures.end(), [&](const EffectTextureSlot& slot) {
+                return slot.binding == declared->binding && slot.set;
+            });
+        if (!found)
+            return false;
+    }
+    return true;
+}
+
 /** Build an `EffectPass` from an already-compiled pipeline entry and bind its textures. */
 inline EffectPass
 create_effect_pass_from_pipeline(SDL_GPUDevice* device, const Engine& engine,
                                  EffectWrapperHandle handle,
-                                 std::shared_ptr<const EffectPipelineEntry> compiled) {
+                                 std::shared_ptr<const EffectPipelineEntry> compiled,
+                                 SdlEffectImageUploadBatch* upload_batch = nullptr) {
     const EffectWrapperRecord& wrapper = handle_at(engine.effect_wrappers, handle);
     EffectPass pass{device};
     pass.has_uniform_block = compiled->has_uniform_block;
@@ -226,8 +348,10 @@ create_effect_pass_from_pipeline(SDL_GPUDevice* device, const Engine& engine,
             throw std::runtime_error("Effect texture '" + name + "' has no declared binding.");
         const EffectTextureSlot& slot = effect_texture_slot(wrapper, declared->binding);
         const auto image = pass.texture_images.add(
-            engine, slot, pass.textures.size(),
-            [&](const EffectTextureSlot& current) { return upload_effect_image(device, current); });
+            engine, slot, pass.textures.size(), [&](const EffectTextureSlot& current) {
+                return upload_batch ? upload_batch->upload(current)
+                                    : upload_effect_image(device, current);
+            });
         pass.textures.push_back(
             {image ? image->get() : nullptr,
              create_texture_sampler(device, effect_slot_sampler(engine, slot))});

@@ -38,6 +38,7 @@ struct SdlCachedCookieSource {
 };
 
 SdlLightCookieBlitProgram build_sdl_light_cookie_blit(SDL_GPUDevice* device) {
+    const ScopedSdlLazyPsoBuild lazy_pso_track;
     SdlLightCookieBlitProgram prog{};
     const PinnedStageSlots vertex_slots = read_pinned_stage_slots("light-cookie-blit.vert");
     prog.fragment_slots = read_pinned_stage_slots("light-cookie-blit.frag");
@@ -235,6 +236,37 @@ resolve_sdl_cookie_source(GpuState& state, GpuLightCookieState& lcs, const Store
 }
 
 } // namespace
+
+void prepare_light_cookie_pipeline_jobs(GpuState& state, const Engine& engine,
+                                        const std::vector<std::shared_ptr<Scene>>& scenes,
+                                        std::vector<std::function<void()>>& jobs,
+                                        bool include_disabled) {
+    bool any_cookie = false;
+    for (const std::shared_ptr<Scene>& scene : scenes) {
+        if (!scene || !scene->state)
+            continue;
+        for (const LightCookieHandle handle : scene->state->light_cookies) {
+            if (handle.value < engine.light_cookies.size() &&
+                (include_disabled || engine.light_cookies[handle.value].active)) {
+                any_cookie = true;
+                break;
+            }
+        }
+        if (any_cookie)
+            break;
+    }
+    if (!any_cookie)
+        return;
+
+    // Create samplers, 1x1 fallback, and uniform buffer on the render thread before worker jobs.
+    GpuLightCookieState& lcs = ensure_light_cookie_state(state);
+    if (!lcs.blit_program) {
+        SDL_GPUDevice* device = state.device;
+        GpuLightCookieState* lcs_ptr = &lcs;
+        jobs.emplace_back(
+            [device, lcs_ptr] { lcs_ptr->blit_program = build_sdl_light_cookie_blit(device); });
+    }
+}
 
 void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& scene,
                            SDL_GPUCommandBuffer* command) {

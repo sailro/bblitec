@@ -130,6 +130,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
 #include "pal_sdl_gpu_shared.hpp"
+#include "pal_sdl_gpu_compute_pipeline.hpp"
 #include "pal_sdl_gpu_commands.hpp"
 #include <bblite/pal_gpu_task_timing.hpp>
 #include "pal_sdl_gpu_timestamp.hpp"
@@ -1712,6 +1713,8 @@ struct GpuState : SdlGpuDevice {
 #if BBLITE_HAS_BILLBOARDS
     /** One pass per system the scene draws, in its order (`sync_billboard_passes`). */
     std::vector<BillboardPass> billboard_passes;
+    /** Pre-compiled billboard PSOs keyed by program/blend/target signature. */
+    std::vector<std::shared_ptr<const BillboardPipelineEntry>> billboard_pipeline_cache;
     /** The scene's `renderable_version` the passes follow. */
     std::uint64_t billboard_renderable_version = 0;
 #endif
@@ -2004,7 +2007,8 @@ void encode_task_transmission_grab(GpuState& state, const Engine& engine,
                                    SDL_GPUCommandBuffer* command, TaskHandle task);
 /** Enqueue parallel compilation of any needed render-task transmission grab pipelines. */
 void prepare_task_transmission_pipeline_jobs(GpuState& state, const Engine& engine,
-                                             std::vector<std::function<void()>>& jobs);
+                                             std::vector<std::function<void()>>& jobs,
+                                             bool include_disabled = false);
 /** A material slot's binding of a task grab's colour or depth. */
 SDL_GPUTextureSamplerBinding task_transmission_binding(GpuState& state, const Engine& engine,
                                                        const RenderTextureRef& reference);
@@ -2821,6 +2825,7 @@ inline SDL_FColor geometry_clear_color(GeometryTextureType type) {
 
 // Metal's float view of depth expands to (d,d,d,1). Material slots need
 // (d,0,0,1), matching the shared R32 depth-copy contract used by Dawn.
+OwnedSdlPipeline build_metal_depth_copy_pipeline(SDL_GPUDevice* device);
 void encode_metal_depth_copy(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth,
                              SDL_GPUTexture* depth_copy);
 
@@ -3194,6 +3199,10 @@ void record_screen_space_task(GpuState& state, Engine& engine, TaskHandle handle
 /** Enqueue parallel compilation of every SSAO program not yet built. */
 void prepare_ssao_pipeline_jobs(GpuState& state, std::vector<std::function<void()>>& jobs);
 
+/** Pre-create neutral SSAO texture, samplers, and active task textures/buffers during setup. */
+void prewarm_ssao_resources(GpuState& state, const Engine& engine, std::uint32_t width,
+                            std::uint32_t height);
+
 /**
  * One `createSsaoTask` frame: the generated decision, encoded from the plan.
  * `velocity` is the temporal velocity input with its built extent, or null.
@@ -3207,7 +3216,11 @@ void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
 #if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
 /** Enqueue parallel compilation of every reached depth-pyramid, prefilter-cube, and SSR pipeline. */
 void prepare_ssr_pipeline_jobs(GpuState& state, const Engine& engine,
-                               std::vector<std::function<void()>>& jobs);
+                               std::vector<std::function<void()>>& jobs,
+                               bool include_disabled = false);
+/** Pre-create active depth-pyramid, SSR, and mipmap-scratch textures during setup. */
+void prewarm_ssr_resources(GpuState& state, const Engine& engine, std::uint32_t fg_width,
+                           std::uint32_t fg_height);
 #endif
 #if BBLITE_HAS_DEPTH_PYRAMID
 void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handle,
@@ -3250,7 +3263,12 @@ using SdlTaskOutputOwners = TaskOutputOwners<SdlTaskOutputOwner>;
 /** Enqueue parallel compilation of every reached volumetric fog and dust pipeline. */
 void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
                                           const std::vector<std::shared_ptr<Scene>>& scenes,
-                                          std::vector<std::function<void()>>& jobs);
+                                          std::vector<std::function<void()>>& jobs,
+                                          bool include_disabled = false);
+/** Pre-create active volumetric fog 3D froxel volumes and surface buffers during setup. */
+void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
+                                      const std::vector<std::shared_ptr<Scene>>& scenes,
+                                      std::uint32_t fg_width, std::uint32_t fg_height);
 void prepare_volumetric_fog_surfaces_before_opaque(GpuState& state, const Engine& engine,
                                                    const Scene& scene,
                                                    SDL_GPUCommandBuffer* command);
@@ -3279,6 +3297,11 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
                                      bool store_depth = true);
 #endif
 #if BBLITE_LIGHT_COOKIES
+/** Ensure light-cookie GPU state and enqueue parallel compilation of its blit pipeline. */
+void prepare_light_cookie_pipeline_jobs(GpuState& state, const Engine& engine,
+                                        const std::vector<std::shared_ptr<Scene>>& scenes,
+                                        std::vector<std::function<void()>>& jobs,
+                                        bool include_disabled = false);
 void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& scene,
                            SDL_GPUCommandBuffer* command);
 std::pair<SDL_GPUTexture*, SDL_GPUSampler*> light_cookie_active_texture(GpuState& state);
