@@ -2690,9 +2690,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::uint64_t sampled_input = 0;
             bool ui_mutated_since_present = true;
             bool presentation_pending = true;
+            bool canvas_update_pending = false;
             bool ui_has_visible_anim = false;
             double ui_next_update_due_ms = 0.0;
             double last_present_ms = 0.0;
+            double last_canvas_present_ms = 0.0;
             double last_visible_anim_ms = 0.0;
             double last_hidden_anim_ms = 0.0;
             bool ui_recorded_valid = false;
@@ -3380,7 +3382,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         layout_requested = true;
                 }
                 constexpr double interactive_anim_interval_ms = 16.0;
-                constexpr double defer_ui_present_cap_ms = 8.0;
+                constexpr double defer_ui_present_cap_ms = 64.0;
                 const double now_ms = monotonic_milliseconds();
                 const double anim_interval_ms =
                     ui_has_visible_anim ? interactive_anim_interval_ms : 100.0;
@@ -3529,16 +3531,24 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     ui_recorded_valid && recorded_width == width && recorded_height == height;
                 // A consumed canvas update or an exposure still needs a successful
                 // presentation, even if the presenter was not ready on that turn.
+                if (canvas_updated)
+                    canvas_update_pending = true;
                 if (canvas_updated || !canvases_ready || !have_ui)
                     presentation_pending = true;
+                const double present_now_ms = monotonic_milliseconds();
                 const bool canvas_in_flight = batched_repaints && interactive_live_canvas &&
                                               repaint_batch && !repaint_batch->ready();
-                // While an interactive live canvas frame is actively in flight and recent
-                // presentation is fresh (< 8 ms), let UI mutations ride that imminent canvas
-                // frame instead of stalling the window thread on a UI-only present.
+                const bool canvas_actively_presenting =
+                    canvas_in_flight ||
+                    (last_canvas_present_ms > 0.0 &&
+                     (present_now_ms - last_canvas_present_ms) < defer_ui_present_cap_ms);
+                // While an interactive live canvas is actively producing frames (>= ~16 FPS),
+                // let UI mutations ride the next canvas frame instead of stalling the window
+                // thread on a standalone UI-only present.
                 const bool defer_ui_only_present =
-                    canvas_in_flight && !presentation_pending && !capture &&
-                    (monotonic_milliseconds() - last_present_ms < defer_ui_present_cap_ms);
+                    interactive_live_canvas && !frozen && !capture && !presentation_pending &&
+                    canvas_actively_presenting &&
+                    (present_now_ms - last_present_ms < defer_ui_present_cap_ms);
                 const bool focus_changed =
                     recorded_canvas_focused != display.canvas_focused ||
                     recorded_ui_focus_visible != display.ui_focus_visible ||
@@ -3625,6 +3635,13 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         if (!hold_ui)
                             ui_mutated_since_present = false;
                         last_present_ms = monotonic_milliseconds();
+                        if (frames.empty()) {
+                            canvas_update_pending = false;
+                            last_canvas_present_ms = 0.0;
+                        } else if (canvas_update_pending) {
+                            last_canvas_present_ms = last_present_ms;
+                            canvas_update_pending = false;
+                        }
 #if BBLITE_HAS_GAMEPAD
                         if (!gamepad_subsystem_initialized) {
                             gamepad_subsystem_initialized = true;
