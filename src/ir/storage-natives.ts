@@ -416,31 +416,12 @@ export function analyzeNativeAllocations(
             if (slot && !fieldPlaceTypes.has(slot))
                 fieldPlaceTypes.set(slot, field.type);
         }
-    const isCallableType = (type: ts.Type): boolean => {
-        if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
-            return false;
-        const nonNullish = unionMembers(type).filter(
-            (member) =>
-                (member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) ===
-                0,
-        );
-        return (
-            nonNullish.length > 0 &&
-            nonNullish.every((member) => {
-                const resolved =
-                    (member.flags & ts.TypeFlags.TypeParameter) !== 0
-                        ? (checker.getBaseConstraintOfType(member) ?? member)
-                        : member;
-                return (
-                    checker.getSignaturesOfType(resolved, ts.SignatureKind.Call)
-                        .length > 0
-                );
-            })
-        );
-    };
-    const isCallableFunctionPlace = (place: FlowNode): boolean => {
+    const isAnyOrUnknownPlace = (place: FlowNode): boolean => {
         const type = placeTypes.get(place) ?? fieldPlaceTypes.get(place);
-        return type === undefined || isCallableType(type);
+        return (
+            type !== undefined &&
+            (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
+        );
     };
     const places: FlowNode[] = [
         ...valuePlaces,
@@ -467,7 +448,7 @@ export function analyzeNativeAllocations(
         const first = natives[0]!;
         const kind = nativeKind(first);
         if (natives.every((each) => nativeKind(each) === kind)) {
-            if (isFunction(first) && !isCallableFunctionPlace(place)) {
+            if (isFunction(first) && isAnyOrUnknownPlace(place)) {
                 mixed.push(place);
             } else {
                 for (let i = 1; i < natives.length; ++i)
@@ -1303,12 +1284,23 @@ export function analyzeNativeAllocations(
         if (!list) fieldsByLayoutId.set(id, (list = []));
         list.push(slot);
     }
-    const propagateAllocations = (set: Set<Allocation>): void => {
-        // Set iteration visits newly added allocations, each exactly once.
-        for (const alloc of set) {
+    const propagateAllocations = (
+        set: Set<Allocation>,
+        seeds?: readonly Allocation[],
+    ): void => {
+        const queue: Allocation[] = seeds ? [...seeds] : [...set];
+        if (seeds) for (const seed of seeds) set.add(seed);
+        const visit = (held: Allocation): void => {
+            if (!set.has(held)) {
+                set.add(held);
+                queue.push(held);
+            }
+        };
+        for (let i = 0; i < queue.length; ++i) {
+            const alloc = queue[i]!;
             if (isLayout(alloc)) {
                 for (const slot of fieldsByLayoutId.get(alloc.id) ?? [])
-                    for (const held of slot.values) set.add(held);
+                    for (const held of slot.values) visit(held);
             } else if (
                 isArraySite(alloc) ||
                 isMapSite(alloc) ||
@@ -1316,14 +1308,14 @@ export function analyzeNativeAllocations(
                 isSetSite(alloc) ||
                 isPromiseSite(alloc)
             ) {
-                for (const held of alloc.element.values) set.add(held);
+                for (const held of alloc.element.values) visit(held);
             } else if (isEntriesArraySite(alloc)) {
-                for (const held of alloc.pairNode.values) set.add(held);
+                for (const held of alloc.pairNode.values) visit(held);
             } else if (isEntriesSite(alloc)) {
-                for (const held of alloc.value.values) set.add(held);
+                for (const held of alloc.value.values) visit(held);
             } else if (isFunction(alloc)) {
                 for (const held of returns.get(alloc)?.values ?? [])
-                    set.add(held);
+                    visit(held);
             }
         }
     };
@@ -1424,15 +1416,16 @@ export function analyzeNativeAllocations(
                             changed = true;
                         }
                     }
-                let leakedGrew = false;
+                const newlyLeaked: Allocation[] = [];
                 for (const arg of call.arguments)
                     for (const held of holds(arg.value))
                         if (!leakedAllocations.has(held)) {
                             leakedAllocations.add(held);
-                            leakedGrew = true;
+                            newlyLeaked.push(held);
                             changed = true;
                         }
-                if (leakedGrew) propagateAllocations(leakedAllocations);
+                if (newlyLeaked.length > 0)
+                    propagateAllocations(leakedAllocations, newlyLeaked);
             }
         }
     }

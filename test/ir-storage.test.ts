@@ -3699,3 +3699,85 @@ console.log(sync(2), readNullable(0), readNullable(5));
     assert.match(emitted.cpp, /native_element_optional<true>\(/);
     assert.match(emitted.cpp, /native_element_optional\(/);
 });
+
+test("does not forcibly escape closures in (() => void) | false or Function places while isolating unknown places", () => {
+    const source = `
+class Counter {
+    value: number;
+    constructor(v: number) {
+        this.value = v;
+    }
+    bump(n: number): number {
+        this.value += n;
+        return this.value;
+    }
+}
+function sink(v: unknown): void {
+    console.log(v);
+}
+function run(flag: boolean): number {
+    const c1 = new Counter(1);
+    const c2 = new Counter(2);
+    const a1 = (c: Counter): void => {
+        c.bump(1);
+    };
+    const a2 = (c: Counter): void => {
+        c.bump(2);
+    };
+    const maybeCb: ((c: Counter) => void) | false = flag ? a1 : a2;
+    if (maybeCb) maybeCb(c1);
+
+    const g1 = (c: Counter): number => c.bump(1);
+    const g2 = (c: Counter): number => c.bump(3);
+    const fnRef: Function = flag ? g1 : g2;
+    const sum = flag ? g1(c2) : g2(c2);
+
+    const u1 = (): number => 10;
+    const u2 = (s: string): number => s.length;
+    const box: unknown = flag ? u1 : u2;
+    sink(box);
+    return c1.value + sum + (typeof fnRef === "function" ? 1 : 0);
+}
+console.log(run(true));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("closure-grouping-callable-places.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fn = ir.functions.find((f) => f.name === "run")!;
+    const c1Local = fn.locals.find((l) => l.name === "c1")!;
+    const c2Local = fn.locals.find((l) => l.name === "c2")!;
+    const boxLocal = fn.locals.find((l) => l.name === "box")!;
+
+    assert.equal(storage.representation(c1Local).kind, "struct");
+    assert.equal(storage.representation(c2Local).kind, "struct");
+    assert.equal(storage.representation(boxLocal).kind, "dynamic");
+});
+
+test("unwraps optional native dictionary in elementRead via present_optional", () => {
+    const source = `
+interface Entry {
+    value: number;
+}
+function lookup(
+    dict: Record<string, Entry> | undefined,
+    key: string,
+): number {
+    if (!dict) return -1;
+    const hit = dict[key];
+    return hit ? hit.value : 0;
+}
+const map: Record<string, Entry> = {};
+map["a"] = { value: 42 };
+console.log(lookup(map, "a"), lookup(undefined, "a"));
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("optional-dictionary-element-read.ts"),
+    });
+    assert.match(
+        emitted.cpp,
+        /bbl::ir::record_find\(bbl::ir::present_optional\(/,
+    );
+});

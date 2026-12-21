@@ -10564,10 +10564,10 @@ class ProgramEmitter {
                 held: "json",
             };
         }
-        const values = dictionaryOf(object.held);
+        const values = dictionaryOf(this.unwrapNativeHeld(object.held));
         if (values)
             return this.dictionaryRead(
-                object.cpp,
+                this.presentNative(object, node).cpp,
                 this.convert(index.cpp, index.held, "string", node),
                 values,
             );
