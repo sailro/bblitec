@@ -2,6 +2,7 @@
 
 #include "pal_sdl_gpu_shared.hpp"
 #include <bblite/pal_storage_buffer.hpp>
+#include <cstring>
 #include <limits>
 
 namespace bbl::pal {
@@ -64,17 +65,16 @@ create_sdl_gpu_storage_buffer(SDL_GPUDevice* device, const StorageBufferDescript
         usage |= SDL_GPU_BUFFERUSAGE_INDEX;
     if (role(StorageBufferRole::indirect))
         usage |= SDL_GPU_BUFFERUSAGE_INDIRECT;
+    const std::span<const std::uint8_t> initial_bytes =
+        initial ? *initial : std::span<const std::uint8_t>{};
+    if (initial_bytes.size() > options.byte_length)
+        throw std::runtime_error("Storage buffer initial bytes exceed allocation.");
     // WebGPU clears newly allocated bytes, including padding beyond an initial view.
-    std::vector<std::uint8_t> bytes(options.byte_length, 0);
-    if (initial) {
-        if (initial->size() > bytes.size())
-            throw std::runtime_error("Storage buffer initial bytes exceed allocation.");
-        std::copy(initial->begin(), initial->end(), bytes.begin());
-    }
     if (role(StorageBufferRole::uniform)) {
         auto allocation = std::make_shared<SdlUniformBuffer>();
         allocation->device = device;
-        allocation->bytes = std::move(bytes);
+        allocation->bytes.assign(initial_bytes.begin(), initial_bytes.end());
+        allocation->bytes.resize(options.byte_length, 0);
         return allocation;
     }
     auto allocation = std::make_shared<SdlStorageBuffer>(device);
@@ -87,12 +87,22 @@ create_sdl_gpu_storage_buffer(SDL_GPUDevice* device, const StorageBufferDescript
         gpu_error("SDL_CreateGPUBuffer storage");
     if (!options.label.empty())
         SDL_SetGPUBufferName(device, allocation->buffer, options.label.c_str());
-    if (!bytes.empty()) {
+    if (options.byte_length != 0) {
+        // The one upload is filled in the batch's own staging: the initial bytes are copied
+        // once and only the bytes beyond them are cleared.
+        const auto stage = [&](GpuBufferUploadBatch& uploads) {
+            auto* destination = static_cast<std::uint8_t*>(
+                uploads.update_uninitialized(allocation->buffer, 0u, options.byte_length));
+            if (!initial_bytes.empty())
+                std::memcpy(destination, initial_bytes.data(), initial_bytes.size());
+            std::memset(destination + initial_bytes.size(), 0,
+                        options.byte_length - initial_bytes.size());
+        };
         if (auto* staged = SdlStagedWrites::batch_for(device)) {
-            staged->update(allocation->buffer, 0, bytes.data(), bytes.size());
+            stage(*staged);
         } else {
             GpuBufferUploadBatch uploads(device);
-            uploads.update(allocation->buffer, 0, bytes.data(), bytes.size());
+            stage(uploads);
             uploads.submit();
         }
     }

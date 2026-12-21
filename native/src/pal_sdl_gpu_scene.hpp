@@ -82,6 +82,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "pal_camera_controls.hpp"
@@ -836,12 +837,14 @@ evaluate_range_guard_may_discard(upstream::NoDiscardGuardOp op, float min_v, flo
  * Returns true iff `info` has a specialized `.nodiscard.frag` variant AND every
  * discard-guard clause is provably dead (at least one in-bounds, non-NaN uniform
  * or read-only storage-buffer comparison in each clause evaluates to false).
+ * `unreadable_guards` counts the guards no comparison could decide.
  */
 [[nodiscard]] inline bool
 can_use_no_discard_variant(std::vector<StorageFloatRangeCache>& storage_range_cache,
                            const Engine& engine, const MaterialRecord& material,
                            const upstream::ShaderVariantInfo& info,
-                           std::span<const std::uint8_t> uniform_bytes) {
+                           std::span<const std::uint8_t> uniform_bytes,
+                           std::uint32_t& unreadable_guards) {
     if (!info.has_no_discard_variant)
         return false;
     const std::size_t count = (std::min)(
@@ -863,12 +866,16 @@ can_use_no_discard_variant(std::vector<StorageFloatRangeCache>& storage_range_ca
         bool valid_op = true;
         bool may_discard = true;
         if (source == upstream::NoDiscardGuardSource::uniform) {
-            if (static_cast<std::size_t>(g.byte_offset) + sizeof(float) > uniform_bytes.size())
+            if (static_cast<std::size_t>(g.byte_offset) + sizeof(float) > uniform_bytes.size()) {
+                ++unreadable_guards;
                 continue;
+            }
             float v = 0.0f;
             std::memcpy(&v, uniform_bytes.data() + g.byte_offset, sizeof(float));
-            if (std::isnan(v))
+            if (std::isnan(v)) {
+                ++unreadable_guards;
                 continue;
+            }
             may_discard = evaluate_scalar_guard_may_discard(op, v, g.value, valid_op);
         } else if (source == upstream::NoDiscardGuardSource::storage_scalar) {
             const ShaderStorageGuardView view =
@@ -876,22 +883,28 @@ can_use_no_discard_variant(std::vector<StorageFloatRangeCache>& storage_range_ca
             if (!view.record ||
                 static_cast<std::size_t>(g.byte_offset) + sizeof(float) >
                     view.record->bytes.size()) {
+                ++unreadable_guards;
                 continue;
             }
             float v = 0.0f;
             std::memcpy(&v, view.record->bytes.data() + g.byte_offset, sizeof(float));
-            if (std::isnan(v))
+            if (std::isnan(v)) {
+                ++unreadable_guards;
                 continue;
+            }
             may_discard = evaluate_scalar_guard_may_discard(op, v, g.value, valid_op);
         } else if (source == upstream::NoDiscardGuardSource::storage_all) {
             const ShaderStorageGuardView view =
                 resolve_shader_guard_storage(engine, material, info, g.storage_slot);
-            if (!view.record)
+            if (!view.record) {
+                ++unreadable_guards;
                 continue;
+            }
             float min_v = 0.0f;
             float max_v = 0.0f;
             if (!read_storage_float_range(storage_range_cache, view.handle, *view.record, min_v,
                                           max_v)) {
+                ++unreadable_guards;
                 continue;
             }
             may_discard = evaluate_range_guard_may_discard(op, min_v, max_v, g.value, valid_op);
@@ -1215,6 +1228,91 @@ struct PinnedStageShadowRows {
 };
 #endif
 
+/**
+ * A stopwatch over exclusive slots: each instant between `begin` and `finish` is billed to
+ * the innermost open scope's slot, or to the first slot outside every scope, so the slots
+ * sum to the interval. A scope of a stopwatch that is not running is one untaken branch.
+ */
+template <typename Slot, std::size_t SlotCount> class SdlExclusiveStopwatch {
+public:
+    class Scope {
+    public:
+        Scope(SdlExclusiveStopwatch* owner, Slot slot) noexcept : owner_(owner) {
+            if (owner_)
+                previous_ = owner_->enter(slot);
+        }
+        ~Scope() { end(); }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+        /** Closes the slot ahead of the scope's end. */
+        void end() noexcept {
+            if (owner_)
+                owner_->enter(previous_);
+            owner_ = nullptr;
+        }
+
+    private:
+        SdlExclusiveStopwatch* owner_;
+        Slot previous_{};
+    };
+
+    /** Bills the time until the scope closes to `slot`. */
+    [[nodiscard]] Scope scope(Slot slot) noexcept {
+        return Scope{running_ ? this : nullptr, slot};
+    }
+
+    void begin(double now) noexcept {
+        ms_ = {};
+        current_ = Slot{};
+        mark_ = now;
+        running_ = true;
+    }
+
+    /** Closes the interval at `now`; false when it was not running. */
+    bool finish(double now) noexcept {
+        if (!running_)
+            return false;
+        running_ = false;
+        ms_[static_cast<std::size_t>(current_)] += now - mark_;
+        return true;
+    }
+
+    [[nodiscard]] double ms(Slot slot) const noexcept {
+        return ms_[static_cast<std::size_t>(slot)];
+    }
+
+private:
+    Slot enter(Slot next) noexcept {
+        const double now = monotonic_milliseconds();
+        ms_[static_cast<std::size_t>(current_)] += now - mark_;
+        mark_ = now;
+        return std::exchange(current_, next);
+    }
+
+    bool running_ = false;
+    Slot current_{};
+    double mark_ = 0.0;
+    std::array<double, SlotCount> ms_{};
+};
+
+/**
+ * The parts of `frame == 0`'s encode that `[cpu][frame0-enc]` reports beside its phases:
+ * material binding synchronization, thin-instance culling and shader-material draw binding.
+ */
+enum class Frame0EncodeDetail : std::uint8_t { none, thin_sync, thin_cull, mat_bind, count };
+using Frame0EncodeDetails =
+    SdlExclusiveStopwatch<Frame0EncodeDetail, static_cast<std::size_t>(Frame0EncodeDetail::count)>;
+
+/** How one frame's shader draws that have a `.nodiscard.frag` variant were encoded. */
+struct NoDiscardDrawCounters {
+    /** Draws encoded with the variant. */
+    std::uint32_t no_discard = 0;
+    /** Draws that kept the discarding fragment. */
+    std::uint32_t discarding = 0;
+    /** Guards left undecided: their uniform or storage value was missing, short or NaN. */
+    std::uint32_t unreadable_guards = 0;
+};
+
 struct GpuState : SdlGpuDevice {
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
     NodeCaptureState node_capture;
@@ -1276,10 +1374,15 @@ struct GpuState : SdlGpuDevice {
     std::unique_ptr<std::mutex> shader_variant_mutex = std::make_unique<std::mutex>();
     /** Synchronizes concurrent startup pipeline cache lookups/insertions across workers. */
     std::unique_ptr<std::mutex> pipeline_cache_mutex = std::make_unique<std::mutex>();
-    /** Diagnostic counters populated during `frame == 0` `encode()` under `BBLITE_CPU_PROFILE=1`. */
+    /**
+     * Pipelines one `encode()` built lazily, counted under `BBLITE_CPU_PROFILE=1`: reported
+     * for `frame == 0` and for a frame whose encode stalls.
+     */
     bool track_frame0_lazy_pso = false;
     std::uint32_t frame0_lazy_pso_count = 0;
     double frame0_lazy_pso_ms = 0.0;
+    Frame0EncodeDetails frame0_enc_details;
+    NoDiscardDrawCounters no_discard_draws;
     // What the compaction pass assigned each shader-material stage, by the
     // caller's own block and sampler names. The stage's contents depend on
     // scene code, so this sidecar -- not the WGSL, and not the reflection

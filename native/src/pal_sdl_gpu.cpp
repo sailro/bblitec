@@ -285,11 +285,15 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
         upstream::shader_variant_info(draw_item.shader_variant);
     if (!shader_info.has_no_discard_variant)
         return false;
+    const auto mat_bind_detail = state.frame0_enc_details.scope(Frame0EncodeDetail::mat_bind);
+    NoDiscardDrawCounters& counters = state.no_discard_draws;
     const std::size_t guard_count = (std::min)(
         static_cast<std::size_t>(shader_info.no_discard_guard_count),
         shader_info.no_discard_guards.size());
-    if (guard_count == 0u)
+    if (guard_count == 0u) {
+        ++counters.no_discard;
         return true;
+    }
     bool needs_frag_uniforms = false;
     for (std::size_t i = 0; i < guard_count; ++i) {
         if (static_cast<upstream::NoDiscardGuardSource>(shader_info.no_discard_guards[i].source) ==
@@ -300,8 +304,10 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
     }
     std::span<const std::uint8_t> uniform_bytes{};
     if (needs_frag_uniforms) {
-        if (!shader_info.fragment.present)
+        if (!shader_info.fragment.present) {
+            ++counters.discarding;
             return false;
+        }
         if (!shader_info.fragment.system_uniforms.empty()) {
             draw_matrices_out.emplace(scene, engine, handle_at(engine.meshes, draw_item.mesh),
                                       pass_matrices);
@@ -314,8 +320,11 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
         uniform_bytes = {reinterpret_cast<const std::uint8_t*>(frag_block_out->data),
                          frag_block_out->float_count * sizeof(float)};
     }
-    return can_use_no_discard_variant(state.storage_float_ranges, engine, *material, shader_info,
-                                      uniform_bytes);
+    const bool use_no_discard =
+        can_use_no_discard_variant(state.storage_float_ranges, engine, *material, shader_info,
+                                   uniform_bytes, counters.unreadable_guards);
+    ++(use_no_discard ? counters.no_discard : counters.discarding);
+    return use_no_discard;
 }
 
 [[nodiscard]] bool sdl_command_draws_now(const upstream::RenderDrawCommand& draw,
@@ -342,6 +351,7 @@ void encode_shader_material_draw(GpuState& state, SDL_GPUCommandBuffer* command,
     if (!material) {
         pal::refuse_invalid_frame_handle("Shader draw has an invalid material.");
     }
+    const auto mat_bind_detail = state.frame0_enc_details.scope(Frame0EncodeDetail::mat_bind);
     std::optional<ShaderDrawMatrices> local_matrices;
     ShaderPassMatrices resolved_pass{};
     if (precomputed_pass) {
@@ -1501,8 +1511,8 @@ class SdlSceneRun {
     /**
      * The one-shot `[cpu][frame0-enc]` breakdown of `frame == 0`'s `uploaded -> encoded`
      * interval under `BBLITE_CPU_PROFILE=1`. Each instant is billed to the innermost open
-     * phase, so the phases sum to that frame's `enc_ms`; a scope of an inactive profile is
-     * one untaken branch.
+     * phase, so the phases sum to that frame's `enc_ms`; the `Frame0EncodeDetail` fields
+     * that follow them are parts of those phases, not further terms of the sum.
      */
     class Frame0EncodeProfile {
     public:
@@ -1520,68 +1530,38 @@ class SdlSceneRun {
             phase_count,
         };
 
-        class Scope {
-        public:
-            Scope(Frame0EncodeProfile* profile, Phase phase) noexcept : profile_(profile) {
-                if (profile_)
-                    previous_ = profile_->enter(phase);
-            }
-            ~Scope() { end(); }
-            Scope(const Scope&) = delete;
-            Scope& operator=(const Scope&) = delete;
-            /** Closes the phase ahead of the scope's end. */
-            void end() noexcept {
-                if (profile_)
-                    profile_->enter(previous_);
-                profile_ = nullptr;
-            }
-
-        private:
-            Frame0EncodeProfile* profile_;
-            Phase previous_ = other;
-        };
-
         /** Bills the time until the scope closes to `phase`. */
-        [[nodiscard]] Scope scope(Phase phase) noexcept {
-            return Scope{active_ ? this : nullptr, phase};
-        }
+        [[nodiscard]] auto scope(Phase phase) noexcept { return phases_.scope(phase); }
 
         /** Opens the interval at the frame's `uploaded` stamp. */
-        void begin(double uploaded) noexcept {
-            ms_ = {};
-            current_ = other;
-            start_ = mark_ = uploaded;
-            active_ = true;
+        void begin(double uploaded, Frame0EncodeDetails& details) noexcept {
+            start_ = uploaded;
+            phases_.begin(uploaded);
+            details.begin(uploaded);
         }
 
         /** Closes the interval at the frame's `encoded` stamp and prints its one line. */
-        void finish(double encoded) {
-            if (!active_)
+        void finish(double encoded, Frame0EncodeDetails& details) {
+            if (!phases_.finish(encoded))
                 return;
-            active_ = false;
-            ms_[current_] += encoded - mark_;
+            details.finish(encoded);
             std::fprintf(stderr,
                          "[cpu][frame0-enc] total_ms=%.3f fg_tex_ms=%.3f shadows_ms=%.3f "
                          "cookies_ms=%.3f compute_prefix_ms=%.3f external_ms=%.3f vol_fog_ms=%.3f "
-                         "draw_ms=%.3f effects_ms=%.3f ui_ms=%.3f other_ms=%.3f\n",
-                         encoded - start_, ms_[fg_tex], ms_[shadows], ms_[cookies],
-                         ms_[compute_prefix], ms_[external], ms_[vol_fog], ms_[draw], ms_[effects],
-                         ms_[ui], ms_[other]);
+                         "draw_ms=%.3f effects_ms=%.3f ui_ms=%.3f other_ms=%.3f "
+                         "thin_sync_ms=%.3f thin_cull_ms=%.3f mat_bind_ms=%.3f\n",
+                         encoded - start_, phases_.ms(fg_tex), phases_.ms(shadows),
+                         phases_.ms(cookies), phases_.ms(compute_prefix), phases_.ms(external),
+                         phases_.ms(vol_fog), phases_.ms(draw), phases_.ms(effects),
+                         phases_.ms(ui), phases_.ms(other),
+                         details.ms(Frame0EncodeDetail::thin_sync),
+                         details.ms(Frame0EncodeDetail::thin_cull),
+                         details.ms(Frame0EncodeDetail::mat_bind));
         }
 
     private:
-        Phase enter(Phase next) noexcept {
-            const double now = monotonic_milliseconds();
-            ms_[current_] += now - mark_;
-            mark_ = now;
-            return std::exchange(current_, next);
-        }
-
-        bool active_ = false;
-        Phase current_ = other;
         double start_ = 0.0;
-        double mark_ = 0.0;
-        std::array<double, phase_count> ms_{};
+        SdlExclusiveStopwatch<Phase, phase_count> phases_;
     };
 
     /** The frame-0 encode phase a frame task's encoding is billed to. */
@@ -4136,7 +4116,7 @@ public:
 #endif
         frame.uploaded = data.cpu_profile ? monotonic_milliseconds() : 0.0;
         if (data.cpu_profile && data.frame == 0)
-            data.frame0_enc.begin(frame.uploaded);
+            data.frame0_enc.begin(frame.uploaded, data.resources.state.frame0_enc_details);
     }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
@@ -4217,7 +4197,7 @@ public:
                     active_sdl_frame0_lazy_pso_sink() = previous_sink;
                 }
             }
-        } lazy_pso_track{state, data_.cpu_profile && data_.frame == 0};
+        } lazy_pso_track{state, data_.cpu_profile};
         [[maybe_unused]] const auto track_lazy_pso_growth = [&](const auto& cache, auto&& body) {
             if (!state.track_frame0_lazy_pso) {
                 body();
@@ -4234,6 +4214,14 @@ public:
         const auto bind_thin_buffers = [](GpuMesh& row, const GpuHandle& args) {
             bind_sdl_thin_buffers(row, args);
         };
+        // `update_material_bindings`, billed to the frame-0 encode profile's `thin_sync`.
+        [[maybe_unused]] const auto sync_material_bindings =
+            [&](const Scene& pass_scene, const upstream::RenderDrawList& list,
+                const ShaderPassMatrices& pass, auto& rows) {
+                const auto sync_detail =
+                    state.frame0_enc_details.scope(Frame0EncodeDetail::thin_sync);
+                update_material_bindings(pass_scene, engine, list, pass, rows, bind_thin_buffers);
+            };
         [[maybe_unused]] auto& pass_blocks = data_.pass_blocks;
 #if BBLITE_EXTERNAL_RENDERABLES
         state.external_passes.release_disposed(engine);
@@ -4293,6 +4281,7 @@ public:
 #endif
         ++state.encode_frame_serial;
         state.pass_uniforms.counters.reset();
+        state.no_discard_draws = {};
 #if BBLITE_PBR_VARIANTS > 0
         state.pinned_variant_cache.clear();
 #endif
@@ -4621,14 +4610,12 @@ public:
                             false;
 #endif
                         if (!opaque_bindings_synced) {
-                            update_material_bindings(draw_context, engine, draw_lists.opaque,
-                                                     draw_pass_matrices, draw_meshes,
-                                                     bind_thin_buffers);
+                            sync_material_bindings(draw_context, draw_lists.opaque,
+                                                   draw_pass_matrices, draw_meshes);
                         }
                         if (!transparent_bindings_synced) {
-                            update_material_bindings(draw_context, engine, draw_lists.transparent,
-                                                     draw_pass_matrices, draw_meshes,
-                                                     bind_thin_buffers);
+                            sync_material_bindings(draw_context, draw_lists.transparent,
+                                                   draw_pass_matrices, draw_meshes);
                         }
                         // Composed materials must use the render task's sample count,
                         // just as custom materials do, rather than the main target's.
@@ -5861,10 +5848,8 @@ public:
                             bool transparent_bindings_synced = false;
                             std::size_t transmission_splits = 0u;
                             if (pass_breaks.enabled()) {
-                                update_material_bindings(graph_scene, engine,
-                                                         pass_draw_lists.transparent,
-                                                         task_pass_matrices, graph_meshes,
-                                                         bind_thin_buffers);
+                                sync_material_bindings(graph_scene, pass_draw_lists.transparent,
+                                                       task_pass_matrices, graph_meshes);
                                 transparent_bindings_synced = true;
                                 pal::TaskPassBreaks split_probe = pass_breaks;
                                 for (const upstream::RenderDrawCommand& draw_cmd :
@@ -7200,11 +7185,11 @@ public:
                 false;
 #endif
             if (!main_opaque_bindings_synced) {
-                update_material_bindings(scene, engine, render_plan.draw_lists.opaque,
-                                         active_shader_pass, *pass_meshes, bind_thin_buffers);
+                sync_material_bindings(scene, render_plan.draw_lists.opaque, active_shader_pass,
+                                       *pass_meshes);
             }
-            update_material_bindings(scene, engine, render_plan.draw_lists.transparent,
-                                     active_shader_pass, *pass_meshes, bind_thin_buffers);
+            sync_material_bindings(scene, render_plan.draw_lists.transparent, active_shader_pass,
+                                   *pass_meshes);
             const auto draw_render_one =
                 [&](const upstream::RenderDrawCommand& draw,
                     [[maybe_unused]] const GpuState::SortedDrawEntry* resolved = nullptr) {
@@ -7675,7 +7660,7 @@ public:
                 encode_sdl_gpu_timestamp(command, *frame_timer);
             present_readable_surface();
             current_frame().encoded = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
-            data_.frame0_enc.finish(current_frame().encoded);
+            data_.frame0_enc.finish(current_frame().encoded, state.frame0_enc_details);
             if (current_frame().capture_save && !capture_texture) {
                 throw std::runtime_error("Frame graph did not present a capture source.");
             }
@@ -7725,7 +7710,7 @@ public:
                 encode_sdl_gpu_timestamp(command, *frame_timer);
             present_readable_surface();
             current_frame().encoded = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
-            data_.frame0_enc.finish(current_frame().encoded);
+            data_.frame0_enc.finish(current_frame().encoded, state.frame0_enc_details);
             if (current_frame().capture_save) {
                 save_texture_png(state.device, command, visible_color, swapchain_format, width,
                                  height, screenshot_path);
@@ -7804,6 +7789,25 @@ public:
                          static_cast<unsigned>(state.frame0_lazy_pso_count),
                          state.frame0_lazy_pso_ms);
         }
+        const NoDiscardDrawCounters& nd = state.no_discard_draws;
+        // A steady-state encode stall, with what that frame's encode built and bound.
+        if (cpu_profile && completed_frame > 5 && encoded - uploaded > 8.0) {
+            const auto& c = state.pass_uniforms.counters;
+            std::fprintf(stderr,
+                         "[cpu][enc-stall] frame=%llu enc_ms=%.3f draws=%u pipes=%u lazy_pso=%u "
+                         "lazy_pso_ms=%.3f upload_ms=%.3f upush=%u stor=%u samp=%u topo=%d "
+                         "nd=%u/%u nd_skip=%u\n",
+                         static_cast<unsigned long long>(completed_frame), encoded - uploaded,
+                         static_cast<unsigned>(c.draws), static_cast<unsigned>(c.pipelines),
+                         static_cast<unsigned>(state.frame0_lazy_pso_count),
+                         state.frame0_lazy_pso_ms, uploaded - updated,
+                         static_cast<unsigned>(c.uniform_pushes),
+                         static_cast<unsigned>(c.storage_binds),
+                         static_cast<unsigned>(c.sampler_binds),
+                         current_frame().topology_updated ? 1 : 0,
+                         static_cast<unsigned>(nd.no_discard), static_cast<unsigned>(nd.discarding),
+                         static_cast<unsigned>(nd.unreadable_guards));
+        }
         if (cpu_profile && frame_profile_due(completed_frame, end - start)) {
             const std::size_t draw_commands = count_scene_draw_commands(
                 render_plan.draw_lists, task_draw_lists,
@@ -7818,7 +7822,9 @@ public:
                       << " stor=" << c.storage_binds << "/" << c.storage_skips
                       << " stex=" << c.storage_texture_binds << "/" << c.storage_texture_skips
                       << " vb=" << c.vb_binds << "/" << c.vb_skips << " ib=" << c.ib_binds << "/"
-                      << c.ib_skips << " topo=" << (current_frame().topology_updated ? 1 : 0);
+                      << c.ib_skips << " topo=" << (current_frame().topology_updated ? 1 : 0)
+                      << " nd=" << nd.no_discard << "/" << nd.discarding
+                      << " nd_skip=" << nd.unreadable_guards;
             // No `write_ms`: per-draw uniform writes are Dawn's own
             // phase, so this line never carried the field.
             print_cpu_frame_profile(completed_frame, end - start, acquired - start,
