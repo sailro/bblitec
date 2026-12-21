@@ -261,39 +261,10 @@ inline Iteration<bool> run_native_preparation(std::vector<std::function<void()>>
 }
 
 #if BBLITE_WORKERS
-/** Fast hash consistent with `same_texture_image` for O(1) scene texture deduplication. */
+/** Fast content hash consistent with `same_texture_image` for O(1) scene texture deduplication. */
 inline std::size_t prepared_texture_source_hash(const TextureData& data, bool srgb,
                                                 std::array<std::uint8_t, 4> fallback) noexcept {
-    std::size_t h = (static_cast<std::size_t>(fallback[0])) |
-                    (static_cast<std::size_t>(fallback[1]) << 8) |
-                    (static_cast<std::size_t>(fallback[2]) << 16) |
-                    (static_cast<std::size_t>(fallback[3]) << 24);
-    const auto mix = [&h](std::size_t v) noexcept {
-        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-    };
-    mix(srgb ? 1u : 0u);
-    if (data.pixels) {
-        mix(1u);
-        mix(reinterpret_cast<std::uintptr_t>(data.pixels.get()));
-        return h;
-    }
-    if (data.float_texels) {
-        mix(2u);
-        mix(reinterpret_cast<std::uintptr_t>(data.float_texels.get()));
-        return h;
-    }
-    mix(3u);
-    mix(reinterpret_cast<std::uintptr_t>(data.bytes.data()));
-    mix(data.bytes.size());
-    mix(data.rgba_width);
-    mix(data.rgba_height);
-    mix((data.invert_y ? 1u : 0u) | (data.premultiply_alpha ? 2u : 0u));
-    mix(data.compressed.width);
-    mix(data.compressed.height);
-    mix(data.compressed.mips.size());
-    if (!data.compressed.mips.empty())
-        mix(reinterpret_cast<std::uintptr_t>(data.compressed.mips[0].bytes.data()));
-    return h;
+    return static_cast<std::size_t>(texture_image_hash(data, srgb, fallback));
 }
 #endif
 

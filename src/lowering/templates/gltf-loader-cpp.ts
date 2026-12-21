@@ -1226,8 +1226,7 @@ TextureData image_data(
     const upstream::ParsedGlbContainer& container,
     const std::vector<BufferViewInfo>& views,
     const JsonArray& images,
-    std::size_t image_index,
-    [[maybe_unused]] bool predecode = false) {
+    std::size_t image_index) {
     TextureData result;
     const JsonObject& image =
         images.at(image_index).as_object();
@@ -1268,16 +1267,6 @@ TextureData image_data(
             "Only embedded PNG, JPEG and WebP glTF images are supported: " +
             mime_type + ".");
     }
-#if BBLITE_HAS_IMAGE_DECODER
-    if (predecode) {
-        pal::DecodedImage decoded = pal::decode_image(
-            std::span<const std::uint8_t>{buffer.data() + start, view.length});
-        result.bytes = std::move(decoded.rgba);
-        result.rgba_width = static_cast<std::uint32_t>(decoded.width);
-        result.rgba_height = static_cast<std::uint32_t>(decoded.height);
-        return result;
-    }
-#endif
     result.bytes.assign(
         buffer.bytes().begin() + start,
         buffer.bytes().begin() + end);
@@ -2577,18 +2566,25 @@ void prepare_gltf_products(GltfSource& file) {
     const JsonArray& node_json = array_or_empty(document, "nodes");
     const JsonArray& skin_json = array_or_empty(document, "skins");
     file.materials.images.resize(images.size());
-#if BBLITE_WORKERS${compressedImages ? "" : " && BBLITE_HAS_IMAGE_DECODER"}
+${
+    compressedImages
+        ? `#if BBLITE_WORKERS
     run_cooperative_gltf_batch(images.size(), [&](std::size_t index) {
         file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
-            return image_data(file.buffer, container, tables.views, images, index, true);
+            return image_data(file.buffer, container, tables.views, images, index);
         });
     });
 #else
     for (std::size_t index = 0; index < images.size(); ++index)
         file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
-            return image_data(file.buffer, container, tables.views, images, index, true);
+            return image_data(file.buffer, container, tables.views, images, index);
         });
-#endif
+#endif`
+        : `    for (std::size_t index = 0; index < images.size(); ++index)
+        file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
+            return image_data(file.buffer, container, tables.views, images, index);
+        });`
+}
     const auto decode = [&](std::size_t image) { return decode_gltf_bitmap(file.materials.images.at(image).get()); };
     const auto orm_pairs = gltf_orm_composite_pairs(document, images);
 #if BBLITE_WORKERS

@@ -15,10 +15,12 @@
 #include "pal_window_presenter.hpp"
 #endif
 #include <SDL3/SDL.h>
+#include <functional>
 #include <memory>
 #include <string_view>
 
 namespace bbl::pal {
+class PendingWindowPresenter;
 class WindowPresenter;
 
 /**
@@ -34,6 +36,8 @@ struct GpuBackend {
     SceneRun (*run_effects)(Engine&);
     SceneRun (*run_frame_graph)(Engine&);
     std::shared_ptr<WindowPresenter> (*create_window_presenter)(SDL_Window*);
+    /** Optional off-thread GPU device pre-initialization; null for synchronous backends. */
+    std::unique_ptr<PendingWindowPresenter> (*start_window_presenter)(std::function<void()>);
     /** Creates `Engine::webgpu_device` over the engine's source device. */
     void (*bind_webgpu_device)(Engine&);
     /** A lowered library's material image, sampler and scene environment on that device. */
@@ -91,6 +95,7 @@ inline constexpr GpuBackend sdl_gpu_backend{
     BBLITE_GPU_EFFECT_ENTRY(run_effect_gpu_engine),
     BBLITE_GPU_FRAME_GRAPH_ENTRY(run_frame_graph_gpu_engine),
     BBLITE_GPU_WINDOW_ENTRY(create_window_sdl_gpu_presenter),
+    BBLITE_GPU_WINDOW_ENTRY(start_window_sdl_gpu_presenter),
     BBLITE_GPU_WEBGPU_ENTRY(bind_sdl_gpu_engine_webgpu_device),
     BBLITE_GPU_LIBRARY_ENTRY(sdl_gpu_library_image),
     BBLITE_GPU_LIBRARY_ENTRY(sdl_gpu_library_sampler),
@@ -106,6 +111,7 @@ inline constexpr GpuBackend dawn_gpu_backend{
     BBLITE_GPU_EFFECT_ENTRY(run_effect_dawn_engine),
     BBLITE_GPU_FRAME_GRAPH_ENTRY(run_frame_graph_dawn_engine),
     BBLITE_GPU_WINDOW_ENTRY(create_window_dawn_presenter),
+    nullptr,
     BBLITE_GPU_WEBGPU_ENTRY(bind_dawn_engine_webgpu_device),
     BBLITE_GPU_LIBRARY_ENTRY(dawn_library_image),
     BBLITE_GPU_LIBRARY_ENTRY(dawn_library_sampler),
@@ -143,7 +149,7 @@ inline const GpuBackend& selected_gpu_backend() {
     // A PAL unit compiled without any renderer (a native fixture): every
     // entry is absent, so each caller refuses by name.
     static constexpr GpuBackend none{"none",  nullptr, nullptr, nullptr, nullptr, nullptr,
-                                     nullptr, nullptr, nullptr, nullptr, 0};
+                                     nullptr, nullptr, nullptr, nullptr, nullptr, 0};
     return none;
 #endif
 }

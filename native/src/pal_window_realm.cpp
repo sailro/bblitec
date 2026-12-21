@@ -2358,6 +2358,13 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 services->wake.notify_all();
             };
+            // Start off-thread GPU device creation (when supported by the backend) before
+            // starting the application realm and RmlUi runtime. Declared before `application`
+            // and `Stop` so teardown joins `application` first, then joins/destroys any
+            // unfinished background device while `services` is still alive for `wake_window`.
+            std::unique_ptr<PendingWindowPresenter> pending_presenter;
+            if (!presenter && backend.start_window_presenter)
+                pending_presenter = backend.start_window_presenter(wake_window);
             compositor_clock.set_notifier(wake_window);
             services->inbox->set_animation_frame_notifier(wake_window);
             struct ClearClockNotifier {
@@ -2583,10 +2590,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         application.join();
                 }
             } stop{services, application};
-            // Overlap initial GPU device/presenter creation and RmlUi runtime initialization with
-            // application realm boot. Publish graphics first so realm WebGPU/engine setup unblocks
-            // while RmlUi initializes; any layout query waits on `services->wake` until ready.
-            if (!presenter) {
+            // Completes presenter construction on this (window-owning) thread once any
+            // background GPU device creation has finished (or synchronously when `wait` is true
+            // or the backend creates its device synchronously).
+            const auto complete_presenter = [&](bool wait) -> bool {
+                if (presenter)
+                    return true;
+                if (pending_presenter && !wait && !pending_presenter->ready())
+                    return false;
                 try {
                     auto& boot = boot_profile();
                     const BootProfile::ScopeTimer presenter_timer(boot.enabled, boot.presenter_us);
@@ -2594,9 +2605,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         static_cast<void>(SDL_SetBooleanProperty(
                             window_props, "bblite.gpu.display_paced",
                             compositor_clock.available()));
-                    presenter = backend.create_window_presenter
-                                    ? backend.create_window_presenter(window.get())
-                                    : nullptr;
+                    if (pending_presenter) {
+                        auto pending = std::move(pending_presenter);
+                        presenter = pending->finish(window.get());
+                    } else {
+                        presenter = backend.create_window_presenter
+                                        ? backend.create_window_presenter(window.get())
+                                        : nullptr;
+                    }
                     if (!presenter)
                         throw std::runtime_error("Requested Window GPU backend is unavailable.");
                     presenter->set_display_paced(compositor_clock.available());
@@ -2610,7 +2626,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 services->set_graphics(
                     std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()));
-            }
+                return true;
+            };
+            // Initialize RmlUi immediately on the main thread (pure CPU) so the host can
+            // service initial layout queries while background GPU device creation runs.
             try {
                 auto& boot = boot_profile();
                 const BootProfile::ScopeTimer ui_rml_timer(boot.enabled, boot.ui_rml_us);
@@ -2624,6 +2643,12 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 services->stop();
                 throw;
             }
+            // Synchronous backends (no `pending_presenter`) create the presenter right away;
+            // async backends finish non-blockingly as soon as their device thread completes.
+            if (!presenter && !pending_presenter)
+                complete_presenter(true);
+            else
+                complete_presenter(false);
             std::unordered_map<std::uint32_t, OffscreenFrame> latest;
             PageFullscreen page_fullscreen;
             PlatformInputReplay input_replay;
@@ -2953,7 +2978,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             // Checked with the services mutex held, before sleeping on its wake signal.
             const auto display_request_pending = [&] {
                 return services->completed < services->requested || services->message_box ||
-                       !services->window_requests.empty()
+                       !services->window_requests.empty() ||
+                       (pending_presenter && pending_presenter->ready())
 #if BBLITE_HAS_AUDIO
                        || audio_subsystem_requested()
 #endif
@@ -2976,6 +3002,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const bool message_box = services->message_box != nullptr;
                     const bool layout_pending = services->completed < services->requested;
                     lock.unlock();
+                    complete_presenter(false);
 #if BBLITE_HAS_AUDIO
                     if (audio_subsystem_requested())
                         audio_initialize_subsystem();
@@ -2999,6 +3026,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 co_yield true;
                 display_metrics_cached = false;
                 const double started = cpu_profile ? monotonic_milliseconds() : 0;
+                complete_presenter(false);
 #if BBLITE_HAS_AUDIO
                 if (audio_subsystem_requested())
                     audio_initialize_subsystem();
@@ -3249,7 +3277,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 };
                 // Release completed image leases before waking their producers, and latch any
                 // pending compositor heartbeat so a finished live frame can tick immediately.
-                const bool presenter_ready = presenter->can_present();
+                const bool presenter_ready = complete_presenter(false) && presenter->can_present();
                 latch_heartbeat();
                 const bool interactive_live_canvas =
                     !fixed_clock && frame_options.frame_budget() == 0 && !latest.empty();

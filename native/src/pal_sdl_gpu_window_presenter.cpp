@@ -5,17 +5,26 @@
 #include "pal_sdl_gpu_offscreen.hpp"
 #include "pal_gpu_frame.hpp"
 #include "pal_sdl_gpu_sprite_ui.hpp"
+#include <atomic>
 #include <deque>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
 
 namespace bbl::pal {
 namespace {
 class SdlWindowPresenter final : public WindowPresenter {
 public:
+    using Device = std::unique_ptr<SDL_GPUDevice, decltype(&SDL_DestroyGPUDevice)>;
+
     explicit SdlWindowPresenter(SDL_Window* window)
-        : window_(window),
-          device_(create_compiled_shader_device(environment_variable("BBLITE_GPU_DEBUG") == "1"),
-                  &SDL_DestroyGPUDevice),
-          shared_(device_.get()) {
+        : SdlWindowPresenter(
+              window,
+              Device(create_compiled_shader_device(environment_variable("BBLITE_GPU_DEBUG") == "1"),
+                     &SDL_DestroyGPUDevice)) {}
+    SdlWindowPresenter(SDL_Window* window, Device device)
+        : window_(window), device_(std::move(device)), shared_(device_.get()) {
         if (!device_)
             gpu_error("SDL_CreateGPUDevice Window");
         if (!SDL_SetGPUAllowedFramesInFlight(device_.get(), 3))
@@ -228,7 +237,6 @@ private:
                          display_paced, mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "fifo");
     }
 
-    using Device = std::unique_ptr<SDL_GPUDevice, decltype(&SDL_DestroyGPUDevice)>;
     using Fence = std::unique_ptr<SDL_GPUFence, SdlGpuDeleter<SDL_GPUFence, SDL_ReleaseGPUFence>>;
     struct InFlight {
         Fence fence;
@@ -246,8 +254,62 @@ private:
     const bool cpu_profile_ = environment_variable("BBLITE_CPU_PROFILE") == "1";
     std::size_t presented_ = 0;
 };
+#if defined(_WIN32)
+class PendingSdlWindowPresenter final : public PendingWindowPresenter {
+public:
+    PendingSdlWindowPresenter(bool debug, bool prefer_d3d12, std::function<void()> on_ready)
+        : device_(nullptr, &SDL_DestroyGPUDevice) {
+        thread_ = std::thread([this, debug, prefer_d3d12, on_ready = std::move(on_ready)]() {
+            SDL_GPUDevice* created = create_compiled_shader_device(debug, prefer_d3d12);
+            if (created)
+                device_.reset(created);
+            else
+                error_ = SDL_GetError();
+            ready_.store(true, std::memory_order_release);
+            if (on_ready)
+                on_ready();
+        });
+    }
+
+    ~PendingSdlWindowPresenter() override {
+        if (thread_.joinable())
+            thread_.join();
+        // `device_` destroys any unclaimed SDL_GPUDevice automatically.
+    }
+
+    bool ready() const override { return ready_.load(std::memory_order_acquire); }
+
+    std::shared_ptr<WindowPresenter> finish(SDL_Window* window) override {
+        if (thread_.joinable())
+            thread_.join();
+        if (!device_) {
+            const std::string detail = error_.empty() ? "unknown error" : error_;
+            throw std::runtime_error("SDL_CreateGPUDevice Window: " + detail);
+        }
+        return std::make_shared<SdlWindowPresenter>(window, std::move(device_));
+    }
+
+private:
+    SdlWindowPresenter::Device device_;
+    std::string error_;
+    std::atomic<bool> ready_{false};
+    std::thread thread_;
+};
+#endif
 } // namespace
 std::shared_ptr<WindowPresenter> create_window_sdl_gpu_presenter(SDL_Window* window) {
     return std::make_shared<SdlWindowPresenter>(window);
+}
+std::unique_ptr<PendingWindowPresenter>
+start_window_sdl_gpu_presenter(std::function<void()> on_ready) {
+#if defined(_WIN32)
+    // Read process environment hints on the main thread before spawning the device thread.
+    const bool debug = environment_variable("BBLITE_GPU_DEBUG") == "1";
+    const bool prefer_d3d12 = environment_variable("SDL_GPU_DRIVER").empty();
+    return std::make_unique<PendingSdlWindowPresenter>(debug, prefer_d3d12, std::move(on_ready));
+#else
+    static_cast<void>(on_ready);
+    return nullptr;
+#endif
 }
 } // namespace bbl::pal

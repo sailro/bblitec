@@ -79,6 +79,12 @@ int main() {
         second_source.sampler.max_lod = 0;
         auto second = acquire(second_source);
         assert(first == second && uploads == 1);
+        // Separate buffers with identical byte content deduplicate to the same upload.
+        bbl::TextureData duplicate_content;
+        duplicate_content.bytes = bbl::SharedTextureBytes::Storage{1, 2, 3, 4};
+        duplicate_content.rgba_width = duplicate_content.rgba_height = 1;
+        assert(duplicate_content.bytes.data() != atlas.bytes.data());
+        assert(acquire(duplicate_content) == first && uploads == 1);
         auto srgb = acquire(atlas, true);
         assert(srgb != first && uploads == 2);
         second_source.bytes[0] = 9;

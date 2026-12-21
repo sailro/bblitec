@@ -540,7 +540,7 @@ struct GltfPreparedMaterial {
 };
 /** The material inputs prepare_gltf settled off the realm, for load_gltf to consume. */
 struct GltfPreparedMaterials {
-    /** Each document image's embedded (or pre-decoded RGBA) bytes; read non-destructively so shared images never recopy/redecode. */
+    /** Each document image's embedded bytes; read non-destructively so shared images share COW storage without recopying. */
     std::vector<GltfLoadPromise<TextureData>> images;
     /** compositeOrm bitmaps by metallic-roughness and occlusion image index. */
     std::map<std::pair<std::size_t, std::size_t>, GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>> orm_composites;

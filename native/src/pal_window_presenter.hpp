@@ -2,6 +2,7 @@
 #include <bblite/pal_offscreen.hpp>
 #include <bblite/pal_ui.hpp>
 #include <SDL3/SDL.h>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -67,6 +68,23 @@ public:
         return present(frames, ui, capture);
     }
 };
+/**
+ * Background pre-initialization handle for a WindowPresenter (such as off-thread
+ * SDL_CreateGPUDevice while the main thread initializes RmlUi and services
+ * initial CPU-only layout queries). Destroying an unfinished handle joins its
+ * worker thread and releases any created GPU device cleanly.
+ */
+class PendingWindowPresenter {
+public:
+    virtual ~PendingWindowPresenter() = default;
+    /** Non-blocking poll: true once off-thread preparation has finished (or failed). */
+    virtual bool ready() const = 0;
+    /** Completes presenter construction on the window-owning thread, waiting if needed. */
+    virtual std::shared_ptr<WindowPresenter> finish(SDL_Window* window) = 0;
+};
+
 std::shared_ptr<WindowPresenter> create_window_sdl_gpu_presenter(SDL_Window* window);
+std::unique_ptr<PendingWindowPresenter>
+start_window_sdl_gpu_presenter(std::function<void()> on_ready);
 std::shared_ptr<WindowPresenter> create_window_dawn_presenter(SDL_Window* window);
 } // namespace bbl::pal

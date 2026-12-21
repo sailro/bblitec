@@ -745,7 +745,9 @@ inline void push_vertex_stage_uniform(SDL_GPUCommandBuffer* command, int slot, c
 /** A device for the offline compiler's DXIL, SPIR-V or MSL stages. Its SPIR-V
  *  is version 1.3, Tint's minimum, which a Vulkan 1.1 instance consumes; SDL's
  *  default instance requests 1.0. The other backends ignore the Vulkan options. */
-inline SDL_GPUDevice* create_compiled_shader_device(bool debug) {
+inline SDL_GPUDevice*
+create_compiled_shader_device(bool debug,
+                              std::optional<bool> prefer_d3d12_override = std::nullopt) {
     SDL_GPUVulkanOptions vulkan{};
     vulkan.vulkan_api_version = (1u << 22) | (1u << 12); // VK_MAKE_API_VERSION(0, 1, 1, 0)
     const auto properties = SDL_CreateProperties();
@@ -758,10 +760,13 @@ inline SDL_GPUDevice* create_compiled_shader_device(bool debug) {
     // Prefer Direct3D 12 on Windows when no driver override is set, avoiding
     // unnecessary backend probing before SDL selects D3D12. Fall back to the
     // default property set if Direct3D 12 creation fails.
-    const bool prefer_d3d12 = environment_variable("SDL_GPU_DRIVER").empty();
+    const bool prefer_d3d12 =
+        prefer_d3d12_override.value_or(environment_variable("SDL_GPU_DRIVER").empty());
     if (prefer_d3d12) {
         SDL_SetStringProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "direct3d12");
     }
+#else
+    static_cast<void>(prefer_d3d12_override);
 #endif
     SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(properties);
 #if defined(_WIN32)
