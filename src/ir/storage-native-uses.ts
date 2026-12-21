@@ -1114,7 +1114,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             use(
                                 value.arguments[0]!.value,
                                 (native) =>
-                                    isLayout(native) || isArraySite(native),
+                                    isLayout(native) ||
+                                    isArraySite(native) ||
+                                    isDictionarySite(native),
                             );
                             frozenTargets.push(value.arguments[0]!.value);
                         } else if (
@@ -1221,7 +1223,10 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             use(
                                 value.arguments[0]!.value,
                                 (native) =>
-                                    isLayout(native) || isArraySite(native),
+                                    isLayout(native) ||
+                                    isArraySite(native) ||
+                                    (isTypedSite(native) &&
+                                        native.type !== DATA_VIEW),
                             );
                             breakTuple(value.arguments[0]!.value);
                             if (
@@ -2019,15 +2024,19 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         }
                         return;
                     case "delete":
-                        if (value.target.kind === "property")
+                        if (value.target.kind === "property") {
+                            for (const each of holds(value.target.object))
+                                mutatedAllocations.add(each);
                             use(
                                 value.target.object,
                                 (native) =>
                                     isDictionarySite(native) ||
                                     isJsonSite(native),
                             );
-                        else if (value.target.kind === "element") {
+                        } else if (value.target.kind === "element") {
                             const index = value.target.index;
+                            for (const each of holds(value.target.object))
+                                mutatedAllocations.add(each);
                             use(
                                 value.target.object,
                                 (native) =>

@@ -444,20 +444,40 @@ function selectorReadKey(site: {
     return `local:${current.local.id}:${segments.reverse().join(".")}`;
 }
 
+/** Root local, receiver chain, and key for a direct non-optional property chain rooted at a local. */
+function directSelectorReadInfo(site: {
+    readonly object: IrExpression;
+    readonly name: string;
+}):
+    | {
+          readonly key: string;
+          readonly root: IrLocal;
+          readonly receivers: readonly IrExpression[];
+      }
+    | undefined {
+    const segments: string[] = [site.name];
+    const receivers: IrExpression[] = [site.object];
+    let current = unview(site.object);
+    while (current.kind === "property") {
+        if (current.optional) return undefined;
+        segments.push(current.name);
+        receivers.push(current.object);
+        current = unview(current.object);
+    }
+    if (current.kind !== "local") return undefined;
+    return {
+        key: `local:${current.local.id}:${segments.reverse().join(".")}`,
+        root: current.local,
+        receivers,
+    };
+}
+
 /** Like `selectorReadKey`, but only for direct non-optional property chains rooted at a local. */
 function directSelectorReadKey(site: {
     readonly object: IrExpression;
     readonly name: string;
 }): string | undefined {
-    const segments: string[] = [site.name];
-    let current = unview(site.object);
-    while (current.kind === "property") {
-        if (current.optional) return undefined;
-        segments.push(current.name);
-        current = unview(current.object);
-    }
-    if (current.kind !== "local") return undefined;
-    return `local:${current.local.id}:${segments.reverse().join(".")}`;
+    return directSelectorReadInfo(site)?.key;
 }
 
 function sameClosedTargets(
@@ -746,6 +766,18 @@ function siteLiteral(node: ts.Node): string {
 /** A native struct's member for field `name`, its `index` keeping it unique. */
 function nativeFieldName(name: string, index: number): string {
     return `f${index}_${identifier(name)}`;
+}
+
+/** Whether a native struct field has no C++ member slot: never written, dynamic, and in a literal-only struct group. */
+function isElidedNeverSetField(
+    struct: IrNativeStruct,
+    field: IrNativeStruct["fields"][number],
+): boolean {
+    return (
+        struct.literalOnly === true &&
+        field.neverSet === true &&
+        field.representation.kind === "dynamic"
+    );
 }
 
 /** Own property keys as JavaScript orders them: array indices ascending, then the rest in order. */
@@ -1044,6 +1076,8 @@ interface SelectorCachedRead {
 interface SelectorValueCache {
     readonly entries: Map<string, SelectorCachedRead>;
     readonly localIndex: boolean;
+    /** When present, only keys in this set are hoisted into the cache. */
+    readonly allowedKeys?: ReadonlySet<string>;
 }
 
 /** The function whose body is being spelled. */
@@ -1054,7 +1088,7 @@ interface Scope {
     /** Each selector read cache serves just one fixed property of one receiver. */
     selectorReads?: Map<string, string>;
     /** Lazily cached pure property reads hoisted to the top of the current selector lambda. */
-    readonly selectorValues?: SelectorValueCache;
+    readonly selectorValues?: SelectorValueCache | undefined;
     readonly selecting?: true;
     /** Factored prepared engine calls mapped to their shared post-creation helper lambda name. */
     readonly factoredCalls?: ReadonlyMap<IrExpression, string>;
@@ -3469,13 +3503,23 @@ class ProgramEmitter {
                             );
                             if (ref === undefined) return undefined;
                             return matched.map((entry) =>
-                                this.numeric(
-                                    {
-                                        cpp: `${ref}->${entry.cpp}`,
-                                        held: held(entry.field.representation),
-                                    },
-                                    expression.node,
-                                ),
+                                isElidedNeverSetField(struct, entry.field)
+                                    ? this.numeric(
+                                          {
+                                              cpp: UNDEFINED_VALUE_CPP,
+                                              held: "value",
+                                          },
+                                          expression.node,
+                                      )
+                                    : this.numeric(
+                                          {
+                                              cpp: `${ref}->${entry.cpp}`,
+                                              held: held(
+                                                  entry.field.representation,
+                                              ),
+                                          },
+                                          expression.node,
+                                      ),
                             );
                         }
                     }
@@ -3553,6 +3597,13 @@ class ProgramEmitter {
                                         refuse(expression.node, message),
                                 };
                             const field = struct.fields[fieldIndex]!;
+                            if (isElidedNeverSetField(struct, field))
+                                return {
+                                    cpp: UNDEFINED_VALUE_CPP,
+                                    orAbsent: (_p, absent) => absent,
+                                    fail: (message) =>
+                                        refuse(expression.node, message),
+                                };
                             const read = `${record}->${nativeFieldName(field.name, fieldIndex)}`;
                             const fieldHeld = held(field.representation);
                             return {
@@ -5436,6 +5487,14 @@ class ProgramEmitter {
     private numeric(operand: Spelled, node: ts.Node): string {
         if (variantOf(operand.held))
             return `bbl::ir::variant_to_number(${operand.cpp})`;
+        const opt = optionalOf(operand.held);
+        if (opt?.value === "number") {
+            const absentVal =
+                opt.absent === "null"
+                    ? "0.0"
+                    : "std::numeric_limits<double>::quiet_NaN()";
+            return `${asOperand(operand, CPP_PRECEDENCE.postfix)}.value_or(${absentVal})`;
+        }
         switch (operand.held) {
             case "number":
                 return operand.cpp;
@@ -5725,11 +5784,37 @@ class ProgramEmitter {
         return branches.every((b) => eligible(b.test));
     }
 
+    /** Whether `expr` could be a DOM/host `EngineObject` whose property reads may invoke host getters. */
+    private isHostOrEngineReceiver(expr: IrExpression): boolean {
+        const read = unview(expr);
+        if (
+            this.engineTypeOf(expr, true) !== undefined ||
+            handleOf(this.heldOf(expr)) !== undefined ||
+            handleOf(this.heldOf(read)) !== undefined
+        )
+            return true;
+        const hasEngineType = (type: ts.Type): boolean => {
+            if (
+                presentEngineHandleKind(type) !== undefined ||
+                engineHandleKind(type) !== undefined
+            )
+                return true;
+            if (type.isUnion() || type.isIntersection())
+                return type.types.some(hasEngineType);
+            return false;
+        };
+        if (hasEngineType(expr.type) || hasEngineType(read.type)) return true;
+        return (
+            read.kind === "local" && this.probeHandleLocals.has(read.local)
+        );
+    }
+
     /**
      * Strict soundness gate for hoisting lazily cached property read values
      * (`selectorValues`) across branches of a selector chain:
      * (a) every property read anywhere in the tests (including intermediate
-     *     segments and sibling reads) must be a pure property with no getter,
+     *     segments and sibling reads) must be a pure property with no getter
+     *     and on a non-host/non-engine receiver,
      * (b) unary operators are restricted to `!`, `typeof`, and `void` (never
      *     `delete` or coercing `+`/`-`/`~`),
      * (c) binary operators are restricted to `===` and `!==` (plus logical
@@ -5746,7 +5831,9 @@ class ProgramEmitter {
                     return true;
                 case "property":
                     return (
-                        this.isPureSelectorProperty(e.name) && safe(e.object)
+                        this.isPureSelectorProperty(e.name) &&
+                        !this.isHostOrEngineReceiver(e.object) &&
+                        safe(e.object)
                     );
                 case "optional-chain":
                     return safe(e.value);
@@ -5785,7 +5872,7 @@ class ProgramEmitter {
         return [...(selectorValues?.values() ?? [])].flatMap(
             ({ valueName, getterName, receiver, key, cache }) => [
                 `std::optional<bbl::ir::Value> ${valueName};`,
-                `const auto ${getterName} = [&]() -> const bbl::ir::Value& { if (!${valueName}) ${valueName} = bbl::ir::get(${receiver}, ${key}, ${cache}); return *${valueName}; };`,
+                `[[maybe_unused]] const auto ${getterName} = [&]() -> const bbl::ir::Value& { if (!${valueName}) ${valueName} = bbl::ir::get(${receiver}, ${key}, ${cache}); return *${valueName}; };`,
             ],
         );
     }
@@ -7186,6 +7273,412 @@ class ProgramEmitter {
     }
 
     /**
+     * Emits a straight-line sequence of statements, applying pure `PropertyCache`
+     * CSE across maximal side-effect-free runs of statements.
+     */
+    private spellStraightLine(
+        statements: readonly IrStatement[],
+        scope: Scope,
+    ): string[] {
+        const emitSingle = (statement: IrStatement, s: Scope): string[] =>
+            refusalUnit(
+                statementUnit(statement),
+                () => this.statement(statement, s),
+                () => [],
+            );
+        if (statements.length === 0 || scope.selectorValues)
+            return statements.flatMap((s) => emitSingle(s, scope));
+
+        interface StmtCseInfo {
+            readonly pure: boolean;
+            readonly declaredLocal?: IrLocal;
+            readonly mutatedLocals: ReadonlySet<IrLocal>;
+            readonly reads: readonly {
+                readonly key: string;
+                readonly root: IrLocal;
+                readonly unconditional: boolean;
+            }[];
+        }
+
+        const isPrimitiveHeld = (h: Held): boolean =>
+            h === "number" ||
+            h === "string" ||
+            h === "boolean" ||
+            h === "bigint";
+        const isPrimitiveOrOptionalHeld = (h: Held): boolean => {
+            if (isPrimitiveHeld(h)) return true;
+            const opt = optionalOf(h);
+            return opt !== undefined && isPrimitiveHeld(opt.value);
+        };
+
+        const analyzeStmt = (stmt: IrStatement): StmtCseInfo => {
+            if (
+                stmt.kind !== "declare" &&
+                stmt.kind !== "expression" &&
+                stmt.kind !== "return"
+            )
+                return { pure: false, mutatedLocals: new Set(), reads: [] };
+            const mutatedLocals = new Set<IrLocal>();
+            const reads: {
+                readonly key: string;
+                readonly root: IrLocal;
+                readonly unconditional: boolean;
+            }[] = [];
+            const walk = (expr: IrExpression, unconditional: boolean): boolean => {
+                const e = unview(expr);
+                switch (e.kind) {
+                    case "constant":
+                    case "local":
+                    case "this":
+                    case "closure":
+                        return true;
+                    case "property": {
+                        if (
+                            !this.isPureSelectorProperty(e.name) ||
+                            this.isHostOrEngineReceiver(e.object)
+                        )
+                            return false;
+                        if (!walk(e.object, unconditional)) return false;
+                        if (!e.optional) {
+                            const info = directSelectorReadInfo(e);
+                            if (
+                                info &&
+                                !this.celled(info.root) &&
+                                info.receivers.every(
+                                    (r) => !this.isHostOrEngineReceiver(r),
+                                )
+                            )
+                                reads.push({
+                                    key: info.key,
+                                    root: info.root,
+                                    unconditional,
+                                });
+                        }
+                        return true;
+                    }
+                    case "element": {
+                        const objHeld = this.heldOf(e.object);
+                        const idxHeld = this.heldOf(e.index);
+                        return (
+                            (elementsOf(objHeld) !== undefined ||
+                                typedOf(objHeld) !== undefined ||
+                                dictionaryOf(objHeld) !== undefined) &&
+                            (idxHeld === "number" || idxHeld === "string") &&
+                            walk(e.object, unconditional) &&
+                            walk(e.index, unconditional)
+                        );
+                    }
+                    case "binary":
+                        return (
+                            (e.operator === "===" ||
+                                e.operator === "!==" ||
+                                (e.operator !== "instanceof" &&
+                                    e.operator !== "in" &&
+                                    isPrimitiveOrOptionalHeld(
+                                        this.heldOf(e.left),
+                                    ) &&
+                                    isPrimitiveOrOptionalHeld(
+                                        this.heldOf(e.right),
+                                    ))) &&
+                            walk(e.left, unconditional) &&
+                            walk(e.right, unconditional)
+                        );
+                    case "unary":
+                        return (
+                            (e.operator === "!" ||
+                                e.operator === "typeof" ||
+                                e.operator === "void" ||
+                                isPrimitiveOrOptionalHeld(
+                                    this.heldOf(e.operand),
+                                )) &&
+                            walk(e.operand, unconditional)
+                        );
+                    case "logical":
+                        return (
+                            walk(e.left, unconditional) && walk(e.right, false)
+                        );
+                    case "conditional":
+                        return (
+                            walk(e.test, unconditional) &&
+                            walk(e.then, false) &&
+                            walk(e.otherwise, false)
+                        );
+                    case "optional-chain":
+                        return walk(e.value, false);
+                    case "template":
+                        return e.values.every(
+                            (v) =>
+                                isPrimitiveOrOptionalHeld(this.heldOf(v)) &&
+                                walk(v, unconditional),
+                        );
+                    case "array":
+                        return e.elements.every(
+                            (el) =>
+                                !el || (!el.spread && walk(el.value, unconditional)),
+                        );
+                    case "object":
+                        return e.fields.every((v) => walk(v, unconditional));
+                    case "object-members":
+                        return e.members.every(
+                            (m) =>
+                                m.kind === "field" &&
+                                walk(m.value, unconditional),
+                        );
+                    case "assign":
+                        if (
+                            e.target.kind === "local" &&
+                            !this.celled(e.target.local) &&
+                            (e.operator === undefined ||
+                                (isPrimitiveHeld(this.heldOf(e.target.local)) &&
+                                    isPrimitiveHeld(this.heldOf(e.value))))
+                        ) {
+                            mutatedLocals.add(e.target.local);
+                            const rhsUnconditional =
+                                unconditional &&
+                                e.operator !== "&&" &&
+                                e.operator !== "||" &&
+                                e.operator !== "??";
+                            return walk(e.value, rhsUnconditional);
+                        }
+                        return false;
+                    case "update":
+                        if (
+                            e.target.kind === "local" &&
+                            !this.celled(e.target.local) &&
+                            isPrimitiveOrOptionalHeld(
+                                this.heldOf(e.target.local),
+                            )
+                        ) {
+                            mutatedLocals.add(e.target.local);
+                            return true;
+                        }
+                        return false;
+                    default:
+                        return false;
+                }
+            };
+            const ok =
+                stmt.kind === "declare"
+                    ? !stmt.initializer || walk(stmt.initializer, true)
+                    : stmt.kind === "expression"
+                      ? walk(stmt.value, true)
+                      : !stmt.value || walk(stmt.value, true);
+            if (!ok)
+                return { pure: false, mutatedLocals: new Set(), reads: [] };
+            return {
+                pure: true,
+                ...(stmt.kind === "declare"
+                    ? { declaredLocal: stmt.local }
+                    : {}),
+                mutatedLocals,
+                reads,
+            };
+        };
+
+        const infos = statements.map(analyzeStmt);
+        const out: string[] = [];
+        let segStart = -1;
+        let segRoots = new Set<IrLocal>();
+
+        const flushSegment = (endExclusive: number): void => {
+            if (segStart < 0 || segStart >= endExclusive) {
+                segStart = -1;
+                segRoots = new Set();
+                return;
+            }
+            const excludedRoots = new Set<IrLocal>();
+            for (let k = segStart; k < endExclusive; k++) {
+                const info = infos[k]!;
+                if (info.declaredLocal) excludedRoots.add(info.declaredLocal);
+                for (const m of info.mutatedLocals) excludedRoots.add(m);
+            }
+            const counts = new Map<
+                string,
+                { count: number; unconditional: boolean }
+            >();
+            for (let k = segStart; k < endExclusive; k++) {
+                for (const r of infos[k]!.reads) {
+                    if (excludedRoots.has(r.root)) continue;
+                    const prev = counts.get(r.key);
+                    if (prev) {
+                        prev.count++;
+                        if (r.unconditional) prev.unconditional = true;
+                    } else {
+                        counts.set(r.key, {
+                            count: 1,
+                            unconditional: r.unconditional,
+                        });
+                    }
+                }
+            }
+            const allowedKeys = new Set<string>();
+            for (const [key, stat] of counts)
+                if (stat.count >= 2 && stat.unconditional) allowedKeys.add(key);
+
+            if (allowedKeys.size === 0) {
+                for (let k = segStart; k < endExclusive; k++)
+                    out.push(...emitSingle(statements[k]!, scope));
+            } else {
+                const selectorValues: SelectorValueCache = {
+                    entries: new Map(),
+                    localIndex: false,
+                    allowedKeys,
+                };
+                scope.selectorReads ??= new Map();
+                scope.dispatchers ??= new Map();
+                const cseScope: Scope = {
+                    ...scope,
+                    selectorValues,
+                    selecting: true,
+                };
+                const body: string[] = [];
+                for (let k = segStart; k < endExclusive; k++)
+                    body.push(...emitSingle(statements[k]!, cseScope));
+                if (selectorValues.entries.size > 0)
+                    out.push(
+                        ...this.selectorValuePrologue(selectorValues.entries),
+                    );
+                out.push(...body);
+            }
+            segStart = -1;
+            segRoots = new Set();
+        };
+
+        for (let i = 0; i < statements.length; i++) {
+            const info = infos[i]!;
+            if (!info.pure) {
+                flushSegment(i);
+                out.push(...emitSingle(statements[i]!, scope));
+                continue;
+            }
+            if (
+                segStart >= 0 &&
+                [...info.mutatedLocals].some((m) => segRoots.has(m))
+            )
+                flushSegment(i);
+            if (segStart < 0) segStart = i;
+            for (const r of info.reads) segRoots.add(r.root);
+            const declaredUsedLater =
+                info.declaredLocal !== undefined &&
+                infos
+                    .slice(i + 1)
+                    .some(
+                        (next) =>
+                            next.pure &&
+                            next.reads.some(
+                                (r) => r.root === info.declaredLocal,
+                            ),
+                    );
+            if (
+                declaredUsedLater ||
+                info.mutatedLocals.size > 0 ||
+                statements[i]!.kind === "return"
+            )
+                flushSegment(i + 1);
+        }
+        flushSegment(statements.length);
+        return out;
+    }
+
+    /**
+     * Emits an `if / else if / else` statement chain, hoisting repeated pure
+     * `PropertyCache` reads across branch tests into a scoped lazy cache block.
+     */
+    private ifStatement(
+        statement: IrStatement & { kind: "if" },
+        scope: Scope,
+    ): string[] {
+        const branches: { test: IrExpression; then: IrBlock }[] = [];
+        let tail: IrBlock | undefined;
+        let current: IrStatement & { kind: "if" } = statement;
+        for (;;) {
+            branches.push({ test: current.test, then: current.then });
+            if (
+                current.otherwise &&
+                current.otherwise.statements.length === 1 &&
+                current.otherwise.statements[0]!.kind === "if"
+            ) {
+                current = current.otherwise.statements[0]!;
+                continue;
+            }
+            tail = current.otherwise;
+            break;
+        }
+        let selectorValues: SelectorValueCache | undefined;
+        if (branches.length >= 2 && this.canHoistSelectorValues(branches)) {
+            const counts = new Map<string, number>();
+            const countReads = (expr: IrExpression): void => {
+                const e = unview(expr);
+                switch (e.kind) {
+                    case "property": {
+                        countReads(e.object);
+                        if (!e.optional && this.isPureSelectorProperty(e.name)) {
+                            const info = directSelectorReadInfo(e);
+                            if (
+                                info &&
+                                info.receivers.every(
+                                    (r) => !this.isHostOrEngineReceiver(r),
+                                )
+                            )
+                                counts.set(
+                                    info.key,
+                                    (counts.get(info.key) ?? 0) + 1,
+                                );
+                        }
+                        return;
+                    }
+                    case "optional-chain":
+                        countReads(e.value);
+                        return;
+                    case "logical":
+                    case "binary":
+                        countReads(e.left);
+                        countReads(e.right);
+                        return;
+                    case "unary":
+                        countReads(e.operand);
+                        return;
+                }
+            };
+            for (const branch of branches) countReads(branch.test);
+            const allowedKeys = new Set<string>();
+            for (const [key, count] of counts)
+                if (count >= 2) allowedKeys.add(key);
+            if (allowedKeys.size > 0)
+                selectorValues = {
+                    entries: new Map(),
+                    localIndex: false,
+                    allowedKeys,
+                };
+        }
+        if (selectorValues) {
+            scope.selectorReads ??= new Map();
+            scope.dispatchers ??= new Map();
+        }
+        const testScope: Scope = selectorValues
+            ? { ...scope, selectorValues, selecting: true }
+            : scope;
+        const tests = branches.map((b) => this.test(b.test, testScope));
+        const lines: string[] = [];
+        for (let i = 0; i < branches.length; i++) {
+            const head =
+                i === 0
+                    ? `if (${tests[i]!.cpp}) {`
+                    : `} else if (${tests[i]!.cpp}) {`;
+            lines.push(head, ...indent(this.block(branches[i]!.then, scope)));
+        }
+        if (tail)
+            lines.push("} else {", ...indent(this.block(tail, scope)));
+        lines.push("}");
+        if (selectorValues && selectorValues.entries.size > 0)
+            return this.braced([
+                ...this.selectorValuePrologue(selectorValues.entries),
+                ...lines,
+            ]);
+        return lines;
+    }
+
+    /**
      * A block's statements, the cells of the captured locals it declares
      * created first: a closure may name a binding its block declares later,
      * or its own (a recursive arrow), and a loop body's are fresh each turn.
@@ -7197,13 +7690,7 @@ class ProgramEmitter {
                 : [],
         );
         const spelled = (statements: readonly IrStatement[]): string[] =>
-            statements.flatMap((statement) =>
-                refusalUnit(
-                    statementUnit(statement),
-                    () => this.statement(statement, scope),
-                    () => [],
-                ),
-            );
+            this.spellStraightLine(statements, scope);
         const start = block.statements.findIndex(isEngineStartStatement);
         const engineLocal = this.engineProgram?.facts.engineLocal;
         // A realm application awaits its engine's start instead.
@@ -7460,17 +7947,7 @@ class ProgramEmitter {
             case "block":
                 return this.braced(this.block(statement.body, scope));
             case "if":
-                return [
-                    `if (${this.test(statement.test, scope).cpp}) {`,
-                    ...indent(this.block(statement.then, scope)),
-                    ...(statement.otherwise
-                        ? [
-                              "} else {",
-                              ...indent(this.block(statement.otherwise, scope)),
-                          ]
-                        : []),
-                    "}",
-                ];
+                return this.ifStatement(statement, scope);
             case "loop":
                 return this.loop(statement, scope);
             case "for-of":
@@ -8942,7 +9419,8 @@ class ProgramEmitter {
                         const kind = held(
                             this.storage.representation(expression),
                         );
-                        const structFields = this.nativeStruct(record).fields;
+                        const structMeta = this.nativeStruct(record);
+                        const structFields = structMeta.fields;
                         return this.sequenced(
                             [object, index],
                             ([values, key]) => ({
@@ -8958,6 +9436,14 @@ class ProgramEmitter {
                                         const meta = structFields.find(
                                             (f) => f.name === name,
                                         );
+                                        if (
+                                            meta &&
+                                            isElidedNeverSetField(
+                                                structMeta,
+                                                meta,
+                                            )
+                                        )
+                                            return `if (key == ${stringLiteral(name)}) return ${structOf(kind) !== undefined ? `${this.heldType(kind)}{}` : this.convert(UNDEFINED_VALUE_CPP, "value", kind, node)};`;
                                         if (
                                             meta?.neverSet ||
                                             (field.held === "value" &&
@@ -9255,16 +9741,16 @@ class ProgramEmitter {
                     const testScope: Scope = selector
                         ? {
                               ...selector,
-                              ...(selectorValues ? { selectorValues } : {}),
+                              selectorValues,
                           }
                         : localSelectorReads
                           ? {
                                 ...scope,
                                 selectorReads: localSelectorReads,
-                                ...(selectorValues ? { selectorValues } : {}),
+                                selectorValues,
                                 selecting: true,
                             }
-                          : scope;
+                          : { ...scope, selectorValues: undefined };
                     const factored = this.factorConditionalArms(
                         branches.map((branch) => branch.then),
                         tail,
@@ -9711,6 +10197,16 @@ class ProgramEmitter {
                             expr: `${this.functionNames.get(getter)!}(item)`,
                             held: held(this.resultRepresentation(getter)),
                         };
+                    const structMeta = this.nativeStruct(sid);
+                    const fieldMeta = structMeta.fields.find(
+                        (f) => f.name === name,
+                    );
+                    if (fieldMeta && isElidedNeverSetField(structMeta, fieldMeta))
+                        return {
+                            cppType: this.heldType(m),
+                            expr: UNDEFINED_VALUE_CPP,
+                            held: "value" as Held,
+                        };
                     const field = this.nativeField(sid, name, node);
                     return {
                         cppType: this.heldType(m),
@@ -9756,6 +10252,22 @@ class ProgramEmitter {
                     held: held(this.resultRepresentation(getter)),
                 };
             // A field read at once reads its object in place.
+            const structMeta = this.nativeStruct(struct);
+            const fieldMeta = structMeta.fields.find((f) => f.name === name);
+            if (fieldMeta && isElidedNeverSetField(structMeta, fieldMeta)) {
+                const recv = object.borrowed ?? object.cpp;
+                if (structMeta.absent !== "none") {
+                    const temp = this.temporary();
+                    return {
+                        cpp: `[&](const auto& ${temp}) -> bbl::ir::Value { if (!${temp}) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot read properties of ${structMeta.absent === "null" ? "null" : "undefined"} (reading '${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}')")); return ${UNDEFINED_VALUE_CPP}; }(${recv})`,
+                        held: "value",
+                    };
+                }
+                return {
+                    cpp: `(static_cast<void>(${recv}), ${UNDEFINED_VALUE_CPP})`,
+                    held: "value",
+                };
+            }
             const field = this.nativeField(struct, name, node);
             return {
                 cpp: `${object.borrowed ?? object.cpp}->${field.cpp}`,
@@ -9841,9 +10353,18 @@ class ProgramEmitter {
                 held: "value",
             };
         }
-        if (selectorValues && site && this.isPureSelectorProperty(name)) {
+        if (
+            selectorValues &&
+            site &&
+            this.isPureSelectorProperty(name) &&
+            !this.isHostOrEngineReceiver(site.object)
+        ) {
             const directRead = directSelectorReadKey(site);
-            if (directRead !== undefined) {
+            if (
+                directRead !== undefined &&
+                (!selectorValues.allowedKeys ||
+                    selectorValues.allowedKeys.has(directRead))
+            ) {
                 let entry = selectorValues.entries.get(directRead);
                 if (!entry) {
                     const id = selectorValues.localIndex
@@ -11216,10 +11737,21 @@ class ProgramEmitter {
             );
         const number = (value: string, kind: Held): string =>
             this.numeric({ cpp: value, held: kind }, node);
+        const isNumericOrOptUndef = (kind: Held): boolean => {
+            if (kind === "number") return true;
+            const opt = optionalOf(kind);
+            return opt?.absent === "undefined" && opt.value === "number";
+        };
         switch (operator) {
             case "+": {
                 if (both("number"))
                     return combine("number", (l, r) => `(${l} + ${r})`);
+                if (kinds.every(isNumericOrOptUndef))
+                    return combine(
+                        "number",
+                        (l, r) =>
+                            `(${number(l, left.held)} + ${number(r, right.held)})`,
+                    );
                 if (both("bigint"))
                     return combine("bigint", (l, r) => `(${l} + ${r})`);
                 const unboxed =
@@ -11338,6 +11870,12 @@ class ProgramEmitter {
                         held: "boolean",
                         precedence: CPP_PRECEDENCE.relational,
                     }));
+                if (kinds.every(isNumericOrOptUndef))
+                    return combine(
+                        "boolean",
+                        (l, r) =>
+                            `(${number(l, left.held)} ${operator} ${number(r, right.held)})`,
+                    );
                 if (both("string")) {
                     // a > b is b < a; a <= b is !(b < a).
                     const swap = operator === ">" || operator === "<=";
@@ -11434,10 +11972,16 @@ class ProgramEmitter {
                         const branches = rightVariant.members.map((m) => {
                             const sid = structOf(m);
                             const cppType = this.heldType(m);
+                            const structMeta =
+                                sid !== undefined
+                                    ? this.nativeStruct(sid)
+                                    : undefined;
                             const has =
-                                sid !== undefined &&
-                                this.nativeStruct(sid).fields.some(
-                                    (f) => f.name === keyConst,
+                                structMeta !== undefined &&
+                                structMeta.fields.some(
+                                    (f) =>
+                                        f.name === keyConst &&
+                                        !isElidedNeverSetField(structMeta, f),
                                 );
                             return `if constexpr (std::is_same_v<U, ${cppType}>) return ${has ? "true" : "false"};`;
                         });
@@ -11450,8 +11994,11 @@ class ProgramEmitter {
                         this.unwrapNativeHeld(right.held),
                     );
                     if (rightStruct !== undefined) {
-                        const has = this.nativeStruct(rightStruct).fields.some(
-                            (f) => f.name === keyConst,
+                        const structMeta = this.nativeStruct(rightStruct);
+                        const has = structMeta.fields.some(
+                            (f) =>
+                                f.name === keyConst &&
+                                !isElidedNeverSetField(structMeta, f),
                         );
                         return {
                             cpp: `(static_cast<void>(${left.cpp}), static_cast<void>(${right.cpp}), ${has ? "true" : "false"})`,
@@ -12254,10 +12801,16 @@ class ProgramEmitter {
     }[] {
         return [...this.nativeStructs.values()].map((struct) => {
             const name = `native_${struct.id}`;
-            const fields = struct.fields.map((field, index) => ({
-                cpp: nativeFieldName(field.name, index),
-                held: this.storedHeld(field.representation),
-            }));
+            const fields = struct.fields.flatMap((field, index) =>
+                isElidedNeverSetField(struct, field)
+                    ? []
+                    : [
+                          {
+                              cpp: nativeFieldName(field.name, index),
+                              held: this.storedHeld(field.representation),
+                          },
+                      ],
+            );
             const traced = this.tracedFields(struct);
             return {
                 name,
@@ -12484,6 +13037,7 @@ class ProgramEmitter {
     /** The members of a native struct that may hold a traced edge: neither numbers, booleans nor strings. */
     private tracedFields(struct: IrNativeStruct): string[] {
         return struct.fields.flatMap((field, index) => {
+            if (isElidedNeverSetField(struct, field)) return [];
             const kind = this.storedHeld(field.representation);
             return kind === "number" || kind === "boolean" || kind === "string"
                 ? []
@@ -12505,7 +13059,8 @@ class ProgramEmitter {
         resultHeld: Held,
         node: ts.Node,
     ): Spelled {
-        const fields = this.nativeStruct(struct).fields;
+        const structMeta = this.nativeStruct(struct);
+        const fields = structMeta.fields;
         if (fields.length === 0)
             return refuse(node, "A native struct is read at a computed key.");
         if (!fields.every((field) => keyIndex(field.name) !== undefined)) {
@@ -12516,6 +13071,8 @@ class ProgramEmitter {
                     : `bbl::ir::to_string(${this.convert(index, indexHeld, "value", node)})`;
             const keyVar = this.temporary();
             const arms = fields.map((field, slot) => {
+                if (isElidedNeverSetField(structMeta, field))
+                    return `if (${keyVar} == ${stringLiteral(field.name)}) return ${structOf(target) !== undefined ? `${this.heldType(target)}{}` : this.convert(UNDEFINED_VALUE_CPP, "value", target, node)};`;
                 const fHeld = this.storedHeld(field.representation);
                 const fCpp = `${record}->${nativeFieldName(field.name, slot)}`;
                 if (
@@ -12540,9 +13097,10 @@ class ProgramEmitter {
                     `inline ${this.heldType(kind)} ${name}(const bbl::js::Ref<native_${struct}>& record, double index) {`,
                     `    if (index >= 0.0 && index <= 999999999.0 && index == std::trunc(index)) {`,
                     "        switch (static_cast<std::int32_t>(index)) {",
-                    ...fields.map(
-                        (field, slot) =>
-                            `        case ${field.name}: return record->${nativeFieldName(field.name, slot)};`,
+                    ...fields.map((field, slot) =>
+                        isElidedNeverSetField(structMeta, field)
+                            ? `        case ${field.name}: return ${this.heldType(kind)}{};`
+                            : `        case ${field.name}: return record->${nativeFieldName(field.name, slot)};`,
                     ),
                     "        default: break;",
                     "        }",
@@ -12872,7 +13430,8 @@ class ProgramEmitter {
     ): Spelled {
         const kind: Held = heldStruct(struct);
         const type = `native_${struct}`;
-        const fields = this.nativeStruct(struct).fields;
+        const structMeta = this.nativeStruct(struct);
+        const fields = structMeta.fields;
         const { value: values, awaitNode } = this.trackAwait(() =>
             entries.map((entry) => {
                 const member = this.nativeField(struct, entry.name, node);
@@ -12889,12 +13448,15 @@ class ProgramEmitter {
         );
         const initializers = (spell: (index: number) => string): string =>
             fields
-                .map((field, fieldIndex) => {
+                .flatMap((field, fieldIndex) => {
+                    if (isElidedNeverSetField(structMeta, field)) return [];
                     const provided = byOrder.get(fieldIndex);
                     if (provided)
-                        return `.${provided.value.member.cpp} = ${spell(provided.index)}`;
+                        return [
+                            `.${provided.value.member.cpp} = ${spell(provided.index)}`,
+                        ];
                     const member = this.nativeField(struct, field.name, node);
-                    return `.${member.cpp} = {}`;
+                    return [`.${member.cpp} = {}`];
                 })
                 .join(", ");
         if (ordered.every((value, index) => value === values[index]))
@@ -16022,8 +16584,11 @@ class ProgramEmitter {
                 `Object.values of a ${formatHeld(object.held)} as a native array is not spelled.`,
             );
         const value = this.temporary();
+        const structMeta = this.nativeStruct(struct);
         const fields = ownKeyOrder(
-            this.nativeStruct(struct).fields.map((field) => field.name),
+            structMeta.fields
+                .filter((field) => !isElidedNeverSetField(structMeta, field))
+                .map((field) => field.name),
         ).map((name) => {
             const field = this.nativeField(struct, name, node);
             return this.convert(
@@ -16387,8 +16952,14 @@ class ProgramEmitter {
             }
             const struct = structOf(unwrapped);
             if (struct !== undefined) {
+                const structMeta = this.nativeStruct(struct);
                 const ordered = ownKeyOrder(
-                    this.nativeStruct(struct).fields.map((field) => field.name),
+                    structMeta.fields
+                        .filter(
+                            (field) =>
+                                !isElidedNeverSetField(structMeta, field),
+                        )
+                        .map((field) => field.name),
                 );
                 const object = this.presentNativeOperand(
                     this.operand(keyed.value, scope),
@@ -16446,8 +17017,14 @@ class ProgramEmitter {
                     this.operand(keyed.value, scope),
                     node,
                 );
+                const structMeta = this.nativeStruct(struct);
                 const ordered = ownKeyOrder(
-                    this.nativeStruct(struct).fields.map((field) => field.name),
+                    structMeta.fields
+                        .filter(
+                            (field) =>
+                                !isElidedNeverSetField(structMeta, field),
+                        )
+                        .map((field) => field.name),
                 );
                 const obj = this.temporary();
                 const entries = ordered.map((key) => {
@@ -16511,8 +17088,13 @@ class ProgramEmitter {
                 for (let i = 0; i < srcStructs.length; i++) {
                     const srcStruct = srcStructs[i]!;
                     const src = unwrapLayers(srcNames[i]!, ops[i + 1]!.held);
+                    const srcStructMeta = this.nativeStruct(srcStruct);
                     const ordered = ownKeyOrder(
-                        this.nativeStruct(srcStruct).fields.map((f) => f.name),
+                        srcStructMeta.fields
+                            .filter(
+                                (f) => !isElidedNeverSetField(srcStructMeta, f),
+                            )
+                            .map((f) => f.name),
                     );
                     const copies = ordered.map((key) => {
                         const dstField = this.nativeField(dstStruct, key, node);
@@ -16597,7 +17179,8 @@ class ProgramEmitter {
             const argHeld = this.unwrapNativeHeld(this.heldOf(args[0]!.value));
             if (
                 structOf(argHeld) !== undefined ||
-                elementsOf(argHeld) !== undefined
+                elementsOf(argHeld) !== undefined ||
+                dictionaryOf(argHeld) !== undefined
             )
                 return this.operand(args[0]!.value, scope);
         }

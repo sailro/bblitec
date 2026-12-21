@@ -2117,9 +2117,9 @@ console.log(build(0, "csm"));
     });
     assert.match(promoted.cpp, /std::optional<double>\s+f\d+_roughness\{\};/);
     assert.match(promoted.cpp, /std::optional<bool>\s+f\d+_csm\{\};/);
-    // Unboxed local assigned from optional<undefined, double> (not narrowed
-    // present) must stay dynamic (bbl::ir::Value) instead of throwing on present_optional.
-    assert.match(promoted.cpp, /bbl::ir::Value\s+l\d+_uncheckedLocal\b/);
+    // Unboxed local assigned from proven optional<undefined, double> promotes to
+    // std::optional<double> instead of throwing on present_optional (D9 Pass 5).
+    assert.match(promoted.cpp, /std::optional<double>\s+l\d+_uncheckedLocal\b/);
 
     // Soundness counterexamples: JSON-sourced objects (`JSON.parse(...) as Options`),
     // `raw as number` casts, `number | null`, mixed null stores, and primitive
@@ -2841,4 +2841,256 @@ runViaCallback((cb) => { console.log((cb() as Runner).run()); });
         emitted.cpp,
         /Non-dynamically-called closure invoked dynamically\./,
     );
+});
+
+test("keeps TypedArray keys native in WeakMap and WeakSet without Value boxing (D9 Pass 1)", () => {
+    const source = `
+const buf = new Float32Array(4);
+const wm = new WeakMap<Float32Array, number>();
+const ws = new WeakSet<Float32Array>();
+wm.set(buf, 42);
+ws.add(buf);
+console.log(wm.get(buf), ws.has(buf));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("typed-array-weakmap-d9.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const bufLocal = ir.entry.locals.find((local) => local.name === "buf");
+    assert.ok(bufLocal);
+    assert.equal(storage.representation(bufLocal).kind, "typed-numbers");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("typed-array-weakmap-d9.ts"),
+    });
+    assert.match(
+        emitted.cpp,
+        /bbl::ir::weak_key_identity\((?:g\d+_buf\.ref\("buf"\)|l\d+_buf)\)/,
+    );
+});
+
+test("preserves DictionarySite through Object.freeze when unmutated and escapes when mutated or deleted (D9 Pass 2)", () => {
+    const pureSource = `
+const dict: Record<string, number> = {};
+const frozen = Object.freeze(dict);
+console.log(frozen["a"]);
+`;
+    const pureProg = createCompilerProgram(
+        pureSource,
+        resolve("frozen-dict-pure-d9.ts"),
+    );
+    const pureIr = lowerProgram(
+        pureProg.program,
+        pureProg.checker,
+        pureProg.sourceFile,
+    );
+    const pureStorage = analyzeStorage(pureIr, pureProg.checker);
+    const dictLocal = pureIr.entry.locals.find(
+        (local) => local.name === "dict",
+    );
+    assert.ok(dictLocal);
+    assert.equal(pureStorage.representation(dictLocal).kind, "typed-dictionary");
+
+    const deletedSource = `
+const dict: Record<string, number> = {};
+const frozen = Object.freeze(dict);
+delete frozen["a"];
+`;
+    const deletedProg = createCompilerProgram(
+        deletedSource,
+        resolve("frozen-dict-delete-d9.ts"),
+    );
+    const deletedIr = lowerProgram(
+        deletedProg.program,
+        deletedProg.checker,
+        deletedProg.sourceFile,
+    );
+    const deletedStorage = analyzeStorage(deletedIr, deletedProg.checker);
+    const deletedLocal = deletedIr.entry.locals.find(
+        (local) => local.name === "dict",
+    );
+    assert.ok(deletedLocal);
+    assert.equal(deletedStorage.representation(deletedLocal).kind, "object");
+});
+
+test("elides neverSet dynamic fields on literal-only native structs but preserves class declared fields (D9 Pass 3)", () => {
+    const source = `
+interface Opts {
+    a: number;
+    unused?: unknown;
+}
+const o: Opts = { a: 1 };
+console.log(o.a, o.unused);
+
+class Holder {
+    a = 1;
+    unused?: unknown;
+}
+const h = new Holder();
+console.log(h.a, h.unused, "unused" in h);
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("elide-neverset-d9.ts"),
+    });
+    // Literal struct omits the neverSet dynamic slot while class struct retains it.
+    const structDefs = [
+        ...emitted.cpp.matchAll(/^struct native_\d+ \{[\s\S]*?^\};/gm),
+    ].map((m) => m[0]);
+    assert.ok(structDefs.length >= 2);
+    const literalStruct = structDefs.find((s) => !s.includes("unused"));
+    const classStruct = structDefs.find((s) => s.includes("unused"));
+    assert.ok(literalStruct, "expected literal struct to elide neverSet field");
+    assert.ok(classStruct, "expected class struct to retain declared field");
+});
+
+test("hoists repeated pure PropertyCache reads in if/else-if chains and straight-line CSE while rejecting getters (D9 Pass 4)", () => {
+    const pureSource = `
+function dispatch(obj: Record<string, unknown>): number {
+    if (obj.kind === "a") {
+        return 1;
+    } else if (obj.kind === "b") {
+        return 2;
+    } else if (obj.kind === "c") {
+        return 3;
+    }
+    const x = obj.val;
+    const y = obj.val;
+    return x === y ? 4 : 5;
+}
+console.log(dispatch({ kind: "b", val: 10 }));
+`;
+    const pureEmitted = compileIrSource(pureSource, {
+        fileName: resolve("if-hoist-cse-d9.ts"),
+    });
+    const cacheMatches = pureEmitted.cpp.match(/bbl::ir::get\(/g) ?? [];
+    // One cached read for obj.kind across 3 branches + one cached read for obj.val across 2 statements.
+    assert.equal(cacheMatches.length, 2);
+    assert.match(pureEmitted.cpp, /std::optional<bbl::ir::Value> bbl_v_/);
+
+    const getterSource = `
+class WithGetter {
+    count = 0;
+    get kind(): string {
+        this.count += 1;
+        return this.count > 1 ? "b" : "a";
+    }
+}
+function check(obj: Record<string, unknown>): number {
+    if (obj.kind === "x") return 1;
+    else if (obj.kind === "b") return 2;
+    return 0;
+}
+const g = new WithGetter();
+console.log(check(g as unknown as Record<string, unknown>));
+`;
+    const getterEmitted = compileIrSource(getterSource, {
+        fileName: resolve("if-hoist-getter-d9.ts"),
+    });
+    assert.doesNotMatch(getterEmitted.cpp, /std::optional<bbl::ir::Value> bbl_v_/);
+});
+
+test("promotes proven optional<undefined, P> locals and emits unboxed NaN numeric ops while demoting null stores (D9 Pass 5)", () => {
+    const source = `
+function compute(idx: number, raw: unknown): number {
+    const arr = [10, 20, 30];
+    const x: number = arr[idx];
+    const y: number = x;
+    const missing = x === undefined;
+    const sum = y + 1;
+    const ok = y >= 5;
+
+    let z: number = arr[idx];
+    z = raw as number;
+    return (missing ? 0 : ok ? sum : 0) + z;
+}
+console.log(compute(1, 3));
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("optional-local-prop-d9.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fn = ir.functions.find((f) => f.name === "compute")!;
+    const xLocal = fn.locals.find((l) => l.name === "x")!;
+    const yLocal = fn.locals.find((l) => l.name === "y")!;
+    const zLocal = fn.locals.find((l) => l.name === "z")!;
+
+    assert.deepEqual(storage.representation(xLocal), {
+        kind: "optional",
+        absent: "undefined",
+        value: { kind: "number" },
+    });
+    assert.deepEqual(storage.representation(yLocal), {
+        kind: "optional",
+        absent: "undefined",
+        value: { kind: "number" },
+    });
+    assert.equal(storage.representation(zLocal).kind, "dynamic");
+
+    const emitted = compileIrSource(source, {
+        fileName: resolve("optional-local-prop-d9.ts"),
+    });
+    assert.match(
+        emitted.cpp,
+        /\.value_or\(std::numeric_limits<double>::quiet_NaN\(\)\)/,
+    );
+    assert.doesNotMatch(emitted.cpp, /bbl::ir::greater_equal\(/);
+});
+
+test("does not hoist straight-line PropertyCache reads across dynamic coercion (D9 Pass 4)", () => {
+    const source = `
+function readAcrossCoercion(obj: Record<string, unknown>, x: unknown): unknown {
+    const a = obj.val;
+    const coerced = (x as number) + 1;
+    const b = obj.val;
+    return [a, b, coerced];
+}
+const box: Record<string, unknown> = JSON.parse('{"val":1}');
+const mutator = {
+    valueOf(): number {
+        box.val = 2;
+        return 10;
+    },
+};
+console.log(readAcrossCoercion(box, mutator));
+`;
+    const emitted = compileIrSource(source, {
+        fileName: resolve("cse-no-hoist-coercion-d9.ts"),
+    });
+    assert.doesNotMatch(emitted.cpp, /std::optional<bbl::ir::Value> bbl_v_/);
+    const getMatches = emitted.cpp.match(/bbl::ir::get(?:_in)?\(/g) ?? [];
+    assert.equal(getMatches.length, 2);
+});
+
+test("demotes optional<undefined, string> local to dynamic across += with potentially undefined rhs (D9 Pass 5)", () => {
+    const source = `
+function concat(): string {
+    const arr = ["a", "b"];
+    let s: string = arr[5];
+    s += arr[6];
+    let ok: string = arr[5];
+    ok += "!";
+    return s + ok;
+}
+console.log(concat());
+`;
+    const prog = createCompilerProgram(
+        source,
+        resolve("optional-string-compound-d9.ts"),
+    );
+    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
+    const storage = analyzeStorage(ir, prog.checker);
+    const fn = ir.functions.find((f) => f.name === "concat")!;
+    const sLocal = fn.locals.find((l) => l.name === "s")!;
+    const okLocal = fn.locals.find((l) => l.name === "ok")!;
+
+    assert.equal(storage.representation(sLocal).kind, "dynamic");
+    assert.deepEqual(storage.representation(okLocal), {
+        kind: "optional",
+        absent: "undefined",
+        value: { kind: "string" },
+    });
 });

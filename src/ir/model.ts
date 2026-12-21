@@ -846,6 +846,8 @@ export interface IrNativeStruct {
     readonly id: number;
     /** What a reference to none is: the one absent value its places may hold. */
     readonly absent: "none" | "null" | "undefined";
+    /** Whether every layout in this struct group is an object literal (never a class). */
+    readonly literalOnly?: true;
     readonly fields: readonly {
         readonly name: string;
         readonly representation: IrRepresentation;

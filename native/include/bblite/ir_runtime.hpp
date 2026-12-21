@@ -1411,19 +1411,7 @@ struct Collection {
 
     [[nodiscard]] bool weak() const { return kind == Kind::weak_map || kind == Kind::weak_set; }
     [[nodiscard]] bool keyed() const { return kind == Kind::map || kind == Kind::weak_map; }
-    [[nodiscard]] static std::optional<js::WeakKey> weak_key_of(const Value& key) {
-        if (const auto* object = key.get_if<ObjectRef>())
-            return js::WeakKey(*object);
-        if (const auto* array = key.get_if<Array<Value>>())
-            return js::WeakKey(array->retained_storage());
-        if (const auto* function = key.get_if<Function>())
-            return js::WeakKey(function->weak_identity());
-        if (const auto* engine = key.get_if<EngineObject>()) {
-            if (const auto identity = engine->weak_identity())
-                return js::WeakKey(*identity);
-        }
-        return std::nullopt;
-    }
+    [[nodiscard]] static inline std::optional<js::WeakKey> weak_key_of(const Value& key);
     [[nodiscard]] static std::uint64_t tag_of(const Value& key) {
         return Index::tag_of(detail::KeyHash{}(key));
     }
@@ -1814,6 +1802,28 @@ struct Object {
         dictionary->dictionary_erase(slot);
     }
 };
+
+inline std::optional<js::WeakKey> Collection::weak_key_of(const Value& key) {
+    if (const auto* object = key.get_if<ObjectRef>()) {
+        if (*object) {
+            if (const auto* numbers = detail::typed_numbers_of((*object)->internal)) {
+                return std::visit(
+                    [](const auto& typed) { return js::WeakKey(typed.shared_identity()); },
+                    *numbers);
+            }
+        }
+        return js::WeakKey(*object);
+    }
+    if (const auto* array = key.get_if<Array<Value>>())
+        return js::WeakKey(array->retained_storage());
+    if (const auto* function = key.get_if<Function>())
+        return js::WeakKey(function->weak_identity());
+    if (const auto* engine = key.get_if<EngineObject>()) {
+        if (const auto identity = engine->weak_identity())
+            return js::WeakKey(*identity);
+    }
+    return std::nullopt;
+}
 
 /**
  * A literal's values (`make_object(shape, {a, b})`, `make_array({a, b})`):
@@ -6374,6 +6384,10 @@ template <typename T>
 template <typename T>
 [[nodiscard]] inline js::WeakKey weak_key_identity(const js::Array<T>& values) {
     return js::WeakKey(values.retained_storage());
+}
+template <typename T>
+[[nodiscard]] inline js::WeakKey weak_key_identity(const js::TypedArray<T>& values) {
+    return js::WeakKey(values.shared_identity());
 }
 template <typename T>
 [[nodiscard]] inline js::WeakKey weak_key_identity(const std::optional<T>& value) {

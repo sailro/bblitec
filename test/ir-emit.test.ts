@@ -4170,3 +4170,111 @@ console.log(
     assert.match(cpp, /bbl::ir::call_resolved_tagged\(/);
     return expectNodeOutput(t, "speculative-self-replace", cpp, source);
 });
+
+test("D9 generic dynamic/boxing elimination passes preserve exact JS runtime semantics", (t) => {
+    const source = `
+// 1. TypedArray WeakMap/WeakSet native + boxed cross-boundary identity
+const ta = new Float32Array([1, 2, 3]);
+const wm = new WeakMap<object, number>();
+const ws = new WeakSet<object>();
+wm.set(ta, 99);
+ws.add(ta);
+const boxedTa: unknown = ta;
+const crossGet = wm.get(boxedTa as object);
+const crossHas = ws.has(boxedTa as object);
+
+// 2. Frozen DictionarySite: pure read works, mutated frozen throws TypeError
+const pureDict: Record<string, number> = {};
+const frozenPure = Object.freeze(pureDict);
+const pureDictRead = frozenPure["missing"];
+
+const mutDict: Record<string, number> = {};
+const frozenMut = Object.freeze(mutDict);
+let freezeWriteThrew = false;
+try {
+    frozenMut["k"] = 1;
+} catch {
+    freezeWriteThrew = true;
+}
+let freezeDeleteThrew = false;
+const delDict: Record<string, number> = {};
+delDict["a"] = 5;
+Object.freeze(delDict);
+try {
+    delete delDict["a"];
+} catch {
+    freezeDeleteThrew = true;
+}
+
+// 3. Literal vs class neverSet field elision
+interface Opts {
+    a: number;
+    unused?: unknown;
+}
+const lit: Opts = { a: 7 };
+class Box {
+    a = 8;
+    unused?: unknown;
+}
+const inst = new Box();
+const litIn = "unused" in lit;
+const instIn = "unused" in inst;
+
+// 4. if/else-if hoisting & straight-line CSE with getter guard
+let getterCalls = 0;
+class GetterObj {
+    get tag(): string {
+        getterCalls += 1;
+        return getterCalls === 2 ? "hit" : "miss";
+    }
+}
+function testGetter(o: Record<string, unknown>): number {
+    if (o.tag === "never") return 1;
+    else if (o.tag === "hit") return 2;
+    return 0;
+}
+const getterRes = testGetter(new GetterObj() as unknown as Record<string, unknown>);
+
+function testPureCse(o: Record<string, unknown>): number {
+    if (o.kind === "x") return 1;
+    else if (o.kind === "y") return 2;
+    const p = o.v;
+    const q = o.v;
+    return p === q ? 10 : 20;
+}
+const cseRes = testPureCse({ kind: "z", v: 42 });
+
+// 5. optional<undefined, number> local propagation + NaN arithmetic/comparison
+function testOptNum(idx: number): string {
+    const arr = [10, 20];
+    const x: number = arr[idx];
+    const y: number = x;
+    const added = y + 5;
+    const cmp = y >= 0;
+    const strConcat = (y as unknown as string) + "!";
+    return [String(added), String(cmp), strConcat].join(":");
+}
+const optPresent = testOptNum(1);
+const optMissing = testOptNum(5);
+
+console.log(
+    crossGet,
+    crossHas,
+    pureDictRead,
+    freezeWriteThrew,
+    freezeDeleteThrew,
+    lit.unused,
+    litIn,
+    instIn,
+    getterRes,
+    getterCalls,
+    cseRes,
+    optPresent,
+    optMissing,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "d9-runtime-parity.ts",
+    });
+    return expectNodeOutput(t, "d9-runtime-parity", cpp, source);
+});

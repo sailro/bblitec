@@ -159,6 +159,8 @@ export interface NativeGroups {
     readonly settledAsync: ReadonlySet<IrFunction>;
     /** Each native promise group's settled element kind. */
     readonly promises: ReadonlyMap<PromiseSite, NativeElement>;
+    /** Places that may hold values untracked by the native allocation analysis. */
+    readonly untrackedPlaces: ReadonlySet<FlowNode>;
     /** Places holding a native tagged variant of multiple native kinds or native + primitives. */
     readonly variantPlaces: ReadonlySet<FlowNode>;
     /** Multi-closure groups unified into typed `bbl::js::FunctionRef<R(Args...)>` signatures. */

@@ -98,6 +98,106 @@ export interface NativeStructFieldsContext {
     readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;
 }
 
+export interface ProvenOptionalPrimitiveContext {
+    readonly checker: ts.TypeChecker;
+    readonly bakedVideos: boolean;
+    readonly nodes: { get(key: IrExpression): FlowNode | undefined };
+    readonly untrackedPlaces: ReadonlySet<FlowNode>;
+    readonly variantPlaces: ReadonlySet<FlowNode>;
+    readonly holds: (expr: IrExpression) => readonly Allocation[];
+    readonly groups: ReadonlyMap<Allocation, Allocation>;
+    readonly elements: ReadonlyMap<ElementSite, NativeElement>;
+    readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
+}
+
+function elementMatchesPrimitive(
+    elem: NativeElement | undefined,
+    primKind: "number" | "string" | "boolean" | "bigint",
+): boolean {
+    if (elem?.kind !== "held") return false;
+    const r = elem.representation;
+    return (
+        r.kind === primKind ||
+        (r.kind === "optional" &&
+            r.absent === "undefined" &&
+            r.value.kind === primKind)
+    );
+}
+
+/**
+ * Whether `read` (already unwrapped through views) is proven to yield ONLY
+ * `primKind | undefined` at run time (never `null` or arbitrary JS values):
+ * - numeric element read of a tracked native ArraySite with element kind
+ *   `primKind` or `optional<undefined, primKind>`, or of a native TypedArray, or
+ * - `Map.prototype.get` on a tracked native MapSite with value kind
+ *   `primKind` or `optional<undefined, primKind>`.
+ */
+export function isProvenOptionalPrimitive(
+    ctx: ProvenOptionalPrimitiveContext,
+    read: IrExpression,
+    primKind: "number" | "string" | "boolean" | "bigint",
+): boolean {
+    if (read.kind === "element") {
+        if (
+            constantIndex(read.index) === undefined &&
+            representationOf(ctx.checker, read.index.type, ctx.bakedVideos)
+                .kind !== "number"
+        )
+            return false;
+        const objNode = ctx.nodes.get(read.object);
+        if (
+            objNode &&
+            (ctx.untrackedPlaces.has(objNode) || ctx.variantPlaces.has(objNode))
+        )
+            return false;
+        const containers = ctx.holds(read.object);
+        if (containers.length === 0) return false;
+        return containers.every((c) => {
+            const root = ctx.groups.get(c);
+            if (!root) return false;
+            if (isArraySite(c)) {
+                const arrayRoot = root as ArraySite;
+                if (ctx.tuples.has(arrayRoot)) return false;
+                return elementMatchesPrimitive(
+                    ctx.elements.get(arrayRoot),
+                    primKind,
+                );
+            }
+            if (isTypedSite(c) && c.type !== DATA_VIEW) {
+                const isBigInt =
+                    c.type === "BigInt64Array" || c.type === "BigUint64Array";
+                return isBigInt
+                    ? primKind === "bigint"
+                    : primKind === "number";
+            }
+            return false;
+        });
+    }
+    if (read.kind === "call") {
+        const map = mapMethodCall(read);
+        if (!map || map.name !== "get" || map.weak) return false;
+        const recvNode = ctx.nodes.get(map.receiver);
+        if (
+            recvNode &&
+            (ctx.untrackedPlaces.has(recvNode) ||
+                ctx.variantPlaces.has(recvNode))
+        )
+            return false;
+        const containers = ctx.holds(map.receiver);
+        if (containers.length === 0) return false;
+        return containers.every((c) => {
+            if (!isMapSite(c) || c.weak) return false;
+            const root = ctx.groups.get(c);
+            if (!root) return false;
+            return elementMatchesPrimitive(
+                ctx.elements.get(root as ElementSite),
+                primKind,
+            );
+        });
+    }
+    return false;
+}
+
 /**
  * Resolves every native struct group's and tuple group's fields to a fixed
  * point: a native group's value, the one held primitive/handle kind every
@@ -200,88 +300,21 @@ export function resolveNativeStructFields(
         return key ?? "dynamic";
     };
 
-    const elementMatchesPrimitive = (
-        elem: NativeElement | undefined,
-        primKind: "number" | "string" | "boolean" | "bigint",
-    ): boolean => {
-        if (elem?.kind !== "held") return false;
-        const r = elem.representation;
-        return (
-            r.kind === primKind ||
-            (r.kind === "optional" &&
-                r.absent === "undefined" &&
-                r.value.kind === primKind)
-        );
+    const provenCtx: ProvenOptionalPrimitiveContext = {
+        checker,
+        bakedVideos,
+        nodes,
+        untrackedPlaces,
+        variantPlaces,
+        holds,
+        groups,
+        elements,
+        tuples,
     };
-
-    /**
-     * Whether `read` (already unwrapped through views) is proven to yield ONLY
-     * `prim | undefined` at run time (never `null` or arbitrary JS values):
-     * - numeric element read of a tracked native ArraySite with element kind
-     *   `prim` or `optional<undefined, prim>`, or of a native TypedArray, or
-     * - `Map.prototype.get` on a tracked native MapSite with value kind
-     *   `prim` or `optional<undefined, prim>`.
-     * (Property reads of native structs and constant-index reads of native
-     * tuples are already handled by `nativeRead`.)
-     */
     const provenOptionalPrimitive = (
         read: IrExpression,
         primKind: "number" | "string" | "boolean" | "bigint",
-    ): boolean => {
-        if (read.kind === "element") {
-            if (
-                constantIndex(read.index) === undefined &&
-                representationOf(checker, read.index.type, bakedVideos).kind !==
-                    "number"
-            )
-                return false;
-            const objNode = nodes.get(read.object);
-            if (
-                objNode &&
-                (untrackedPlaces.has(objNode) || variantPlaces.has(objNode))
-            )
-                return false;
-            const containers = holds(read.object);
-            if (containers.length === 0) return false;
-            return containers.every((c) => {
-                if (!groups.has(c)) return false;
-                if (isArraySite(c)) {
-                    const root = find(c) as ArraySite;
-                    if (tuples.has(root)) return false;
-                    return elementMatchesPrimitive(elements.get(root), primKind);
-                }
-                if (isTypedSite(c) && c.type !== DATA_VIEW) {
-                    const isBigInt =
-                        c.type === "BigInt64Array" ||
-                        c.type === "BigUint64Array";
-                    return isBigInt
-                        ? primKind === "bigint"
-                        : primKind === "number";
-                }
-                return false;
-            });
-        }
-        if (read.kind === "call") {
-            const map = mapMethodCall(read);
-            if (!map || map.name !== "get" || map.weak) return false;
-            const recvNode = nodes.get(map.receiver);
-            if (
-                recvNode &&
-                (untrackedPlaces.has(recvNode) || variantPlaces.has(recvNode))
-            )
-                return false;
-            const containers = holds(map.receiver);
-            if (containers.length === 0) return false;
-            return containers.every((c) => {
-                if (!isMapSite(c) || c.weak || !groups.has(c)) return false;
-                return elementMatchesPrimitive(
-                    elements.get(find(c) as ElementSite),
-                    primKind,
-                );
-            });
-        }
-        return false;
-    };
+    ): boolean => isProvenOptionalPrimitive(provenCtx, read, primKind);
 
     // A store's key, a null or undefined constant's its absent value.
     // Promote a dynamic store to `optional<undefined, P>` ONLY when its

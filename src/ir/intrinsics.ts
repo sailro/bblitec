@@ -1147,15 +1147,22 @@ function nativeEntries(
     );
 }
 
-/** A WeakMap key spelled as a `js::WeakKey`: native refs/arrays skip Value boxing. */
+/** Whether a held value maps directly to `bbl::ir::weak_key_identity` without boxing to `Value`. */
+function isWeakNativeKey(held: Held): boolean {
+    const inner = optionalOf(held)?.value ?? held;
+    return (
+        structOf(inner) !== undefined ||
+        elementsOf(inner) !== undefined ||
+        typedOf(inner) !== undefined
+    );
+}
+
+/** A WeakMap key spelled as a `js::WeakKey`: native refs/arrays/typed arrays skip Value boxing. */
 function nativeWeakKeyCpp(
     given: IntrinsicOperand,
     spelling: IntrinsicSpelling,
 ): string {
-    const inner = optionalOf(given.held)?.value ?? given.held;
-    const direct =
-        structOf(inner) !== undefined || elementsOf(inner) !== undefined;
-    return `bbl::ir::weak_key_identity(${direct ? given.cpp : spelling.convert(given, "value")})`;
+    return `bbl::ir::weak_key_identity(${isWeakNativeKey(given.held) ? given.cpp : spelling.convert(given, "value")})`;
 }
 
 /**
@@ -6296,10 +6303,6 @@ function collectionRows(): [string, Speller][] {
                 held: "value",
             };
         };
-    const isWeakNativeKey = (held: Held): boolean => {
-        const inner = optionalOf(held)?.value ?? held;
-        return structOf(inner) !== undefined || elementsOf(inner) !== undefined;
-    };
     const weakKeyMethod =
         (
             nativeHelper: string,

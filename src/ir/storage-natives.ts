@@ -5354,6 +5354,7 @@ export function analyzeNativeAllocations(
         speculativeMethodClosures,
         settledAsync,
         promises,
+        untrackedPlaces,
         variantPlaces,
         functionRefs,
         reshaped: reshapedLayouts,

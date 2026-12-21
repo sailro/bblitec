@@ -346,40 +346,44 @@ export function analyzeStorage(
             return root ? groupRepresentation(root) : { kind: "dynamic" };
         },
         nativeStructs: () =>
-            [...natives.structFields].map(([root, slots]) => ({
-                id: root.id,
-                absent: natives.absents.get(root) ?? "none",
-                ...(tupleLengths.has(root.id)
-                    ? { length: tupleLengths.get(root.id)! }
-                    : {}),
-                fields: slots.map((slot) => {
-                    const unset = natives.lacked(
-                        layoutsByGroup.get(root) ?? [],
-                        slot.name,
-                    );
-                    return {
-                        name: slot.name,
-                        ...(unset ? { unset: true as const } : {}),
-                        ...(unset &&
-                        slot.kind === "value" &&
-                        slot.stores.length === 0
-                            ? { neverSet: true as const }
-                            : {}),
-                        representation:
-                            slot.kind === "group"
-                                ? placeRepresentation(
-                                      groupRepresentation(slot.group),
-                                      slotAbsent(root, slot.name),
-                                  )
-                                : slot.kind === "value"
-                                  ? ({ kind: "dynamic" } as const)
-                                  : fieldRepresentation(
-                                        slot.representation,
-                                        unset,
-                                    ),
-                    };
-                }),
-            })),
+            [...natives.structFields].map(([root, slots]) => {
+                const groupLayouts = layoutsByGroup.get(root) ?? [];
+                const literalOnly =
+                    groupLayouts.length > 0 &&
+                    groupLayouts.every((layout) => layout.kind === "literal");
+                return {
+                    id: root.id,
+                    absent: natives.absents.get(root) ?? "none",
+                    ...(literalOnly ? { literalOnly: true as const } : {}),
+                    ...(tupleLengths.has(root.id)
+                        ? { length: tupleLengths.get(root.id)! }
+                        : {}),
+                    fields: slots.map((slot) => {
+                        const unset = natives.lacked(groupLayouts, slot.name);
+                        return {
+                            name: slot.name,
+                            ...(unset ? { unset: true as const } : {}),
+                            ...(unset &&
+                            slot.kind === "value" &&
+                            slot.stores.length === 0
+                                ? { neverSet: true as const }
+                                : {}),
+                            representation:
+                                slot.kind === "group"
+                                    ? placeRepresentation(
+                                          groupRepresentation(slot.group),
+                                          slotAbsent(root, slot.name),
+                                      )
+                                    : slot.kind === "value"
+                                      ? ({ kind: "dynamic" } as const)
+                                      : fieldRepresentation(
+                                            slot.representation,
+                                            unset,
+                                        ),
+                        };
+                    }),
+                };
+            }),
         field: (value) => {
             const [layout, ...others] = [
                 ...(nodes.get(value.object)?.values ?? []),

@@ -26,6 +26,10 @@ import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.j
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import {
+    isProvenOptionalPrimitive,
+    type ProvenOptionalPrimitiveContext,
+} from "./storage-native-fields.js";
+import {
     absentOf,
     calledFunction,
     constantIndex,
@@ -593,7 +597,8 @@ export function createRepresentationResolver(
         if (!("kind" in value))
             return unchecked.has(value)
                 ? { kind: "dynamic" }
-                : produced(value.type, producedLocals.get(value));
+                : (promotedOptional.get(value) ??
+                  produced(value.type, producedLocals.get(value)));
         // A view (`!`, `as`) has no run-time effect: it holds its value as
         // the value is held. A primitive the program asserts present
         // (`buf[i]!`) is held unboxed, checked when it is read.
@@ -665,6 +670,10 @@ export function createRepresentationResolver(
             value.callee.name === "getComputedStyle"
         )
             return { kind: "dynamic" };
+        if (value.kind === "local") {
+            const promoted = promotedOptional.get(value.local);
+            if (promoted) return promoted;
+        }
         const checked = produced(
             value.type,
             value.kind === "local"
@@ -1077,7 +1086,10 @@ export function createRepresentationResolver(
                             return true;
                 return false;
             case "local":
-                return unchecked.has(value.local);
+                return (
+                    unchecked.has(value.local) ||
+                    promotedOptional.has(value.local)
+                );
             // `a && b` gives an absent `a`. `a ?? b` and `a || b` give `b`
             // in its place: the checker types the result as `a`'s type
             // where it deems `a` never absent, which an unchecked read of
@@ -1257,6 +1269,18 @@ export function createRepresentationResolver(
 
     // The locals an unchecked value may be stored in, to a fixed point.
     const unchecked = new Set<IrLocal>();
+    // Locals promoted from an unboxed primitive `P` to `optional<undefined, P>`
+    // when all their stores are proven `P | undefined` (never `null` or dynamic).
+    const promotedOptional = new Map<
+        IrLocal,
+        {
+            readonly kind: "optional";
+            readonly absent: "undefined";
+            readonly value: {
+                readonly kind: "number" | "string" | "boolean" | "bigint";
+            };
+        }
+    >();
     const stores: [IrLocal, IrExpression][] = [];
     // Follow the same field stores as producedSlot, including assignments
     // after construction. A dynamic handle makes reads of that name dynamic.
@@ -1272,6 +1296,7 @@ export function createRepresentationResolver(
     // `optional<null, T>` cannot distinguish from `null`.
     const uninitializedLocals = new Set<IrLocal>();
     const logicalAssignStores: [IrLocal, IrExpression][] = [];
+    const compoundAssignStores: [IrLocal, string, IrExpression][] = [];
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -1319,6 +1344,15 @@ export function createRepresentationResolver(
                                 expression.target.local,
                                 expression.value,
                             ]);
+                        else if (
+                            expression.kind === "assign" &&
+                            expression.operator !== undefined
+                        )
+                            compoundAssignStores.push([
+                                expression.target.local,
+                                expression.operator,
+                                expression.value,
+                            ]);
                     }
                 }
             },
@@ -1334,6 +1368,7 @@ export function createRepresentationResolver(
     // again after, where a native struct's field read is no unchecked one.
     const decideUnchecked = (): void => {
         unchecked.clear();
+        promotedOptional.clear();
         uncheckedFields.clear();
         for (const local of uninitializedLocals) {
             const held = produced(local.type, producedLocals.get(local));
@@ -1368,14 +1403,106 @@ export function createRepresentationResolver(
             }
             return false;
         };
+        const provenCtx: ProvenOptionalPrimitiveContext | undefined =
+            nativeState
+                ? {
+                      checker,
+                      bakedVideos,
+                      nodes,
+                      untrackedPlaces: nativeState.untrackedPlaces,
+                      variantPlaces: nativeState.variantPlaces,
+                      holds: (expr) => nodes.get(expr)?.values ?? [],
+                      groups: nativeState.groups,
+                      elements: nativeState.elements,
+                      tuples: nativeState.tuples,
+                  }
+                : undefined;
+        const isProvenUndefinedOrPrim = (
+            value: IrExpression,
+            valueRep: IrRepresentation,
+            primKind: "number" | "string" | "boolean" | "bigint",
+        ): boolean => {
+            const raw = unview(value);
+            if (raw.kind === "constant" && raw.value === undefined) return true;
+            if (valueRep.kind === primKind) return true;
+            if (
+                valueRep.kind === "optional" &&
+                valueRep.absent === "undefined" &&
+                valueRep.value.kind === primKind
+            )
+                return true;
+            return (
+                valueRep.kind === "dynamic" &&
+                provenCtx !== undefined &&
+                isProvenOptionalPrimitive(provenCtx, raw, primKind)
+            );
+        };
         clearRepresentationMemo();
         for (let changed = true; changed;) {
             changed = false;
+            const demote = (local: IrLocal): void => {
+                promotedOptional.delete(local);
+                unchecked.add(local);
+                clearRepresentationMemo();
+                changed = true;
+            };
+            const promote = (
+                local: IrLocal,
+                primKind: "number" | "string" | "boolean" | "bigint",
+            ): void => {
+                if (promotedOptional.has(local)) return;
+                promotedOptional.set(local, {
+                    kind: "optional",
+                    absent: "undefined",
+                    value: { kind: primKind },
+                });
+                clearRepresentationMemo();
+                changed = true;
+            };
             for (const [local, value] of stores) {
                 if (unchecked.has(local)) continue;
                 const held = produced(local.type, producedLocals.get(local));
                 const valueRep = representation(value);
-                // An unboxed local holds an unchecked value dynamic; any other but
+                if (unboxed(held)) {
+                    const primKind = held.kind as
+                        | "number"
+                        | "string"
+                        | "boolean"
+                        | "bigint";
+                    if (promotedOptional.has(local)) {
+                        if (!isProvenUndefinedOrPrim(value, valueRep, primKind))
+                            demote(local);
+                        continue;
+                    }
+                    const raw = unview(value);
+                    if (raw.kind === "constant" && raw.value === undefined) {
+                        promote(local, primKind);
+                    } else if (
+                        valueRep.kind === "optional" &&
+                        valueRep.absent === "undefined" &&
+                        unboxed(valueRep.value) &&
+                        !isNarrowedPresent(value)
+                    ) {
+                        if (valueRep.value.kind === primKind)
+                            promote(local, primKind);
+                        else demote(local);
+                    } else if (
+                        valueRep.kind === "dynamic" &&
+                        unboxed(
+                            representationOf(checker, value.type, bakedVideos),
+                        )
+                    ) {
+                        if (
+                            provenCtx !== undefined &&
+                            isProvenOptionalPrimitive(provenCtx, raw, primKind)
+                        )
+                            promote(local, primKind);
+                        else demote(local);
+                    }
+                    continue;
+                }
+                // An unboxed local holds an unchecked value dynamic (or
+                // optional<undefined, P> when proven above); any other but
                 // an engine handle (a Value either way) passes its absence on
                 // (`last && same(last)` with `last = data[data.length - 1]`).
                 // A handle local given another engine object, which a cast
@@ -1383,68 +1510,88 @@ export function createRepresentationResolver(
                 // object a cast names one (`{ ... } as unknown as
                 // HTMLCanvasElement`, a proxy), holds it dynamic.
                 if (
-                    unboxed(held)
-                        ? (valueRep.kind === "dynamic" &&
-                              unboxed(
-                                  representationOf(
-                                      checker,
-                                      value.type,
-                                      bakedVideos,
-                                  ),
-                              )) ||
-                          (valueRep.kind === "optional" &&
-                              valueRep.absent === "undefined" &&
-                              unboxed(valueRep.value) &&
-                              !isNarrowedPresent(value))
-                        : held.kind === "handle"
-                          ? otherEngineObject(representation(local), value) ||
-                            isPublishedGeometryTexture(value) ||
-                            ((held.handle === "render-target" ||
-                                (held.handle === "ui-element" &&
-                                    libraryName(local.type) ===
-                                        "CSSStyleDeclaration")) &&
-                                representation(value).kind === "dynamic") ||
-                            ["object", "object-members", "array"].includes(
-                                unview(value).kind,
-                            ) ||
-                            (unview(value).kind === "element" &&
-                                mayBeUnchecked(value)) ||
-                            (held.absent === "none" &&
-                                isNullishHandleFallback(value))
-                          : held.kind === "optional" &&
-                              held.absent === "null" &&
-                              unboxed(held.value)
-                            ? mayBeUndefined(value)
-                            : // A primitive that may be undefined holds an
-                              // unchecked undefined as none.
-                              !(
-                                  (held.kind === "optional" &&
-                                      held.absent === "undefined" &&
-                                      unboxed(held.value)) ||
-                                  (held.kind === "variant" &&
-                                      (held.absent === "undefined" ||
-                                          held.absent === "both") &&
-                                      held.members.every(unboxed))
-                              ) && mayBeUnchecked(value)
+                    held.kind === "handle"
+                        ? otherEngineObject(representation(local), value) ||
+                          isPublishedGeometryTexture(value) ||
+                          ((held.handle === "render-target" ||
+                              (held.handle === "ui-element" &&
+                                  libraryName(local.type) ===
+                                      "CSSStyleDeclaration")) &&
+                              representation(value).kind === "dynamic") ||
+                          ["object", "object-members", "array"].includes(
+                              unview(value).kind,
+                          ) ||
+                          (unview(value).kind === "element" &&
+                              mayBeUnchecked(value)) ||
+                          (held.absent === "none" &&
+                              isNullishHandleFallback(value))
+                        : held.kind === "optional" &&
+                            held.absent === "null" &&
+                            unboxed(held.value)
+                          ? mayBeUndefined(value)
+                          : // A primitive that may be undefined holds an
+                            // unchecked undefined as none.
+                            !(
+                                (held.kind === "optional" &&
+                                    held.absent === "undefined" &&
+                                    unboxed(held.value)) ||
+                                (held.kind === "variant" &&
+                                    (held.absent === "undefined" ||
+                                        held.absent === "both") &&
+                                    held.members.every(unboxed))
+                            ) && mayBeUnchecked(value)
                 ) {
-                    unchecked.add(local);
-                    clearRepresentationMemo();
-                    changed = true;
+                    demote(local);
                 }
             }
             for (const [local, value] of logicalAssignStores) {
                 if (unchecked.has(local)) continue;
                 const held = produced(local.type, producedLocals.get(local));
+                if (promotedOptional.has(local) && unboxed(held)) {
+                    const primKind = held.kind as
+                        | "number"
+                        | "string"
+                        | "boolean"
+                        | "bigint";
+                    if (
+                        !isProvenUndefinedOrPrim(
+                            value,
+                            representation(value),
+                            primKind,
+                        )
+                    )
+                        demote(local);
+                    continue;
+                }
                 if (
                     held.kind === "optional" &&
                     held.absent === "null" &&
                     unboxed(held.value) &&
                     mayBeUndefined(value)
                 ) {
-                    unchecked.add(local);
-                    clearRepresentationMemo();
-                    changed = true;
+                    demote(local);
                 }
+            }
+            for (const [local, op, value] of compoundAssignStores) {
+                if (unchecked.has(local) || !promotedOptional.has(local))
+                    continue;
+                const held = produced(local.type, producedLocals.get(local));
+                if (!unboxed(held)) continue;
+                const rhsRep = representation(value);
+                if (
+                    held.kind === "string" &&
+                    op === "+" &&
+                    rhsRep.kind === "string"
+                )
+                    continue;
+                if (
+                    held.kind === "number" &&
+                    (op === "+"
+                        ? isProvenUndefinedOrPrim(value, rhsRep, "number")
+                        : rhsRep.kind !== "dynamic" && rhsRep.kind !== "bigint")
+                )
+                    continue;
+                demote(local);
             }
             for (const [name, value] of fieldStores)
                 if (
