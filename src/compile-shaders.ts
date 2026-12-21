@@ -65,31 +65,31 @@ import { repositoryModuleClosure } from "./bake-cache.js";
  */
 
 /**
- * DXC's DXIL product: the one binary bblite-tint does not write. The flags
- * are the ones the pinned Dawn's `GetDXCArguments` (d3d/ShaderUtils.cpp)
- * passes for a default render or compute pipeline: the loop-exit
- * structurizer it disables, IEEE strictness, level 3 and row-major packing.
- * Without `-Gis` DXC applies float optimizations the reference device's
- * compile forbids. The HLSL version stays the one bblite-tint writes.
+ * DXC's DXIL product: the one binary bblite-tint does not write. Default flags
+ * compile at level 3 with row-major packing (`-O3 -Zpr`). Setting
+ * `BBLITE_DXC_STRICT_FLAGS=1` selects Dawn's `GetDXCArguments`
+ * (d3d/ShaderUtils.cpp) flags: disabling loop-exit structurization for unroll
+ * and enforcing IEEE strictness (`-Gis`). The HLSL version stays the one
+ * bblite-tint writes.
  */
 const dxil = {
     extension: ".dxil",
-    flags: [
+    flags: ["-O3", "-Zpr"],
+    strictFlags: [
         "-opt-disable",
         "structurize-loop-exits-for-unroll",
         "-Gis",
         "-O3",
         "-Zpr",
     ],
-    relaxedFlags: ["-O3", "-Zpr"],
     magic: [0x44, 0x58, 0x42, 0x43],
 } as const;
 
 function activeDxilFlags(
     environment: NodeJS.ProcessEnv = process.env,
 ): readonly string[] {
-    return environment.BBLITE_DXC_RELAX_FLAGS === "1"
-        ? dxil.relaxedFlags
+    return environment.BBLITE_DXC_STRICT_FLAGS === "1"
+        ? dxil.strictFlags
         : dxil.flags;
 }
 
