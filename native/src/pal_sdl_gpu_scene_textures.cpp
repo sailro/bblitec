@@ -449,76 +449,8 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
         }
     };
 
-    // Every source's plan, once its textures were created ahead of the staging below.
-    std::vector<TexturePlan> plans;
-#if BBLITE_WORKERS
-    // D3D12 commits a driver resource per texture and waits on the kernel for each, which a
-    // scene's material images otherwise pay one after another. Its device creates resources
-    // and views from any thread and SDL locks the descriptor pool they share; the other
-    // backends keep the one-thread order below.
-    constexpr std::size_t parallel_create_min_sources = 8u;
-    if (!detail::on_native_worker && sources.size() >= parallel_create_min_sources &&
-        SDL_strcmp(SDL_GetGPUDeviceDriver(device), "direct3d12") == 0) {
-        const std::size_t worker_count =
-            std::min({std::size_t{8}, NativeWorkers::instance().capacity(), sources.size()});
-        if (worker_count > 1u) {
-            plans.reserve(sources.size());
-            for (const PreparedSceneTextureSource& source : sources)
-                plans.push_back(plan_texture(source));
-            // A failure leaves the textures already created to `results`, which releases them.
-            results.resize(sources.size());
-            struct SharedCreate {
-                std::atomic<std::size_t> next{0};
-                std::atomic<bool> failed{false};
-            };
-            auto shared = std::make_shared<SharedCreate>();
-            const auto drain = [shared, create_texture,
-                                planned = std::span<const TexturePlan>{plans},
-                                created = std::span<OwnedSdlTexture>{results}] {
-                while (!shared->failed.load(std::memory_order_relaxed)) {
-                    const std::size_t index = shared->next.fetch_add(1, std::memory_order_relaxed);
-                    if (index >= planned.size())
-                        break;
-                    try {
-                        created[index] = create_texture(planned[index]);
-                    } catch (...) {
-                        shared->failed.store(true, std::memory_order_relaxed);
-                        throw;
-                    }
-                }
-            };
-            const std::size_t helper_count = worker_count - 1u;
-            std::vector<NativeWork<void>> helpers;
-            helpers.reserve(helper_count);
-            std::exception_ptr first_error;
-            try {
-                for (std::size_t helper = 0; helper < helper_count; ++helper)
-                    helpers.push_back(start_native_work(drain));
-                drain();
-            } catch (...) {
-                shared->failed.store(true, std::memory_order_relaxed);
-                first_error = std::current_exception();
-            }
-            for (NativeWork<void>& work : helpers) {
-                try {
-                    work.get();
-                } catch (...) {
-                    if (!first_error)
-                        first_error = std::current_exception();
-                }
-            }
-            if (first_error)
-                std::rethrow_exception(first_error);
-        }
-    }
-#endif
-
     for (std::size_t source_index = 0; source_index < sources.size(); ++source_index) {
         const PreparedSceneTextureSource& source = sources[source_index];
-        if (!plans.empty()) {
-            stage_texture(source, plans[source_index], results[source_index].get());
-            continue;
-        }
         TexturePlan plan = plan_texture(source);
         OwnedSdlTexture texture = create_texture(plan);
         stage_texture(source, plan, texture.get());

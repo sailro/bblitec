@@ -1170,7 +1170,7 @@ namespace {
  */
 class SdlSceneDrawProfile {
 public:
-    static constexpr long report_frame = 900;
+    static constexpr long report_frame = 300;
 
     /** Collects the draws encoded until it closes. */
     class Scope {
