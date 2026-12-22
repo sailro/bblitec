@@ -22,7 +22,6 @@
 #include <utility>
 #include <vector>
 #if defined(_WIN32) && BBLITE_HAS_IMAGE_DECODER
-#include <bblite/pal_native_workers.hpp>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -107,18 +106,11 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
         bytes.size() > static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())) {
         return std::nullopt;
     }
-    // Reuse a thread-local WIC context only on NativeWorkers threads (joined before process
-    // teardown). On other threads (e.g. main/SDL STA), keep it call-scoped so factory->Release()
-    // and CoUninitialize() never run during process-exit TLS teardown or after SDL_Quit().
-    std::optional<WicThreadContext> scoped_wic;
-    IWICImagingFactory* factory = nullptr;
-    if (detail::on_native_worker) {
-        thread_local WicThreadContext worker_wic;
-        factory = worker_wic.factory;
-    } else {
-        scoped_wic.emplace();
-        factory = scoped_wic->factory;
-    }
+    // Keep the WIC context call-scoped on every thread so factory->Release() and
+    // CoUninitialize() always run before decode_image_wic returns, never during process-exit
+    // TLS teardown when NativeWorkers joins workers from static destruction after SDL_Quit().
+    WicThreadContext wic;
+    IWICImagingFactory* const factory = wic.factory;
     if (!factory)
         return std::nullopt;
 
