@@ -131,6 +131,11 @@ struct BootProfile {
     std::atomic<std::uint64_t> realm_event_us{0};
     std::atomic<std::uint64_t> realm_turns{0};
     std::atomic<std::uint64_t> realm_max_turn_us{0};
+    // Time the realm thread spent blocked inside its turns, waiting on the
+    // display for a document publication or on the graphics device.
+    std::atomic<std::uint64_t> realm_blocked_document_us{0};
+    std::atomic<std::uint64_t> realm_blocked_graphics_us{0};
+    std::atomic<std::uint64_t> realm_document_syncs{0};
     // High 8 bits: RealmTurnKind; low 56 bits: steady_clock start timestamp in us.
     std::atomic<std::uint64_t> open_turn_packed{0};
 
@@ -151,6 +156,17 @@ struct BootProfile {
     }
 
     void finish_boot() noexcept { boot_done.store(true, std::memory_order_relaxed); }
+
+    /** Marks the calling thread as the realm thread `realm_blocked_*` measures. */
+    void mark_realm_thread() noexcept {
+        if (enabled)
+            on_realm_thread() = true;
+    }
+
+    /** Whether a wait on the calling thread counts as the booting realm's blocked time. */
+    [[nodiscard]] bool profiling_realm_boot() const noexcept {
+        return profiling_boot() && on_realm_thread();
+    }
 
     [[nodiscard]] std::atomic<std::uint64_t>& realm_bucket(RealmTurnKind kind) noexcept {
         switch (kind) {
@@ -218,6 +234,11 @@ struct BootProfile {
 #pragma warning(pop)
 #endif
         enabled = value && value[0] == '1' && value[1] == '\0';
+    }
+
+    [[nodiscard]] static bool& on_realm_thread() noexcept {
+        thread_local bool marked = false;
+        return marked;
     }
 
     [[nodiscard]] static std::uint64_t now_us() noexcept {
@@ -331,10 +352,14 @@ struct BootProfile {
         std::fprintf(
             stderr,
             "[cpu][boot-realm] stage=%s init_ms=%.3f wait_ms=%.3f task_ms=%.3f "
-            "raf_ms=%.3f comp_ms=%.3f evt_ms=%.3f turns=%llu max_turn_ms=%.3f\n",
+            "raf_ms=%.3f comp_ms=%.3f evt_ms=%.3f turns=%llu max_turn_ms=%.3f "
+            "blocked_doc_ms=%.3f blocked_gfx_ms=%.3f doc_syncs=%llu\n",
             stage, us_to_ms(init_us), us_to_ms(wait_us), us_to_ms(task_us), us_to_ms(raf_us),
             us_to_ms(comp_us), us_to_ms(evt_us), static_cast<unsigned long long>(turns),
-            us_to_ms(max_turn_us));
+            us_to_ms(max_turn_us), to_ms(realm_blocked_document_us),
+            to_ms(realm_blocked_graphics_us),
+            static_cast<unsigned long long>(
+                realm_document_syncs.load(std::memory_order_relaxed)));
     }
 };
 

@@ -16,6 +16,7 @@ const cppCheck = String.raw`
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -125,6 +126,151 @@ void check_ts_json() {
     }
 }
 
+template <typename Fn> bool throws(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+// The readers that build no Object or Array answer as as_object() and
+// as_array() do, over a parsed document and over owned storage alike.
+void check_ts_json_readers() {
+    using bbl::ts::JsonValue;
+    using bbl::ts::json_parse;
+
+    const std::string text =
+        R"({"z":1,"list":[10,"two",{"deep":[true,null]},[4,5]],)"
+        R"("a":{"k":"old","k":"new"},"esc\u0000\"key":"v\u00e9\n","z":2})";
+    const std::string escaped_key("esc\0\"key", 8);
+    const auto check = [&](const JsonValue& doc) {
+        // Members: presence, the last duplicate, escaped keys and values.
+        assert(doc.has_member("z") && doc.has_member(escaped_key) && !doc.has_member("missing"));
+        assert(doc.object_size() == 4u && doc.object_size() == doc.as_object().size());
+        assert(doc.member("z")->as_number() == 2.0);
+        assert(!doc.member("missing") && !doc.member("") && !doc.member(std::string_view{}));
+        assert(doc.member(escaped_key)->as_string_view() == "v\xc3\xa9\n");
+        const auto nested = doc.member("a");
+        assert(nested && nested->object_size() == 1u);
+        assert(nested->member("k")->as_string_view() == "new");
+        assert(*doc.member("list") == doc.as_object().at("list"));
+
+        // Members visit in sorted key order, each key once.
+        std::vector<std::string> keys;
+        double visited_z = 0.0;
+        doc.for_each_member([&](std::string_view key, const JsonValue& value) {
+            keys.emplace_back(key);
+            if (key == "z")
+                visited_z = value.as_number();
+        });
+        assert((keys == std::vector<std::string>{"a", escaped_key, "list", "z"}));
+        assert(visited_z == 2.0);
+
+        // Elements: size, index, order and nested containers.
+        const JsonValue list = *doc.member("list");
+        assert(list.array_size() == 4u);
+        assert(list.array_at(0).as_number() == 10.0);
+        assert(list.array_at(1).as_string_view() == "two");
+        const auto deep = list.array_at(2).member("deep");
+        assert(deep && deep->array_size() == 2u);
+        assert(deep->array_at(0).as_boolean() && deep->array_at(1).is_null());
+        assert(list.array_at(3).array_size() == 2u && list.array_at(3).array_at(1).as_number() == 5.0);
+        std::size_t visited = 0;
+        list.for_each_element([&](const JsonValue& element) {
+            assert(element == list.as_array().at(visited));
+            ++visited;
+        });
+        assert(visited == 4u);
+
+        // A value of another kind refuses as the materializing accessors do.
+        assert(throws([&] { static_cast<void>(list.array_at(4)); }));
+        assert(throws([&] { static_cast<void>(doc.array_size()); }));
+        assert(throws([&] { static_cast<void>(doc.array_at(0)); }));
+        assert(throws([&] { doc.for_each_element([](const JsonValue&) {}); }));
+        assert(throws([&] { static_cast<void>(list.object_size()); }));
+        assert(throws([&] { static_cast<void>(list.has_member("z")); }));
+        assert(throws([&] { static_cast<void>(doc.member("z")->member("x")); }));
+        assert(throws([&] { list.for_each_member([](std::string_view, const JsonValue&) {}); }));
+    };
+    check(json_parse(text));
+    check(JsonValue::from_native(nlohmann::json::parse(text)));
+
+    // An unsorted object of more than 16 members, with duplicates.
+    std::string big = "{";
+    for (int i = 39; i >= 0; --i)
+        big += "\"k" + std::to_string(i) + "\":" + std::to_string(i) + ",";
+    big += "\"k7\":700,\"k39\":3900}";
+    const auto big_doc = json_parse(big);
+    assert(big_doc.object_size() == 40u);
+    assert(big_doc.member("k7")->as_number() == 700.0);
+    assert(big_doc.member("k39")->as_number() == 3900.0);
+    assert(big_doc.member("k0")->as_number() == 0.0);
+    std::string previous_key;
+    std::size_t big_members = 0;
+    big_doc.for_each_member([&](std::string_view key, const JsonValue& value) {
+        assert(big_members == 0 || previous_key < key);
+        assert(value == big_doc.as_object().at(key));
+        previous_key = std::string(key);
+        ++big_members;
+    });
+    assert(big_members == 40u);
+    assert(big_doc.stringify() == JsonValue::from_native(nlohmann::json::parse(big)).stringify());
+
+    // What a reader hands out outlives the value it was read from.
+    std::optional<JsonValue> kept_member;
+    JsonValue kept_element;
+    JsonValue kept_from_materialized;
+    std::vector<JsonValue> kept_visited;
+    {
+        const auto scoped = json_parse(
+            R"({"nested":{"label":"survivor","items":[10,{"n":20},"thirty"]},)"
+            R"("rows":[{"id":"r0","cells":[1,2]}]})");
+        kept_member = scoped.member("nested");
+        const auto items = scoped.member("nested")->member("items");
+        kept_element = items->array_at(1);
+        items->for_each_element([&](const JsonValue& element) { kept_visited.push_back(element); });
+        kept_member->for_each_member(
+            [&](std::string_view, const JsonValue& value) { kept_visited.push_back(value); });
+        // An element of a materialized array does not own its document.
+        const auto& rows = scoped.as_object().at("rows").as_array();
+        kept_from_materialized = *rows[0].member("cells");
+    }
+    assert(kept_member->member("label")->as_string_view() == "survivor");
+    assert(kept_member->member("items")->array_size() == 3u);
+    assert(kept_element.member("n")->as_number() == 20.0);
+    assert(kept_visited.size() == 5u);
+    assert(kept_visited[0].as_number() == 10.0);
+    assert(kept_visited[1].member("n")->as_number() == 20.0);
+    assert(kept_visited[2].as_string_view() == "thirty");
+    assert(kept_visited[3].array_at(2).as_string() == "thirty");
+    assert(kept_visited[4].as_string() == "survivor");
+    assert(kept_from_materialized.array_size() == 2u);
+    assert(kept_from_materialized.array_at(1).as_number() == 2.0);
+
+    // Readers on several threads share one document.
+    {
+        const auto shared = json_parse(
+            R"({"clips":[{"name":"a","frames":[1,2,3]},{"name":"b","frames":[4,5,6]}]})");
+        std::vector<std::thread> workers;
+        for (std::size_t t = 0; t < 4; ++t) {
+            workers.emplace_back([&] {
+                for (int pass = 0; pass < 100; ++pass) {
+                    const auto clip = shared.member("clips")->array_at(1);
+                    assert(clip.member("name")->as_string_view() == "b");
+                    double sum = 0.0;
+                    clip.member("frames")->for_each_element(
+                        [&](const JsonValue& frame) { sum += frame.as_number(); });
+                    assert(sum == 15.0);
+                }
+            });
+        }
+        for (auto& worker : workers)
+            worker.join();
+    }
+}
+
 void check_js_json() {
     using bbl::js::JsonValue;
     using bbl::js::NamedError;
@@ -195,6 +341,7 @@ void check_js_json() {
 
 int main() {
     check_ts_json();
+    check_ts_json_readers();
     check_js_json();
     return 0;
 }

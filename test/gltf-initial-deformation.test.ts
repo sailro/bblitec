@@ -370,7 +370,7 @@ test("native initial deformation carries the source palette and static morph wei
 namespace bbl {
 using Matrix = std::array<float, 16>;
 using JsonObject = ts::JsonValue::Object;
-${["const ts::JsonValue& required(", "const ts::JsonValue* optional(", "std::size_t unsigned_value(", "void publish_gltf_deformation("].map((signature) => cppFunction(loader, signature)).join("\n")}
+${["const ts::JsonValue& required(", "const ts::JsonValue* optional(", "std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,", "void publish_gltf_deformation("].map((signature) => cppFunction(loader, signature)).join("\n")}
 ${cppFunction(loader, "struct PreparedGltfMeshMeta {")};
 void check(const nlohmann::json& input) {
     const auto doc = ts::JsonValue::from_native(input.at("mesh")); const auto& planned = doc.as_object();

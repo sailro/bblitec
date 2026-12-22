@@ -731,7 +731,6 @@ for (const [variant, context] of [
                 "const ts::JsonValue& required(",
                 "const ts::JsonValue* optional(",
                 "std::size_t unsigned_value(",
-                "std::size_t unsigned_or(",
                 "std::string string_or(",
                 "std::vector<double> double_array(",
                 "const ts::JsonValue* texture_transform_value(",

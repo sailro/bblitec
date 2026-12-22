@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,8 +21,10 @@
 #endif
 #include <nlohmann/json.hpp>
 #if BBLITE_HAS_YYJSON
+#include <array>
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <yyjson.h>
 #endif
@@ -155,6 +158,25 @@ public:
     [[nodiscard]] bool is_string() const noexcept;
     [[nodiscard]] bool is_array() const noexcept;
     [[nodiscard]] bool is_object() const noexcept;
+
+    /**
+     * Readers that build no `Object` or `Array`: a parsed document is read in
+     * place, and a value handed out keeps that document alive on its own (owned
+     * storage hands out a copy from `member` and `array_at`, a reference to
+     * the visitors). An object answers as `as_object()` does, keys sorted and
+     * the last duplicate winning; a visited key lives as long as its document.
+     */
+    [[nodiscard]] std::optional<JsonValue> member(std::string_view key) const;
+    [[nodiscard]] bool has_member(std::string_view key) const;
+    [[nodiscard]] std::size_t object_size() const;
+    /** Calls `fn(std::string_view key, const JsonValue& value)` per member. */
+    template <class Fn> void for_each_member(Fn&& fn) const;
+    [[nodiscard]] std::size_t array_size() const;
+    /** Constant time only where every element is a scalar: iterate with `for_each_element`. */
+    [[nodiscard]] JsonValue array_at(std::size_t index) const;
+    /** Calls `fn(const JsonValue& element)` per element, in order. */
+    template <class Fn> void for_each_element(Fn&& fn) const;
+
     [[nodiscard]] std::string stringify() const {
         js::JsonWriter writer;
         write_json(writer);
@@ -174,8 +196,12 @@ private:
         std::variant<std::nullptr_t, bool, double, std::string, Array, Object, detail::YyjsonNode>;
 
     explicit JsonValue(detail::YyjsonNode node) noexcept : storage_(std::move(node)) {}
+    /** A `shared` child owns its document; one the cache stores must not. */
     [[nodiscard]] static JsonValue from_yyjson_child(const detail::YyjsonDocCache* cache,
-                                                     yyjson_val* value);
+                                                     yyjson_val* value, bool shared = false);
+    /** The node of a parsed container of `type`, or null for owned storage. */
+    [[nodiscard]] const detail::YyjsonNode* yyjson_container(yyjson_type type,
+                                                             const char* expected) const;
 #else
     using InternalStorage = Storage;
 #endif
@@ -295,7 +321,7 @@ inline JsonValue::JsonValue(Storage storage)
           std::move(storage))) {}
 
 inline JsonValue JsonValue::from_yyjson_child(const detail::YyjsonDocCache* cache,
-                                              yyjson_val* value) {
+                                              yyjson_val* value, bool shared) {
     if (!value)
         throw std::runtime_error("JSON parse error: null value node.");
     switch (yyjson_get_type(value)) {
@@ -314,7 +340,8 @@ inline JsonValue JsonValue::from_yyjson_child(const detail::YyjsonDocCache* cach
     case YYJSON_TYPE_STR:
     case YYJSON_TYPE_ARR:
     case YYJSON_TYPE_OBJ:
-        return JsonValue(detail::YyjsonNode{nullptr, cache, value});
+        return JsonValue(
+            detail::YyjsonNode{shared ? cache->shared_from_this() : nullptr, cache, value});
     default:
         throw std::runtime_error("Unsupported JSON value kind.");
     }
@@ -430,6 +457,76 @@ inline bool operator==(const JsonValue::Object& left, const JsonValue::Object& r
 
 namespace detail {
 
+[[nodiscard]] inline std::string_view yyjson_string_view(yyjson_val* value) noexcept {
+    const char* text = yyjson_get_str(value);
+    return std::string_view(text ? text : "", yyjson_get_len(value));
+}
+
+/** The member `key` names as `JsonValue::Object` resolves it: its last duplicate. */
+[[nodiscard]] inline yyjson_val* find_yyjson_member(yyjson_val* object,
+                                                    std::string_view key) noexcept {
+    yyjson_val* found = nullptr;
+    std::size_t idx = 0;
+    std::size_t max = 0;
+    yyjson_val* name = nullptr;
+    yyjson_val* item = nullptr;
+    yyjson_obj_foreach(object, idx, max, name, item) {
+        if (yyjson_string_view(name) == key)
+            found = item;
+    }
+    return found;
+}
+
+/**
+ * Calls `fn(std::string_view key, yyjson_val* value)` per member as
+ * `JsonValue::Object` holds them: keys sorted, the last duplicate winning.
+ * Nothing is copied, and only an unsorted object of more than 16 members
+ * allocates.
+ */
+template <class Fn> void for_each_yyjson_member(yyjson_val* object, Fn&& fn) {
+    using Entry = std::pair<std::string_view, yyjson_val*>;
+    const std::size_t count = yyjson_obj_size(object);
+    std::size_t idx = 0;
+    std::size_t max = 0;
+    yyjson_val* name = nullptr;
+    yyjson_val* item = nullptr;
+    bool strictly_sorted = true;
+    std::string_view previous;
+    yyjson_obj_foreach(object, idx, max, name, item) {
+        const std::string_view key = yyjson_string_view(name);
+        if (idx > 0 && !(previous < key)) {
+            strictly_sorted = false;
+            break;
+        }
+        previous = key;
+    }
+    if (strictly_sorted) {
+        yyjson_obj_foreach(object, idx, max, name, item) { fn(yyjson_string_view(name), item); }
+        return;
+    }
+    std::array<Entry, 16> few{};
+    std::vector<Entry> many;
+    Entry* entries = few.data();
+    if (count > few.size()) {
+        many.resize(count);
+        entries = many.data();
+    }
+    yyjson_obj_foreach(object, idx, max, name, item) {
+        entries[idx] = Entry{yyjson_string_view(name), item};
+    }
+    // A document stores an object's members in their source order, so the
+    // value address orders the duplicates of a key as a stable sort would.
+    std::sort(entries, entries + count, [](const Entry& left, const Entry& right) noexcept {
+        return left.first != right.first ? left.first < right.first
+                                         : std::less<yyjson_val*>{}(left.second, right.second);
+    });
+    for (std::size_t index = 0; index < count; ++index) {
+        if (index + 1 < count && entries[index].first == entries[index + 1].first)
+            continue;
+        fn(entries[index].first, entries[index].second);
+    }
+}
+
 inline YyjsonDocCache::YyjsonDocCache(
     std::unique_ptr<yyjson_doc, js::detail::YyjsonDocDeleter> parsed)
     : doc(std::move(parsed)), root(doc ? yyjson_doc_get_root(doc.get()) : nullptr),
@@ -443,9 +540,7 @@ inline const std::string& YyjsonDocCache::materialize_string(yyjson_val* val) co
         if (const void* cached = table[index].load(std::memory_order_acquire))
             return *static_cast<const std::string*>(cached);
     }
-    const char* ptr = yyjson_get_str(val);
-    const std::size_t len = yyjson_get_len(val);
-    std::string candidate(ptr ? ptr : "", len);
+    std::string candidate(yyjson_string_view(val));
     std::lock_guard lock(mutex);
     auto* table = ensure_slots_locked();
     if (const void* existing = table[index].load(std::memory_order_relaxed))
@@ -531,11 +626,9 @@ inline void write_yyjson(js::JsonWriter& writer, yyjson_val* value, std::size_t 
     case YYJSON_TYPE_NUM:
         writer.number(js::detail::yyjson_number_to_double(value));
         return;
-    case YYJSON_TYPE_STR: {
-        const char* ptr = yyjson_get_str(value);
-        writer.string(std::string_view(ptr ? ptr : "", yyjson_get_len(value)));
+    case YYJSON_TYPE_STR:
+        writer.string(yyjson_string_view(value));
         return;
-    }
     case YYJSON_TYPE_ARR: {
         writer.begin_array();
         std::size_t idx = 0;
@@ -545,46 +638,14 @@ inline void write_yyjson(js::JsonWriter& writer, yyjson_val* value, std::size_t 
         writer.end_array();
         return;
     }
-    case YYJSON_TYPE_OBJ: {
+    case YYJSON_TYPE_OBJ:
         writer.begin_object();
-        const std::size_t count = yyjson_obj_size(value);
-        if (count > 0) {
-            std::vector<std::pair<std::string_view, yyjson_val*>> entries;
-            entries.reserve(count);
-            std::size_t idx = 0;
-            std::size_t max = 0;
-            yyjson_val* key = nullptr;
-            yyjson_val* item = nullptr;
-            yyjson_obj_foreach(value, idx, max, key, item) {
-                const char* key_ptr = yyjson_get_str(key);
-                entries.emplace_back(
-                    std::string_view(key_ptr ? key_ptr : "", yyjson_get_len(key)), item);
-            }
-            if (entries.size() > 1u) {
-                bool strictly_sorted = true;
-                for (std::size_t i = 1; i < entries.size(); ++i) {
-                    if (!(entries[i - 1].first < entries[i].first)) {
-                        strictly_sorted = false;
-                        break;
-                    }
-                }
-                if (!strictly_sorted) {
-                    std::stable_sort(entries.begin(), entries.end(),
-                                     [](const auto& a, const auto& b) noexcept {
-                                         return a.first < b.first;
-                                     });
-                }
-            }
-            for (std::size_t i = 0; i < entries.size(); ++i) {
-                if (i + 1 < entries.size() && entries[i].first == entries[i + 1].first)
-                    continue;
-                writer.key(entries[i].first);
-                write_yyjson(writer, entries[i].second, depth + 1);
-            }
-        }
+        for_each_yyjson_member(value, [&](std::string_view key, yyjson_val* item) {
+            writer.key(key);
+            write_yyjson(writer, item, depth + 1);
+        });
         writer.end_object();
         return;
-    }
     default:
         throw std::runtime_error("Unsupported JSON value kind.");
     }
@@ -690,10 +751,8 @@ inline const std::string& JsonValue::as_string() const {
 inline std::string_view JsonValue::as_string_view() const {
 #if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_)) {
-        if (node->val && yyjson_is_str(node->val)) {
-            const char* ptr = yyjson_get_str(node->val);
-            return std::string_view(ptr ? ptr : "", yyjson_get_len(node->val));
-        }
+        if (node->val && yyjson_is_str(node->val))
+            return detail::yyjson_string_view(node->val);
         throw std::runtime_error("Expected JSON string.");
     }
 #endif
@@ -720,6 +779,101 @@ inline bool JsonValue::as_boolean() const {
     }
 #endif
     return require<bool>("boolean");
+}
+
+#if BBLITE_HAS_YYJSON
+inline const detail::YyjsonNode* JsonValue::yyjson_container(yyjson_type type,
+                                                             const char* expected) const {
+    const auto* node = std::get_if<detail::YyjsonNode>(&storage_);
+    if (node && !(node->cache && node->val && yyjson_get_type(node->val) == type))
+        throw std::runtime_error(std::string("Expected JSON ") + expected + ".");
+    return node;
+}
+#endif
+
+inline std::optional<JsonValue> JsonValue::member(std::string_view key) const {
+#if BBLITE_HAS_YYJSON
+    if (const auto* node = yyjson_container(YYJSON_TYPE_OBJ, "object")) {
+        if (yyjson_val* found = detail::find_yyjson_member(node->val, key))
+            return from_yyjson_child(node->cache, found, true);
+        return std::nullopt;
+    }
+#endif
+    const Object& object = require<Object>("object");
+    const auto found = object.find(key);
+    if (found == object.end())
+        return std::nullopt;
+    return found->second;
+}
+
+inline bool JsonValue::has_member(std::string_view key) const {
+#if BBLITE_HAS_YYJSON
+    if (const auto* node = yyjson_container(YYJSON_TYPE_OBJ, "object"))
+        return detail::find_yyjson_member(node->val, key) != nullptr;
+#endif
+    return require<Object>("object").contains(key);
+}
+
+inline std::size_t JsonValue::object_size() const {
+#if BBLITE_HAS_YYJSON
+    if (const auto* node = yyjson_container(YYJSON_TYPE_OBJ, "object")) {
+        std::size_t count = 0;
+        detail::for_each_yyjson_member(node->val, [&](std::string_view, yyjson_val*) { ++count; });
+        return count;
+    }
+#endif
+    return require<Object>("object").size();
+}
+
+template <class Fn> void JsonValue::for_each_member(Fn&& fn) const {
+#if BBLITE_HAS_YYJSON
+    if (const auto* node = yyjson_container(YYJSON_TYPE_OBJ, "object")) {
+        detail::for_each_yyjson_member(node->val, [&](std::string_view key, yyjson_val* item) {
+            fn(key, from_yyjson_child(node->cache, item, true));
+        });
+        return;
+    }
+#endif
+    for (const auto& [key, value] : require<Object>("object"))
+        fn(std::string_view(key), value);
+}
+
+inline std::size_t JsonValue::array_size() const {
+#if BBLITE_HAS_YYJSON
+    if (const auto* node = yyjson_container(YYJSON_TYPE_ARR, "array"))
+        return yyjson_arr_size(node->val);
+#endif
+    return require<Array>("array").size();
+}
+
+inline JsonValue JsonValue::array_at(std::size_t index) const {
+#if BBLITE_HAS_YYJSON
+    if (const auto* node = yyjson_container(YYJSON_TYPE_ARR, "array")) {
+        if (yyjson_val* found = yyjson_arr_get(node->val, index))
+            return from_yyjson_child(node->cache, found, true);
+        throw std::out_of_range("JSON array index is out of range.");
+    }
+#endif
+    const Array& array = require<Array>("array");
+    if (index >= array.size())
+        throw std::out_of_range("JSON array index is out of range.");
+    return array[index];
+}
+
+template <class Fn> void JsonValue::for_each_element(Fn&& fn) const {
+#if BBLITE_HAS_YYJSON
+    if (const auto* node = yyjson_container(YYJSON_TYPE_ARR, "array")) {
+        std::size_t idx = 0;
+        std::size_t max = 0;
+        yyjson_val* element = nullptr;
+        yyjson_arr_foreach(node->val, idx, max, element) {
+            fn(from_yyjson_child(node->cache, element, true));
+        }
+        return;
+    }
+#endif
+    for (const JsonValue& element : require<Array>("array"))
+        fn(element);
 }
 
 inline bool JsonValue::truthy() const {

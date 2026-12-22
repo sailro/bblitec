@@ -463,7 +463,12 @@ struct WindowServices final : CanvasProvider, std::enable_shared_from_this<Windo
     }
     std::shared_ptr<OffscreenDevice> wait_graphics() const {
         std::unique_lock lock(graphics_mutex);
-        graphics_wake.wait(lock, [&] { return graphics_ready || graphics_stopping; });
+        if (!graphics_ready && !graphics_stopping) {
+            auto& boot = boot_profile();
+            const BootProfile::ScopeTimer blocked(boot.profiling_realm_boot(),
+                                                  boot.realm_blocked_graphics_us);
+            graphics_wake.wait(lock, [&] { return graphics_ready || graphics_stopping; });
+        }
         if (graphics_error)
             std::rethrow_exception(graphics_error);
         if (!graphics_ready)
@@ -1911,7 +1916,13 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
     auto& doc = current_document();
     auto& host = *doc.host;
     const bool wait = mode != DocumentPublication::post;
-    const auto await_display = [&host](std::unique_lock<std::mutex>& lock, std::uint64_t revision) {
+    // A publication that waits counts once, however many snapshots it waits for.
+    auto& boot = boot_profile();
+    std::atomic<std::uint64_t>* blocking_sync = &boot.realm_document_syncs;
+    const auto await_display = [&](std::unique_lock<std::mutex>& lock, std::uint64_t revision) {
+        const BootProfile::ScopeTimer blocked(boot.profiling_realm_boot(),
+                                              boot.realm_blocked_document_us,
+                                              std::exchange(blocking_sync, nullptr));
         host.wake.wait(lock, [&] { return host.stopping || host.completed >= revision; });
         if (host.stopping)
             throw WorkerTerminated{};
@@ -2423,6 +2434,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const js::RealmScope state;
                     EventLoop loop(services->inbox);
                     loop.enable_boot_profiling();
+                    boot_profile().mark_realm_thread();
 #if !BBLITE_HAS_ENGINE
                     // No engine startup will select this realm's capture clock.
                     if (frame_options.frame_delta_ms > 0)
