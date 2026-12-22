@@ -100,12 +100,16 @@ private:
             return (*this)(b, a);
         }
     };
-    std::unordered_map<HandleKey, Rml::FontFaceHandle, HandleKeyHash, HandleKeyEq> handle_cache_;
+    // The caches hold no face alive: a face lasts with its users and the renderer's hot set,
+    // so a size no element uses any more is released. Cleared when full, and with the faces.
+    using WeakHandle = Rml::FontFaceHandle::weak_type;
+    static constexpr std::size_t handle_cache_max_entries = 1024;
+    std::unordered_map<HandleKey, WeakHandle, HandleKeyHash, HandleKeyEq> handle_cache_;
     struct HandleMruEntry {
         std::uint32_t size_bits = 0;
         Rml::Style::FontWeight weight = Rml::Style::FontWeight::Normal;
         Rml::Style::FontStyle style = Rml::Style::FontStyle::Normal;
-        Rml::FontFaceHandle handle = 0;
+        WeakHandle handle;
         std::string family;
     };
     static constexpr std::size_t HandleMruSize = 4;
@@ -114,14 +118,14 @@ private:
     void clear_handle_caches() {
         handle_cache_.clear();
         for (auto& entry : handle_mru_) {
-            entry.handle = 0;
+            entry.handle.reset();
             entry.family.clear();
         }
         handle_mru_next_ = 0;
     }
     void record_mru(const Rml::String& family, Rml::Style::FontStyle style,
                     Rml::Style::FontWeight weight, std::uint32_t size_bits,
-                    Rml::FontFaceHandle handle) {
+                    const Rml::FontFaceHandle& handle) {
         if (!handle)
             return;
         auto& slot = handle_mru_[handle_mru_next_];
@@ -320,17 +324,24 @@ public:
                 "The retained UI font size must be finite and between 0 and 16384 pixels.");
         const std::uint32_t size_bits = std::bit_cast<std::uint32_t>(size);
         for (const auto& entry : handle_mru_) {
-            if (entry.handle && entry.size_bits == size_bits && entry.weight == weight &&
-                entry.style == style && entry.family == family)
-                return entry.handle;
+            if (entry.size_bits == size_bits && entry.weight == weight && entry.style == style &&
+                entry.family == family) {
+                if (auto handle = entry.handle.lock())
+                    return handle;
+            }
         }
         const HandleKeyView lookup{family, style, weight, size_bits};
         if (const auto cached = handle_cache_.find(lookup); cached != handle_cache_.end()) {
-            record_mru(family, style, weight, size_bits, cached->second);
-            return cached->second;
+            if (auto handle = cached->second.lock()) {
+                record_mru(family, style, weight, size_bits, handle);
+                return handle;
+            }
+            handle_cache_.erase(cached);
         }
         const auto cache_result = [&](Rml::FontFaceHandle result) {
             if (result) {
+                if (handle_cache_.size() >= handle_cache_max_entries)
+                    handle_cache_.clear();
                 handle_cache_.emplace(HandleKey{family, style, weight, size_bits}, result);
                 record_mru(family, style, weight, size_bits, result);
             }
