@@ -27,6 +27,7 @@
 #include <bblite/js_data.hpp>
 #include <bblite/js_structured_clone.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <charconv>
 #include <cstddef>
@@ -1911,24 +1912,24 @@ struct JsJsonYyjsonConverter {
                     const std::size_t key_len = yyjson_get_len(key);
                     const std::string_view key_sv(key_ptr ? key_ptr : "", key_len);
                     JsonValue converted = convert(item, depth + 1);
+                    // A repeated key keeps its first position and takes the last value.
+                    JsonValue::Entry* repeated = nullptr;
                     if (count > hash_threshold) {
                         const auto [it, inserted] = key_indices.emplace(key_sv, entries.size());
-                        if (inserted)
-                            entries.emplace_back(std::string(key_sv), std::move(converted));
-                        else
-                            entries[it->second].second = std::move(converted);
+                        if (!inserted)
+                            repeated = &entries[it->second];
                     } else {
-                        bool replaced = false;
-                        for (JsonValue::Entry& entry : entries) {
-                            if (entry.first == key_sv) {
-                                entry.second = std::move(converted);
-                                replaced = true;
-                                break;
-                            }
-                        }
-                        if (!replaced)
-                            entries.emplace_back(std::string(key_sv), std::move(converted));
+                        const auto found = std::find_if(entries.begin(), entries.end(),
+                                                        [key_sv](const JsonValue::Entry& entry) {
+                                                            return entry.first == key_sv;
+                                                        });
+                        if (found != entries.end())
+                            repeated = &*found;
                     }
+                    if (repeated)
+                        repeated->second = std::move(converted);
+                    else
+                        entries.emplace_back(std::string(key_sv), std::move(converted));
                 }
             }
             return JsonValue::from_object(std::move(entries));

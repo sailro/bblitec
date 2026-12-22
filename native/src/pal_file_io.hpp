@@ -149,9 +149,9 @@ inline constexpr std::size_t mapped_read_threshold_bytes = 256u * 1024u;
     if (count == 0)
         return {};
     auto storage = std::make_unique_for_overwrite<std::uint8_t[]>(count);
-    std::uint8_t* ptr = storage.get();
-    std::shared_ptr<std::uint8_t[]> retained(std::move(storage));
-    return RawBinaryBytes{std::shared_ptr<void>(std::move(retained), ptr), ptr, count};
+    std::uint8_t* const bytes = storage.get();
+    std::shared_ptr<void> owner(std::move(storage));
+    return RawBinaryBytes{std::move(owner), bytes, count};
 }
 
 #if defined(_WIN32)

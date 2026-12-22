@@ -88,8 +88,8 @@ BBLITE_GC_INLINE std::size_t collect_strong_cycles() {
         node->incoming = 0;
         node->reachable = false;
     }
-    const TraceVisitor count(shared, [](Node* node, void*) { ++node->incoming; }, nullptr, nullptr,
-                             &payloads);
+    const TraceVisitor count(
+        shared, [](Node* node, void*) { ++node->incoming; }, nullptr, nullptr, &payloads);
     for (const auto* node : nodes)
         node->trace(count);
     const TraceVisitor mark(
@@ -444,5 +444,62 @@ BBLITE_GC_INLINE void collect_at_frame_boundary() {
         collect_cycles();
     }
 }
+
+namespace detail {
+
+BBLITE_GC_INLINE void* allocate_heap_node(std::size_t bytes, std::size_t align) {
+    auto* storage = static_cast<std::byte*>(::operator new(align + bytes));
+    set_node_block_chunk(storage + align, nullptr);
+    return storage + align;
+}
+
+BBLITE_GC_INLINE void free_heap_node(void* block, std::size_t align) noexcept {
+    ::operator delete(static_cast<std::byte*>(block) - align);
+}
+
+BBLITE_GC_INLINE void* allocate_node_slow(std::size_t bytes, std::size_t align) {
+    NodeCarver& carver = node_carver;
+    if (!carver.adopted) {
+        if (carver.retired)
+            return allocate_heap_node(bytes, align);
+        if (carver.fresh < node_chunk_warmup) {
+            ++carver.fresh;
+            return allocate_heap_node(bytes, align);
+        }
+        auto* owner = new (std::nothrow) ThreadBlock;
+        if (owner == nullptr)
+            return allocate_heap_node(bytes, align);
+        // The thread's exit: its chunk stays for the blocks carved from it,
+        // and a node made later is the heap's.
+        const auto retire = [](ThreadBlock* block) noexcept {
+            NodeCarver& exiting = node_carver;
+            if (exiting.chunk != nullptr)
+                release_node_chunk(exiting.chunk, NodeChunk::carving - exiting.carved);
+            exiting.chunk = nullptr;
+            exiting.adopted = false;
+            exiting.retired = true;
+            --recycled_allocations_held;
+            delete block;
+        };
+        if (!adopt_thread_block(*owner, retire)) {
+            delete owner;
+            carver.retired = true;
+            return allocate_heap_node(bytes, align);
+        }
+        ++recycled_allocations_held;
+        carver.adopted = true;
+    }
+    // The carving is unchanged where no memory is left for the chunk.
+    auto* chunk = ::new (::operator new(node_chunk_bytes)) NodeChunk;
+    ++recycled_allocations_held;
+    if (carver.chunk != nullptr)
+        release_node_chunk(carver.chunk, NodeChunk::carving - carver.carved);
+    carver.chunk = chunk;
+    carver.used = sizeof(NodeChunk);
+    carver.carved = 0;
+    return carve_node(carver, bytes, align);
+}
+
+} // namespace detail
 
 } // namespace bbl::js

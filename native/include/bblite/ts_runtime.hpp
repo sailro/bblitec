@@ -317,7 +317,9 @@ inline JsonValue::Object::~Object() = default;
 
 inline JsonValue::JsonValue(Storage storage)
     : storage_(std::visit(
-          [](auto&& value) -> InternalStorage { return InternalStorage{std::move(value)}; },
+          [](auto&& value) -> InternalStorage {
+              return InternalStorage{std::forward<decltype(value)>(value)};
+          },
           std::move(storage))) {}
 
 inline JsonValue JsonValue::from_yyjson_child(const detail::YyjsonDocCache* cache,

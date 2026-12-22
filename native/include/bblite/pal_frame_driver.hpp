@@ -8,6 +8,7 @@
 #include <bblite/pal_animation_frame.hpp>
 #include <bblite/pal_offscreen.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/teardown.hpp>
 
 #include <functional>
 #include <memory>
@@ -219,7 +220,9 @@ public:
         }
         ~promise_type() {
             if (state->setup_wake_completion)
-                state->loop->cancel_completion(state->setup_wake_completion);
+                run_teardown("FrameDriver setup wake", [this] {
+                    state->loop->cancel_completion(state->setup_wake_completion);
+                });
             if (state->continuation)
                 state->loop->release_continuation(state->continuation);
         }

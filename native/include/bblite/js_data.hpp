@@ -583,6 +583,9 @@ public:
 
     [[nodiscard]] T* data() { return owned().data(); }
     [[nodiscard]] const T* data() const { return owned().data(); }
+    /** `data()` where `owns_elements()`, and null for a buffer view: it does not throw. */
+    [[nodiscard]] T* owned_data() noexcept { return view_ ? nullptr : values_->data(); }
+    [[nodiscard]] const T* owned_data() const noexcept { return view_ ? nullptr : values_->data(); }
     [[nodiscard]] iterator begin() { return owned().begin(); }
     [[nodiscard]] iterator end() { return owned().end(); }
     [[nodiscard]] const_iterator begin() const { return owned().begin(); }

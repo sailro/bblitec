@@ -109,7 +109,7 @@ private:
             const std::lock_guard lock(mutex_);
             if (!dropped_) {
                 rgba_ = std::move(rgba);
-                failure_ = std::move(failure);
+                failure_ = failure;
             }
             done_ = true;
         }

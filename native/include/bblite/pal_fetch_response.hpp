@@ -748,7 +748,7 @@ inline void transform_part(const std::shared_ptr<HttpBodyState>& state,
                     auto& current = *state->transform;
                     current.pulling = false;
                     if (result.error) {
-                        error(*state, std::move(result.error));
+                        error(*state, result.error);
                         return;
                     }
                     for (auto& chunk : result.output)
@@ -887,7 +887,7 @@ inline void pump(const std::shared_ptr<HttpBodyState>& state, bool delivery_task
             }
             auto read = std::move(state->reads.front());
             state->reads.pop_front();
-            read.resolve(BodyReadResult{false, js::U8Array(std::move(buffer))});
+            read.resolve(BodyReadResult{false, js::U8Array(buffer)});
             delivery_task = false;
             continue;
         }

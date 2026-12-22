@@ -1331,7 +1331,7 @@ bool UiRmlRuntime::render_canvas_text(const UiElementRecord::CanvasDrawCommand& 
             if (cache_out) {
                 UiCachedCanvasDraw cached;
                 cached.text_geometry = std::move(geometry);
-                cached.text_texture = std::move(textured_mesh.texture);
+                cached.text_texture = textured_mesh.texture;
                 cached.source_draw_index = source_draw_index;
                 cached.is_text = true;
                 cache_out->push_back(std::move(cached));

@@ -103,7 +103,7 @@ struct SdlWebGpuOwner : std::enable_shared_from_this<SdlWebGpuOwner> {
     }
     void unmap_upload_ring() noexcept {
         if (upload_mapped && device && upload_ring && upload_ring->live())
-            SDL_UnmapGPUTransferBuffer(device, upload_ring->get());
+            SDL_UnmapGPUTransferBuffer(device, upload_ring->handle);
         upload_mapped = nullptr;
     }
     void retire() noexcept {

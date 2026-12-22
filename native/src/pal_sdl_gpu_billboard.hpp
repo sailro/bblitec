@@ -49,7 +49,7 @@ struct BillboardPipelineKey {
     std::string program_stem;
     bool cutout_writes_depth = false;
     bool alpha_to_coverage = false;
-    int particle_passes = 0;
+    std::uint32_t particle_passes = 0;
     SpriteBlendDescriptor blend{};
     SpriteBlendDescriptor add_pass_blend{};
     SDL_GPUTextureFormat target_format = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -187,7 +187,7 @@ inline SDL_GPUBuffer* create_billboard_instances(SDL_GPUDevice* device, std::uin
  * Thread-safe against `device` (no command-buffer submission or buffer/texture upload).
  */
 inline std::shared_ptr<const BillboardPipelineEntry>
-create_billboard_pipeline_entry(SDL_GPUDevice* device, const BillboardPipelineKey& key) {
+create_billboard_pipeline_entry(SDL_GPUDevice* device, BillboardPipelineKey key) {
     auto compiled = std::make_shared<BillboardPipelineEntry>();
     // The program's one module, both stages compiled from it and each
     // created from its own sidecar. Which blocks a stage kept is the
@@ -293,7 +293,7 @@ create_billboard_pipeline_entry(SDL_GPUDevice* device, const BillboardPipelineKe
             gpu_error("SDL_CreateGPUGraphicsPipeline");
         }
     }
-    compiled->key = key;
+    compiled->key = std::move(key);
     return compiled;
 }
 

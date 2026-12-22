@@ -2298,6 +2298,10 @@ void apply_geometry_color_targets(SDL_GPUGraphicsPipelineCreateInfo& info,
 #endif
 
 #if BBLITE_PBR_VARIANTS > 0
+#if BBLITE_LOCAL_CUBEMAP
+GpuState::LocalCubemap* ensure_local_cubemap(GpuState& state, const MaterialRecord* material);
+#endif
+
 /**
  * Which of our resources the pin's own name for a binding refers to.
  *
@@ -2308,21 +2312,6 @@ void apply_geometry_color_targets(SDL_GPUGraphicsPipelineCreateInfo& info,
  * a resource the table does not know fails by name instead of sampling
  * whatever sat at that index.
  */
-struct DecodedRgbdFace {
-    int width = 0;
-    int height = 0;
-    std::vector<std::uint16_t> half_pixels;
-};
-
-SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState& environment,
-                                   std::uint32_t layers = 6, bool cube_array = false,
-                                   std::shared_ptr<ComputeTextureAllocation>* borrowed = nullptr,
-                                   std::span<const DecodedRgbdFace> predecoded_faces = {});
-
-#if BBLITE_LOCAL_CUBEMAP
-GpuState::LocalCubemap* ensure_local_cubemap(GpuState& state, const MaterialRecord* material);
-#endif
-
 PinnedResource
 pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& name,
                     [[maybe_unused]] std::size_t variant,
@@ -2774,10 +2763,17 @@ void release_area_light_emission(GpuState& state);
 const GpuState::AreaLightEmissionGpu& area_light_emission_binding(const GpuState& state);
 #endif
 
+/** One RGBD face of an environment cube, decoded to RGBA16F. */
+struct DecodedRgbdFace {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint16_t> half_pixels;
+};
+
 SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState& environment,
-                                   std::uint32_t layers, bool cube_array,
-                                   std::shared_ptr<ComputeTextureAllocation>* borrowed,
-                                   std::span<const DecodedRgbdFace> predecoded_faces);
+                                   std::uint32_t layers = 6, bool cube_array = false,
+                                   std::shared_ptr<ComputeTextureAllocation>* borrowed = nullptr,
+                                   std::span<const DecodedRgbdFace> predecoded_faces = {});
 
 #if BBLITE_PINNED_BACKGROUNDS
 SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const EnvironmentState& environment);

@@ -15,7 +15,7 @@ typed_array_raw_bytes(const js::TypedArray<T>& values) noexcept {
     if (values.empty())
         return nullptr;
     if (values.owns_elements())
-        return reinterpret_cast<const std::uint8_t*>(values.data());
+        return reinterpret_cast<const std::uint8_t*>(values.owned_data());
     return values.view_bytes();
 }
 

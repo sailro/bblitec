@@ -178,7 +178,7 @@ inline bool try_write_shader_uniform_fast(ShaderUniformState& state, ShaderUnifo
     const std::size_t count = slot.value.size();
     if (input.size() != count)
         return false;
-    float* dst = slot.value.data();
+    float* dst = slot.value.owned_data();
     bool changed = false;
     const auto write_lanes = [](float* d, std::size_t n, auto read_lane) noexcept {
         bool any = false;

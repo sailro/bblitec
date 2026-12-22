@@ -468,10 +468,10 @@ struct WindowServices final : CanvasProvider, std::enable_shared_from_this<Windo
         }
         graphics_wake.notify_all();
     }
-    void set_graphics_error(std::exception_ptr error) {
+    void set_graphics_error(const std::exception_ptr& error) {
         {
             std::lock_guard lock(graphics_mutex);
-            graphics_error = std::move(error);
+            graphics_error = error;
             graphics_ready = true;
         }
         graphics_wake.notify_all();

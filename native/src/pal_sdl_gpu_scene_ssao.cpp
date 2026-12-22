@@ -232,21 +232,6 @@ const SdlSsaoProgram& ssao_program(GpuSsaoState& ssao, std::uint32_t index) {
     return *slot;
 }
 
-void prepare_ssao_pipeline_jobs(GpuState& state, std::vector<std::function<void()>>& jobs) {
-    GpuSsaoState& ssao = ssao_state(state);
-    const std::size_t count = upstream::ssao_program_infos.size();
-    if (ssao.programs.size() < count)
-        ssao.programs.resize(count);
-    for (std::size_t index = 0; index < count; ++index) {
-        if (ssao.programs[index])
-            continue;
-        jobs.emplace_back([&ssao, index] {
-            ssao.programs[index] =
-                build_ssao_program(ssao.device, static_cast<std::uint32_t>(index));
-        });
-    }
-}
-
 /** The layout entry of a program's binding. */
 std::size_t layout_index(const upstream::SsaoProgramInfo& program, std::uint32_t group,
                          std::uint32_t binding) {
@@ -570,6 +555,21 @@ GpuSsaoState& ssao_state(GpuState& state) {
     if (!state.ssao)
         state.ssao = std::make_shared<GpuSsaoState>(state.device);
     return *state.ssao;
+}
+
+void prepare_ssao_pipeline_jobs(GpuState& state, std::vector<std::function<void()>>& jobs) {
+    GpuSsaoState& ssao = ssao_state(state);
+    const std::size_t count = upstream::ssao_program_infos.size();
+    if (ssao.programs.size() < count)
+        ssao.programs.resize(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        if (ssao.programs[index])
+            continue;
+        jobs.emplace_back([&ssao, index] {
+            ssao.programs[index] =
+                build_ssao_program(ssao.device, static_cast<std::uint32_t>(index));
+        });
+    }
 }
 
 void prewarm_ssao_resources(GpuState& state, const Engine& engine, std::uint32_t width,

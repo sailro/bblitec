@@ -227,9 +227,9 @@ public:
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass Window resize clear");
             pass.end();
-            in_flight_.push_back(
-                {submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window resize clear"),
-                 {}});
+            auto fence =
+                submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window resize clear");
+            in_flight_.push_back({std::move(fence), {}});
             return false;
         }
         const double swapchain_acquired = cpu_profile_ ? monotonic_milliseconds() : 0;
@@ -309,9 +309,8 @@ public:
         if (!capture.empty()) {
             save_texture_png(device_.get(), command, destination, format, width, height, capture);
         } else {
-            in_flight_.push_back(
-                {submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window"),
-                 {frames.begin(), frames.end()}});
+            auto fence = submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window");
+            in_flight_.push_back({std::move(fence), {frames.begin(), frames.end()}});
         }
         if (cpu_profile_) {
             const double finished = monotonic_milliseconds();

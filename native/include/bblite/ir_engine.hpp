@@ -431,7 +431,7 @@ struct UniformLanes {
         double scalar_value;
         const float* borrowed_ptr;
     };
-    std::array<float, inline_capacity> inline_f32;
+    std::array<float, inline_capacity> inline_f32{};
     std::vector<float> heap_f32;
 
     UniformLanes() noexcept : borrowed_ptr(nullptr) {}

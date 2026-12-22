@@ -539,11 +539,12 @@ inline UiSnapshotSurface filter_ui_snapshot(const UiSnapshotSurface& source,
                 const int lo = std::max(-radius, -y);
                 const int hi = std::min(radius, h_max - y);
                 for (int tap = lo; tap <= hi; ++tap) {
-                    if (!row_nonempty[static_cast<std::size_t>(y + tap)])
+                    const int source_y = y + tap;
+                    if (!row_nonempty[static_cast<std::size_t>(source_y)])
                         continue;
                     const float wt = uniforms.weights[std::abs(tap)];
                     const auto* in_row =
-                        input.pixels.data() + static_cast<std::size_t>(y + tap) * w;
+                        input.pixels.data() + static_cast<std::size_t>(source_y) * w;
 #if BBLITE_UI_SNAPSHOT_SSE2
                     const __m128 wv = _mm_set1_ps(wt);
                     for (int x = 0; x < w; ++x) {

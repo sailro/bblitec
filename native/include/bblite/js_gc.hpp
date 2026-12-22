@@ -673,30 +673,33 @@ inline void release_node_chunk(NodeChunk* chunk, std::uint32_t count) noexcept {
     --recycled_allocations_held;
 }
 
+/** The bytes before a node block that hold its chunk's address. */
+inline constexpr std::size_t node_block_header_bytes = sizeof(NodeChunk*);
+
 /** The chunk a node block was carved from, kept before it; null for a block of the heap. */
 [[nodiscard]] inline NodeChunk* node_block_chunk(const void* block) noexcept {
     NodeChunk* chunk;
-    std::memcpy(&chunk, static_cast<const std::byte*>(block) - sizeof chunk, sizeof chunk);
+    std::memcpy(&chunk, static_cast<const std::byte*>(block) - node_block_header_bytes,
+                node_block_header_bytes);
     return chunk;
 }
 
 inline void set_node_block_chunk(void* block, NodeChunk* chunk) noexcept {
-    std::memcpy(static_cast<std::byte*>(block) - sizeof chunk, &chunk, sizeof chunk);
+    std::memcpy(static_cast<std::byte*>(block) - node_block_header_bytes, &chunk,
+                node_block_header_bytes);
 }
 
 /** A node block of the heap: `align` bytes before it keep it aligned and hold no chunk. */
-[[nodiscard]] inline void* allocate_heap_node(std::size_t bytes, std::size_t align) {
-    auto* storage = static_cast<std::byte*>(::operator new(align + bytes));
-    set_node_block_chunk(storage + align, nullptr);
-    return storage + align;
-}
+[[nodiscard]] BBLITE_GC_INLINE void* allocate_heap_node(std::size_t bytes, std::size_t align);
+/** Frees a node block of the heap, whose storage starts `align` bytes before it. */
+BBLITE_GC_INLINE void free_heap_node(void* block, std::size_t align) noexcept;
 
 /** A block carved from the thread's chunk; null where it has none, or no room in it. */
 [[nodiscard]] inline void* carve_node(NodeCarver& carver, std::size_t bytes,
                                       std::size_t align) noexcept {
     if (carver.chunk == nullptr)
         return nullptr;
-    const std::size_t at = (carver.used + sizeof(NodeChunk*) + align - 1) & ~(align - 1);
+    const std::size_t at = (carver.used + node_block_header_bytes + align - 1) & ~(align - 1);
     if (at + bytes > node_chunk_bytes)
         return nullptr;
     void* block = reinterpret_cast<std::byte*>(carver.chunk) + at;
@@ -712,49 +715,8 @@ inline void set_node_block_chunk(void* block, NodeChunk* chunk) noexcept {
  * the full one left to the blocks carved from it. A thread still in its
  * warm-up, or one that retired its blocks, takes the block from the heap.
  */
-[[nodiscard]] BBLITE_NOINLINE inline void* allocate_node_slow(std::size_t bytes,
-                                                              std::size_t align) {
-    NodeCarver& carver = node_carver;
-    if (!carver.adopted) {
-        if (carver.retired)
-            return allocate_heap_node(bytes, align);
-        if (carver.fresh < node_chunk_warmup) {
-            ++carver.fresh;
-            return allocate_heap_node(bytes, align);
-        }
-        auto* owner = new (std::nothrow) ThreadBlock;
-        if (owner == nullptr)
-            return allocate_heap_node(bytes, align);
-        // The thread's exit: its chunk stays for the blocks carved from it,
-        // and a node made later is the heap's.
-        const auto retire = [](ThreadBlock* block) noexcept {
-            NodeCarver& exiting = node_carver;
-            if (exiting.chunk != nullptr)
-                release_node_chunk(exiting.chunk, NodeChunk::carving - exiting.carved);
-            exiting.chunk = nullptr;
-            exiting.adopted = false;
-            exiting.retired = true;
-            --recycled_allocations_held;
-            delete block;
-        };
-        if (!adopt_thread_block(*owner, retire)) {
-            delete owner;
-            carver.retired = true;
-            return allocate_heap_node(bytes, align);
-        }
-        ++recycled_allocations_held;
-        carver.adopted = true;
-    }
-    // The carving is unchanged where no memory is left for the chunk.
-    auto* chunk = ::new (::operator new(node_chunk_bytes)) NodeChunk;
-    ++recycled_allocations_held;
-    if (carver.chunk != nullptr)
-        release_node_chunk(carver.chunk, NodeChunk::carving - carver.carved);
-    carver.chunk = chunk;
-    carver.used = sizeof(NodeChunk);
-    carver.carved = 0;
-    return carve_node(carver, bytes, align);
-}
+[[nodiscard]] BBLITE_NOINLINE BBLITE_GC_INLINE void* allocate_node_slow(std::size_t bytes,
+                                                                        std::size_t align);
 
 /** Frees a node block: to its chunk, or to the heap it came from. */
 inline void free_node_storage(void* block, std::size_t align) noexcept {
@@ -763,7 +725,7 @@ inline void free_node_storage(void* block, std::size_t align) noexcept {
         release_node_chunk(chunk, 1);
         return;
     }
-    ::operator delete(static_cast<std::byte*>(block) - align);
+    free_heap_node(block, align);
 }
 
 /**

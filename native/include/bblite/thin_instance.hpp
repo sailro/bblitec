@@ -43,7 +43,7 @@ void thin_instance_array_set(Target& target, const Source& source, double offset
                 const std::size_t start = js::typed_array_set_start(target.size(), count, offset);
                 if (count == 0)
                     return;
-                std::array<Elem, 16> converted;
+                std::array<Elem, 16> converted{};
                 for (std::size_t i = 0; i < count; ++i)
                     converted[i] = js::numeric_store_value<Elem>(
                         static_cast<double>(js::typed_array_load(source, i)));

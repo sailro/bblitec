@@ -524,7 +524,19 @@ public:
     }
 
 private:
-    struct Empty {};
+    /**
+     * The payload of a tag that holds none.
+     *
+     * The static analyzer loses a value's tag where it cannot follow what wrote the value,
+     * and then reads the member of another tag as uninitialized memory. Its build alone
+     * declares this constructor, which nothing defines: the analyzer takes the payload as
+     * written by code it does not see.
+     */
+    struct Empty {
+#if defined(__clang_analyzer__)
+        Empty() noexcept;
+#endif
+    };
 
     template <typename T> static T present(T value, const char* message) {
         if (!value)
@@ -1722,8 +1734,8 @@ public:
     }
 
 private:
-    Value* inline_raw() noexcept { return reinterpret_cast<Value*>(inline_); }
-    const Value* inline_raw() const noexcept { return reinterpret_cast<const Value*>(inline_); }
+    Value* inline_raw() noexcept { return inline_; }
+    const Value* inline_raw() const noexcept { return inline_; }
     [[nodiscard]] bool is_inline() const noexcept { return data_ == inline_raw(); }
 
     BBLITE_NOINLINE void grow(std::size_t min_cap) {
@@ -1745,7 +1757,10 @@ private:
     Value* data_;
     std::uint32_t size_ = 0;
     std::uint32_t capacity_ = inline_capacity;
-    alignas(Value) std::byte inline_[inline_capacity * sizeof(Value)];
+    /** The inline slots' storage: a slot is a value only while `size_` counts it. */
+    union {
+        Value inline_[inline_capacity];
+    };
 };
 
 /** An object: its shape and a slot per property the shape names. */
@@ -1897,7 +1912,7 @@ struct PropertyCache {
 
     std::uint8_t count = 0;
     std::uint8_t cursor = 0;
-    std::array<Entry, capacity> entries;
+    std::array<Entry, capacity> entries{};
 
     [[nodiscard]] const Entry* find_read(const Shape* current,
                                          std::string_view key) const noexcept {
@@ -1959,7 +1974,7 @@ struct MethodCache {
 
     std::uint8_t count = 0;
     std::uint8_t cursor = 0;
-    std::array<Entry, capacity> entries;
+    std::array<Entry, capacity> entries{};
 
     [[nodiscard]] const Entry* find(const Shape* shape, std::string_view key) const noexcept {
         for (std::uint8_t i = 0; i < count; ++i) {
@@ -5356,7 +5371,7 @@ resolve_method_entry(const Object& target, std::string_view key, MethodCache& ca
     const bool data = slot && !target.shape->properties()[*slot].accessor;
     if (find_accessor(target.shape->owner(), key) || (slot && !data))
         return std::nullopt;
-    MethodCache::Entry entry;
+    MethodCache::Entry entry{};
     if (data)
         entry = {target.shape, nullptr, target.shape->version(), *slot};
     else if (const auto* method = find_method(target.shape->owner(), key))
@@ -5756,8 +5771,9 @@ BBL_IR_TYPED_CLASS(double, "Float64Array")
 }
 
 template <typename T> [[nodiscard]] T* internal_of(const Value& value) {
+    // A value's object reference is never empty (`Value(ObjectRef)`).
     const auto* reference = value.get_if<ObjectRef>();
-    return reference ? std::get_if<T>(&(*reference)->internal) : nullptr;
+    return reference ? std::get_if<T>(&reference->get()->internal) : nullptr;
 }
 
 #if BBLITE_WEB_OBJECTS
@@ -6664,8 +6680,8 @@ template <typename T>
         }
     }
     if (const auto* typed = detail::typed_values(source)) {
-        return std::visit(
-            [&](const auto& values) -> Value {
+        js::TypedArray<T> converted = std::visit(
+            [](const auto& values) {
                 const std::size_t count = values.size();
                 js::TypedArray<T> numbers(count);
                 T* const dst = numbers.data();
@@ -6677,9 +6693,10 @@ template <typename T>
                     for (std::size_t i = 0; i < count; ++i)
                         dst[i] = js::numeric_store_value<T>(static_cast<double>(values.load(i)));
                 }
-                return detail::make_typed_object(cls, std::move(numbers));
+                return numbers;
             },
             *typed);
+        return detail::make_typed_object(cls, std::move(converted));
     }
     const auto values = collect(source);
     return detail::make_typed_object(
