@@ -10159,6 +10159,7 @@ class ProgramEmitter {
                 cpp:
                     natural.numeric ?? `bbl::ir::number_or_nan(${natural.cpp})`,
                 held: "number",
+                ...(natural.throws ? { throws: true as const } : {}),
                 ...awaited,
             };
         // A read held as it is naturally keeps its borrowed spelling and metadata.
@@ -10183,6 +10184,7 @@ class ProgramEmitter {
                 ...(natural.absent !== undefined
                     ? { absent: natural.absent }
                     : {}),
+                ...(natural.throws ? { throws: true as const } : {}),
                 ...awaited,
             };
         const absent =
@@ -10192,11 +10194,14 @@ class ProgramEmitter {
                 : undefined;
         const targetOptional = optionalOf(kind);
         const throws =
-            kind !== "value" &&
-            !(
-                targetOptional !== undefined &&
-                heldEquals(natural.held, targetOptional.value)
-            );
+            natural.throws === true ||
+            (kind !== "value" &&
+                kind !== "void" &&
+                !(natural.held === "value" && absent !== undefined) &&
+                !(
+                    targetOptional !== undefined &&
+                    heldEquals(natural.held, targetOptional.value)
+                ));
         return {
             // Only reuse a borrowed read or direct unbox. A native array's
             // bounds check throws a catchable error; an invalid unbox must propagate.
