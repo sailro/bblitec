@@ -13919,7 +13919,7 @@ class ProgramEmitter {
         return {
             cpp: this.immediate(
                 this.heldType(kind),
-                `${this.evaluatedOnce("auto", name, left.cpp)} ${decided}`,
+                `${this.evaluatedOnce("auto", name, left.cpp, { isConst: true })} ${decided}`,
                 right.awaitNode,
             ),
             held: kind,

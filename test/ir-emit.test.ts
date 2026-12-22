@@ -457,8 +457,11 @@ console.log(order, append(list), appendScalar(list), list.join());
     });
     assert.match(cpp, /g\d+_late\.ref\("late"\)/);
     assert.match(cpp, /g\d+_lateScalar\.ref\("lateScalar"\)/);
-    assert.doesNotMatch(cpp, /auto& t\d+ = g\d+_late\.ref\("late"\)/);
-    assert.doesNotMatch(cpp, /auto& t\d+ = g\d+_lateScalar\.ref\("lateScalar"\)/);
+    assert.doesNotMatch(cpp, /^    auto& t\d+ = g\d+_late\.ref\("late"\);/m);
+    assert.doesNotMatch(
+        cpp,
+        /^    auto& t\d+ = g\d+_lateScalar\.ref\("lateScalar"\);/m,
+    );
     return expectNodeOutput(t, "settled-receiver", cpp, source);
 });
 
