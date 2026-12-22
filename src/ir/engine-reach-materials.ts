@@ -2680,9 +2680,7 @@ export function renderTargetDescriptor(
     // surface/EngineObject members (otherwise recordShape could read a missing
     // property off a boxed EngineObject at runtime).
     const directDynamicWidth =
-        dynamicSize && !mayHaveSurface
-            ? runTime?.extent?.("width")
-            : undefined;
+        dynamicSize && !mayHaveSurface ? runTime?.extent?.("width") : undefined;
     const directDynamicHeight =
         dynamicSize && !mayHaveSurface && directDynamicWidth !== undefined
             ? runTime?.extent?.("height")
@@ -2709,7 +2707,7 @@ export function renderTargetDescriptor(
         }
     } else if (dynamicBoxedExtent) {
         runTimeSized = true;
-        sizingCpp = runTime.runtimeSize!(true, false);
+        sizingCpp = runTime.runtimeSize(true, false);
     } else if (mayHaveScaledSurface) {
         if (runTime?.runtimeSize) {
             runTimeDynamic = true;

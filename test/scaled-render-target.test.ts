@@ -137,9 +137,14 @@ void main();
     // (canvasProxy) lower direct extents via bbl::render_target_dimension without boxing.
     assert.match(cpp, /bbl::render_target_dimension\(/);
     const wired =
-        cpp.match(/resolve_surface_size = bbl::resolve_surface_render_target_size/g)
-            ?.length ?? 0;
-    assert.equal(wired, 7, `Expected 7 wired scaled-surface sites, got ${wired}`);
+        cpp.match(
+            /resolve_surface_size = bbl::resolve_surface_render_target_size/g,
+        )?.length ?? 0;
+    assert.equal(
+        wired,
+        7,
+        `Expected 7 wired scaled-surface sites, got ${wired}`,
+    );
 });
 
 test("native surface_target_extent scales surface targets, preserves fixed/scale_source/engine arms, and rejects invalid scales", (t) => {

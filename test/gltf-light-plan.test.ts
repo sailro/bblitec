@@ -361,7 +361,11 @@ ${[
     "struct PreparedGltfLight {",
     "template <typename Accessors, typename ReadMatrix> PreparedGltfLight prepare_gltf_light(",
 ]
-    .map((signature) => cppFunction(loader, signature) + (signature.startsWith("struct") ? ";" : ""))
+    .map(
+        (signature) =>
+            cppFunction(loader, signature) +
+            (signature.startsWith("struct") ? ";" : ""),
+    )
     .join("\n")}
 struct WorldView { std::string type = "VEC4"; int component_type = 5126; std::size_t count = 4; std::array<float, 16> matrix{}; };
 void check(const nlohmann::json& input) {

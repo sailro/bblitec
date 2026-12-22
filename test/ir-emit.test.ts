@@ -457,10 +457,10 @@ console.log(order, append(list), appendScalar(list), list.join());
     });
     assert.match(cpp, /g\d+_late\.ref\("late"\)/);
     assert.match(cpp, /g\d+_lateScalar\.ref\("lateScalar"\)/);
-    assert.doesNotMatch(cpp, /^    auto& t\d+ = g\d+_late\.ref\("late"\);/m);
+    assert.doesNotMatch(cpp, /^ {4}auto& t\d+ = g\d+_late\.ref\("late"\);/m);
     assert.doesNotMatch(
         cpp,
-        /^    auto& t\d+ = g\d+_lateScalar\.ref\("lateScalar"\);/m,
+        /^ {4}auto& t\d+ = g\d+_lateScalar\.ref\("lateScalar"\);/m,
     );
     return expectNodeOutput(t, "settled-receiver", cpp, source);
 });
@@ -5228,7 +5228,12 @@ console.log(
     const { cpp } = compileIrSource(source, {
         fileName: "tuple-array-nonnull-and-both-parity.ts",
     });
-    return expectNodeOutput(t, "tuple-array-nonnull-and-both-parity", cpp, source);
+    return expectNodeOutput(
+        t,
+        "tuple-array-nonnull-and-both-parity",
+        cpp,
+        source,
+    );
 });
 
 test("non-null struct array length growth, sparse writes, pop/shift/find/&&=/for-of holes, and nullable struct arrays match Node", (t) => {
@@ -5307,7 +5312,12 @@ console.log(
     const { cpp } = compileIrSource(source, {
         fileName: "struct-array-holes-and-nulls-parity.ts",
     });
-    return expectNodeOutput(t, "struct-array-holes-and-nulls-parity", cpp, source);
+    return expectNodeOutput(
+        t,
+        "struct-array-holes-and-nulls-parity",
+        cpp,
+        source,
+    );
 });
 
 test("variant holding FunctionRef and false preserves typeof and invocation parity with Node", (t) => {

@@ -217,9 +217,7 @@ export function isProvenOptionalPrimitive(
             if (isTypedSite(c) && c.type !== DATA_VIEW) {
                 const isBigInt =
                     c.type === "BigInt64Array" || c.type === "BigUint64Array";
-                return isBigInt
-                    ? primKind === "bigint"
-                    : primKind === "number";
+                return isBigInt ? primKind === "bigint" : primKind === "number";
             }
             return false;
         });
@@ -573,14 +571,13 @@ export function resolveNativeStructFields(
                         if (
                             fromLayouts.every(
                                 (layout) =>
-                                    !layoutFieldSet
-                                        .get(layout)
-                                        ?.has(copy.name),
+                                    !layoutFieldSet.get(layout)?.has(copy.name),
                             ) &&
                             slotsOf(from, copy.name).every(
                                 (slot) =>
                                     slot.values.length === 0 &&
-                                    (placeStores.get(slot)?.length ?? 0) === 0 &&
+                                    (placeStores.get(slot)?.length ?? 0) ===
+                                        0 &&
                                     (spreadCopies.get(slot)?.length ?? 0) === 0,
                             )
                         )

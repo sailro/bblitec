@@ -2229,10 +2229,7 @@ test("looks an element up by id as an optional handle or null", () => {
         cpp,
         /std::optional<bbl::UiElementHandle> \w+status = bbl::ir::optional_engine\(bbl::ui_find_element_by_id\(\w+, std::string\("status"\)\)\);/,
     );
-    assert.match(
-        cpp,
-        /bbl::ui_set_attribute\(\w+, \(\*\w+\), "data-state", /,
-    );
+    assert.match(cpp, /bbl::ui_set_attribute\(\w+, \(\*\w+\), "data-state", /);
     assert.doesNotMatch(cpp, /unbox_engine<bbl::UiElementHandle>/);
     assert.ok(manifest.features.includes("ui:rml"));
     const page = compileIrSource(

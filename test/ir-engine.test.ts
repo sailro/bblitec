@@ -19598,7 +19598,10 @@ async function main(): Promise<void> {
 }
 void main();
 `,
-        { fileName: "shader-material-view-unconditional-and-wrapper-weakmap.ts" },
+        {
+            fileName:
+                "shader-material-view-unconditional-and-wrapper-weakmap.ts",
+        },
     );
     // Both geometry-present and geometry-absent branches must derive (never skipped),
     // guarded on the 1-hop `geometry` wrapper local, with `albedoTex` pruned by the
@@ -19704,7 +19707,10 @@ async function main(): Promise<void> {
 }
 void main();
 `,
-        { fileName: "shader-material-view-case-split-unconditional-weakmap.ts" },
+        {
+            fileName:
+                "shader-material-view-case-split-unconditional-weakmap.ts",
+        },
     );
     // Two base case-split variants + two derived depth views (both with `albedoTex` pruned).
     assert.equal(manifest.customShaderPrograms.length, 4, cpp);

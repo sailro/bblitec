@@ -881,9 +881,18 @@ console.log(a === getOther(), calls);
     assert.match(emitted.cpp, /std::optional<bbl::UiElementHandle>/);
     assert.match(emitted.cpp, /bbl::ir::truthy_optional_engine\(/);
     assert.match(emitted.cpp, /\.value_or\(bbl::UiElementHandle\{\}\)/);
-    assert.match(emitted.cpp, /\{ const auto bbl_style_el = bbl::ir::present_optional\(bbl_target,/);
-    assert.match(emitted.cpp, /\{ const auto bbl_style_el = bbl::ir::present_optional\(g\d+_st/);
-    assert.match(emitted.cpp, /f2_getOther\(\);.*!t\d+\.has_value\(\) && !t\d+\.has_value\(\)/);
+    assert.match(
+        emitted.cpp,
+        /\{ const auto bbl_style_el = bbl::ir::present_optional\(bbl_target,/,
+    );
+    assert.match(
+        emitted.cpp,
+        /\{ const auto bbl_style_el = bbl::ir::present_optional\(g\d+_st/,
+    );
+    assert.match(
+        emitted.cpp,
+        /f2_getOther\(\);.*!t\d+\.has_value\(\) && !t\d+\.has_value\(\)/,
+    );
     assert.doesNotMatch(emitted.cpp, /unbox_engine<bbl::UiElementHandle>/);
     assert.doesNotMatch(emitted.cpp, /nullable_engine\(/);
 });
@@ -1209,7 +1218,10 @@ const ps = new PrivAndStatic();
 const K = ValClass;
 console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), SubStatic.invoke({ n: 5 }), K.fn({ n: 5 }));
 `;
-    const reachProg = createCompilerProgram(reachSource, "reachable-edges-d5.ts");
+    const reachProg = createCompilerProgram(
+        reachSource,
+        "reachable-edges-d5.ts",
+    );
     const reachIr = lowerProgram(
         reachProg.program,
         reachProg.checker,
@@ -1333,7 +1345,10 @@ const st = new Set<SetLeakedInst>();
 st.add(new SetLeakedInst(s));
 console.log(a.v, bCtor, c.v, d, st);
 `;
-    const neg = createCompilerProgram(negSource, "open-class-constructor-d5.ts");
+    const neg = createCompilerProgram(
+        negSource,
+        "open-class-constructor-d5.ts",
+    );
     const negIr = lowerProgram(neg.program, neg.checker, neg.sourceFile);
     const negStorage = analyzeStorage(negIr, neg.checker);
     for (const name of [
@@ -1540,16 +1555,22 @@ console.log(pick(0, { alpha: 1, beta: 2, gamma: 3 }), pickAllSame(1, { alpha: 4 
         fileName: resolve("conditional-dedup-d6.ts"),
     });
     // `pickAllSame` keeps test side effects and emits a single return without a switch.
-    assert.match(dedup.cpp, /\[\&\]\(\) -> void \{/);
+    assert.match(dedup.cpp, /\[&\]\(\) -> void \{/);
     assert.equal(
-        (dedup.cpp.match(/record_value\(l3_bag, std::string\("alpha"\)\)/g) ?? [])
-            .length,
+        (
+            dedup.cpp.match(
+                /record_value\(l3_bag, std::string\("alpha"\)\)/g,
+            ) ?? []
+        ).length,
         1,
     );
     // `pick` collapses the 3 `bag.alpha` arms (branches 0, 2, default) into `default:` alone.
     assert.equal(
-        (dedup.cpp.match(/record_value\(l1_bag, std::string\("alpha"\)\)/g) ?? [])
-            .length,
+        (
+            dedup.cpp.match(
+                /record_value\(l1_bag, std::string\("alpha"\)\)/g,
+            ) ?? []
+        ).length,
         1,
     );
     assert.match(dedup.cpp, /case 1:/);
@@ -2295,7 +2316,8 @@ console.log(chooseGetter(new Counter()), reads);
     const siblingChain =
         Array.from(
             { length: 18 },
-            (_, i) => `o.pureProp === ${i} && o.sideEffect === ${i} ? ${i + 1} : `,
+            (_, i) =>
+                `o.pureProp === ${i} && o.sideEffect === ${i} ? ${i + 1} : `,
         ).join("") + "0";
     const siblingSource = `
 class Sibling {
@@ -2393,7 +2415,10 @@ console.log(runParams(true), runParams(false));
         paramsEmitted.cpp,
         /bbl::js::FunctionRef<double\(std::optional<double>\)>/,
     );
-    assert.match(paramsEmitted.cpp, /\[\[maybe_unused\]\] std::optional<double> a0/);
+    assert.match(
+        paramsEmitted.cpp,
+        /\[\[maybe_unused\]\] std::optional<double> a0/,
+    );
     assert.doesNotMatch(paramsEmitted.cpp, /bbl::ir::call\(/);
 
     // 2. T + optional<undefined, T> return widening.
@@ -2521,10 +2546,7 @@ console.log(runNullMix(true), runNullMix(false));
         .flatMap((fn) => fn.locals)
         .find((local) => local.name === "k");
     assert.ok(kLocal);
-    assert.notEqual(
-        nullMixStorage.representation(kLocal).kind,
-        "function-ref",
-    );
+    assert.notEqual(nullMixStorage.representation(kLocal).kind, "function-ref");
 });
 
 test("keeps structs native across Object.assign on tracked ArraySite elements with OOB TypeError guard (D8b)", () => {
@@ -2891,7 +2913,10 @@ console.log(frozen["a"]);
         (local) => local.name === "dict",
     );
     assert.ok(dictLocal);
-    assert.equal(pureStorage.representation(dictLocal).kind, "typed-dictionary");
+    assert.equal(
+        pureStorage.representation(dictLocal).kind,
+        "typed-dictionary",
+    );
 
     const deletedSource = `
 const dict: Record<string, number> = {};
@@ -2988,7 +3013,10 @@ console.log(check(g as unknown as Record<string, unknown>));
     const getterEmitted = compileIrSource(getterSource, {
         fileName: resolve("if-hoist-getter-d9.ts"),
     });
-    assert.doesNotMatch(getterEmitted.cpp, /std::optional<bbl::ir::Value> bbl_v_/);
+    assert.doesNotMatch(
+        getterEmitted.cpp,
+        /std::optional<bbl::ir::Value> bbl_v_/,
+    );
 });
 
 test("promotes proven optional<undefined, P> locals and emits unboxed NaN numeric ops while demoting null stores (D9 Pass 5)", () => {
@@ -3601,7 +3629,10 @@ console.log(fNullAnd(true), fNullRead(true), calls);
     const sideEffectEmitted = compileIrSource(sideEffectSource, {
         fileName: resolve("neverset-side-effect-convert.ts"),
     });
-    assert.match(sideEffectEmitted.cpp, /f\d+_maybeNull\(.*\)[\s\S]*std::optional<double>\(\)/);
+    assert.match(
+        sideEffectEmitted.cpp,
+        /f\d+_maybeNull\(.*\)[\s\S]*std::optional<double>\(\)/,
+    );
     assert.match(sideEffectEmitted.cpp, /Cannot read properties of null/);
 });
 
