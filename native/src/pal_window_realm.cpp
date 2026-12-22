@@ -341,12 +341,21 @@ struct LayoutElements {
 
 struct LayoutSnapshot {
     LayoutElements elements;
-    // A targeted snapshot also carries canvases.
+    /** The element a targeted update measured, alone; else the update reached every canvas. */
     UiElementHandle metric_target{};
     std::vector<UiElementHandle> metric_targets;
     bool lazy_rects = false;
     bool preseeded = false;
     std::vector<std::uint32_t> measured_indices;
+    /** Whether the update behind this layout measured the canvas at `index`. */
+    [[nodiscard]] bool measured_canvas(std::uint32_t index) const {
+        if (preseeded)
+            return false;
+        if (elements.is_sparse)
+            return std::any_of(elements.sparse_entries.begin(), elements.sparse_entries.end(),
+                               [index](const auto& entry) { return entry.first == index; });
+        return metric_target.value == invalid_handle || metric_target.value == index;
+    }
     std::uint32_t width = 0, height = 0;
     double pixel_ratio = 1;
     /** Read from the display once the realm asks for them (`WindowServices::screen_requested`). */
@@ -1867,7 +1876,7 @@ namespace {
  */
 enum class DocumentPublication { post, await_display, render, query, follow, frame };
 
-/** Publish the document's changes, stamped with the realm's fixed capture time. */
+/** Adopt the display's layout: its boxes and styles, and the canvas boxes its update measured. */
 void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSnapshot>& layout) {
     if (doc.layout == layout || !layout)
         return;
@@ -1918,28 +1927,40 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
             apply_style(record, laid.style);
         }
     }
-    if (!layout->preseeded) {
-        for (const auto& [index, canvas] : doc.canvases) {
-            if (index >= layout->elements.size())
-                continue;
-            const auto& box = layout->elements[index].rectangle;
-            const auto target = doc.input_targets.find(index);
-            const auto engine =
-                target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
-            if (engine) {
-                if (target->second.engine_canvas) {
-                    target->second.canvas_box_pending = false;
-                    apply_engine_canvas_box(*engine, box.width / layout->pixel_ratio,
-                                            box.height / layout->pixel_ratio, layout->pixel_ratio);
-                }
-            } else if (box.width > 0 && box.height > 0) {
-                canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
-                                      static_cast<std::uint32_t>(std::round(box.height)));
+    // An engine canvas whose box is pending (`bind_canvas_engine`) takes it from the layout of
+    // everything the realm published; an earlier one leaves it to `Engine::ensure_canvas_box`.
+    std::optional<bool> covers_published;
+    const auto layout_covers_published = [&] {
+        if (!covers_published) {
+            const std::lock_guard lock(doc.host->mutex);
+            covers_published =
+                doc.host->layout == layout && doc.host->completed >= doc.host->requested;
+        }
+        return *covers_published;
+    };
+    for (const auto& [index, canvas] : doc.canvases) {
+        // A canvas the update did not measure keeps its box.
+        if (index >= layout->elements.size() || !layout->measured_canvas(index))
+            continue;
+        const auto& box = layout->elements[index].rectangle;
+        const auto target = doc.input_targets.find(index);
+        const auto engine =
+            target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
+        if (engine) {
+            if (target->second.engine_canvas &&
+                (!target->second.canvas_box_pending || layout_covers_published())) {
+                target->second.canvas_box_pending = false;
+                apply_engine_canvas_box(*engine, box.width / layout->pixel_ratio,
+                                        box.height / layout->pixel_ratio, layout->pixel_ratio);
             }
+        } else if (box.width > 0 && box.height > 0) {
+            canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
+                                  static_cast<std::uint32_t>(std::round(box.height)));
         }
     }
 }
 
+/** Publish the document's changes, stamped with the realm's fixed capture time. */
 void publish_window_document(DocumentPublication mode, BootProfile::DocumentSync caller,
                              UiElementHandle metric_target = {}) {
     auto& doc = current_document();
@@ -1983,8 +2004,11 @@ void publish_window_document(DocumentPublication mode, BootProfile::DocumentSync
                 // A posted snapshot the display has not taken becomes a measurement, so the
                 // display lays it out and leaves its paint work to the next frame: this
                 // read's own when the document is still as posted, in one update instead of
-                // two; otherwise the root's, which every snapshot holds.
-                if (!host.capture_frame_count && host.pending &&
+                // two; otherwise the root's, which every snapshot holds. The display's first
+                // layout stays whole, since it measures the canvases, and so does a frame's
+                // document, whose update runs the page's animations and ends the hold on the UI.
+                if (!host.capture_frame_count && host.pending && host.layout &&
+                    !host.layout->preseeded && !host.render_release &&
                     metric_target.value != invalid_handle &&
                     host.pending->metric_target.value == invalid_handle &&
                     !host.pending->force_all_metrics)
@@ -2127,6 +2151,11 @@ void flush_window_document(BootProfile::DocumentSync caller) {
 }
 
 void follow_window_document() {
+    // A screenshot run waits for the display's layout of the changes too.
+    if (current_document().host->capture_frame_count) {
+        flush_window_document(BootProfile::DocumentSync::flush);
+        return;
+    }
     sync_ui_packaged_responses();
     publish_window_document(DocumentPublication::follow, BootProfile::DocumentSync::flush);
 }
@@ -2134,10 +2163,11 @@ void follow_window_document() {
 
 void update_window_document(bool wait) {
     auto& host = *current_document().host;
-    if (wait) {
+    if (wait && !host.capture_frame_count) {
         // While the display still creates its page it has laid nothing out to adopt (its
         // layout is the pre-seeded one): the realm goes on, and each read that needs a box
-        // resolves it, as `bind_canvas_engine` defers an engine canvas's.
+        // resolves it, as `bind_canvas_engine` defers an engine canvas's. A screenshot run
+        // waits all the same.
         const std::lock_guard lock(host.mutex);
         wait = !host.layout || !host.layout->preseeded;
     }
@@ -3446,7 +3476,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                      monotonic_milliseconds() >= services->capture_after_ms;
                 };
                 std::optional<TakenDocument> pre_taken;
-                bool started_before_layout = false;
                 if (batched_repaints && !fixed_clock && interactive_live_canvas &&
                     frame_options.screenshot_path.empty() && presenter_ready && next_repaint &&
                     layout && cur_w > 0 && cur_h > 0) {
@@ -3481,6 +3510,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             overlapped_tick = true;
                         }
                     } else if (!repaint_batch) {
+                        bool started_before_layout = false;
                         {
                             std::lock_guard lock(services->mutex);
                             if (!services->layout_awaits_render &&
