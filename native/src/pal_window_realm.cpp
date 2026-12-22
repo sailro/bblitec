@@ -1927,17 +1927,6 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
             apply_style(record, laid.style);
         }
     }
-    // An engine canvas whose box is pending (`bind_canvas_engine`) takes it from the layout of
-    // everything the realm published; an earlier one leaves it to `Engine::ensure_canvas_box`.
-    std::optional<bool> covers_published;
-    const auto layout_covers_published = [&] {
-        if (!covers_published) {
-            const std::lock_guard lock(doc.host->mutex);
-            covers_published =
-                doc.host->layout == layout && doc.host->completed >= doc.host->requested;
-        }
-        return *covers_published;
-    };
     for (const auto& [index, canvas] : doc.canvases) {
         // A canvas the update did not measure keeps its box.
         if (index >= layout->elements.size() || !layout->measured_canvas(index))
@@ -1947,8 +1936,7 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
         const auto engine =
             target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
         if (engine) {
-            if (target->second.engine_canvas &&
-                (!target->second.canvas_box_pending || layout_covers_published())) {
+            if (target->second.engine_canvas) {
                 target->second.canvas_box_pending = false;
                 apply_engine_canvas_box(*engine, box.width / layout->pixel_ratio,
                                         box.height / layout->pixel_ratio, layout->pixel_ratio);
@@ -2118,9 +2106,10 @@ void publish_window_document(DocumentPublication mode, BootProfile::DocumentSync
         host.layout_awaits_render = false;
         host.wake.notify_all();
     }
-    const auto layout = host.layout;
+    const auto layout = host.completed >= host.requested ? host.layout : nullptr;
     lock.unlock();
-    apply_host_layout(doc, layout);
+    if (layout)
+        apply_host_layout(doc, layout);
 }
 
 /** Finish any measured layout after the animation callbacks and their microtasks.
@@ -2631,8 +2620,19 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         }
                         if (const auto* event = dynamic_cast<WindowDomEvent*>(packet.get())) {
                             // Adopt any newer display layout (and resize engine backing stores)
-                            // before DOM listeners such as `window` `resize` read canvas sizes.
-                            apply_host_layout(current_document(), window_host_layout());
+                            // before DOM listeners such as `window` `resize` read canvas sizes,
+                            // once the display has caught up with published realm snapshots.
+                            auto& doc = current_document();
+                            std::shared_ptr<const LayoutSnapshot> completed_layout;
+                            {
+                                const std::lock_guard lock(doc.host->mutex);
+                                if (doc.host->stopping)
+                                    throw WorkerTerminated{};
+                                if (doc.host->completed >= doc.host->requested)
+                                    completed_layout = doc.host->layout;
+                            }
+                            if (completed_layout)
+                                apply_host_layout(doc, completed_layout);
                             event->batch->dispatch(window_document_engine(),
                                                    [](auto& callback, const auto& payload) {
                                                        EventLoop::current().dispatch_callback(
