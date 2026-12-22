@@ -311,6 +311,9 @@ ${[
     .join("\n")}
 ${[
     "std::array<float, 16> mesh_block_world(",
+    "inline std::size_t mesh_gpu_vertex_count(",
+    "void pack_mesh_gpu_vertex_range(",
+    "void pack_mesh_gpu_vertices(",
     "std::vector<GpuVertex> mesh_gpu_vertices(",
     "PinnedVertexInput pinned_vertex_input(",
 ]

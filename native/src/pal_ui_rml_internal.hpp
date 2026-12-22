@@ -1159,7 +1159,7 @@ struct ProjectedUiElement {
     std::uint8_t interaction_states = 0;
     bool click_listener_attached = false;
     bool had_pointer_listeners = false;
-    bool branch_changed = true;
+    bool branch_changed = false;
     FlatStringMap<bool> event_listeners_attached;
     UiCachedCanvasState canvas_cache;
 };
@@ -2200,6 +2200,24 @@ struct UiRmlRuntime {
         projected.canvas_cache = {};
     }
 
+    void raise_branch_changed(std::uint32_t index) {
+        if (index < projected_elements.size() && !projected_elements[index].branch_changed) {
+            projected_elements[index].branch_changed = true;
+            changed_branches.push_back(index);
+        }
+    }
+
+    void clear_changed_branches() {
+        for (const std::uint32_t index : changed_branches) {
+            if (index < projected_elements.size())
+                projected_elements[index].branch_changed = false;
+        }
+        changed_branches.clear();
+    }
+
+    void mark_branch_changed_with_ancestors(std::uint32_t index);
+    void mark_sparse_branch_changes();
+
     void reset_projected_slot(std::uint32_t index) {
         auto& projected = projected_elements[index];
         release_projected_canvas_cache(projected);
@@ -3165,6 +3183,8 @@ struct UiRmlRuntime {
     std::uint32_t sync_updated_count = 0;
     std::uint32_t sync_resolved_count = 0;
     std::vector<std::uint8_t> reachable_scratch;
+    /** Every element whose `branch_changed` is raised; lowered before the next projection. */
+    std::vector<std::uint32_t> changed_branches;
     std::vector<std::uint32_t> pending_dirty_indices;
     std::uint64_t pending_dirty_revision = ~std::uint64_t{0};
     bool pending_dirty_indices_valid = false;

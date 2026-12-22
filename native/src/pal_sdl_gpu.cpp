@@ -1429,11 +1429,11 @@ namespace {
  * (`near_z <= 0`) sort after discrete foreground/midground occluders (`0xFFFEu`), still
  * before non-finite (`0xFFFFu`).
  */
-[[nodiscard]] std::uint16_t compute_opaque_depth_bucket(const Engine& engine,
+[[nodiscard]] std::uint16_t compute_opaque_depth_bucket(const Scene& scene, const Engine& engine,
                                                         const MeshRecord& record,
                                                         const GpuMesh& mesh,
                                                         const std::array<float, 16>& view) {
-    const std::array<float, 16> world = upstream::mesh_world_matrix(engine, record);
+    const std::array<float, 16> world = mesh_block_world(scene, engine, record);
     float wx = world[12];
     float wy = world[13];
     float wz = world[14];
@@ -1664,7 +1664,7 @@ void draw_sorted_opaque_list(GpuState& state, const Scene& draw_context, const E
         if (!shadow_pass && sort_view != nullptr && tier < 2u &&
             draw.item.mesh.value < engine.meshes.size()) {
             depth_bucket = compute_opaque_depth_bucket(
-                engine, handle_at(engine.meshes, draw.item.mesh), mesh, *sort_view);
+                draw_context, engine, handle_at(engine.meshes, draw.item.mesh), mesh, *sort_view);
         }
         run.push_back({idx, static_cast<std::uint8_t>(draw.item.material_kind), tier, depth_bucket,
                        draw.pipeline, resolved_variant, resolved_features, draw.item.material.value,

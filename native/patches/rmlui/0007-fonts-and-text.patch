@@ -1107,7 +1107,7 @@ index 7be3327..4d23504 100644
  }
  
  int FontFaceHandleDefault::GenerateLayerConfiguration(const FontEffectList& font_effects)
-@@ -168,14 +179,14 @@ bool FontFaceHandleDefault::GenerateLayerTexture(Vector<byte>& texture_data, Vec
+@@ -168,16 +179,22 @@ bool FontFaceHandleDefault::GenerateLayerTexture(Vector<byte>& texture_data, Vec
  	return it->layer->GenerateTexture(texture_data, texture_dimensions, texture_id, glyphs);
  }
  
@@ -1124,7 +1124,15 @@ index 7be3327..4d23504 100644
  	bool has_set_size = false;
  	bool is_kerning_enabled = IsKerningEnabled(text_shaping_context);
  
-@@ -236,14 +247,14 @@ int FontFaceHandleDefault::GenerateString(RenderManager& render_manager, Texture
++	for (auto it_string = StringIteratorU8(string); it_string; ++it_string)
++	{
++		Character character = *it_string;
++		GetOrAppendGlyph(character);
++	}
++
+ 	UpdateLayersOnDirty();
+ 
+@@ -236,14 +253,14 @@ int FontFaceHandleDefault::GenerateString(RenderManager& render_manager, Texture
  			layer->GenerateGeometry(&mesh_list[geometry_index], character, Vector2f(position.x + line_width, position.y), glyph_color);
  
  			line_width += glyph->advance;
@@ -1141,7 +1149,7 @@ index 7be3327..4d23504 100644
  }
  
  bool FontFaceHandleDefault::UpdateLayersOnDirty()
-@@ -281,57 +292,31 @@ bool FontFaceHandleDefault::AppendGlyph(Character character)
+@@ -281,57 +298,31 @@ bool FontFaceHandleDefault::AppendGlyph(Character character)
  	return result;
  }
  
@@ -1210,7 +1218,7 @@ index 7be3327..4d23504 100644
  	return result;
  }
  
-@@ -367,15 +352,15 @@ const FontGlyph* FontFaceHandleDefault::GetOrAppendGlyph(Character& character, b
+@@ -367,15 +358,15 @@ const FontGlyph* FontFaceHandleDefault::GetOrAppendGlyph(Character& character, b
  			const int num_fallback_faces = FontProvider::CountFallbackFontFaces();
  			for (int i = 0; i < num_fallback_faces; i++)
  			{

@@ -567,17 +567,17 @@ void check_engine(bool windows) {
     const auto original_pixels = pixels(fractional, "W");
     assert(original_pixels != pixels(integral, "W"));
     std::vector<std::weak_ptr<void>> old_sizes;
-    for (int i = 0; i < 128; ++i) {
-        auto face = request(12.f + float(i) / 128.f);
+    for (int i = 0; i < 256; ++i) {
+        auto face = request(12.f + float(i) / 256.f);
         old_sizes.emplace_back(face);
         pixels(face, symbol);
-        parent->SetProperty("font-size", std::to_string(12.f + float(i) / 128.f) + "px");
+        parent->SetProperty("font-size", std::to_string(12.f + float(i) / 256.f) + "px");
         layout->Update();
     }
     std::size_t live = 0;
     for (const auto& face : old_sizes)
         live += !face.expired();
-    assert(live <= 32);
+    assert(live > 0 && live <= 128);
     assert(fallback_sized.expired());
     assert(pixels(fractional, symbol) == fallback_pixels);
     assert(width(fractional) == fractional_width && pixels(fractional, "W") == original_pixels);

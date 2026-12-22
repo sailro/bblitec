@@ -700,7 +700,7 @@ inline SdlThinCullPassOverrides run_sdl_thin_instance_cull(
 
         ThinCullParams params{};
         params.planes = planes;
-        params.mesh_world = upstream::mesh_world_matrix(engine, record);
+        params.mesh_world = mesh_block_world(draw_context, engine, record);
         params.local_sphere = local_sphere;
         params.count = instance_count;
         params.bounds_pad = static_cast<float>(mesh.thin_pool->cull_bounds_pad);

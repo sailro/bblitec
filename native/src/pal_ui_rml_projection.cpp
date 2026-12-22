@@ -408,7 +408,7 @@ void UiRmlRuntime::bind_markup_descendant(UiElementHandle owner, Rml::Element& o
             break;
         reset_projected_slot(child.value);
         set_projected_element(child.value, raw, record.tag);
-        projected_elements[child.value].branch_changed = true;
+        raise_branch_changed(child.value);
         return;
     }
     throw std::runtime_error("RmlUi could not bind lowered static markup node " +
@@ -600,8 +600,44 @@ bool UiRmlRuntime::mark_reachable(UiElementHandle handle, std::vector<std::uint8
     for (const UiElementHandle child : record.children)
         dirty |= mark_reachable(child, reachable, sparse, ancestor_changed || changed,
                                 dom_input_unchanged);
-    projected.branch_changed = dirty;
+    if (dirty)
+        raise_branch_changed(handle.value);
+    else
+        projected.branch_changed = false;
     return dirty;
+}
+
+void UiRmlRuntime::mark_branch_changed_with_ancestors(std::uint32_t index) {
+    const std::size_t count = std::min(projected_elements.size(), engine.ui_elements.size());
+    if (index >= count)
+        return;
+    raise_branch_changed(index);
+    for (UiElementHandle node = ui_tree_parent(engine.ui_elements[index]);
+         node.value < count && !projected_elements[node.value].branch_changed;
+         node = ui_tree_parent(engine.ui_elements[node.value]))
+        raise_branch_changed(node.value);
+}
+
+void UiRmlRuntime::mark_sparse_branch_changes() {
+    clear_changed_branches();
+    const std::size_t count = std::min(projected_elements.size(), engine.ui_elements.size());
+    const auto mark_changed_record = [&](std::uint32_t index) {
+        if (index < count && engine.ui_elements[index].record_revision > projected_record_revision)
+            mark_branch_changed_with_ancestors(index);
+        return true;
+    };
+    if (pending_dirty_indices_valid && pending_dirty_revision == engine.ui_revision) {
+        static_cast<void>(for_each_pending_dirty_index(mark_changed_record));
+    } else {
+        for (std::uint32_t index = 0; index < count; ++index)
+            mark_changed_record(index);
+    }
+    if (dom_input_revision() != projected_dom_input_revision) {
+        static_cast<void>(for_each_changed_pointer_listener([&](std::uint32_t index) {
+            mark_branch_changed_with_ancestors(index);
+            return true;
+        }));
+    }
 }
 
 bool UiRmlRuntime::sync_element(Rml::Element& parent, UiElementHandle handle,
@@ -1868,10 +1904,12 @@ bool UiRmlRuntime::sync_text_updates() {
                 return false;
         }
     }
+    clear_changed_branches();
     last_sync_dirty_roots.clear();
     last_sync_dirty_self.clear();
     last_sync_dirty_self.reserve(updates.size());
     for (const auto& update : updates) {
+        mark_branch_changed_with_ancestors(update.index);
         update.text->SetText(*update.value);
         update.projected->text = *update.value;
         const UiElementHandle updated_handle{update.index, update.generation};
@@ -2308,6 +2346,29 @@ bool UiRmlRuntime::sync_inline_updates() {
 
     if (old_projected_size < engine.ui_elements.size())
         ensure_projection_size();
+    clear_changed_branches();
+    for (const std::uint32_t index : dirty_indices)
+        mark_branch_changed_with_ancestors(index);
+    for (const InlineParentDiff& diff : parent_diffs) {
+        mark_branch_changed_with_ancestors(diff.parent_index);
+        const auto raise_added_subtree = [&](const auto& self, UiElementHandle h) -> void {
+            if (h.value >= projected_elements.size() || h.value >= engine.ui_elements.size())
+                return;
+            raise_branch_changed(h.value);
+            for (const UiElementHandle c : engine.ui_elements[h.value].children)
+                self(self, c);
+        };
+        for (const UiElementHandle added : diff.added)
+            raise_added_subtree(raise_added_subtree, added);
+    }
+    for (const DirtySvgRoot& svg_root : dirty_svg_roots)
+        mark_branch_changed_with_ancestors(svg_root.index);
+    if (dom_input_revision() != projected_dom_input_revision) {
+        static_cast<void>(for_each_changed_pointer_listener([&](std::uint32_t index) {
+            mark_branch_changed_with_ancestors(index);
+            return true;
+        }));
+    }
     inline_touched_layout = false;
     inline_touched_transform = false;
     inline_touched_outline = false;
@@ -3243,6 +3304,7 @@ void UiRmlRuntime::sync_tree() {
             }
         }
         if (can_incremental) {
+            mark_sparse_branch_changes();
             sync_updated_count = 0;
             sync_resolved_count = 0;
             tree_structure_or_selector_changed = false;
@@ -3490,7 +3552,9 @@ void UiRmlRuntime::sync_tree() {
                     connected_indices_dirty = true;
 
                     transferred.parent = new_rec.parent;
+                    transferred.branch_changed = false;
                     projected_elements[new_h.value] = std::move(transferred);
+                    mark_branch_changed_with_ancestors(new_h.value);
                     auto& new_proj = projected_elements[new_h.value];
                     set_projected_element(new_h.value, raw, new_rec.tag);
 
@@ -3888,6 +3952,7 @@ void UiRmlRuntime::sync_tree() {
     ensure_connected_indices_clean();
     auto& reachable = reachable_scratch;
     reachable.assign(engine.ui_elements.size(), 0);
+    clear_changed_branches();
     for (const UiElementHandle handle : engine.ui_root_children) {
         if (handle.value < engine.ui_elements.size() &&
             handle_at(engine.ui_elements, handle).attached_to_root) {
