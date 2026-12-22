@@ -938,24 +938,65 @@ export function createRepresentationResolver(
      */
     const handleMayBeAbsent = (value: IrExpression): boolean => {
         if (value.kind === "local") return unchecked.has(value.local);
-        if (value.kind === "element") return mayBeUnchecked(value);
-        if (value.kind === "property") {
-            const owner = unview(value.object);
-            const ownerIsEngine =
-                ["handle", "resource"].includes(
-                    representation(value.object).kind,
-                ) ||
-                (!(owner.kind === "local" && unchecked.has(owner.local)) &&
-                    ["handle", "resource"].includes(
-                        representationOf(
-                            checker,
-                            value.object.type,
-                            bakedVideos,
-                        ).kind,
-                    ));
-            return uncheckedFields.has(value.name) && !ownerIsEngine;
+        if (value.kind === "element") {
+            if (!mayBeUnchecked(value)) return false;
+            const names = namedMembers(value);
+            return (
+                names === undefined ||
+                [...names].some((name) => memberMayBeAbsent(value, name))
+            );
         }
+        if (value.kind === "property")
+            return memberMayBeAbsent(value, value.name);
         return isNullishHandleFallback(value);
+    };
+
+    /** Whether the member `name` an engine handle is read from holds one a store gave dynamic. */
+    const memberMayBeAbsent = (
+        read: IrExpression & { kind: "property" | "element" },
+        name: string,
+    ): boolean => {
+        const owner = unview(read.object);
+        const ownerIsEngine =
+            ["handle", "resource"].includes(representation(read.object).kind) ||
+            (!(owner.kind === "local" && unchecked.has(owner.local)) &&
+                ["handle", "resource"].includes(
+                    representationOf(checker, read.object.type, bakedVideos)
+                        .kind,
+                ));
+        return uncheckedFields.has(name) && !ownerIsEngine;
+    };
+
+    /**
+     * The members an element read names: its key a string literal or a
+     * union of them, each a property its object's type declares present
+     * (`groups[state]`, `state` a key of `Record<State, T>`). The read is
+     * then the property read by name (`groups.walk`), its engine object
+     * unboxed checked; undefined at another key (an index, a string), which
+     * may name no member.
+     */
+    const namedMembers = (
+        read: IrExpression & { kind: "element" },
+    ): ReadonlySet<string> | undefined => {
+        const names = stringLiteralValues(read.index.type);
+        if (!names || names.size === 0) return undefined;
+        const owner = checker.getNonNullableType(read.object.type);
+        for (const name of names) {
+            const member = checker.getPropertyOfType(owner, name);
+            if (!member || (member.flags & ts.SymbolFlags.Optional) !== 0)
+                return undefined;
+        }
+        return names;
+    };
+
+    /** Whether a store of `value` in an engine handle's local is an unchecked element read that may name no member. */
+    const storesAbsentElement = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "element" &&
+            mayBeUnchecked(value) &&
+            namedMembers(read) === undefined
+        );
     };
 
     const mayFallThrough = (block: IrBlock): boolean => {
@@ -1719,8 +1760,7 @@ export function createRepresentationResolver(
                           ["object", "object-members", "array"].includes(
                               unview(value).kind,
                           ) ||
-                          (unview(value).kind === "element" &&
-                              mayBeUnchecked(value)) ||
+                          storesAbsentElement(value) ||
                           (held.absent === "none" &&
                               isNullishHandleFallback(value))
                         : held.kind === "optional" &&

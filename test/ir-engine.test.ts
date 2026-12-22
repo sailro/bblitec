@@ -6973,6 +6973,103 @@ void main();
     );
 });
 
+test("unboxes a property group read off a dynamic record, at a key its type names or a run-time string", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, crossFadeAnimationGroups, enablePropertyAnimationBlending, onBeforeRender, playAnimation, registerScene, setAnimationWeight, startEngine, stopAnimation, updateAnimationManager } from "babylon-lite";
+import type { AnimationGroup, AnimationManager } from "babylon-lite";
+type State = "rest" | "walk";
+class Controller {
+    private readonly manager: AnimationManager;
+    private readonly groups: Record<State, AnimationGroup>;
+    #current: State = "rest";
+    constructor(target: { angle: number }) {
+        this.manager = createAnimationManager();
+        enablePropertyAnimationBlending(this.manager);
+        const clip = createPropertyAnimationClip("swing", [{ path: "angle", frameRate: 30, keys: [{ frame: 0, value: 0 }, { frame: 30, value: 1 }] }]);
+        this.groups = {
+            rest: createPropertyAnimationGroup(this.manager, target, clip, { loop: true }),
+            walk: createPropertyAnimationGroup(this.manager, target, clip, { loop: false }),
+        };
+        stopAnimation(this.groups.walk);
+        setAnimationWeight(this.groups.walk, 0);
+    }
+    fadeTo(state: State): void {
+        if (state === this.#current) return;
+        const from = this.groups[this.#current];
+        const to = this.groups[state];
+        if (!to.loopAnimation) to.currentTime = 0;
+        playAnimation(to);
+        crossFadeAnimationGroups(this.manager, from, to, { durationMs: 150 });
+        this.#current = state;
+    }
+    restart(name: string): void {
+        const named = (this.groups as Record<string, AnimationGroup>)[name];
+        playAnimation(named);
+        crossFadeAnimationGroups(this.manager, this.groups.rest, named, { durationMs: 150 });
+    }
+    tick(deltaMs: number): void {
+        updateAnimationManager(this.manager, deltaMs);
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine));
+    const controller = new Controller({ angle: 0 });
+    let frames = 0;
+    onBeforeRender(scene, (deltaMs) => {
+        frames += 1;
+        controller.fadeTo(frames % 60 < 30 ? "walk" : "rest");
+        if (frames === 90) controller.restart(String(frames % 2 === 0 ? "rest" : "walk"));
+        controller.tick(deltaMs);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        { fileName: "property-group-dynamic-record.ts" },
+    );
+    // A class with a private member is a dynamic object, as is its record.
+    assert.match(
+        cpp,
+        /Controller_fadeTo\(\[\[maybe_unused\]\] const bbl::ir::Value& self\b/,
+    );
+    // A read at a key the record's type names is the member read by name:
+    // its group unboxed checked where it is read, so the operations take
+    // the group itself and its fields stay the group's own.
+    assert.match(
+        cpp,
+        /bbl::PropertyAnimationGroup \w+_to = bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::element\(/,
+    );
+    assert.match(cpp, /bbl::play_animation\(\w+_to\);/);
+    assert.match(
+        cpp,
+        /from_property\(\w+_from\), bbl::AnimationWeightFadeTarget::from_property\(\w+_to\)/,
+    );
+    assert.match(cpp, /\w+_to->loop\b/);
+    assert.match(cpp, /\w+_to->current_time = 0(?:\.0)?;/);
+    // A run-time string may name no member: the local holds the read as a
+    // value, which each group operation unboxes checked.
+    assert.match(cpp, /bbl::ir::Value \w+_named = bbl::ir::element\(/);
+    assert.match(
+        cpp,
+        /bbl::play_animation\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(\w+_named, "a property-animation-group"\)\);/,
+    );
+    assert.match(
+        cpp,
+        /from_property\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(\w+_named, "a property-animation-group"\)\), 150(?:\.0)?, 1\.0\)/,
+    );
+    buildIrNative(
+        t,
+        "ir-engine-native/property-group-dynamic-record",
+        cpp,
+        manifest.features,
+    );
+});
+
 test("bakes and packages a bounded browser texture producer's textures", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";

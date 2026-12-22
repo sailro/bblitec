@@ -1258,6 +1258,27 @@ export function spelledOperand(
         refuse(call.node, `${name} takes at least ${index + 1} argument(s).`);
 }
 
+/**
+ * A prepared spelling's operand as the handle of `kind`, which the reach
+ * knows it is (`spellArgument`'s `handle` rule): as held where emission holds
+ * a handle, else unboxed checked, a value the program holds dynamic (a local
+ * read off a record at a run-time key).
+ */
+export function spelledHandle(
+    call: IrExpression,
+    name: string,
+    operand: SpelledField | undefined,
+    kind: EngineObjectKind,
+): string {
+    if (!operand) return refuse(call.node, `${name} takes its ${kind}.`);
+    return operand.handle !== undefined
+        ? operand.cpp
+        : (operand.asHandle?.(kind) ??
+              operand.fail(
+                  `its ${kind} is held as a dynamic value here, not as its handle.`,
+              ));
+}
+
 /** Why a children push onto a node whose kind only the run knows refuses. */
 export const RUNTIME_KIND_CHILD_PUSH_REFUSAL =
     "A push onto the children of a scene node whose kind, a mesh's or a transform node's list, only the run knows is not reached yet.";

@@ -222,6 +222,7 @@ import {
     readingAsset,
     refuseUnknownOperation,
     sceneNodeKind,
+    spelledHandle,
     spelledOperand,
 } from "./engine-reach-state.js";
 import {
@@ -1505,8 +1506,12 @@ export function operation(
                 preparedKey(name, "property-animation-group"),
                 (engine, [group, ...operands]) =>
                     propertyVariant.spell(engine, [
-                        group?.cpp ??
-                            refuse(call.node, `${name} takes its group.`),
+                        spelledHandle(
+                            call,
+                            name,
+                            group,
+                            "property-animation-group",
+                        ),
                         ...operands.map(
                             (operand) =>
                                 operand.number?.() ??
@@ -3263,8 +3268,7 @@ export function operation(
                     (engine, [group]) =>
                         ANIMATION_ADDITIVE.cpp(
                             engine,
-                            group?.cpp ??
-                                refuse(call.node, `${name} takes its group.`),
+                            spelledHandle(call, name, group, "animation-group"),
                             {
                                 time: time !== undefined,
                                 cpp: doubleLiteral(reference),
@@ -3380,11 +3384,20 @@ export function operation(
                     (engine, [manager, fromGroup, toGroup, spelled]) => {
                         const number = (field: string) =>
                             spelled?.field?.(field)?.number?.();
-                        const group = (each: SpelledField | undefined) =>
-                            each?.cpp ??
-                            refuse(
-                                call.node,
-                                "crossFadeAnimationGroups takes its groups.",
+                        const target = (
+                            each: SpelledField | undefined,
+                            reached: Reached | undefined,
+                        ) =>
+                            animationFadeTargetCpp(
+                                spelledHandle(
+                                    call,
+                                    name,
+                                    each,
+                                    property(reached)
+                                        ? "property-animation-group"
+                                        : "animation-group",
+                                ),
+                                property(reached),
                             );
                         return crossFadeAnimationGroupsCpp(
                             manager?.cpp ??
@@ -3393,14 +3406,8 @@ export function operation(
                                     "crossFadeAnimationGroups takes its manager.",
                                 ),
                             engine,
-                            animationFadeTargetCpp(
-                                group(fromGroup),
-                                property(from),
-                            ),
-                            animationFadeTargetCpp(
-                                group(toGroup),
-                                property(to),
-                            ),
+                            target(fromGroup, from),
+                            target(toGroup, to),
                             number("durationMs") ??
                                 refuse(
                                     call.node,
