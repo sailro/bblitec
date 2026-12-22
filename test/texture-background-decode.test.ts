@@ -131,7 +131,7 @@ struct ExifEntry {
 };
 
 /**
- * An Exif APP1 segment whose first directory holds `entries`, each value a SHORT, its bytes
+ * An Exif APP1 segment whose first directory holds entries, each value a SHORT, its bytes
  * least or most significant first.
  */
 Bytes exif_segment(bool little_endian, std::initializer_list<ExifEntry> entries) {
