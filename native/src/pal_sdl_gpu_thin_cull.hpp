@@ -772,18 +772,23 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         // This job rewrites the mesh's outputs, so the items of this pass that took an earlier
         // pass's cull of them join it, and it then culls for every vertex stage.
         const SDL_GPUBuffer* const shared_matrices = entry.visible_matrices.get();
+#if BBLITE_GPU_INSTANCE_COLORS
         const GpuMesh* rejoined_colors = nullptr;
+#endif
         const std::size_t rejoined =
             std::erase_if(result.items, [&](const SdlThinCullOverride& item) {
                 if (!shared_matrices || item.visible_matrices != shared_matrices)
                     return false;
                 add_job_item(job, item.item_index);
+#if BBLITE_GPU_INSTANCE_COLORS
                 if (item.has_color && !rejoined_colors)
                     rejoined_colors = &draw_meshes[item.item_index];
+#endif
                 return true;
             });
         if (rejoined != 0u)
             stage = thin_cull_unstaged;
+#if BBLITE_GPU_INSTANCE_COLORS
         // A rejoined item that draws the instances' colours reads them in the order of the
         // matrices this job compacts, so the job culls the colours it validated with them.
         if (!has_color && rejoined_colors) {
@@ -791,6 +796,7 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
             color_version = rejoined_colors->thin_pool->color_version;
             has_color = true;
         }
+#endif
         ensure_entry(entry, target_capacity, has_color,
                      stage != thin_cull_unstaged ? stage_inputs[stage].program->payload_count
                                                  : std::uint8_t{0});

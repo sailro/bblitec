@@ -1456,11 +1456,11 @@ class InstanceStagePlanner {
     private binaryType(
         expression: Extract<ShaderExpression, { kind: "binary" }>,
     ): string | undefined {
+        const { operator } = expression;
+        if (operator === "&&" || operator === "||") return "bool";
         const left = this.typeOf(expression.left);
         const right = this.typeOf(expression.right);
         if (left === undefined || right === undefined) return undefined;
-        const { operator } = expression;
-        if (operator === "&&" || operator === "||") return "bool";
         const leftVector = vectorType(left);
         const rightVector = vectorType(right);
         if (["<", ">", "<=", ">=", "==", "!="].includes(operator)) {
@@ -1999,10 +1999,17 @@ class InstanceStagePlanner {
                 };
             case "binary": {
                 const operand = this.operandUse(expression.operator);
+                const shortCircuit =
+                    expression.operator === "&&" || expression.operator === "||";
                 return {
                     ...expression,
                     left: this.cut(expression.left, operand, at, guarded),
-                    right: this.cut(expression.right, operand, at, guarded),
+                    right: this.cut(
+                        expression.right,
+                        operand,
+                        at,
+                        guarded || shortCircuit,
+                    ),
                 };
             }
             case "construct":
