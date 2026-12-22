@@ -198,7 +198,7 @@ test("keeps RmlUi recording backend-neutral and realizes it in scene and sprite 
         assert.match(renderer, /prune_ui_texture_cache\(\s*ui\.textures,/);
         assert.match(
             renderer,
-            /UiCachedTexture<[^>]+>\{texture, source(?:_texture)?\.rgba\}/,
+            /UiCachedTexture<[^>]+>\{(?:texture|entry), source(?:_texture)?\.rgba\}/,
         );
         assert.doesNotMatch(renderer, /ui_frame_uses_texture/);
     }

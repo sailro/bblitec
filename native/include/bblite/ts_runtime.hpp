@@ -19,7 +19,7 @@
 #define JSON_USE_IMPLICIT_CONVERSIONS 0
 #endif
 #include <nlohmann/json.hpp>
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -30,7 +30,7 @@ namespace bbl::ts {
 
 namespace detail {
 class JsonValueSaxConsumer;
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
 struct YyjsonDocCache;
 
 /**
@@ -123,7 +123,7 @@ public:
     private:
         friend class JsonValue;
         friend class detail::JsonValueSaxConsumer;
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
         friend struct detail::YyjsonDocCache;
 #endif
 
@@ -167,7 +167,7 @@ public:
     static JsonValue from_native(const nlohmann::json& value);
 
 private:
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     friend struct detail::YyjsonDocCache;
     friend JsonValue json_parse(std::string_view text);
     using InternalStorage =
@@ -194,7 +194,7 @@ private:
 
 inline bool operator==(const JsonValue::Object& left, const JsonValue::Object& right);
 
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
 
 namespace detail {
 
@@ -287,7 +287,7 @@ inline JsonValue::Object& JsonValue::Object::operator=(const Object&) = default;
 inline JsonValue::Object& JsonValue::Object::operator=(Object&&) noexcept = default;
 inline JsonValue::Object::~Object() = default;
 
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
 
 inline JsonValue::JsonValue(Storage storage)
     : storage_(std::visit(
@@ -426,7 +426,7 @@ inline bool operator==(const JsonValue::Object& left, const JsonValue::Object& r
     return left.entries_ == right.entries_;
 }
 
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
 
 namespace detail {
 
@@ -597,7 +597,7 @@ inline void write_yyjson(js::JsonWriter& writer, yyjson_val* value, std::size_t 
 inline bool JsonValue::is_null() const noexcept {
     if (std::holds_alternative<std::nullptr_t>(storage_))
         return true;
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_))
         return node->val && yyjson_is_null(node->val);
 #endif
@@ -607,7 +607,7 @@ inline bool JsonValue::is_null() const noexcept {
 inline bool JsonValue::is_number() const noexcept {
     if (std::holds_alternative<double>(storage_))
         return true;
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_))
         return node->val && yyjson_is_num(node->val);
 #endif
@@ -617,7 +617,7 @@ inline bool JsonValue::is_number() const noexcept {
 inline bool JsonValue::is_boolean() const noexcept {
     if (std::holds_alternative<bool>(storage_))
         return true;
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_))
         return node->val && yyjson_is_bool(node->val);
 #endif
@@ -627,7 +627,7 @@ inline bool JsonValue::is_boolean() const noexcept {
 inline bool JsonValue::is_string() const noexcept {
     if (std::holds_alternative<std::string>(storage_))
         return true;
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_))
         return node->val && yyjson_is_str(node->val);
 #endif
@@ -637,7 +637,7 @@ inline bool JsonValue::is_string() const noexcept {
 inline bool JsonValue::is_array() const noexcept {
     if (std::holds_alternative<Array>(storage_))
         return true;
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_))
         return node->val && yyjson_is_arr(node->val);
 #endif
@@ -647,7 +647,7 @@ inline bool JsonValue::is_array() const noexcept {
 inline bool JsonValue::is_object() const noexcept {
     if (std::holds_alternative<Object>(storage_))
         return true;
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_))
         return node->val && yyjson_is_obj(node->val);
 #endif
@@ -655,7 +655,7 @@ inline bool JsonValue::is_object() const noexcept {
 }
 
 inline const JsonValue::Object& JsonValue::as_object() const {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_)) {
         if (node->cache && node->val && yyjson_is_obj(node->val))
             return node->cache->materialize_object(node->val);
@@ -666,7 +666,7 @@ inline const JsonValue::Object& JsonValue::as_object() const {
 }
 
 inline const JsonValue::Array& JsonValue::as_array() const {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_)) {
         if (node->cache && node->val && yyjson_is_arr(node->val))
             return node->cache->materialize_array(node->val);
@@ -677,7 +677,7 @@ inline const JsonValue::Array& JsonValue::as_array() const {
 }
 
 inline const std::string& JsonValue::as_string() const {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_)) {
         if (node->cache && node->val && yyjson_is_str(node->val))
             return node->cache->materialize_string(node->val);
@@ -688,7 +688,7 @@ inline const std::string& JsonValue::as_string() const {
 }
 
 inline std::string_view JsonValue::as_string_view() const {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_)) {
         if (node->val && yyjson_is_str(node->val)) {
             const char* ptr = yyjson_get_str(node->val);
@@ -701,7 +701,7 @@ inline std::string_view JsonValue::as_string_view() const {
 }
 
 inline double JsonValue::as_number() const {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_)) {
         if (node->val && yyjson_is_num(node->val))
             return js::detail::yyjson_number_to_double(node->val);
@@ -712,7 +712,7 @@ inline double JsonValue::as_number() const {
 }
 
 inline bool JsonValue::as_boolean() const {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_)) {
         if (node->val && yyjson_is_bool(node->val))
             return yyjson_get_bool(node->val);
@@ -737,7 +737,7 @@ inline bool JsonValue::truthy() const {
 }
 
 inline bool operator==(const JsonValue& left, const JsonValue& right) {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* left_node = std::get_if<detail::YyjsonNode>(&left.storage_)) {
         if (const auto* right_node = std::get_if<detail::YyjsonNode>(&right.storage_)) {
             if (left_node->val && left_node->val == right_node->val)
@@ -791,7 +791,7 @@ inline JsonValue JsonValue::from_native(const nlohmann::json& value) {
 }
 
 inline void JsonValue::write_json(js::JsonWriter& writer) const {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (const auto* node = std::get_if<detail::YyjsonNode>(&storage_)) {
         detail::write_yyjson(writer, node->val, 0);
         return;
@@ -820,7 +820,7 @@ inline void JsonValue::write_json(js::JsonWriter& writer) const {
     }
 }
 
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
 
 inline JsonValue json_parse(std::string_view text) {
     if (text.empty())

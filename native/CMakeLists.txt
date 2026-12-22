@@ -599,6 +599,8 @@ if("platform:compression" IN_LIST BBLITE_RUNTIME_FEATURES)
         message(FATAL_ERROR "libdeflate package found but exported no known libdeflate:: target.")
     endif()
     target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_LIBDEFLATE=1)
+else()
+    target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_LIBDEFLATE=0)
 endif()
 
 if("platform:meshopt" IN_LIST BBLITE_RUNTIME_FEATURES)
@@ -870,6 +872,8 @@ if(
     find_package(yyjson CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE yyjson::yyjson)
     target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_YYJSON=1)
+else()
+    target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_YYJSON=0)
 endif()
 
 if(IOS)

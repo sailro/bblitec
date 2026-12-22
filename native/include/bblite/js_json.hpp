@@ -50,7 +50,7 @@
 #define BBLITE_HAS_NLOHMANN_JSON 0
 #endif
 
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
 #include <unordered_map>
 #include <yyjson.h>
 #endif
@@ -1841,7 +1841,7 @@ inline void json_write(JsonWriter& writer, const JsonValue& value) {
     return json_value(indent > 0 ? json_stringify(value, indent) : json_stringify(value));
 }
 
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
 namespace detail {
 
 struct YyjsonDocDeleter {
@@ -2018,7 +2018,7 @@ public:
  * exactly where it would there.
  */
 [[nodiscard]] inline JsonValue json_parse(const std::string& text) {
-#if defined(BBLITE_HAS_YYJSON) && BBLITE_HAS_YYJSON
+#if BBLITE_HAS_YYJSON
     if (text.empty())
         throw NamedError("SyntaxError",
                          "JSON parse error: unexpected end of input at position 0.");
