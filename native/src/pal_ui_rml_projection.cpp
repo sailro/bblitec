@@ -4330,6 +4330,8 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
                     engine.ui_elements[extra.value].client_rect_requested = true;
                 add_target(extra.value);
             }
+            for (const std::uint32_t index : connected_canvas_indices)
+                add_target(index);
         } else if (lazy_client_rects && !force_full) {
             last_metrics_full = false;
             ensure_connected_indices_clean();
