@@ -1448,8 +1448,12 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     }
 #endif
     std::vector<std::uint8_t> pixels;
-    if (!decode_ui_raster_pixels(encoded, extension, mask_tint, texture_dimensions, pixels))
-        return {};
+    {
+        // The decode this load waits for: the image's header declares no size.
+        const UiCpuProfile::Timer timer(cpu, cpu.sample.decode_ms);
+        if (!decode_ui_raster_pixels(encoded, extension, mask_tint, texture_dimensions, pixels))
+            return {};
+    }
     return raster_texture_owned(std::move(pixels));
 #else
     throw std::runtime_error("This scene was built without raster image decoding: " + source);
@@ -2398,7 +2402,7 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
             std::fprintf(stderr,
                          "[cpu][rml-resources] frame=%llu compile_ms=%.3f compiled_bytes=%llu "
                          "released_geometry=%u release_geometry_ms=%.3f textures=%u "
-                         "texture_bytes=%llu texture_ms=%.3f released_textures=%u "
+                         "texture_bytes=%llu texture_ms=%.3f decode_ms=%.3f released_textures=%u "
                          "release_texture_ms=%.3f masks=%u mask_ms=%.3f snapshots=%u "
                          "snapshot_ms=%.3f gradients=%u gradient_ms=%.3f draw_ms=%.3f "
                          "svg_hits=%u svg_misses=%u svg_ms=%.3f\n",
@@ -2406,10 +2410,10 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
                          static_cast<unsigned long long>(sample.compiled_bytes),
                          sample.released_geometry, sample.release_geometry_ms, sample.textures,
                          static_cast<unsigned long long>(sample.texture_bytes), sample.texture_ms,
-                         sample.released_textures, sample.release_texture_ms, sample.masks,
-                         sample.mask_ms, sample.snapshots, sample.snapshot_ms, sample.gradients,
-                         sample.gradient_ms, sample.draw_ms, sample.svg_hits, sample.svg_misses,
-                         sample.svg_raster_ms);
+                         sample.decode_ms, sample.released_textures, sample.release_texture_ms,
+                         sample.masks, sample.mask_ms, sample.snapshots, sample.snapshot_ms,
+                         sample.gradients, sample.gradient_ms, sample.draw_ms, sample.svg_hits,
+                         sample.svg_misses, sample.svg_raster_ms);
             if (sample.decorations >= 2.0) {
                 std::fprintf(stderr,
                              "[cpu][rml-decor] frame=%llu targeted=%u full_upd=%u layout_only=%u "

@@ -126,6 +126,40 @@ Bytes png(std::uint32_t width, std::uint32_t height, std::uint8_t kind = kind_pl
     return image;
 }
 
+struct ExifEntry {
+    int tag, type, count, value;
+};
+
+/**
+ * An Exif APP1 segment whose first directory holds `entries`, each value a SHORT, its bytes
+ * least or most significant first.
+ */
+Bytes exif_segment(bool little_endian, std::initializer_list<ExifEntry> entries) {
+    Bytes tiff(2, static_cast<std::uint8_t>(little_endian ? 'I' : 'M'));
+    const auto put = [&](int value, int count) {
+        for (int index = 0; index < count; ++index)
+            tiff.push_back(static_cast<std::uint8_t>(
+                value >> (8 * (little_endian ? index : count - 1 - index))));
+    };
+    // byte order(2) 42(2) first directory's offset(4), then its entry count(2)
+    put(42, 2);
+    put(8, 4);
+    put(static_cast<int>(entries.size()), 2);
+    for (const ExifEntry& entry : entries) {
+        put(entry.tag, 2);
+        put(entry.type, 2);
+        put(entry.count, 4);
+        put(entry.value, 2);
+        put(0, 2);
+    }
+    put(0, 4);
+    const int length = static_cast<int>(tiff.size()) + 8;
+    Bytes segment =
+        bytes({0xFF, 0xE1, length >> 8, length & 0xFF, 'E', 'x', 'i', 'f', 0x00, 0x00});
+    segment.insert(segment.end(), tiff.begin(), tiff.end());
+    return segment;
+}
+
 Bytes riff(std::string_view chunk, const Bytes& payload, std::uint32_t declared) {
     Bytes image = bytes({'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P'});
     for (const char letter : chunk)
@@ -168,7 +202,51 @@ void header_sizes() {
     require(sized(join({soi, app0, bytes({0xFF}), frame(0xC2)}), 3, 2),
             "a progressive JPEG's frame after a fill byte");
     require(sized(join({soi, xmp, frame(0xC1)}), 3, 2), "a JPEG whose APP1 is not Exif");
-    require(unsized(join({soi, app0, exif, frame(0xC0)})), "a JPEG carrying Exif");
+    require(unsized(join({soi, app0, exif, frame(0xC0)})), "a JPEG whose Exif holds no TIFF data");
+    // Orientation (0x0112) is one SHORT (type 3); 5 to 8 transpose the decoded sides.
+    const auto exif_jpeg = [&](const Bytes& segment) {
+        return join({soi, app0, segment, dqt, frame(0xC2)});
+    };
+    const auto oriented = [&](bool little_endian, int orientation) {
+        return exif_jpeg(
+            exif_segment(little_endian, {{0x010F, 3, 1, 6}, {0x0112, 3, 1, orientation}}));
+    };
+    for (const bool little_endian : {true, false}) {
+        for (int orientation = 1; orientation <= 4; ++orientation)
+            require(sized(oriented(little_endian, orientation), 3, 2),
+                    "a JPEG whose Exif orientation keeps its sides");
+        for (const int orientation : {0, 5, 6, 7, 8, 9, 0x0100, 0x0600})
+            require(unsized(oriented(little_endian, orientation)),
+                    "a JPEG whose Exif orientation transposes its sides, or is none");
+        require(sized(exif_jpeg(exif_segment(little_endian, {})), 3, 2) &&
+                    sized(exif_jpeg(exif_segment(little_endian, {{0x010F, 3, 1, 6}})), 3, 2),
+                "a JPEG whose Exif holds no orientation");
+        require(unsized(exif_jpeg(exif_segment(little_endian, {{0x0112, 4, 1, 1}}))) &&
+                    unsized(exif_jpeg(exif_segment(little_endian, {{0x0112, 3, 2, 1}}))) &&
+                    unsized(exif_jpeg(
+                        exif_segment(little_endian, {{0x0112, 3, 1, 1}, {0x0112, 3, 1, 1}}))),
+                "a JPEG whose Exif orientation is not one SHORT, once");
+    }
+    const Bytes upright = exif_segment(true, {{0x0112, 3, 1, 1}});
+    const Bytes turned = exif_segment(false, {{0x0112, 3, 1, 6}});
+    require(sized(join({soi, upright, upright, frame(0xC0)}), 3, 2) &&
+                unsized(join({soi, upright, turned, frame(0xC0)})) &&
+                unsized(join({soi, turned, upright, frame(0xC0)})),
+            "a JPEG of several Exif segments");
+    // The TIFF data starts 10 bytes into the segment: order(2) 42(2) offset(4) count(2).
+    Bytes other_order = upright, other_magic = upright, far_directory = upright;
+    Bytes early_directory = upright, many_entries = upright, short_directory = upright;
+    other_order[10] = 'M';
+    other_magic[12] = 43;
+    far_directory[14] = 0x7F;
+    early_directory[14] = 4;
+    many_entries[18] = 2;
+    // The length without the next directory's offset, which is then cut off.
+    short_directory[3] = static_cast<std::uint8_t>(short_directory[3] - 4);
+    short_directory.resize(short_directory.size() - 4);
+    for (const Bytes& segment : {other_order, other_magic, far_directory, early_directory,
+                                 many_entries, short_directory})
+        require(unsized(exif_jpeg(segment)), "a JPEG whose Exif is malformed or cut short");
     require(unsized(join({soi, frame(0xC3)})) && unsized(join({soi, frame(0xC9)})),
             "a JPEG frame other than SOF0, SOF1 and SOF2");
     require(unsized(join({soi, scan, frame(0xC0)})), "a JPEG scan before its frame");

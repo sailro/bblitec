@@ -2,10 +2,13 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/workers.hpp>
 #include <bblite/js_search_params.hpp>
+#include <bblite/pal_native_job.hpp>
 #include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_rml_internal.hpp"
 #include <bblite/detail/pal_canvas_pixels_impl.inl>
 #include <bblite/detail/pal_image_sampling_impl.inl>
+
+#include <future>
 
 namespace bbl {
 
@@ -36,25 +39,128 @@ std::string packaged_image_path(std::string path) {
     return path;
 }
 
-/** Reads encoded image bytes from a data: URL, registered packaged response, or packaged asset path. */
-std::vector<std::uint8_t> read_image_source_bytes(const std::string& source) {
+/** Where an image source's encoded bytes are: a data: URL's own, else the file holding them. */
+struct ImageSourceBytes {
+    std::vector<std::uint8_t> inline_bytes;
+    std::string path;
+    /** The bytes, read from the file when one holds them; on any thread. */
+    std::vector<std::uint8_t> read() {
+        return path.empty() ? std::move(inline_bytes) : pal::read_binary_file(path);
+    }
+};
+
+/**
+ * Locates the encoded image bytes of a data: URL, registered packaged response, or packaged
+ * asset path, on the realm's thread: the packaged responses are the realm's.
+ */
+ImageSourceBytes locate_image_source(const std::string& source) {
     if (source.starts_with("data:")) {
         const auto comma = source.find(',');
         if (comma == std::string::npos)
             throw std::runtime_error("Invalid data: image URL.");
         const std::string_view header(source.data(), comma);
         if (header.find(";base64") != std::string_view::npos)
-            return js::base64_to_bytes(std::string_view(source).substr(comma + 1));
+            return {js::base64_to_bytes(std::string_view(source).substr(comma + 1)), {}};
         throw std::runtime_error("Non-base64 data: image URL is unsupported.");
     }
     if (auto packaged = pal::packaged_response(source); packaged && !packaged->path.empty())
-        return pal::read_binary_file(packaged->path);
+        return {{}, std::move(packaged->path)};
     const std::string stripped = packaged_url_path(source);
     if (stripped != source) {
         if (auto packaged = pal::packaged_response(stripped); packaged && !packaged->path.empty())
-            return pal::read_binary_file(packaged->path);
+            return {{}, std::move(packaged->path)};
     }
-    return pal::read_binary_file(asset_path(packaged_image_path(source)));
+    return {{}, asset_path(packaged_image_path(source))};
+}
+
+std::vector<std::uint8_t> read_image_source_bytes(const std::string& source) {
+    return locate_image_source(source).read();
+}
+
+/**
+ * An image request whose bytes a native worker reads and decodes. The worker publishes the
+ * decoded size, or the decode's failure; the realm completes the request with it when the job
+ * completes, or when a read of the image's state finds it pending (`settled_image_request`).
+ */
+struct PendingImageDecode {
+    std::shared_ptr<UiImageRequest> request;
+    std::shared_future<std::pair<int, int>> size;
+    /** `decode()` promises that settle as the request completes. */
+    std::vector<js::Promise<js::PromiseVoid>> decodes;
+};
+
+/** The realm's pending image decodes; the completion of its job owns each. */
+std::vector<std::weak_ptr<PendingImageDecode>>& pending_image_decodes() {
+    thread_local std::vector<std::weak_ptr<PendingImageDecode>> pending;
+    return pending;
+}
+
+std::shared_ptr<PendingImageDecode> pending_image_decode(const UiImageRequest& request) {
+    for (const auto& entry : pending_image_decodes())
+        if (auto pending = entry.lock(); pending && pending->request.get() == &request)
+            return pending;
+    return nullptr;
+}
+
+/** Completes a request with its worker's decode, waiting for one that still runs. */
+void settle_image_decode(Engine& engine, PendingImageDecode& pending) {
+    UiImageRequest& request = *pending.request;
+    if (request.complete || request.invalidated)
+        return;
+    try {
+        const auto [width, height] = pending.size.get();
+        remember_image_dimensions(engine, request.source, width, height);
+        request.width = width;
+        request.height = height;
+        request.decoded = true;
+    } catch (const std::exception&) {
+        // A broken image completes with zero natural dimensions.
+        request.width = 0;
+        request.height = 0;
+    }
+    request.complete = true;
+}
+#endif
+
+/** `decode()`'s outcome for a request that completed, or that its image's src aborted. */
+void settle_image_decode_promise(const UiImageRequest& request,
+                                 const js::Promise<js::PromiseVoid>& result) {
+    if (request.invalidated || !request.decoded)
+        result.reject(std::make_exception_ptr(
+            std::runtime_error("EncodingError: image data could not be decoded")));
+    else
+        result.resolve(js::PromiseVoid{});
+}
+
+#if BBLITE_HAS_IMAGE_DECODER
+/**
+ * Reads and decodes a request's image on a native worker. Jobs complete in start order, so
+ * images whose src was written in an order fire `load` or `error` in it.
+ */
+void start_image_decode(Engine& engine, UiElementHandle element,
+                        std::shared_ptr<UiImageRequest> request, bool notifies,
+                        ImageSourceBytes located) {
+    std::packaged_task<std::pair<int, int>()> decode([located = std::move(located)]() mutable {
+        const auto image = pal::decode_image(located.read());
+        return std::pair<int, int>{image.width, image.height};
+    });
+    auto pending = std::make_shared<PendingImageDecode>();
+    pending->request = std::move(request);
+    pending->size = decode.get_future().share();
+    auto& all = pending_image_decodes();
+    std::erase_if(all, [](const auto& entry) { return entry.expired(); });
+    all.push_back(pending);
+    pal::start_native_job([decode = std::move(decode)]() mutable { decode(); },
+                          [&engine, element, pending, notifies](pal::NativeWork<void>& job) {
+                              job.get();
+                              settle_image_decode(engine, *pending);
+                              for (const auto& result : std::exchange(pending->decodes, {}))
+                                  settle_image_decode_promise(*pending->request, result);
+                              // The element may be gone since the decode started.
+                              if (notifies && element.value < engine.ui_elements.size() &&
+                                  ui_element(engine, element).image_request == pending->request)
+                                  queue_image_event(engine, element, pending->request);
+                          });
 }
 #endif
 } // namespace
@@ -93,12 +199,23 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
                     mark_ui_changed(engine);
                 } else
 #endif
-                {
-                    const auto [width, height] = ui_image_dimensions(
-                        engine, request->source,
-                        [&] { return read_image_source_bytes(request->source); });
-                    request->width = width;
-                    request->height = height;
+                if (const auto size = cached_image_dimensions(engine, request->source)) {
+                    request->width = size->first;
+                    request->height = size->second;
+                } else {
+                    auto located = locate_image_source(request->source);
+                    // A realm on a native worker decodes itself: native work never waits on
+                    // other native work.
+                    if (!pal::detail::on_native_worker) {
+                        start_image_decode(engine, element, request, notifies,
+                                           std::move(located));
+                        return;
+                    }
+                    const auto image = pal::decode_image(located.read());
+                    remember_image_dimensions(engine, request->source, image.width,
+                                              image.height);
+                    request->width = image.width;
+                    request->height = image.height;
                 }
                 request->decoded = true;
 #endif
@@ -116,15 +233,31 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
     return request;
 }
 
+namespace {
+/**
+ * The img element's request for a read of the image's state: a decode a native worker still
+ * runs completes it first, so the read sees a started request as complete.
+ */
+std::shared_ptr<UiImageRequest> settled_image_request(Engine& engine, UiElementHandle element) {
+    auto request = image_request(engine, element);
+#if BBLITE_HAS_IMAGE_DECODER
+    if (!request->complete)
+        if (const auto pending = pending_image_decode(*request))
+            settle_image_decode(engine, *pending);
+#endif
+    return request;
+}
+} // namespace
+
 bool ui_image_complete(Engine& engine, UiElementHandle element) {
-    return image_request(engine, element)->complete;
+    return settled_image_request(engine, element)->complete;
 }
 double ui_image_natural_width(Engine& engine, UiElementHandle element) {
-    const auto request = image_request(engine, element);
+    const auto request = settled_image_request(engine, element);
     return request->width;
 }
 double ui_image_natural_height(Engine& engine, UiElementHandle element) {
-    const auto request = image_request(engine, element);
+    const auto request = settled_image_request(engine, element);
     return request->height;
 }
 namespace {
@@ -135,7 +268,7 @@ double image_extent(Engine& engine, UiElementHandle element, const char* axis) {
             "The rendered size of a connected img element is not represented.");
     if (const auto value = html_non_negative_attribute(ui_element(engine, element), axis))
         return *value;
-    const auto request = image_request(engine, element);
+    const auto request = settled_image_request(engine, element);
     return std::string_view(axis) == "width" ? request->width : request->height;
 }
 } // namespace
@@ -149,11 +282,15 @@ js::Promise<js::PromiseVoid> ui_decode_image(Engine& engine, UiElementHandle ele
     const auto request = image_request(engine, element);
     js::Promise<js::PromiseVoid> result;
     pal::EventLoop::current().queue_microtask([request, result] {
-        if (request->invalidated || !request->decoded)
-            result.reject(std::make_exception_ptr(
-                std::runtime_error("EncodingError: image data could not be decoded")));
-        else
-            result.resolve(js::PromiseVoid{});
+#if BBLITE_HAS_IMAGE_DECODER
+        // The promise of an image a native worker still decodes settles as its request does.
+        if (!request->complete && !request->invalidated)
+            if (const auto pending = pending_image_decode(*request)) {
+                pending->decodes.push_back(result);
+                return;
+            }
+#endif
+        settle_image_decode_promise(*request, result);
     });
     return result;
 }
@@ -616,7 +753,7 @@ std::optional<pal::CanvasImageSource> canvas_image_source(Engine& engine, UiElem
     if (record.tag != "img")
         throw std::runtime_error("Canvas2D drawImage requires an image or canvas source.");
 #if BBLITE_WORKERS
-    const auto request = image_request(engine, source);
+    const auto request = settled_image_request(engine, source);
     if (!request->complete)
         return std::nullopt;
     if (!request->decoded)

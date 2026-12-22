@@ -1469,6 +1469,41 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 ++cpu.phases.relink_appends;
         }
     };
+    const auto project_sheet = [&](std::string raw) {
+        const UiCpuProfile::Timer timer(cpu, cpu.phases.sheet_project);
+        return project_css(std::move(raw));
+    };
+    // RmlUi's parse of a sheet's projected text.
+    const auto instance_sheet = [&](const std::string& projected, bool keyframes) {
+        const UiCpuProfile::Timer timer(cpu, cpu.phases.sheet_instance);
+        auto sheet = Rml::Factory::InstanceStyleSheetString(projected);
+        if (!sheet)
+            throw std::runtime_error(
+                keyframes ? "RmlUi could not create the retained UI keyframe stylesheet."
+                          : "RmlUi could not create the retained UI stylesheet.");
+        return sheet;
+    };
+    // A container of its own of `sheets`, in order. RmlUi compiles the container a document
+    // holds, and extends only one the document alone holds. The document therefore takes a
+    // container of its own of `cached_document_sheets` at each relink: a container it held
+    // before would come back compiled, which RmlUi takes for an unchanged sheet, and the
+    // elements would keep the definitions of the container held in between.
+    using Sheets = std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>>;
+    const auto combine_sheets = [](const Sheets& sheets) {
+        const Rml::StyleSheetContainer no_sheets;
+        auto container = sheets.front()->CombineStyleSheetContainer(no_sheets);
+        for (std::size_t index = 1; index < sheets.size(); ++index)
+            container->MergeStyleSheetContainer(*sheets[index]);
+        return container;
+    };
+    // Variants following the cached ones: a sheet of their own, for the tail of the document's.
+    const auto add_kf_variants = [&](std::string raw) {
+        cached_param_kf_raw += raw;
+        const std::string projected = project_sheet(std::move(raw));
+        cached_param_kf_css += projected;
+        cached_param_kf_added.push_back(instance_sheet(projected, true));
+        return cached_param_kf_added.back();
+    };
 
     const auto substitute_kf_vars =
         [](const std::string& body, const std::unordered_map<std::string, std::string>& values) {
@@ -1542,14 +1577,16 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     };
 
     // Fast path: only a new parameterized @keyframes custom-property tuple appeared while the
-    // base author/UA stylesheet and viewport metrics are unchanged. Retain existing variants
-    // (capped at 512) and combine only the small @keyframes delta onto the cached base sheet.
+    // author/UA sheets and viewport metrics are unchanged. Retain existing variants (capped at
+    // 512) and append only the small @keyframes delta to the document's sheets. An animation
+    // declared after the place of the variants would lose to a delta at the tail, where it wins
+    // over the variants: the full path then replaces them in their place.
     std::size_t existing_kf_variants = 0;
     for (const auto& spec : parameterized_keyframes)
         existing_kf_variants += spec.variants.size();
     if (!viewport_changed && style_rev_matches && parameterized_keyframes_dirty &&
-        cached_base_style_sheet && document->GetStyleSheetContainer() &&
-        existing_kf_variants < 512) {
+        param_kf_tail_plain && !cached_document_sheets.empty() &&
+        document->GetStyleSheetContainer() && existing_kf_variants < 512) {
         parameterized_keyframes_dirty = false;
         std::string delta_css;
         std::unordered_map<std::string, std::string> elem_values;
@@ -1576,22 +1613,10 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         }
         if (delta_css.empty())
             return;
-        Rml::SharedPtr<Rml::StyleSheetContainer> delta_sheet;
-        {
-            const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
-            const std::string delta_projected = project_css(std::move(delta_css));
-            cached_param_kf_css += delta_projected;
-            delta_sheet = Rml::Factory::InstanceStyleSheetString(delta_projected);
-        }
-        if (!delta_sheet)
-            throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
-        cached_param_kf_sheet =
-            cached_param_kf_sheet
-                ? cached_param_kf_sheet->CombineStyleSheetContainer(*delta_sheet)
-                : std::move(delta_sheet);
-        // The document alone holds a container of the base and the variants before these, the
-        // first ones included, and this one repeats its sheets: RmlUi extends it in place.
-        relink(cached_base_style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet), true);
+        // The document alone holds a container of the sheets before this one, and the new
+        // container repeats them: RmlUi extends it in place.
+        cached_document_sheets.push_back(add_kf_variants(std::move(delta_css)));
+        relink(combine_sheets(cached_document_sheets), true);
         return;
     }
 
@@ -1604,6 +1629,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             chunk.second.stale = true;
         cached_style_elements.clear();
         cached_ua_raw.clear();
+        param_kf_stale = true;
     }
     parameterized_keyframes_dirty = false;
     // Browser user-agent defaults belong below author rules, in the
@@ -1620,13 +1646,10 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (overlay)
         user_agent_raw += ui_overlay_pointer_css;
     if (!cached_ua_sheet || cached_ua_raw != user_agent_raw) {
-        const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
-        std::string projected = project_css(user_agent_raw);
+        std::string projected = project_sheet(user_agent_raw);
         if (!cached_ua_sheet || projected != cached_ua_projected) {
             cached_ua_projected = std::move(projected);
-            cached_ua_sheet = Rml::Factory::InstanceStyleSheetString(cached_ua_projected);
-            if (!cached_ua_sheet)
-                throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
+            cached_ua_sheet = instance_sheet(cached_ua_projected, false);
             cached_ua_sheet->SetUserAgentOrigin();
         }
         cached_ua_raw = user_agent_raw;
@@ -2590,32 +2613,34 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             pos += 17;
         }
     };
-    // The sheets of the base container in cascade order: the user-agent sheet, then the chunks.
-    // A sheet is the parse of one projected text, so equal lists are the same style sheet.
-    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> next_base_sheets;
-    next_base_sheets.reserve(style_raw_chunks.size() + 1);
-    next_base_sheets.push_back(cached_ua_sheet);
+    // The chunk sheets in cascade order, after the user-agent sheet. A sheet is the parse of one
+    // projected text, so equal lists are the same style sheet.
+    Sheets chunk_sheets;
+    chunk_sheets.reserve(style_raw_chunks.size() + 2);
+    chunk_sheets.push_back(cached_ua_sheet);
+    // The place of the keyframe variants: after the last chunk that defines a parameterized
+    // keyframes or declares an animation naming one, the rules a variant specializes. A chunk
+    // after it that declares an animation wins over the variants, so none may follow it.
+    std::size_t kf_position = chunk_sheets.size();
+    bool kf_tail_plain = true;
     bool next_has_text_gradient = false;
     bool next_has_interaction_text_gradient = false;
     std::unordered_map<std::string, CachedStyleChunk> next_cached_style_chunks;
     next_cached_style_chunks.reserve(style_raw_chunks.size());
     for (std::string& raw_chunk : style_raw_chunks) {
         const auto [next_it, inserted] = next_cached_style_chunks.try_emplace(std::move(raw_chunk));
+        const std::string& raw = next_it->first;
         CachedStyleChunk& entry = next_it->second;
         if (inserted) {
-            if (auto old_it = cached_style_chunks.find(next_it->first);
-                old_it != cached_style_chunks.end())
+            if (auto old_it = cached_style_chunks.find(raw); old_it != cached_style_chunks.end())
                 entry = std::move(old_it->second);
             if (!entry.sheet || entry.stale) {
-                const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
-                std::string projected = project_css(next_it->first);
+                std::string projected = project_sheet(raw);
                 if (!entry.sheet || projected != entry.projected) {
                     entry.projected = std::move(projected);
-                    entry.sheet = Rml::Factory::InstanceStyleSheetString(entry.projected);
-                    if (!entry.sheet)
-                        throw std::runtime_error(
-                            "RmlUi could not create the retained UI stylesheet.");
+                    entry.sheet = instance_sheet(entry.projected, false);
                     scan_text_gradient(entry);
+                    entry.declares_animation = ascii_icontains(raw, "animation");
                 }
                 entry.stale = false;
             }
@@ -2623,56 +2648,98 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         next_has_text_gradient = next_has_text_gradient || entry.text_gradient;
         next_has_interaction_text_gradient =
             next_has_interaction_text_gradient || entry.interaction_text_gradient;
-        next_base_sheets.push_back(entry.sheet);
+        chunk_sheets.push_back(entry.sheet);
+        const bool names_param_kf =
+            !parameterized_keyframes.empty() &&
+            (entry.declares_animation || raw.find("@keyframes") != std::string::npos) &&
+            std::any_of(parameterized_keyframes.begin(), parameterized_keyframes.end(),
+                        [&](const ParameterizedKeyframeSpec& spec) {
+                            return raw.find(spec.name) != std::string::npos;
+                        });
+        if (names_param_kf) {
+            kf_position = chunk_sheets.size();
+            kf_tail_plain = true;
+        } else if (entry.declares_animation) {
+            kf_tail_plain = false;
+        }
     }
     cached_style_chunks = std::move(next_cached_style_chunks);
-    std::string next_param_kf_css;
-    if (!param_kf_raw.empty()) {
-        const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
-        next_param_kf_css = project_css(std::move(param_kf_raw));
+    param_kf_tail_plain = kf_tail_plain;
+    const auto with_variants = [&](const Rml::SharedPtr<Rml::StyleSheetContainer>& variants) {
+        Sheets sheets = chunk_sheets;
+        if (variants)
+            sheets.insert(sheets.begin() + static_cast<std::ptrdiff_t>(kf_position), variants);
+        return sheets;
+    };
+    // Unchanged variants keep their sheets without another projection or parse, and ones that
+    // only follow the cached ones add a sheet at the tail where that cascades as in their
+    // place; the others replace them all.
+    bool retains = !param_kf_stale && param_kf_raw == cached_param_kf_raw;
+    std::string added_raw;
+    if (!retains && !param_kf_stale && kf_tail_plain && !cached_param_kf_raw.empty() &&
+        param_kf_raw.starts_with(cached_param_kf_raw)) {
+        added_raw = param_kf_raw.substr(cached_param_kf_raw.size());
+        retains = true;
     }
-    const bool base_unchanged =
-        cached_base_style_sheet != nullptr && next_base_sheets == cached_base_sheets;
-    if (base_unchanged && next_param_kf_css == cached_param_kf_css &&
-        document->GetStyleSheetContainer()) {
+    param_kf_stale = false;
+    Sheets next_sheets;
+    if (!retains) {
+        std::string projected = project_sheet(param_kf_raw);
+        // Changed metrics may leave the projection as it was.
+        if (projected != cached_param_kf_css) {
+            cached_param_kf_css = std::move(projected);
+            cached_param_kf_sheet = cached_param_kf_css.empty()
+                                        ? Rml::SharedPtr<Rml::StyleSheetContainer>{}
+                                        : instance_sheet(cached_param_kf_css, true);
+            cached_param_kf_added.clear();
+        }
+    }
+    next_sheets = with_variants(cached_param_kf_sheet);
+    if (!cached_param_kf_added.empty()) {
+        // The sheets added since stay where the document's container holds them when the
+        // sheets are otherwise the document's with chunks appended; else they join the
+        // variants in their place.
+        Sheets held = cached_document_sheets;
+        std::erase_if(held, [&](const auto& sheet) {
+            return std::find(cached_param_kf_added.begin(), cached_param_kf_added.end(), sheet) !=
+                   cached_param_kf_added.end();
+        });
+        if (held.size() <= next_sheets.size() &&
+            std::equal(held.begin(), held.end(), next_sheets.begin())) {
+            Sheets extended = cached_document_sheets;
+            extended.insert(extended.end(),
+                            next_sheets.begin() + static_cast<std::ptrdiff_t>(held.size()),
+                            next_sheets.end());
+            next_sheets = std::move(extended);
+        } else {
+            Sheets variants = std::move(cached_param_kf_added);
+            cached_param_kf_added.clear();
+            if (cached_param_kf_sheet)
+                variants.insert(variants.begin(), cached_param_kf_sheet);
+            cached_param_kf_sheet = combine_sheets(variants);
+            next_sheets = with_variants(cached_param_kf_sheet);
+        }
+    }
+    if (!added_raw.empty())
+        next_sheets.push_back(add_kf_variants(std::move(added_raw)));
+    cached_param_kf_raw = std::move(param_kf_raw);
+    if (next_sheets == cached_document_sheets && document->GetStyleSheetContainer()) {
         projected_style_revision = engine.ui_style_revision;
         return;
     }
-    // The document holds the last base alone when no keyframe variants follow it. A container
-    // that repeats its sheets, the user-agent sheet and a chunk at least, and appends chunks or
-    // the first variants to them is the one RmlUi extends in place. Past the return above, a
-    // base of the same sheets appends variants.
-    const bool appends =
-        document->GetStyleSheetContainer() && cached_param_kf_css.empty() &&
-        cached_base_sheets.size() >= 2 && cached_base_sheets.size() <= next_base_sheets.size() &&
-        std::equal(cached_base_sheets.begin(), cached_base_sheets.end(), next_base_sheets.begin());
-    cached_param_kf_css = std::move(next_param_kf_css);
+    // The document alone holds a container of the last sheets. A container that repeats them,
+    // the user-agent sheet and a chunk at least, and appends sheets to them is the one RmlUi
+    // extends in place.
+    const bool appends = document->GetStyleSheetContainer() &&
+                         cached_document_sheets.size() >= 2 &&
+                         cached_document_sheets.size() <= next_sheets.size() &&
+                         std::equal(cached_document_sheets.begin(), cached_document_sheets.end(),
+                                    next_sheets.begin());
     sheet_has_text_gradient = next_has_text_gradient;
     sheet_has_interaction_text_gradient = next_has_interaction_text_gradient;
     invalidate_gradient_text();
-    const Rml::StyleSheetContainer no_sheets;
-    if (!base_unchanged) {
-        cached_base_style_sheet = cached_ua_sheet->CombineStyleSheetContainer(no_sheets);
-        for (std::size_t index = 1; index < next_base_sheets.size(); ++index)
-            cached_base_style_sheet->MergeStyleSheetContainer(*next_base_sheets[index]);
-        cached_base_sheets = std::move(next_base_sheets);
-    }
-    if (!cached_param_kf_css.empty()) {
-        const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
-        cached_param_kf_sheet = Rml::Factory::InstanceStyleSheetString(cached_param_kf_css);
-        if (!cached_param_kf_sheet)
-            throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
-    } else {
-        cached_param_kf_sheet.reset();
-    }
-    // RmlUi compiles the container a document holds, and extends only one the document alone
-    // holds. The document therefore always takes a container of its own, here and above, and
-    // the cached base stays uncompiled: a base the document held before would come back
-    // compiled, which RmlUi takes for an unchanged sheet, and the elements would keep the
-    // definitions of the container held in between.
-    relink(cached_base_style_sheet->CombineStyleSheetContainer(
-               cached_param_kf_sheet ? *cached_param_kf_sheet : no_sheets),
-           appends);
+    cached_document_sheets = std::move(next_sheets);
+    relink(combine_sheets(cached_document_sheets), appends);
     if (!svg_elements.empty())
         svg_style_sheet_dirty = true;
     projected_style_revision = engine.ui_style_revision;

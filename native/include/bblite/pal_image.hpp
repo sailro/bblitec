@@ -85,10 +85,56 @@ png_header_size(std::span<const std::uint8_t> bytes) {
 }
 
 /**
+ * Whether a decode applying the orientation of an Exif segment's TIFF data
+ * keeps the sides of the frame header: its first directory holds no
+ * Orientation (0x0112), or one of 1 to 4 (the mirrors and the half turn).
+ * False for 5 to 8, which transpose the sides, for another value, and for
+ * data that is truncated, malformed or holds the entry twice or as anything
+ * but one SHORT.
+ */
+[[nodiscard]] inline bool exif_keeps_image_sides(std::span<const std::uint8_t> tiff) {
+    // byte order(2) 42(2) first directory's offset(4)
+    constexpr std::size_t header_bytes = 8;
+    if (tiff.size() < header_bytes)
+        return false;
+    const bool little_endian = tiff[0] == 0x49 && tiff[1] == 0x49; // "II"
+    if (!little_endian && !(tiff[0] == 0x4D && tiff[1] == 0x4D)) // "MM"
+        return false;
+    const auto read = [&](std::size_t at, std::size_t count) {
+        return little_endian ? read_little_endian(tiff, at, count)
+                             : read_big_endian(tiff, at, count);
+    };
+    if (read(2, 2) != 42)
+        return false;
+    // entry count(2), entries of tag(2) type(2) count(4) value(4), next directory's offset(4)
+    constexpr std::size_t entry_bytes = 12;
+    constexpr std::size_t frame_bytes = 6;
+    const std::size_t directory = read(4, 4);
+    if (directory < header_bytes || directory > tiff.size() ||
+        tiff.size() - directory < frame_bytes)
+        return false;
+    const std::size_t entries = read(directory, 2);
+    if (entries > (tiff.size() - directory - frame_bytes) / entry_bytes)
+        return false;
+    std::optional<std::uint32_t> orientation;
+    for (std::size_t index = 0; index < entries; ++index) {
+        const std::size_t entry = directory + 2 + index * entry_bytes;
+        if (read(entry, 2) != 0x0112)
+            continue;
+        // One SHORT (type 3), which the value field holds in its first two bytes.
+        if (orientation || read(entry + 2, 2) != 3 || read(entry + 4, 4) != 1)
+            return false;
+        orientation = read(entry + 8, 2);
+    }
+    return !orientation || (*orientation >= 1 && *orientation <= 4);
+}
+
+/**
  * A JPEG's size: its baseline, extended or progressive frame header (SOF0,
- * SOF1, SOF2), reached over the segments before it. Nothing for a file
- * carrying Exif, whose orientation a decoder may apply to the size, nor for
- * another frame type or a marker no frame header follows.
+ * SOF1, SOF2), reached over the segments before it. Nothing for a file whose
+ * Exif may give its decode other sides (`exif_keeps_image_sides`, for each
+ * Exif segment), nor for another frame type or a marker no frame header
+ * follows.
  */
 [[nodiscard]] inline std::optional<std::pair<int, int>>
 jpeg_header_size(std::span<const std::uint8_t> bytes) {
@@ -118,9 +164,12 @@ jpeg_header_size(std::span<const std::uint8_t> bytes) {
         // frame header; a scan, a restart, a hierarchy or a reserved code does not.
         const bool segment =
             marker == 0xC4 || marker == 0xCC || (marker >= 0xDB && marker != 0xDE);
-        // An APP1 segment led by "Exif" and two zero bytes.
-        const bool exif = marker == 0xE1 && length >= 8 && has_tag(bytes, at + 2, "Exif\0", 6);
-        if (!segment || exif)
+        if (!segment)
+            return std::nullopt;
+        // An APP1 segment led by "Exif" and two zero bytes, then its TIFF data.
+        constexpr std::size_t exif_head = 8;
+        if (marker == 0xE1 && length >= exif_head && has_tag(bytes, at + 2, "Exif\0", 6) &&
+            !exif_keeps_image_sides(bytes.subspan(at + exif_head, length - exif_head)))
             return std::nullopt;
         at += length;
     }

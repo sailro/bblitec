@@ -433,20 +433,24 @@ ui_image_bitmap(Engine& engine, const std::string& source, Read read) {
     return bitmap;
 }
 
-/** Per-engine decoded image dimensions, reusing live bitmaps and bounded cached dimensions. */
-template <class Read>
-std::pair<int, int> ui_image_dimensions(Engine& engine, const std::string& source, Read read) {
-    auto& images = engine.ui_image_cache;
+/** A source's decoded size the engine holds: a live bitmap's, else a bounded cached one. */
+inline std::optional<std::pair<int, int>> cached_image_dimensions(const Engine& engine,
+                                                                  const std::string& source) {
+    const auto& images = engine.ui_image_cache;
     if (const auto found = images.find(source); found != images.end()) {
-        if (auto bitmap = found->second.bitmap.lock())
-            return {bitmap->width, bitmap->height};
+        if (const auto bitmap = found->second.bitmap.lock())
+            return std::pair<int, int>{bitmap->width, bitmap->height};
         if (found->second.has_dimensions)
-            return {found->second.width, found->second.height};
+            return std::pair<int, int>{found->second.width, found->second.height};
     }
-    const auto image = pal::decode_image(read());
+    return std::nullopt;
+}
+
+/** Keeps a source's decoded size, within the cache's bounds. */
+inline void remember_image_dimensions(Engine& engine, const std::string& source, int width,
+                                      int height) {
     if (can_cache_image_dimensions(engine, source))
-        cache_image_dimensions(engine, source, images[source], image.width, image.height);
-    return {image.width, image.height};
+        cache_image_dimensions(engine, source, engine.ui_image_cache[source], width, height);
 }
 #endif
 std::string normalize_html_entities_for_rml(std::string_view markup);
@@ -1195,22 +1199,24 @@ struct UiCpuProfile {
         std::uint32_t svg_hits = 0, svg_misses = 0;
         double svg_raster_ms = 0;
         double compile_ms = 0, release_geometry_ms = 0, texture_ms = 0, release_texture_ms = 0;
+        /** Raster decodes a texture load waited for, where a header declares no size. */
+        double decode_ms = 0;
         double mask_ms = 0, snapshot_ms = 0, gradient_ms = 0, draw_ms = 0;
     } sample;
     /**
      * The parts of a display update's projection, context and layout time, which the update
      * prints as `[cpu][rml-proj]`. `font_load` and `container_queries` are spent inside the
      * others: a face loads in a style or layout update, and a container-query reprojection
-     * runs the tree and the context again. `sheet_prep` and `sheet_parse` are the parts of
-     * `sheet` that prepare the rules of changed style elements and that project and parse
-     * changed sheet text. `relink_appends` counts the `relinks` whose container appends to the
-     * document's, which RmlUi extends in place. `update_font_load` is the part of `font_load`
-     * spent inside `update`.
+     * runs the tree and the context again. `sheet_prep`, `sheet_project` and `sheet_instance`
+     * are the parts of `sheet` that prepare the rules of changed style elements, project changed
+     * sheet text and have RmlUi parse it. `relink_appends` counts the `relinks` whose container
+     * appends to the document's, which RmlUi extends in place. `update_font_load` is the part
+     * of `font_load` spent inside `update`.
      */
     struct Phases {
         double sheet = 0, relink = 0, tree = 0, font_load = 0;
         double styles = 0, update = 0, layout_only = 0, container_queries = 0;
-        double sheet_prep = 0, sheet_parse = 0, update_font_load = 0;
+        double sheet_prep = 0, sheet_project = 0, sheet_instance = 0, update_font_load = 0;
         std::uint32_t root_font_passes = 0, relinks = 0, relink_appends = 0;
     } phases;
 
@@ -2596,11 +2602,28 @@ struct UiRmlRuntime {
 #elif defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
     std::unique_ptr<ColorUiFontEngine> platform_fonts;
 #endif
+    /**
+     * The parameterized keyframe variants: their raw text and its projection, stale once the
+     * metrics it was computed with changed; RmlUi's parse of the ones a full sheet sync placed,
+     * then the parses of the ones added since, in order.
+     */
+    std::string cached_param_kf_raw;
     std::string cached_param_kf_css;
-    Rml::SharedPtr<Rml::StyleSheetContainer> cached_base_style_sheet;
-    /** The sheets `cached_base_style_sheet` combines: the user-agent sheet, then the chunks. */
-    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> cached_base_sheets;
+    bool param_kf_stale = false;
     Rml::SharedPtr<Rml::StyleSheetContainer> cached_param_kf_sheet;
+    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> cached_param_kf_added;
+    /**
+     * No chunk after the place of `cached_param_kf_sheet` declares an animation: variants added
+     * at the tail of the sheets cascade as they would there.
+     */
+    bool param_kf_tail_plain = false;
+    /**
+     * The sheets the document's container combines, in cascade order: the user-agent sheet and
+     * the chunks, `cached_param_kf_sheet` after the last chunk naming a parameterized keyframes,
+     * and each of `cached_param_kf_added` where the tail was when it was added. The document
+     * takes a container of its own of them at each relink, so none of these is ever compiled.
+     */
+    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> cached_document_sheets;
     struct CachedStyleChunk {
         std::string projected;
         /** RmlUi's parse of `projected`. */
@@ -2610,6 +2633,8 @@ struct UiRmlRuntime {
         /** `projected` declares gradient text, and under an interaction selector. */
         bool text_gradient = false;
         bool interaction_text_gradient = false;
+        /** The chunk's text names an animation property. */
+        bool declares_animation = false;
     };
     std::unordered_map<std::string, CachedStyleChunk> cached_style_chunks;
     struct CachedStyleRulePrep {
