@@ -1455,13 +1455,18 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     // The sheet's own time is this call without the document's relink.
     auto& cpu = render_interface.cpu;
     const UiCpuProfile::Timer sheet_timer(cpu, cpu.phases.sheet);
-    const auto relink = [&](Rml::SharedPtr<Rml::StyleSheetContainer> container) {
+    // `appends`: the container repeats the sheets of the document's and appends to them, which
+    // RmlUi extends in place rather than compiling the whole sheet again.
+    const auto relink = [&](Rml::SharedPtr<Rml::StyleSheetContainer> container, bool appends) {
         const double started = cpu.now();
         document->SetStyleSheetContainer(std::move(container));
         if (cpu.enabled) {
             const double elapsed = cpu.now() - started;
             cpu.phases.relink += elapsed;
             cpu.phases.sheet -= elapsed;
+            ++cpu.phases.relinks;
+            if (appends)
+                ++cpu.phases.relink_appends;
         }
     };
 
@@ -1573,15 +1578,18 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             return;
         const std::string delta_projected = project_css(std::move(delta_css));
         cached_param_kf_css += delta_projected;
-        projected_style_sheet_source = cached_base_style_source + cached_param_kf_css;
         auto delta_sheet = Rml::Factory::InstanceStyleSheetString(delta_projected);
         if (!delta_sheet)
             throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
+        // The document shares a base without keyframe variants with the cache, which RmlUi
+        // does not extend.
+        const bool appends = cached_param_kf_sheet != nullptr;
         cached_param_kf_sheet =
             cached_param_kf_sheet
                 ? cached_param_kf_sheet->CombineStyleSheetContainer(*delta_sheet)
                 : std::move(delta_sheet);
-        relink(cached_base_style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet));
+        relink(cached_base_style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet),
+               appends);
         return;
     }
 
@@ -1610,6 +1618,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (overlay)
         user_agent_raw += ui_overlay_pointer_css;
     if (!cached_ua_sheet || cached_ua_raw != user_agent_raw) {
+        const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
         std::string projected = project_css(user_agent_raw);
         if (!cached_ua_sheet || projected != cached_ua_projected) {
             cached_ua_projected = std::move(projected);
@@ -1620,8 +1629,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         }
         cached_ua_raw = user_agent_raw;
     }
-    const std::string& user_agent = cached_ua_projected;
     std::vector<std::string> style_raw_chunks;
+    std::string keyframes_raw;
     std::string* current_chunk_source = nullptr;
     bool next_sheet_has_absolute_inline = false;
     bool next_sheet_has_scrollbar_style = false;
@@ -1861,6 +1870,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             cached_it->second.overlay == overlay) {
             prep = std::move(cached_it->second);
         } else {
+            const UiCpuProfile::Timer prep_timer(cpu, cpu.phases.sheet_prep);
             prep = build_style_element_prep(record);
         }
         for (const std::string& attr : prep.selector_attrs)
@@ -1930,6 +1940,12 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         }
         if (current_chunk_source && current_chunk_source->empty())
             style_raw_chunks.pop_back();
+        // An element's keyframes follow its rules: a style element appended to the document
+        // then appends its chunks to the sheet's, which RmlUi extends in place.
+        if (!record.style_keyframes.empty()) {
+            style_raw_chunks.push_back(record.style_keyframes);
+            keyframes_raw += record.style_keyframes;
+        }
         next_cached_style_elements.emplace(style_index, std::move(prep));
     });
     cached_style_elements = std::move(next_cached_style_elements);
@@ -2456,12 +2472,6 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         media_themes = std::move(themes);
         media_themes_changed = true;
     }
-    std::string keyframes_raw;
-    for_each_active_style_element([&keyframes_raw](std::uint32_t, const UiElementRecord& record) {
-        keyframes_raw += record.style_keyframes;
-    });
-    if (!keyframes_raw.empty())
-        style_raw_chunks.push_back(keyframes_raw);
 
     // RmlUi parses `@keyframes` at stylesheet load time and cannot resolve element-local
     // `var(--...)` inside keyframe rules. Specialize any `@keyframes` block referencing
@@ -2554,54 +2564,14 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         }
     }
     parameterized_keyframes = std::move(next_param_kf);
-    std::string source;
-    std::unordered_map<std::string, CachedStyleChunk> next_cached_style_chunks;
-    next_cached_style_chunks.reserve(style_raw_chunks.size());
-    std::vector<const CachedStyleChunk*> resolved_chunks;
-    resolved_chunks.reserve(style_raw_chunks.size());
-    for (const std::string& raw_chunk : style_raw_chunks) {
-        auto next_it = next_cached_style_chunks.find(raw_chunk);
-        if (next_it == next_cached_style_chunks.end()) {
-            CachedStyleChunk entry;
-            if (auto old_it = cached_style_chunks.find(raw_chunk);
-                old_it != cached_style_chunks.end())
-                entry = std::move(old_it->second);
-            if (!entry.sheet || entry.stale) {
-                std::string projected = project_css(raw_chunk);
-                if (!entry.sheet || projected != entry.projected) {
-                    entry.projected = std::move(projected);
-                    entry.sheet = Rml::Factory::InstanceStyleSheetString(entry.projected);
-                    if (!entry.sheet)
-                        throw std::runtime_error(
-                            "RmlUi could not create the retained UI stylesheet.");
-                }
-                entry.stale = false;
-            }
-            next_it = next_cached_style_chunks.emplace(raw_chunk, std::move(entry)).first;
-        }
-        resolved_chunks.push_back(&next_it->second);
-        source += next_it->second.projected;
-    }
-    cached_style_chunks = std::move(next_cached_style_chunks);
-    std::string next_param_kf_css =
-        param_kf_raw.empty() ? std::string{} : project_css(std::move(param_kf_raw));
-    const std::string next_base_source = user_agent + source;
-    const std::string full_source = next_base_source + next_param_kf_css;
-    if (full_source == projected_style_sheet_source && document->GetStyleSheetContainer()) {
-        cached_param_kf_css = std::move(next_param_kf_css);
-        projected_style_revision = engine.ui_style_revision;
-        return;
-    }
-    const bool base_unchanged =
-        cached_base_style_sheet != nullptr && next_base_source == cached_base_style_source;
-    cached_base_style_source = next_base_source;
-    cached_param_kf_css = std::move(next_param_kf_css);
-    projected_style_sheet_source = full_source;
-    sheet_has_text_gradient = source.find("bbl-text-gradient") != std::string::npos;
-    sheet_has_interaction_text_gradient = false;
-    if (sheet_has_text_gradient) {
+    // Whether a projected chunk declares gradient text, and under an interaction selector.
+    const auto scan_text_gradient = [](CachedStyleChunk& chunk) {
+        const std::string& source = chunk.projected;
+        chunk.text_gradient = false;
+        chunk.interaction_text_gradient = false;
         std::size_t pos = 0;
         while ((pos = source.find("bbl-text-gradient", pos)) != std::string::npos) {
+            chunk.text_gradient = true;
             const std::size_t open = source.rfind('{', pos);
             if (open != std::string::npos) {
                 const std::size_t prev = source.rfind('}', open);
@@ -2611,24 +2581,84 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                     selector.find(":active") != std::string_view::npos ||
                     selector.find(":focus") != std::string_view::npos ||
                     selector.find(":checked") != std::string_view::npos) {
-                    sheet_has_interaction_text_gradient = true;
+                    chunk.interaction_text_gradient = true;
                     break;
                 }
             }
             pos += 17;
         }
+    };
+    // The sheets of the base container in cascade order: the user-agent sheet, then the chunks.
+    // A sheet is the parse of one projected text, so equal lists are the same style sheet.
+    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> next_base_sheets;
+    next_base_sheets.reserve(style_raw_chunks.size() + 1);
+    next_base_sheets.push_back(cached_ua_sheet);
+    bool next_has_text_gradient = false;
+    bool next_has_interaction_text_gradient = false;
+    std::unordered_map<std::string, CachedStyleChunk> next_cached_style_chunks;
+    next_cached_style_chunks.reserve(style_raw_chunks.size());
+    for (std::string& raw_chunk : style_raw_chunks) {
+        const auto [next_it, inserted] = next_cached_style_chunks.try_emplace(std::move(raw_chunk));
+        CachedStyleChunk& entry = next_it->second;
+        if (inserted) {
+            if (auto old_it = cached_style_chunks.find(next_it->first);
+                old_it != cached_style_chunks.end())
+                entry = std::move(old_it->second);
+            if (!entry.sheet || entry.stale) {
+                const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
+                std::string projected = project_css(next_it->first);
+                if (!entry.sheet || projected != entry.projected) {
+                    entry.projected = std::move(projected);
+                    entry.sheet = Rml::Factory::InstanceStyleSheetString(entry.projected);
+                    if (!entry.sheet)
+                        throw std::runtime_error(
+                            "RmlUi could not create the retained UI stylesheet.");
+                    scan_text_gradient(entry);
+                }
+                entry.stale = false;
+            }
+        }
+        next_has_text_gradient = next_has_text_gradient || entry.text_gradient;
+        next_has_interaction_text_gradient =
+            next_has_interaction_text_gradient || entry.interaction_text_gradient;
+        next_base_sheets.push_back(entry.sheet);
     }
+    cached_style_chunks = std::move(next_cached_style_chunks);
+    std::string next_param_kf_css;
+    if (!param_kf_raw.empty()) {
+        const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
+        next_param_kf_css = project_css(std::move(param_kf_raw));
+    }
+    const bool base_unchanged =
+        cached_base_style_sheet != nullptr && next_base_sheets == cached_base_sheets;
+    if (base_unchanged && next_param_kf_css == cached_param_kf_css &&
+        document->GetStyleSheetContainer()) {
+        projected_style_revision = engine.ui_style_revision;
+        return;
+    }
+    // The document holds the last base alone when no keyframe variants follow it. A base that
+    // repeats its sheets, the user-agent sheet and a chunk at least, and appends to them is the
+    // container RmlUi extends in place.
+    const bool appends =
+        cached_param_kf_css.empty() && next_param_kf_css.empty() &&
+        cached_base_sheets.size() >= 2 && cached_base_sheets.size() < next_base_sheets.size() &&
+        std::equal(cached_base_sheets.begin(), cached_base_sheets.end(), next_base_sheets.begin());
+    cached_param_kf_css = std::move(next_param_kf_css);
+    sheet_has_text_gradient = next_has_text_gradient;
+    sheet_has_interaction_text_gradient = next_has_interaction_text_gradient;
     invalidate_gradient_text();
     Rml::SharedPtr<Rml::StyleSheetContainer> style_sheet;
     if (base_unchanged) {
         style_sheet = cached_base_style_sheet;
     } else {
         style_sheet = cached_ua_sheet->CombineStyleSheetContainer(Rml::StyleSheetContainer());
-        for (const CachedStyleChunk* chunk : resolved_chunks)
-            style_sheet->MergeStyleSheetContainer(*chunk->sheet);
+        for (std::size_t index = 1; index < next_base_sheets.size(); ++index)
+            style_sheet->MergeStyleSheetContainer(*next_base_sheets[index]);
         cached_base_style_sheet = style_sheet;
+        cached_base_sheets = std::move(next_base_sheets);
     }
     if (!cached_param_kf_css.empty()) {
+        const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
         cached_param_kf_sheet = Rml::Factory::InstanceStyleSheetString(cached_param_kf_css);
         if (!cached_param_kf_sheet)
             throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
@@ -2636,7 +2666,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     } else {
         cached_param_kf_sheet.reset();
     }
-    relink(std::move(style_sheet));
+    relink(std::move(style_sheet), appends);
     if (!svg_elements.empty())
         svg_style_sheet_dirty = true;
     projected_style_revision = engine.ui_style_revision;

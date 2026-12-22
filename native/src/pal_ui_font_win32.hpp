@@ -210,6 +210,42 @@ private:
     static Selection& selection(const Rml::FontFaceHandle& handle) {
         return *static_cast<Selection*>(handle.get());
     }
+    struct UnmapView {
+        void operator()(const Rml::byte* view) const noexcept { UnmapViewOfFile(view); }
+    };
+    struct FontFile {
+        std::unique_ptr<const Rml::byte, UnmapView> view;
+        std::size_t size = 0;
+    };
+    /**
+     * A font file as a read-only view, mapped once per path. FreeType reads the tables it needs
+     * from the view, where RmlUi's file interface copies the whole file for every face it
+     * loads. Empty when the file cannot be mapped.
+     */
+    Rml::Span<const Rml::byte> font_file(const std::wstring& path) {
+        if (const auto found = font_files.find(path); found != font_files.end())
+            return {found->second.view.get(), found->second.size};
+        const HANDLE file =
+            CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return {};
+        LARGE_INTEGER size{};
+        const HANDLE mapping = GetFileSizeEx(file, &size) && size.QuadPart > 0
+                                   ? CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr)
+                                   : nullptr;
+        CloseHandle(file);
+        if (!mapping)
+            return {};
+        FontFile mapped{std::unique_ptr<const Rml::byte, UnmapView>(static_cast<const Rml::byte*>(
+                            MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0))),
+                        static_cast<std::size_t>(size.QuadPart)};
+        CloseHandle(mapping);
+        if (!mapped.view)
+            return {};
+        const auto& kept = font_files.emplace(path, std::move(mapped)).first->second;
+        return {kept.view.get(), kept.size};
+    }
     struct ScriptAnalysis final : IDWriteTextAnalysisSource, IDWriteTextAnalysisSink {
         const std::wstring& text;
         const wchar_t* locale;
@@ -759,6 +795,8 @@ public:
         ReleaseFontResources();
         sources.clear();
         fallback.Shutdown();
+        // FreeType's faces read the views until the fallback engine releases them.
+        font_files.clear();
     }
     bool LoadFontFace(const Rml::String& path, int index, bool is_fallback,
                       Rml::Style::FontWeight weight) override {
@@ -772,9 +810,13 @@ public:
     bool LoadFontFace(const Rml::String& path, int index, const Rml::String& family,
                       Rml::Style::FontStyle style, Rml::Style::FontWeight weight,
                       bool is_fallback) override {
-        if (!fallback.LoadFontFace(path, index, family, style, weight, is_fallback))
-            return false;
         const auto wide = utf8_to_wide(path);
+        // A file that cannot be mapped loads through RmlUi's file interface, which reports it.
+        const auto bytes = wide ? font_file(*wide) : Rml::Span<const Rml::byte>{};
+        if (!(bytes.empty()
+                  ? fallback.LoadFontFace(path, index, family, style, weight, is_fallback)
+                  : fallback.LoadFontFace(bytes, index, family, style, weight, is_fallback)))
+            return false;
         if (!wide)
             throw std::runtime_error("DirectWrite font path is not UTF-8.");
         ComPtr<IDWriteFontFile> file;
@@ -1153,6 +1195,7 @@ private:
     ComPtr<IDWriteTextAnalyzer> analyzer;
     std::array<std::array<std::uint8_t, 256>, 8> coverage_tables{};
     std::vector<std::unique_ptr<SourceFace>> sources;
+    std::map<std::wstring, FontFile> font_files;
     Rml::FontFaceCache<std::vector<const void*>, Selection> faces;
 };
 } // namespace bbl::pal

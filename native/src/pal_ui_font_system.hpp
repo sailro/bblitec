@@ -257,6 +257,8 @@ public:
 
     /** Whether to time face resolution and loads for the CPU profile (`take_load_ms`). */
     void time_loads(bool enabled) { time_loads_ = enabled; }
+    /** The milliseconds of face resolution and loads since the last `take_load_ms`. */
+    double load_ms() const { return load_ms_; }
     /** The milliseconds of face resolution and loads since the last call. */
     double take_load_ms() { return std::exchange(load_ms_, 0.0); }
 

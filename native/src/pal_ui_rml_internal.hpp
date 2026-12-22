@@ -1201,12 +1201,17 @@ struct UiCpuProfile {
      * The parts of a display update's projection, context and layout time, which the update
      * prints as `[cpu][rml-proj]`. `font_load` and `container_queries` are spent inside the
      * others: a face loads in a style or layout update, and a container-query reprojection
-     * runs the tree and the context again.
+     * runs the tree and the context again. `sheet_prep` and `sheet_parse` are the parts of
+     * `sheet` that prepare the rules of changed style elements and that project and parse
+     * changed sheet text. `relink_appends` counts the `relinks` whose container appends to the
+     * document's, which RmlUi extends in place. `update_font_load` is the part of `font_load`
+     * spent inside `update`.
      */
     struct Phases {
         double sheet = 0, relink = 0, tree = 0, font_load = 0;
         double styles = 0, update = 0, layout_only = 0, container_queries = 0;
-        std::uint32_t root_font_passes = 0;
+        double sheet_prep = 0, sheet_parse = 0, update_font_load = 0;
+        std::uint32_t root_font_passes = 0, relinks = 0, relink_appends = 0;
     } phases;
 
     double now() const {
@@ -1804,8 +1809,11 @@ struct UiRmlRuntime {
     bool sync_root_font_math();
     /** RmlUi's context updates of the display, timed for `[cpu][rml-proj]`. */
     void update_context(bool update_hover = true, bool allow_continuous = true) {
-        const UiCpuProfile::Timer timer(render_interface.cpu, render_interface.cpu.phases.update);
+        auto& phases = render_interface.cpu.phases;
+        const UiCpuProfile::Timer timer(render_interface.cpu, phases.update);
+        const double loaded = system_fonts->load_ms();
         context->Update(update_hover, allow_continuous);
+        phases.update_font_load += system_fonts->load_ms() - loaded;
     }
     void update_context_styles(bool update_hover = true, bool allow_continuous = true) {
         const UiCpuProfile::Timer timer(render_interface.cpu, render_interface.cpu.phases.styles);
@@ -2588,10 +2596,10 @@ struct UiRmlRuntime {
 #elif defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
     std::unique_ptr<ColorUiFontEngine> platform_fonts;
 #endif
-    std::string projected_style_sheet_source;
-    std::string cached_base_style_source;
     std::string cached_param_kf_css;
     Rml::SharedPtr<Rml::StyleSheetContainer> cached_base_style_sheet;
+    /** The sheets `cached_base_style_sheet` combines: the user-agent sheet, then the chunks. */
+    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> cached_base_sheets;
     Rml::SharedPtr<Rml::StyleSheetContainer> cached_param_kf_sheet;
     struct CachedStyleChunk {
         std::string projected;
@@ -2599,6 +2607,9 @@ struct UiRmlRuntime {
         Rml::SharedPtr<Rml::StyleSheetContainer> sheet;
         /** The metrics `projected` was computed with changed. */
         bool stale = false;
+        /** `projected` declares gradient text, and under an interaction selector. */
+        bool text_gradient = false;
+        bool interaction_text_gradient = false;
     };
     std::unordered_map<std::string, CachedStyleChunk> cached_style_chunks;
     struct CachedStyleRulePrep {

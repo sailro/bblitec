@@ -151,6 +151,7 @@ static void shutdown_rml(UiRmlRuntime& runtime) {
     runtime.focus_within_chain.clear();
     runtime.cached_param_kf_sheet.reset();
     runtime.cached_base_style_sheet.reset();
+    runtime.cached_base_sheets.clear();
     runtime.cached_ua_sheet.reset();
     runtime.cached_style_chunks.clear();
     runtime.cached_style_elements.clear();
@@ -1338,10 +1339,13 @@ void UiRmlRuntime::print_cpu_phases(const char* phase, bool always) {
     std::fprintf(stderr,
                  "[cpu][rml-proj] frame=%llu phase=%s sheet_ms=%.3f relink_ms=%.3f tree_ms=%.3f "
                  "font_load_ms=%.3f root_font_passes=%u styles_ms=%.3f update_ms=%.3f "
-                 "layout_only_ms=%.3f cq_ms=%.3f\n",
+                 "layout_only_ms=%.3f cq_ms=%.3f sheet_prep_ms=%.3f sheet_parse_ms=%.3f "
+                 "relinks=%u relink_appends=%u update_font_load_ms=%.3f\n",
                  static_cast<unsigned long long>(cpu.frame), phase, phases.sheet, phases.relink,
                  phases.tree, phases.font_load, phases.root_font_passes, phases.styles,
-                 phases.update, phases.layout_only, phases.container_queries);
+                 phases.update, phases.layout_only, phases.container_queries, phases.sheet_prep,
+                 phases.sheet_parse, phases.relinks, phases.relink_appends,
+                 phases.update_font_load);
 }
 
 bool UiRmlRuntime::flush_deferred_control_scheme() {
