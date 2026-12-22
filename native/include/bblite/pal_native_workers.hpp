@@ -12,7 +12,6 @@
 #include <deque>
 #include <exception>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -58,31 +57,89 @@ private:
     virtual void execute() = 0;
 };
 
-template <typename Output, typename Work> class NativeWorkClosure final : public NativeWorkItem {
+/** The value native work returned, held until its owner takes it. */
+template <typename Output> class NativeWorkValue {
+public:
+    template <typename Work> void run(Work& work) { value_.emplace(work()); }
+    /** The value moved out; what is left of it is destroyed here, on the owner. */
+    Output take() {
+        Output taken = std::move(*value_);
+        value_.reset();
+        return taken;
+    }
+
+private:
+    std::optional<Output> value_;
+};
+
+template <> class NativeWorkValue<void> {
+public:
+    template <typename Work> void run(Work& work) { work(); }
+    void take() noexcept {}
+};
+
+/**
+ * A work item and its result: the worker that ran it publishes the result
+ * once, and its owner waits for it and takes it. Withdrawn work has none.
+ */
+template <typename Output> class NativeWorkState : public NativeWorkItem {
+public:
+    /** Whether the worker published the result. */
+    bool ready() const noexcept { return done_.load(std::memory_order_acquire); }
+    /** On the owner: wait until the worker published the result. */
+    void wait() {
+        if (ready())
+            return;
+        std::unique_lock lock(mutex_);
+        published_.wait(lock, [&] { return ready(); });
+    }
+    /** On the owner, once ready: the result, or the work's failure rethrown. */
+    Output take() {
+        if (const auto failure = std::exchange(failure_, {}))
+            std::rethrow_exception(failure);
+        return value_.take();
+    }
+
+protected:
+    /** On the worker: run `work`, then publish its result or its failure. */
+    template <typename Work> void complete(Work& work) {
+        try {
+            value_.run(work);
+        } catch (...) {
+            failure_ = std::current_exception();
+        }
+        {
+            // Under the mutex, so an owner that found it unset is already waiting.
+            const std::lock_guard lock(mutex_);
+            done_.store(true, std::memory_order_release);
+        }
+        published_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable published_;
+    std::atomic<bool> done_{false};
+    // Written by the worker before `done_`, read by the owner after it.
+    std::exception_ptr failure_;
+    NativeWorkValue<Output> value_;
+};
+
+template <typename Output, typename Work>
+class NativeWorkClosure final : public NativeWorkState<Output> {
 public:
     NativeWorkClosure(Work work, std::function<void()> finished)
         : work_(std::move(work)), finished_(std::move(finished)) {}
-    std::future<Output> result() { return result_.get_future(); }
     void release() noexcept override { work_.reset(); }
 
 private:
     std::optional<Work> work_;
     std::function<void()> finished_;
-    std::promise<Output> result_;
 
     void execute() override {
         // `run` starts the work only while it is queued, and `release` comes
         // after the result or a withdrawal, so the work is still held here.
-        try {
-            if constexpr (std::is_void_v<Output>) {
-                (*work_)();
-                result_.set_value();
-            } else {
-                result_.set_value((*work_)());
-            }
-        } catch (...) {
-            result_.set_exception(std::current_exception());
-        }
+        this->complete(*work_);
         if (finished_)
             finished_();
     }
@@ -250,7 +307,9 @@ NativeWork<std::invoke_result_t<Work&>> start_native_work(Work work,
  * a worker, releases the work's captures and takes its result. Destroying the
  * owner withdraws work no worker has started, or waits for running work, so
  * no work outlives its owner. On a native worker, `get` throws `logic_error`
- * and a destruction that would wait ends the process (`run_teardown`).
+ * and a destruction that would wait ends the process (`run_teardown`). An
+ * owner holds no work before it is given some, once moved from and after
+ * `get`: `ready` and `get` then throw `logic_error`.
  */
 template <typename Output> class NativeWork {
 public:
@@ -259,8 +318,7 @@ public:
     NativeWork& operator=(NativeWork&& other) noexcept {
         if (this != &other) {
             finish();
-            item_ = std::move(other.item_);
-            result_ = std::move(other.result_);
+            state_ = std::move(other.state_);
         }
         return *this;
     }
@@ -269,40 +327,39 @@ public:
     ~NativeWork() { finish(); }
 
     /** Whether the work has finished; `get` then returns without waiting. */
-    bool ready() const {
-        return result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    }
+    bool ready() const { return held().ready(); }
     /** The work's result, or its exception rethrown, once it finishes; never
      * on a native worker. */
     Output get() {
         refuse_on_worker();
-        result_.wait();
-        release();
-        return result_.get();
+        held().wait();
+        const auto state = std::exchange(state_, nullptr);
+        state->release();
+        return state->take();
     }
 
 private:
     template <typename Work>
     friend NativeWork<std::invoke_result_t<Work&>> start_native_work(Work, std::function<void()>);
-    NativeWork(std::shared_ptr<detail::NativeWorkItem> item, std::future<Output> result)
-        : item_(std::move(item)), result_(std::move(result)) {}
+    explicit NativeWork(std::shared_ptr<detail::NativeWorkState<Output>> state)
+        : state_(std::move(state)) {}
 
-    std::shared_ptr<detail::NativeWorkItem> item_;
-    std::future<Output> result_;
+    std::shared_ptr<detail::NativeWorkState<Output>> state_;
 
     static void refuse_on_worker() {
         if (detail::on_native_worker)
             throw std::logic_error("Native work cannot wait on other native work.");
     }
-    void release() noexcept {
-        if (const auto item = std::exchange(item_, nullptr))
-            item->release();
+    detail::NativeWorkState<Output>& held() const {
+        if (!state_)
+            throw std::logic_error("This owner holds no native work.");
+        return *state_;
     }
     void finish() noexcept {
-        if (!item_)
+        if (!state_)
             return;
-        if (item_->withdraw()) {
-            item_.reset();
+        if (state_->withdraw()) {
+            state_.reset();
             return;
         }
         run_teardown("NativeWork owner", [] { refuse_on_worker(); });
@@ -321,7 +378,7 @@ NativeWork<std::invoke_result_t<Work&>> start_native_work(Work work,
     using Output = std::invoke_result_t<Work&>;
     auto item = std::make_shared<detail::NativeWorkClosure<Output, Work>>(std::move(work),
                                                                           std::move(finished));
-    NativeWork<Output> owner(item, item->result());
+    NativeWork<Output> owner(item);
     NativeWorkers::instance().submit(std::move(item));
     return owner;
 }
