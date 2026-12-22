@@ -204,7 +204,7 @@ test("gives a later sample the gradient of coordinates fixed before the first di
     // The derivatives are taken where every invocation of the quad still runs.
     assert.match(
         entryPoint(wgsl),
-        /\{\n\s*let _bbl_grad_0 = input\.uv;\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);\n\s*let _bbl_grad_0y = dpdy\(_bbl_grad_0\);\n\s*if \(/,
+        /\{\n\s*let _bbl_grad_0: vec2<f32> = input\.uv;\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);\n\s*let _bbl_grad_0y = dpdy\(_bbl_grad_0\);\n\s*if \(/,
     );
     assert.match(
         wgsl,
@@ -227,7 +227,7 @@ test("gives a later sample the gradient of coordinates fixed before the first di
     return color;`);
     assert.match(
         entryPoint(shared),
-        /let shifted = [^\n]*\n\s*let _bbl_grad_0 = \(shifted \* 2\.0\);\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);\n\s*let _bbl_grad_0y = dpdy\(_bbl_grad_0\);\n\s*if \(/,
+        /let shifted = [^\n]*\n\s*let _bbl_grad_0: vec2<f32> = \(shifted \* 2\.0\);\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);\n\s*let _bbl_grad_0y = dpdy\(_bbl_grad_0\);\n\s*if \(/,
     );
     assert.equal(
         count(
@@ -238,6 +238,154 @@ test("gives a later sample the gradient of coordinates fixed before the first di
     );
     assert.doesNotMatch(shared, /textureSample\(|_bbl_grad_1/);
     assert.equal(shared.match(exit)?.length, 1);
+});
+
+test("states the gradient's type and avoids a storage buffer's name", () => {
+    const body = `    if (input.worldPos.x < 0.0) {
+        discard;
+    }
+    return textureSample(albedoTex, albedoTexSampler, vec2(0, 1));`;
+    // Abstract integers alone would make the coordinates `vec2<i32>`.
+    assert.match(
+        emitFragment(body),
+        /let _bbl_grad_0: vec2<f32> = vec2\(0, 1\);\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);/,
+    );
+
+    const reserved = emitNativeWgslProgram(
+        lowerWgslShaderProgram({
+            ...program(body),
+            storageBuffers: [{ name: "_bbl_grad_0", type: "array<vec4<f32>>" }],
+        }),
+        "fragment",
+    );
+    assert.match(
+        reserved,
+        /textureSampleGrad\(albedoTex, albedoTexSampler, _bbl_grad__0, _bbl_grad__0x, _bbl_grad__0y\)/,
+    );
+});
+
+test("does not count a discard that never runs", () => {
+    const stubs = `const CUT_OUT = false;
+fn fade(pos: vec3<f32>) {
+    if (0.0 > 0.5) {
+        discard;
+    }
+}
+fn culled(p: vec2<f32>) -> bool {
+    if (CUT_OUT) {
+        return !true;
+    }
+    return false;
+}`;
+    const wgsl = emitFragment(
+        `    if (false) {
+        discard;
+    }
+    fade(input.worldPos);
+    if (culled(input.uv) || CUT_OUT) {
+        discard;
+    }
+    let texel = textureSample(albedoTex, albedoTexSampler, input.uv);
+    if (texel.a < 0.5) {
+        discard;
+    }
+    return texel;`,
+        stubs,
+    );
+    // The sample in front of the first discard that can run keeps the
+    // derivatives of its quad; only that discard returns.
+    assert.match(
+        wgsl,
+        /let texel = textureSample\(albedoTex, albedoTexSampler, input\.uv\);/,
+    );
+    assert.doesNotMatch(wgsl, /textureSampleGrad|_bbl_grad_|dpdx|dpdy/);
+    assert.equal(count(wgsl, "discard;"), 4);
+    assert.equal(wgsl.match(exit)?.length, 1);
+    assert.match(
+        entryPoint(wgsl),
+        /if \(\(?texel\.a < 0\.5\)?\) \{\n\s*discard;\n\s*return vec4<f32>\(\);\n\s*\}/,
+    );
+    assert.match(entryPoint(wgsl), /if \(false\) \{\n\s*discard;\n\s*\}/);
+    assert.match(wgsl, /fn fade\(pos: vec3<f32>\) \{/);
+    assert.match(entryPoint(wgsl), /\n\s*fade\(input\.worldPos\);/);
+
+    // The gradient of a later sample is taken in front of that discard.
+    const later = emitFragment(
+        `    if (culled(input.uv)) {
+        discard;
+    }
+    let texel = textureSample(albedoTex, albedoTexSampler, input.uv);
+    if (texel.a < shaderUniforms.uCut) {
+        discard;
+    }
+    return texel * textureSample(albedoTex, albedoTexSampler, input.uv + shaderUniforms.uOffset);`,
+        stubs,
+    );
+    assert.match(
+        entryPoint(later),
+        /let texel = textureSample\(albedoTex, albedoTexSampler, input\.uv\);\n\s*let _bbl_grad_0: vec2<f32> = \(input\.uv \+ shaderUniforms\.uOffset\);\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);\n\s*let _bbl_grad_0y = dpdy\(_bbl_grad_0\);\n\s*if \(/,
+    );
+    assert.equal(count(later, "textureSampleGrad("), 1);
+    assert.equal(later.match(exit)?.length, 1);
+
+    // Only such discards: the fragment stays as it is.
+    const none = emitFragment(
+        `    if (culled(input.uv)) {
+        discard;
+    }
+    fade(input.worldPos);
+    return textureSample(albedoTex, albedoTexSampler, input.uv);`,
+        stubs,
+    );
+    assert.doesNotMatch(none, /textureSampleGrad|_bbl_grad_|vec4<f32>\(\)/);
+});
+
+test("counts a discard under a condition that can hold", () => {
+    const first = (body: string, declarations: string): void => {
+        const wgsl = emitFragment(
+            `${body}
+    let texel = textureSample(albedoTex, albedoTexSampler, input.uv);
+    if (texel.a < 0.5) {
+        discard;
+    }
+    return texel;`,
+            declarations,
+        );
+        assert.match(wgsl, /let texel = textureSampleGrad\(/);
+        assert.equal(wgsl.match(exit)?.length, 2);
+    };
+
+    // A local name hides the module constant.
+    first(
+        `    let CUT_OUT = input.uv.x < 0.0;
+    if (CUT_OUT) {
+        discard;
+    }`,
+        "const CUT_OUT = false;",
+    );
+
+    // A helper that returns two values.
+    first(
+        `    if (culled(input.uv)) {
+        discard;
+    }`,
+        `fn culled(p: vec2<f32>) -> bool {
+    if (p.x < 0.0) {
+        return true;
+    }
+    return false;
+}`,
+    );
+
+    // The other branch of a condition that never holds.
+    first(
+        `    if (1.0 < 0.5) {
+        return vec4<f32>(1.0);
+    } else {
+        discard;
+    }`,
+        "",
+    );
 });
 
 test("gives the gradient only to the textures that take one", () => {

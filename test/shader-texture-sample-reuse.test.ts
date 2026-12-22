@@ -6,10 +6,15 @@ import type { ShaderMaterialProgramSource } from "../src/shader-material-program
 
 const sample = "textureSampleLevel(dataTex, dataTexSampler, coord, 0.0)";
 
+type SamplerDeclarations = NonNullable<
+    ShaderMaterialProgramSource["samplerDeclarations"]
+>;
+
 /** A vertex stage whose body reads `dataTex` at the local `coord`, after the `helpers` it calls. */
 function vertexProgram(
     body: string,
     helpers: string,
+    samplerDeclarations?: SamplerDeclarations,
 ): ShaderMaterialProgramSource {
     return {
         name: "test-shader",
@@ -39,7 +44,9 @@ struct FragmentInput {
 `,
         attributes: ["position", "uv"],
         uniforms: ["uMap:vec4<f32>"],
-        samplers: ["dataTex"],
+        ...(samplerDeclarations
+            ? { samplerDeclarations }
+            : { samplers: ["dataTex"] }),
         needAlphaBlending: false,
         needAlphaTesting: false,
         backFaceCulling: true,
@@ -47,9 +54,15 @@ struct FragmentInput {
     };
 }
 
-function emitVertex(body: string, helpers = ""): string {
+function emitVertex(
+    body: string,
+    helpers = "",
+    samplerDeclarations?: SamplerDeclarations,
+): string {
     return emitNativeWgslProgram(
-        lowerWgslShaderProgram(vertexProgram(body, helpers)),
+        lowerWgslShaderProgram(
+            vertexProgram(body, helpers, samplerDeclarations),
+        ),
         "vertex",
     );
 }
@@ -343,4 +356,253 @@ fn firstAt(p: vec2<f32>) -> f32 {
     return textureSampleLevel(dataTex, dataTexSampler, p, 0.0).r;
 }
 ${secondAt}`);
+});
+
+test("shares a sample between the bodies of one condition", () => {
+    const wgsl = emitVertex(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+    }
+    if (input.uv.y > 0.5) {
+        return out;
+    }
+    if (wet) {
+        offset.y = ${sample}.y;
+    }
+    if (wet) {
+        offset.z = ${sample}.z;
+    } else {
+        offset.z = 1.0;
+    }`);
+    assert.equal(sampleCount(wgsl), 1);
+    // Declared in front of the first body, assigned where the call was: an
+    // invocation the condition does not hold for evaluates nothing.
+    assert.match(
+        wgsl,
+        /var _bbl_cse_0: vec4<f32>;\n\s*if \(wet\) \{\n\s*_bbl_cse_0 = textureSampleLevel\(dataTex, dataTexSampler, coord, 0\.0\);\n\s*\(?offset\)?\.x = \(_bbl_cse_0\)\.x;\n\s*\}/,
+    );
+    assert.match(
+        wgsl,
+        /if \(wet\) \{\n\s*\(?offset\)?\.y = \(_bbl_cse_0\)\.y;\n\s*\}\n\s*if \(wet\) \{\n\s*\(?offset\)?\.z = \(_bbl_cse_0\)\.z;\n\s*\} else \{/,
+    );
+    assert.equal(wgsl.split("var _bbl_cse_").length - 1, 1);
+    assert.doesNotMatch(wgsl, /let _bbl_cse_/);
+
+    // The same texel through two helpers, inlined in each body.
+    const helpers = emitVertex(
+        `    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = heightAt(coord);
+    }
+    offset.y = offset.y + 1.0;
+    if (wet) {
+        offset.z = maskAt(coord);
+    }`,
+        channelHelpers,
+    );
+    const entry = entryPoint(helpers);
+    assert.equal(sampleCount(entry), 1);
+    assert.match(
+        entry,
+        /var _bbl_cse_0: vec4<f32>;\n\s*if \(wet\) \{\n(?:\s*let _bbl_inl_\d+[^\n]*\n)+\s*_bbl_cse_0 = textureSampleLevel\(dataTex, dataTexSampler, _bbl_inl_\d+, 0\.0\);/,
+    );
+    assert.match(
+        entry,
+        /if \(wet\) \{\n(?:\s*let _bbl_inl_\d+[^\n]*\n)+\s*let _bbl_inl_\d+: f32 = \(_bbl_cse_0\)\.g;/,
+    );
+    assert.doesNotMatch(entry, /heightAt\(|maskAt\(/);
+
+    // Each body's own declaration of one value.
+    const declared = emitVertex(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        let at = coord * 2.0;
+        offset.x = textureSampleLevel(dataTex, dataTexSampler, at, 0.0).x;
+    }
+    if (wet) {
+        let spot = coord * 2.0;
+        offset.y = textureSampleLevel(dataTex, dataTexSampler, spot, 0.0).y;
+    }`);
+    assert.equal(sampleCount(declared), 1);
+    assert.match(
+        declared,
+        /let spot = [^\n]*\n\s*\(?offset\)?\.y = \(_bbl_cse_0\)\.y;/,
+    );
+
+    // A depth texture's sample is one number.
+    const level = "textureSampleLevel(dataTex, dataTexSampler, coord, 0)";
+    const depth = emitVertex(
+        `    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${level};
+    }
+    if (wet) {
+        offset.y = ${level};
+    }`,
+        "",
+        [
+            {
+                name: "dataTex",
+                sampleType: "depth",
+                viewDimension: "2d",
+                comparison: false,
+            },
+        ],
+    );
+    assert.equal(sampleCount(depth), 1);
+    assert.match(depth, /var _bbl_cse_0: f32;\n\s*if \(wet\) \{/);
+
+    // A body still shares what it evaluates in front of the statement that
+    // can leave it.
+    const before = emitVertex(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+        if (offset.x > 0.5) {
+            return out;
+        }
+    }
+    if (wet) {
+        offset.y = ${sample}.y;
+    }`);
+    assert.equal(sampleCount(before), 1);
+    assert.match(before, /var _bbl_cse_0: vec4<f32>;/);
+});
+
+test("samples again under another condition, or one whose names changed", () => {
+    const again = (body: string): void => {
+        const wgsl = emitVertex(body);
+        assert.equal(sampleCount(wgsl), 2);
+        assert.doesNotMatch(wgsl, /_bbl_cse_/);
+    };
+
+    // Another condition, and a body that runs where the first did not.
+    again(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+    }
+    if (!wet) {
+        offset.y = ${sample}.y;
+    }`);
+    again(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+    } else {
+        offset.x = 1.0;
+    }
+    if (wet) {
+        offset.y = ${sample}.y;
+    }`);
+
+    // A name of the condition assigned between the two bodies.
+    again(`    var wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+    }
+    wet = input.uv.y > 0.5;
+    if (wet) {
+        offset.y = ${sample}.y;
+    }`);
+
+    // A name of the condition the first body assigns.
+    again(`    var wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+        wet = offset.x > 0.0;
+    }
+    if (wet) {
+        offset.y = ${sample}.y;
+    }`);
+});
+
+test("samples again under one condition after a coordinate changes", () => {
+    const again = (body: string): void => {
+        const wgsl = emitVertex(body);
+        assert.equal(sampleCount(wgsl), 2);
+        assert.doesNotMatch(wgsl, /_bbl_cse_/);
+    };
+
+    // Between the two bodies.
+    again(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+    }
+    coord = coord + vec2<f32>(0.5, 0.0);
+    if (wet) {
+        offset.y = ${sample}.y;
+    }`);
+
+    // In the first body, after its sample.
+    again(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+        coord = coord * 2.0;
+    }
+    if (wet) {
+        offset.y = ${sample}.y;
+    }`);
+
+    // In the second body, in front of its sample.
+    again(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        offset.x = ${sample}.x;
+    }
+    if (wet) {
+        coord = coord * 2.0;
+        offset.y = ${sample}.y;
+    }`);
+
+    // A coordinate the first body declares is another one outside it.
+    again(`    let wet = input.uv.x > 0.5;
+    let at = coord;
+    if (wet) {
+        let at = coord * 2.0;
+        offset.x = textureSampleLevel(dataTex, dataTexSampler, at, 0.0).x;
+    }
+    if (wet) {
+        offset.y = textureSampleLevel(dataTex, dataTexSampler, at, 0.0).y;
+    }`);
+});
+
+test("does not share a sample that follows a statement that can leave its body", () => {
+    const again = (body: string): void => {
+        const wgsl = emitVertex(body);
+        assert.equal(sampleCount(wgsl), 2);
+        assert.doesNotMatch(wgsl, /_bbl_cse_/);
+    };
+
+    again(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        if (input.uv.y > 0.5) {
+            return out;
+        }
+        offset.x = ${sample}.x;
+    }
+    if (wet) {
+        offset.y = ${sample}.y;
+    }`);
+
+    for (const leave of ["break", "continue"]) {
+        again(`    let wet = input.uv.x > 0.5;
+    for (var i = 0; i < 2; i++) {
+        if (wet) {
+            if (input.uv.y > f32(i)) {
+                ${leave};
+            }
+            offset.x = offset.x + ${sample}.x;
+        }
+        if (wet) {
+            offset.y = offset.y + ${sample}.y;
+        }
+    }`);
+    }
+
+    // A sample of a nested body is not one every run of the body evaluates.
+    again(`    let wet = input.uv.x > 0.5;
+    if (wet) {
+        if (input.uv.y > 0.5) {
+            offset.x = ${sample}.x;
+        }
+    }
+    if (wet) {
+        offset.y = ${sample}.y;
+    }`);
 });

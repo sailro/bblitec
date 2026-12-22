@@ -1130,40 +1130,48 @@ function pruneUnusedVertexOutputs(
     };
 }
 
-function statementsHaveDiscard(statements: readonly ShaderStatement[]): boolean {
+/**
+ * Whether the statements state a `discard`, outside the `if` bodies that
+ * never run: `constant` tells what a condition holds in every invocation.
+ */
+function statementsHaveDiscard(
+    statements: readonly ShaderStatement[],
+    constant: (condition: ShaderExpression) => boolean | undefined = () =>
+        undefined,
+): boolean {
+    const has = (nested: readonly ShaderStatement[]): boolean =>
+        statementsHaveDiscard(nested, constant);
     for (const statement of statements) {
         switch (statement.kind) {
             case "discard":
                 return true;
             case "block":
-                if (statementsHaveDiscard(statement.statements)) return true;
+                if (has(statement.statements)) return true;
                 break;
-            case "if":
+            case "if": {
+                const holds = constant(statement.condition);
                 if (
-                    statementsHaveDiscard(statement.statements) ||
-                    (statement.alternative &&
-                        statementsHaveDiscard(statement.alternative))
+                    (holds !== false && has(statement.statements)) ||
+                    (holds !== true &&
+                        statement.alternative &&
+                        has(statement.alternative))
                 )
                     return true;
                 break;
+            }
             case "for":
             case "while":
-                if (statementsHaveDiscard(statement.statements)) return true;
+                if (has(statement.statements)) return true;
                 break;
             case "loop":
                 if (
-                    statementsHaveDiscard(statement.statements) ||
-                    (statement.continuing &&
-                        statementsHaveDiscard(statement.continuing))
+                    has(statement.statements) ||
+                    (statement.continuing && has(statement.continuing))
                 )
                     return true;
                 break;
             case "switch":
-                if (
-                    statement.clauses.some((clause) =>
-                        statementsHaveDiscard(clause.statements),
-                    )
-                )
+                if (statement.clauses.some((clause) => has(clause.statements)))
                     return true;
                 break;
             default:
@@ -1751,6 +1759,27 @@ function binaryToGuardOp(operator: string): NoDiscardGuardOp | undefined {
             return "eq";
         default:
             return undefined;
+    }
+}
+
+function evalNumericComparison(
+    left: number,
+    op: NoDiscardGuardOp,
+    right: number,
+): boolean {
+    switch (op) {
+        case "gt":
+            return left > right;
+        case "ge":
+            return left >= right;
+        case "lt":
+            return left < right;
+        case "le":
+            return left <= right;
+        case "ne":
+            return left !== right;
+        case "eq":
+            return left === right;
     }
 }
 
@@ -3789,27 +3818,6 @@ export function specializeNoDiscardFragment(
             }
             default:
                 return undefined;
-        }
-    };
-
-    const evalNumericComparison = (
-        left: number,
-        op: NoDiscardGuardOp,
-        right: number,
-    ): boolean => {
-        switch (op) {
-            case "gt":
-                return left > right;
-            case "ge":
-                return left >= right;
-            case "lt":
-                return left < right;
-            case "le":
-                return left <= right;
-            case "ne":
-                return left !== right;
-            case "eq":
-                return left === right;
         }
     };
 
@@ -6206,12 +6214,26 @@ export function stripDeadBlendFragment(
 interface TextureSampleReuse {
     /** Every name the call reads: a write or a redeclaration of one ends the reuse. */
     readonly roots: ReadonlySet<string>;
+    /** The names its key states, which mean nothing outside the list that declares them. */
+    readonly stated: ReadonlySet<string>;
     /** The call's first evaluation, in walk order. */
     readonly site: number;
     /** The binding; absent while the walk only counts, and for a call nothing repeats. */
     readonly name: string | undefined;
     /** The inlined helper call that evaluates it; absent for a call the function states. */
     readonly call: number | undefined;
+    /** The type of the value; absent where no declaration of the texture tells it. */
+    readonly type: string | undefined;
+    /** Whether an earlier body under the reader's condition evaluates it, not a statement in front of the reader. */
+    readonly guarded: boolean;
+}
+
+/** The samples the earlier bodies of one condition always evaluate. */
+interface GuardedSamples {
+    /** Every name the condition reads: a write or a redeclaration of one ends the reuse. */
+    readonly roots: ReadonlySet<string>;
+    /** The samples, by key. */
+    readonly samples: Map<string, TextureSampleReuse>;
 }
 
 /** A `let` whose value the names it reads still determine. */
@@ -6222,12 +6244,23 @@ interface LetAlias {
     readonly roots: ReadonlySet<string>;
 }
 
+/** One spelling of a value, which equals every value of the same spelling while its roots mean the same. */
+interface ValueKey {
+    readonly key: string;
+    /** Every name the value reads. */
+    readonly roots: ReadonlySet<string>;
+    /** The names the spelling states. */
+    readonly stated: ReadonlySet<string>;
+}
+
 /** What a statement list knows at one of its statements. */
 interface TextureSampleScope {
     /** The reusable samples, by key. */
     readonly samples: Map<string, TextureSampleReuse>;
     /** The aliases, by name. */
     readonly aliases: Map<string, LetAlias>;
+    /** The samples of the earlier `if` bodies, by the key of their condition. */
+    readonly guarded: Map<string, GuardedSamples>;
 }
 
 /** The most statements a helper may have for its calls to be inlined. */
@@ -6358,6 +6391,23 @@ function sharedMutableNames(
     ]);
 }
 
+/**
+ * Whether a run of the statements can end before the last of them: a
+ * `return`, a `break` or a `continue`, at any depth, and a `discard`, which
+ * `returnAfterDiscards` returns after.
+ */
+function statementsCanLeave(statements: readonly ShaderStatement[]): boolean {
+    let leaves = false;
+    forEachShaderStatement(statements, (statement) => {
+        leaves ||=
+            statement.kind === "return" ||
+            statement.kind === "break" ||
+            statement.kind === "continue" ||
+            statement.kind === "discard";
+    });
+    return leaves;
+}
+
 /** The names the statements can change the meaning of: assigned, incremented or declared, at any depth. */
 function changedNames(statements: readonly ShaderStatement[]): Set<string> {
     const names = new Set<string>();
@@ -6401,9 +6451,21 @@ function changedNames(statements: readonly ShaderStatement[]): Set<string> {
  * parameter, the helper's own declarations, and one `let` of the return type
  * for the value, which is what a call converts its arguments and its result
  * to. The other calls stay.
+ *
+ * A sample the body of an `if` without an `else` always evaluates, in front
+ * of every statement of that body that can leave it, also serves the
+ * identical calls of the later bodies under the same condition: those of the
+ * statements after the `if` in the same list, and of their nested bodies. The
+ * condition is a value, without an implicit derivative, of names that mean
+ * the same from the first `if` to the reader, so the reader runs only where
+ * the first body ran. The binding is then a `var` of the sample's type,
+ * declared right before the first `if` and assigned where the call was:
+ * nothing is evaluated where the condition does not hold.
  */
 function reuseTextureSamples(
     module: ShaderModule,
+    /** The type of a `textureSampleLevel` of each texture the prelude declares. */
+    sampleTypes: ReadonlyMap<string, string>,
     /** Module-scope names the prelude declares that a stage can write. */
     storageNames: readonly string[],
     /** Text declared outside the module, where a binding's name must not appear. */
@@ -6524,25 +6586,75 @@ function reuseTextureSamples(
         const sampleKeys = (
             expression: ShaderExpression,
             scope: TextureSampleScope,
-        ): Array<{ key: string; roots: Set<string> }> | undefined => {
+        ): ValueKey[] | undefined => {
             if (
                 expression.kind !== "call" ||
                 expression.name !== "textureSampleLevel"
             )
                 return undefined;
             const written = stableRoots(expression.arguments);
-            if (!written) return undefined;
+            return written && valueKeys(expression, written, scope);
+        };
+
+        /** The keys of a value of the `written` names: as written, and with its aliases replaced. */
+        const valueKeys = (
+            expression: ShaderExpression,
+            written: Set<string>,
+            scope: TextureSampleScope,
+        ): ValueKey[] => {
             const key = emitExpression(expression);
             const roots = new Set(written);
-            const replaced = emitExpression(
-                canonical(expression, scope.aliases, roots),
-            );
-            return replaced === key
-                ? [{ key, roots: written }]
-                : [
-                      { key: replaced, roots },
-                      { key, roots: written },
-                  ];
+            const replaced = canonical(expression, scope.aliases, roots);
+            const replacedKey = emitExpression(replaced);
+            if (replacedKey === key)
+                return [{ key, roots: written, stated: written }];
+            const stated = new Set<string>();
+            expressionSome(replaced, (node) => {
+                if (node.kind === "path" && node.parts[0] !== undefined)
+                    stated.add(node.parts[0]);
+                return false;
+            });
+            return [
+                { key: replacedKey, roots, stated },
+                { key, roots: written, stated: written },
+            ];
+        };
+
+        /**
+         * The keys of an `if` condition whose value the names it reads
+         * determine wherever it is evaluated; none for any other condition.
+         */
+        const guardKeys = (
+            condition: ShaderExpression,
+            scope: TextureSampleScope,
+        ): ValueKey[] => {
+            const written = stableRoots([condition]);
+            return written &&
+                !expressionSome(
+                    condition,
+                    (node) =>
+                        node.kind === "call" &&
+                        implicitDerivativeBuiltins.has(node.name),
+                )
+                ? valueKeys(condition, written, scope)
+                : [];
+        };
+
+        /** The type of a sample's value, where the prelude declares its texture. */
+        const sampleType = (
+            expression: ShaderExpression,
+        ): string | undefined => {
+            const texture =
+                expression.kind === "call"
+                    ? expression.arguments[0]
+                    : undefined;
+            const name =
+                texture?.kind === "path" && texture.parts.length === 1
+                    ? texture.parts[0]
+                    : undefined;
+            return name === undefined || locals.has(name)
+                ? undefined
+                : sampleTypes.get(name);
         };
 
         /** What a `let` of this type and value stands for in a key; nothing when names do not determine it. */
@@ -6579,20 +6691,24 @@ function reuseTextureSamples(
          * `inline` holds, by their order among those the function states, or
          * all of them without it. Without `bound` it only counts, per first
          * evaluation, the later calls that evaluation can serve; with it, the
-         * same walk binds the evaluations that serve at least one.
+         * same walk binds the evaluations that serve at least one: to a `let`,
+         * or to a `var` where a later body under the same condition reads it.
          */
         const walk = (
             inline: ReadonlySet<number> | undefined,
-            bound: readonly boolean[] | undefined,
+            bound: ReadonlyArray<"let" | "var" | undefined> | undefined,
         ): {
             statements: ShaderStatement[];
             served: number[];
+            /** The first evaluations a later body under the same condition reads. */
+            guarded: Set<number>;
             /** The sampling helper calls the function states that can be inlined. */
             calls: number;
             /** Those whose samples serve or read a binding. */
             merged: Set<number>;
         } => {
             const served: number[] = [];
+            const guarded = new Set<number>();
             const merged = new Set<number>();
             let calls = 0;
             let inlined = 0;
@@ -6613,6 +6729,7 @@ function reuseTextureSamples(
                     .find((reuse) => reuse !== undefined);
                 if (known) {
                     served[known.site] = (served[known.site] ?? 0) + 1;
+                    if (known.guarded) guarded.add(known.site);
                     for (const call of [known.call, current])
                         if (call !== undefined) merged.add(call);
                     return known.name === undefined
@@ -6628,19 +6745,28 @@ function reuseTextureSamples(
                 if (!sample || !pending) return inner;
                 const site = served.length;
                 served.push(0);
-                const name = bound?.[site]
-                    ? `${prefix}${bindings++}`
-                    : undefined;
-                for (const { key, roots } of sample)
+                const binding = bound?.[site];
+                const name = binding ? `${prefix}${bindings++}` : undefined;
+                const type = sampleType(expression);
+                for (const { key, roots, stated } of sample)
                     available.samples.set(key, {
                         roots,
+                        stated,
                         site,
                         name,
                         call: current,
+                        type,
+                        guarded: false,
                     });
                 if (name === undefined) return inner;
-                pending.push({ kind: "let", name, value: inner });
-                return { kind: "path", parts: [name] };
+                const read: ShaderExpression = { kind: "path", parts: [name] };
+                // The `if` whose body this is declares the `var`.
+                pending.push(
+                    binding === "var"
+                        ? { kind: "assign", target: read, value: inner }
+                        : { kind: "let", name, value: inner },
+                );
+                return read;
             };
             /** The value of a sampling helper's call, its body bound in `pending`; nothing where the call stays. */
             const inlineCall = (
@@ -6787,16 +6913,36 @@ function reuseTextureSamples(
                     if (names.has(name) || changed(alias.roots))
                         available.aliases.delete(name);
                 }
+                for (const [key, guard] of available.guarded) {
+                    if (changed(guard.roots)) {
+                        available.guarded.delete(key);
+                        continue;
+                    }
+                    for (const [sample, reuse] of guard.samples) {
+                        if (changed(reuse.roots)) guard.samples.delete(sample);
+                    }
+                }
             };
             const rewriteList = (
                 statements: readonly ShaderStatement[],
                 inherited: TextureSampleScope,
+                /** Takes the samples every run of the list evaluates that mean the same outside it. */
+                exported?: Map<string, TextureSampleReuse>,
             ): ShaderStatement[] => {
                 const available: TextureSampleScope = {
                     samples: new Map(inherited.samples),
                     aliases: new Map(inherited.aliases),
+                    guarded: new Map(
+                        [...inherited.guarded].map(([key, guard]) => [
+                            key,
+                            { ...guard, samples: new Map(guard.samples) },
+                        ]),
+                    ),
                 };
                 const result: ShaderStatement[] = [];
+                const first = served.length;
+                /** The first evaluations from this one on follow a statement that can leave the list. */
+                let left: number | undefined;
                 for (const statement of statements) {
                     const pending: ShaderStatement[] = [];
                     // The value reads the names as they are before the declaration.
@@ -6821,6 +6967,36 @@ function reuseTextureSamples(
                         !alias.roots.has(statement.name)
                     )
                         available.aliases.set(statement.name, alias);
+                    if (
+                        exported &&
+                        left === undefined &&
+                        statementsCanLeave([statement])
+                    )
+                        left = served.length;
+                }
+                if (!exported) return result;
+                // The bindings in front of the statements are declared here too.
+                const declared = declaredLocalNames(result);
+                for (const [key, reuse] of available.samples) {
+                    // An evaluation of a nested body is not in this map.
+                    if (
+                        reuse.site < first ||
+                        reuse.site >= (left ?? served.length) ||
+                        reuse.type === undefined ||
+                        [...reuse.stated].some((name) => declared.has(name))
+                    )
+                        continue;
+                    exported.set(key, {
+                        ...reuse,
+                        // Those the list declares are aliases the key
+                        // replaced, whose own roots are among the others.
+                        roots: new Set(
+                            [...reuse.roots].filter(
+                                (root) => !declared.has(root),
+                            ),
+                        ),
+                        guarded: true,
+                    });
                 }
                 return result;
             };
@@ -6866,14 +7042,61 @@ function reuseTextureSamples(
                             ? { ...statement, value: rewrite(statement.value) }
                             : statement;
                     case "if": {
+                        const guards = pending
+                            ? guardKeys(statement.condition, available)
+                            : [];
                         const condition = rewrite(statement.condition);
+                        // What the earlier bodies under this condition
+                        // evaluated, behind what a statement in front holds.
+                        const earlier = guards.flatMap(({ key }) => [
+                            ...(available.guarded.get(key)?.samples ?? []),
+                        ]);
+                        const exported = new Map<string, TextureSampleReuse>();
+                        const statements = rewriteList(
+                            statement.statements,
+                            earlier.length > 0
+                                ? {
+                                      ...available,
+                                      samples: new Map([
+                                          ...earlier,
+                                          ...available.samples,
+                                      ]),
+                                  }
+                                : available,
+                            guards.length > 0 && !statement.alternative
+                                ? exported
+                                : undefined,
+                        );
+                        const declared = new Set<number>();
+                        for (const { name, type, site } of exported.values()) {
+                            if (
+                                name === undefined ||
+                                type === undefined ||
+                                bound?.[site] !== "var" ||
+                                declared.has(site)
+                            )
+                                continue;
+                            declared.add(site);
+                            pending?.push({ kind: "var", name, type });
+                        }
+                        // The `forget` of this statement drops what its body changed.
+                        for (const { key, roots } of exported.size > 0
+                            ? guards
+                            : []) {
+                            const guard = available.guarded.get(key) ?? {
+                                roots,
+                                samples: new Map<string, TextureSampleReuse>(),
+                            };
+                            for (const [sample, reuse] of exported) {
+                                if (!guard.samples.has(sample))
+                                    guard.samples.set(sample, reuse);
+                            }
+                            available.guarded.set(key, guard);
+                        }
                         return {
                             ...statement,
                             condition,
-                            statements: rewriteList(
-                                statement.statements,
-                                available,
-                            ),
+                            statements,
                             ...(statement.alternative
                                 ? {
                                       alternative: rewriteList(
@@ -6994,8 +7217,9 @@ function reuseTextureSamples(
             const statements = rewriteList(fn.statements, {
                 samples: new Map(),
                 aliases: new Map(),
+                guarded: new Map(),
             });
-            return { statements, served, calls, merged };
+            return { statements, served, guarded, calls, merged };
         };
 
         // Only the calls whose samples serve or read a binding are inlined.
@@ -7003,8 +7227,10 @@ function reuseTextureSamples(
         const inline = all.merged;
         const counted =
             inline.size === all.calls ? all : walk(inline, undefined);
-        const bound = counted.served.map((count) => count > 0);
-        return bound.includes(true)
+        const bound = counted.served.map((count, site) =>
+            count === 0 ? undefined : counted.guarded.has(site) ? "var" : "let",
+        );
+        return bound.some((binding) => binding !== undefined)
             ? { ...fn, statements: walk(inline, bound).statements }
             : fn;
     };
@@ -7061,6 +7287,133 @@ function helpersReaching(
         }
     }
     return reaching;
+}
+
+/**
+ * What a condition a function states holds in every invocation: a `true` or
+ * `false` literal, a comparison of two number literals that `f32` and
+ * `f64` agree on, a module constant of one of these that no name of the
+ * function hides, a call of a helper whose `return` statements all state
+ * one such value, and `!`, `&&` and `||` of them. Nothing for any other
+ * condition.
+ */
+function constantConditions(
+    module: ShaderModule,
+): (
+    fn: ShaderFunction,
+) => (condition: ShaderExpression) => boolean | undefined {
+    const constants = new Map(
+        (module.constants ?? []).map(({ name, value }) => [name, value]),
+    );
+    const helpers = new Map(
+        (module.functions ?? []).map((fn) => [fn.name, fn]),
+    );
+    const hidden = new Map<ShaderFunction, ReadonlySet<string>>();
+    const hiddenBy = (fn: ShaderFunction): ReadonlySet<string> => {
+        let names = hidden.get(fn);
+        if (!names) {
+            names = new Set([
+                ...fn.parameters.map(({ name }) => name),
+                ...declaredLocalNames(fn.statements),
+            ]);
+            hidden.set(fn, names);
+        }
+        return names;
+    };
+    // Absent while a helper is analysed, which leaves a recursive call unknown.
+    const results = new Map<string, boolean | undefined>();
+    const result = (name: string): boolean | undefined => {
+        if (results.has(name)) return results.get(name);
+        const fn = helpers.get(name);
+        if (fn?.returnType !== "bool") return undefined;
+        results.set(name, undefined);
+        const values = new Set<boolean | undefined>();
+        forEachShaderStatement(fn.statements, (statement) => {
+            if (statement.kind === "return")
+                values.add(
+                    statement.value && fold(statement.value, hiddenBy(fn)),
+                );
+        });
+        const [value] = values;
+        const constant = values.size === 1 ? value : undefined;
+        results.set(name, constant);
+        return constant;
+    };
+    const number = (expression: ShaderExpression): number | undefined => {
+        if (expression.kind === "number")
+            return parseWgslNumericLiteral(expression.value);
+        const operand =
+            expression.kind === "unary" && expression.operator === "-"
+                ? number(expression.operand)
+                : undefined;
+        return operand === undefined ? undefined : -operand;
+    };
+    const fold = (
+        expression: ShaderExpression,
+        names: ReadonlySet<string>,
+    ): boolean | undefined => {
+        switch (expression.kind) {
+            case "path": {
+                const [name, ...members] = expression.parts;
+                if (name === undefined || members.length > 0) return undefined;
+                if (name === "true" || name === "false") return name === "true";
+                const value = names.has(name) ? undefined : constants.get(name);
+                // A module constant reads module names alone.
+                return value && fold(value, new Set());
+            }
+            case "unary": {
+                const operand =
+                    expression.operator === "!"
+                        ? fold(expression.operand, names)
+                        : undefined;
+                return operand === undefined ? undefined : !operand;
+            }
+            case "binary": {
+                if (
+                    expression.operator === "&&" ||
+                    expression.operator === "||"
+                ) {
+                    // The value that decides the result alone.
+                    const deciding = expression.operator === "||";
+                    const left = fold(expression.left, names);
+                    const right = fold(expression.right, names);
+                    if (left === deciding || right === deciding)
+                        return deciding;
+                    return left === undefined || right === undefined
+                        ? undefined
+                        : !deciding;
+                }
+                const op = binaryToGuardOp(expression.operator);
+                const left = number(expression.left);
+                const right = number(expression.right);
+                if (
+                    op === undefined ||
+                    left === undefined ||
+                    right === undefined
+                )
+                    return undefined;
+                const holds = evalNumericComparison(left, op, right);
+                return holds ===
+                    evalNumericComparison(
+                        Math.fround(left),
+                        op,
+                        Math.fround(right),
+                    )
+                    ? holds
+                    : undefined;
+            }
+            case "call":
+                return names.has(expression.name)
+                    ? undefined
+                    : result(expression.name);
+            default:
+                return undefined;
+        }
+    };
+    return (fn) => {
+        const names = hiddenBy(fn);
+        return (condition) => fold(condition, names);
+    };
 }
 
 /** What an invocation still evaluates after a point of a function. */
@@ -7122,6 +7475,11 @@ interface ReturnAfterDiscard {
  * A helper that returns nothing, discards, and that only statements of the
  * entry point call returns whether it discarded, when each of these
  * statements can return on it.
+ *
+ * A `discard` in a body whose condition never holds (`constantConditions`)
+ * is none of these: no invocation runs it, so it is not the first statement
+ * that can discard, no `return` follows it, and a helper that only states
+ * such ones does not discard.
  */
 function returnAfterDiscards(
     module: ShaderModule,
@@ -7139,13 +7497,15 @@ function returnAfterDiscards(
         (names: ReadonlySet<string>) =>
         (node: ShaderExpression): boolean =>
             node.kind === "call" && names.has(node.name);
-    const discarding = helpersReaching(helpers, (fn) =>
-        statementsHaveDiscard(fn.statements),
-    );
+    const constants = constantConditions(module);
+    /** Whether an invocation of the function can run a `discard` it states. */
+    const discards = (fn: ShaderFunction): boolean =>
+        statementsHaveDiscard(fn.statements, constants(fn));
+    const discarding = helpersReaching(helpers, discards);
     // Every statement in front of this one runs before any `discard`.
     const first = entry.statements.findIndex(
         (statement) =>
-            statementsHaveDiscard([statement]) ||
+            statementsHaveDiscard([statement], constants(entry)) ||
             statementSome(statement, callsOneOf(discarding)),
     );
     if (first < 0) return module;
@@ -7249,11 +7609,11 @@ function returnAfterDiscards(
     };
 
     /**
-     * One walk of a body, last statement first, so that each statement knows
-     * what follows it.
+     * One walk of a function's body, last statement first, so that each
+     * statement knows what follows it.
      */
     const walk = (
-        body: readonly ShaderStatement[],
+        fn: ShaderFunction,
         how: ReturnAfterDiscard,
     ): {
         statements: ShaderStatement[];
@@ -7271,8 +7631,19 @@ function returnAfterDiscards(
             exits += 1;
             for (const key of after.coordinates) coordinates.add(key);
         };
+        const constant = constants(fn);
         const own = (statement: ShaderStatement): EvaluatedAfter =>
             evaluated(statementExpressions(statement), how.gradients);
+        /** What the statements state, nested bodies included, wherever control goes among them. */
+        const everything = (
+            statements: readonly ShaderStatement[],
+        ): EvaluatedAfter => {
+            const stated: ShaderExpression[] = [];
+            forEachShaderStatement(statements, (nested) => {
+                stated.push(...statementExpressions(nested));
+            });
+            return evaluated(stated, how.gradients);
+        };
         const walkList = (
             statements: readonly ShaderStatement[],
             after: EvaluatedAfter,
@@ -7299,9 +7670,26 @@ function returnAfterDiscards(
         ): { statement: ShaderStatement; before: EvaluatedAfter } => {
             switch (statement.kind) {
                 case "if": {
-                    const then = walkList(statement.statements, after);
+                    const holds = constant(statement.condition);
+                    // A body that never runs stays as it is. A compiler that
+                    // does not fold the condition still checks what it states
+                    // against the `return` statements in front of it.
+                    const arm = (
+                        statements: ShaderStatement[],
+                        runs: boolean,
+                    ): ReturnType<typeof walkList> =>
+                        runs
+                            ? walkList(statements, after)
+                            : {
+                                  statements,
+                                  before: evaluatedAfterEither(
+                                      everything(statements),
+                                      after,
+                                  ),
+                              };
+                    const then = arm(statement.statements, holds !== false);
                     const otherwise = statement.alternative
-                        ? walkList(statement.alternative, after)
+                        ? arm(statement.alternative, holds !== true)
                         : undefined;
                     return {
                         statement: {
@@ -7355,12 +7743,8 @@ function returnAfterDiscards(
                 case "while":
                 case "loop": {
                     // Another iteration can follow any statement of the loop.
-                    const stated: ShaderExpression[] = [];
-                    forEachShaderStatement([statement], (nested) => {
-                        stated.push(...statementExpressions(nested));
-                    });
                     const inside = evaluatedAfterEither(
-                        evaluated(stated, how.gradients),
+                        everything([statement]),
                         after,
                     );
                     const statements = walkList(
@@ -7418,7 +7802,7 @@ function returnAfterDiscards(
                     };
             }
         };
-        const statements = walkList(body, NOTHING_AFTER).statements;
+        const statements = walkList(fn.statements, NOTHING_AFTER).statements;
         return { statements, exits, coordinates, told };
     };
 
@@ -7431,7 +7815,7 @@ function returnAfterDiscards(
     for (const fn of helpers) {
         if (
             fn.returnType !== undefined ||
-            !statementsHaveDiscard(fn.statements) ||
+            !discards(fn) ||
             helpers.some((caller) =>
                 caller.statements.some((statement) =>
                     statementSome(statement, callsOneOf(new Set([fn.name]))),
@@ -7439,7 +7823,7 @@ function returnAfterDiscards(
             )
         )
             continue;
-        const walked = walk(fn.statements, {
+        const walked = walk(fn, {
             exit: boolean(true),
             bare: boolean(false),
             gradients: false,
@@ -7477,7 +7861,7 @@ function returnAfterDiscards(
                   },
               };
     const walkEntry = (names: ReadonlySet<string>): ReturnType<typeof walk> =>
-        walk(entry.statements, { exit, gradients: true, telling: names });
+        walk(entry, { exit, gradients: true, telling: names });
     let walked = walkEntry(new Set(telling.keys()));
     // A helper that returns after its `discard` skips what it did next, so
     // every statement that calls it returns on it, or it stays as it is.
@@ -7513,7 +7897,8 @@ function returnAfterDiscards(
         if (bound === undefined) {
             bindings.set(key, name);
             hoisted.push(
-                { kind: "let", name, value: coordinates },
+                // Stated, so that abstract numbers do not make it integer.
+                { kind: "let", name, type: "vec2<f32>", value: coordinates },
                 ...["x", "y"].map((axis): ShaderStatement => ({
                     kind: "let",
                     name: `${name}${axis}`,
@@ -7595,11 +7980,20 @@ export function emitNativeWgslProgram(
     const reservedText = [
         defineText,
         ...program.reflection.samplerDeclarations.map(({ name }) => name),
+        ...storageNames,
     ];
     const reused = reuseTextureSamples(
         specializeExternalTextureLoads(
             specializeMixedUniformRoot(stageModule, block),
             program,
+        ),
+        new Map(
+            program.reflection.samplerDeclarations.map((declaration) => [
+                declaration.name,
+                declaration.comparison || declaration.sampleType === "depth"
+                    ? "f32"
+                    : "vec4<f32>",
+            ]),
         ),
         storageNames,
         reservedText,
