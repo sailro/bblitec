@@ -92,11 +92,18 @@ struct WicThreadContext {
     WicThreadContext& operator=(const WicThreadContext&) = delete;
 };
 
-bool is_png_or_jpeg(std::span<const std::uint8_t> bytes) noexcept {
+/**
+ * Whether WIC narrows the image to RGBA32 as the SDL_image path does: a JPEG, or a PNG of at
+ * most 8 bits per sample. WIC truncates a 16-bit colour sample (0xff00 gives 255) where
+ * SDL rounds it (254).
+ */
+bool wic_decodes_as_sdl_image(std::span<const std::uint8_t> bytes) noexcept {
     static constexpr std::uint8_t png_magic[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
     if (bytes.size() >= sizeof(png_magic) &&
         std::memcmp(bytes.data(), png_magic, sizeof(png_magic)) == 0) {
-        return true;
+        // IHDR opens the file: its bit depth follows the chunk header, the width and the height.
+        constexpr std::size_t bit_depth_offset = sizeof(png_magic) + 8 + 4 + 4;
+        return bytes.size() > bit_depth_offset && bytes[bit_depth_offset] <= 8;
     }
     return bytes.size() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
 }
@@ -187,9 +194,9 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
 DecodedImage decode_image(std::span<const std::uint8_t> bytes) {
 #if BBLITE_HAS_IMAGE_DECODER
 #if defined(_WIN32)
-    // Decode PNG/JPEG lock-free via thread-local Windows WIC directly into RGBA32;
-    // any unsupported or exotic format falls back to the locked SDL_image path below.
-    if (is_png_or_jpeg(bytes)) {
+    // Decode JPEG and 8-bit PNG lock-free via Windows WIC directly into RGBA32; a 16-bit PNG
+    // and any format WIC refuses take the locked SDL_image path below.
+    if (wic_decodes_as_sdl_image(bytes)) {
         if (auto decoded = decode_image_wic(bytes))
             return std::move(*decoded);
     }
