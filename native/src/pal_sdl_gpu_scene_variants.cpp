@@ -415,27 +415,23 @@ GpuState::PinnedResolvedStage build_pinned_resolved_stage(const PinnedStageSlots
         out.uniforms.push_back(kind);
     }
 
-    out.textures.reserve(slots.textures.size());
-    for (const std::string& name : slots.textures) {
+    const auto resolve_texture = [](const std::string& name) {
         GpuState::PinnedResolvedTexture tex;
         using K = GpuState::PinnedResolvedTexture::Kind;
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
         if (name == "fogSelfShadowVolume" || name == "fogSelfShadowSampler") {
             tex.kind = K::fog_self_shadow;
-            out.textures.push_back(tex);
-            continue;
+            return tex;
         }
         if (name == "integrated" || name == "integratedSampler") {
             tex.kind = K::fog_integrated;
-            out.textures.push_back(tex);
-            continue;
+            return tex;
         }
 #endif
 #if BBLITE_LIGHT_COOKIES
         if (name == "lightCookieTexture" || name == "lightCookieSampler") {
             tex.kind = K::light_cookie;
-            out.textures.push_back(tex);
-            continue;
+            return tex;
         }
 #endif
         if (const upstream::MaterialTextureSlot* slot = material_slot_for_binding(name)) {
@@ -444,8 +440,14 @@ GpuState::PinnedResolvedStage build_pinned_resolved_stage(const PinnedStageSlots
             if (slot->slot != upstream::material_texture_no_slot)
                 tex.mesh_members = mesh_slot_members(slot->source);
         }
-        out.textures.push_back(tex);
-    }
+        return tex;
+    };
+    out.textures.reserve(slots.textures.size());
+    for (const std::string& name : slots.textures)
+        out.textures.push_back(resolve_texture(name));
+    out.storage_textures.reserve(slots.storage_textures.size());
+    for (const std::string& name : slots.storage_textures)
+        out.storage_textures.push_back(resolve_texture(name));
 
     out.storage.reserve(slots.storage.size());
     for (const std::string& name : slots.storage) {
@@ -505,9 +507,11 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
                     // the pair that makes the group-2 fallback below a cached-row index.
                     [[maybe_unused]] bool fragment, [[maybe_unused]] std::size_t stage_slot,
                     [[maybe_unused]] const MaterialRecord* material,
-                    [[maybe_unused]] const ShaderPassMatrices* pass) {
+                    [[maybe_unused]] const ShaderPassMatrices* pass,
+                    [[maybe_unused]] bool storage_texture) {
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
-    if (material && mesh.shared_plugin_textures && !material->plugin_textures.empty()) {
+    if (!storage_texture && material && mesh.shared_plugin_textures &&
+        !material->plugin_textures.empty()) {
         const auto& stage_textures =
             (fragment ? state.pinned_fragment_slots : state.pinned_vertex_slots)[variant].textures;
         const std::uint64_t slot_key =
@@ -571,12 +575,14 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
 #endif
     const auto& resolved_stage =
         (fragment ? state.pinned_fragment_resolved : state.pinned_vertex_resolved)[variant];
-    if (stage_slot >= resolved_stage.textures.size()) {
+    const auto& resolved_list =
+        storage_texture ? resolved_stage.storage_textures : resolved_stage.textures;
+    if (stage_slot >= resolved_list.size()) {
         gpu_error(
             ("pinned variant declares an out-of-range resource slot '" + name + "'.").c_str());
         return {};
     }
-    const GpuState::PinnedResolvedTexture& resolved = resolved_stage.textures[stage_slot];
+    const GpuState::PinnedResolvedTexture& resolved = resolved_list[stage_slot];
     using K = GpuState::PinnedResolvedTexture::Kind;
     switch (resolved.kind) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
@@ -651,13 +657,15 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
     // The receiver's group 2, resolved from its own cached rows exactly as
     // the Standard family's is. Asked after the material slot table because
     // the two name sets are disjoint and material textures are the common case.
-    if (const PinnedResource shadow =
-            shadow_resource_at(state,
-                               (fragment ? state.pinned_fragment_shadow_rows
-                                         : state.pinned_vertex_shadow_rows)[variant],
-                               stage_slot);
-        shadow.texture != nullptr) {
-        return shadow;
+    if (!storage_texture) {
+        if (const PinnedResource shadow =
+                shadow_resource_at(state,
+                                   (fragment ? state.pinned_fragment_shadow_rows
+                                             : state.pinned_vertex_shadow_rows)[variant],
+                                   stage_slot);
+            shadow.texture != nullptr) {
+            return shadow;
+        }
     }
 #endif
     gpu_error(("pinned variant declares an unmapped resource '" + name + "'.").c_str());
@@ -1356,7 +1364,15 @@ void draw_pinned_variant(
     const PinnedStageSlots& pinned_fragment = state.pinned_fragment_slots[pinned_variant];
     const auto fragment_textures = [&](const std::string& name, std::size_t slot) {
         const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant, true,
-                                                            slot, material, pass_matrices);
+                                                            slot, material, pass_matrices, false);
+        return SDL_GPUTextureSamplerBinding{
+            resource.texture,
+            resource.sampler,
+        };
+    };
+    const auto fragment_storage_textures = [&](const std::string& name, std::size_t slot) {
+        const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant, true,
+                                                            slot, material, pass_matrices, true);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1434,8 +1450,16 @@ void draw_pinned_variant(
         if (const auto velocity = velocity_texture_for(state, geometry_state, item.mesh, name))
             return *velocity;
 #endif
-        const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant,
-                                                            false, slot, material, pass_matrices);
+        const PinnedResource resource = pinned_resource_for(
+            state, mesh, name, pinned_variant, false, slot, material, pass_matrices, false);
+        return SDL_GPUTextureSamplerBinding{
+            resource.texture,
+            resource.sampler,
+        };
+    };
+    const auto vertex_storage_textures = [&](const std::string& name, std::size_t slot) {
+        const PinnedResource resource = pinned_resource_for(
+            state, mesh, name, pinned_variant, false, slot, material, pass_matrices, true);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1469,13 +1493,13 @@ void draw_pinned_variant(
     push_stage_uniforms(command, pinned_fragment, true, "pinned variant", fragment_uniforms,
                         &state.pass_uniforms);
     bind_stage_textures(pass, pinned_fragment, true, "pinned variant fragment", fragment_textures,
-                        &state.pass_uniforms);
+                        fragment_storage_textures, &state.pass_uniforms);
     bind_stage_storage(pass, pinned_fragment, true, "pinned variant fragment",
                        state.storage_binding_scratch, fragment_storage, &state.pass_uniforms);
     bind_stage_storage(pass, pinned_vertex, false, "pinned variant vertex",
                        state.storage_binding_scratch, vertex_storage, &state.pass_uniforms);
     bind_stage_textures(pass, pinned_vertex, false, "pinned variant vertex", vertex_textures,
-                        &state.pass_uniforms);
+                        vertex_storage_textures, &state.pass_uniforms);
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,
                                       instanced_draw ? mesh.instances : nullptr, pinned_colors,
                                       &state.pass_uniforms);

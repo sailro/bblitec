@@ -1419,8 +1419,16 @@ namespace {
     return true;
 }
 
+struct OpaqueWorldBounds {
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float cz = 0.0f;
+    float radius = -1.0f;
+};
+
 /**
- * Coarse front-to-back camera-space depth bucket for a mesh's world-space near-Z.
+ * Coarse front-to-back camera-space depth bucket for a mesh's world-space near-Z, and optionally
+ * its conservative world-space bounding sphere for overlap-safe color-pass sorting.
  * View row 2 is always camera forward (+Z forward regardless of handedness), so smaller
  * near-Z is closer to the camera. Quantizing positive clamped near-Z via IEEE-754 top 9
  * bits gives monotonic power-of-two (1-octave) logarithmic depth rings (preserving
@@ -1432,7 +1440,8 @@ namespace {
 [[nodiscard]] std::uint16_t compute_opaque_depth_bucket(const Scene& scene, const Engine& engine,
                                                         const MeshRecord& record,
                                                         const GpuMesh& mesh,
-                                                        const std::array<float, 16>& view) {
+                                                        const std::array<float, 16>* view,
+                                                        OpaqueWorldBounds* out_bounds = nullptr) {
     const std::array<float, 16> world = mesh_block_world(scene, engine, record);
     float wx = world[12];
     float wy = world[13];
@@ -1447,6 +1456,7 @@ namespace {
             has_sphere = true;
         }
     }
+    bool bounds_valid = false;
     if (has_sphere) {
         const float cx = local_sphere[0];
         const float cy = local_sphere[1];
@@ -1460,9 +1470,21 @@ namespace {
         const float max_scale_sq = (std::max)(sx2, (std::max)(sy2, sz2));
         if (std::isfinite(max_scale_sq) && max_scale_sq > 0.0f) {
             world_radius = local_sphere[3] * std::sqrt(max_scale_sq);
+            bounds_valid = std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz) &&
+                           std::isfinite(world_radius) && !record.skinned &&
+                           !record.morph_targets_attached && !record.has_vat;
         }
     }
-    const float z_center = view[2] * wx + view[6] * wy + view[10] * wz + view[14];
+    if (out_bounds) {
+        if (bounds_valid)
+            *out_bounds = {wx, wy, wz, world_radius};
+        else
+            *out_bounds = {};
+    }
+    if (!view)
+        return 0u;
+    const auto& v = *view;
+    const float z_center = v[2] * wx + v[6] * wy + v[10] * wz + v[14];
     const float near_z = z_center - world_radius;
     if (!std::isfinite(near_z))
         return 0xFFFFu;
@@ -1572,30 +1594,78 @@ void draw_sorted_opaque_list(GpuState& state, const Scene& draw_context, const E
                 stage.immutable_ptr.fill(nullptr);
             run_resolved_stage_blocks = false;
         }
+        const auto less_key = [](const GpuState::SortedDrawEntry& a,
+                                 const GpuState::SortedDrawEntry& b) {
+            if (a.tier != b.tier)
+                return a.tier < b.tier;
+            // Preserve exact original relative order among depth-biased draws.
+            if (a.tier == 2u)
+                return a.cmd_index < b.cmd_index;
+            if (a.depth_bucket != b.depth_bucket)
+                return a.depth_bucket < b.depth_bucket;
+            if (a.material_kind != b.material_kind)
+                return a.material_kind < b.material_kind;
+            if (a.resolved_variant != b.resolved_variant)
+                return a.resolved_variant < b.resolved_variant;
+            if (a.pipeline != b.pipeline)
+                return a.pipeline < b.pipeline;
+            if (a.material_value != b.material_value)
+                return a.material_value < b.material_value;
+            if (a.vertices != b.vertices)
+                return std::less<const SDL_GPUBuffer*>{}(a.vertices, b.vertices);
+            if (a.indices != b.indices)
+                return std::less<const SDL_GPUBuffer*>{}(a.indices, b.indices);
+            return a.cmd_index < b.cmd_index;
+        };
         if (run.size() > 1u) {
-            std::sort(run.begin(), run.end(),
-                      [](const GpuState::SortedDrawEntry& a, const GpuState::SortedDrawEntry& b) {
-                          if (a.tier != b.tier)
-                              return a.tier < b.tier;
-                          // Preserve exact original relative order among depth-biased draws.
-                          if (a.tier == 2u)
-                              return a.cmd_index < b.cmd_index;
-                          if (a.depth_bucket != b.depth_bucket)
-                              return a.depth_bucket < b.depth_bucket;
-                          if (a.material_kind != b.material_kind)
-                              return a.material_kind < b.material_kind;
-                          if (a.resolved_variant != b.resolved_variant)
-                              return a.resolved_variant < b.resolved_variant;
-                          if (a.pipeline != b.pipeline)
-                              return a.pipeline < b.pipeline;
-                          if (a.material_value != b.material_value)
-                              return a.material_value < b.material_value;
-                          if (a.vertices != b.vertices)
-                              return std::less<const SDL_GPUBuffer*>{}(a.vertices, b.vertices);
-                          if (a.indices != b.indices)
-                              return std::less<const SDL_GPUBuffer*>{}(a.indices, b.indices);
-                          return a.cmd_index < b.cmd_index;
-                      });
+            if (depth_only_pass || shadow_pass) {
+                // Depth-only / shadow passes write no colour, so depth max/min is order-invariant.
+                std::sort(run.begin(), run.end(), less_key);
+            } else if (run.size() <= 256u) {
+                // Colour passes preserve exact scene order between any two draws whose world-space
+                // bounding spheres overlap (so coplanar geometry ties identically to scene order),
+                // while sorting non-overlapping draws front-to-back and by state.
+                const auto spheres_overlap = [](const GpuState::SortedDrawEntry& a,
+                                                const GpuState::SortedDrawEntry& b) noexcept {
+                    if (a.world_radius < 0.0f || b.world_radius < 0.0f)
+                        return true;
+                    const float r = (a.world_radius + b.world_radius) * 1.01f + 1e-3f;
+                    const float dx = a.world_cx - b.world_cx;
+                    const float dy = a.world_cy - b.world_cy;
+                    const float dz = a.world_cz - b.world_cz;
+                    return dx * dx + dy * dy + dz * dz <= r * r;
+                };
+                const std::size_t n = run.size();
+                auto& in_degree = state.sorted_draw_in_degree;
+                auto& emitted = state.sorted_draw_emitted;
+                auto& scratch = state.sorted_draw_scratch;
+                in_degree.assign(n, 0u);
+                emitted.assign(n, 0u);
+                scratch.clear();
+                scratch.reserve(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    for (std::size_t j = i + 1u; j < n; ++j) {
+                        if (spheres_overlap(run[i], run[j]))
+                            ++in_degree[j];
+                    }
+                }
+                for (std::size_t step = 0; step < n; ++step) {
+                    std::size_t best = n;
+                    for (std::size_t i = 0; i < n; ++i) {
+                        if (emitted[i] || in_degree[i] != 0u)
+                            continue;
+                        if (best == n || less_key(run[i], run[best]))
+                            best = i;
+                    }
+                    emitted[best] = 1u;
+                    scratch.push_back(run[best]);
+                    for (std::size_t j = best + 1u; j < n; ++j) {
+                        if (!emitted[j] && spheres_overlap(run[best], run[j]))
+                            --in_degree[j];
+                    }
+                }
+                run.swap(scratch);
+            }
         }
         for (const GpuState::SortedDrawEntry& entry : run)
             draw_one(list.commands[entry.cmd_index], &entry);
@@ -1661,14 +1731,20 @@ void draw_sorted_opaque_list(GpuState& state, const Scene& draw_context, const E
         }
         const GpuMesh& mesh = draw_meshes[draw.item_index];
         std::uint16_t depth_bucket = 0u;
-        if (!shadow_pass && sort_view != nullptr && tier < 2u &&
+        OpaqueWorldBounds world_bounds{};
+        const bool need_color_bounds = !depth_only_pass && !shadow_pass;
+        const std::array<float, 16>* bucket_view =
+            (!shadow_pass && tier < 2u) ? sort_view : nullptr;
+        if ((need_color_bounds || bucket_view != nullptr) &&
             draw.item.mesh.value < engine.meshes.size()) {
             depth_bucket = compute_opaque_depth_bucket(
-                draw_context, engine, handle_at(engine.meshes, draw.item.mesh), mesh, *sort_view);
+                draw_context, engine, handle_at(engine.meshes, draw.item.mesh), mesh, bucket_view,
+                need_color_bounds ? &world_bounds : nullptr);
         }
         run.push_back({idx, static_cast<std::uint8_t>(draw.item.material_kind), tier, depth_bucket,
                        draw.pipeline, resolved_variant, resolved_features, draw.item.material.value,
-                       mesh.vertices, mesh.indices, use_no_discard});
+                       mesh.vertices, mesh.indices, use_no_discard, world_bounds.cx,
+                       world_bounds.cy, world_bounds.cz, world_bounds.radius});
     }
     if (has_run)
         flush_run();
@@ -3423,7 +3499,7 @@ public:
                             const std::uint32_t mip = static_cast<std::uint32_t>(idx / 6u);
                             int face_width = static_cast<int>(std::max(env_width >> mip, 1u));
                             int face_height = face_width;
-                            predecoded_env_faces[idx].half_pixels = decode_rgbd(
+                            predecoded_env_faces[idx].half_pixels = decode_rgbd_cube_face(
                                 environment.specular_faces[idx], face_width, face_height);
                             predecoded_env_faces[idx].width = face_width;
                             predecoded_env_faces[idx].height = face_height;

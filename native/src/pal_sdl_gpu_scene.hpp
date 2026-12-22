@@ -1498,6 +1498,7 @@ struct GpuState : SdlGpuDevice {
     struct PinnedResolvedStage {
         std::vector<PinnedUniformKind> uniforms;
         std::vector<PinnedResolvedTexture> textures;
+        std::vector<PinnedResolvedTexture> storage_textures;
         std::vector<PinnedStorageKind> storage;
     };
     std::vector<PinnedResolvedStage> pinned_vertex_resolved;
@@ -1692,8 +1693,17 @@ struct GpuState : SdlGpuDevice {
         const SDL_GPUBuffer* indices = nullptr;
         // `evaluate_shader_no_discard`'s answer when the sort already evaluated and counted it.
         std::optional<bool> use_no_discard{};
+        // World-space bounding sphere for overlap-safe color-pass sorting; negative radius means
+        // unknown or deformed bounds (conservatively treated as overlapping any other draw).
+        float world_cx = 0.0f;
+        float world_cy = 0.0f;
+        float world_cz = 0.0f;
+        float world_radius = -1.0f;
     };
     std::vector<SortedDrawEntry> sorted_draw_order;
+    std::vector<std::uint16_t> sorted_draw_in_degree;
+    std::vector<std::uint8_t> sorted_draw_emitted;
+    std::vector<SortedDrawEntry> sorted_draw_scratch;
 #if BBLITE_PINNED_MATERIAL_VARIANTS
     struct CachedMeshBlock {
         std::uint64_t serial = 0;
@@ -2320,7 +2330,8 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
                     [[maybe_unused]] bool fragment, [[maybe_unused]] std::size_t stage_slot,
                     [[maybe_unused]] const MaterialRecord* material = nullptr,
                     // The pass the draw belongs to, which a pass-dependent plugin texture reads.
-                    [[maybe_unused]] const ShaderPassMatrices* pass = nullptr);
+                    [[maybe_unused]] const ShaderPassMatrices* pass = nullptr,
+                    [[maybe_unused]] bool storage_texture = false);
 
 /**
  * Load a variant's slot maps if they are not loaded.
@@ -2763,7 +2774,7 @@ void release_area_light_emission(GpuState& state);
 const GpuState::AreaLightEmissionGpu& area_light_emission_binding(const GpuState& state);
 #endif
 
-/** One RGBD face of an environment cube, decoded to RGBA16F. */
+/** One RGBD face of an environment cube, as `decode_rgbd_cube_face` returns it. */
 struct DecodedRgbdFace {
     int width = 0;
     int height = 0;

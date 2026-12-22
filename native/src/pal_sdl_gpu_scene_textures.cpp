@@ -733,7 +733,7 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
             int face_width = static_cast<int>(std::max(width >> mip, 1u));
             int face_height = face_width;
             local_predecoded_faces[idx].half_pixels =
-                decode_rgbd(environment.specular_faces[idx], face_width, face_height);
+                decode_rgbd_cube_face(environment.specular_faces[idx], face_width, face_height);
             local_predecoded_faces[idx].width = face_width;
             local_predecoded_faces[idx].height = face_height;
         };

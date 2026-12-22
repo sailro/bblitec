@@ -699,14 +699,23 @@ inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots&
                                      static_cast<Uint32>(bindings.size()));
 }
 
-template <typename Resolve>
+template <typename ResolveSampled, typename ResolveStorage>
 inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
-                                bool fragment, const char* what, Resolve resolve,
+                                bool fragment, const char* what, ResolveSampled resolve_sampled,
+                                ResolveStorage resolve_storage,
                                 SdlPassUniformCache* pass_cache = nullptr) {
     // Reuse capacity across draws on the render thread instead of heap-allocating
     // binding vectors per stage per draw.
     static thread_local StageTextureBindingScratch scratch;
-    bind_stage_textures(pass, slots, fragment, what, scratch, resolve, resolve, pass_cache);
+    bind_stage_textures(pass, slots, fragment, what, scratch, resolve_sampled, resolve_storage,
+                        pass_cache);
+}
+
+template <typename Resolve>
+inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
+                                bool fragment, const char* what, Resolve resolve,
+                                SdlPassUniformCache* pass_cache = nullptr) {
+    bind_stage_textures(pass, slots, fragment, what, resolve, resolve, pass_cache);
 }
 
 /**
@@ -1032,21 +1041,18 @@ struct SdlCopyTextureDestination final : GpuObject {
     SDL_GPUTextureRegion target;
     std::vector<OwnedSdlTransfer>& transfers;
     Uint32 pixels_per_row, rows_per_layer;
-    std::size_t flip_row_bytes;
     SdlCopyTextureDestination(SDL_GPUDevice* owner, SDL_GPUCopyPass* command,
                               const SDL_GPUTextureRegion& destination,
                               std::vector<OwnedSdlTransfer>& leases, Uint32 pixels = 0,
-                              Uint32 rows = 0, std::size_t flipped_row = 0)
+                              Uint32 rows = 0)
         : device(owner), pass(command), target(destination), transfers(leases),
-          pixels_per_row(pixels), rows_per_layer(rows), flip_row_bytes(flipped_row) {}
+          pixels_per_row(pixels), rows_per_layer(rows) {}
     const void* device_identity() const override { return device; }
     void write_texture_bytes(std::span<const std::uint8_t> bytes,
                              const GpuTextureWriteLayout& layout,
                              const GpuWriteExtent& extent) override {
         if (!pass || !target.texture)
             throw std::runtime_error("SDL texture write has no copy destination.");
-        if (flip_row_bytes && (layout.offset != 0 || extent.height > bytes.size() / flip_row_bytes))
-            throw std::runtime_error("SDL flipped image exceeds its source bytes.");
         SDL_GPUTransferBufferCreateInfo info{};
         info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
         info.size = gpu_u32(bytes.size());
@@ -1056,14 +1062,7 @@ struct SdlCopyTextureDestination final : GpuObject {
         void* mapped = SDL_MapGPUTransferBuffer(device, transfer.get(), false);
         if (!mapped)
             gpu_error("SDL_MapGPUTransferBuffer texture batch");
-        if (flip_row_bytes) {
-            for (std::size_t row = 0; row < extent.height; ++row)
-                std::memcpy(static_cast<std::uint8_t*>(mapped) + row * flip_row_bytes,
-                            bytes.data() + (extent.height - row - 1) * flip_row_bytes,
-                            flip_row_bytes);
-        } else {
-            std::memcpy(mapped, bytes.data(), bytes.size());
-        }
+        std::memcpy(mapped, bytes.data(), bytes.size());
         SDL_UnmapGPUTransferBuffer(device, transfer.get());
         const SDL_GPUTextureTransferInfo source{
             transfer.get(), gpu_u32(layout.offset), pixels_per_row ? pixels_per_row : extent.width,

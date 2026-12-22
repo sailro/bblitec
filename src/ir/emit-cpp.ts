@@ -702,10 +702,14 @@ function held(representation: IrRepresentation): Held {
         // Lightweight copyable/comparable engine handles with a single absent
         // kind (`T | null` or `T | undefined`) are held as `std::optional<Handle>`;
         // other absent engine objects remain dynamic (`bbl::ir::EngineObject`).
+        // So does a render target that may be absent: its type also names a
+        // texture a task publishes (a `bbl::RenderTextureRef`), which no
+        // `bbl::RenderTargetHandle` holds and a texture slot takes boxed.
         case "handle":
             return representation.absent === "none"
                 ? heldHandle(representation.handle)
                 : representation.absent !== "both" &&
+                    representation.handle !== "render-target" &&
                     NATIVE_HANDLE_ARRAY_KINDS.has(representation.handle)
                   ? heldOptional(
                         representation.absent,

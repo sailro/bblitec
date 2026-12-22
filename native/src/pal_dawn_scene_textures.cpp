@@ -276,24 +276,9 @@ WGPUTexture create_environment_texture(WGPUDevice device, WGPUQueue queue,
                 }
                 source_bytes = face_data.bytes.data();
             } else {
-                // RGBD faces are Y-flipped on upload, matching the
-                // pinned uploadCubemapRGBD (BJS invertY cubemaps). The
-                // decode already hands back the upload's own type, so the
-                // flip is a row swap in place rather than a second buffer.
                 int face_width = 0;
                 int face_height = 0;
-                half_pixels = decode_rgbd(face_data, face_width, face_height);
-                const std::size_t row_channels = static_cast<std::size_t>(face_width) * 4;
-                for (int row = 0; row < face_height / 2; ++row) {
-                    const auto top =
-                        half_pixels.begin() +
-                        static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row) * row_channels);
-                    const auto bottom =
-                        half_pixels.begin() +
-                        static_cast<std::ptrdiff_t>(
-                            static_cast<std::size_t>(face_height - row - 1) * row_channels);
-                    std::swap_ranges(top, top + static_cast<std::ptrdiff_t>(row_channels), bottom);
-                }
+                half_pixels = decode_rgbd_cube_face(face_data, face_width, face_height);
                 source_bytes = reinterpret_cast<const std::uint8_t*>(half_pixels.data());
                 byte_size = half_pixels.size() * sizeof(std::uint16_t);
             }

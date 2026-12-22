@@ -610,8 +610,13 @@ template <typename List> [[nodiscard]] auto* take_recycled() noexcept {
     return list != nullptr ? list->take() : nullptr;
 }
 
+/** Heap storage aligned to `align`, allocated out-of-line from `js_gc_impl.inl`. */
+[[nodiscard]] BBLITE_GC_INLINE void* allocate_heap_bytes(std::size_t bytes, std::size_t align);
+/** Frees storage returned by `allocate_heap_bytes` with the same `align`. */
+BBLITE_GC_INLINE void free_heap_bytes(void* block, std::size_t align) noexcept;
+
 template <typename T> struct FreeBlock {
-    void operator()(T* block) const noexcept { std::allocator<T>{}.deallocate(block, 1); }
+    void operator()(T* block) const noexcept { free_heap_bytes(block, alignof(T)); }
 };
 
 /**
@@ -819,7 +824,9 @@ template <typename T, typename Tag> struct RecycledBlockAllocator {
             if (T* block = take_recycled<RecycledBlocks<T, Tag>>())
                 return block;
         }
-        return std::allocator<T>{}.allocate(count);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw std::bad_array_new_length();
+        return static_cast<T*>(allocate_heap_bytes(count * sizeof(T), alignof(T)));
     }
     void deallocate(T* block, std::size_t count) noexcept {
         if (count == 1) {
@@ -827,7 +834,7 @@ template <typename T, typename Tag> struct RecycledBlockAllocator {
             if (list != nullptr && list->keep(block))
                 return;
         }
-        std::allocator<T>{}.deallocate(block, count);
+        free_heap_bytes(block, alignof(T));
     }
     template <typename U>
     [[nodiscard]] friend bool operator==(const RecycledBlockAllocator&,

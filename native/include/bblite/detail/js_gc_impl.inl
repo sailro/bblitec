@@ -447,6 +447,19 @@ BBLITE_GC_INLINE void collect_at_frame_boundary() {
 
 namespace detail {
 
+BBLITE_GC_INLINE void* allocate_heap_bytes(std::size_t bytes, std::size_t align) {
+    if (align > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        return ::operator new(bytes, std::align_val_t{align});
+    return ::operator new(bytes);
+}
+
+BBLITE_GC_INLINE void free_heap_bytes(void* block, std::size_t align) noexcept {
+    if (align > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        ::operator delete(block, std::align_val_t{align});
+    else
+        ::operator delete(block);
+}
+
 BBLITE_GC_INLINE void* allocate_heap_node(std::size_t bytes, std::size_t align) {
     auto* storage = static_cast<std::byte*>(::operator new(align + bytes));
     set_node_block_chunk(storage + align, nullptr);

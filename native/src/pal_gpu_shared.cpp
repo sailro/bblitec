@@ -128,6 +128,22 @@ std::vector<std::uint16_t> decode_rgbd(const TextureData& texture_data, int& wid
     }
     return result;
 }
+
+std::vector<std::uint16_t> decode_rgbd_cube_face(const TextureData& texture_data, int& width,
+                                                 int& height) {
+    // RGBD faces are Y-flipped on upload, matching the pinned
+    // uploadCubemapRGBD (BJS invertY cubemaps). The decode already hands
+    // back the upload's own type, so the flip is a row swap in place rather
+    // than a second buffer.
+    std::vector<std::uint16_t> half_pixels = decode_rgbd(texture_data, width, height);
+    const auto row_channels = static_cast<std::ptrdiff_t>(width) * 4;
+    for (int row = 0; row < height / 2; ++row) {
+        const auto top = half_pixels.begin() + row * row_channels;
+        const auto bottom = half_pixels.begin() + (height - row - 1) * row_channels;
+        std::swap_ranges(top, top + row_channels, bottom);
+    }
+    return half_pixels;
+}
 #endif
 
 bool environment_cube_present(const EnvironmentState& environment) {

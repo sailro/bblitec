@@ -5412,11 +5412,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::render_task_targets\(.*\)\.rt;/);
     assert.match(
         cpp,
-        /std::optional<bbl::RenderTargetHandle> l\d+_rst = bbl::ir::optional_engine_handle<bbl::RenderTargetHandle>\(bbl::render_task_targets\(.*\)\.rst\);/,
-    );
-    assert.match(
-        cpp,
-        /bbl::OverlayTargets\{l\d+_rt, \(l\d+_rst\)\.value_or\(bbl::RenderTargetHandle\{\}\)\}/,
+        /bbl::ir::unbox_engine_or_none<bbl::RenderTargetHandle>\(/,
     );
     assert.match(
         cpp,
