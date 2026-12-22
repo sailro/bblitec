@@ -736,8 +736,11 @@ interface LoweredShaderProgram {
 }
 
 export class RendererLowerer {
-    /** Each program's lowering, by name: the variant table, the shader modules and the reflection read one. */
-    private readonly loweredPrograms = new Map<string, LoweredShaderProgram>();
+    /** Each program's lowering, keyed by program object identity: the variant table, the shader modules and the reflection read one. */
+    private readonly loweredPrograms = new WeakMap<
+        CompiledShaderProgram,
+        LoweredShaderProgram
+    >();
 
     public constructor(private readonly context: LoweringContext) {}
 
@@ -775,7 +778,7 @@ export class RendererLowerer {
     private loweredProgram(
         source: CompiledShaderProgram,
     ): LoweredShaderProgram {
-        let lowered = this.loweredPrograms.get(source.name);
+        let lowered = this.loweredPrograms.get(source);
         if (!lowered) {
             const program = stripDeadBlendFragment(
                 lowerWgslShaderProgram(source),
@@ -788,7 +791,7 @@ export class RendererLowerer {
                     source.defines ?? [],
                 ),
             };
-            this.loweredPrograms.set(source.name, lowered);
+            this.loweredPrograms.set(source, lowered);
         }
         return lowered;
     }
