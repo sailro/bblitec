@@ -160,6 +160,20 @@ struct BootProfile {
     // (presenting, building its presenter), then its updates of the document.
     std::atomic<std::uint64_t> realm_document_queued_us{0};
     std::atomic<std::uint64_t> realm_document_update_us{0};
+    /** What ended a wait of the realm's loop: the work it found on waking. */
+    enum class WaitCause : std::uint8_t {
+        task,
+        raf,
+        completion,
+        event,
+        timer, // a timer's deadline, nothing queued
+        stop,  // the loop closed or terminated
+    };
+    static constexpr std::array<const char*, 6> wait_cause_names{"task", "raf",   "comp",
+                                                                 "evt",  "timer", "stop"};
+    // `realm_wait_us` by `WaitCause`, and the waits each ended.
+    std::array<std::atomic<std::uint64_t>, wait_cause_names.size()> realm_wait_cause_counts{};
+    std::array<std::atomic<std::uint64_t>, wait_cause_names.size()> realm_wait_cause_us{};
     // High 8 bits: RealmTurnKind; low 56 bits: steady_clock start timestamp in us.
     std::atomic<std::uint64_t> open_turn_packed{0};
 
@@ -212,6 +226,13 @@ struct BootProfile {
                                            std::memory_order_relaxed);
         if (now_us > served_from)
             realm_document_update_us.fetch_add(now_us - served_from, std::memory_order_relaxed);
+    }
+
+    /** One wait of the realm's loop, `elapsed_us` long, that `cause` ended. */
+    void record_wait_cause(WaitCause cause, std::uint64_t elapsed_us) noexcept {
+        const auto kind = static_cast<std::size_t>(cause);
+        realm_wait_cause_counts[kind].fetch_add(1, std::memory_order_relaxed);
+        realm_wait_cause_us[kind].fetch_add(elapsed_us, std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::atomic<std::uint64_t>& realm_bucket(RealmTurnKind kind) noexcept {
@@ -395,35 +416,44 @@ struct BootProfile {
         const auto us_to_ms = [](std::uint64_t us) noexcept {
             return static_cast<double>(us) / 1000.0;
         };
-        // `doc_callers`: count/blocked milliseconds of each caller that waited.
+        // `name:count/milliseconds` of each kind that counted, or "none".
+        const auto by_kind = [&](char* text, std::size_t size, const auto& names,
+                                 const auto& counts, const auto& micros) noexcept {
+            std::size_t used = 0;
+            for (std::size_t kind = 0; kind < names.size(); ++kind) {
+                const std::uint64_t count = counts[kind].load(std::memory_order_relaxed);
+                if (count == 0)
+                    continue;
+                const int written = std::snprintf(
+                    text + used, size - used, "%s%s:%llu/%.1f", used ? "," : "", names[kind],
+                    static_cast<unsigned long long>(count), to_ms(micros[kind]));
+                if (written < 0 || static_cast<std::size_t>(written) >= size - used)
+                    break;
+                used += static_cast<std::size_t>(written);
+            }
+        };
+        // `doc_callers`: each caller that waited on the display, and its blocked time.
         char callers[320] = "none";
-        std::size_t used = 0;
-        for (std::size_t kind = 0; kind < document_sync_names.size(); ++kind) {
-            const std::uint64_t count =
-                realm_document_sync_counts[kind].load(std::memory_order_relaxed);
-            if (count == 0)
-                continue;
-            const int written = std::snprintf(
-                callers + used, sizeof callers - used, "%s%s:%llu/%.1f", used ? "," : "",
-                document_sync_names[kind], static_cast<unsigned long long>(count),
-                to_ms(realm_document_sync_us[kind]));
-            if (written < 0 || static_cast<std::size_t>(written) >= sizeof callers - used)
-                break;
-            used += static_cast<std::size_t>(written);
-        }
+        by_kind(callers, sizeof callers, document_sync_names, realm_document_sync_counts,
+                realm_document_sync_us);
+        // `wait_causes`: what ended the loop's completed waits, and the time each waited.
+        char wait_causes[192] = "none";
+        by_kind(wait_causes, sizeof wait_causes, wait_cause_names, realm_wait_cause_counts,
+                realm_wait_cause_us);
         std::fprintf(
             stderr,
             "[cpu][boot-realm] stage=%s init_ms=%.3f wait_ms=%.3f task_ms=%.3f "
             "raf_ms=%.3f comp_ms=%.3f evt_ms=%.3f turns=%llu max_turn_ms=%.3f "
             "blocked_doc_ms=%.3f blocked_gfx_ms=%.3f doc_syncs=%llu "
-            "doc_queued_ms=%.3f doc_update_ms=%.3f doc_callers=%s\n",
+            "doc_queued_ms=%.3f doc_update_ms=%.3f doc_callers=%s wait_causes=%s\n",
             stage, us_to_ms(init_us), us_to_ms(wait_us), us_to_ms(task_us), us_to_ms(raf_us),
             us_to_ms(comp_us), us_to_ms(evt_us), static_cast<unsigned long long>(turns),
             us_to_ms(max_turn_us), to_ms(realm_blocked_document_us),
             to_ms(realm_blocked_graphics_us),
             static_cast<unsigned long long>(
                 realm_document_syncs.load(std::memory_order_relaxed)),
-            to_ms(realm_document_queued_us), to_ms(realm_document_update_us), callers);
+            to_ms(realm_document_queued_us), to_ms(realm_document_update_us), callers,
+            wait_causes);
     }
 };
 

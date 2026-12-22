@@ -697,6 +697,18 @@ private:
     Tag tag_;
 };
 
+namespace detail {
+/**
+ * The ReferenceError of a binding read or written in its temporal dead zone.
+ * One function for every `Binding<T>`, out of line: a read is a test and a
+ * branch at its site, and no instantiation builds the message.
+ */
+[[noreturn]] BBLITE_NOINLINE inline void throw_uninitialized_binding(const char* name) {
+    throw js::NamedError("ReferenceError",
+                         std::string("Cannot access '") + name + "' before initialization");
+}
+} // namespace detail
+
 /**
  * A `let`, `const` or class binding a closure or a function may read before
  * its declaration runs: reading or writing it then is JavaScript's
@@ -708,9 +720,8 @@ public:
     explicit Binding(T value) : value_(std::move(value)) {}
     /** The bound value, to read or to write. */
     [[nodiscard]] T& ref(const char* name) {
-        if (!value_)
-            throw js::NamedError("ReferenceError",
-                                 std::string("Cannot access '") + name + "' before initialization");
+        if (!value_) [[unlikely]]
+            detail::throw_uninitialized_binding(name);
         return *value_;
     }
     /** The declaration's run: the binding's first value. */
@@ -5549,6 +5560,18 @@ struct ResolvedMethod {
     if (method.thunk)
         return method.thunk(object, arguments);
     return call(method.callable, object, arguments);
+}
+
+/**
+ * Whether the method `resolve_method` read, before the call's arguments ran,
+ * is a tagged closure matching `tag`: a retaining handle to its environment,
+ * so the site calls the typed body of the function it read, whatever the
+ * arguments made of the property since. A class method (a thunk) is none.
+ */
+template <typename Environment>
+[[nodiscard]] inline TaggedClosureEnv<Environment>
+calls_tagged_closure(const ResolvedMethod& method, const void* tag) noexcept {
+    return calls_tagged_closure<Environment>(method.callable, tag);
 }
 
 namespace detail {

@@ -4787,6 +4787,93 @@ console.log(
     return expectNodeOutput(t, "speculative-self-replace", cpp, source);
 });
 
+test("reads a method before arguments that run code, then calls the typed body of the closure it read, as Node does", (t) => {
+    const source = `interface Stepper {
+    step(delta: number, extra: number): number;
+}
+const log: string[] = [];
+let calls = 0;
+function bump(label: string): number {
+    log.push(label);
+    return ++calls;
+}
+function fail(): number {
+    log.push("fail");
+    throw new Error("argument");
+}
+function makeStepper(seed: number, extraKey: string): Stepper {
+    let n = seed;
+    const obj: Record<string, unknown> = {
+        step(delta: number, extra: number): number {
+            n += delta * 100 + extra;
+            return n;
+        },
+    };
+    obj[extraKey] = 1;
+    return obj as unknown as Stepper;
+}
+function replace(s: Stepper): number {
+    (s as unknown as Record<string, unknown>).step = (delta: number, extra: number): number => -(delta * 100 + extra);
+    return bump("replace");
+}
+function invoke(s: Stepper): number {
+    return s.step(bump("first"), bump("second"));
+}
+function invokeReplacing(s: Stepper): number {
+    return s.step(replace(s), bump("after"));
+}
+function invokeThrowing(s: Stepper): number {
+    return s.step(bump("before"), fail());
+}
+function attempt(run: () => number): string {
+    try {
+        return String(run());
+    } catch (error) {
+        return error instanceof TypeError ? "TypeError" : (error as Error).message;
+    }
+}
+const key = ["ex", "tra"].join("");
+const stepKey = ["st", "ep"].join("");
+const a = makeStepper(1, key);
+const fallback: Record<string, unknown> = {};
+fallback[stepKey] = (delta: number, extra: number): number => delta * 3 + extra;
+const missing: Record<string, unknown> = {};
+missing[key] = 1;
+const items: unknown[] = [a, fallback, missing, null];
+const results = [
+    // The closure the site speculates on: its typed body, the arguments in order.
+    attempt(() => invoke(items[0] as Stepper)),
+    // An argument replaces the method: the one read before it is called.
+    attempt(() => invokeReplacing(items[0] as Stepper)),
+    // The replacement, and another object's function: the call of the method read.
+    attempt(() => invoke(items[0] as Stepper)),
+    attempt(() => invoke(items[1] as Stepper)),
+    // An argument throws after the first ran: nothing is called.
+    attempt(() => invokeThrowing(items[1] as Stepper)),
+    // No method: the arguments run, then the call throws.
+    attempt(() => invoke(items[2] as Stepper)),
+    // No receiver: the read throws before any argument runs.
+    attempt(() => invoke(items[3] as Stepper)),
+];
+console.log(results.join(" "), calls, log.join(","));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "speculative-read-first.ts",
+    });
+    // The receiver, the method read off it, each argument in order, then
+    // the guarded typed body over the method read, else its call.
+    assert.match(
+        cpp,
+        /const bbl::ir::Value&? (t\d+) = [^;]*; const bbl::ir::ResolvedMethod (t\d+) = bbl::ir::resolve_method\(\1, "step", [^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"first"[^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"second"[^;]*\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_step_tag\)\) return f\d+_step\(\5->c0, \3, \4\);[^\n]*return bbl::ir::unbox<double>\(bbl::ir::call_resolved_method\(\2, \1, std::array<bbl::ir::Value, 2>\{bbl::ir::box\(\3\), bbl::ir::box\(\4\)\}\)\); \}\(\)/,
+    );
+    // No argument that runs code is spelled inside a branch or the fallback.
+    assert.doesNotMatch(
+        cpp,
+        /calls_tagged_closure<env_\d+>\(t\d+, &f\d+_step_tag\)\) return [^;]*f\d+_(?:bump|replace|fail)\(/,
+    );
+    return expectNodeOutput(t, "speculative-read-first", cpp, source);
+});
+
 test("D9 generic dynamic/boxing elimination passes preserve exact JS runtime semantics", (t) => {
     const source = `
 // 1. TypedArray WeakMap/WeakSet native + boxed cross-boundary identity

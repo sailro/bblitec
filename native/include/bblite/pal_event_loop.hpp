@@ -1011,6 +1011,28 @@ private:
         if (rendering_update_)
             turn([&] { rendering_update_(); });
     }
+    /**
+     * What ended a wait, for the boot profile: the kind of the task the loop
+     * runs next, a timer's deadline where none is queued. The inbox is locked.
+     */
+    [[nodiscard]] BootProfile::WaitCause wake_cause() const {
+        using Cause = BootProfile::WaitCause;
+        const Inbox::QueuedTask* next = nullptr;
+        if (!inbox_->priority_tasks_.empty())
+            next = &inbox_->priority_tasks_.front();
+        else if (!inbox_->tasks_.empty())
+            next = &inbox_->tasks_.front();
+        if (next == nullptr)
+            return inbox_->closed_ || inbox_->terminated() ? Cause::stop : Cause::timer;
+        if (std::holds_alternative<Task>(*next))
+            return Cause::task;
+        if (std::holds_alternative<Inbox::AnimationTick>(*next))
+            return Cause::raf;
+        const auto& event = std::get<std::unique_ptr<ExternalEvent>>(*next);
+        if (dynamic_cast<const CompletionEvent*>(event.get()) != nullptr)
+            return Cause::completion;
+        return Cause::event;
+    }
     bool dispatch_one(bool wait) {
         BootProfile* boot_ptr =
             profile_boot_ && boot_profile().profiling_boot() ? &boot_profile() : nullptr;
@@ -1033,6 +1055,7 @@ private:
                 const auto ready = [&] {
                     return has_tasks() || inbox_->closed_ || inbox_->terminated();
                 };
+                const std::uint64_t wait_started_us = boot_ptr ? BootProfile::now_us() : 0;
                 {
                     const BootProfile::RealmTurnTimer wait_timer(
                         boot_ptr, BootProfile::RealmTurnKind::wait);
@@ -1040,6 +1063,11 @@ private:
                         inbox_->wake_.wait(lock, ready);
                     else
                         inbox_->wake_.wait_until(lock, deadlines_.top().due, ready);
+                }
+                if (boot_ptr) {
+                    const std::uint64_t woke_us = BootProfile::now_us();
+                    boot_ptr->record_wait_cause(
+                        wake_cause(), woke_us > wait_started_us ? woke_us - wait_started_us : 0);
                 }
                 lock.unlock();
                 queue_due_timers();

@@ -10311,28 +10311,12 @@ class ProgramEmitter {
             (reading < 2 || !operands.some((operand) => operand.effects))
         )
             return withAwait(combine(operands.map((operand) => operand.cpp)));
-        // A read of a local no function writes (neither captured nor global)
-        // that no later operand assigns keeps its value: it needs no copy (a
-        // long string's would cost its length).
-        const stable = (operand: Operand, index: number): boolean => {
-            if (bindOnce?.has(index) || operand.effects) return false;
-            const local = operand.local;
-            return (
-                operand.constant ||
-                (local !== undefined &&
-                    !local.captured &&
-                    !this.globals.has(local) &&
-                    operands
-                        .slice(index + 1)
-                        .every((later) => !later.assigns?.has(local)))
-            );
-        };
         // One operand that is not stable, which assigns no local another
         // reads, is the only one whose value its order changes: the others'
         // reads are the same before and after it, so none needs a copy (and
         // an await in it stays in the coroutine).
         const unstable = operands.filter(
-            (operand, index) => !stable(operand, index),
+            (_, index) => !this.stableOperand(operands, index, bindOnce),
         );
         if (
             !hasBindOnce &&
@@ -10348,18 +10332,7 @@ class ProgramEmitter {
             )
         )
             return withAwait(combine(operands.map((operand) => operand.cpp)));
-        const names = operands.map((operand, index) =>
-            stable(operand, index) ? operand.cpp : this.temporary(),
-        );
-        const declarations = operands.flatMap((operand, index) =>
-            stable(operand, index)
-                ? []
-                : [
-                      this.evaluatedOnce("auto", names[index]!, operand.cpp, {
-                          maybeUnused: true,
-                      }),
-                  ],
-        );
+        const { names, declarations } = this.boundOperands(operands, bindOnce);
         const { value: combined, awaitNode: combineAwait } = this.trackAwait(
             () => combine(names),
         );
@@ -10372,6 +10345,58 @@ class ProgramEmitter {
             held: combined.held,
             ...(combined.promise ? { promise: true as const } : {}),
         };
+    }
+
+    /**
+     * Whether the operand at `index` keeps its value while the later ones
+     * run, so it needs no copy (a long string's would cost its length): a
+     * constant, or a read of a local no function writes (neither captured
+     * nor global) that no later operand assigns. None in `bindOnce` is.
+     */
+    private stableOperand(
+        operands: readonly Operand[],
+        index: number,
+        bindOnce?: ReadonlySet<number>,
+    ): boolean {
+        const operand = operands[index]!;
+        if (bindOnce?.has(index) || operand.effects) return false;
+        const local = operand.local;
+        return (
+            operand.constant ||
+            (local !== undefined &&
+                !local.captured &&
+                !this.globals.has(local) &&
+                operands
+                    .slice(index + 1)
+                    .every((later) => !later.assigns?.has(local)))
+        );
+    }
+
+    /**
+     * Operands evaluated in order before what combines them: each one's
+     * C++ where it is stable (`stableOperand`), else the temporary that
+     * takes its value, with the temporaries' declarations.
+     */
+    private boundOperands(
+        operands: readonly Operand[],
+        bindOnce?: ReadonlySet<number>,
+    ): { readonly names: string[]; readonly declarations: string[] } {
+        const stable = operands.map((_, index) =>
+            this.stableOperand(operands, index, bindOnce),
+        );
+        const names = operands.map((operand, index) =>
+            stable[index] ? operand.cpp : this.temporary(),
+        );
+        const declarations = operands.flatMap((operand, index) =>
+            stable[index]
+                ? []
+                : [
+                      this.evaluatedOnce("auto", names[index]!, operand.cpp, {
+                          maybeUnused: true,
+                      }),
+                  ],
+        );
+        return { names, declarations };
     }
 
     /** The C++ type of a spelled value. */
@@ -16559,6 +16584,14 @@ class ProgramEmitter {
         );
         // Arguments that run code may replace the method: it is read first, through MethodCache.
         if (operands.some((operand) => operand.effects)) {
+            const speculative = this.speculativeReadFirstCall(
+                receiver,
+                name,
+                args,
+                scope,
+                site,
+            );
+            if (speculative) return speculative;
             const cache = this.cache("MethodCache");
             return this.callReadFirst(
                 this.boxed(receiver, node),
@@ -16936,38 +16969,18 @@ class ProgramEmitter {
         site: IrExpression,
     ): Spelled | undefined {
         const candidates = this.storage.speculativeValueTargets(site);
-        if (
-            !candidates ||
-            callee.held !== "value" ||
-            args.some((argument) => argument.spread)
-        )
-            return undefined;
-        const node = site.node;
-        const { value: argOperands, awaitNode } = this.trackAwait(() =>
-            args.map((argument): Operand => {
-                const operand = this.operand(argument.value, scope);
-                return operand.held === "void"
-                    ? {
-                          ...operand,
-                          cpp: this.boxed(operand, node),
-                          held: "value",
-                      }
-                    : operand;
-            }),
-        );
-        // The dispatch is a lambda, where a coroutine cannot suspend
-        // (`immediate`): a call that awaits keeps its dynamic call.
-        if (callee.awaitNode !== undefined || awaitNode !== undefined)
-            return undefined;
-        const result = this.heldOf(site);
-        const targets = this.speculativeClosureTargets(
+        if (!candidates || callee.held !== "value") return undefined;
+        const speculated = this.speculativeArguments(
             candidates,
-            argOperands,
-            result,
+            args,
+            scope,
+            site,
         );
-        if (targets.length === 0) return undefined;
+        if (!speculated || callee.awaitNode !== undefined) return undefined;
+        const { targets, result } = speculated;
+        const node = site.node;
         const { operands, bindOnce } = this.bindOmittedArguments(
-            argOperands,
+            speculated.operands,
             targets,
             node,
         );
@@ -16985,35 +16998,166 @@ class ProgramEmitter {
         const called = this.temporary();
         return this.sequenced(
             [callee, ...operands],
-            ([function_, ...values]) => {
-                const branches = targets.map(({ fn }) =>
-                    this.taggedClosureBranch(
-                        fn,
-                        {
-                            guarded: called,
-                            env: this.temporary(),
-                            self: UNDEFINED_VALUE_CPP,
-                        },
-                        this.targetArguments(
-                            fn,
-                            args,
-                            argOperands,
-                            values,
-                            node,
-                        ),
-                        result,
-                        false,
-                        node,
-                    ),
-                );
-                const dynamic = `bbl::ir::call(${called}, ${UNDEFINED_VALUE_CPP}, ${this.argumentPack(values.map((value, index) => ({ cpp: this.convert(value, operands[index]!.held, "value", node, operands[index]!.absent), spread: false })))})`;
-                return {
-                    cpp: `[&](const bbl::ir::Value& ${called}) -> ${this.heldType(result)} { ${branches.join(" ")} return ${this.convert(dynamic, "value", result, node)}; }(${function_!})`,
-                    held: result,
-                };
-            },
+            ([function_, ...values]) => ({
+                cpp: `[&](const bbl::ir::Value& ${called}) -> ${this.heldType(result)} { ${this.speculativeDispatch(
+                    targets,
+                    args,
+                    operands,
+                    values,
+                    result,
+                    { guarded: called, self: UNDEFINED_VALUE_CPP },
+                    (pack) =>
+                        `bbl::ir::call(${called}, ${UNDEFINED_VALUE_CPP}, ${pack})`,
+                    node,
+                )} }(${function_!})`,
+                held: result,
+            }),
             once.size > 0 ? once : undefined,
         );
+    }
+
+    /**
+     * `receiver.name(...)` whose arguments run code, at a site storage
+     * names closures for (`speculativeMethodTargets`): the receiver, the
+     * method read off it (`resolve_method`), the arguments in order, as
+     * JavaScript evaluates them; then, where the method read is one of the
+     * closures, its typed body called directly, another method as read
+     * (`call_resolved_method`). Undefined for a call no target takes.
+     */
+    private speculativeReadFirstCall(
+        receiver: Operand,
+        name: string,
+        args: readonly IrArgument[],
+        scope: Scope,
+        site: IrExpression,
+    ): Spelled | undefined {
+        const candidates = this.storage.speculativeMethodTargets(site);
+        if (!candidates || receiver.awaitNode !== undefined) return undefined;
+        const speculated = this.speculativeArguments(
+            candidates,
+            args,
+            scope,
+            site,
+        );
+        if (!speculated) return undefined;
+        const { operands, targets, result } = speculated;
+        const node = site.node;
+        const object = this.temporary();
+        const method = this.temporary();
+        const { names, declarations } = this.boundOperands(operands);
+        return {
+            cpp: this.immediate(
+                this.heldType(result),
+                [
+                    this.evaluatedOnce(
+                        "bbl::ir::Value",
+                        object,
+                        this.boxed(receiver, node),
+                        { isConst: true },
+                    ),
+                    `const bbl::ir::ResolvedMethod ${method} = bbl::ir::resolve_method(${object}, ${stringLiteral(name)}, ${this.cache("MethodCache")});`,
+                    ...declarations,
+                    this.speculativeDispatch(
+                        targets,
+                        args,
+                        operands,
+                        names,
+                        result,
+                        { guarded: method, self: object },
+                        (pack) =>
+                            `bbl::ir::call_resolved_method(${method}, ${object}, ${pack})`,
+                        node,
+                    ),
+                ].join(" "),
+                undefined,
+            ),
+            held: result,
+        };
+    }
+
+    /**
+     * The arguments of a call a speculative site may dispatch, each as the
+     * site holds it (one that gives nothing, boxed), with the closure
+     * targets that take them (`speculativeClosureTargets`) and the site's
+     * result. Undefined where an argument awaits (the dispatch is a
+     * lambda, where a coroutine cannot suspend: `immediate`), so the call
+     * keeps its dynamic form, or where no target takes them.
+     */
+    private speculativeArguments(
+        candidates: readonly IrClosedMethodTarget[],
+        args: readonly IrArgument[],
+        scope: Scope,
+        site: IrExpression,
+    ):
+        | {
+              readonly operands: Operand[];
+              readonly targets: IrClosedMethodTarget[];
+              readonly result: Held;
+          }
+        | undefined {
+        if (args.some((argument) => argument.spread)) return undefined;
+        const { value: operands, awaitNode } = this.trackAwait(() =>
+            args.map((argument): Operand => {
+                const operand = this.operand(argument.value, scope);
+                return operand.held === "void"
+                    ? {
+                          ...operand,
+                          cpp: this.boxed(operand, site.node),
+                          held: "value",
+                      }
+                    : operand;
+            }),
+        );
+        if (awaitNode !== undefined) return undefined;
+        const result = this.heldOf(site);
+        const targets = this.speculativeClosureTargets(
+            candidates,
+            operands,
+            result,
+        );
+        return targets.length === 0 ? undefined : { operands, targets, result };
+    }
+
+    /**
+     * A speculative dispatch's statements: for each target, where `guarded`
+     * (a function value or a resolved method) is its closure, its typed
+     * body called with the arguments as the site holds them (`values`
+     * their C++, no box) and `self` as its receiver; else `dynamic`'s call
+     * of the arguments boxed. Each returns the site's `result`.
+     */
+    private speculativeDispatch(
+        targets: readonly IrClosedMethodTarget[],
+        args: readonly IrArgument[],
+        operands: readonly Operand[],
+        values: readonly string[],
+        result: Held,
+        callee: { readonly guarded: string; readonly self: string },
+        dynamic: (pack: string) => string,
+        node: ts.Node,
+    ): string {
+        const branches = targets.map(({ fn }) =>
+            this.taggedClosureBranch(
+                fn,
+                { ...callee, env: this.temporary() },
+                this.targetArguments(fn, args, operands, values, node),
+                result,
+                false,
+                node,
+            ),
+        );
+        const pack = this.argumentPack(
+            values.map((value, index) => ({
+                cpp: this.convert(
+                    value,
+                    operands[index]!.held,
+                    "value",
+                    node,
+                    operands[index]!.absent,
+                ),
+                spread: false,
+            })),
+        );
+        return `${branches.join(" ")} return ${this.convert(dynamic(pack), "value", result, node)};`;
     }
 
     /**

@@ -6614,23 +6614,31 @@ private:
     std::optional<T> value_;
 };
 
-// ECMAScript ToUint32: modulo 2^32 with truncation toward zero.
-[[nodiscard]] inline std::uint32_t to_uint32(double value) {
-    // Almost every reached conversion is already within int64 range. C++
-    // truncates floating-to-integer conversion toward zero, and conversion
-    // from signed int64 to uint32 is defined modulo 2^32, which together are
-    // exactly ECMAScript ToUint32 for this range. Keep fmod only for the rare
-    // finite values outside it; NaN and infinities still become zero.
-    constexpr double int64_min = -9223372036854775808.0;
-    constexpr double int64_limit = 9223372036854775808.0;
-    if (value >= int64_min && value < int64_limit) {
-        return static_cast<std::uint32_t>(static_cast<std::int64_t>(value));
-    }
+namespace detail {
+/**
+ * ToUint32 of a value `to_uint32` does not convert through int64: NaN and the
+ * infinities are zero; a finite one, of magnitude 2^63 or more, is an integer
+ * already, whose exact remainder modulo 2^32 `fmod` gives with its sign.
+ */
+[[nodiscard]] BBLITE_NOINLINE inline std::uint32_t to_uint32_slow(double value) noexcept {
     if (!std::isfinite(value))
         return 0u;
-    const double truncated = std::trunc(value);
-    const double wrapped = std::fmod(truncated, 4294967296.0);
+    const double wrapped = std::fmod(value, 4294967296.0);
     return static_cast<std::uint32_t>(wrapped < 0.0 ? wrapped + 4294967296.0 : wrapped);
+}
+} // namespace detail
+
+// ECMAScript ToUint32: modulo 2^32 with truncation toward zero.
+[[nodiscard]] inline std::uint32_t to_uint32(double value) {
+    // Almost every reached conversion is of a magnitude below 2^63, which one
+    // comparison tells: it is false for NaN, for the infinities and for every
+    // value an int64 cannot hold (-2^63, which it can, takes the slow path to
+    // the same zero). C++ truncates floating-to-integer conversion toward
+    // zero, and conversion from signed int64 to uint32 is defined modulo 2^32,
+    // which together are exactly ECMAScript ToUint32 for this range.
+    if (std::fabs(value) < 9223372036854775808.0) [[likely]]
+        return static_cast<std::uint32_t>(static_cast<std::int64_t>(value));
+    return detail::to_uint32_slow(value);
 }
 
 template <std::integral Value> [[nodiscard]] inline std::uint32_t to_uint32(Value value) {
