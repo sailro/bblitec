@@ -487,9 +487,14 @@ private:
         if (is_document_entry(code))
             return DocumentEntry{std::string(code)};
         const auto action = code.substr(0, code.find('@'));
-        if (action == "UiWheelUp" || action == "UiWheelDown")
-            return UiWheel{action == "UiWheelUp" ? 1.f : -1.f,
-                           pointer_position(code.substr(action.size()), "@")};
+        if (action == "UiWheelUp" || action == "UiWheelDown") {
+            const auto pos = pointer_position(code.substr(action.size()), "@");
+            return UiWheel{
+                action == "UiWheelUp" ? 1.f : -1.f,
+                pos ? std::optional<std::pair<float, float>>{std::pair{
+                          static_cast<float>(pos->first), static_cast<float>(pos->second)}}
+                    : std::nullopt};
+        }
         if (code.starts_with("UiText@")) {
             const std::string_view hex = code.substr(7);
             if (hex.size() % 2 != 0)

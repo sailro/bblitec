@@ -2220,18 +2220,20 @@ PinnedResource shadow_resource_at(const GpuState& state, const PinnedStageShadow
 template <typename Resolve>
 auto with_shadow_uniform_rows(const GpuState& state, const PinnedStageShadowRows& rows,
                               Resolve resolve) {
-    return
-        [&state, &rows, resolve](const std::string& block, std::size_t slot) -> PinnedStageBlock {
-            const PinnedStageBlock resolved = [&]() -> PinnedStageBlock {
-                if constexpr (std::is_invocable_r_v<PinnedStageBlock, Resolve, std::size_t>)
-                    return resolve(slot);
-                else
-                    return resolve(block);
-            }();
-            if (resolved.data != nullptr)
-                return resolved;
-            return shadow_info_uniform_at(state, rows.uniforms[slot]);
-        };
+    return [&state, &rows, resolve]([[maybe_unused]] const std::string& block,
+                                    std::size_t slot) -> PinnedStageBlock {
+        const PinnedStageBlock resolved = [&]() -> PinnedStageBlock {
+            if constexpr (std::is_invocable_r_v<PinnedStageBlock, Resolve, std::size_t>) {
+                static_cast<void>(block);
+                return resolve(slot);
+            } else {
+                return resolve(block);
+            }
+        }();
+        if (resolved.data != nullptr)
+            return resolved;
+        return shadow_info_uniform_at(state, rows.uniforms[slot]);
+    };
 }
 
 #endif

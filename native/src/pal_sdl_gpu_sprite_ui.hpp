@@ -698,10 +698,10 @@ inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(
     if (!prev_sum.valid || !curr_sum.valid)
         return plan;
 
-    const auto draw_eq = [&](std::size_t pi, std::size_t ci, bool match_layer) noexcept {
-        return prev.draw_meta[pi].hash == curr_draw_meta[ci].hash &&
-               ui_overlay_draws_equal(prev.vertices, prev.indices, prev.draws[pi], frame.vertices,
-                                      frame.indices, frame.draws[ci], match_layer);
+    const auto draw_eq = [&](std::size_t prev_i, std::size_t ci, bool match_layer) noexcept {
+        return prev.draw_meta[prev_i].hash == curr_draw_meta[ci].hash &&
+               ui_overlay_draws_equal(prev.vertices, prev.indices, prev.draws[prev_i],
+                                      frame.vertices, frame.indices, frame.draws[ci], match_layer);
     };
     const auto comp_eq = [&](const auto& self, std::uint32_t pci, std::uint32_t cci) -> bool {
         if (prev_sum.full_comp_hashes[pci] != curr_sum.full_comp_hashes[cci])
@@ -739,12 +739,12 @@ inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(
 
     const auto& prev_items = prev_sum.layer0_items;
     const auto& curr_items = curr_sum.layer0_items;
-    const auto item_eq = [&](std::size_t pi, std::size_t ci) -> bool {
-        if (prev_items[pi].is_composite != curr_items[ci].is_composite)
+    const auto item_eq = [&](std::size_t prev_i, std::size_t ci) -> bool {
+        if (prev_items[prev_i].is_composite != curr_items[ci].is_composite)
             return false;
-        if (!prev_items[pi].is_composite)
-            return draw_eq(prev_items[pi].index, curr_items[ci].index, true);
-        return comp_eq(comp_eq, prev_items[pi].index, curr_items[ci].index);
+        if (!prev_items[prev_i].is_composite)
+            return draw_eq(prev_items[prev_i].index, curr_items[ci].index, true);
+        return comp_eq(comp_eq, prev_items[prev_i].index, curr_items[ci].index);
     };
 
     // Each changed item dirties its own box, a pixel wider on every side, so changes far apart
@@ -760,8 +760,8 @@ inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(
         dirty.add(UiScissorRect{left, top, std::min(fw, box.right + 1) - left,
                                 std::min(fh, box.bottom + 1) - top});
     };
-    const auto mark_prev_changed = [&](std::size_t pi) noexcept -> bool {
-        const auto& item = prev_items[pi];
+    const auto mark_prev_changed = [&](std::size_t prev_i) noexcept -> bool {
+        const auto& item = prev_items[prev_i];
         if (!item.is_composite) {
             if (!prev.draw_meta[item.index].has_box)
                 return false;

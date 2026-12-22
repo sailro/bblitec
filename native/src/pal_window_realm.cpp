@@ -2654,12 +2654,12 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             services->wake.notify_all();
                         });
                         if (const auto* focus = dynamic_cast<WindowFocusEvent*>(packet.get())) {
-                            auto& document = window_document_engine();
+                            auto& doc_engine = window_document_engine();
                             if (focus->expected_element &&
-                                document.ui_focused_element != *focus->expected_element)
+                                doc_engine.ui_focused_element != *focus->expected_element)
                                 return;
-                            document.ui_focus_modality_keyboard = focus->keyboard;
-                            ui_record_focus(document, focus->element, focus->visible);
+                            doc_engine.ui_focus_modality_keyboard = focus->keyboard;
+                            ui_record_focus(doc_engine, focus->element, focus->visible);
                             return;
                         }
                         if (const auto* event = dynamic_cast<WindowDomEvent*>(packet.get())) {

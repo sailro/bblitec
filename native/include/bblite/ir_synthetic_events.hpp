@@ -27,7 +27,7 @@ template <bool Current> Value event_target(const Value& self, Args) {
 }
 
 // Event methods and live properties share the payload with the PAL, even after dispatch.
-inline constinit const Class event_class{
+inline const Class event_class{
     "Event",
     nullptr,
     {{"preventDefault", &event_action<&OwnedDomEvent::prevent_default>},

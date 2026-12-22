@@ -14730,7 +14730,7 @@ class ProgramEmitter {
                 forward: `struct ${name};`,
                 body:
                     fields.length === 0
-                        ? `struct ${name} {};`
+                        ? `struct ${name} { std::uint8_t empty = 0; };`
                         : [
                               `struct ${name} {`,
                               ...fields.map(

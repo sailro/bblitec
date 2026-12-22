@@ -745,6 +745,13 @@ throw_nullish_access(const char* message = "Cannot read properties of null or un
     throw NamedError("TypeError", message);
 }
 
+/** A dereference of an empty or GC-released `Ref<T>`, kept out-of-line for size and C4702. */
+[[noreturn]] BBLITE_NOINLINE inline void throw_invalid_ref(const void* block) {
+    if (!block)
+        throw_nullish_access();
+    throw std::runtime_error("Cannot access a released object.");
+}
+
 /** The object a pointer selects; a null one is a read through null or undefined. */
 template <typename T> [[nodiscard]] T& present_pointee(T* pointer) {
     if (!pointer)
@@ -981,11 +988,9 @@ private:
     friend class ViewedObject;
 
     T& require_value() const {
-        if (!block_)
-            throw_nullish_access();
-        if (!block_->payload_alive)
-            throw std::runtime_error("Cannot access a released object.");
-        return static_cast<Block*>(block_)->value;
+        if (block_ && block_->payload_alive)
+            return static_cast<Block*>(block_)->value;
+        throw_invalid_ref(block_);
     }
 
     struct Block final : gc::RefBase {

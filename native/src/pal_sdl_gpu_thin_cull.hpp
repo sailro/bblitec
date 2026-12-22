@@ -30,7 +30,7 @@ namespace bbl::pal {
 inline namespace sdl_scene {
 
 /** Exact 192-byte uniform block matching `CullParams` in `thin-instance-gpu-culling.ts`. */
-struct alignas(16) ThinCullParams {
+struct ThinCullParams {
     std::array<std::array<float, 4>, 6> planes{};
     std::array<float, 16> mesh_world{};
     std::array<float, 4> local_sphere{};
