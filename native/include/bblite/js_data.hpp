@@ -6595,6 +6595,25 @@ private:
     std::shared_ptr<Owner> owner_;
 };
 
+/**
+ * A top-level constant's binding that generation proved no code reads before
+ * its declaration runs: the interface of `bbl::ir::Binding`, with no temporal
+ * dead zone for a read to check. The value is absent until `init`, so a
+ * thread that never runs the program makes none, and a realm's exit
+ * (`= {}`) releases it.
+ */
+template <typename T> class InitializedBinding {
+public:
+    constexpr InitializedBinding() noexcept = default;
+    /** The bound value, to read or to write: its name serves the checked binding only. */
+    [[nodiscard]] T& ref(const char*) noexcept { return *value_; }
+    /** The declaration's run: the binding's value. */
+    void init(T value) { value_.emplace(std::move(value)); }
+
+private:
+    std::optional<T> value_;
+};
+
 // ECMAScript ToUint32: modulo 2^32 with truncation toward zero.
 [[nodiscard]] inline std::uint32_t to_uint32(double value) {
     // Almost every reached conversion is already within int64 range. C++
@@ -6618,10 +6637,10 @@ template <std::integral Value> [[nodiscard]] inline std::uint32_t to_uint32(Valu
     return static_cast<std::uint32_t>(value);
 }
 
-[[nodiscard]] inline std::int32_t uint32_as_int32(std::uint32_t value) {
-    return value <= 0x7fffffffu
-               ? static_cast<std::int32_t>(value)
-               : static_cast<std::int32_t>(static_cast<std::int64_t>(value) - 0x100000000ll);
+// ECMAScript ToInt32 of a ToUint32 result: the same bits, which C++20
+// conversion to a signed type keeps (modulo 2^32).
+[[nodiscard]] constexpr std::int32_t uint32_as_int32(std::uint32_t value) noexcept {
+    return static_cast<std::int32_t>(value);
 }
 
 /**

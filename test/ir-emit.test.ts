@@ -308,6 +308,103 @@ console.log(failed, callEarly());
     return expectNodeOutput(t, "constants-rebound", cpp, source);
 });
 
+test("a constant whose initializer runs code is a binding no read checks where every read follows its declaration, and a function reads a checked one once", (t) => {
+    // `guarded` is read by a function value made before its declaration,
+    // which a throw of its initializer would leave to run; `late` by
+    // functions that ran before it.
+    const source = `
+let calls = 0;
+const hooks: (() => number)[] = [];
+hooks.push(() => guarded[0]! + 1);
+const guarded = new Float64Array(1);
+const table = new Float64Array(4);
+for (let i = 0; i < 4; i++) table[i] = i * 1.5;
+const scale = Math.sqrt(16);
+const names = ["a", "b"];
+function sum(): number {
+    let t = 0;
+    for (let i = 0; i < 4; i++) t += table[i]! * scale;
+    return t + names.length;
+}
+function tick(): number { return ++calls; }
+function early(): number { return late[0]! + late[1]! + late.length; }
+function guard(k: number): number {
+    if (k > 100) return 0;
+    const first = late[0]!;
+    return first + late[1]! + late.length;
+}
+function bump(): number {
+    calls++;
+    return late[0]! + late[1]!;
+}
+function mixed(): number { return tick() + late[0]! + late[1]!; }
+let order = "";
+try { early(); } catch { order += "e"; }
+try { order += guard(200); order += guard(1); } catch { order += "g"; }
+try { bump(); } catch { order += "b" + calls; }
+try { mixed(); } catch { order += "m" + calls; }
+const late = new Float64Array(2);
+late[1] = 3;
+console.log(sum(), order, early(), guard(1), bump(), mixed(), hooks[0]!(), calls);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "settled.ts" });
+    assert.match(
+        cpp,
+        /^thread_local bbl::js::InitializedBinding<bbl::js::TypedArray<double>> g\d+_table;$/m,
+    );
+    assert.match(
+        cpp,
+        /^thread_local bbl::js::InitializedBinding<double> g\d+_scale;$/m,
+    );
+    assert.match(
+        cpp,
+        /^inline bbl::js::InitializedBinding<bbl::js::Array<std::string>>& g\d+_names\(\) \{/m,
+    );
+    assert.doesNotMatch(
+        cpp,
+        /bbl::ir::Binding<[^\n]*> g\d+_(?:table|scale|names)\b/,
+    );
+    for (const checked of ["guarded", "late"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `^thread_local bbl::ir::Binding<bbl::js::TypedArray<double>> g\\d+_${checked};$`,
+                "m",
+            ),
+        );
+    // The function's first read of the binding is the one check: where
+    // the statement that reads it first starts with it, after what runs
+    // before that statement.
+    const body = (name: string): string => {
+        const match = new RegExp(
+            `^double f\\d+_${name}\\([^\\n]*\\) \\{\\n((?:    [^\\n]*\\n)*)\\}$`,
+            "m",
+        ).exec(cpp);
+        assert.ok(match, name);
+        return match[1]!;
+    };
+    const reads = (text: string): number =>
+        text.split('.ref("late")').length - 1;
+    assert.match(
+        body("early"),
+        /^ {4}\[\[maybe_unused\]\] auto& (t\d+) = g\d+_late\.ref\("late"\);\n {4}return [^\n]*\1[^\n]*\1[^\n]*\1[^\n]*;\n$/,
+    );
+    assert.match(
+        body("guard"),
+        /^ {4}if \([^\n]*\) \{\n {8}return 0\.0;\n {4}\}\n {4}\[\[maybe_unused\]\] auto& t\d+ = g\d+_late\.ref\("late"\);\n/,
+    );
+    assert.match(
+        body("bump"),
+        /^ {4}g\d+_calls\.ref\("calls"\) \+= 1\.0;\n {4}\[\[maybe_unused\]\] auto& t\d+ = g\d+_late\.ref\("late"\);\n/,
+    );
+    for (const name of ["early", "guard", "bump"])
+        assert.equal(reads(body(name)), 1, name);
+    // A call runs before the statement's first read: each read checks.
+    assert.equal(reads(body("mixed")), 2);
+    assert.doesNotMatch(body("mixed"), /auto& t\d+ = g\d+_late/);
+    return expectNodeOutput(t, "settled", cpp, source);
+});
+
 test("the access sites of a unit share one block of inline caches their thread makes at its first access", (t) => {
     const source = `
 class Counter {
@@ -453,6 +550,177 @@ console.log(mix(1, 3, 2), apply(blend, 1), sumBlend([0.5, 1]));
             });
         },
     );
+});
+
+test("a small function of numbers with a loop and constant defaults is defined inline, its body taking the defaults as numbers", async (t) => {
+    const noise = (exported: string) => `
+${exported}const GAIN = 0.5;
+function hash(x: number, y: number): number {
+    let h = (x * 374761393 + y * 668265263) | 0;
+    h = (h ^ (h >>> 13)) * 1274126177;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+${exported}function fbm(x: number, y: number, octaves = 4, flip = false): number {
+    let total = 0;
+    let amplitude = 1;
+    let frequency = 1;
+    for (let i = 0; i < octaves; i++) {
+        const sample = hash(Math.floor(x * frequency), Math.floor(y * frequency));
+        if (sample < 0.01) continue;
+        total += sample * amplitude;
+        amplitude *= GAIN;
+        frequency *= 2;
+        if (total > 100) break;
+    }
+    return flip ? -total : total;
+}
+${exported}function twice(x: number): number { return fbm(x, 1) + fbm(x, 2, 3) + fbm(x, 2, undefined, true); }
+`;
+    // No argument, one, an undefined one, one only the run knows undefined
+    // or not, and a call of the function as a value.
+    const calls = `
+const dynamic: unknown[] = [undefined, 2];
+const apply = (f: (x: number, y: number, o?: number) => number, v: number) => f(v, 1, 2);
+console.log(fbm(1.5, 2.5), fbm(1.5, 2.5, 6), fbm(1.5, 2.5, undefined), fbm(1.5, 2.5, 2, true), twice(0.75), apply(fbm, 3), fbm(1, 2, dynamic[0] as number | undefined), fbm(1, 2, dynamic[1] as number | undefined));
+`;
+    const source = noise("") + calls;
+    const { cpp } = compileIrSource(source, { fileName: "leaf-loops.ts" });
+    const numbers =
+        /\[\[maybe_unused\]\] double l\w+_x, \[\[maybe_unused\]\] double l\w+_y, \[\[maybe_unused\]\] double l\w+_octaves, \[\[maybe_unused\]\] bool l\w+_flip/
+            .source;
+    const absent =
+        /\[\[maybe_unused\]\] double l\w+_x, \[\[maybe_unused\]\] double l\w+_y, \[\[maybe_unused\]\] std::optional<double> l\w+_octaves_in, \[\[maybe_unused\]\] std::optional<bool> l\w+_flip_in/
+            .source;
+    // The body and the overload that binds the defaults: each one
+    // prototype and one definition, all inline.
+    const inlineOnly = (unit: string): void => {
+        for (const parameters of [numbers, absent])
+            assert.deepEqual(
+                [
+                    ...unit.matchAll(
+                        new RegExp(
+                            `^(inline )?double f\\w+_fbm\\(${parameters}\\)( \\{|;)$`,
+                            "gm",
+                        ),
+                    ),
+                ].map((match) => [match[1], match[2]]),
+                [
+                    ["inline ", ";"],
+                    ["inline ", " {"],
+                ],
+            );
+    };
+    inlineOnly(cpp);
+    assert.match(cpp, /^inline double f\d+_hash\(.*\) \{$/m);
+    // The body's loop, over the default as the number it takes.
+    assert.match(cpp, /^ {8}for \(; l\d+_i < l\d+_octaves; /m);
+    assert.match(
+        cpp,
+        /^ {4}return f\d+_fbm\(l\d+_x, l\d+_y, l\d+_octaves_in\.has_value\(\) \? \*l\d+_octaves_in : double\(4\.0\), l\d+_flip_in\.has_value\(\) \? \*l\d+_flip_in : bool\(false\)\);$/m,
+    );
+    // A call giving numbers, or nothing, calls the body, the defaults its
+    // constants; one that may give undefined calls the overload.
+    for (const call of [
+        /f\d+_fbm\(1\.5, 2\.5, double\(4\.0\), bool\(false\)\)/,
+        /f\d+_fbm\(1\.5, 2\.5, double\(6\.0\), bool\(false\)\)/,
+        /f\d+_fbm\(1\.5, 2\.5, double\(2\.0\), bool\(true\)\)/,
+        /f\d+_fbm\(l\d+_x, 2\.0, double\(4\.0\), bool\(true\)\)/,
+        /f\d+_fbm\(1\.0, 2\.0, bbl::ir::present<double>\([^\n]*?\), std::nullopt\)/,
+    ])
+        assert.match(cpp, call);
+    await expectNodeOutput(t, "leaf-loops", cpp, source);
+
+    // Units: each one that calls the function defines both with the shared
+    // declarations, and none out of line.
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "leaf-loops-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(join(root, "noise.ts"), noise("export "));
+    writeFileSync(
+        join(root, "field.ts"),
+        `
+import { fbm } from "./noise";
+export function field(values: number[]): number {
+    let total = 0;
+    for (const value of values) total += fbm(value, 1, 2);
+    return total;
+}
+`,
+    );
+    const split = compileIrSource(
+        `
+import { fbm, twice } from "./noise";
+import { field } from "./field";
+console.log(fbm(1.5, 2.5), twice(0.75), field([0.5, 1.5]));
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    const field = split.cppFiles.get("sources/field.cpp");
+    assert.ok(field, [...split.cppFiles.keys()].join());
+    const reaching = [...split.cppFiles.values()].filter((unit) =>
+        /f\w+_fbm\(/.test(unit),
+    );
+    assert.ok(reaching.length >= 2 && reaching.includes(field));
+    for (const unit of reaching) inlineOnly(unit);
+    assert.doesNotMatch(
+        [...split.cppFiles.values()].join("\n"),
+        /^double f\w+_(?:fbm|hash)\(/m,
+    );
+    const expected = nodeRun(
+        `${noise("")}
+function field(values: number[]): number {
+    let total = 0;
+    for (const value of values) total += fbm(value, 1, 2);
+    return total;
+}
+console.log(fbm(1.5, 2.5), twice(0.75), field([0.5, 1.5]));
+`,
+    );
+    assert.equal(expected.uncaught, undefined);
+    await t.test(
+        "the units' program prints as it runs",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(
+                native!,
+                "ir-emit/leaf-loops-split",
+                split.cpp,
+                {
+                    expectedOutput: expected.stdout,
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                },
+            );
+        },
+    );
+});
+
+test("a number converts to 32 bits as ToInt32 and ToUint32 do, whatever its size", (t) => {
+    // Zeros, fractions, the 32-bit and 64-bit integer bounds on both
+    // sides, integers a double holds exactly past them, and no number.
+    const source = `
+const values = [-0, -1.9, -2147483648, 2147483648, 4294967295, 4294967296, -4294967297.9, 9007199254740992 + 1, 1152921504606846976 + 1024, 1180591620717411303424 + 1048576, -9223372036854775808, 9223372036854775808, 1e300, NaN, Infinity, -Infinity];
+function bits(v: number): string {
+    return [v >>> 0, v | 0, ~v, v << 1, v >> 1, v >>> 31, Math.imul(v, 3)].join(" ");
+}
+const i32 = new Int32Array(1);
+const u32 = new Uint32Array(1);
+const i16 = new Int16Array(1);
+const u8 = new Uint8Array(1);
+for (const v of values) {
+    i32[0] = v;
+    u32[0] = v;
+    i16[0] = v;
+    u8[0] = v;
+    console.log(bits(v), i32[0], u32[0], i16[0], u8[0]);
+}
+`;
+    const { cpp } = compileIrSource(source, { fileName: "to-int32.ts" });
+    // The run converts: generation folds none of these.
+    assert.match(cpp, /bbl::js::shift_right_unsigned\(l\d+_v, 0\.0\)/);
+    assert.match(cpp, /bbl::js::bitwise_or\(l\d+_v, 0\.0\)/);
+    assert.match(cpp, /bbl::js::math_imul\(l\d+_v, 3\.0\)/);
+    return expectNodeOutput(t, "to-int32", cpp, source);
 });
 
 test("a shared selector re-reads live parameters, short circuits and keeps exceptions", (t) => {

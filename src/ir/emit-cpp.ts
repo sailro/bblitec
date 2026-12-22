@@ -1556,10 +1556,10 @@ function runSummary(
 }
 
 /**
- * The top-level constants (an initializer of constants and earlier such
- * constants, `plainInitializer`; nothing reassigns them) no code reads
- * before their declaration runs, each with its value where generation knows
- * it (`foldedConstant`).
+ * The top-level constants (nothing reassigns them) no code reads before
+ * their declaration ran: `initialized`, of an initializer of constants and
+ * earlier such constants (`plainInitializer`), each with its value where
+ * generation knows it (`foldedConstant`); `settled`, of another.
  *
  * The top level runs in order, and each of its statements, like each
  * function it runs, is taken whole (`RunSummary`). A function runs once the
@@ -1571,9 +1571,17 @@ function runSummary(
  * was reached names none of its functions, so what it calls reads none of
  * that module's constants, while a module of an import cycle, or a function
  * declaration called ahead of the statements it reads, still reaches them.
+ *
+ * An initializer other than a plain one runs code, which may read the
+ * constant it initializes, and may throw: the top level stops there, its
+ * constant never initialized, while the function values made by then still
+ * run (a queued job, a listener). A settled constant is one that neither
+ * the code that ran by the end of its declaration nor any of those
+ * function values, through what they run and make, reads (`later`).
  */
 function initializedConstants(program: IrProgram): {
     readonly initialized: readonly IrLocal[];
+    readonly settled: readonly IrLocal[];
     readonly values: ReadonlyMap<IrLocal, number | boolean>;
 } {
     const accessors = accessorNames(program);
@@ -1647,10 +1655,59 @@ function initializedConstants(program: IrProgram): {
     const waiting = new Set<IrFunction>();
     /** The function each top-level binding nothing reassigns holds. */
     const bound = new Map<IrLocal, IrFunction>();
+    /** `bound` once every declaration ran. */
+    const everBound = new Map<IrLocal, IrFunction>();
+    for (const statement of program.entry.body.statements)
+        if (
+            statement.kind === "declare" &&
+            statement.initializer &&
+            !statement.local.reassigned
+        ) {
+            const initializer = unview(statement.initializer);
+            if (initializer.kind === "closure")
+                everBound.set(statement.local, initializer.function);
+        }
+    /**
+     * What the function values made so far may read whenever they run: their
+     * own reads, and those of every function they run by name or make, the
+     * members of the classes they reach, the functions the bindings they
+     * read ever hold.
+     */
+    const later = new Set<IrLocal>();
+    const followed = new Set<IrFunction>();
+    const followedClasses = new Set<IrClass>();
+    const follow = (made: IrFunction): void => {
+        const open = [made];
+        const followClass = (cls: IrClass | undefined): void => {
+            for (
+                let current = cls;
+                current && !followedClasses.has(current);
+                current = current.base
+            ) {
+                followedClasses.add(current);
+                for (const fn of members.get(current) ?? []) open.push(fn);
+            }
+        };
+        for (let fn = open.pop(); fn; fn = open.pop()) {
+            if (followed.has(fn)) continue;
+            followed.add(fn);
+            const summary = summaryOf(fn);
+            for (const local of summary.reads) {
+                later.add(local);
+                const held = everBound.get(local);
+                if (held) open.push(held);
+            }
+            for (const next of summary.makes) open.push(next);
+            for (const next of summary.runs) open.push(next);
+            for (const cls of summary.classes) followClass(cls);
+            followClass(fn.owner);
+        }
+    };
     const make = (fn: IrFunction): void => {
         if (made.has(fn) || ran.has(fn)) return;
         made.add(fn);
         waiting.add(fn);
+        follow(fn);
     };
     const reach = (cls: IrClass | undefined): void => {
         for (let current = cls; current; current = current.base) {
@@ -1699,27 +1756,25 @@ function initializedConstants(program: IrProgram): {
     };
 
     const initialized = new Set<IrLocal>();
+    const settled: IrLocal[] = [];
     const values = new Map<IrLocal, number | boolean>();
     for (const statement of program.entry.body.statements) {
-        if (statement.kind === "declare" && statement.initializer) {
-            const local = statement.local;
-            const initializer = unview(statement.initializer);
-            if (initializer.kind === "closure" && !local.reassigned) {
-                bound.set(local, initializer.function);
-                // A function that ran read the binding ahead of it, and
-                // holds this value when it runs again.
-                if (read.has(local)) make(initializer.function);
-                continue;
-            }
-            if (
-                !local.reassigned &&
-                !read.has(local) &&
-                plainInitializer(statement.initializer, initialized)
-            ) {
-                initialized.add(local);
-                const value = foldedConstant(statement.initializer, values);
-                if (value !== undefined) values.set(local, value);
-            }
+        const constant =
+            statement.kind === "declare" &&
+            statement.initializer &&
+            !statement.local.reassigned
+                ? {
+                      local: statement.local,
+                      initializer: statement.initializer,
+                  }
+                : undefined;
+        const closure = constant && unview(constant.initializer);
+        if (constant && closure?.kind === "closure") {
+            bound.set(constant.local, closure.function);
+            // A function that ran read the binding ahead of it, and
+            // holds this value when it runs again.
+            if (read.has(constant.local)) make(closure.function);
+            continue;
         }
         runStatement(
             runSummary(
@@ -1730,8 +1785,14 @@ function initializedConstants(program: IrProgram): {
                 accessors,
             ),
         );
+        if (!constant || read.has(constant.local)) continue;
+        if (plainInitializer(constant.initializer, initialized)) {
+            initialized.add(constant.local);
+            const value = foldedConstant(constant.initializer, values);
+            if (value !== undefined) values.set(constant.local, value);
+        } else if (!later.has(constant.local)) settled.push(constant.local);
     }
-    return { initialized: [...initialized], values };
+    return { initialized: [...initialized], settled, values };
 }
 
 function isConstant(expression: IrExpression): boolean {
@@ -1833,8 +1894,8 @@ function webHeaders(
 /** The longest argument a speculative call of a function value spells in each target's branch and in its fallback; a longer one is evaluated once (`speculativeValueCall`). */
 const SPECULATIVE_ARGUMENT_CHARACTERS = 96;
 
-/** The most statements a function every unit defines inline holds (`inlineLeaf`). */
-const INLINE_LEAF_STATEMENTS = 6;
+/** The most statements a function every unit defines inline holds, those its loops and branches nest counted (`inlineLeaf`). */
+const INLINE_LEAF_STATEMENTS = 20;
 
 /** An access site's inline cache: its accessor's name and the cache's kind. */
 interface CacheSite {
@@ -1912,6 +1973,22 @@ class ProgramEmitter {
     private readonly globals = new Set<IrLocal>();
     /** The classes' statics: globals no declaration initializes. */
     private readonly statics = new Set<IrLocal>();
+    /**
+     * The top-level constants of an initializer that runs code which no
+     * code reads before their declaration ran (`initializedConstants`),
+     * held as a number, a boolean, a native array, typed array or struct:
+     * each a `bbl::js::InitializedBinding`, a binding no read checks.
+     */
+    private readonly settled = new Set<IrLocal>();
+    /**
+     * The checked top-level constants the C++ scope emission is in read
+     * already, each with the reference that read gave and its function
+     * (`checkedBinding`), in the order they joined: a block's leave with it.
+     */
+    private readonly checkedBindings = new Map<
+        IrLocal,
+        { readonly name: string; readonly function: IrFunction }
+    >();
     /**
      * The top-level constants generation knows the value of, each with its
      * C++ value: an `inline constexpr` every unit reads, with no storage,
@@ -2056,6 +2133,18 @@ class ProgramEmitter {
                 this.constants.set(local, doubleCpp(value));
             else if (typeof value === "boolean" && kind === "boolean")
                 this.constants.set(local, String(value));
+        }
+        for (const local of constants.settled) {
+            if (!this.globals.has(local)) continue;
+            const kind = this.heldOf(local);
+            if (
+                kind === "number" ||
+                kind === "boolean" ||
+                typedOf(kind) !== undefined ||
+                elementsOf(kind) !== undefined ||
+                structOf(kind) !== undefined
+            )
+                this.settled.add(local);
         }
         this.findReceivers();
         this.findPrivateNames();
@@ -2230,8 +2319,15 @@ class ProgramEmitter {
             const tagged = this.isTaggedClosure(fn);
             const fnName = this.functionNames.get(fn)!;
             const leaf = leafDefinitions.get(fn);
+            // The overload binding a leaf's defaults (`defaultsOverload`).
+            const overload = this.lines(fn, () =>
+                !settled && this.boundDefaults(fn)
+                    ? [this.defaultsHead(fn)]
+                    : [],
+            )[0];
             const lines = this.lines(fn, () => [
                 `${leaf ? "inline " : ""}${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
+                ...(overload ? [`${leaf ? "inline " : ""}${overload};`] : []),
                 ...(tagged ? [`inline constexpr char ${fnName}_tag = 0;`] : []),
             ]);
             if (lines.length > 0) {
@@ -2245,7 +2341,16 @@ class ProgramEmitter {
                 if (leaf)
                     leafDefinitionEntries.push({
                         names: [fnName],
-                        text: `inline ${leaf.join("\n").trimEnd()}`,
+                        // Each of its definitions' heads: its first line,
+                        // and its overload's.
+                        text: leaf
+                            .map((line, index) =>
+                                index === 0 || line === `${overload} {`
+                                    ? `inline ${line}`
+                                    : line,
+                            )
+                            .join("\n")
+                            .trimEnd(),
                     });
             }
         }
@@ -2286,7 +2391,9 @@ class ProgramEmitter {
                     );
                     const type = this.statics.has(local)
                         ? stored
-                        : `bbl::ir::Binding<${stored}>`;
+                        : this.settled.has(local)
+                          ? `bbl::js::InitializedBinding<${stored}>`
+                          : `bbl::ir::Binding<${stored}>`;
                     const name = this.localBaseName(local);
                     const constant = this.constants.get(local);
                     if (constant !== undefined) {
@@ -6948,6 +7055,11 @@ class ProgramEmitter {
             return cpp;
         };
         if (this.globals.has(local)) {
+            // A read after the function's first one of the constant, in
+            // its C++ scope (`checkedBinding`).
+            const checked = this.checkedBindings.get(local);
+            if (checked?.function === scope.function && !scope.selecting)
+                return { cpp: checked.name, held, identifier: true };
             if (this.statics.has(local)) {
                 this.variableNames.add(name);
                 return {
@@ -7013,9 +7125,10 @@ class ProgramEmitter {
      * Whether a function is a small leaf every unit defines `inline`, with
      * the shared declarations, so a call of it inlines across units: no
      * receiver, not async or a generator; numbers and booleans in, one
-     * out; at most `INLINE_LEAF_STATEMENTS` statements of branches,
+     * out; at most `INLINE_LEAF_STATEMENTS` statements of branches, loops,
      * returns and arithmetic over its own locals and the constants every
      * unit reads (`constants`), calling only `Math` and other such leaves.
+     * A parameter's default is of those constants alone (`boundDefaults`).
      */
     private inlineLeaf(fn: IrFunction): boolean {
         const known = this.inlineLeaves.get(fn);
@@ -7027,28 +7140,35 @@ class ProgramEmitter {
             local.function === fn &&
             !local.captured &&
             scalar(this.localHeld(local));
-        const expression = (value: IrExpression): boolean => {
+        // `fixed`: of constants alone, the function's locals aside.
+        const expression = (value: IrExpression, fixed = false): boolean => {
             if (!scalar(this.heldOf(value))) return false;
             switch (value.kind) {
                 case "constant":
                     return true;
                 case "view":
-                    return expression(value.value);
+                    return expression(value.value, fixed);
                 case "local":
-                    return own(value.local) || this.constants.has(value.local);
+                    return (
+                        (!fixed && own(value.local)) ||
+                        this.constants.has(value.local)
+                    );
                 case "unary":
                     return (
                         value.operator !== "typeof" &&
                         value.operator !== "void" &&
-                        expression(value.operand)
+                        expression(value.operand, fixed)
                     );
                 case "binary":
                     return (
                         value.operator !== "in" &&
                         value.operator !== "instanceof" &&
-                        expression(value.left) &&
-                        expression(value.right)
+                        expression(value.left, fixed) &&
+                        expression(value.right, fixed)
                     );
+            }
+            if (fixed) return false;
+            switch (value.kind) {
                 case "logical":
                     return (
                         value.operator !== "??" &&
@@ -7088,11 +7208,15 @@ class ProgramEmitter {
                             callee.name.startsWith("Math.") &&
                             callee.name !== "Math.random"
                         );
+                    // A leaf's missing arguments are its defaults.
                     return (
                         callee.kind === "function" &&
                         callee.receiver === undefined &&
-                        value.arguments.length ===
+                        value.arguments.length <=
                             callee.function.parameters.length &&
+                        callee.function.parameters
+                            .slice(value.arguments.length)
+                            .every((parameter) => parameter.initializer) &&
                         this.inlineLeaf(callee.function)
                     );
                 }
@@ -7126,6 +7250,16 @@ class ProgramEmitter {
                         );
                     case "block":
                         return block(statement.body);
+                    case "loop":
+                        return (
+                            (!statement.test || expression(statement.test)) &&
+                            (!statement.update ||
+                                expression(statement.update)) &&
+                            block(statement.body)
+                        );
+                    case "break":
+                    case "continue":
+                        return true;
                     default:
                         return false;
                 }
@@ -7143,12 +7277,68 @@ class ProgramEmitter {
             fn.parameters.every(
                 (parameter) =>
                     !parameter.rest &&
-                    !parameter.initializer &&
+                    (!parameter.initializer ||
+                        expression(parameter.initializer, true)) &&
                     own(parameter.local),
             ) &&
             block(fn.body);
         this.inlineLeaves.set(fn, answer);
         return answer;
+    }
+
+    /**
+     * Whether a function's body takes its defaulted parameters bound, as
+     * numbers and booleans: a leaf (`inlineLeaf`), whose defaults are
+     * constants. A call that gives each of them a number or a boolean calls
+     * the body; any other calls the overload that binds the defaults
+     * (`defaultsOverload`), as it would call another function.
+     */
+    private boundDefaults(fn: IrFunction): boolean {
+        return (
+            fn.parameters.some((parameter) => parameter.initializer) &&
+            this.inlineLeaf(fn)
+        );
+    }
+
+    /** Whether a parameter is taken absent where its argument is undefined, its default bound by the prologue. */
+    private defaultedInput(parameter: IrParameter): boolean {
+        return (
+            parameter.initializer !== undefined &&
+            !this.boundDefaults(parameter.local.function)
+        );
+    }
+
+    /** The head of `defaultsOverload`. */
+    private defaultsHead(fn: IrFunction): string {
+        const parameters = fn.parameters.map((parameter) => {
+            const type = this.heldType(this.localHeld(parameter.local));
+            const name = this.localName(parameter.local);
+            return parameter.initializer
+                ? `[[maybe_unused]] std::optional<${type}> ${name}_in`
+                : `[[maybe_unused]] ${type} ${name}`;
+        });
+        return `${this.heldType(held(this.resultRepresentation(fn)))} ${this.functionNames.get(fn)!}(${parameters.join(", ")})`;
+    }
+
+    /**
+     * The overload of a function whose body takes its defaults bound
+     * (`boundDefaults`): each defaulted parameter as every call of a
+     * defaulted parameter spells it, absent where undefined, the body
+     * called with the default there.
+     */
+    private defaultsOverload(fn: IrFunction, scope: Scope): string[] {
+        const bound = fn.parameters.map((parameter) => {
+            const name = this.localName(parameter.local);
+            if (!parameter.initializer) return name;
+            const kind = this.localHeld(parameter.local);
+            return `${name}_in.has_value() ? *${name}_in : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`;
+        });
+        return [
+            `${this.defaultsHead(fn)} {`,
+            `${indentUnit}return ${this.functionNames.get(fn)!}(${bound.join(", ")});`,
+            "}",
+            "",
+        ];
     }
 
     /** A new inline cache for an access site: its accessor's call (`siteCacheDeclarations`). */
@@ -7330,7 +7520,7 @@ class ProgramEmitter {
         const type = parameter.rest
             ? "bbl::ir::Value"
             : this.heldType(this.localHeld(parameter.local));
-        return parameter.initializer ? `std::optional<${type}>` : type;
+        return this.defaultedInput(parameter) ? `std::optional<${type}>` : type;
     }
 
     /**
@@ -7438,7 +7628,7 @@ class ProgramEmitter {
 
     private parameterName(parameter: IrParameter): string {
         const name = this.localName(parameter.local);
-        return parameter.initializer || this.celled(parameter.local)
+        return this.defaultedInput(parameter) || this.celled(parameter.local)
             ? `${name}_in`
             : name;
     }
@@ -7573,7 +7763,8 @@ class ProgramEmitter {
     private parameterPrologue(fn: IrFunction, scope: Scope): string[] {
         return fn.parameters.flatMap((parameter) => {
             const local = parameter.local;
-            if (!parameter.initializer && !this.celled(local)) return [];
+            const defaulted = this.defaultedInput(parameter);
+            if (!defaulted && !this.celled(local)) return [];
             const kind = parameter.rest ? "value" : this.localHeld(local);
             const input = this.parameterName(parameter);
             // Forwarding an optional struct can supply an empty reference
@@ -7584,8 +7775,8 @@ class ProgramEmitter {
                 this.nativeStruct(struct).absent === "undefined"
                     ? `${input}.has_value() && *${input}`
                     : `${input}.has_value()`;
-            const value = parameter.initializer
-                ? `${supplied} ? bbl::js::take_temporary(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
+            const value = defaulted
+                ? `${supplied} ? bbl::js::take_temporary(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer!, kind, scope)})`
                 : `bbl::js::take_temporary(${input})`;
             return [this.declaration(local, value)];
         });
@@ -7838,6 +8029,9 @@ class ProgramEmitter {
                 ...indent(this.recentStrings(fn, this.functionBody(fn, scope))),
                 "}",
                 "",
+                ...(this.boundDefaults(fn)
+                    ? this.defaultsOverload(fn, scope)
+                    : []),
             ];
         // An async function: a coroutine settling its promise, which the
         // function returns as an object; one each `await` of whose call
@@ -8038,12 +8232,246 @@ class ProgramEmitter {
      */
     private block(block: IrBlock, scope: Scope): string[] {
         this.openBlocks.push(block);
+        const checked = this.checkedBindings.size;
         try {
             return this.blockStatements(block, scope);
         } finally {
             this.openBlocks.pop();
             if (this.engineBlock === block) this.engineBlock = "closed";
+            this.forgetCheckedBindings(checked);
         }
+    }
+
+    /** Forgets the checked bindings that joined after the first `count`: their C++ scope ended. */
+    private forgetCheckedBindings(count: number): void {
+        const joined = [...this.checkedBindings.keys()].slice(count);
+        for (const local of joined) this.checkedBindings.delete(local);
+    }
+
+    /**
+     * Whether a function may keep the reference a read of a global's
+     * binding gives: a constant held as a number, a boolean, a string or
+     * a native array, whose reads no emission moves out of the statement
+     * that spells them.
+     */
+    private checkedConstant(local: IrLocal): boolean {
+        if (
+            !this.globals.has(local) ||
+            this.statics.has(local) ||
+            local.reassigned ||
+            this.isEngineLocal(local) ||
+            this.engineProgram?.facts.surfaceCanvases.has(local)
+        )
+            return false;
+        const kind = this.localHeld(local);
+        return (
+            kind === "number" ||
+            kind === "boolean" ||
+            kind === "string" ||
+            typedOf(kind) !== undefined ||
+            elementsOf(kind) !== undefined
+        );
+    }
+
+    /**
+     * The checked constant (`checkedConstant`) whose read is the first
+     * thing running a statement does that a program can observe: before
+     * it, the statement reads only its function's own locals and the
+     * constants every unit reads, and computes numbers from them.
+     */
+    private leadingBinding(
+        statement: IrStatement,
+        fn: IrFunction,
+    ): IrLocal | undefined {
+        const scalar = (value: IrExpression): boolean => {
+            const kind = this.heldOf(value);
+            return kind === "number" || kind === "boolean";
+        };
+        const plain = (local: IrLocal): boolean =>
+            this.constants.has(local) ||
+            (local.function === fn &&
+                !local.captured &&
+                !this.globals.has(local) &&
+                !this.isEngineLocal(local));
+        // The constant an expression reads first, "none" where it runs
+        // nothing a program observes, undefined where something else is first.
+        const first = (value: IrExpression): IrLocal | "none" | undefined => {
+            switch (value.kind) {
+                case "constant":
+                    return "none";
+                case "view":
+                    return first(value.value);
+                case "local":
+                    return this.checkedConstant(value.local)
+                        ? value.local
+                        : plain(value.local)
+                          ? "none"
+                          : undefined;
+                case "unary": {
+                    if (
+                        value.operator === "typeof" ||
+                        value.operator === "void"
+                    )
+                        return undefined;
+                    const operand = first(value.operand);
+                    return operand === "none" && !scalar(value.operand)
+                        ? undefined
+                        : operand;
+                }
+                case "binary": {
+                    if (
+                        value.operator === "in" ||
+                        value.operator === "instanceof"
+                    )
+                        return undefined;
+                    const left = first(value.left);
+                    if (left !== "none") return left;
+                    const right = first(value.right);
+                    if (right !== "none") return right;
+                    return scalar(value.left) && scalar(value.right)
+                        ? "none"
+                        : undefined;
+                }
+                case "logical": {
+                    const left = first(value.left);
+                    return left === "none" ? undefined : left;
+                }
+                case "conditional": {
+                    const test = first(value.test);
+                    return test === "none" ? undefined : test;
+                }
+                case "property": {
+                    if (value.optional) return undefined;
+                    const object = first(value.object);
+                    return object === "none" ? undefined : object;
+                }
+                case "element": {
+                    if (value.optional) return undefined;
+                    const object = first(value.object);
+                    if (object !== "none") return object;
+                    const index = first(value.index);
+                    return index === "none" ? undefined : index;
+                }
+                case "call": {
+                    const callee = value.callee;
+                    if (value.optional) return undefined;
+                    if (callee.kind === "intrinsic") {
+                        if (callee.receiver !== undefined) {
+                            const receiver = first(callee.receiver);
+                            if (receiver !== "none") return receiver;
+                        }
+                    } else if (
+                        callee.kind !== "function" ||
+                        callee.receiver !== undefined
+                    )
+                        return undefined;
+                    for (const argument of value.arguments) {
+                        if (argument.spread) return undefined;
+                        const given = first(argument.value);
+                        if (given !== "none") return given;
+                    }
+                    return callee.kind === "intrinsic" &&
+                        callee.receiver === undefined &&
+                        callee.name.startsWith("Math.") &&
+                        callee.name !== "Math.random" &&
+                        value.arguments.every((argument) =>
+                            scalar(argument.value),
+                        )
+                        ? "none"
+                        : undefined;
+                }
+                case "assign": {
+                    const target = value.target;
+                    if (
+                        value.operator === "&&" ||
+                        value.operator === "||" ||
+                        value.operator === "??"
+                    )
+                        return undefined;
+                    if (target.kind === "element") {
+                        const object = first(target.object);
+                        if (object !== "none") return object;
+                        const index = first(target.index);
+                        if (index !== "none") return index;
+                    } else if (target.kind !== "local" || !plain(target.local))
+                        return undefined;
+                    const stored = first(value.value);
+                    return stored === "none" ? undefined : stored;
+                }
+                default:
+                    return undefined;
+            }
+        };
+        const lead = (value: IrExpression | undefined): IrLocal | undefined => {
+            const read = value && first(value);
+            return read === "none" ? undefined : read;
+        };
+        switch (statement.kind) {
+            case "expression":
+                return lead(statement.value);
+            case "declare":
+                return this.constants.has(statement.local) ||
+                    this.storage.calledOnly(statement.local)
+                    ? undefined
+                    : lead(statement.initializer);
+            case "return":
+                return lead(statement.value);
+            case "if":
+                return lead(statement.test);
+            case "loop":
+                return statement.testAfter ? undefined : lead(statement.test);
+            default:
+                return undefined;
+        }
+    }
+
+    /**
+     * The statements that read a checked constant first
+     * (`leadingBinding`), each with it: the first such statement of each
+     * constant the statements from it on read again, in a function that
+     * runs to its end in one go. The read is spelled once, ahead of the
+     * statement, where JavaScript makes it; the reads after it, in the
+     * statement's C++ scope, name its reference (`checkedBinding`), with
+     * no check of a binding its first read found initialized.
+     */
+    private leadingBindings(
+        statements: readonly IrStatement[],
+        scope: Scope,
+    ): ReadonlyMap<IrStatement, IrLocal> {
+        const leading = new Map<IrStatement, IrLocal>();
+        const fn = scope.function;
+        if (
+            scope.selecting ||
+            fn.async ||
+            fn.generator ||
+            fn === this.program.entry ||
+            this.program.startup.includes(fn)
+        )
+            return leading;
+        const found = new Set<IrLocal>();
+        statements.forEach((statement, index) => {
+            const local = this.leadingBinding(statement, fn);
+            if (!local || found.has(local)) return;
+            let reads = 0;
+            walker((expression) => {
+                if (expression.kind === "local" && expression.local === local)
+                    reads++;
+            }).block({ statements: statements.slice(index) });
+            if (reads < 2) return;
+            found.add(local);
+            leading.set(statement, local);
+        });
+        return leading;
+    }
+
+    /** The read of `local` ahead of the statement it leads (`leadingBindings`), none where the scope read it already. */
+    private checkedBinding(local: IrLocal, scope: Scope): string[] {
+        if (this.checkedBindings.has(local)) return [];
+        const name = this.temporary();
+        this.checkedBindings.set(local, { name, function: scope.function });
+        return [
+            `[[maybe_unused]] auto& ${name} = ${this.localName(local)}.ref(${stringLiteral(local.name)});`,
+        ];
     }
 
     /**
@@ -8053,11 +8481,33 @@ class ProgramEmitter {
     private spellStraightLine(
         statements: readonly IrStatement[],
         scope: Scope,
+        ownScope: boolean,
     ): string[] {
+        // The statements' C++ scope is the block's own: a reference one
+        // declares serves those after it (`leadingBindings`).
+        const leading = ownScope
+            ? this.leadingBindings(statements, scope)
+            : undefined;
         const emitSingle = (statement: IrStatement, s: Scope): string[] =>
             refusalUnit(
                 statementUnit(statement),
-                () => this.statement(statement, s),
+                () => {
+                    const local = s.selecting
+                        ? undefined
+                        : leading?.get(statement);
+                    if (!local) return this.statement(statement, s);
+                    const checked = this.checkedBindings.size;
+                    try {
+                        return [
+                            ...this.checkedBinding(local, s),
+                            ...this.statement(statement, s),
+                        ];
+                    } catch (error) {
+                        // A refused statement spells nothing.
+                        this.forgetCheckedBindings(checked);
+                        throw error;
+                    }
+                },
                 () => [],
             );
         if (statements.length === 0 || scope.selectorValues)
@@ -8462,16 +8912,20 @@ class ProgramEmitter {
                 ? [this.declaration(statement.local, undefined)]
                 : [],
         );
+        // What follows spells a block's statements in continuations.
         const spelled = (statements: readonly IrStatement[]): string[] =>
-            this.spellStraightLine(statements, scope);
+            this.spellStraightLine(statements, scope, false);
+        const whole = (): string[] => [
+            ...cells,
+            ...this.spellStraightLine(block.statements, scope, true),
+        ];
         const start = block.statements.findIndex(isEngineStartStatement);
         const engineLocal = this.engineProgram?.facts.engineLocal;
         // A realm application awaits its engine's start instead.
-        if (!engineLocal || this.engineProgram?.facts.realm)
-            return [...cells, ...spelled(block.statements)];
+        if (!engineLocal || this.engineProgram?.facts.realm) return whole();
         if (start < 0) {
             const tried = this.startingTry(block, scope);
-            if (!tried) return [...cells, ...spelled(block.statements)];
+            if (!tried) return whole();
             // The entry's last statement, a `try` whose block runs
             // `startEngine` at its top level: its finalizer a guard, run
             // where the continuation ends, or where a throw leaves first.
@@ -15099,6 +15553,17 @@ class ProgramEmitter {
                     node: argument.value.node,
                 });
         }
+        // A call giving each defaulted parameter of a function whose body
+        // takes them bound (`boundDefaults`) as it holds it, or nothing,
+        // calls the body: with the default, a constant, for nothing.
+        const defaulted = parameters.find((parameter) => parameter.initializer);
+        let body =
+            defaulted !== undefined &&
+            this.boundDefaults(defaulted.local.function);
+        const absent = (parameter: IrParameter, kind: Held): string =>
+            body && parameter.initializer
+                ? `${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
+                : "std::nullopt";
         let next = 0;
         for (const parameter of parameters) {
             if (parameter.rest) {
@@ -15127,12 +15592,13 @@ class ProgramEmitter {
             if (!item) {
                 slots.push(() =>
                     parameter.initializer
-                        ? "std::nullopt"
+                        ? absent(parameter, kind)
                         : this.undefinedAs(kind, node),
                 );
                 continue;
             }
             if (item.kind === "lane") {
+                if (parameter.initializer) body = false;
                 const laneHeld = item.field.held;
                 const mode = this.defaultedArgumentMode(
                     parameter,
@@ -15172,7 +15638,7 @@ class ProgramEmitter {
                 constant !== undefined &&
                 constant.value === undefined
             ) {
-                slots.push(() => "std::nullopt");
+                slots.push(() => absent(parameter, kind));
                 continue;
             }
             // A defaulted parameter given a dynamic or optional-undefined value takes its default where it is undefined.
@@ -15192,15 +15658,18 @@ class ProgramEmitter {
                       : kind,
                 this.referenceParameter(parameter),
             );
+            if (parameter.initializer && mode !== "none") body = false;
             slots.push((values) =>
-                this.spellDefaultedArgument(
-                    parameter,
-                    mode,
-                    values[index]!,
-                    kind,
-                    type,
-                    node,
-                ),
+                parameter.initializer && body
+                    ? `${type}(${values[index]!})`
+                    : this.spellDefaultedArgument(
+                          parameter,
+                          mode,
+                          values[index]!,
+                          kind,
+                          type,
+                          node,
+                      ),
             );
         }
         for (const extra of flatArgs.slice(next))
