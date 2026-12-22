@@ -24,8 +24,11 @@ void queue_image_event(Engine& engine, UiElementHandle element,
     pal::EventLoop::current().post(
         [weak = WeakEngine(engine), element, request = std::move(request)] {
             Engine* const live = weak.try_get();
-            if (live && !request->invalidated && handle_find(live->ui_elements, element))
-                fire_element_event(*live, element, request->decoded ? "load" : "error");
+            if (live && !request->invalidated) {
+                if (const auto* record = handle_find(live->ui_elements, element);
+                    record && !record->retired && record->image_request == request)
+                    fire_element_event(*live, element, request->decoded ? "load" : "error");
+            }
         });
 }
 
@@ -172,7 +175,7 @@ void start_image_decode(Engine& engine, UiElementHandle element,
                 return;
             // The element may be gone too, and its slot another's.
             if (const auto* record = handle_find(live->ui_elements, element);
-                record && record->image_request == pending->request)
+                record && !record->retired && record->image_request == pending->request)
                 queue_image_event(*live, element, pending->request);
         });
 }
