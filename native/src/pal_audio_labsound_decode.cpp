@@ -39,6 +39,30 @@ AudioNodeRecord& require_buffer_source(AudioNodeHandle source) {
         throw std::runtime_error("Audio node is not a buffer source.");
     return *source.ownership;
 }
+
+/** A context's buffer whose channels are the `frames` samples `channel_samples(index)` makes. */
+template <typename ChannelSamples>
+AudioBufferHandle make_audio_buffer(AudioContextHandle context, std::uint32_t channels,
+                                    std::uint32_t frames, double sample_rate,
+                                    ChannelSamples channel_samples) {
+    if (channels == 0 || frames == 0 || !(sample_rate > 0.0)) {
+        throw std::runtime_error("Invalid AudioBuffer dimensions or sample rate.");
+    }
+    ContextRecord& context_record = require_context(context.value);
+    auto buffer = std::make_shared<AudioBufferRecord>(channels, frames);
+    buffer->channels.reserve(channels);
+    for (std::uint32_t channel = 0; channel < channels; ++channel) {
+        buffer->channels.push_back(channel_samples(channel));
+    }
+    buffer->bus.setSampleRate(static_cast<float>(sample_rate));
+    for (std::uint32_t channel = 0; channel < channels; ++channel) {
+        buffer->bus.setChannelMemory(static_cast<int>(channel), buffer->channels[channel].data(),
+                                     static_cast<int>(frames));
+    }
+    auto entry = context_record.buffers.insert(std::move(buffer));
+    entry.ownership->handle = pack(context.value, entry.index);
+    return AudioBufferHandle{entry.ownership->handle, std::move(entry.ownership)};
+}
 #else
 [[noreturn]] void buffer_sources_absent() {
     throw std::runtime_error("Audio buffer source support was not compiled.");
@@ -118,23 +142,8 @@ std::shared_ptr<AudioBufferRecord> require_buffer(AudioBufferHandle buffer) {
 
 AudioBufferHandle allocate_audio_buffer(AudioContextHandle context, std::uint32_t channels,
                                         std::uint32_t frames, double sample_rate) {
-    if (channels == 0 || frames == 0 || !(sample_rate > 0.0)) {
-        throw std::runtime_error("Invalid AudioBuffer dimensions or sample rate.");
-    }
-    ContextRecord& context_record = require_context(context.value);
-    auto buffer = std::make_shared<AudioBufferRecord>(channels, frames);
-    buffer->channels.reserve(channels);
-    for (std::uint32_t channel = 0; channel < channels; ++channel) {
-        buffer->channels.emplace_back(frames, 0.0f);
-    }
-    buffer->bus.setSampleRate(static_cast<float>(sample_rate));
-    for (std::uint32_t channel = 0; channel < channels; ++channel) {
-        buffer->bus.setChannelMemory(static_cast<int>(channel), buffer->channels[channel].data(),
-                                     static_cast<int>(frames));
-    }
-    auto entry = context_record.buffers.insert(std::move(buffer));
-    entry.ownership->handle = pack(context.value, entry.index);
-    return AudioBufferHandle{entry.ownership->handle, std::move(entry.ownership)};
+    return make_audio_buffer(context, channels, frames, sample_rate,
+                             [frames](std::uint32_t) { return bbl::js::F32Array(frames, 0.0f); });
 }
 #endif
 
@@ -187,16 +196,15 @@ audio_buffer_from_decoded([[maybe_unused]] AudioContextHandle context,
         return {};
     try {
         const lab::AudioBus& bus = *decoded->bus;
-        const auto channel_count = static_cast<std::uint32_t>(bus.numberOfChannels());
         const auto frame_count = static_cast<std::uint32_t>(bus.length());
-        const AudioBufferHandle handle = allocate_audio_buffer(
-            context, channel_count, frame_count, require_context(context.value).sample_rate);
-        auto buffer = require_buffer(handle);
-        for (std::uint32_t channel = 0; channel < channel_count; ++channel) {
-            const float* samples = bus.channel(static_cast<int>(channel))->data();
-            std::copy_n(samples, frame_count, buffer->channels[channel].begin());
-        }
-        return handle;
+        // The decode is shared and const, and a page writes the buffer's channels: each is its
+        // own storage, made from the decoded samples in one pass rather than zeroed first.
+        return make_audio_buffer(
+            context, static_cast<std::uint32_t>(bus.numberOfChannels()), frame_count,
+            require_context(context.value).sample_rate, [&bus, frame_count](std::uint32_t channel) {
+                const float* samples = bus.channel(static_cast<int>(channel))->data();
+                return bbl::js::F32Array(samples, samples + frame_count);
+            });
     } catch (...) {
         // Decode failure uses the optional-buffer sentinel.
         return {};

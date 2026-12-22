@@ -1259,8 +1259,14 @@ public:
             gpu_error("SDL_SubmitGPUCommandBuffer buffer batch");
     }
 
-    /** Create the initial transfer buffer ahead of the first staged write. */
-    void prewarm() { ensure_transfer(0); }
+    /**
+     * Create the transfer buffer ahead of the first staged write, at the capacity a trim keeps:
+     * the batch of a run stages its frames into it instead of regrowing it from the initial one.
+     */
+    void prewarm() {
+        transfer_floor_ = trim_floor;
+        ensure_transfer(0);
+    }
 
     /** Record into the caller's command, leaving submission to the frame owner. */
     void record(SDL_GPUCommandBuffer* command) {
@@ -1329,38 +1335,49 @@ public:
 
 private:
     /**
-     * Returns the staging and the transfer buffer a burst grew, once `trim_after_records`
-     * records in a row each used at most a quarter of them: a first frame staging a scene's
-     * whole instance data must not pin that much memory for the run. Both regrow on demand.
+     * Returns the staging and the transfer buffer a burst grew past `trim_floor`, once
+     * `trim_after_records` records in a row each used at most a quarter of them: a first frame
+     * staging a scene's whole instance data must not pin that much memory for the run. Both
+     * regrow on demand, the transfer buffer from its floor; capacity at the floor stays.
      */
     void trim_idle_capacity(std::size_t used) {
-        const std::size_t capacity = std::max(bytes_capacity_, transfer_capacity_);
-        if (capacity <= trim_floor || used > capacity / 4u) {
+        const bool staging_grown = bytes_capacity_ > trim_floor;
+        const bool transfer_grown = transfer_capacity_ > trim_floor;
+        const std::size_t capacity = std::max(staging_grown ? bytes_capacity_ : std::size_t{0},
+                                              transfer_grown ? transfer_capacity_ : std::size_t{0});
+        if (capacity == 0 || used > capacity / 4u) {
             idle_records_ = 0;
             return;
         }
         if (++idle_records_ < trim_after_records)
             return;
         idle_records_ = 0;
-        chunks_.clear();
-        bytes_capacity_ = 0;
-        // SDL defers the release past the copy pass just recorded from it.
-        SDL_ReleaseGPUTransferBuffer(device, std::exchange(transfer_, nullptr));
-        transfer_capacity_ = 0;
+        if (staging_grown) {
+            chunks_.clear();
+            bytes_capacity_ = 0;
+        }
+        if (transfer_grown) {
+            // SDL defers the release past the copy pass just recorded from it.
+            SDL_ReleaseGPUTransferBuffer(device, std::exchange(transfer_, nullptr));
+            transfer_capacity_ = 0;
+        }
     }
 
-    /** The kept transfer buffer, grown to hold `size` bytes and never below its initial 64 KiB. */
+    /**
+     * The kept transfer buffer, holding `size` bytes and never below the batch's floor. Releasing
+     * it releases every backing store SDL cycled it through, so a growth at least doubles it.
+     */
     void ensure_transfer(std::size_t size) {
-        if (transfer_ && transfer_capacity_ >= size)
+        const std::size_t required = std::max(size, transfer_floor_);
+        if (transfer_ && transfer_capacity_ >= required)
             return;
-        if (transfer_) {
-            SDL_ReleaseGPUTransferBuffer(device, transfer_);
-            transfer_ = nullptr;
-        }
         const std::size_t grown =
             std::min<std::size_t>(transfer_capacity_ * 2u, std::numeric_limits<Uint32>::max());
-        const std::size_t next_capacity =
-            std::max<std::size_t>(size, std::max<std::size_t>(65536u, grown));
+        const std::size_t next_capacity = std::max(required, grown);
+        if (transfer_) {
+            SDL_ReleaseGPUTransferBuffer(device, std::exchange(transfer_, nullptr));
+            transfer_capacity_ = 0;
+        }
         SDL_GPUTransferBufferCreateInfo transfer_info{};
         transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
         transfer_info.size = gpu_u32(next_capacity);
@@ -1547,6 +1564,10 @@ private:
     // the destructor.
     SDL_GPUTransferBuffer* transfer_ = nullptr;
     std::size_t transfer_capacity_ = 0;
+    // The capacity the transfer buffer is created at and never falls below: the initial one,
+    // or `trim_floor` once prewarmed.
+    static constexpr std::size_t initial_transfer_capacity = 65536;
+    std::size_t transfer_floor_ = initial_transfer_capacity;
     std::vector<StagedUpload> uploads_;
     std::vector<StagedTextureUpload> texture_uploads_;
     /** One block of staged bytes. Blocks never move, so staged bytes keep their address. */
