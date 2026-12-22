@@ -1325,6 +1325,10 @@ using UiSvgRasterCache =
     ByteLruCache<UiSvgRasterCacheKey, UiCachedSvgBitmap, UiSvgRasterCacheKeyHash>;
 #endif
 
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+class UiTextureDecode;
+#endif
+
 /**
  * RmlUi compiles retained geometry here and each PAL renderer consumes the
  * resulting self-contained frame using its own targets, sample count, and
@@ -1502,6 +1506,16 @@ private:
         bool transform_layer = false;
         std::string source_key;
         std::vector<UiRenderTexture> filtered_sizes;
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+        /** The decode of an image loaded at its header's size, until `realize` takes its pixels. */
+        std::shared_ptr<UiTextureDecode> decode;
+        /** The image's header declared a size, and its file did not decode: it paints nothing. */
+        bool undecodable = false;
+        /** No decode outlives its texture: an unstarted one is withdrawn, a started one awaited. */
+        ~Texture();
+        /** Before a draw: takes the pixels of `decode`. */
+        void realize();
+#endif
 #if BBLITE_UI_INLINE_SVG
         const UiRenderTexture& svg_layer(std::uint64_t& next_id);
 #endif

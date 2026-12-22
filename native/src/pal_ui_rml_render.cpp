@@ -2,7 +2,7 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
-#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+#if BBLITE_WORKERS
 #include <bblite/pal_native_workers.hpp>
 #endif
 #include <bblite/pal_packaged_responses.hpp>
@@ -15,6 +15,62 @@
 
 namespace bbl {
 namespace pal {
+
+/**
+ * Runs `job(index)` for each index below `count`, on this thread and on the native workers
+ * free meanwhile, and returns once every claimed index ran. A helper no worker started is
+ * withdrawn, not awaited behind the workers' queue. The first failure leaves the unclaimed
+ * indices unrun and is rethrown here.
+ */
+template <typename Job> static void run_ui_native_batch(std::size_t count, const Job& job) {
+#if BBLITE_WORKERS
+    // This thread takes one share of the indices.
+    const std::size_t helper_count =
+        count < 2 || detail::on_native_worker
+            ? std::size_t{0}
+            : std::min(count - 1, NativeWorkers::instance().capacity());
+    if (helper_count != 0) {
+        struct Batch {
+            Batch(const Job& work, std::size_t total) : job(work), count(total) {}
+            const Job& job;
+            const std::size_t count;
+            std::atomic<std::size_t> next{0};
+            std::mutex mutex;
+            std::exception_ptr failure;
+
+            void drain() noexcept {
+                for (;;) {
+                    const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= count)
+                        return;
+                    try {
+                        job(index);
+                    } catch (...) {
+                        next.store(count, std::memory_order_relaxed);
+                        const std::lock_guard lock(mutex);
+                        if (!failure)
+                            failure = std::current_exception();
+                    }
+                }
+            }
+        };
+        Batch batch(job, count);
+        {
+            // Leaving this scope withdraws the helpers no worker started and awaits the others.
+            std::vector<NativeWork<void>> helpers;
+            helpers.reserve(helper_count);
+            for (std::size_t helper = 0; helper < helper_count; ++helper)
+                helpers.push_back(start_native_work([&batch] { batch.drain(); }));
+            batch.drain();
+        }
+        if (batch.failure)
+            std::rethrow_exception(batch.failure);
+        return;
+    }
+#endif
+    for (std::size_t index = 0; index < count; ++index)
+        job(index);
+}
 
 UiRenderRecorder::~UiRenderRecorder() {
     for (const auto& [key, cached] : retained_canvas_textures) {
@@ -625,6 +681,17 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
     const Geometry& geometry = *reinterpret_cast<const Geometry*>(handle);
     if (geometry.vertices.empty() || geometry.indices.empty())
         return;
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+    if (texture_handle) {
+        Texture& texture = *reinterpret_cast<Texture*>(texture_handle);
+        if (texture.decode) {
+            const UiCpuProfile::Timer decode_timer(cpu, cpu.sample.texture_ms);
+            texture.realize();
+        }
+        if (texture.undecodable)
+            return;
+    }
+#endif
     const UiCpuProfile::Timer timer(cpu, cpu.sample.draw_ms);
     if (cpu.enabled) {
         ++cpu.sample.draws;
@@ -1053,6 +1120,112 @@ static bool decode_ui_raster_pixels(std::span<const Rml::byte> encoded,
 }
 #endif
 
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+/**
+ * A raster UI image's decode on the native workers, shared by their queue and the image's
+ * texture. `LoadTexture` starts it for a file whose header declares its size
+ * (`try_parse_image_dimensions`), so the document lays out from that size without waiting
+ * for the pixels; the texture's first draw takes them (`Texture::realize`).
+ */
+class UiTextureDecode final : public detail::NativeWorkItem {
+public:
+    UiTextureDecode(std::vector<Rml::byte> encoded, Rml::String extension,
+                    std::optional<std::array<int, 4>> mask_tint)
+        : encoded_(std::move(encoded)), extension_(std::move(extension)), mask_tint_(mask_tint) {}
+
+    /** A withdrawn decode keeps its file: its owner decodes it (`take`). */
+    void release() noexcept override {}
+
+    /**
+     * On the owner, once: whether the file decoded, with its premultiplied pixels and their
+     * size. A decode no worker started runs here rather than wait behind the workers' queue;
+     * a started one is awaited.
+     */
+    bool take(Rml::Vector2i& dimensions, std::vector<std::uint8_t>& pixels) {
+        if (withdraw())
+            decode();
+        else
+            wait();
+        if (failure_)
+            std::rethrow_exception(failure_);
+        dimensions = dimensions_;
+        pixels = std::move(pixels_);
+        return decoded_;
+    }
+
+    /** On the owner, once, in place of `take`: ends the decode without its pixels. */
+    void abandon() {
+        if (!withdraw())
+            wait();
+    }
+
+private:
+    void execute() override {
+        decode();
+        {
+            const std::lock_guard lock(mutex_);
+            done_ = true;
+        }
+        ended_.notify_all();
+    }
+
+    /** On the one thread the decode's phase gave it to: a worker, or the owner that withdrew it. */
+    void decode() noexcept {
+        try {
+            decoded_ =
+                decode_ui_raster_pixels(encoded_, extension_, mask_tint_, dimensions_, pixels_);
+        } catch (...) {
+            failure_ = std::current_exception();
+        }
+        std::vector<Rml::byte>().swap(encoded_);
+    }
+
+    /** Blocks until the worker that started the decode ends it. */
+    void wait() {
+        std::unique_lock lock(mutex_);
+        ended_.wait(lock, [&] { return done_; });
+    }
+
+    std::vector<Rml::byte> encoded_;
+    const Rml::String extension_;
+    const std::optional<std::array<int, 4>> mask_tint_;
+    std::mutex mutex_;
+    std::condition_variable ended_;
+    Rml::Vector2i dimensions_{};
+    std::vector<std::uint8_t> pixels_;
+    std::exception_ptr failure_;
+    bool decoded_ = false;
+    bool done_ = false;
+};
+
+UiRenderRecorder::Texture::~Texture() {
+    if (decode)
+        run_teardown("UI texture decode", [&] { decode->abandon(); });
+}
+
+void UiRenderRecorder::Texture::realize() {
+    const auto pending = std::exchange(decode, nullptr);
+    if (!pending)
+        return;
+    Rml::Vector2i dimensions;
+    std::vector<std::uint8_t> pixels;
+    if (!pending->take(dimensions, pixels)) {
+        undecodable = true;
+        constexpr std::size_t shown = 120;
+        Rml::Log::Message(Rml::Log::LT_ERROR,
+                          "The UI image %.*s declares %ux%u pixels and does not decode: it "
+                          "paints nothing.",
+                          static_cast<int>(std::min(source_key.size(), shown)),
+                          source_key.c_str(), width, height);
+        return;
+    }
+    // The document laid out from the header's size.
+    if (dimensions.x != static_cast<int>(width) || dimensions.y != static_cast<int>(height))
+        throw std::runtime_error("A UI image decoded to a size other than its header's.");
+    rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+}
+#endif
+
 void UiRenderRecorder::predecode_textures(std::span<const Rml::String> sources,
                                           UiSystemInterface& system_interface) {
 #if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
@@ -1131,57 +1304,15 @@ void UiRenderRecorder::predecode_textures(std::span<const Rml::String> sources,
     if (jobs.size() < 2)
         return;
 
-    const std::size_t worker_count =
-        std::min(jobs.size(), NativeWorkers::instance().capacity());
-    if (worker_count <= 1u) {
-        for (DecodeJob& job : jobs) {
-            std::vector<std::uint8_t> pixels;
-            if (decode_ui_raster_pixels(job.encoded, job.extension, job.mask_tint, job.dimensions,
-                                        pixels)) {
-                job.rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
-                job.ok = true;
-            }
+    run_ui_native_batch(jobs.size(), [&jobs](std::size_t index) {
+        DecodeJob& job = jobs[index];
+        std::vector<std::uint8_t> pixels;
+        if (decode_ui_raster_pixels(job.encoded, job.extension, job.mask_tint, job.dimensions,
+                                    pixels)) {
+            job.rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+            job.ok = true;
         }
-    } else {
-        struct SharedBatch {
-            std::vector<DecodeJob> jobs;
-            std::atomic<std::size_t> next{0};
-        };
-        auto batch = std::make_shared<SharedBatch>();
-        batch->jobs = std::move(jobs);
-        std::vector<NativeWork<void>> pending;
-        pending.reserve(worker_count);
-        for (std::size_t worker = 0; worker < worker_count; ++worker) {
-            pending.push_back(start_native_work([batch] {
-                for (;;) {
-                    const std::size_t index =
-                        batch->next.fetch_add(1, std::memory_order_relaxed);
-                    if (index >= batch->jobs.size())
-                        break;
-                    DecodeJob& job = batch->jobs[index];
-                    std::vector<std::uint8_t> pixels;
-                    if (decode_ui_raster_pixels(job.encoded, job.extension, job.mask_tint,
-                                                job.dimensions, pixels)) {
-                        job.rgba =
-                            std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
-                        job.ok = true;
-                    }
-                }
-            }));
-        }
-        std::exception_ptr first_error;
-        for (NativeWork<void>& work : pending) {
-            try {
-                work.get();
-            } catch (...) {
-                if (!first_error)
-                    first_error = std::current_exception();
-            }
-        }
-        if (first_error)
-            std::rethrow_exception(first_error);
-        jobs = std::move(batch->jobs);
-    }
+    });
 
     for (DecodeJob& job : jobs) {
         if (!job.ok || !job.rgba)
@@ -1290,6 +1421,32 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     }
 #endif
 #if BBLITE_HAS_IMAGE_DECODER
+#if BBLITE_WORKERS
+    // An image whose header declares its size decodes on a native worker meanwhile: layout
+    // needs the size only, and the first draw takes the pixels.
+    if (!detail::on_native_worker) {
+        if (const auto size = try_parse_image_dimensions(encoded)) {
+            texture_dimensions = {size->first, size->second};
+            auto texture = std::make_unique<Texture>();
+            texture->id = next_texture_id++;
+            texture->width = static_cast<std::uint32_t>(size->first);
+            texture->height = static_cast<std::uint32_t>(size->second);
+            texture->nearest = parsed_key.nearest_texture;
+            texture->raster_image = true;
+            texture->transform_layer = parsed_key.transform_layer;
+            auto decode = std::make_shared<UiTextureDecode>(std::move(encoded),
+                                                            std::move(extension), mask_tint);
+            NativeWorkers::instance().submit(decode);
+            texture->decode = std::move(decode);
+            if (cpu.enabled) {
+                ++cpu.sample.textures;
+                cpu.sample.texture_bytes +=
+                    static_cast<std::uint64_t>(texture->width) * texture->height * 4;
+            }
+            return track_live(reinterpret_cast<Rml::TextureHandle>(texture.release()));
+        }
+    }
+#endif
     std::vector<std::uint8_t> pixels;
     if (!decode_ui_raster_pixels(encoded, extension, mask_tint, texture_dimensions, pixels))
         return {};
@@ -1926,23 +2083,37 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
                     write_rgba(pixels.data() + static_cast<std::size_t>(x) * 4, color);
                 }
             } else {
-                for (std::uint32_t y = 0; y < height; ++y) {
-                    const float coord_y = coord_y_at(y);
-                    Rml::byte* row = pixels.data() + static_cast<std::size_t>(y) * width * 4;
-                    for (std::uint32_t x = 0; x < width; ++x) {
-                        const Rml::ColourbPremultiplied color =
-                            sample_gradient(shader, Rml::Vector2f{coord_x_at(x), coord_y});
-                        write_rgba(row + static_cast<std::size_t>(x) * 4, color);
+                std::vector<float> coords_x(width);
+                for (std::uint32_t x = 0; x < width; ++x)
+                    coords_x[x] = coord_x_at(x);
+                // Each pixel depends on its own coordinate only, so bands of rows bake
+                // apart. A band is large enough to be worth handing to another thread.
+                constexpr std::size_t band_pixels = 32768;
+                const std::uint32_t band_rows = static_cast<std::uint32_t>(
+                    std::max<std::size_t>(1, band_pixels / width));
+                const std::uint32_t band_count = (height + band_rows - 1) / band_rows;
+                Rml::byte* const texels = pixels.data();
+                run_ui_native_batch(band_count, [&](std::size_t band) {
+                    const std::uint32_t first = static_cast<std::uint32_t>(band) * band_rows;
+                    const std::uint32_t last = std::min(height, first + band_rows);
+                    for (std::uint32_t y = first; y < last; ++y) {
+                        const float coord_y = coord_y_at(y);
+                        Rml::byte* row = texels + static_cast<std::size_t>(y) * width * 4;
+                        for (std::uint32_t x = 0; x < width; ++x) {
+                            const Rml::ColourbPremultiplied color =
+                                sample_gradient(shader, Rml::Vector2f{coords_x[x], coord_y});
+                            write_rgba(row + static_cast<std::size_t>(x) * 4, color);
+                        }
                     }
-                }
-            }
-            cached.texture = GenerateTexture(
-                pixels, Rml::Vector2i{static_cast<int>(tex_width), static_cast<int>(tex_height)});
-            if (!cached.texture) {
-                cached_gradient_textures.erase(cache_key);
-                return;
+                });
             }
             cached.bytes = pixels.size();
+            {
+                const UiCpuProfile::Timer texture_timer(cpu, cpu.sample.texture_ms);
+                cached.texture = make_texture_handle(
+                    std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels)),
+                    Rml::Vector2i{static_cast<int>(tex_width), static_cast<int>(tex_height)});
+            }
             cached.ref_count = 1;
         }
         shader.texture = cached.texture;
@@ -2054,7 +2225,12 @@ Rml::ColourbPremultiplied UiRenderRecorder::sample_gradient(const GradientShader
         if (std::abs(end - begin) > 1e-7f) {
             factor = std::clamp((amount - begin) / (end - begin), 0.0f, 1.0f);
         }
-        color = Rml::Math::RoundedLerp(factor, color, shader.stops[index].color);
+        // A factor of 0 keeps the color and a factor of 1 takes the stop's, as the rounded
+        // interpolation of bytes returns them; a NaN factor is neither.
+        if (factor >= 1.0f)
+            color = shader.stops[index].color;
+        else if (!(factor <= 0.0f))
+            color = Rml::Math::RoundedLerp(factor, color, shader.stops[index].color);
     }
     return color;
 }
