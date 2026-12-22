@@ -1030,6 +1030,8 @@ interface Spelled {
     readonly promise?: true;
     /** The source node of an IR `await` emitted while spelling this value, if any. */
     readonly awaitNode?: ts.Node;
+    /** Whether spelling this value emitted a narrowing conversion that may throw (`present_optional`, `unbox`). */
+    readonly throws?: true;
 }
 
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
@@ -10188,6 +10190,13 @@ class ProgramEmitter {
             optionalOf(kind)?.absent === natural.absent
                 ? natural.absent
                 : undefined;
+        const targetOptional = optionalOf(kind);
+        const throws =
+            kind !== "value" &&
+            !(
+                targetOptional !== undefined &&
+                heldEquals(natural.held, targetOptional.value)
+            );
         return {
             // Only reuse a borrowed read or direct unbox. A native array's
             // bounds check throws a catchable error; an invalid unbox must propagate.
@@ -10207,6 +10216,7 @@ class ProgramEmitter {
                         ),
             held: kind,
             ...(absent !== undefined ? { absent } : {}),
+            ...(throws ? { throws: true as const } : {}),
             ...awaited,
         };
     }
@@ -10234,25 +10244,29 @@ class ProgramEmitter {
     /** An expression's spelling as an operand: its effects, the local it reads, the locals it assigns (`sequenced`). */
     private operandOf(expression: IrExpression, spelled: Spelled): Operand {
         const assigns = new Set<IrLocal>();
-        let readsCheckedGlobal = false;
+        let readsCheckedBinding = false;
         walker((value) => {
             if (
                 (value.kind === "assign" || value.kind === "update") &&
                 value.target.kind === "local"
             )
                 assigns.add(value.target.local);
-            if (
-                value.kind === "local" &&
-                this.globals.has(value.local) &&
-                !this.statics.has(value.local) &&
-                !this.settled.has(value.local) &&
-                !this.constants.has(value.local) &&
-                !this.isEngineLocal(value.local)
-            )
-                readsCheckedGlobal = true;
+            if (value.kind === "local") {
+                if (
+                    this.globals.has(value.local)
+                        ? !this.statics.has(value.local) &&
+                          !this.settled.has(value.local) &&
+                          !this.constants.has(value.local) &&
+                          !this.isEngineLocal(value.local)
+                        : this.celled(value.local)
+                )
+                    readsCheckedBinding = true;
+            }
         }).expression(expression);
         const effects =
-            readsCheckedGlobal || this.expressionHasEffects(expression);
+            spelled.throws === true ||
+            readsCheckedBinding ||
+            this.expressionHasEffects(expression);
         return {
             ...spelled,
             node: expression.node,
@@ -10260,7 +10274,9 @@ class ProgramEmitter {
             constant:
                 !effects &&
                 (isConstant(expression) || readsNoState(expression)),
-            ...(expression.kind === "local" ? { local: expression.local } : {}),
+            ...(expression.kind === "local" && !spelled.throws
+                ? { local: expression.local }
+                : {}),
             assigns,
         };
     }
