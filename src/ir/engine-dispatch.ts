@@ -454,7 +454,9 @@ export function evaluatedOnceCpp(
 ): string {
     const attribute = options.maybeUnused ? "[[maybe_unused]] " : "";
     if (options.unchanging)
-        return `${attribute}const ${type}& ${name} = ${cpp};`;
+        return options.isConst || type !== "auto"
+            ? `${attribute}const ${type}& ${name} = ${cpp};`
+            : `${attribute}auto& ${name} = ${cpp};`;
     const qualifier = options.isConst ? "const " : "";
     return options.copyVariable
         ? `${attribute}${qualifier}${type} ${name} = bbl::ir::read_now(${cpp});`
