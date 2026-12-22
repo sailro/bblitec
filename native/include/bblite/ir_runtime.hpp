@@ -524,18 +524,9 @@ public:
     }
 
 private:
-    /**
-     * The payload of a tag that holds none.
-     *
-     * The static analyzer loses a value's tag where it cannot follow what wrote the value,
-     * and then reads the member of another tag as uninitialized memory. Its build alone
-     * declares this constructor, which nothing defines: the analyzer takes the payload as
-     * written by code it does not see.
-     */
+    /** The payload of a tag that holds none; zeroed so every union byte is defined. */
     struct Empty {
-#if defined(__clang_analyzer__)
-        Empty() noexcept;
-#endif
+        std::byte zero[sizeof(std::string)]{};
     };
 
     template <typename T> static T present(T value, const char* message) {
@@ -1734,8 +1725,8 @@ public:
     }
 
 private:
-    Value* inline_raw() noexcept { return inline_; }
-    const Value* inline_raw() const noexcept { return inline_; }
+    Value* inline_raw() noexcept { return reinterpret_cast<Value*>(inline_); }
+    const Value* inline_raw() const noexcept { return reinterpret_cast<const Value*>(inline_); }
     [[nodiscard]] bool is_inline() const noexcept { return data_ == inline_raw(); }
 
     BBLITE_NOINLINE void grow(std::size_t min_cap) {
@@ -1758,9 +1749,7 @@ private:
     std::uint32_t size_ = 0;
     std::uint32_t capacity_ = inline_capacity;
     /** The inline slots' storage: a slot is a value only while `size_` counts it. */
-    union {
-        Value inline_[inline_capacity];
-    };
+    alignas(Value) std::byte inline_[inline_capacity * sizeof(Value)]{};
 };
 
 /** An object: its shape and a slot per property the shape names. */
@@ -5771,9 +5760,14 @@ BBL_IR_TYPED_CLASS(double, "Float64Array")
 }
 
 template <typename T> [[nodiscard]] T* internal_of(const Value& value) {
-    // A value's object reference is never empty (`Value(ObjectRef)`).
     const auto* reference = value.get_if<ObjectRef>();
-    return reference ? std::get_if<T>(&reference->get()->internal) : nullptr;
+    return reference ? std::get_if<T>(&(*reference)->internal) : nullptr;
+}
+
+template <typename T> [[nodiscard]] T* internal_of_if_alive(const Value& value) noexcept {
+    const auto* reference = value.get_if<ObjectRef>();
+    Object* object = reference ? reference->get_if_alive() : nullptr;
+    return object ? std::get_if<T>(&object->internal) : nullptr;
 }
 
 #if BBLITE_WEB_OBJECTS
@@ -6093,7 +6087,7 @@ inline IteratorState::IteratorState(Value iterated, Kind iteration_kind)
 inline void IteratorState::finish() {
     if (!std::exchange(pinned, false))
         return;
-    if (auto* collection = detail::internal_of<Collection>(source)) {
+    if (auto* collection = detail::internal_of_if_alive<Collection>(source)) {
         --collection->iterations;
         collection->compact();
     }

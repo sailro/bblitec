@@ -936,6 +936,11 @@ public:
     [[nodiscard]] T* get() const noexcept {
         return block_ ? std::addressof(static_cast<Block*>(block_)->value) : nullptr;
     }
+    [[nodiscard]] T* get_if_alive() const noexcept {
+        return (block_ && block_->payload_alive)
+                   ? std::addressof(static_cast<Block*>(block_)->value)
+                   : nullptr;
+    }
     [[nodiscard]] T& operator*() const { return require_value(); }
     [[nodiscard]] T* operator->() const { return std::addressof(require_value()); }
     explicit operator bool() const noexcept { return block_ != nullptr; }
