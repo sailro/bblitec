@@ -16,14 +16,27 @@ namespace bbl {
 namespace {
 /**
  * HTML's image request completion: a task fires `load` at a decoded image, else `error`; an
- * aborted request (its src changed again) fires neither.
+ * aborted request (its src changed again) fires neither, nor does one whose element or realm
+ * is gone when the task runs.
  */
 void queue_image_event(Engine& engine, UiElementHandle element,
                        std::shared_ptr<UiImageRequest> request) {
-    pal::EventLoop::current().post([&engine, element, request = std::move(request)] {
-        if (!request->invalidated)
-            fire_element_event(engine, element, request->decoded ? "load" : "error");
-    });
+    pal::EventLoop::current().post(
+        [weak = WeakEngine(engine), element, request = std::move(request)] {
+            Engine* const live = weak.try_get();
+            if (live && !request->invalidated && handle_find(live->ui_elements, element))
+                fire_element_event(*live, element, request->decoded ? "load" : "error");
+        });
+}
+
+/** `decode()`'s outcome for a request that completed, or that its image's src aborted. */
+void settle_image_decode_promise(const UiImageRequest& request,
+                                 const js::Promise<js::PromiseVoid>& result) {
+    if (request.invalidated || !request.decoded)
+        result.reject(std::make_exception_ptr(
+            std::runtime_error("EncodingError: image data could not be decoded")));
+    else
+        result.resolve(js::PromiseVoid{});
 }
 
 #if BBLITE_HAS_IMAGE_DECODER
@@ -102,7 +115,10 @@ std::shared_ptr<PendingImageDecode> pending_image_decode(const UiImageRequest& r
     return nullptr;
 }
 
-/** Completes a request with its worker's decode, waiting for one that still runs. */
+/**
+ * Completes a request with its worker's decode, waiting for one that still runs, and settles
+ * its `decode()` promises with it: a src write after the completion does not abort them.
+ */
 void settle_image_decode(Engine& engine, PendingImageDecode& pending) {
     UiImageRequest& request = *pending.request;
     if (request.complete || request.invalidated)
@@ -119,20 +135,10 @@ void settle_image_decode(Engine& engine, PendingImageDecode& pending) {
         request.height = 0;
     }
     request.complete = true;
-}
-#endif
-
-/** `decode()`'s outcome for a request that completed, or that its image's src aborted. */
-void settle_image_decode_promise(const UiImageRequest& request,
-                                 const js::Promise<js::PromiseVoid>& result) {
-    if (request.invalidated || !request.decoded)
-        result.reject(std::make_exception_ptr(
-            std::runtime_error("EncodingError: image data could not be decoded")));
-    else
-        result.resolve(js::PromiseVoid{});
+    for (const auto& result : std::exchange(pending.decodes, {}))
+        settle_image_decode_promise(request, result);
 }
 
-#if BBLITE_HAS_IMAGE_DECODER
 /**
  * Reads and decodes a request's image on a native worker. Jobs complete in start order, so
  * images whose src was written in an order fire `load` or `error` in it.
@@ -150,17 +156,25 @@ void start_image_decode(Engine& engine, UiElementHandle element,
     auto& all = pending_image_decodes();
     std::erase_if(all, [](const auto& entry) { return entry.expired(); });
     all.push_back(pending);
-    pal::start_native_job([decode = std::move(decode)]() mutable { decode(); },
-                          [&engine, element, pending, notifies](pal::NativeWork<void>& job) {
-                              job.get();
-                              settle_image_decode(engine, *pending);
-                              for (const auto& result : std::exchange(pending->decodes, {}))
-                                  settle_image_decode_promise(*pending->request, result);
-                              // The element may be gone since the decode started.
-                              if (notifies && element.value < engine.ui_elements.size() &&
-                                  ui_element(engine, element).image_request == pending->request)
-                                  queue_image_event(engine, element, pending->request);
-                          });
+    pal::start_native_job(
+        [decode = std::move(decode)]() mutable { decode(); },
+        [weak = WeakEngine(engine), element, pending, notifies](pal::NativeWork<void>& job) {
+            job.get();
+            // The realm may be gone since the decode started.
+            Engine* const live = weak.try_get();
+            if (live)
+                settle_image_decode(*live, *pending);
+            // The promises left are those of a request that never completes:
+            // its src aborted it, or its realm is gone.
+            for (const auto& result : std::exchange(pending->decodes, {}))
+                settle_image_decode_promise(*pending->request, result);
+            if (!live || !notifies)
+                return;
+            // The element may be gone too, and its slot another's.
+            if (const auto* record = handle_find(live->ui_elements, element);
+                record && record->image_request == pending->request)
+                queue_image_event(*live, element, pending->request);
+        });
 }
 #endif
 } // namespace

@@ -301,17 +301,26 @@ std::string rml_css_font_families(std::string value, std::string_view property) 
     return value;
 }
 
-void replace_css_identifier(std::string& text, std::string_view identifier,
-                            std::string_view replacement) {
-    std::size_t position = 0;
-    while ((position = text.find(identifier, position)) != std::string::npos) {
+namespace {
+/** Where `identifier` next is a whole CSS identifier of `text` from `position`, else npos. */
+std::size_t find_css_identifier(std::string_view text, std::string_view identifier,
+                                std::size_t position = 0) {
+    while ((position = text.find(identifier, position)) != std::string_view::npos) {
         const bool starts_identifier = position > 0 && css_identifier_character(text[position - 1]);
         const std::size_t end = position + identifier.size();
         const bool continues_identifier = end < text.size() && css_identifier_character(text[end]);
-        if (starts_identifier || continues_identifier) {
-            position = end;
-            continue;
-        }
+        if (!starts_identifier && !continues_identifier)
+            return position;
+        position = end;
+    }
+    return std::string_view::npos;
+}
+} // namespace
+
+void replace_css_identifier(std::string& text, std::string_view identifier,
+                            std::string_view replacement) {
+    std::size_t position = 0;
+    while ((position = find_css_identifier(text, identifier, position)) != std::string::npos) {
         text.replace(position, identifier.size(), replacement);
         position += replacement.size();
     }
@@ -2654,7 +2663,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             (entry.declares_animation || raw.find("@keyframes") != std::string::npos) &&
             std::any_of(parameterized_keyframes.begin(), parameterized_keyframes.end(),
                         [&](const ParameterizedKeyframeSpec& spec) {
-                            return raw.find(spec.name) != std::string::npos;
+                            return find_css_identifier(raw, spec.name) != std::string::npos;
                         });
         if (names_param_kf) {
             kf_position = chunk_sheets.size();
@@ -2698,13 +2707,15 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (!cached_param_kf_added.empty()) {
         // The sheets added since stay where the document's container holds them when the
         // sheets are otherwise the document's with chunks appended; else they join the
-        // variants in their place.
+        // variants in their place. With no variants sheet the lists do not show that place:
+        // one past the chunks the document holds, after a chunk appended since, joins them too.
         Sheets held = cached_document_sheets;
         std::erase_if(held, [&](const auto& sheet) {
             return std::find(cached_param_kf_added.begin(), cached_param_kf_added.end(), sheet) !=
                    cached_param_kf_added.end();
         });
-        if (held.size() <= next_sheets.size() &&
+        if ((cached_param_kf_sheet || kf_position <= held.size()) &&
+            held.size() <= next_sheets.size() &&
             std::equal(held.begin(), held.end(), next_sheets.begin())) {
             Sheets extended = cached_document_sheets;
             extended.insert(extended.end(),
