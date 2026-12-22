@@ -97,11 +97,12 @@ struct RowWrites {
     void write_mesh_blocks(const Scene&, const upstream::RenderItem&, const MeshRecord&, Row&) {
         ++blocks;
     }
-    void upload_vertices(Row&, const std::vector<GpuVertex>& uploaded) {
+    void upload_vertices(Row&, const ModelGeometry& geometry, const MeshRecord& mesh) {
         ++vertex_uploads;
-        vertices = uploaded;
+        vertices = mesh_gpu_vertices(geometry, mesh);
     }
-    void upload_indices(Row& row, const std::vector<std::uint32_t>& uploaded) {
+    void upload_indices(Row& row, const ModelGeometry&,
+                        const std::vector<std::uint32_t>& uploaded) {
         if (reject_indices)
             throw std::runtime_error("Index upload failed");
         index_uploads.emplace_back(row.lease, uploaded);
@@ -143,7 +144,6 @@ struct Hooks {
         return rows;
     }
     void publish_storage() { note("storage"); }
-    void submit_uploads() { note("submit"); }
     void mark_uploaded() { note("uploaded"); }
     void settle_pass(const SceneSyncOutcome& outcome) {
         note("pass");
@@ -391,9 +391,9 @@ void check_retained_blocks() {
 }
 
 const std::vector<std::string> steady_steps{
-    "sprites", "shader textures", "rows",       "storage",  "submit", "uploaded",
-    "pass",    "palettes",        "capture",    "clusters", "text",   "billboards",
-    "splats",  "render capture",  "pass blocks"};
+    "sprites",    "shader textures", "rows",           "storage",    "uploaded",
+    "pass",       "palettes",        "capture",        "clusters",   "text",
+    "billboards", "splats",          "render capture", "pass blocks"};
 
 /**
  * A camera-less scene still runs every step, through a null pass; the
@@ -535,11 +535,17 @@ void check_pipeline_preparation() {
             run.engine.cameras.push_back(looking_down_z());
             run.scene.camera = CameraHandle{0};
         }
-        run.engine.meshes.resize(3);
+        // Setup prepares every draw whose material is live, a draw its guard
+        // hides at frame zero included, in every render and geometry task,
+        // a depth-only one included; a draw without a material has no pipeline.
+        run.engine.materials.emplace_back();
+        run.engine.meshes.resize(4);
         auto& lists = run.render_plan.draw_lists;
-        for (std::uint32_t index = 0; index < 3; ++index) {
+        for (std::uint32_t index = 0; index < 4; ++index) {
             upstream::RenderDrawCommand draw;
             draw.item.mesh = MeshHandle{index};
+            if (index != 3)
+                draw.item.material = MaterialHandle{0};
             if (index == 1) {
                 draw.item.bucket = upstream::RenderBucket::alpha_blend;
                 draw.item.material_guard = [](MaterialHandle, MaterialHandle, bool) {
@@ -571,16 +577,18 @@ void check_pipeline_preparation() {
             [&](const upstream::RenderDrawCommand& draw, const FrameTaskRecord* task) {
                 assert((task != nullptr) == graph);
                 prepared.push_back(draw.item.mesh.value);
-                fixture_clock += 5;
+                // Each draw spends the whole 16 ms setup budget.
+                fixture_clock += 16;
             });
         std::size_t yields = 0;
         while (preparation.advance())
             assert(prepared.size() == ++yields);
         assert(preparation.result() && run.frame == 0);
-        assert(prepared == (geometry ? std::vector<std::uint32_t>{0, 2, 0, 2}
-                                     : std::vector<std::uint32_t>{0, 2}));
-        assert(tasks == (geometry ? std::vector<std::uint32_t>{0, 2}
-                         : graph  ? std::vector<std::uint32_t>{0}
+        assert(prepared == (geometry ? std::vector<std::uint32_t>{0, 1, 2, 0, 1, 2, 0, 1, 2}
+                            : graph  ? std::vector<std::uint32_t>{0, 1, 2, 0, 1, 2}
+                                     : std::vector<std::uint32_t>{0, 1, 2}));
+        assert(tasks == (geometry ? std::vector<std::uint32_t>{0, 2, 4}
+                         : graph  ? std::vector<std::uint32_t>{0, 4}
                                   : std::vector<std::uint32_t>{}));
         assert(run.scene.tasks.size() == (graph ? 5u : 0u));
 
@@ -611,7 +619,10 @@ void check_image_preparation() {
     source.premultiply_alpha = source.invert_y = true;
     material.shader_textures[1].data = source;
     auto alias = source;
+    // The rows' geometry: the upload reads its vertex count before it packs.
+    run.engine.geometries.emplace_back();
     upstream::RenderItem item;
+    item.geometry = 0;
     item.material = MaterialHandle{0};
     item.material_kind = upstream::RenderMaterialKind::shader;
     // Two rows bind the one image: it decodes once, in one piece of native
@@ -621,9 +632,16 @@ void check_image_preparation() {
     block_image_decode = true;
     TextureUploadCache<DecodedImage> images;
     std::vector<std::shared_ptr<DecodedImage>> bindings;
-    const auto prepare_image = [](const TextureData& data, bool,
-                                  std::array<std::uint8_t, 4> fallback) {
-        return decode_uploadable_image(data, fallback);
+    // The shared preparation decodes each distinct image; the backend's
+    // batch only turns the decoded sources into its resources.
+    const auto prepare_image = [](std::span<const PreparedSceneTextureSource> batch) {
+        std::vector<DecodedImage> prepared;
+        prepared.reserve(batch.size());
+        for (const PreparedSceneTextureSource& source : batch) {
+            assert(source.decoded);
+            prepared.push_back(*source.decoded);
+        }
+        return prepared;
     };
     const std::vector<std::shared_ptr<Scene>> layers{std::make_shared<Scene>(run.scene)};
     const auto upload_row = [&](const upstream::RenderItem&) {

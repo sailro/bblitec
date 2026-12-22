@@ -343,26 +343,27 @@ bool serve_dawn_extra_texture(std::string_view, const std::vector<std::string>&,
                               const std::vector<DawnSampledTexture>&, WGPUBindGroupEntry&) {
     return false;
 }
+/** The SDL frame's upload batch: each staged write reaches the capture at once. */
 struct GpuBufferUploadBatch {
+    void update(Buffer* buffer, const void* data, std::size_t bytes) {
+        capture::write(buffer, 0, data, bytes);
+    }
     void update(Buffer* buffer, std::size_t offset, const void* data, std::size_t bytes) {
         capture::write(buffer, offset, data, bytes);
     }
+    void update_texture_2d(Resource*, const std::uint8_t*, std::size_t, Uint32, Uint32, bool) {
+        ++capture::texture_uploads;
+    }
+    void discard(const Buffer*) {}
 };
 [[noreturn]] void gpu_error(const char* message) { throw std::runtime_error(message); }
 [[noreturn]] void dawn_error(const std::string& message) { throw std::runtime_error(message); }
-void upload_2d_texture_into(Resource*, Resource*, const std::uint8_t*, std::size_t, Uint32, Uint32,
-                            const char*) {
-    ++capture::texture_uploads;
-}
 void update_dawn_extra_texture(Resource*, DawnSampledTexture& gpu, const PixelsTexture& texture) {
     ++capture::texture_uploads;
     gpu.uploaded_version = texture.rgba.version();
 }
 void push_stage_uniform(Resource*, int, const void*, std::size_t) {}
 void push_vertex_stage_uniform(Resource*, int, const void*, std::size_t) {}
-void update_buffer(Resource*, Buffer* buffer, const void* data, std::size_t bytes) {
-    capture::write(buffer, 0, data, bytes);
-}
 #include "records.hpp"
 struct DawnMipGenerator {};
 PinnedStageSlots fragment_slots{{"atlasTex"}};
@@ -471,8 +472,11 @@ Pass fixture_billboard_pass(const BillboardPassSource& source,
 }
 BillboardPass create_billboard_pass(SDL_GPUDevice*, const BillboardPassSource& source,
                                     const std::vector<std::uint8_t>& texels, SDL_GPUTextureFormat,
-                                    SDL_GPUTextureFormat, SDL_GPUSampleCount) {
-    return fixture_billboard_pass<BillboardPass>(source, texels);
+                                    SDL_GPUTextureFormat, SDL_GPUSampleCount,
+                                    std::vector<std::shared_ptr<const BillboardPipelineEntry>>*) {
+    auto pass = fixture_billboard_pass<BillboardPass>(source, texels);
+    pass.compiled = std::make_shared<BillboardPipelineEntry>();
+    return pass;
 }
 DawnBillboardPass create_dawn_billboard_pass(WGPUDevice, WGPUQueue,
                                              const BillboardPassSource& source,
@@ -1012,7 +1016,10 @@ int main() {
     BillboardPass billboard;
     billboard.system = {0};
     billboard.instances = capture::allocate(16);
-    billboard.fragment_slots.uniforms = {"billboards", "fx"};
+    const auto compiled = std::make_shared<BillboardPipelineEntry>();
+    compiled->fragment_slots.uniforms = {"billboards", "fx"};
+    billboard.compiled = compiled;
+    GpuBufferUploadBatch billboard_uploads;
     billboard.elapsed_ms = 4294967296.0;
     billboard.bound_textures = sdl.bound_textures;
     DawnBillboardPass dawn_billboard;
@@ -1026,7 +1033,7 @@ int main() {
     const bbl::upstream::SceneUniforms scene_block{};
     for (unsigned frame = 1; frame <= 4; ++frame) {
         capture::reset();
-        upload_billboard_pass(nullptr, scene, engine, billboard, view, .25);
+        upload_billboard_pass(nullptr, scene, engine, billboard, view, .25, billboard_uploads);
         record_billboard_pass(nullptr, nullptr, engine, billboard, scene_block);
         assert(billboard.elapsed_ms == 4294967296.0 + frame * .25);
         assert(capture::fx_seconds == static_cast<float>(billboard.elapsed_ms / 1000.0));
@@ -1050,7 +1057,7 @@ int main() {
     const auto* sdl_before = billboard.instances;
     const auto* dawn_before = dawn_billboard.instances;
     capture::reset();
-    upload_billboard_pass(nullptr, scene, engine, billboard, view, .25);
+    upload_billboard_pass(nullptr, scene, engine, billboard, view, .25, billboard_uploads);
     assert(billboard.instances != sdl_before && billboard.instance_capacity == 2u);
     assert(capture::writes.size() == 1u);
     capture::reset();
@@ -1067,7 +1074,10 @@ int main() {
     capture::fail_allocate = true;
     capture::reset();
     for (const auto& grow : std::vector<std::function<void()>>{
-             [&] { upload_billboard_pass(nullptr, scene, engine, billboard, view, .25); },
+             [&] {
+                 upload_billboard_pass(nullptr, scene, engine, billboard, view, .25,
+                                       billboard_uploads);
+             },
              [&] {
                  upload_dawn_billboard_pass(nullptr, nullptr, scene, engine, dawn_billboard,
                                             scene_block, .25);

@@ -31,9 +31,13 @@ test("PBR feature keys and both backend stream bindings agree with pinned instan
     const output = resolve("artifacts/instance-stream-binding");
     mkdirSync(output, { recursive: true });
     const shared = sharedGpuSource();
+    const sdlShared = readFileSync("native/src/pal_sdl_gpu_shared.hpp", "utf8");
     const sdl = sceneBackendSource("sdl"),
         dawn = sceneBackendSource("dawn");
-    const key = cppFunction(shared, "PinnedVariantKey pinned_variant_key(");
+    const key = cppFunction(
+        shared,
+        "PinnedVariantKey pinned_variant_key_impl(",
+    );
     const start = key.indexOf(
         "if (draw.item.mesh.value < engine.meshes.size())",
     );
@@ -65,7 +69,7 @@ test("PBR feature keys and both backend stream bindings agree with pinned instan
         deferStart,
     );
     const bindEnd = sdlDraw.indexOf(
-        "const SDL_GPUBufferBinding pinned_index_binding",
+        "state.pass_uniforms.bind_index_buffer(",
         vbStart,
     );
     assert.ok(
@@ -126,18 +130,31 @@ test("PBR feature keys and both backend stream bindings agree with pinned instan
             cppRecord(dawn, "struct VariantVertexAttributes {"),
             cppFunction(dawn, "bool append_variant_attribute("),
             cppFunction(dawn, "std::uint32_t\nfill_variant_vertex_layouts("),
-            // Mesh opacity is compiled out here, where its extra bits are 0.
+            cppRecord(shared, "struct PinnedSceneVariantContext {"),
+            // Mesh opacity is compiled out here, where its extra bits are 0;
+            // the key reads the scene itself, as a draw outside a frame's
+            // variant cache does.
             `std::size_t features(const Engine& engine) { const Scene scene{}; struct { struct { MeshHandle mesh{0}; } item; } draw;
+            const PinnedSceneVariantContext* const cached_ctx = nullptr;
             const auto mesh_feature_extra = [](const auto&) { return std::size_t{0}; };
             struct { std::size_t mesh_features = 0; unsigned material_view = 0; } key;
             ${cppFunction(key.slice(start), "if (")} return key.mesh_features; }`,
+            // The pass's bind cache both draws bind their streams through.
+            cppRecord(
+                readFileSync("native/src/pal_sdl_gpu_writes.hpp", "utf8"),
+                "struct SdlGpuWriteDevice : GpuDevice {",
+            ),
+            cppRecord(sdlShared, "struct SdlPassEncodeCounters {"),
+            cppRecord(sdlShared, "struct SdlPassUniformCache {"),
             cppFunction(sdl, "void bind_composed_mesh_vertex_buffers("),
             `void sdl_bind(const Engine& engine, const SdlMesh& mesh) {
+            struct { SdlPassUniformCache pass_uniforms; } state;
             struct { MeshHandle mesh{0}; } item;
             const auto& pinned_record = engine.meshes[0];
             SDL_GPURenderPass* pass = nullptr;
             ${sdlDraw.slice(bindStart, deferStart)}${sdlDraw.slice(vbStart, bindEnd)} }`,
             `void node_sdl_draw(const Engine& engine, const SdlMesh& mesh, const upstream::NodeVariantEntry& view) {
+                struct { SdlPassUniformCache pass_uniforms; } state;
                 struct { struct { MeshHandle mesh{0}; } item; } draw; SDL_GPURenderPass* pass = nullptr;
                 ${nodeDraw.slice(nodeBindStart, nodeBindEnd)} }`,
             cppRecord(dawn, "struct InstanceStreams {"),

@@ -7,6 +7,12 @@ std::vector<std::uint8_t> read_binary_file(const std::string& path) {
         throw std::runtime_error("missing fixture LUT");
     return {static_cast<std::uint8_t>(path == "corrupt" ? 0 : 1)};
 }
+OwnedBinaryBytes read_binary_file_owned(const std::string& path) {
+    auto bytes = std::make_shared<std::vector<std::uint8_t>>(read_binary_file(path));
+    auto* data = bytes->data();
+    const auto size = bytes->size();
+    return OwnedBinaryBytes{std::move(bytes), data, size};
+}
 DecodedImage decode_image(std::span<const std::uint8_t> bytes) {
     if (bytes.empty() || bytes[0] != 1)
         throw std::runtime_error("corrupt fixture LUT");

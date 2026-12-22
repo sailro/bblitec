@@ -61,13 +61,15 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
                 "#if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES",
                 encode.indexOf("draw_opaque_bucket(draw_lists.opaque"),
             );
-            // Through the transparent list's unsplit arm and its brace.
+            // Through the transparent list's split arm, then its unsplit
+            // arm and its brace.
+            const unsplit = "draw_list(draw_lists.transparent);";
             const meshEnd =
                 encode.indexOf(
                     "}",
                     encode.indexOf(
-                        "draw_list(draw_lists.transparent);",
-                        meshStart,
+                        unsplit,
+                        encode.indexOf(unsplit, meshStart) + unsplit.length,
                     ),
                 ) + 1;
             const skybox = encode.indexOf(
@@ -82,17 +84,26 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
                 "task_pass.end();",
                 encode.indexOf("draw_scene(", skybox),
             );
+            // The lists the pass draws: the task's, or their opaque half.
+            const listsStart = encode.lastIndexOf(
+                "upstream::RenderDrawLists split_opaque_only{};",
+                graphStart,
+            );
+            const listsEnd = encode.indexOf("}();", listsStart) + 4;
             assert.ok(
                 meshStart >= 0 &&
                     meshEnd > meshStart &&
                     graphStart >= 0 &&
-                    graphEnd > graphStart,
+                    graphEnd > graphStart &&
+                    listsStart >= 0 &&
+                    listsEnd > listsStart &&
+                    listsEnd < graphStart,
             );
             writeFileSync(
                 join(output, `${backend}GraphStages.hpp`),
                 `void graph_mesh_stages(const upstream::RenderDrawLists& draw_lists, bool draw_scene_billboard_stages, FixturePassBreaks* pass_breaks, std::optional<std::function<SDL_GPURenderPass*()>> resume_pass, const void* externals) {
                 ${encode.slice(meshStart, meshEnd)}
-            } void graph_stages() { ${encode.slice(graphStart, graphEnd)} }`,
+            } void graph_stages() { ${encode.slice(listsStart, listsEnd)} ${encode.slice(graphStart, graphEnd)} }`,
             );
         } else {
             const graphStart = encode.indexOf(
@@ -122,10 +133,25 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
                 "SDL_GPUDepthStencilTargetInfo depth_info{};",
                 start,
             );
-            assert.ok(start >= 0 && end > start);
+            // The scene's clear colour, resolved before the targets it clears.
+            const clearStart = encode.lastIndexOf(
+                "const Color4 clear_color = scene_pass_clear_color(scene);",
+                start,
+            );
+            const clearEnd = encode.indexOf(
+                "const SdlOptimizedClear scene_color_clear",
+                clearStart,
+            );
+            assert.ok(
+                start >= 0 &&
+                    end > start &&
+                    clearStart >= 0 &&
+                    clearEnd > clearStart &&
+                    clearEnd < start,
+            );
             writeFileSync(
                 join(output, "color-target.hpp"),
-                `SDL_GPUColorTargetInfo color_target() {\n${encode.slice(start, end)}\nreturn color_info;\n}`,
+                `SDL_GPUColorTargetInfo color_target() {\n${encode.slice(clearStart, clearEnd)}\n${encode.slice(start, end)}\nreturn color_info;\n}`,
             );
         }
     }

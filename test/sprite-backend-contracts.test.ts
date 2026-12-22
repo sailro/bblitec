@@ -59,6 +59,8 @@ test("sprite backend uploads preserve dirty rows, clocks, bindings, scene insert
         "using SpriteLayerGpu = FixtureRecord<SpriteLayerResources>;",
         cppRecord(dawn, "struct DawnSpriteLayerResources {"),
         "using DawnSpriteLayer = FixtureRecord<DawnSpriteLayerResources>;",
+        cppRecord(sdlBillboard, "struct BillboardPipelineKey {"),
+        cppRecord(sdlBillboard, "struct BillboardPipelineEntry {"),
         cppRecord(sdlBillboard, "struct BillboardResources {"),
         "using BillboardPass = BillboardResources;",
         cppRecord(dawnBillboard, "struct DawnBillboardScene {"),

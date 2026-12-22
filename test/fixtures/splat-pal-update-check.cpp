@@ -49,11 +49,16 @@ struct WGPUTexelCopyBufferLayout {
 struct WGPUExtent3D {
     std::uint32_t width, height, depthOrArrayLayers;
 };
-static void upload_2d_texture_into(Recorder* recorder, Texture* texture, const void* bytes,
-                                   std::size_t size, std::uint32_t width, std::uint32_t height,
-                                   const char*) {
-    recorder->texture(texture, bytes, size, width, height);
-}
+/** The SDL frame's upload batch: each staged write reaches the recorder in its order. */
+struct GpuBufferUploadBatch {
+    Recorder* recorder;
+    void update_texture_2d(Texture* texture, const void* bytes, std::size_t size,
+                           std::uint32_t width, std::uint32_t height, bool cycle) {
+        require(cycle, "splat texture write stopped cycling");
+        recorder->texture(texture, bytes, size, width, height);
+    }
+    void update(Buffer*, const void*, std::size_t) { recorder->events.push_back("order"); }
+};
 static void wgpuQueueWriteTexture(Recorder* recorder, const WGPUTexelCopyTextureInfo* texture,
                                   const void* bytes, std::size_t size,
                                   const WGPUTexelCopyBufferLayout* layout,
@@ -63,9 +68,6 @@ static void wgpuQueueWriteTexture(Recorder* recorder, const WGPUTexelCopyTexture
     require(layout->offset == 0 && texture->mipLevel == 0, "Dawn texture level write changed");
     require(extent->depthOrArrayLayers == 1, "Dawn texture depth changed");
     recorder->texture(texture->texture, bytes, size, extent->width, extent->height);
-}
-static void update_buffer(Recorder* recorder, Buffer*, const void*, std::size_t) {
-    recorder->events.push_back("order");
 }
 static void wgpuQueueWriteBuffer(Recorder* recorder, Buffer* buffer, std::uint64_t, const void*,
                                  std::size_t) {
@@ -213,7 +215,8 @@ int main() try {
     const std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     check<bbl::pal::SplatPass>(
         [](auto& recorder, const auto& record, auto& pass) {
-            bbl::pal::sync_splat_data(&recorder, record, pass);
+            GpuBufferUploadBatch uploads{&recorder};
+            bbl::pal::sync_splat_data(record, pass, uploads);
         },
         [&](auto& recorder, const auto& engine, auto& pass, const bbl::CameraRecord* camera) {
             bbl::pal::frame_sdl_gpu(recorder, engine, pass, identity, camera);

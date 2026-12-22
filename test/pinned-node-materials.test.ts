@@ -208,11 +208,29 @@ test("both native node paths bind per-mesh morph storage and its fallback", () =
     assert.ok(resolverStart >= 0 && resolverEnd > resolverStart);
     const resolver = drawNode.slice(resolverStart, resolverEnd);
     assert.match(resolver, /morph_storage_buffer_for\(mesh, name\)/);
+    // The pin's two storage names resolve to a slot once, and the slot to
+    // the mesh's own buffer.
     assert.match(
         sdl,
-        /if \(name == "morphDeltas"\)\s+return mesh\.morph_deltas;/,
+        /if \(name == "morphDeltas"\)\s+return MorphStorageSlot::deltas;/,
     );
-    assert.match(sdl, /if \(name == "morph"\)\s+return mesh\.morph_weights;/);
+    assert.match(
+        sdl,
+        /if \(name == "morph"\)\s+return MorphStorageSlot::weights;/,
+    );
+    const morphBuffer = cppFunction(
+        sdl,
+        "SDL_GPUBuffer* morph_storage_buffer_for(const GpuMesh& mesh, const std::string& name) {",
+    );
+    assert.match(morphBuffer, /switch \(morph_storage_slot_for\(name\)\)/);
+    assert.match(
+        morphBuffer,
+        /case MorphStorageSlot::deltas:\s+return mesh\.morph_deltas;/,
+    );
+    assert.match(
+        morphBuffer,
+        /case MorphStorageSlot::weights:\s+return mesh\.morph_weights;/,
+    );
     assert.match(sdl, /gpu_mesh\.morph_deltas = state\.empty_morph_deltas;/);
     assert.match(sdl, /gpu_mesh\.morph_weights = state\.empty_morph_weights;/);
 

@@ -49,6 +49,13 @@ test("SDL integer texture allocations, shader counts and draw bindings preserve 
 #define BBLITE_GPU_SHADER_DIR "shaders"
 #define BBLITE_RENDERER_VOLUMETRIC_FOG 0
 using namespace bbl::pal;
+using bbl::MaterialHandle;
+using bbl::invalid_handle;
+// The pass cache's uniform writes: these binds pass no cache.
+struct SdlGpuWriteDevice {
+    void write_vertex_uniform(SDL_GPUCommandBuffer*, Uint32, const void*, Uint32) { assert(false); }
+    void write_fragment_uniform(SDL_GPUCommandBuffer*, Uint32, const void*, Uint32) { assert(false); }
+};
 struct Texture { SDL_GPUTextureCreateInfo info; std::vector<std::uint8_t> bytes; };
 static std::map<SDL_GPUTexture*, Texture> allocations;
 static std::uintptr_t identity = 1;

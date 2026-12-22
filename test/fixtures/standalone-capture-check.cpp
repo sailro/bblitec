@@ -110,6 +110,13 @@ extern "C" bool SDLCALL SDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer* command
     ++submissions;
     return true;
 }
+extern "C" SDL_GPUFence* SDLCALL SDL_SubmitGPUCommandBufferAndAcquireFence(SDL_GPUCommandBuffer*) {
+    assert(false && "These presentations ask for no completion fence");
+    return nullptr;
+}
+extern "C" void SDLCALL SDL_ReleaseGPUFence(SDL_GPUDevice*, SDL_GPUFence*) {
+    assert(false && "These presentations hold no completion fence");
+}
 extern "C" bool SDLCALL SDL_CancelGPUCommandBuffer(SDL_GPUCommandBuffer* command) {
     assert(!command->consumed);
     command->consumed = true;
@@ -145,6 +152,14 @@ extern "C" SDL_PropertiesID SDLCALL SDL_CreateProperties() {
 }
 extern "C" bool SDLCALL SDL_SetBooleanProperty(SDL_PropertiesID, const char*, bool) {
     assert(false && "D3D12 canvas allocation must not set Vulkan properties");
+    return false;
+}
+extern "C" bool SDLCALL SDL_SetNumberProperty(SDL_PropertiesID, const char*, Sint64) {
+    assert(false && "These frame textures declare no optimized clear");
+    return false;
+}
+extern "C" bool SDLCALL SDL_SetFloatProperty(SDL_PropertiesID, const char*, float) {
+    assert(false && "These frame textures declare no optimized clear");
     return false;
 }
 extern "C" void SDLCALL SDL_DestroyProperties(SDL_PropertiesID) {
@@ -626,11 +641,14 @@ void check_batched_creation() {
     batch.upload_texture_region(&icon, 0, 0, 1, 1, color);
     texture_writes.clear();
     batch.record(&frame);
-    assert(submissions == 1 && transfers.size() == previous + 1 && !batch.pending_bytes());
+    // The transfer buffer the batch kept from its submit stages all three writes.
+    assert(submissions == 1 && transfers.size() == previous && !batch.pending_bytes());
     assert(first->bytes == color && texture_writes.size() == 2);
     assert(texture_writes[0].destination.texture == &tile &&
            std::equal(values.begin(), values.end(), texture_writes[0].bytes.begin()));
-    assert(texture_writes[1].destination.texture == &icon && texture_writes[1].bytes == color);
+    // Each write starts at its own bytes; the kept transfer buffer extends past the last one.
+    assert(texture_writes[1].destination.texture == &icon &&
+           std::equal(color.begin(), color.end(), texture_writes[1].bytes.begin()));
     batch.submit();
     assert(submissions == 1);
 

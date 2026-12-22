@@ -7,6 +7,7 @@
 #include "matrix.hpp"
 #include "world.hpp"
 #include <bblite/byte_hash.hpp>
+#include <bblite/shader_uniforms.hpp>
 #include <cassert>
 #include <cstring>
 #include "geometry.hpp"

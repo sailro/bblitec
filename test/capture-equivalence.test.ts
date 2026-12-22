@@ -31,6 +31,49 @@ const consumers = () => ({
     "pal_render_capture.hpp": nativeSource("pal_render_capture.hpp"),
 });
 
+/**
+ * The shared record each pass a consumer publishes takes its lanes from:
+ * every `shader_packet_published_matrices` call patches through the `apply`
+ * of a `ShaderDrawMatrices`, a named local or an optional the SDL_GPU
+ * no-discard guard and draw encoder fill only for a draw that needs its own
+ * lanes. Returns the records, one per publishing site.
+ */
+function publishedShaderMatrixRecords(name: string, source: string): string[] {
+    const locals = new Set(
+        [...source.matchAll(/ShaderDrawMatrices (\w+)\(/g)].map(
+            (match) => match[1]!,
+        ),
+    );
+    const optionals = new Set(
+        [
+            ...source.matchAll(
+                /std::optional<ShaderDrawMatrices>&? (\w+)[,;]/g,
+            ),
+        ].map((match) => match[1]!),
+    );
+    const published = [
+        ...source.matchAll(
+            /shader_packet_published_matrices\(\s*[\w.]+,\s*(\w+)(?:\.|->)apply\(pass_matrices\)\)/g,
+        ),
+    ].map((match) => match[1]!);
+    assert.equal(
+        published.length,
+        (source.match(/shader_packet_published_matrices\(/g) ?? []).length,
+        `${name} patches its pass matrices outside the shared record`,
+    );
+    for (const record of published) {
+        assert.ok(
+            locals.has(record) ||
+                (optionals.has(record) &&
+                    source.includes(
+                        `${record}.emplace(scene, engine, handle_at(engine.meshes,`,
+                    )),
+            `${name} no longer derives its shader matrices through the shared record`,
+        );
+    }
+    return published;
+}
+
 test("defines the shader-matrix product once, double-accumulated", () => {
     const header = shared();
     const generated = pinnedMatrixHeader(new LoweringContext());
@@ -70,12 +113,8 @@ test("capture and draw paths take their matrices from one record", () => {
         // and patches through `apply`; none folds a world or a product
         // of its own.
         assert.ok(
-            source.includes("ShaderDrawMatrices shader_matrices("),
+            publishedShaderMatrixRecords(name, source).length > 0,
             `${name} no longer derives its shader matrices through the shared record`,
-        );
-        assert.ok(
-            source.includes(".apply("),
-            `${name} patches its pass matrices outside the shared record`,
         );
         assert.ok(
             !source.includes("std::array<float, 16> mesh_block_world("),
@@ -86,15 +125,15 @@ test("capture and draw paths take their matrices from one record", () => {
             `${name} composes a product beside the shared record`,
         );
     }
-    // The two SDL_GPU draw loops both construct it; the count also
+    // The SDL_GPU draw loops share one encoder, which constructs it beside
+    // the no-discard guard and the thin-instance cull stage; the count also
     // catches a site quietly reverting to hand-patched matrices.
-    assert.equal(
-        (
-            consumers()["pal_sdl_gpu.cpp"].match(
-                /ShaderDrawMatrices shader_matrices\(/g,
-            ) ?? []
-        ).length,
-        2,
+    assert.deepEqual(
+        publishedShaderMatrixRecords(
+            "pal_sdl_gpu.cpp",
+            consumers()["pal_sdl_gpu.cpp"],
+        ),
+        ["draw_matrices_out", "local_matrices", "draw_matrices"],
     );
 });
 
