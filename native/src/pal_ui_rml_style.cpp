@@ -1570,15 +1570,15 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         return;
     }
 
-    // Viewport, density and root-font changes all rebuild the sheet. Inline CSS
-    // length math must be evaluated against the same metrics as that sheet.
+    // Viewport, density and root-font changes all project the sheet again; RmlUi parses
+    // again only the projections they changed. Inline CSS length math must be evaluated
+    // against the same metrics as that sheet.
     if (viewport_changed) {
         projected_style_attributes.clear();
-        cached_style_chunks.clear();
+        for (auto& chunk : cached_style_chunks)
+            chunk.second.stale = true;
         cached_style_elements.clear();
         cached_ua_raw.clear();
-        cached_ua_projected.clear();
-        cached_ua_sheet.reset();
     }
     parameterized_keyframes_dirty = false;
     // Browser user-agent defaults belong below author rules, in the
@@ -1595,12 +1595,15 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (overlay)
         user_agent_raw += ui_overlay_pointer_css;
     if (!cached_ua_sheet || cached_ua_raw != user_agent_raw) {
+        std::string projected = project_css(user_agent_raw);
+        if (!cached_ua_sheet || projected != cached_ua_projected) {
+            cached_ua_projected = std::move(projected);
+            cached_ua_sheet = Rml::Factory::InstanceStyleSheetString(cached_ua_projected);
+            if (!cached_ua_sheet)
+                throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
+            cached_ua_sheet->SetUserAgentOrigin();
+        }
         cached_ua_raw = user_agent_raw;
-        cached_ua_projected = project_css(user_agent_raw);
-        cached_ua_sheet = Rml::Factory::InstanceStyleSheetString(cached_ua_projected);
-        if (!cached_ua_sheet)
-            throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
-        cached_ua_sheet->SetUserAgentOrigin();
     }
     const std::string& user_agent = cached_ua_projected;
     std::vector<std::string> style_raw_chunks;
@@ -2361,7 +2364,24 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             }
         }
     }
-    style_selectors.set(selectors);
+    // A rule keeps the selector its text already parsed; the pool drops the unnamed ones.
+    std::unordered_map<Rml::String, UiStyleSelectors> next_selector_pool;
+    next_selector_pool.reserve(selectors.size());
+    style_rule_selectors.clear();
+    style_rule_selectors.reserve(selectors.size());
+    for (const Rml::String& selector : selectors) {
+        auto pooled = next_selector_pool.find(selector);
+        if (pooled == next_selector_pool.end()) {
+            if (auto retained = style_selector_pool.extract(selector); !retained.empty()) {
+                pooled = next_selector_pool.insert(std::move(retained)).position;
+            } else {
+                pooled = next_selector_pool.try_emplace(selector).first;
+                pooled->second.set({selector});
+            }
+        }
+        style_rule_selectors.push_back(&pooled->second);
+    }
+    style_selector_pool.swap(next_selector_pool);
     if (themes != media_themes) {
         media_themes = std::move(themes);
         media_themes_changed = true;
@@ -2472,19 +2492,22 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     for (const std::string& raw_chunk : style_raw_chunks) {
         auto next_it = next_cached_style_chunks.find(raw_chunk);
         if (next_it == next_cached_style_chunks.end()) {
+            CachedStyleChunk entry;
             if (auto old_it = cached_style_chunks.find(raw_chunk);
-                old_it != cached_style_chunks.end()) {
-                next_it = next_cached_style_chunks
-                              .emplace(raw_chunk, std::move(old_it->second))
-                              .first;
-            } else {
-                CachedStyleChunk entry;
-                entry.projected = project_css(raw_chunk);
-                entry.sheet = Rml::Factory::InstanceStyleSheetString(entry.projected);
-                if (!entry.sheet)
-                    throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
-                next_it = next_cached_style_chunks.emplace(raw_chunk, std::move(entry)).first;
+                old_it != cached_style_chunks.end())
+                entry = std::move(old_it->second);
+            if (!entry.sheet || entry.stale) {
+                std::string projected = project_css(raw_chunk);
+                if (!entry.sheet || projected != entry.projected) {
+                    entry.projected = std::move(projected);
+                    entry.sheet = Rml::Factory::InstanceStyleSheetString(entry.projected);
+                    if (!entry.sheet)
+                        throw std::runtime_error(
+                            "RmlUi could not create the retained UI stylesheet.");
+                }
+                entry.stale = false;
             }
+            next_it = next_cached_style_chunks.emplace(raw_chunk, std::move(entry)).first;
         }
         resolved_chunks.push_back(&next_it->second);
         source += next_it->second.projected;
@@ -2717,7 +2740,7 @@ const ResolvedUiStyle& UiRmlRuntime::resolved_style_attribute(UiElementHandle ha
                 continue;
             const bool matched = rule.simple_match.active
                                      ? rule.simple_match.matches(*origin)
-                                     : style_selectors.matches(origin, rule.rule_order);
+                                     : style_rule_matches(origin, rule.rule_order);
             if (!matched)
                 continue;
             if (!rule.private_declarations.empty())

@@ -2017,6 +2017,11 @@ struct UiRmlRuntime {
         }
     }
 
+    /** RmlUi's live match of the active rule at `rule_order`. */
+    bool style_rule_matches(Rml::Element* element, std::size_t rule_order) const {
+        return style_rule_selectors.at(rule_order)->matches(element, 0);
+    }
+
     template <typename Callback>
     std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback,
                                              bool* external_inputs = nullptr) const {
@@ -2029,7 +2034,7 @@ struct UiRmlRuntime {
         for_each_candidate_rule(element_candidates_scratch, external_inputs,
                                 [&](const UiStyleRule& rule, std::size_t rule_order) {
                                     if (!style_rule_media_matches(rule) ||
-                                        !style_selectors.matches(origin, rule_order))
+                                        !style_rule_matches(origin, rule_order))
                                         return;
                                     callback(rule, rule_order);
                                 });
@@ -2544,7 +2549,10 @@ struct UiRmlRuntime {
     Rml::SharedPtr<Rml::StyleSheetContainer> cached_param_kf_sheet;
     struct CachedStyleChunk {
         std::string projected;
+        /** RmlUi's parse of `projected`. */
         Rml::SharedPtr<Rml::StyleSheetContainer> sheet;
+        /** The metrics `projected` was computed with changed. */
+        bool stale = false;
     };
     std::unordered_map<std::string, CachedStyleChunk> cached_style_chunks;
     struct CachedStyleRulePrep {
@@ -3114,7 +3122,13 @@ struct UiRmlRuntime {
     std::map<Rml::TouchId, Rml::Touch> native_touches;
     bool initialized = false;
     UiScrollbarProperties scrollbar_properties{};
-    UiStyleSelectors style_selectors;
+    /**
+     * The parsed selector of each distinct origin selector text an active style rule
+     * names: a stylesheet change parses only the selectors it adds.
+     */
+    std::unordered_map<Rml::String, UiStyleSelectors> style_selector_pool;
+    /** The pooled selector of each active rule, by rule order. */
+    std::vector<const UiStyleSelectors*> style_rule_selectors;
     UiBackgroundStyles background_styles;
     UiSelectTopLayer select_top_layer;
     double canvas_render_ms = 0;

@@ -2704,7 +2704,7 @@ void ui_set_download_url(Engine& engine, UiElementHandle element, ObjectUrlHandl
     // Validate at assignment and again at click, where revocation is observable.
     static_cast<void>(js::object_url_record(engine, url));
     record.download_url = url;
-    mark_ui_changed(engine);
+    mark_ui_record_changed(engine, element);
 }
 
 void ui_set_download_name(Engine& engine, UiElementHandle element, std::string name) {
@@ -2713,7 +2713,7 @@ void ui_set_download_name(Engine& engine, UiElementHandle element, std::string n
         throw std::runtime_error("A native download name may be assigned only to an <a> element.");
     }
     record.download_name = std::move(name);
-    mark_ui_changed(engine);
+    mark_ui_record_changed(engine, element);
 }
 
 void ui_set_file_input(Engine& engine, UiElementHandle element) {
@@ -2730,7 +2730,7 @@ void ui_set_file_input(Engine& engine, UiElementHandle element) {
         record.file_change_callbacks = std::move(change->second);
         record.event_callbacks.erase(change);
     }
-    mark_ui_changed(engine);
+    mark_ui_record_changed(engine, element);
 }
 
 void ui_set_file_accept(Engine& engine, UiElementHandle element, std::string accept) {
@@ -2741,7 +2741,7 @@ void ui_set_file_accept(Engine& engine, UiElementHandle element, std::string acc
     record.file_accept = std::move(accept);
     record.attributes.insert_or_assign("accept", record.file_accept);
     note_attribute_order(record, "accept");
-    mark_ui_changed(engine);
+    mark_ui_record_changed(engine, element);
 }
 
 #endif

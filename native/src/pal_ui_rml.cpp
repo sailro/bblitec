@@ -145,7 +145,8 @@ static void shutdown_rml(UiRmlRuntime& runtime) {
     active_ui_runtime = nullptr;
     // Projection can throw while detached elements still need RmlUi's instancers.
     runtime.pending_reparents.clear();
-    runtime.style_selectors.clear();
+    runtime.style_rule_selectors.clear();
+    runtime.style_selector_pool.clear();
     runtime.background_styles.clear();
     runtime.focus_within_chain.clear();
     runtime.cached_param_kf_sheet.reset();

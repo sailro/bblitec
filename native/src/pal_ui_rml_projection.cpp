@@ -252,7 +252,7 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
                     continue;
                 const bool matched = rule.simple_match.active
                                          ? rule.simple_match.matches(*origin)
-                                         : style_selectors.matches(origin, rule.rule_order);
+                                         : style_rule_matches(origin, rule.rule_order);
                 if (!matched)
                     continue;
                 if (rule.content && (!selected || rule.specificity >= specificity)) {
