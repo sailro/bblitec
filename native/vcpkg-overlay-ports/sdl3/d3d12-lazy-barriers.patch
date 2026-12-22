@@ -1,12 +1,15 @@
 Add per-command-buffer lazy D3D12 resource state tracking to eliminate
-redundant pass-end and copy-end transitions to default states: keep
+redundant pass-end and per-copy transitions to default states: keep
 non-swapchain texture subresources (including stencil plane 1) and GPU
 buffers in their current D3D12 states across render passes, compute passes,
-and copy operations, lazily transition dirty resources on subsequent writes,
-reads, shader binds, and indirect draws/dispatches (skipping active pass
-write targets and reconciling ALL_SUBRESOURCES), preserve same-state UAV
-barriers, and restore all remaining dirty states in a batched barrier before
-closing the command list in D3D12_Submit.
+and copy operations, batch-restore COPY_DEST and COPY_SOURCE states in
+D3D12_EndCopyPass so uploaded/copied resources never trigger mid-render-pass
+barriers while MSAA targets are bound, lazily transition remaining dirty
+resources on subsequent writes, reads, shader binds, and indirect
+draws/dispatches (skipping active pass write targets and reconciling
+ALL_SUBRESOURCES), preserve same-state UAV barriers, and restore all
+remaining dirty states in a batched barrier before closing the command list
+in D3D12_Submit.
 diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
 index 12c1769..3dad772 100644
 --- a/src/gpu/d3d12/SDL_gpu_d3d12.c
@@ -439,7 +442,7 @@ index 12c1769..3dad772 100644
  // Resource tracking
  
  static void D3D12_INTERNAL_ResetTrackedResourceSets(
-@@ -2469,21 +2200,771 @@ static void D3D12_INTERNAL_TrackGraphicsPipeline(
+@@ -2469,21 +2200,805 @@ static void D3D12_INTERNAL_TrackGraphicsPipeline(
          TRACKED_GRAPHICS_PIPELINE_SET_SIZE)
  }
  
@@ -1218,6 +1221,40 @@ index 12c1769..3dad772 100644
 +
 +    D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, &barrierBatch);
 +    D3D12_INTERNAL_ResetLazyResourceStates(commandBuffer);
++}
++
++static void D3D12_INTERNAL_RestoreCopyLazyResourceStates(
++    D3D12CommandBuffer *commandBuffer)
++{
++    if (commandBuffer->lazyStateDirtyCount == 0) {
++        return;
++    }
++
++    D3D12BarrierBatch barrierBatch;
++    barrierBatch.count = 0;
++
++    Uint32 i = 0;
++    while (i < commandBuffer->lazyStateDirtyCount) {
++        D3D12LazyStateEntry entry = commandBuffer->lazyStateDirtyEntries[i];
++        if (entry.currentState == D3D12_RESOURCE_STATE_COPY_DEST ||
++            entry.currentState == D3D12_RESOURCE_STATE_COPY_SOURCE) {
++            if (entry.currentState != entry.defaultState) {
++                D3D12_INTERNAL_QueueResourceBarrier(
++                    commandBuffer,
++                    &barrierBatch,
++                    entry.currentState,
++                    entry.defaultState,
++                    entry.resource,
++                    entry.subresource,
++                    false);
++            }
++            D3D12_INTERNAL_RemoveLazyStateEntry(commandBuffer, i);
++        } else {
++            i += 1;
++        }
++    }
++
++    D3D12_INTERNAL_FlushBarrierBatch(commandBuffer, &barrierBatch);
 +}
  
  // Debug Naming
@@ -2099,7 +2136,7 @@ index 12c1769..3dad772 100644
  
      D3D12Buffer *destinationBuffer = destinationContainer->activeBuffer;
  
-@@ -7714,11 +8224,6 @@ static void D3D12_DownloadFromBuffer(
+@@ -7714,18 +8258,13 @@ static void D3D12_DownloadFromBuffer(
          source->offset,
          source->size);
  
@@ -2111,7 +2148,16 @@ index 12c1769..3dad772 100644
      D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, sourceBuffer);
      D3D12_INTERNAL_TrackBuffer(d3d12CommandBuffer, destinationBuffer);
  }
-@@ -8686,6 +9191,21 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
+ 
+ static void D3D12_EndCopyPass(
+     SDL_GPUCommandBuffer *commandBuffer)
+ {
+-    // no-op
+-    (void)commandBuffer;
++    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
++    D3D12_INTERNAL_RestoreCopyLazyResourceStates(d3d12CommandBuffer);
+ }
+@@ -8686,6 +9225,21 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
      commandBuffer->textureDownloads = (D3D12TextureDownload **)SDL_calloc(
          commandBuffer->textureDownloadCapacity, sizeof(D3D12TextureDownload *));
  
@@ -2133,7 +2179,7 @@ index 12c1769..3dad772 100644
      if (
          (!commandBuffer->presentDatas) ||
          (!commandBuffer->usedTextures) ||
-@@ -8694,7 +9214,10 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
+@@ -8694,7 +9248,10 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
          (!commandBuffer->usedGraphicsPipelines) ||
          (!commandBuffer->usedComputePipelines) ||
          (!commandBuffer->usedUniformBuffers) ||
@@ -2145,7 +2191,7 @@ index 12c1769..3dad772 100644
          D3D12_INTERNAL_DestroyCommandBuffer(commandBuffer);
          SET_STRING_ERROR_AND_RETURN("Failed to create ID3D12CommandList. Out of Memory", false);
      }
-@@ -8787,6 +9310,7 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
+@@ -8787,6 +9344,7 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
      SDL_zeroa(commandBuffer->computeUniformBuffers);
      D3D12_INTERNAL_InvalidateSamplerTableCache(commandBuffer);
      D3D12_INTERNAL_ResetTrackedResourceSets(commandBuffer);
@@ -2153,7 +2199,7 @@ index 12c1769..3dad772 100644
  
      commandBuffer->autoReleaseFence = true;
  
-@@ -9151,6 +9675,7 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+@@ -9151,6 +9709,7 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
      commandBuffer->usedComputePipelineCount = 0;
  
      D3D12_INTERNAL_ResetTrackedResourceSets(commandBuffer);
@@ -2161,7 +2207,7 @@ index 12c1769..3dad772 100644
  
      // Reset presentation
      commandBuffer->presentDataCount = 0;
-@@ -9202,6 +9727,9 @@ static bool D3D12_Submit(
+@@ -9202,6 +9761,9 @@ static bool D3D12_Submit(
  
      SDL_LockMutex(renderer->submitLock);
  
