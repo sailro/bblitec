@@ -3277,13 +3277,15 @@ struct WeakKey {
     }
 };
 
-/** Weak object keys do not retain their payloads. Expired entries are reclaimed on writes and GC. */
+/** Weak object keys do not retain their payloads. Expired entries are reclaimed on access and GC. */
 template <typename V> class WeakMap {
     struct Storage {
         struct Entry {
             WeakIdentity key;
             const void* ptr = nullptr;
-            V value;
+            // Empty once a read released a dead key's payload; a write or a
+            // collection then drops the entry.
+            std::optional<V> value;
         };
         using Index = detail::HashIndex<std::size_t>;
         using ValueEntries = std::unordered_map<WeakKey::ValueKey, V, WeakKey::ValueKeyHash>;
@@ -3316,7 +3318,7 @@ template <typename V> class WeakMap {
         }
         void erase_at(std::size_t idx, typename Index::Cell* cell) const {
             // Move payload out before mutating containers so ~V() sees a consistent table.
-            V removed = std::move(entries[idx].value);
+            const std::optional<V> removed = std::move(entries[idx].value);
             index.erase(cell);
             const std::size_t last = entries.size() - 1;
             if (idx != last) {
@@ -3375,10 +3377,45 @@ template <typename V> class WeakMap {
                 }
             }
         }
+        /**
+         * Releases the payloads of a few dead keys in place. A read sweeps this
+         * way: `prune` moves entries, and the reference a lookup returned must
+         * outlive the lookups that follow it.
+         */
+        void release_dead(std::size_t budget = 8) const {
+            const auto count = std::min(budget, entries.size());
+            for (std::size_t i = 0; i < count && !entries.empty(); ++i) {
+                if (cursor >= entries.size())
+                    cursor = 0;
+                auto& entry = entries[cursor++];
+                if (entry.value && entry.key.expired()) {
+                    // ~V() runs once the slot is empty, as in `erase_at`.
+                    const std::optional<V> released = std::exchange(entry.value, std::nullopt);
+                    static_cast<void>(released);
+                }
+            }
+        }
+        /** The live entry of an object key, after a bounded sweep of dead ones. */
+        [[nodiscard]] typename Index::Cell* live_cell(const WeakKey& key) const {
+            release_dead();
+            if (!key.raw_ptr) {
+                if (!entries.empty() && !owner_equal(key.weak, WeakIdentity{}))
+                    erase_by_identity(key.weak);
+                return nullptr;
+            }
+            auto* cell = find_cell(key.weak, key.raw_ptr);
+            if (cell && key.weak.expired()) {
+                erase_at(cell->position, cell);
+                return nullptr;
+            }
+            return cell;
+        }
         void gc_trace(const TraceVisitor& visitor) const {
             prune(entries.size());
             for (const auto& entry : entries) {
-                visitor.ephemeron(entry.key, entry.value, this,
+                if (!entry.value)
+                    continue;
+                visitor.ephemeron(entry.key, *entry.value, this,
                                   [](const void* owner, const WeakIdentity& key) {
                                       static_cast<const Storage*>(owner)->erase_by_identity(key);
                                   });
@@ -3405,37 +3442,15 @@ public:
             return found == storage_->value_entries.end() ? MapGetResult<V>::missing()
                                                           : MapGetResult<V>::found(found->second);
         }
-        if (!key.raw_ptr) {
-            if (!storage_->entries.empty() && !Storage::owner_equal(key.weak, WeakIdentity{}))
-                storage_->erase_by_identity(key.weak);
-            return MapGetResult<V>::missing();
-        }
-        auto* cell = storage_->find_cell(key.weak, key.raw_ptr);
-        if (!cell)
-            return MapGetResult<V>::missing();
-        if (key.weak.expired()) {
-            storage_->erase_at(cell->position, cell);
-            return MapGetResult<V>::missing();
-        }
-        return MapGetResult<V>::found(storage_->entries[cell->position].value);
+        const auto* cell = storage_->live_cell(key);
+        return cell ? MapGetResult<V>::found(*storage_->entries[cell->position].value)
+                    : MapGetResult<V>::missing();
     }
     [[nodiscard]] auto get_owned(const WeakKey& key) const { return snapshot_value(get(key)); }
     [[nodiscard]] bool has(const WeakKey& key) const {
         if (key.is_value())
             return storage_->value_entries.contains(*key.value);
-        if (!key.raw_ptr) {
-            if (!storage_->entries.empty() && !Storage::owner_equal(key.weak, WeakIdentity{}))
-                storage_->erase_by_identity(key.weak);
-            return false;
-        }
-        auto* cell = storage_->find_cell(key.weak, key.raw_ptr);
-        if (!cell)
-            return false;
-        if (key.weak.expired()) {
-            storage_->erase_at(cell->position, cell);
-            return false;
-        }
-        return true;
+        return storage_->live_cell(key) != nullptr;
     }
     WeakMap& set(const WeakKey& key, const V& value) {
         if (key.is_value()) {
