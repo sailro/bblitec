@@ -1215,12 +1215,27 @@ export function createRepresentationResolver(
             // holds no number, whatever the type it is given.
             case "constant":
                 return value.value === null || value.value === undefined;
-            case "view":
-                return (
-                    !ts.isNonNullExpression(value.node) &&
-                    (forced(value.value) ||
-                        mayRepBeUndefined(representation(value.value)))
+            // A type assertion passes on what it views, except one to an
+            // engine object: `entities[0] as SceneNode` names the handle a
+            // native operation takes, unboxed checked as the asserted type.
+            case "view": {
+                if (ts.isNonNullExpression(value.node)) return false;
+                const asserted = representationOf(
+                    checker,
+                    value.type,
+                    bakedVideos,
                 );
+                if (
+                    (asserted.kind === "handle" ||
+                        asserted.kind === "resource") &&
+                    asserted.absent === "none"
+                )
+                    return false;
+                return (
+                    forced(value.value) ||
+                    mayRepBeUndefined(representation(value.value))
+                );
+            }
             // A native struct's field a key its type names is present, as is
             // a tuple's at a constant index and a map entry's key and value.
             case "element": {

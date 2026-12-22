@@ -254,7 +254,11 @@ test(
         assert.doesNotMatch(loader, /std::swap\(geometry\.indices/);
         assert.match(
             loader,
-            /record\.clockwise_front_face = source_clockwise;/,
+            /meta\.source_clockwise = required\(setup, "clockwise"\)\.as_boolean\(\);/,
+        );
+        assert.match(
+            loader,
+            /record\.clockwise_front_face = meta\.source_clockwise;/,
         );
         const pal = sharedGpuSource();
         const dawn = sceneBackendSource("dawn");

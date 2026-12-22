@@ -1777,7 +1777,8 @@ document.body.append(button);
         { fileName: "dom-sheet.ts" },
     );
     for (const pattern of [
-        /bbl::ui_clear_style_rules\([\w:]+\(\), \w+sheet[^;]*\); bbl::ui_add_class_style\([\w:]+\(\), \w+sheet[^;]*, "toggle", "color:#102030;"\);/,
+        // The sheet's element is read once for its rules and its text.
+        /\{ const auto bbl_style_el = \w+sheet[^;]*; bbl::ui_clear_style_rules\([\w:]+\(\), bbl_style_el\); bbl::ui_add_class_style\([\w:]+\(\), bbl_style_el, "toggle", "color:#102030;"\);/,
         /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", listener_id, bbl::js::make_closure\(.+?\), false, false, /,
     ])
         assert.match(cpp, pattern);
@@ -1898,7 +1899,7 @@ new Swatches().build();
     assert.match(
         compileIrSource(swatches(""), { fileName: "dom-query-retained.ts" })
             .cpp,
-        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
+        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
     );
     // An element inserted that the program may not know still queries the retained tree at run time.
     assert.match(
@@ -1908,7 +1909,7 @@ new Swatches().build();
             ),
             { fileName: "dom-query-retained.ts" },
         ).cpp,
-        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
+        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
     );
     // An element's focus and blur on a node.
     const blurred = compileIrSource(
@@ -2663,7 +2664,9 @@ test("folds the page's query at generation in the engine stage", () => {
     for (const pattern of [
         /bool \w+shouldFreeze = true;/,
         /double \w+seekTimeParam = 1\.5;/,
-        /\w+missing = bbl::ir::Value\(bbl::js::Null\{\}\);/,
+        // A parameter the query lacks is null: no string, boxed as null.
+        /std::optional<std::string> \w+missing = std::optional<std::string>\(\);/,
+        /bbl::ir::box_optional\(\w+missing, true\)/,
     ])
         assert.match(cpp, pattern);
     // A read of a query built in place from a known text folds as well,

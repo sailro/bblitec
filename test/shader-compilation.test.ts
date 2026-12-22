@@ -1422,6 +1422,8 @@ test(
     "native shader material emission prunes unused vertex outputs so D3D12 stage signatures match",
     { skip: !tools.bbliteTint || !tools.dxc },
     async (t) => {
+        // vHostId takes a per-vertex value: a varying written one literal
+        // is the fragment stage's constant, in neither stage's signature.
         const program = lowerWgslShaderProgram({
             name: "pruned-varyings",
             vertexSource: `
@@ -1441,7 +1443,7 @@ fn mainVertex(input: VertexInput) -> VertexOutput {
     out.vUnusedVec = input.position * 2.0;
     out.vUnusedFlat = 3.0;
     out.vUnusedScalar = input.position.y;
-    out.vHostId = 7.0;
+    out.vHostId = input.position.x;
     return out;
 }
 `,

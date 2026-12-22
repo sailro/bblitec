@@ -531,11 +531,8 @@ main().catch(console.error);
     });
     // The size reads are the engine's dimensions; the canvas parameter and
     // its argument are gone.
-    assert.ok(
-        cpp.includes("static_cast<double>((*stored_engine).options.width)"),
-        cpp,
-    );
-    assert.ok(cpp.includes("(*stored_engine).canvas_client_height"), cpp);
+    assert.ok(cpp.includes("bbl::canvas_backing_width((*stored_engine))"), cpp);
+    assert.ok(cpp.includes("bbl::canvas_client_height((*stored_engine))"), cpp);
     assert.match(
         cpp,
         /void f\d+_frame\(\[\[maybe_unused\]\] bbl::Scene l\d+_scene\) \{/,
@@ -629,14 +626,8 @@ test("reads the window's size as the engine's surface size outside a realm", () 
         ),
         { fileName: "window-size.ts" },
     );
-    assert.ok(
-        cpp.includes("static_cast<double>(l1_engine.options.height)"),
-        cpp,
-    );
-    assert.ok(
-        cpp.includes("static_cast<double>(l1_engine.options.width)"),
-        cpp,
-    );
+    assert.ok(cpp.includes("bbl::canvas_backing_height(l1_engine)"), cpp);
+    assert.ok(cpp.includes("bbl::canvas_backing_width(l1_engine)"), cpp);
 });
 
 test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
@@ -812,8 +803,8 @@ main().catch(console.error);
     );
     // Its client box is the engine surface's, also read through a
     // parameter every call passes it.
-    assert.match(cpp, /\(\*\w+\)\.canvas_client_width/);
-    assert.match(cpp, /\w+\.canvas_client_height/);
+    assert.match(cpp, /bbl::canvas_client_width\(\(\*l\d+_engine\)\)/);
+    assert.match(cpp, /bbl::canvas_client_height\(\(\*stored_engine\)\)/);
 });
 test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
     const source = (use: string) =>
@@ -904,9 +895,12 @@ main().catch(console.error);
         [
             // The material a helper returns, made at run time, on each mesh.
             /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
-            // A mesh's material slot boxed: undefined where it holds none (`box_engine`).
-            /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
-            /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(l\d+_mat, "a material"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
+            // A mesh's material slot as an optional handle: none where it
+            // holds none (`optional_engine_handle`), its store under the test
+            // that proves it present.
+            /^\[\[maybe_unused\]\] std::optional<bbl::MaterialHandle> l\d+_mat = bbl::ir::optional_engine_handle<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+            /^if \(bbl::ir::truthy_optional_engine\(l\d+_mat\)\) \{$/,
+            /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::present_optional\(l\d+_mat, "scene-meshes-stores\.ts:\d+"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
         ],
         { trim: true },
     );
@@ -2559,7 +2553,7 @@ main().catch(console.error);
         assert.match(
             cpp,
             new RegExp(
-                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(l\\d+_textures->f${index}_${name},`,
+                `bbl::node_material_texture\\("${name}", bbl::ir::present_optional\\(l\\d+_textures->f${index}_${name}, "node-helper-textures\\.ts:\\d+"\\)\\)`,
             ),
         );
 });
@@ -2589,7 +2583,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get_in\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", \w+\), "a node-input"\), /,
+        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get_in\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", cache_\d+\(\)\), "a node-input"\), /,
     );
     assert.ok(manifest.features.includes("material:node-inputs"));
     assert.throws(
@@ -3690,7 +3684,7 @@ ${store}`,
     );
     assert.match(
         cpp,
-        /bbl::handle_at\(\w+\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(\w+, "a material"\)\)\.use_physical_light_falloff = false;/,
+        /bbl::handle_at\(\w+\.materials, bbl::ir::present_optional\(l\d+_mat, "pbr-falloff\.ts:\d+"\)\)\.use_physical_light_falloff = false;/,
     );
     // A known Standard material is not a PBR one.
     assert.throws(
@@ -5418,7 +5412,11 @@ main().catch(console.error);
     assert.match(cpp, /bbl::render_task_targets\(.*\)\.rt;/);
     assert.match(
         cpp,
-        /bbl::ir::unbox_engine_or_none<bbl::RenderTargetHandle>\(/,
+        /std::optional<bbl::RenderTargetHandle> l\d+_rst = bbl::ir::optional_engine_handle<bbl::RenderTargetHandle>\(bbl::render_task_targets\(.*\)\.rst\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::OverlayTargets\{l\d+_rt, \(l\d+_rst\)\.value_or\(bbl::RenderTargetHandle\{\}\)\}/,
     );
     assert.match(
         cpp,
@@ -5824,7 +5822,7 @@ test("tests an engine object held as its handle for truthiness, a handle naming 
     );
     assert.match(
         cpp,
-        /if \(!bbl::ir::truthy\(bbl::ir::box_engine<bbl::MeshHandle>\(/,
+        /if \(!bbl::ir::truthy_engine\(bbl::ir::present_optional\(l\d+_first, "handle-truthy\.ts:\d+"\)\)\) \{/,
     );
 });
 
@@ -6722,7 +6720,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::ir::scene_node_children_value\(/);
     assert.match(
         cpp,
-        /bbl::bake_vat\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(\w+, "a mesh"\), bbl::ir::engine_handles<bbl::AnimationGroupHandle>\(/,
+        /bbl::bake_vat\(\w+, bbl::ir::present_optional\(l\d+_mesh, "vat\.ts:\d+"\), bbl::ir::engine_handles<bbl::AnimationGroupHandle>\(/,
     );
     assert.match(cpp, /bbl::attach_vat\(\w+, [^;]*std::string\("swimming"\)\)/);
     assert.match(cpp, /bbl::ir::vat_clips\(\w+, \w+\)/);
@@ -7575,7 +7573,7 @@ main().catch(console.error);
     );
     assert.match(
         sourced.cpp,
-        /bbl::ir::truthy\(\[&\]\(const auto& owner\) -> bbl::ir::Value \{ if \(!\(bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\)\) return bbl::ir::Value\(\); return bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\); \}\(\w+\)\)/,
+        /bbl::ir::truthy_optional_engine\(bbl::ir::unbox_optional_engine<bbl::StoredTexture>\(\[&\]\(const auto& owner\) -> bbl::ir::Value \{ if \(!\(bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\)\) return bbl::ir::Value\(\); return bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\); \}\(\w+\), false, "a texture"\)\)/,
     );
     assert.match(
         sourced.cpp,
@@ -8005,7 +8003,7 @@ main().catch(console.error);
         assert.match(
             cpp,
             new RegExp(
-                `static_cast<bbl::upstream::${enumName}>\\(bbl::ir::unbox<double>\\(`,
+                `static_cast<bbl::upstream::${enumName}>\\(bbl::ir::native_element_unbox<double>\\(`,
             ),
         );
 });
@@ -8817,9 +8815,9 @@ void main();
     );
     assert.match(
         cpp,
-        /(?:bbl::ui_canvas_width\(bbl::pal::window_document_engine\(\), bbl::ir::engine_canvas\(|\(\*stored_engine\)\.options\.width)/,
+        /(?:bbl::ui_canvas_width\(bbl::pal::window_document_engine\(\), bbl::ir::engine_canvas\(|bbl::canvas_backing_width\(\(\*stored_engine\)\))/,
     );
-    assert.match(cpp, /\(\*stored_engine\)\.canvas_client_width/);
+    assert.match(cpp, /bbl::canvas_client_width\(\(\*stored_engine\)\)/);
     buildIrNative(
         t,
         "ir-engine-native/surface-helper",
@@ -13077,7 +13075,7 @@ void main();
     for (const pattern of [
         // The promise of a record, its options' copied fields read off the
         // record once, then the literal's own.
-        /bbl::ir::promise_value\(bbl::load_gaussian_splat_stream\(bbl::StoredEngine\(\(\*l\d+_engine\)\), std::string\("https:\/\/example\.com\/stream\/meta\.json"\), \[&\]\(\) \{ bbl::GaussianSplatStreamOptions options\{\}; \[&\]\(const bbl::ir::Value& t\d+\) \{ return \[&\]\(\) \{ options\.max_splats = bbl::ir::to_number\(bbl::ir::get\(t\d+, "maxSplats"[^;]*; options\.max_gpu_bytes = [^;]*; \}\(\); \}\([^;]*; options\.screen_error = 2\.0; return options; \}\(\)\), \[\]\(std::shared_ptr<bbl::GaussianSplatStream> value\) \{ return bbl::ir::box_engine\(std::move\(value\)\); \}\)/,
+        /bbl::ir::promise_value\(bbl::load_gaussian_splat_stream\(bbl::StoredEngine\(\(\*l\d+_engine\)\), std::string\("https:\/\/example\.com\/stream\/meta\.json"\), \[&\]\(\) \{ bbl::GaussianSplatStreamOptions options\{\}; \[&\]\(const auto& t\d+\) \{ return \[&\]\(\) \{ options\.max_splats = t\d+->f0_maxSplats; options\.max_gpu_bytes = t\d+->f1_maxGpuBytes; \}\(\); \}\(l\d+_limits\); options\.screen_error = 2\.0; return options; \}\(\)\), \[\]\(std::shared_ptr<bbl::GaussianSplatStream> value\) \{ return bbl::ir::box_engine\(std::move\(value\)\); \}\)/,
         /bbl::library::node_euler_write\(\*[^,]+, 2, 3\.141592653589793\);/,
         /->screen_error = 3\.0;/,
         /bbl::attach_gaussian_splat_stream\(l\d+_scene\.state, /,
@@ -14631,7 +14629,7 @@ test("unboxes an engine operand under a type assertion by the asserted type, che
     );
     assert.ok(
         cpp.includes(
-            'bbl::attach_free_control(l1_engine, bbl::ir::unbox_engine<bbl::CameraHandle>(bbl::ir::box_engine<bbl::CameraHandle>(l2_scene.camera), "a camera"), l2_scene)',
+            'bbl::attach_free_control(l1_engine, bbl::ir::present_optional(bbl::ir::optional_engine_handle<bbl::CameraHandle>(l2_scene.camera), "asserted-camera.ts:7"), l2_scene)',
         ),
         cpp,
     );
@@ -15947,7 +15945,7 @@ await startEngine(engine);
     // The awaited tuple is a native struct: its element, the stored texture.
     assert.match(
         cpp,
-        /std::optional<bbl::StoredTexture>\(bbl::load_file_texture\(/,
+        /\.f0_0 = bbl::ir::optional_engine_handle<bbl::StoredTexture>\(bbl::load_file_texture\(/,
     );
 });
 
@@ -16197,7 +16195,7 @@ console.log(injected);
     assert.match(cpp, /g2_hooks\.init\(bbl::ir::window_object\(\)\);/);
     assert.match(
         cpp,
-        /bbl::ir::set\(t\d+, "readCount", g3_readCount\.ref\("readCount"\), cache_1\)/,
+        /bbl::ir::set\(t\d+, "readCount", g3_readCount\.ref\("readCount"\), cache_1\(\)\)/,
     );
     // An alias reading a member the library declares is not the program's.
     assert.throws(
@@ -16301,7 +16299,7 @@ console.log(picked ? boxes.get(picked) : "none", d[1], rect.width > 0);
     // The surface canvas sits at the client origin, its size the client box.
     assert.match(
         cpp,
-        /bbl::ir::make_dom_rect\(0\.0, 0\.0, [^,]*canvas_client_width, [^)]*canvas_client_height\)/,
+        /bbl::ir::make_dom_rect\(0\.0, 0\.0, bbl::canvas_client_width\(l\d+_engine\), bbl::canvas_client_height\(l\d+_engine\)\)/,
     );
     assert.match(cpp, /#include <bblite\/ir_web\.hpp>/);
     for (const feature of [
