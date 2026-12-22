@@ -858,15 +858,19 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                 !focus_within_changed && !runtime.last_sync_was_full &&
                                 !runtime.last_sync_had_form_state_dirty &&
                                 !runtime.input_pseudo_states_dirty;
+    // A targeted update hit-tests no pointer, so the states of its dirty elements change
+    // only with an input of theirs: a text update and an inline update without one keep them.
+    const bool dirty_states_unchanged =
+        text_only || (inline_only && !runtime.inline_touched_interaction_state);
     bool hover_changed = false;
     if (hover_unchanged_probe) {
         hover_changed = false;
     } else if (localize_hover) {
         hover_changed =
-            tree_changed ? runtime.sync_hover_states(&hover_changed_indices,
-                                                     &runtime.last_sync_dirty_roots,
-                                                     &runtime.last_sync_dirty_self)
-                         : false;
+            tree_changed && !dirty_states_unchanged
+                ? runtime.sync_hover_states(&hover_changed_indices, &runtime.last_sync_dirty_roots,
+                                            &runtime.last_sync_dirty_self)
+                : false;
     } else {
         runtime.input_pseudo_states_dirty = false;
         hover_changed = runtime.sync_hover_states(&hover_changed_indices);
@@ -972,8 +976,13 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool defer_svg = runtime.defer_non_target_svg();
     const bool pure_text_localized = text_only && localized_tree_sync;
     const bool skip_subtree_decorations = pure_text_localized || localized_empty;
+    // An inline update of style values that no selector, generated content, text wrapper or
+    // shrink-to-fit display reads leaves those as the last update synced them.
+    const bool plain_inline_styles = inline_only && !runtime.inline_touched_decoration_inputs &&
+                                     !root_font_changed && !focus_changed &&
+                                     !focus_within_changed && !containers_changed && !hover_changed;
     bool generated_changed = false;
-    if (!skip_subtree_decorations &&
+    if (!skip_subtree_decorations && !plain_inline_styles &&
         (tree_changed || media_changed || viewport_changed || root_font_changed || focus_changed ||
          containers_changed ||
          (hover_changed && runtime.any_generated_rule_uses_interaction_state))) {
@@ -1004,9 +1013,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     bool post_decorations_changed = false;
     if (ui_dirty && !skip_subtree_decorations) {
         const bool skip_text_wrappers =
-            inline_only && !runtime.inline_touched_layout && !generated_changed &&
-            !media_changed && !viewport_changed && !root_font_changed && !focus_changed &&
-            !hover_changed && !containers_changed;
+            plain_inline_styles ||
+            (inline_only && !runtime.inline_touched_layout && !generated_changed &&
+             !media_changed && !viewport_changed && !root_font_changed && !focus_changed &&
+             !hover_changed && !containers_changed);
         if (!skip_text_wrappers && runtime.sync_text_wrappers(dirty_handles, dirty_self_handles)) {
             post_decorations_changed = true;
             if (cpu.enabled)
@@ -1077,8 +1087,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         runtime.background_styles.clear_changed_transforms();
         if (ui_dirty && !skip_subtree_decorations) {
             runtime.deferred_paint_backgrounds.mark(dirty_handles, dirty_self_handles);
-            if (runtime.sheet_has_absolute_inline || runtime.inline_has_absolute_inline ||
-                runtime.background_styles.has_applied_display()) {
+            if (!plain_inline_styles &&
+                (runtime.sheet_has_absolute_inline || runtime.inline_has_absolute_inline ||
+                 runtime.background_styles.has_applied_display())) {
                 ensure_disjoint_rml_targets();
                 background_changed = runtime.background_styles.sync_layout_only(
                     *runtime.document, dirty_handles ? &dirty_rml_roots : nullptr,

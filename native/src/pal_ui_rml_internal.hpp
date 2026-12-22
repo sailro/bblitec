@@ -2521,6 +2521,26 @@ struct UiRmlRuntime {
         std::uint32_t index = invalid_handle;
     };
     std::vector<ProjectedSvgEntry> svg_elements;
+    /**
+     * `svg_elements` and their ancestors as a tree of element indices, so an inline update
+     * reaches the roots below its dirty elements without walking the ancestors of every root.
+     * Built on demand from the records' parents; a new root list and every sync that changes
+     * the structure invalidate it.
+     */
+    struct SvgAncestorIndex {
+        bool valid = false;
+        /** By element index: the first linked child and the next linked sibling. */
+        std::vector<std::uint32_t> first_child;
+        std::vector<std::uint32_t> next_sibling;
+        /** By element index: the root's first position in `svg_elements`. */
+        std::vector<std::uint32_t> position;
+        std::vector<std::uint8_t> linked;
+        std::vector<std::uint32_t> linked_indices;
+    } svg_ancestor_index;
+    void build_svg_ancestor_index();
+    /** The roots whose drawing has external inputs; `sync_svg_element` adds, the reader drops. */
+    std::vector<std::uint32_t> svg_external_input_indices;
+    std::vector<std::uint8_t> in_svg_external_inputs;
     /** An inline SVG root and which of its axes the markup gave a percentage viewport. */
     struct PercentageSvgViewport {
         Rml::ObserverPtr<Rml::Element> element;
@@ -2534,6 +2554,18 @@ struct UiRmlRuntime {
     bool inline_touched_layout = false;
     bool inline_touched_transform = false;
     bool inline_touched_outline = false;
+    /**
+     * Whether the last inline update touched an input of a pseudo-class state: an attribute
+     * other than class, id and style, a checked state, replaced content, an SVG root or the
+     * structure.
+     */
+    bool inline_touched_interaction_state = false;
+    /**
+     * Whether the last inline update touched what generated content, text wrappers or the
+     * shrink-to-fit display read: anything but style values that are neither a custom
+     * property nor `display`, `position`, `all` or `content`.
+     */
+    bool inline_touched_decoration_inputs = false;
     std::uint64_t dom_input_revision() const {
         return engine.dom_input ? engine.dom_input->revision : 0u;
     }

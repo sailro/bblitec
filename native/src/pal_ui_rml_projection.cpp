@@ -1670,6 +1670,8 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         return font && font->family == face.resolved;
     };
     next.external_inputs |= has_image || inputs.text.has_value();
+    if (next.external_inputs)
+        track_indexed_flag(svg_external_input_indices, in_svg_external_inputs, handle.value);
     if (reusable && !has_image && previous->inputs == inputs &&
         std::equal(matched_inputs.begin(), matched_inputs.end(), previous->rules.begin(),
                    previous->rules.end()) &&
@@ -2296,6 +2298,8 @@ bool UiRmlRuntime::sync_inline_updates() {
     inline_touched_layout = false;
     inline_touched_transform = false;
     inline_touched_outline = false;
+    inline_touched_interaction_state = !parent_diffs.empty();
+    inline_touched_decoration_inputs = inline_touched_interaction_state;
     bool any_pass2_needed = false;
     bool any_selector_attr_changed = false;
     bool any_svg_ancestor_dirty = false;
@@ -2361,6 +2365,8 @@ bool UiRmlRuntime::sync_inline_updates() {
 
         if (record.tag == "#text") {
             elem_layout = true;
+            inline_touched_interaction_state = true;
+            inline_touched_decoration_inputs = true;
             replace_projected_text_node(projected, record, raw);
         } else {
             const bool attrs_changed = projected.attributes != record.attributes;
@@ -2402,6 +2408,25 @@ bool UiRmlRuntime::sync_inline_updates() {
             const bool needs_private_style =
                 attr_impact.selector_changed || inline_style_attr_changed || style_reset ||
                 pointer_events_toggled || pointer_listeners_changed;
+            const bool content_changed =
+                text_changed || inner_rml_changed || checked_changed || record.svg_namespace;
+            if (content_changed || (attrs_changed && any_changed_style_property(
+                                                         projected.attributes, record.attributes,
+                                                         [](std::string_view name) {
+                                                             return name != "class" &&
+                                                                    name != "id" && name != "style";
+                                                         })))
+                inline_touched_interaction_state = true;
+            if (content_changed || attrs_changed || needs_private_style ||
+                (style_changed &&
+                 (order_changed ||
+                  any_changed_style_property(projected.style_properties, record.style_properties,
+                                             [](std::string_view name) {
+                                                 return name.starts_with("--") ||
+                                                        name == "display" || name == "position" ||
+                                                        name == "all" || name == "content";
+                                             }))))
+                inline_touched_decoration_inputs = true;
             const Rml::Property* grad_prop =
                 text_changed ? raw.GetProperty(gradient_property_id) : nullptr;
             const bool had_gradient =
@@ -2643,31 +2668,68 @@ bool UiRmlRuntime::sync_inline_updates() {
         if (svg_elements_list_dirty)
             refresh_svg_elements();
         if (!svg_elements.empty()) {
+            // The roots to sync are the ones below a dirty element and, after a selector
+            // change, the ones with external inputs; a dirty root is synced as itself.
+            if (!parent_diffs.empty())
+                svg_ancestor_index.valid = false;
+            if (!svg_ancestor_index.valid)
+                build_svg_ancestor_index();
+            const SvgAncestorIndex& roots = svg_ancestor_index;
             grow_geometric(dirty_mark_scratch, engine.ui_elements.size(), std::uint8_t{0});
             for (const std::uint32_t idx : dirty_indices)
                 dirty_mark_scratch[idx] = 1;
             for (const std::uint32_t idx : struct_parents)
                 dirty_mark_scratch[idx] = 1;
-            for (const ProjectedSvgEntry& entry : svg_elements) {
-                if (entry.index == invalid_handle || entry.index >= projected_elements.size() ||
-                    !projected_elements[entry.index].element || dirty_mark_scratch[entry.index])
-                    continue;
-                const auto* drawing = projected_elements[entry.index].svg_drawing.get();
-                bool needs_svg_sync =
-                    any_selector_attr_changed && drawing && drawing->external_inputs;
-                if (!needs_svg_sync && drawing) {
-                    for (UiElementHandle cur = engine.ui_elements[entry.index].parent;
-                         cur.value != invalid_handle && cur.value < dirty_mark_scratch.size();
-                         cur = engine.ui_elements[cur.value].parent) {
-                        if (dirty_mark_scratch[cur.value]) {
-                            needs_svg_sync = true;
-                            break;
-                        }
-                    }
+            const auto drawing_of = [&](std::uint32_t index) -> const UiSvgDrawing* {
+                return index < projected_elements.size() && projected_elements[index].element
+                           ? projected_elements[index].svg_drawing.get()
+                           : nullptr;
+            };
+            std::vector<std::uint32_t> positions;
+            std::vector<std::uint32_t> pending;
+            const auto visit_below = [&](std::uint32_t dirty_index) {
+                if (dirty_index >= roots.first_child.size())
+                    return;
+                for (std::uint32_t child = roots.first_child[dirty_index]; child != invalid_handle;
+                     child = roots.next_sibling[child])
+                    pending.push_back(child);
+                while (!pending.empty()) {
+                    const std::uint32_t index = pending.back();
+                    pending.pop_back();
+                    // A dirty element is visited from the dirty lists.
+                    if (dirty_mark_scratch[index])
+                        continue;
+                    if (roots.position[index] != invalid_handle && drawing_of(index))
+                        positions.push_back(roots.position[index]);
+                    for (std::uint32_t child = roots.first_child[index]; child != invalid_handle;
+                         child = roots.next_sibling[child])
+                        pending.push_back(child);
                 }
-                if (needs_svg_sync)
-                    add_dirty_svg_root(entry.index, false, true);
+            };
+            for (const std::uint32_t idx : dirty_indices)
+                visit_below(idx);
+            for (const std::uint32_t idx : struct_parents)
+                visit_below(idx);
+            if (any_selector_attr_changed) {
+                std::size_t kept = 0;
+                for (const std::uint32_t index : svg_external_input_indices) {
+                    const UiSvgDrawing* drawing = drawing_of(index);
+                    if (!drawing || !drawing->external_inputs) {
+                        in_svg_external_inputs[index] = 0;
+                        continue;
+                    }
+                    svg_external_input_indices[kept++] = index;
+                    if (index < roots.position.size() && roots.position[index] != invalid_handle &&
+                        !dirty_mark_scratch[index])
+                        positions.push_back(roots.position[index]);
+                }
+                svg_external_input_indices.resize(kept);
             }
+            // Sync in the order of the root list, each root once.
+            std::sort(positions.begin(), positions.end());
+            positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+            for (const std::uint32_t position : positions)
+                add_dirty_svg_root(svg_elements[position].index, false, true);
             for (const std::uint32_t idx : dirty_indices)
                 dirty_mark_scratch[idx] = 0;
             for (const std::uint32_t idx : struct_parents)
@@ -2676,6 +2738,8 @@ bool UiRmlRuntime::sync_inline_updates() {
     }
 
     if (!dirty_svg_roots.empty()) {
+        inline_touched_interaction_state = true;
+        inline_touched_decoration_inputs = true;
         const bool defer_svg_sync = defer_non_target_svg();
         for (const DirtySvgRoot& svg_root : dirty_svg_roots) {
             if (svg_root.index >= projected_elements.size() ||
@@ -2700,6 +2764,8 @@ bool UiRmlRuntime::sync_inline_updates() {
         }
     }
 
+    if (any_pass2_needed || !dirty_decoration_sibling_handles.empty())
+        inline_touched_decoration_inputs = true;
     if (any_pass2_needed) {
         tree_structure_or_selector_changed = true;
         dirty_decoration_subtree_handles.insert(dirty_decoration_subtree_handles.end(),
@@ -2953,6 +3019,7 @@ void UiRmlRuntime::ensure_connected_indices_clean() {
 
 void UiRmlRuntime::sync_tree() {
     const UiCpuProfile::Timer tree_timer(render_interface.cpu, render_interface.cpu.phases.tree);
+    svg_ancestor_index.valid = false;
     ensure_projection_size();
     if (engine.ui_document_roots.active()) {
         const auto& roots = engine.ui_document_roots;
@@ -4435,8 +4502,44 @@ std::optional<UiElementHandle> UiRmlRuntime::svg_hit(UiElementHandle root,
     return std::nullopt;
 }
 
+void UiRmlRuntime::build_svg_ancestor_index() {
+    SvgAncestorIndex& index = svg_ancestor_index;
+    for (const std::uint32_t linked : index.linked_indices) {
+        index.first_child[linked] = invalid_handle;
+        index.next_sibling[linked] = invalid_handle;
+        index.position[linked] = invalid_handle;
+        index.linked[linked] = 0;
+    }
+    index.linked_indices.clear();
+    const std::size_t count = engine.ui_elements.size();
+    grow_geometric(index.first_child, count, invalid_handle);
+    grow_geometric(index.next_sibling, count, invalid_handle);
+    grow_geometric(index.position, count, invalid_handle);
+    grow_geometric(index.linked, count, std::uint8_t{0});
+    for (std::size_t position = 0; position < svg_elements.size(); ++position) {
+        std::uint32_t child = svg_elements[position].index;
+        if (child == invalid_handle || child >= count)
+            continue;
+        if (index.position[child] == invalid_handle)
+            index.position[child] = static_cast<std::uint32_t>(position);
+        // Link the root's chain up to the first element another root already linked.
+        while (!index.linked[child]) {
+            index.linked[child] = 1;
+            index.linked_indices.push_back(child);
+            const std::uint32_t parent = engine.ui_elements[child].parent.value;
+            if (parent == invalid_handle || parent >= count)
+                break;
+            index.next_sibling[child] = index.first_child[parent];
+            index.first_child[parent] = child;
+            child = parent;
+        }
+    }
+    index.valid = true;
+}
+
 void UiRmlRuntime::refresh_svg_elements() {
     svg_elements_list_dirty = false;
+    svg_ancestor_index.valid = false;
     percentage_viewport_svg_dirty = false;
     Rml::ElementList raw_svgs;
     document->GetElementsByTagName(raw_svgs, "svg");
