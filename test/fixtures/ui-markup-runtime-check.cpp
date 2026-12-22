@@ -11,6 +11,9 @@ std::string asset_path(std::string_view) {
 std::vector<std::uint8_t> read_binary_file(const std::string&) {
     throw std::runtime_error("Unexpected fixture binary read");
 }
+OwnedBinaryBytes read_binary_file_owned(const std::string&) {
+    throw std::runtime_error("Unexpected fixture binary read");
+}
 void set_http_document_origin(std::string_view) {}
 std::string environment_variable(const char*) { return {}; }
 double performance_milliseconds() { return 0; }

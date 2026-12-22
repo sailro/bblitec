@@ -2300,6 +2300,8 @@ bool UiRmlRuntime::sync_inline_updates() {
     bool any_selector_attr_changed = false;
     bool any_svg_ancestor_dirty = false;
     bool pruned_any = false;
+    sync_updated_count = 0;
+    sync_resolved_count = 0;
     clear_dirty_handles();
     tree_structure_or_selector_changed = false;
     last_sync_dirty_roots.clear();
@@ -2474,6 +2476,7 @@ bool UiRmlRuntime::sync_inline_updates() {
                 elem_layout = true;
                 apply_checked_selected(handle, raw, true, false);
             }
+            ++sync_updated_count;
             if (attr_impact.dec_sib_hit && sheet_has_text_gradient) {
                 invalidate_gradient_text();
             } else if (subtree_dec || inner_rml_changed) {
