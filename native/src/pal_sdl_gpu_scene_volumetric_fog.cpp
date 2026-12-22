@@ -208,10 +208,9 @@ struct SdlFogDemotedKey {
 
 struct SdlFogDemotedKeyHash {
     std::size_t operator()(const SdlFogDemotedKey& key) const noexcept {
-        const std::size_t h1 = std::hash<const void*>{}(key.pipeline);
-        const std::size_t h2 = std::hash<std::uint64_t>{}(key.binding);
-        return h1 ^
-               (h2 + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (h1 << 6u) + (h1 >> 2u));
+        std::size_t h = std::hash<const void*>{}(key.pipeline);
+        hash_combine(h, std::hash<std::uint64_t>{}(key.binding));
+        return h;
     }
 };
 
@@ -484,6 +483,37 @@ GpuVolumetricFogState& ensure_volumetric_fog_state(GpuState& state) {
     return *state.volumetric_fog;
 }
 
+/** The self-shadow volume and the storage buffers `fog`'s options sample, created once. */
+void ensure_fog_instance_resources(GpuState& state, SdlVolumetricFogInstance& inst,
+                                   const VolumetricFogRecord& fog) {
+    if (fog.self_shadow_enabled) {
+        const std::uint32_t res = (std::max)(8u, fog.self_shadow_resolution);
+        if (!inst.self_shadow_volume.texture || inst.self_shadow_res != res) {
+            inst.self_shadow_volume = create_sdl_3d_rgba16f(state.device, res, res, res,
+                                                            "SDL_CreateGPUTexture fog-self-shadow");
+            inst.self_shadow_res = res;
+        }
+        if (fog.self_shadow_surfaces && !inst.self_shadow_surface_space_buffer) {
+            inst.self_shadow_surface_space_buffer = create_sdl_storage_buffer(
+                state.device, 64, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                "SDL_CreateGPUBuffer fog-self-shadow-surface");
+            inst.self_shadow_surface_space_dirty = true;
+        }
+    }
+    if (fog.transparency_enabled) {
+        if (!inst.params_storage_buffer) {
+            inst.params_storage_buffer = create_sdl_storage_buffer(
+                state.device, 272, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                "SDL_CreateGPUBuffer fog-params-surface");
+        }
+        if (!inst.transfer_control_buffer) {
+            inst.transfer_control_buffer = create_sdl_storage_buffer(
+                state.device, 16, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                "SDL_CreateGPUBuffer fog-control-surface");
+        }
+    }
+}
+
 SdlVolumetricFogInstance& ensure_fog_instance(GpuState& state, VolumetricFogHandle handle,
                                               const VolumetricFogRecord& fog,
                                               std::optional<SDL_GPUSampleCount> sample_count) {
@@ -511,32 +541,7 @@ SdlVolumetricFogInstance& ensure_fog_instance(GpuState& state, VolumetricFogHand
         inst.program_id = fog.program_id;
         inst.cpu.temporal_reset = true;
     }
-    if (fog.self_shadow_enabled) {
-        const std::uint32_t res = (std::max)(8u, fog.self_shadow_resolution);
-        if (!inst.self_shadow_volume.texture || inst.self_shadow_res != res) {
-            inst.self_shadow_volume = create_sdl_3d_rgba16f(
-                state.device, res, res, res, "SDL_CreateGPUTexture fog-self-shadow");
-            inst.self_shadow_res = res;
-        }
-        if (fog.self_shadow_surfaces && !inst.self_shadow_surface_space_buffer) {
-            inst.self_shadow_surface_space_buffer = create_sdl_storage_buffer(
-                state.device, 64, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                "SDL_CreateGPUBuffer fog-self-shadow-surface");
-            inst.self_shadow_surface_space_dirty = true;
-        }
-    }
-    if (fog.transparency_enabled) {
-        if (!inst.params_storage_buffer) {
-            inst.params_storage_buffer = create_sdl_storage_buffer(
-                state.device, 272, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                "SDL_CreateGPUBuffer fog-params-surface");
-        }
-        if (!inst.transfer_control_buffer) {
-            inst.transfer_control_buffer = create_sdl_storage_buffer(
-                state.device, 16, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                "SDL_CreateGPUBuffer fog-control-surface");
-        }
-    }
+    ensure_fog_instance_resources(state, inst, fog);
     if (sample_count.has_value() &&
         (!inst.composite_program || inst.composite_samples != *sample_count)) {
         const std::string prefix = "volumetric-fog-" + std::to_string(fog.program_id);
@@ -675,34 +680,8 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
                 inst.temporal_pipeline.reset();
             if (!fog.self_shadow_enabled)
                 inst.self_shadow_pipeline.reset();
-            if (fog.enabled) {
-                if (fog.self_shadow_enabled) {
-                    const std::uint32_t res = (std::max)(8u, fog.self_shadow_resolution);
-                    if (!inst.self_shadow_volume.texture || inst.self_shadow_res != res) {
-                        inst.self_shadow_volume = create_sdl_3d_rgba16f(
-                            state.device, res, res, res, "SDL_CreateGPUTexture fog-self-shadow");
-                        inst.self_shadow_res = res;
-                    }
-                    if (fog.self_shadow_surfaces && !inst.self_shadow_surface_space_buffer) {
-                        inst.self_shadow_surface_space_buffer = create_sdl_storage_buffer(
-                            state.device, 64, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                            "SDL_CreateGPUBuffer fog-self-shadow-surface");
-                        inst.self_shadow_surface_space_dirty = true;
-                    }
-                }
-                if (fog.transparency_enabled) {
-                    if (!inst.params_storage_buffer) {
-                        inst.params_storage_buffer = create_sdl_storage_buffer(
-                            state.device, 272, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                            "SDL_CreateGPUBuffer fog-params-surface");
-                    }
-                    if (!inst.transfer_control_buffer) {
-                        inst.transfer_control_buffer = create_sdl_storage_buffer(
-                            state.device, 16, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                            "SDL_CreateGPUBuffer fog-control-surface");
-                    }
-                }
-            }
+            if (fog.enabled)
+                ensure_fog_instance_resources(state, inst, fog);
             inst.program_id = fog.program_id;
             inst.cpu.temporal_reset = true;
 

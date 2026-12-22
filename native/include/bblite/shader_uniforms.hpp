@@ -30,12 +30,7 @@ struct ShaderUniformState {
     };
 
     static constexpr std::uint64_t hash_name(std::string_view key) noexcept {
-        std::uint64_t h = 14695981039346656037ULL;
-        for (const unsigned char ch : key) {
-            h ^= ch;
-            h *= 1099511628211ULL;
-        }
-        return h;
+        return fnv1a_64(key);
     }
 
     std::vector<ShaderUniformSlot> slots;

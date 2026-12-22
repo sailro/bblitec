@@ -536,12 +536,9 @@ struct PinnedVariantCache {
             std::uint64_t h =
                 static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(k.scene)) *
                 0x9e3779b97f4a7c15ULL;
-            const auto mix = [&h](std::uint64_t v) {
-                h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            };
-            mix(static_cast<std::uint64_t>(k.geometry_task));
-            mix((static_cast<std::uint64_t>(k.mesh) << 32) | k.material);
-            mix(static_cast<std::uint64_t>(k.mesh_feature_extra));
+            hash_combine(h, static_cast<std::uint64_t>(k.geometry_task));
+            hash_combine(h, (static_cast<std::uint64_t>(k.mesh) << 32) | k.material);
+            hash_combine(h, static_cast<std::uint64_t>(k.mesh_feature_extra));
             return static_cast<std::size_t>(h);
         }
     };

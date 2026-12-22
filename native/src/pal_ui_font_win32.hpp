@@ -153,15 +153,12 @@ private:
                                     Rml::Style::FontKerning, std::uint32_t>;
     struct ShapeKeyHash {
         using is_transparent = void;
-        static std::size_t combine(std::size_t seed, std::size_t value) noexcept {
-            return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
-        }
         template <typename Key> std::size_t operator()(const Key& key) const noexcept {
             std::size_t h = std::hash<std::string_view>{}(std::get<0>(key));
-            h = combine(h, std::hash<std::string_view>{}(std::get<1>(key)));
-            h = combine(h, static_cast<std::size_t>(std::get<2>(key)));
-            h = combine(h, static_cast<std::size_t>(std::get<3>(key)));
-            h = combine(h, static_cast<std::size_t>(std::get<4>(key)));
+            hash_combine(h, std::hash<std::string_view>{}(std::get<1>(key)));
+            hash_combine(h, static_cast<std::size_t>(std::get<2>(key)));
+            hash_combine(h, static_cast<std::size_t>(std::get<3>(key)));
+            hash_combine(h, static_cast<std::size_t>(std::get<4>(key)));
             return h;
         }
     };
@@ -234,12 +231,12 @@ private:
         using is_transparent = void;
         template <typename Key> std::size_t operator()(const Key& key) const noexcept {
             std::size_t h = std::hash<std::string_view>{}(key.text);
-            h = ShapeKeyHash::combine(h, std::hash<std::string_view>{}(key.language));
-            h = ShapeKeyHash::combine(h, static_cast<std::size_t>(key.selection));
-            h = ShapeKeyHash::combine(h, static_cast<std::size_t>(key.prior));
-            h = ShapeKeyHash::combine(h, static_cast<std::size_t>(key.direction));
-            h = ShapeKeyHash::combine(h, static_cast<std::size_t>(key.kerning));
-            h = ShapeKeyHash::combine(h, static_cast<std::size_t>(key.letter_spacing));
+            hash_combine(h, std::hash<std::string_view>{}(key.language));
+            hash_combine(h, static_cast<std::size_t>(key.selection));
+            hash_combine(h, static_cast<std::size_t>(key.prior));
+            hash_combine(h, static_cast<std::size_t>(key.direction));
+            hash_combine(h, static_cast<std::size_t>(key.kerning));
+            hash_combine(h, static_cast<std::size_t>(key.letter_spacing));
             return h;
         }
     };

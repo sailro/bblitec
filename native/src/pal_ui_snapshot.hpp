@@ -125,6 +125,13 @@ struct UiSnapshotSurface {
                       [&](int x, int y) { return read(left + x, top + y); });
     }
 
+    /** The samples of the pixel at frame position (`x`, `y`), which the surface covers. */
+    Pixel* cell_at(int x, int y) noexcept {
+        return pixels.data() +
+               (static_cast<std::size_t>(y - top) * width + static_cast<std::size_t>(x - left)) *
+                   samples;
+    }
+
     struct TriangleRasterSetup {
         UiRenderVertex a{}, b{}, c{};
         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -192,6 +199,28 @@ struct UiSnapshotSurface {
             row_wc = ui_clip_side(point(a), point(b), start_p);
             return true;
         }
+
+        /**
+         * `cell(x, y, wa, wb, wc)` for each pixel of the triangle's box that one of its samples
+         * may cover, row by row; `wa`, `wb` and `wc` are the edge functions at the pixel's
+         * corner.
+         */
+        template <class Cell> void for_each_covered_cell(Cell&& cell) const {
+            float next_row_wa = row_wa, next_row_wb = row_wb, next_row_wc = row_wc;
+            for (int y = y0; y < y1; ++y) {
+                float px_wa = next_row_wa, px_wb = next_row_wb, px_wc = next_row_wc;
+                for (int x = x0; x < x1; ++x) {
+                    if (!(px_wa + max_da < 0.f || px_wb + max_db < 0.f || px_wc + max_dc < 0.f))
+                        cell(x, y, px_wa, px_wb, px_wc);
+                    px_wa += da_dx;
+                    px_wb += db_dx;
+                    px_wc += dc_dx;
+                }
+                next_row_wa += da_dy;
+                next_row_wb += db_dy;
+                next_row_wc += dc_dy;
+            }
+        }
     };
 
     /**
@@ -218,60 +247,38 @@ struct UiSnapshotSurface {
             if (!tri.init(verts[idxs[index]], verts[idxs[index + 1]], verts[idxs[index + 2]], cx0,
                           cy0, cx1, cy1, samples))
                 continue;
-            float row_wa = tri.row_wa, row_wb = tri.row_wb, row_wc = tri.row_wc;
-            for (int y = tri.y0; y < tri.y1; ++y) {
-                float px_wa = row_wa, px_wb = row_wb, px_wc = row_wc;
-                const Pixel* src_row =
-                    source.pixels.data() + static_cast<std::size_t>(y - src_top) * source.width;
-                Pixel* row_dst =
-                    pixels.data() + static_cast<std::size_t>(y - top) * width * samples;
-                for (int x = tri.x0; x < tri.x1; ++x) {
-                    if (px_wa + tri.max_da < 0.f || px_wb + tri.max_db < 0.f ||
-                        px_wc + tri.max_dc < 0.f) {
-                        px_wa += tri.da_dx;
-                        px_wb += tri.db_dx;
-                        px_wc += tri.dc_dx;
-                        continue;
-                    }
-                    const auto& src = src_row[x - src_left];
-                    if (src[3] > 0.f || src[0] != 0.f || src[1] != 0.f || src[2] != 0.f) {
-                        Pixel* cell = row_dst + static_cast<std::size_t>(x - left) * samples;
-                        if (px_wa + tri.min_da > 0.f && px_wb + tri.min_db > 0.f &&
-                            px_wc + tri.min_dc > 0.f) {
-                            if (!multiply) {
-                                const float inv_a = 1.f - src[3];
-                                for (std::uint32_t s = 0; s < samples; ++s) {
-                                    auto& dst = cell[s];
-                                    dst[0] = src[0] + dst[0] * inv_a;
-                                    dst[1] = src[1] + dst[1] * inv_a;
-                                    dst[2] = src[2] + dst[2] * inv_a;
-                                    dst[3] = src[3] + dst[3] * inv_a;
-                                }
-                            } else {
-                                for (std::uint32_t s = 0; s < samples; ++s)
-                                    composite_pixel(cell[s], src, true);
-                            }
-                        } else {
-                            for (std::uint32_t s = 0; s < samples; ++s) {
-                                if (!TriangleRasterSetup::test_edge(px_wa + tri.off_a[s],
-                                                                    tri.top_left_a) ||
-                                    !TriangleRasterSetup::test_edge(px_wb + tri.off_b[s],
-                                                                    tri.top_left_b) ||
-                                    !TriangleRasterSetup::test_edge(px_wc + tri.off_c[s],
-                                                                    tri.top_left_c))
-                                    continue;
-                                composite_pixel(cell[s], src, multiply);
-                            }
+            tri.for_each_covered_cell([&](int x, int y, float px_wa, float px_wb, float px_wc) {
+                const Pixel& src =
+                    source.pixels.data()[static_cast<std::size_t>(y - src_top) * source.width +
+                                         static_cast<std::size_t>(x - src_left)];
+                if (!(src[3] > 0.f || src[0] != 0.f || src[1] != 0.f || src[2] != 0.f))
+                    return;
+                Pixel* cell = cell_at(x, y);
+                if (px_wa + tri.min_da > 0.f && px_wb + tri.min_db > 0.f &&
+                    px_wc + tri.min_dc > 0.f) {
+                    if (!multiply) {
+                        const float inv_a = 1.f - src[3];
+                        for (std::uint32_t s = 0; s < samples; ++s) {
+                            auto& dst = cell[s];
+                            dst[0] = src[0] + dst[0] * inv_a;
+                            dst[1] = src[1] + dst[1] * inv_a;
+                            dst[2] = src[2] + dst[2] * inv_a;
+                            dst[3] = src[3] + dst[3] * inv_a;
                         }
+                    } else {
+                        for (std::uint32_t s = 0; s < samples; ++s)
+                            composite_pixel(cell[s], src, true);
                     }
-                    px_wa += tri.da_dx;
-                    px_wb += tri.db_dx;
-                    px_wc += tri.dc_dx;
+                } else {
+                    for (std::uint32_t s = 0; s < samples; ++s) {
+                        if (!TriangleRasterSetup::test_edge(px_wa + tri.off_a[s], tri.top_left_a) ||
+                            !TriangleRasterSetup::test_edge(px_wb + tri.off_b[s], tri.top_left_b) ||
+                            !TriangleRasterSetup::test_edge(px_wc + tri.off_c[s], tri.top_left_c))
+                            continue;
+                        composite_pixel(cell[s], src, multiply);
+                    }
                 }
-                row_wa += tri.da_dy;
-                row_wb += tri.db_dy;
-                row_wc += tri.dc_dy;
-            }
+            });
         }
     }
 
@@ -303,79 +310,57 @@ struct UiSnapshotSurface {
                                     b.blue == c.blue && a.alpha == b.alpha && b.alpha == c.alpha;
             const Pixel flat_src{a.red / 255.f, a.green / 255.f, a.blue / 255.f, a.alpha / 255.f};
             const float flat_inv_a = 1.f - flat_src[3];
-            float row_wa = tri.row_wa, row_wb = tri.row_wb, row_wc = tri.row_wc;
-            for (int y = tri.y0; y < tri.y1; ++y) {
-                float px_wa = row_wa, px_wb = row_wb, px_wc = row_wc;
-                Pixel* row_dst =
-                    pixels.data() + static_cast<std::size_t>(y - top) * width * samples;
-                for (int x = tri.x0; x < tri.x1; ++x) {
-                    if (px_wa + tri.max_da < 0.f || px_wb + tri.max_db < 0.f ||
-                        px_wc + tri.max_dc < 0.f) {
-                        px_wa += tri.da_dx;
-                        px_wb += tri.db_dx;
-                        px_wc += tri.dc_dx;
-                        continue;
+            tri.for_each_covered_cell([&](int x, int y, float px_wa, float px_wb, float px_wc) {
+                Pixel* cell = cell_at(x, y);
+                if (flat_color && px_wa + tri.min_da > 0.f && px_wb + tri.min_db > 0.f &&
+                    px_wc + tri.min_dc > 0.f) {
+                    for (std::uint32_t s = 0; s < samples; ++s) {
+                        auto& dst = cell[s];
+                        dst[0] = flat_src[0] + dst[0] * flat_inv_a;
+                        dst[1] = flat_src[1] + dst[1] * flat_inv_a;
+                        dst[2] = flat_src[2] + dst[2] * flat_inv_a;
+                        dst[3] = flat_src[3] + dst[3] * flat_inv_a;
                     }
-                    Pixel* cell = row_dst + static_cast<std::size_t>(x - left) * samples;
-                    if (flat_color && px_wa + tri.min_da > 0.f && px_wb + tri.min_db > 0.f &&
-                        px_wc + tri.min_dc > 0.f) {
-                        for (std::uint32_t s = 0; s < samples; ++s) {
-                            auto& dst = cell[s];
-                            dst[0] = flat_src[0] + dst[0] * flat_inv_a;
-                            dst[1] = flat_src[1] + dst[1] * flat_inv_a;
-                            dst[2] = flat_src[2] + dst[2] * flat_inv_a;
-                            dst[3] = flat_src[3] + dst[3] * flat_inv_a;
-                        }
-                    } else if (flat_color) {
-                        for (std::uint32_t s = 0; s < samples; ++s) {
-                            if (!TriangleRasterSetup::test_edge(px_wa + tri.off_a[s],
-                                                                tri.top_left_a) ||
-                                !TriangleRasterSetup::test_edge(px_wb + tri.off_b[s],
-                                                                tri.top_left_b) ||
-                                !TriangleRasterSetup::test_edge(px_wc + tri.off_c[s],
-                                                                tri.top_left_c))
-                                continue;
-                            auto& dst = cell[s];
-                            dst[0] = flat_src[0] + dst[0] * flat_inv_a;
-                            dst[1] = flat_src[1] + dst[1] * flat_inv_a;
-                            dst[2] = flat_src[2] + dst[2] * flat_inv_a;
-                            dst[3] = flat_src[3] + dst[3] * flat_inv_a;
-                        }
-                    } else {
-                        for (std::uint32_t s = 0; s < samples; ++s) {
-                            const float wa = px_wa + tri.off_a[s];
-                            const float wb = px_wb + tri.off_b[s];
-                            const float wc = px_wc + tri.off_c[s];
-                            if (!TriangleRasterSetup::test_edge(wa, tri.top_left_a) ||
-                                !TriangleRasterSetup::test_edge(wb, tri.top_left_b) ||
-                                !TriangleRasterSetup::test_edge(wc, tri.top_left_c))
-                                continue;
-                            const float u = (wa * a.u + wb * b.u + wc * c.u) * tri.inv_area;
-                            const float v = (wa * a.v + wb * b.v + wc * c.v) * tri.inv_area;
-                            auto source = shade(u, v);
-                            const float cr =
-                                (wa * a.red + wb * b.red + wc * c.red) * tri.inv_area / 255.f;
-                            const float cg =
-                                (wa * a.green + wb * b.green + wc * c.green) * tri.inv_area / 255.f;
-                            const float cb =
-                                (wa * a.blue + wb * b.blue + wc * c.blue) * tri.inv_area / 255.f;
-                            const float ca =
-                                (wa * a.alpha + wb * b.alpha + wc * c.alpha) * tri.inv_area / 255.f;
-                            source[0] *= cr;
-                            source[1] *= cg;
-                            source[2] *= cb;
-                            source[3] *= ca;
-                            composite_pixel(cell[s], source, multiply);
-                        }
+                } else if (flat_color) {
+                    for (std::uint32_t s = 0; s < samples; ++s) {
+                        if (!TriangleRasterSetup::test_edge(px_wa + tri.off_a[s], tri.top_left_a) ||
+                            !TriangleRasterSetup::test_edge(px_wb + tri.off_b[s], tri.top_left_b) ||
+                            !TriangleRasterSetup::test_edge(px_wc + tri.off_c[s], tri.top_left_c))
+                            continue;
+                        auto& dst = cell[s];
+                        dst[0] = flat_src[0] + dst[0] * flat_inv_a;
+                        dst[1] = flat_src[1] + dst[1] * flat_inv_a;
+                        dst[2] = flat_src[2] + dst[2] * flat_inv_a;
+                        dst[3] = flat_src[3] + dst[3] * flat_inv_a;
                     }
-                    px_wa += tri.da_dx;
-                    px_wb += tri.db_dx;
-                    px_wc += tri.dc_dx;
+                } else {
+                    for (std::uint32_t s = 0; s < samples; ++s) {
+                        const float wa = px_wa + tri.off_a[s];
+                        const float wb = px_wb + tri.off_b[s];
+                        const float wc = px_wc + tri.off_c[s];
+                        if (!TriangleRasterSetup::test_edge(wa, tri.top_left_a) ||
+                            !TriangleRasterSetup::test_edge(wb, tri.top_left_b) ||
+                            !TriangleRasterSetup::test_edge(wc, tri.top_left_c))
+                            continue;
+                        const float u = (wa * a.u + wb * b.u + wc * c.u) * tri.inv_area;
+                        const float v = (wa * a.v + wb * b.v + wc * c.v) * tri.inv_area;
+                        auto source = shade(u, v);
+                        const float cr =
+                            (wa * a.red + wb * b.red + wc * c.red) * tri.inv_area / 255.f;
+                        const float cg =
+                            (wa * a.green + wb * b.green + wc * c.green) * tri.inv_area / 255.f;
+                        const float cb =
+                            (wa * a.blue + wb * b.blue + wc * c.blue) * tri.inv_area / 255.f;
+                        const float ca =
+                            (wa * a.alpha + wb * b.alpha + wc * c.alpha) * tri.inv_area / 255.f;
+                        source[0] *= cr;
+                        source[1] *= cg;
+                        source[2] *= cb;
+                        source[3] *= ca;
+                        composite_pixel(cell[s], source, multiply);
+                    }
                 }
-                row_wa += tri.da_dy;
-                row_wb += tri.db_dy;
-                row_wc += tri.dc_dy;
-            }
+            });
         }
     }
 };

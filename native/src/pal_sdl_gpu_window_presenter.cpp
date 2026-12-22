@@ -237,24 +237,34 @@ public:
         }
         const double swapchain_acquired = cpu_profile_ ? monotonic_milliseconds() : 0;
         const auto format = SDL_GetGPUSwapchainTextureFormat(device_.get(), window_);
-        const auto find_external_frame = [&](std::uint64_t id) -> const WindowCanvasFrame* {
-            const auto texture = std::find_if(ui.textures.begin(), ui.textures.end(),
-                                              [&](const auto& value) { return value.id == id; });
-            if (texture == ui.textures.end() || texture->external_canvas == invalid_handle)
-                return nullptr;
+        // The textures engine canvases back, each with the canvas frame it samples (null when
+        // this present carries none), found once: a draw's texture id is looked up among these
+        // few, not among every texture of the frame.
+        struct ExternalCanvasTexture {
+            std::uint64_t id;
+            const WindowCanvasFrame* frame;
+        };
+        std::vector<ExternalCanvasTexture> external_textures;
+        for (const UiRenderTexture& texture : ui.textures) {
+            if (texture.external_canvas == invalid_handle)
+                continue;
             const auto found = std::find_if(frames.begin(), frames.end(), [&](const auto& frame) {
-                return frame.element.value == texture->external_canvas;
+                return frame.element.value == texture.external_canvas;
             });
-            return found == frames.end() ? nullptr : &*found;
+            external_textures.push_back({texture.id, found == frames.end() ? nullptr : &*found});
+        }
+        const auto find_external_texture = [&](std::uint64_t id) {
+            return std::find_if(
+                external_textures.begin(), external_textures.end(),
+                [id](const ExternalCanvasTexture& value) { return value.id == id; });
+        };
+        const auto find_external_frame = [&](std::uint64_t id) -> const WindowCanvasFrame* {
+            const auto found = find_external_texture(id);
+            return found == external_textures.end() ? nullptr : found->frame;
         };
         const auto is_external_draw = [&](const UiRenderDraw& draw) {
-            if (!draw.texture_id)
-                return false;
-            const auto texture = std::find_if(ui.textures.begin(), ui.textures.end(),
-                                              [&](const auto& value) {
-                                                  return value.id == draw.texture_id;
-                                              });
-            return texture != ui.textures.end() && texture->external_canvas != invalid_handle;
+            return draw.texture_id &&
+                   find_external_texture(draw.texture_id) != external_textures.end();
         };
         const auto find_external_image = [&](const WindowCanvasFrame* found) -> const SdlOffscreenImage* {
             if (!found || !found->frame.image)
@@ -291,10 +301,10 @@ public:
             return image ? image->texture : nullptr;
         };
         SpriteUiSdlCpuSample ui_sample;
-        render_sprite_ui_sdl_gpu_frame(
-            device_.get(), command, destination, format, ui_, ui, external_texture,
-            cpu_profile_ ? &ui_sample : nullptr, ui_samples_, destination_clear, ui_changed, true,
-            overlay_plan ? &*overlay_plan : nullptr, sdl_offscreen_image_format, width, height);
+        render_sprite_ui_sdl_gpu_frame(device_.get(), command, destination, format, ui_, ui,
+                                       external_texture, cpu_profile_ ? &ui_sample : nullptr,
+                                       ui_samples_, destination_clear, ui_changed, true,
+                                       overlay_plan ? &*overlay_plan : nullptr, width, height);
         const double ui_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
         UiSdlReadableSurface::present(command, destination, swapchain, width, height);
         const double blit_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;

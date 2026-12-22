@@ -94,40 +94,15 @@ std::vector<std::uint8_t> read_image_source_bytes(const std::string& source) {
 }
 
 /**
- * An image request whose bytes a native worker reads and decodes. The worker publishes the
- * decoded size, or the decode's failure; the realm completes the request with it when the job
- * completes, or when a read of the image's state finds it pending (`settled_image_request`).
+ * Completes a request with its worker's decode (`UiImageRequest::pending_size`), waiting for
+ * one that still runs, and settles its `decode()` promises with it: a src write after the
+ * completion does not abort them.
  */
-struct PendingImageDecode {
-    std::shared_ptr<UiImageRequest> request;
-    std::shared_future<std::pair<int, int>> size;
-    /** `decode()` promises that settle as the request completes. */
-    std::vector<js::Promise<js::PromiseVoid>> decodes;
-};
-
-/** The realm's pending image decodes; the completion of its job owns each. */
-std::vector<std::weak_ptr<PendingImageDecode>>& pending_image_decodes() {
-    thread_local std::vector<std::weak_ptr<PendingImageDecode>> pending;
-    return pending;
-}
-
-std::shared_ptr<PendingImageDecode> pending_image_decode(const UiImageRequest& request) {
-    for (const auto& entry : pending_image_decodes())
-        if (auto pending = entry.lock(); pending && pending->request.get() == &request)
-            return pending;
-    return nullptr;
-}
-
-/**
- * Completes a request with its worker's decode, waiting for one that still runs, and settles
- * its `decode()` promises with it: a src write after the completion does not abort them.
- */
-void settle_image_decode(Engine& engine, PendingImageDecode& pending) {
-    UiImageRequest& request = *pending.request;
+void settle_image_decode(Engine& engine, UiImageRequest& request) {
     if (request.complete || request.invalidated)
         return;
     try {
-        const auto [width, height] = pending.size.get();
+        const auto [width, height] = request.pending_size.get();
         remember_image_dimensions(engine, request.source, width, height);
         request.width = width;
         request.height = height;
@@ -138,13 +113,15 @@ void settle_image_decode(Engine& engine, PendingImageDecode& pending) {
         request.height = 0;
     }
     request.complete = true;
-    for (const auto& result : std::exchange(pending.decodes, {}))
+    for (const auto& result : std::exchange(request.pending_decodes, {}))
         settle_image_decode_promise(request, result);
 }
 
 /**
- * Reads and decodes a request's image on a native worker. Jobs complete in start order, so
- * images whose src was written in an order fire `load` or `error` in it.
+ * Reads and decodes a request's image on a native worker, which publishes the decoded size or
+ * the decode's failure. The realm completes the request with it when the job completes, or
+ * when a read of the image's state finds it pending (`settled_image_request`). Jobs complete
+ * in start order, so images whose src was written in an order fire `load` or `error` in it.
  */
 void start_image_decode(Engine& engine, UiElementHandle element,
                         std::shared_ptr<UiImageRequest> request, bool notifies,
@@ -153,30 +130,27 @@ void start_image_decode(Engine& engine, UiElementHandle element,
         const auto image = pal::decode_image(located.read());
         return std::pair<int, int>{image.width, image.height};
     });
-    auto pending = std::make_shared<PendingImageDecode>();
-    pending->request = std::move(request);
-    pending->size = decode.get_future().share();
-    auto& all = pending_image_decodes();
-    std::erase_if(all, [](const auto& entry) { return entry.expired(); });
-    all.push_back(pending);
+    request->pending_size = decode.get_future().share();
     pal::start_native_job(
         [decode = std::move(decode)]() mutable { decode(); },
-        [weak = WeakEngine(engine), element, pending, notifies](pal::NativeWork<void>& job) {
+        [weak = WeakEngine(engine), element, request, notifies](pal::NativeWork<void>& job) {
             job.get();
             // The realm may be gone since the decode started.
             Engine* const live = weak.try_get();
             if (live)
-                settle_image_decode(*live, *pending);
+                settle_image_decode(*live, *request);
             // The promises left are those of a request that never completes:
             // its src aborted it, or its realm is gone.
-            for (const auto& result : std::exchange(pending->decodes, {}))
-                settle_image_decode_promise(*pending->request, result);
+            for (const auto& result : std::exchange(request->pending_decodes, {}))
+                settle_image_decode_promise(*request, result);
+            // No decode is pending any more: a later `decode()` settles at once.
+            request->pending_size = {};
             if (!live || !notifies)
                 return;
             // The element may be gone too, and its slot another's.
             if (const auto* record = handle_find(live->ui_elements, element);
-                record && !record->retired && record->image_request == pending->request)
-                queue_image_event(*live, element, pending->request);
+                record && !record->retired && record->image_request == request)
+                queue_image_event(*live, element, request);
         });
 }
 #endif
@@ -258,9 +232,8 @@ namespace {
 std::shared_ptr<UiImageRequest> settled_image_request(Engine& engine, UiElementHandle element) {
     auto request = image_request(engine, element);
 #if BBLITE_HAS_IMAGE_DECODER
-    if (!request->complete)
-        if (const auto pending = pending_image_decode(*request))
-            settle_image_decode(engine, *pending);
+    if (!request->complete && request->pending_size.valid())
+        settle_image_decode(engine, *request);
 #endif
     return request;
 }
@@ -301,11 +274,10 @@ js::Promise<js::PromiseVoid> ui_decode_image(Engine& engine, UiElementHandle ele
     pal::EventLoop::current().queue_microtask([request, result] {
 #if BBLITE_HAS_IMAGE_DECODER
         // The promise of an image a native worker still decodes settles as its request does.
-        if (!request->complete && !request->invalidated)
-            if (const auto pending = pending_image_decode(*request)) {
-                pending->decodes.push_back(result);
-                return;
-            }
+        if (!request->complete && !request->invalidated && request->pending_size.valid()) {
+            request->pending_decodes.push_back(result);
+            return;
+        }
 #endif
         settle_image_decode_promise(*request, result);
     });

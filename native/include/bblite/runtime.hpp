@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bblite/byte_hash.hpp>
 #include <bblite/checked_handles.hpp>
 #include <bblite/pal_audio_types.hpp>
 #include <bblite/audio_types.hpp>
@@ -2683,10 +2684,6 @@ public:
         detach();
         return (*storage_)[index];
     }
-    [[nodiscard]] Storage& mutable_bytes() {
-        detach();
-        return *storage_;
-    }
 
     template <typename Iterator> void assign(Iterator first, Iterator last) {
         storage_ = std::make_shared<Storage>(first, last);
@@ -2985,19 +2982,6 @@ struct TextureImageSource {
     std::string name;
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
 };
-
-/** The hash 64-bit FNV-1a starts from. */
-inline constexpr std::uint64_t fnv1a_64_basis = 0xcbf29ce484222325ull;
-
-/** 64-bit FNV-1a over `bytes`, continuing from `hash`. */
-inline std::uint64_t fnv1a_64(std::span<const std::uint8_t> bytes,
-                              std::uint64_t hash = fnv1a_64_basis) {
-    for (const std::uint8_t byte : bytes) {
-        hash ^= byte;
-        hash *= 0x100000001b3ull;
-    }
-    return hash;
-}
 
 /** A 64-bit value as sixteen lowercase hexadecimal digits. */
 inline std::string hex_digits_64(std::uint64_t value) {

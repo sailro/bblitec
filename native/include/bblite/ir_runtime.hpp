@@ -10,6 +10,7 @@
 // Arrays, function objects, thrown errors, strings and cycle collection are
 // bbl::js's own.
 
+#include <bblite/byte_hash.hpp>
 #include <bblite/dom_event_state.hpp>
 #include <bblite/features/has_physics_queries.hpp>
 #include <bblite/features/json_to_json.hpp>
@@ -1061,26 +1062,15 @@ private:
     static constexpr std::uint32_t empty_slot = std::numeric_limits<std::uint32_t>::max();
 
     [[nodiscard]] static std::uint64_t hash_key(std::string_view key) noexcept {
-        std::uint64_t hash = 14695981039346656037ULL;
-        for (const unsigned char ch : key) {
-            hash ^= ch;
-            hash *= 1099511628211ULL;
-        }
-        return hash;
+        return fnv1a_64(key);
     }
 
     [[nodiscard]] static std::uint64_t
     hash_key_sequence(std::initializer_list<std::string_view> keys) noexcept {
-        std::uint64_t hash = 14695981039346656037ULL;
+        std::uint64_t hash = fnv1a_64_basis;
         for (const auto key : keys) {
-            hash ^= static_cast<std::uint64_t>(key.size());
-            hash *= 1099511628211ULL;
-            for (const unsigned char ch : key) {
-                hash ^= ch;
-                hash *= 1099511628211ULL;
-            }
-            hash ^= 0xffULL;
-            hash *= 1099511628211ULL;
+            hash = fnv1a_64(key, fnv1a_64_step(hash, key.size()));
+            hash = fnv1a_64_step(hash, 0xffULL);
         }
         return hash;
     }

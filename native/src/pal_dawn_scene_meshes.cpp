@@ -534,17 +534,8 @@ DawnMesh upload_dawn_scene_mesh(DawnState& state, Engine& engine,
     const MeshRecord& mesh_record = handle_at(engine.meshes, item.mesh);
     const auto& upload_indices = mesh_gpu_indices(geometry);
     const std::size_t vertex_count = mesh_gpu_vertex_count(geometry);
-    const PrepackedSceneMeshEntry* prepacked = nullptr;
-    if (const auto* prepacked_map = active_prepacked_scene_meshes()) {
-        bool gpu_deform = false;
-#if BBLITE_GPU_DEFORMATION
-        gpu_deform = mesh_record.gpu_deformation;
-#endif
-        if (const auto found = prepacked_map->find({item.geometry, gpu_deform});
-            found != prepacked_map->end() && found->second.vertices.size() == vertex_count) {
-            prepacked = &found->second;
-        }
-    }
+    const PrepackedSceneMeshEntry* const prepacked =
+        find_prepacked_scene_mesh(item.geometry, mesh_record, vertex_count);
     const bool shader_material = item.material_kind == upstream::RenderMaterialKind::shader;
     const std::vector<GpuVertex> local_vertices =
         prepacked ? std::vector<GpuVertex>{} : mesh_gpu_vertices(geometry, mesh_record);

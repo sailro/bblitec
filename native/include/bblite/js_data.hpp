@@ -631,20 +631,17 @@ private:
                    ? 0
                    : view_->length;
     }
-    [[nodiscard]] std::uint8_t* view_bytes_mut() const noexcept {
-        return view_ && view_size() != 0 ? view_->buffer.data() + view_->offset : nullptr;
-    }
     [[nodiscard]] BBLITE_NOINLINE T view_load(std::size_t index) const {
-        if (index >= size())
+        if (index >= view_size())
             throw std::runtime_error("TypedArray view read exceeds its length.");
         T result;
-        std::memcpy(&result, view_bytes() + index * sizeof(T), sizeof(T));
+        std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
         return result;
     }
     BBLITE_NOINLINE void view_store(std::size_t index, T value) {
-        if (index >= size())
+        if (index >= view_size())
             throw std::runtime_error("TypedArray view write exceeds its length.");
-        std::memcpy(view_bytes_mut() + index * sizeof(T), &value, sizeof(T));
+        std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
     }
     bool* detached_ = nullptr; // owned together with values_
     std::shared_ptr<std::vector<T>> values_;

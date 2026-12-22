@@ -1036,14 +1036,15 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         ((focus_changed || hover_changed) && runtime.sheet_has_interaction_text_gradient)) {
         runtime.invalidate_gradient_text();
     }
-    if (ui_dirty && !pure_text_localized) {
+    // Sync the SVG computed styles and the gradient text, or leave them to the deferred paint.
+    const auto sync_deferred_paint = [&](bool& changed) {
         if (defer_svg) {
             runtime.check_percentage_svg_viewports();
             runtime.deferred_paint_svg = true;
         } else {
             runtime.deferred_paint_svg = false;
             if (runtime.sync_svg_computed_styles())
-                post_decorations_changed = true;
+                changed = true;
         }
         if (targeted_metric) {
             if (runtime.sheet_has_text_gradient || runtime.inline_has_text_gradient ||
@@ -1052,8 +1053,11 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         } else {
             runtime.deferred_paint_gradient_refresh = false;
             if (runtime.refresh_gradient_text())
-                post_decorations_changed = true;
+                changed = true;
         }
+    };
+    if (ui_dirty && !pure_text_localized) {
+        sync_deferred_paint(post_decorations_changed);
     } else if (!targeted_metric) {
         if (runtime.deferred_paint_svg) {
             runtime.deferred_paint_svg = false;
@@ -1134,24 +1138,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
             runtime.deferred_paint_control_scheme.clear();
             runtime.deferred_paint_backgrounds.clear();
         }
-        if (defer_svg) {
-            runtime.check_percentage_svg_viewports();
-            runtime.deferred_paint_svg = true;
-        } else {
-            runtime.deferred_paint_svg = false;
-            if (runtime.sync_svg_computed_styles())
-                post_cq_changed = true;
-        }
-        if (targeted_metric) {
-            if (runtime.sheet_has_text_gradient || runtime.inline_has_text_gradient ||
-                !runtime.gradient_text.empty() || !runtime.gradient_text_hosts.empty()) {
-                runtime.deferred_paint_gradient_refresh = true;
-            }
-        } else {
-            runtime.deferred_paint_gradient_refresh = false;
-            if (runtime.refresh_gradient_text())
-                post_cq_changed = true;
-        }
+        sync_deferred_paint(post_cq_changed);
         if (targeted_metric) {
             if (runtime.sheet_has_absolute_inline || runtime.inline_has_absolute_inline ||
                 runtime.background_styles.has_applied_display()) {

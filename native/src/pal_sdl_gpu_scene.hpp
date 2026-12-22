@@ -681,13 +681,10 @@ using SdlVariantPipelineKey = std::tuple<std::size_t, SDL_GPUSampleCount, SDL_GP
 struct SdlVariantPipelineKeyHash {
     std::size_t operator()(const SdlVariantPipelineKey& key) const noexcept {
         std::size_t h = std::hash<std::size_t>{}(std::get<0>(key));
-        const auto mix = [&h](std::size_t v) noexcept {
-            h ^= v + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (h << 6u) + (h >> 2u);
-        };
-        mix(static_cast<std::size_t>(std::get<1>(key)));
-        mix(static_cast<std::size_t>(std::get<2>(key)));
-        mix(static_cast<std::size_t>(std::get<3>(key)));
-        mix(static_cast<std::size_t>(std::get<4>(key)));
+        hash_combine(h, static_cast<std::size_t>(std::get<1>(key)));
+        hash_combine(h, static_cast<std::size_t>(std::get<2>(key)));
+        hash_combine(h, static_cast<std::size_t>(std::get<3>(key)));
+        hash_combine(h, static_cast<std::size_t>(std::get<4>(key)));
         return h;
     }
 };
@@ -962,12 +959,20 @@ struct ShaderTaskPipeline {
                               input.vertex_attributes + input.num_vertex_attributes);
     }
 
-    [[nodiscard]] SDL_GPUGraphicsPipeline*
-    find_cached(const ShaderTaskTarget& target, bool cutout, bool clockwise,
-                SDL_GPUGraphicsPipeline* ordinary, SDL_GPUGraphicsPipeline* alpha_to_coverage,
-                bool no_discard = false, std::mutex* cache_mutex = nullptr) const {
-        if (!vertex)
-            return nullptr;
+    /** The key `target`'s pipeline is cached under, and that pipeline when one exists. */
+    struct Lookup {
+        CacheKey key;
+        SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    };
+
+    /**
+     * The pipeline for `target` without creating one: the frame target's (`ordinary` or
+     * `alpha_to_coverage`, at `clockwise`) when `target` matches it, else the cached one.
+     */
+    [[nodiscard]] Lookup lookup(const ShaderTaskTarget& target, bool cutout, bool clockwise,
+                                SDL_GPUGraphicsPipeline* ordinary,
+                                SDL_GPUGraphicsPipeline* alpha_to_coverage, std::mutex* cache_mutex,
+                                bool no_discard) const {
         const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
         const bool effective_no_discard =
             no_discard && static_cast<bool>(fragment_no_discard) &&
@@ -979,55 +984,50 @@ struct ShaderTaskPipeline {
                                     : SDL_GPU_TEXTUREFORMAT_INVALID;
         const auto depth_compare = target.depth_compare ? gpu_depth_compare(*target.depth_compare)
                                                         : base.depth_stencil_state.compare_op;
+        Lookup result{CacheKey{target.color, target.depth, target.samples, coverage, depth_compare,
+                               clockwise, effective_no_discard},
+                      nullptr};
         if (target.color == color.format && target.depth == base_depth &&
             target.samples == base.multisample_state.sample_count &&
             depth_compare == base.depth_stencil_state.compare_op) {
-            if (SDL_GPUGraphicsPipeline* fast = coverage ? alpha_to_coverage : ordinary)
-                return fast;
+            result.pipeline = coverage ? alpha_to_coverage : ordinary;
+            if (result.pipeline)
+                return result;
         }
-        const CacheKey key{target.color, target.depth, target.samples,      coverage,
-                           depth_compare, clockwise,   effective_no_discard};
         std::unique_lock<std::mutex> lock;
         if (cache_mutex)
             lock = std::unique_lock<std::mutex>(*cache_mutex);
-        if (const auto found = pipelines.find(key); found != pipelines.end())
-            return found->second.get();
-        return nullptr;
+        if (const auto found = pipelines.find(result.key); found != pipelines.end())
+            result.pipeline = found->second.get();
+        return result;
     }
 
-    /** `ordinary` and `alpha_to_coverage`: the frame-target pipelines at `clockwise`. */
+    [[nodiscard]] SDL_GPUGraphicsPipeline*
+    find_cached(const ShaderTaskTarget& target, bool cutout, bool clockwise,
+                SDL_GPUGraphicsPipeline* ordinary, SDL_GPUGraphicsPipeline* alpha_to_coverage,
+                std::mutex* cache_mutex = nullptr, bool no_discard = false) const {
+        if (!vertex)
+            return nullptr;
+        return lookup(target, cutout, clockwise, ordinary, alpha_to_coverage, cache_mutex,
+                      no_discard)
+            .pipeline;
+    }
+
+    /** `lookup`'s pipeline, created and cached when there is none. */
     SDL_GPUGraphicsPipeline* get(SDL_GPUDevice* device, const ShaderTaskTarget& target, bool cutout,
                                  bool clockwise, SDL_GPUGraphicsPipeline* ordinary,
                                  SDL_GPUGraphicsPipeline* alpha_to_coverage,
                                  std::mutex* cache_mutex = nullptr, bool no_discard = false) {
         if (!vertex)
             return nullptr;
+        const Lookup found =
+            lookup(target, cutout, clockwise, ordinary, alpha_to_coverage, cache_mutex, no_discard);
+        if (found.pipeline)
+            return found.pipeline;
         const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
-        const bool effective_no_discard =
-            no_discard && static_cast<bool>(fragment_no_discard) &&
-            (has_color || depth_only_fragment);
-        const bool coverage =
-            alpha_to_coverage_enabled(cutout, gpu_sample_count_value(target.samples));
-        const auto base_depth = base.target_info.has_depth_stencil_target
-                                    ? base.target_info.depth_stencil_format
-                                    : SDL_GPU_TEXTUREFORMAT_INVALID;
-        const auto depth_compare = target.depth_compare ? gpu_depth_compare(*target.depth_compare)
-                                                        : base.depth_stencil_state.compare_op;
-        if (target.color == color.format && target.depth == base_depth &&
-            target.samples == base.multisample_state.sample_count &&
-            depth_compare == base.depth_stencil_state.compare_op) {
-            if (SDL_GPUGraphicsPipeline* fast = coverage ? alpha_to_coverage : ordinary)
-                return fast;
-        }
-        const CacheKey key{target.color, target.depth, target.samples,      coverage,
-                           depth_compare, clockwise,   effective_no_discard};
-        {
-            std::unique_lock<std::mutex> lock;
-            if (cache_mutex)
-                lock = std::unique_lock<std::mutex>(*cache_mutex);
-            if (const auto found = pipelines.find(key); found != pipelines.end())
-                return found->second.get();
-        }
+        const bool coverage = std::get<3>(found.key);
+        const SDL_GPUCompareOp depth_compare = std::get<4>(found.key);
+        const bool effective_no_discard = std::get<6>(found.key);
         auto info = base;
         auto attachment = color;
         attachment.format = target.color;
@@ -1055,7 +1055,7 @@ struct ShaderTaskPipeline {
         std::unique_lock<std::mutex> lock;
         if (cache_mutex)
             lock = std::unique_lock<std::mutex>(*cache_mutex);
-        return pipelines.emplace(key, std::move(pipeline)).first->second.get();
+        return pipelines.emplace(found.key, std::move(pipeline)).first->second.get();
     }
 };
 

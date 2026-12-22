@@ -87,9 +87,7 @@ inline std::uint64_t texture_image_hash(const TextureData& data, bool srgb,
                       (static_cast<std::uint64_t>(fallback[1]) << 8) |
                       (static_cast<std::uint64_t>(fallback[2]) << 16) |
                       (static_cast<std::uint64_t>(fallback[3]) << 24);
-    const auto mix = [&h](std::uint64_t v) noexcept {
-        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-    };
+    const auto mix = [&h](std::uint64_t v) noexcept { hash_combine(h, v); };
     mix(srgb ? 1u : 0u);
     if (data.pixels) {
         mix(1u);

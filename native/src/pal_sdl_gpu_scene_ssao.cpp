@@ -53,6 +53,12 @@ struct SdlSsaoTask : SsaoTaskResources<OwnedSdlTexture, OwnedSdlBuffer> {
     std::uint32_t prewarmed_height = 0;
 };
 
+/** One level of an owned SSAO texture. */
+struct SdlSsaoLevel {
+    std::uint32_t texture = 0;
+    std::uint32_t mip = 0;
+};
+
 /** The bindings one pass encodes, reused across passes and frames. */
 struct SdlSsaoScratch {
     std::vector<SDL_GPUTextureSamplerBinding> sampled;
@@ -64,6 +70,10 @@ struct SdlSsaoScratch {
     std::vector<SDL_GPUColorTargetInfo> targets;
     StageTextureBindingScratch textures;
     std::vector<SDL_GPUBuffer*> storage;
+    /** The level copies a pass reads, made before it begins. */
+    std::vector<SdlSsaoLevel> pending_copies;
+    /** The levels a pass writes, whose copies it leaves stale. */
+    std::vector<SdlSsaoLevel> pending_writes;
 };
 
 } // namespace
@@ -265,7 +275,10 @@ public:
     SdlSsaoEncoder(GpuSsaoState& ssao, SdlSsaoTask& task, const SsaoFrame& frame,
                    SDL_GPUCommandBuffer* command, const SsaoSources<SDL_GPUTexture*>& sources)
         : ssao_(ssao), task_(task), frame_(frame), command_(command), sources_(sources),
-          scratch_(ssao.scratch) {}
+          scratch_(ssao.scratch) {
+        scratch_.pending_copies.clear();
+        scratch_.pending_writes.clear();
+    }
 
     void pass(const upstream::SsaoPassInfo& pass, std::uint32_t level) {
         switch (pass.stage) {
@@ -292,19 +305,13 @@ private:
     SDL_GPUCommandBuffer* command_;
     const SsaoSources<SDL_GPUTexture*>& sources_;
     SdlSsaoScratch& scratch_;
-    struct PendingLevelCopy {
-        std::uint32_t texture = 0;
-        std::uint32_t mip = 0;
-    };
-    std::vector<PendingLevelCopy> pending_copies_;
-    std::vector<PendingLevelCopy> pending_writes_;
 
     void flush_pending_copies() {
-        if (!pending_copies_.empty()) {
+        if (!scratch_.pending_copies.empty()) {
             SdlCopyPass pass{SDL_BeginGPUCopyPass(command_)};
             if (!pass)
                 gpu_error("SDL_BeginGPUCopyPass SSAO level");
-            for (const PendingLevelCopy& pending : pending_copies_) {
+            for (const SdlSsaoLevel& pending : scratch_.pending_copies) {
                 const SsaoTextureExtent& chain = task_.extents[pending.texture];
                 const SsaoTextureExtent extent = ssao_level_extent(chain, pending.mip);
                 SDL_GPUTextureLocation from{};
@@ -316,13 +323,13 @@ private:
                                             false);
             }
             pass.end();
-            pending_copies_.clear();
+            scratch_.pending_copies.clear();
         }
-        for (const PendingLevelCopy& written : pending_writes_) {
+        for (const SdlSsaoLevel& written : scratch_.pending_writes) {
             if (written.mip < 64u)
                 task_.level_copy_dirty[written.texture] |= (std::uint64_t{1} << written.mip);
         }
-        pending_writes_.clear();
+        scratch_.pending_writes.clear();
     }
 
     SsaoResolvedView view(std::uint32_t index, std::uint32_t level) const {
@@ -360,7 +367,7 @@ private:
         if (dirty) {
             if (view.base_mip < 64u)
                 task_.level_copy_dirty[view.texture] &= ~(std::uint64_t{1} << view.base_mip);
-            pending_copies_.push_back({view.texture, view.base_mip});
+            scratch_.pending_copies.push_back({view.texture, view.base_mip});
         }
         return copy.get();
     }
@@ -370,7 +377,7 @@ private:
         if (view.source != upstream::SsaoTextureSource::owned || view.mip_count != 1u)
             throw std::runtime_error(
                 "An SSAO pass writes other than one level of its own texture.");
-        pending_writes_.push_back({view.texture, view.base_mip});
+        scratch_.pending_writes.push_back({view.texture, view.base_mip});
         return {task_.textures.at(view.texture).get(), view.base_mip};
     }
 

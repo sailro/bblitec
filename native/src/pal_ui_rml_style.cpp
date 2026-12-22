@@ -1560,6 +1560,30 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 raw.SetAttribute(attr_name, val);
         }
     };
+    // Give every live element that sets the spec's custom properties its variant, appending
+    // to `out_css` the variants the spec does not have yet.
+    const auto assign_kf_variants = [&](ParameterizedKeyframeSpec& spec, std::string& out_css) {
+        const std::string attr_name = "data-bbl-kf-" + spec.name;
+        std::unordered_map<std::string, std::string> elem_values;
+        for (std::size_t elem_index = 0; elem_index < engine.ui_elements.size(); ++elem_index) {
+            const UiElementRecord& elem = engine.ui_elements[elem_index];
+            if (elem.retired)
+                continue;
+            read_keyframe_element_vars(elem, spec.vars, elem_values);
+            if (elem_values.empty())
+                continue;
+            std::string key = keyframe_variant_key(spec.vars, elem_values);
+            std::size_t variant_id = 0;
+            if (const auto found = spec.variants.find(key); found != spec.variants.end()) {
+                variant_id = found->second;
+            } else {
+                variant_id = spec.variants.size();
+                spec.variants.emplace(std::move(key), variant_id);
+                append_kf_variant(out_css, spec, variant_id, elem_values);
+            }
+            sync_live_kf_attrs(elem_index, attr_name, variant_id);
+        }
+    };
 
     // Fast path: only a new parameterized @keyframes custom-property tuple appeared while the
     // author/UA sheets and viewport metrics are unchanged. Retain existing variants (capped at
@@ -1574,28 +1598,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         document->GetStyleSheetContainer() && existing_kf_variants < 512) {
         parameterized_keyframes_dirty = false;
         std::string delta_css;
-        std::unordered_map<std::string, std::string> elem_values;
-        for (ParameterizedKeyframeSpec& spec : parameterized_keyframes) {
-            const std::string attr_name = "data-bbl-kf-" + spec.name;
-            for (std::size_t elem_index = 0; elem_index < engine.ui_elements.size(); ++elem_index) {
-                const UiElementRecord& elem = engine.ui_elements[elem_index];
-                if (elem.retired)
-                    continue;
-                read_keyframe_element_vars(elem, spec.vars, elem_values);
-                if (elem_values.empty())
-                    continue;
-                std::string key = keyframe_variant_key(spec.vars, elem_values);
-                std::size_t variant_id = 0;
-                if (const auto found = spec.variants.find(key); found != spec.variants.end()) {
-                    variant_id = found->second;
-                } else {
-                    variant_id = spec.variants.size();
-                    spec.variants.emplace(std::move(key), variant_id);
-                    append_kf_variant(delta_css, spec, variant_id, elem_values);
-                }
-                sync_live_kf_attrs(elem_index, attr_name, variant_id);
-            }
-        }
+        for (ParameterizedKeyframeSpec& spec : parameterized_keyframes)
+            assign_kf_variants(spec, delta_css);
         if (delta_css.empty())
             return;
         // The document alone holds a container of the sheets before this one, and the new
@@ -2024,8 +2028,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         // hashes; two rules pair as kept by the full comparison alone.
         const auto rule_hash = [](const std::string& selector, const CachedPrivateStyleRule& rule) {
             std::size_t hash = std::hash<std::string_view>{}(selector);
-            hash ^= std::hash<std::string_view>{}(rule.private_declarations) +
-                    0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+            hash_combine(hash, std::hash<std::string_view>{}(rule.private_declarations));
             return hash;
         };
         std::vector<std::size_t> next_hashes(next_private_count);
@@ -2549,26 +2552,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             spec.body = body;
             spec.matching_anim = matching_anim;
             spec.vars = std::move(vars);
-            const std::string attr_name = "data-bbl-kf-" + spec.name;
-            std::unordered_map<std::string, std::string> elem_values;
-            for (std::size_t elem_index = 0; elem_index < engine.ui_elements.size(); ++elem_index) {
-                const UiElementRecord& elem = engine.ui_elements[elem_index];
-                if (elem.retired)
-                    continue;
-                read_keyframe_element_vars(elem, spec.vars, elem_values);
-                if (elem_values.empty())
-                    continue;
-                std::string key = keyframe_variant_key(spec.vars, elem_values);
-                std::size_t variant_id = 0;
-                if (const auto found = spec.variants.find(key); found != spec.variants.end()) {
-                    variant_id = found->second;
-                } else {
-                    variant_id = spec.variants.size();
-                    spec.variants.emplace(std::move(key), variant_id);
-                    append_kf_variant(param_kf_raw, spec, variant_id, elem_values);
-                }
-                sync_live_kf_attrs(elem_index, attr_name, variant_id);
-            }
+            assign_kf_variants(spec, param_kf_raw);
             next_param_kf.push_back(std::move(spec));
         }
     }

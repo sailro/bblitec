@@ -1097,13 +1097,10 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
     return row;
 }
 
-PinnedSceneVariantContext build_pinned_scene_variant_context(const Scene& scene,
-                                                             const Engine& engine) {
-    PinnedSceneVariantContext ctx;
-    ctx.scene_has_shadows = upstream::pinned_scene_has_shadows(engine, scene);
-    ctx.tone_mapping = scene.environment.tone_mapping_enabled;
-    ctx.has_environment = scene.environment.has_irradiance;
 #if BBLITE_SHADOW_RECEIVERS
+/** The filter of each of the scene's first ten shadow generators, three bits a slot. */
+static std::uint32_t pinned_scene_shadow_filter(const Scene& scene, const Engine& engine) {
+    std::uint32_t filter = 0u;
     for_each_shadow_generator(scene, engine,
                               [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
                                   if (slot >= 10)
@@ -1122,8 +1119,20 @@ PinnedSceneVariantContext build_pinned_scene_variant_context(const Scene& scene,
                                       code = 3u;
                                       break;
                                   }
-                                  ctx.shadow_filter |= (code << (slot * 3u));
+                                  filter |= (code << (slot * 3u));
                               });
+    return filter;
+}
+#endif
+
+PinnedSceneVariantContext build_pinned_scene_variant_context(const Scene& scene,
+                                                             const Engine& engine) {
+    PinnedSceneVariantContext ctx;
+    ctx.scene_has_shadows = upstream::pinned_scene_has_shadows(engine, scene);
+    ctx.tone_mapping = scene.environment.tone_mapping_enabled;
+    ctx.has_environment = scene.environment.has_irradiance;
+#if BBLITE_SHADOW_RECEIVERS
+    ctx.shadow_filter = pinned_scene_shadow_filter(scene, engine);
 #endif
 #if BBLITE_RECT_AREA_LIGHTS
     ctx.area_lighting = upstream::scene_rect_area_lighting(scene);
@@ -1237,31 +1246,8 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
         cached_ctx ? cached_ctx->has_environment : scene.environment.has_irradiance;
 #if BBLITE_SHADOW_RECEIVERS
     if ((key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0) {
-        if (cached_ctx) {
-            key.shadow_filter = cached_ctx->shadow_filter;
-        } else {
-            for_each_shadow_generator(
-                scene, engine,
-                [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
-                    if (slot >= 10)
-                        return;
-                    const auto& gen = handle_at(engine.shadow_generators, handle);
-                    std::uint32_t code = 0u;
-                    switch (gen.filter) {
-                    case ShadowFilter::esm_directional:
-                        code = 1u;
-                        break;
-                    case ShadowFilter::pcf_directional:
-                    case ShadowFilter::pcf_spot:
-                        code = gen.receiver_plane_bias ? 4u : 2u;
-                        break;
-                    case ShadowFilter::csm_directional:
-                        code = 3u;
-                        break;
-                    }
-                    key.shadow_filter |= (code << (slot * 3u));
-                });
-        }
+        key.shadow_filter =
+            cached_ctx ? cached_ctx->shadow_filter : pinned_scene_shadow_filter(scene, engine);
     }
 #endif
 #if BBLITE_RECT_AREA_LIGHTS

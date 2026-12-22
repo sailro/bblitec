@@ -374,10 +374,6 @@ inline UiMaskDecoratorParts ui_mask_decorator_parts(std::string_view value, Rml:
     return {std::move(decorator), std::move(source)};
 }
 
-inline Rml::String ui_mask_decorator(std::string_view value, Rml::Colourb tint) {
-    return ui_mask_decorator_parts(value, tint).decorator;
-}
-
 struct UiBackgroundElementState {
     Rml::ObserverPtr<Rml::Element> element;
     UiScopedStyleProperty image, opacity, pointer_events, display;

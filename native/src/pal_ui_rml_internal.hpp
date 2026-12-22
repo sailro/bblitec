@@ -1249,7 +1249,7 @@ struct UiSvgRasterCacheKeyHash {
     std::size_t operator()(const UiSvgRasterCacheKey& k) const noexcept {
         std::size_t h = std::hash<std::string>{}(k.source);
         const auto mix = [&](std::uint64_t v) noexcept {
-            h ^= std::hash<std::uint64_t>{}(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            hash_combine(h, std::hash<std::uint64_t>{}(v));
         };
         mix((static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.width)) << 32) |
             static_cast<std::uint32_t>(k.height));
@@ -1615,7 +1615,7 @@ private:
         std::size_t operator()(const ClipMaskCacheKey& k) const noexcept {
             std::size_t h = static_cast<std::size_t>(k.operation) * 0x9e3779b97f4a7c15ULL;
             const auto mix = [&h](std::uint64_t v) {
-                h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                hash_combine(h, static_cast<std::size_t>(v));
             };
             mix(k.geometry_serial);
             mix(k.input_mask_id);
@@ -2210,8 +2210,25 @@ struct UiRmlRuntime {
         projected = {};
     }
 
+    /** Raise the inline-content flags for the markers `inner_rml` carries. */
+    void note_inner_rml_markers(std::string_view inner_rml);
+    /** Raise the inline-content flags for the style properties `record` sets. */
+    void note_style_property_markers(const UiElementRecord& record);
+    /**
+     * Forget the projection of a detached element and of its projected children. A structural
+     * update also prunes the markup children, records a change of SVG structure and invalidates
+     * gradient text whether or not the document has any.
+     */
+    void prune_projected_subtree(std::uint32_t index, bool structural);
+
     void run_pass2_private_style_recheck();
-    bool sync_private_style(UiElementHandle handle, bool properties_changed = false);
+    /**
+     * Returns whether anything was applied. `inherited_decoration_changed`, when given, is set
+     * if the resolved style text changed and its old or new text declares an inherited
+     * decoration property; it is left as it is otherwise.
+     */
+    bool sync_private_style(UiElementHandle handle, bool properties_changed = false,
+                            bool* inherited_decoration_changed = nullptr);
     bool update_element(UiElementHandle handle, bool force_style_recheck = true,
                         bool sync_children = true);
 
@@ -3158,6 +3175,8 @@ struct UiRmlRuntime {
     std::uint64_t pending_dirty_revision = ~std::uint64_t{0};
     bool pending_dirty_indices_valid = false;
     std::vector<std::uint8_t> dirty_mark_scratch;
+    /** Marks of the elements an inline update collected as dirty; all zero between updates. */
+    std::vector<std::uint8_t> inline_dirty_marks_scratch;
     std::vector<std::uint8_t> pass2_recheck_marks;
     std::vector<std::uint8_t> pass2_has_marks;
     std::vector<UiElementHandle> pass2_roots_scratch;
@@ -3232,6 +3251,7 @@ struct UiRmlRuntime {
     bool force_all_client_rects = false;
     bool last_metrics_full = false;
     std::vector<std::uint32_t> tracked_metric_indices;
+    std::vector<std::uint8_t> in_tracked_metric;
     std::vector<std::uint8_t> metric_visit_scratch;
     Rml::UnorderedSet<Rml::Element*> resolved_transform_scratch;
     bool last_metrics_changed = true;

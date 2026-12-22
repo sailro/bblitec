@@ -1122,8 +1122,8 @@ SDL_GPUGraphicsPipeline* thin_cull_stage_pipeline(GpuState& state,
     if (!slot || !slot->ready.load(std::memory_order_acquire))
         return false;
     return slot->program->task.find_cached(target, pipeline_kind_wants_a2c(kind),
-                                           kind.clockwise_front_face, nullptr, nullptr, no_discard,
-                                           state.pipeline_cache_mutex.get()) != nullptr;
+                                           kind.clockwise_front_face, nullptr, nullptr,
+                                           state.pipeline_cache_mutex.get(), no_discard) != nullptr;
 }
 
 /**
@@ -1181,8 +1181,14 @@ bool resolve_thin_cull_stage(GpuState& state, const Scene& scene, const Engine& 
 }
 #endif
 
-SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::uint32_t variant,
-                                                        bool clockwise, bool a2c, bool no_discard) {
+namespace {
+
+/**
+ * `variant`'s task pipeline, its stages compiled, when shader materials draw it wound
+ * `clockwise`; null otherwise.
+ */
+const ShaderTaskPipeline* wound_shader_variant(GpuState& state, std::uint32_t variant,
+                                               bool clockwise) {
     if (!state.shader_materials_enabled || variant >= state.shader_variant_count)
         return nullptr;
     using upstream::render_pipeline_clockwise;
@@ -1190,7 +1196,48 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::ui
         clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
         return nullptr;
     ensure_shader_variant(state, variant);
-    const ShaderTaskPipeline& tp = state.shader_task_pipelines.at(variant);
+    return &state.shader_task_pipelines.at(variant);
+}
+
+/** `tp`'s base pipeline with its vertex stage and vertex input bound, wound `clockwise`. */
+SDL_GPUGraphicsPipelineCreateInfo wound_shader_variant_info(const ShaderTaskPipeline& tp,
+                                                            bool clockwise) {
+    SDL_GPUGraphicsPipelineCreateInfo info = tp.base;
+    info.vertex_shader = tp.vertex.get();
+    info.vertex_input_state.vertex_buffer_descriptions = tp.buffers.data();
+    info.vertex_input_state.num_vertex_buffers = static_cast<Uint32>(tp.buffers.size());
+    info.vertex_input_state.vertex_attributes = tp.attributes.data();
+    info.vertex_input_state.num_vertex_attributes = static_cast<Uint32>(tp.attributes.size());
+    info.rasterizer_state.front_face = gpu_front_face(clockwise);
+    return info;
+}
+
+/** The pipeline `cache` holds at `slot`, read under the pipeline caches' lock. */
+SDL_GPUGraphicsPipeline*
+cached_shader_variant_pipeline(GpuState& state, const std::vector<SDL_GPUGraphicsPipeline*>& cache,
+                               std::size_t slot) {
+    std::lock_guard lock(*state.pipeline_cache_mutex);
+    return cache.at(slot);
+}
+
+/** `slot`'s pipeline: `built`, unless another thread filled the slot meanwhile. */
+SDL_GPUGraphicsPipeline* keep_shader_variant_pipeline(GpuState& state,
+                                                      std::vector<SDL_GPUGraphicsPipeline*>& cache,
+                                                      std::size_t slot, OwnedSdlPipeline built) {
+    std::lock_guard lock(*state.pipeline_cache_mutex);
+    if (!cache.at(slot))
+        cache.at(slot) = built.release();
+    return cache.at(slot);
+}
+
+} // namespace
+
+SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::uint32_t variant,
+                                                        bool clockwise, bool a2c, bool no_discard) {
+    const ShaderTaskPipeline* const task = wound_shader_variant(state, variant, clockwise);
+    if (!task)
+        return nullptr;
+    const ShaderTaskPipeline& tp = *task;
     if (!tp.vertex || !tp.fragment || tp.depth_only_fragment)
         return nullptr;
     const bool effective_no_discard = no_discard && static_cast<bool>(tp.fragment_no_discard);
@@ -1199,22 +1246,13 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::ui
         effective_no_discard
             ? (a2c ? state.shader_no_discard_a2c_pipelines : state.shader_no_discard_pipelines)
             : (a2c ? state.shader_a2c_pipelines : state.shader_pipelines);
-    {
-        std::lock_guard lock(*state.pipeline_cache_mutex);
-        if (SDL_GPUGraphicsPipeline* existing = cache.at(slot))
-            return existing;
-    }
+    if (SDL_GPUGraphicsPipeline* existing = cached_shader_variant_pipeline(state, cache, slot))
+        return existing;
     SDL_GPUColorTargetDescription target_desc = tp.color;
-    SDL_GPUGraphicsPipelineCreateInfo wound_info = tp.base;
-    wound_info.vertex_shader = tp.vertex.get();
+    SDL_GPUGraphicsPipelineCreateInfo wound_info = wound_shader_variant_info(tp, clockwise);
     wound_info.fragment_shader =
         effective_no_discard ? tp.fragment_no_discard.get() : tp.fragment.get();
-    wound_info.vertex_input_state.vertex_buffer_descriptions = tp.buffers.data();
-    wound_info.vertex_input_state.num_vertex_buffers = static_cast<Uint32>(tp.buffers.size());
-    wound_info.vertex_input_state.vertex_attributes = tp.attributes.data();
-    wound_info.vertex_input_state.num_vertex_attributes = static_cast<Uint32>(tp.attributes.size());
     wound_info.target_info.color_target_descriptions = &target_desc;
-    wound_info.rasterizer_state.front_face = gpu_front_face(clockwise);
     if (a2c) {
         wound_info.multisample_state.enable_alpha_to_coverage =
             alpha_to_coverage_enabled(true, gpu_sample_count_value(state.sample_count));
@@ -1236,25 +1274,16 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::ui
              " depth_only=" + std::to_string(info.depth_only_fragment ? 1 : 0))
                 .c_str());
     }
-    std::lock_guard lock(*state.pipeline_cache_mutex);
-    if (!cache.at(slot))
-        cache.at(slot) = built.release();
-    return cache.at(slot);
+    return keep_shader_variant_pipeline(state, cache, slot, std::move(built));
 }
 
 SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
                                                                std::uint32_t variant,
                                                                bool clockwise, bool no_discard) {
-    if (!state.shader_materials_enabled || variant >= state.shader_variant_count)
+    const ShaderTaskPipeline* const task = wound_shader_variant(state, variant, clockwise);
+    if (!task || !task->vertex)
         return nullptr;
-    using upstream::render_pipeline_clockwise;
-    if (clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, false) &&
-        clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
-        return nullptr;
-    ensure_shader_variant(state, variant);
-    const ShaderTaskPipeline& tp = state.shader_task_pipelines.at(variant);
-    if (!tp.vertex)
-        return nullptr;
+    const ShaderTaskPipeline& tp = *task;
     if (!tp.depth_only_fragment && !state.depth_only_fragment_shader)
         gpu_error("Shader shadow caster requires the depth-only fragment");
     const bool effective_no_discard =
@@ -1262,23 +1291,13 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
     const std::size_t slot = shader_pipeline_slot(variant, clockwise);
     auto& cache = effective_no_discard ? state.shader_no_discard_shadow_pipelines
                                        : state.shader_shadow_pipelines;
-    {
-        std::lock_guard lock(*state.pipeline_cache_mutex);
-        if (SDL_GPUGraphicsPipeline* existing = cache.at(slot))
-            return existing;
-    }
-    SDL_GPUGraphicsPipelineCreateInfo shadow_info = tp.base;
-    shadow_info.vertex_shader = tp.vertex.get();
+    if (SDL_GPUGraphicsPipeline* existing = cached_shader_variant_pipeline(state, cache, slot))
+        return existing;
+    SDL_GPUGraphicsPipelineCreateInfo shadow_info = wound_shader_variant_info(tp, clockwise);
     shadow_info.fragment_shader =
         tp.depth_only_fragment
             ? (effective_no_discard ? tp.fragment_no_discard.get() : tp.fragment.get())
             : state.depth_only_fragment_shader.get();
-    shadow_info.vertex_input_state.vertex_buffer_descriptions = tp.buffers.data();
-    shadow_info.vertex_input_state.num_vertex_buffers = static_cast<Uint32>(tp.buffers.size());
-    shadow_info.vertex_input_state.vertex_attributes = tp.attributes.data();
-    shadow_info.vertex_input_state.num_vertex_attributes =
-        static_cast<Uint32>(tp.attributes.size());
-    shadow_info.rasterizer_state.front_face = gpu_front_face(clockwise);
     shadow_info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
     shadow_info.depth_stencil_state.compare_op = gpu_depth_compare(pass_depth_compare(true));
     shadow_info.target_info.color_target_descriptions = nullptr;
@@ -1289,10 +1308,7 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
                            {state.device}};
     if (!built)
         gpu_error("SDL_CreateGPUGraphicsPipeline shader shadow caster");
-    std::lock_guard lock(*state.pipeline_cache_mutex);
-    if (!cache.at(slot))
-        cache.at(slot) = built.release();
-    return cache.at(slot);
+    return keep_shader_variant_pipeline(state, cache, slot, std::move(built));
 }
 #endif
 
@@ -1662,6 +1678,24 @@ void draw_sorted_opaque_list(GpuState& state, const Scene& draw_context, const E
     if (has_run)
         flush_run();
 }
+
+#if BBLITE_STANDARD_VARIANTS > 0
+/**
+ * The composed Standard variant `draw` renders with, `key.features` the features it selects:
+ * the pair its sorted entry resolved, else the one the scene resolves for it now. `npos` when
+ * none composes.
+ */
+std::size_t resolve_standard_variant(const Scene& scene, const Engine& engine,
+                                     const upstream::RenderDrawCommand& draw,
+                                     const GpuState::SortedDrawEntry* resolved,
+                                     std::size_t geometry_task, StandardVariantKey& key) {
+    if (resolved && resolved->resolved_variant != invalid_handle) {
+        key.features = resolved->resolved_features;
+        return static_cast<std::size_t>(resolved->resolved_variant);
+    }
+    return standard_variant_for_draw(scene, engine, draw, geometry_task, &key);
+}
+#endif
 } // namespace
 
 class SdlSceneRun {
@@ -2395,10 +2429,7 @@ class SdlSceneRun {
         struct KeyHash {
             std::size_t operator()(const Key& k) const noexcept {
                 std::size_t h = static_cast<std::size_t>(k.family) * 0x9e3779b97f4a7c15ULL;
-                const auto mix = [&h](std::size_t v) noexcept {
-                    h ^= v + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (h << 6u) +
-                         (h >> 2u);
-                };
+                const auto mix = [&h](std::size_t v) noexcept { hash_combine(h, v); };
                 mix(k.variant);
                 mix(k.kind_arm);
                 mix(static_cast<std::size_t>(k.clockwise) |
@@ -2441,7 +2472,7 @@ class SdlSceneRun {
                 effective_no_discard ? state.shader_no_discard_a2c_pipelines.at(slot)
                                      : state.shader_a2c_pipelines.at(slot);
             return tp.find_cached(*target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face,
-                                  ordinary, a2c, effective_no_discard, nullptr) != nullptr;
+                                  ordinary, a2c, nullptr, effective_no_discard) != nullptr;
         }
         if (shadow_pass) {
             const bool effective_no_discard =
@@ -3475,21 +3506,10 @@ public:
                 if (item.material_kind == upstream::RenderMaterialKind::shader)
                     shader_variants.push_back(item.shader_variant);
             }
-            for (const FrameTaskRecord& task : engine.frame_tasks) {
-                if (task.disposed || task.slot_retired || task.kind != FrameTaskKind::render ||
-                    task.render_meshes.empty())
-                    continue;
-                for (const RenderTaskMesh& entry : task.render_meshes) {
-                    MaterialHandle material_handle = entry.material;
-                    if (entry.follows_material) {
-                        if (const auto* mesh = handle_find(engine.meshes, entry.mesh))
-                            material_handle = mesh->material;
-                    }
-                    const auto* material = handle_find(engine.materials, material_handle);
-                    if (material && material->shader_material && !material->node_material)
-                        shader_variants.push_back(material->shader_variant);
-                }
-            }
+            for_each_render_task_material(engine, [&](const MaterialRecord& material) {
+                if (material.shader_material && !material.node_material)
+                    shader_variants.push_back(material.shader_variant);
+            });
             preload_shader_variant_slots(state, shader_variants);
         }
         GpuBufferUploadBatch startup_uploads(state.device);
@@ -4925,20 +4945,12 @@ public:
                                 if (draw_item.material_kind ==
                                     upstream::RenderMaterialKind::standard) {
                                     StandardVariantKey standard_key{};
-                                    std::size_t standard_variant = npos;
-                                    if (resolved && resolved->resolved_variant != invalid_handle) {
-                                        standard_variant =
-                                            static_cast<std::size_t>(resolved->resolved_variant);
-                                        standard_key.features = resolved->resolved_features;
-                                    } else {
-                                        standard_variant = standard_variant_for_draw(
-                                            draw_context, engine, draw,
-                                            geometry_task
-                                                ? static_cast<std::size_t>(
-                                                      geometry_task->geometry.shader_index)
-                                                : npos,
-                                            &standard_key);
-                                    }
+                                    const std::size_t standard_variant = resolve_standard_variant(
+                                        draw_context, engine, draw, resolved,
+                                        geometry_task ? static_cast<std::size_t>(
+                                                            geometry_task->geometry.shader_index)
+                                                      : npos,
+                                        standard_key);
                                     if (standard_variant == npos) {
                                         gpu_error(
                                             ("Standard draw for mesh " +
@@ -7382,15 +7394,8 @@ public:
                                       "it.");
                         }
                         StandardVariantKey standard_key{};
-                        std::size_t standard_variant = npos;
-                        if (resolved && resolved->resolved_variant != invalid_handle) {
-                            standard_variant =
-                                static_cast<std::size_t>(resolved->resolved_variant);
-                            standard_key.features = resolved->resolved_features;
-                        } else {
-                            standard_variant = standard_variant_for_draw(
-                                *pass_scene, engine, draw, npos, &standard_key);
-                        }
+                        const std::size_t standard_variant = resolve_standard_variant(
+                            *pass_scene, engine, draw, resolved, npos, standard_key);
                         if (standard_variant == npos) {
                             gpu_error(("Standard draw for mesh " + std::to_string(item.mesh.value) +
                                        ", material " + std::to_string(item.material.value) +

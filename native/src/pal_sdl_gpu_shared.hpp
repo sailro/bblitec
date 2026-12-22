@@ -343,7 +343,7 @@ struct StageTextureBindingScratch {
     std::vector<SDL_GPUTexture*> storage;
 };
 
-/** Per-frame SDL_GPU encode bind counters for BBLITE_GPU_CPU_PROFILE diagnostics. */
+/** Per-frame SDL_GPU encode bind counters for BBLITE_CPU_PROFILE diagnostics. */
 struct SdlPassEncodeCounters {
     std::uint32_t draws = 0;
     std::uint32_t pipelines = 0;

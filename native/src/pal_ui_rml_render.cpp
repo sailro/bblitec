@@ -16,60 +16,14 @@
 namespace bbl {
 namespace pal {
 
-/**
- * Runs `job(index)` for each index below `count`, on this thread and on the native workers
- * free meanwhile, and returns once every claimed index ran. A helper no worker started is
- * withdrawn, not awaited behind the workers' queue. The first failure leaves the unclaimed
- * indices unrun and is rethrown here.
- */
+/** `run_native_batch`, or the indices in order on this thread in a worker-free build. */
 template <typename Job> static void run_ui_native_batch(std::size_t count, const Job& job) {
 #if BBLITE_WORKERS
-    // This thread takes one share of the indices.
-    const std::size_t helper_count =
-        count < 2 || detail::on_native_worker
-            ? std::size_t{0}
-            : std::min(count - 1, NativeWorkers::instance().capacity());
-    if (helper_count != 0) {
-        struct Batch {
-            Batch(const Job& work, std::size_t total) : job(work), count(total) {}
-            const Job& job;
-            const std::size_t count;
-            std::atomic<std::size_t> next{0};
-            std::mutex mutex;
-            std::exception_ptr failure;
-
-            void drain() noexcept {
-                for (;;) {
-                    const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
-                    if (index >= count)
-                        return;
-                    try {
-                        job(index);
-                    } catch (...) {
-                        next.store(count, std::memory_order_relaxed);
-                        const std::lock_guard lock(mutex);
-                        if (!failure)
-                            failure = std::current_exception();
-                    }
-                }
-            }
-        };
-        Batch batch(job, count);
-        {
-            // Leaving this scope withdraws the helpers no worker started and awaits the others.
-            std::vector<NativeWork<void>> helpers;
-            helpers.reserve(helper_count);
-            for (std::size_t helper = 0; helper < helper_count; ++helper)
-                helpers.push_back(start_native_work([&batch] { batch.drain(); }));
-            batch.drain();
-        }
-        if (batch.failure)
-            std::rethrow_exception(batch.failure);
-        return;
-    }
-#endif
+    run_native_batch(count, job);
+#else
     for (std::size_t index = 0; index < count; ++index)
         job(index);
+#endif
 }
 
 UiRenderRecorder::~UiRenderRecorder() {

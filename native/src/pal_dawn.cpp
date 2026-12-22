@@ -1375,9 +1375,9 @@ public:
                 results.reserve(batch.size());
                 for (const PreparedSceneTextureSource& source : batch) {
                     std::uint32_t mips = 1;
-                    results.emplace_back(upload_material_texture(
-                        state, source.data, source.srgb, source.fallback, mips,
-                        source.decoded ? &*source.decoded : nullptr));
+                    results.emplace_back(upload_material_texture(state, source.data, source.srgb,
+                                                                 source.fallback, mips,
+                                                                 source.decoded.get()));
                 }
                 return results;
             };

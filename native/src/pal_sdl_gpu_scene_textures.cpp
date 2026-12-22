@@ -9,9 +9,6 @@
 #include <bblite/features/workers.hpp>
 #if BBLITE_WORKERS
 #include <bblite/pal_native_workers.hpp>
-#include <atomic>
-#include <exception>
-#include <memory>
 #endif
 
 #include "pal_sdl_gpu_scene.hpp"
@@ -248,12 +245,8 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
                     std::uint8_t* dst;
                     std::size_t size;
                 };
-                struct SharedStagingCopy {
-                    std::vector<CopySlice> slices;
-                    std::atomic<std::size_t> next{0};
-                };
-                auto shared = std::make_shared<SharedStagingCopy>();
-                shared->slices.reserve(pending_copies.size());
+                std::vector<CopySlice> slices;
+                slices.reserve(pending_copies.size());
                 for (const PendingCopy& pending : pending_copies) {
                     const auto* src_base = static_cast<const std::uint8_t*>(
                         pending.owned_decoded ? pending.owned_decoded->rgba.data() : pending.bytes);
@@ -262,47 +255,15 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
                          pos += parallel_slice_bytes) {
                         const std::size_t chunk =
                             std::min(parallel_slice_bytes, pending.byte_size - pos);
-                        shared->slices.push_back(CopySlice{src_base + pos, dst_base + pos, chunk});
+                        slices.push_back(CopySlice{src_base + pos, dst_base + pos, chunk});
                     }
                 }
-                if (shared->slices.size() > 1u) {
-                    const std::size_t worker_count =
-                        std::min(shared->slices.size(), NativeWorkers::instance().capacity());
-                    if (worker_count > 1u) {
-                        const auto drain = [shared] {
-                            for (;;) {
-                                const std::size_t index =
-                                    shared->next.fetch_add(1, std::memory_order_relaxed);
-                                if (index >= shared->slices.size())
-                                    break;
-                                const CopySlice& slice = shared->slices[index];
-                                std::memcpy(slice.dst, slice.src, slice.size);
-                            }
-                        };
-                        const std::size_t helper_count = worker_count - 1u;
-                        std::vector<NativeWork<void>> helpers;
-                        helpers.reserve(helper_count);
-                        std::exception_ptr first_error;
-                        try {
-                            for (std::size_t helper = 0; helper < helper_count; ++helper)
-                                helpers.push_back(start_native_work(drain));
-                            drain();
-                        } catch (...) {
-                            if (!first_error)
-                                first_error = std::current_exception();
-                        }
-                        for (NativeWork<void>& work : helpers) {
-                            try {
-                                work.get();
-                            } catch (...) {
-                                if (!first_error)
-                                    first_error = std::current_exception();
-                            }
-                        }
-                        if (first_error)
-                            std::rethrow_exception(first_error);
-                        copied_parallel = true;
-                    }
+                if (slices.size() > 1u) {
+                    run_native_batch(slices.size(), [&slices](std::size_t index) {
+                        const CopySlice& slice = slices[index];
+                        std::memcpy(slice.dst, slice.src, slice.size);
+                    });
+                    copied_parallel = true;
                 }
             }
 #endif
@@ -765,52 +726,10 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
     std::span<const DecodedRgbdFace> ready_faces =
         predecoded_faces.size() == total_faces ? predecoded_faces
                                                : std::span<const DecodedRgbdFace>{};
-#if BBLITE_WORKERS
-    if (ready_faces.empty() && has_environment && !environment.specular_rgba16f &&
-        !detail::on_native_worker && total_faces > 1u) {
-        const std::size_t worker_count =
-            std::min(total_faces, NativeWorkers::instance().capacity());
-        if (worker_count > 1u) {
-            local_predecoded_faces.resize(total_faces);
-            std::atomic<std::size_t> next_face{0};
-            std::vector<NativeWork<void>> pending;
-            pending.reserve(worker_count);
-            for (std::size_t worker = 0; worker < worker_count; ++worker) {
-                pending.push_back(start_native_work([&, total_faces] {
-                    for (;;) {
-                        const std::size_t idx = next_face.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= total_faces)
-                            break;
-                        const std::uint32_t mip = static_cast<std::uint32_t>(idx / layers);
-                        int face_width = static_cast<int>(std::max(width >> mip, 1u));
-                        int face_height = face_width;
-                        local_predecoded_faces[idx].half_pixels =
-                            decode_rgbd(environment.specular_faces[idx], face_width, face_height);
-                        local_predecoded_faces[idx].width = face_width;
-                        local_predecoded_faces[idx].height = face_height;
-                    }
-                }));
-            }
-            std::exception_ptr first_error;
-            for (NativeWork<void>& work : pending) {
-                try {
-                    work.get();
-                } catch (...) {
-                    if (!first_error)
-                        first_error = std::current_exception();
-                }
-            }
-            if (first_error)
-                std::rethrow_exception(first_error);
-            ready_faces = local_predecoded_faces;
-        }
-    }
-#endif
-
     // Decode any remaining RGBD faces up front so all mip x face slices pack into one transfer buffer.
     if (ready_faces.empty() && has_environment && !environment.specular_rgba16f) {
         local_predecoded_faces.resize(total_faces);
-        for (std::size_t idx = 0; idx < total_faces; ++idx) {
+        const auto decode_face = [&](std::size_t idx) {
             const std::uint32_t mip = static_cast<std::uint32_t>(idx / layers);
             int face_width = static_cast<int>(std::max(width >> mip, 1u));
             int face_height = face_width;
@@ -818,7 +737,13 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
                 decode_rgbd(environment.specular_faces[idx], face_width, face_height);
             local_predecoded_faces[idx].width = face_width;
             local_predecoded_faces[idx].height = face_height;
-        }
+        };
+#if BBLITE_WORKERS
+        run_native_batch(total_faces, decode_face);
+#else
+        for (std::size_t idx = 0; idx < total_faces; ++idx)
+            decode_face(idx);
+#endif
         ready_faces = local_predecoded_faces;
     }
 

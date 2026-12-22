@@ -316,6 +316,35 @@ struct UiOverlayDirtyRects {
     }
 };
 
+namespace detail {
+
+/** A frame's draws and composites by layer (`build_ui_overlay_layer_summary`). */
+struct UiOverlayLayerSummary {
+    struct NestedRef {
+        std::uint32_t composite_index = 0;
+        std::uint32_t draws_before = 0;
+    };
+    struct LayerInfo {
+        PixelViewport rect{};
+        std::vector<std::uint32_t> draws;
+        std::vector<NestedRef> nested_composites;
+        std::uint32_t reset_count = 0;
+        bool has_nested = false;
+    };
+    struct Item {
+        bool is_composite = false;
+        std::uint32_t index = 0;
+    };
+    std::vector<LayerInfo> layers;
+    std::vector<std::uint64_t> full_comp_hashes;
+    std::vector<std::uint32_t> comp_source_draw_count;
+    std::vector<std::uint32_t> comp_source_nested_count;
+    std::vector<Item> layer0_items;
+    bool valid = false;
+};
+
+} // namespace detail
+
 struct SpriteUiOverlaySnapshot {
     struct DrawMeta {
         std::uint64_t hash = 0;
@@ -337,6 +366,8 @@ struct SpriteUiOverlaySnapshot {
     std::vector<detail::UiPixelBox> composite_boxes;
     std::vector<UiRenderOperation> operations;
     std::vector<UiBoundedLayer> bounded_layers;
+    /** The summary of the members above, once a partial plan built it. */
+    std::optional<detail::UiOverlayLayerSummary> layer_summary;
 
     void clear() noexcept {
         valid = false;
@@ -354,15 +385,11 @@ struct SpriteUiOverlaySnapshot {
         composite_boxes.clear();
         operations.clear();
         bounded_layers.clear();
+        layer_summary.reset();
     }
 };
 
 namespace detail {
-
-inline std::uint64_t ui_overlay_hash_mix(std::uint64_t h, std::uint64_t v) noexcept {
-    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-    return h;
-}
 
 inline std::uint64_t ui_overlay_hash_vertex(std::uint64_t h, const UiRenderVertex& v) noexcept {
     static_assert(sizeof(UiRenderVertex) == 20);
@@ -370,24 +397,22 @@ inline std::uint64_t ui_overlay_hash_vertex(std::uint64_t h, const UiRenderVerte
     std::array<std::uint32_t, 5> words{};
     std::memcpy(words.data(), &v, sizeof(UiRenderVertex));
     for (const std::uint32_t w : words)
-        h = ui_overlay_hash_mix(h, w);
+        hash_combine(h, w);
     return h;
 }
 
 inline SpriteUiOverlaySnapshot::DrawMeta
 ui_overlay_draw_meta(const UiRenderFrame& frame, const UiRenderDraw& draw) noexcept {
     SpriteUiOverlaySnapshot::DrawMeta meta{};
-    std::uint64_t h = 0xcbf29ce484222325ull;
+    std::uint64_t h = fnv1a_64_basis;
     // Omit draw.layer so non-zero layer draws match across layer-id shifts when another layer is
     // added or removed.
-    h = ui_overlay_hash_mix(h, draw.texture_id);
-    h = ui_overlay_hash_mix(
-        h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draw.scissor_x)) << 32) |
-               static_cast<std::uint32_t>(draw.scissor_y));
-    h = ui_overlay_hash_mix(
-        h, (static_cast<std::uint64_t>(draw.scissor_width) << 32) | draw.scissor_height);
-    h = ui_overlay_hash_mix(
-        h, (static_cast<std::uint64_t>(draw.index_count) << 1) | (draw.nearest_sampling ? 1u : 0u));
+    hash_combine(h, draw.texture_id);
+    hash_combine(h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draw.scissor_x)) << 32) |
+                        static_cast<std::uint32_t>(draw.scissor_y));
+    hash_combine(h, (static_cast<std::uint64_t>(draw.scissor_width) << 32) | draw.scissor_height);
+    hash_combine(h, (static_cast<std::uint64_t>(draw.index_count) << 1) |
+                        (draw.nearest_sampling ? 1u : 0u));
     if (draw.first_index <= frame.indices.size() &&
         draw.index_count <= frame.indices.size() - draw.first_index) {
         for (std::uint32_t k = 0; k < draw.index_count; ++k) {
@@ -410,6 +435,29 @@ ui_overlay_draw_meta(const UiRenderFrame& frame, const UiRenderDraw& draw) noexc
     return meta;
 }
 
+/**
+ * Whether the `count` vertices `ai` indexes from `a_first` are, byte for byte, those `bi`
+ * indexes from `b_first`. False when either range leaves its buffers.
+ */
+inline bool ui_indexed_vertices_equal(const std::vector<UiRenderVertex>& av,
+                                      const std::vector<std::uint32_t>& ai, std::uint32_t a_first,
+                                      const std::vector<UiRenderVertex>& bv,
+                                      const std::vector<std::uint32_t>& bi, std::uint32_t b_first,
+                                      std::uint32_t count) noexcept {
+    if (a_first > ai.size() || count > ai.size() - a_first || b_first > bi.size() ||
+        count > bi.size() - b_first)
+        return false;
+    for (std::uint32_t k = 0; k < count; ++k) {
+        const std::uint32_t via = ai[a_first + k];
+        const std::uint32_t vib = bi[b_first + k];
+        if (via >= av.size() || vib >= bv.size())
+            return false;
+        if (std::memcmp(&av[via], &bv[vib], sizeof(UiRenderVertex)) != 0)
+            return false;
+    }
+    return true;
+}
+
 inline bool ui_overlay_draws_equal(const std::vector<UiRenderVertex>& av,
                                    const std::vector<std::uint32_t>& ai, const UiRenderDraw& a,
                                    const std::vector<UiRenderVertex>& bv,
@@ -420,40 +468,29 @@ inline bool ui_overlay_draws_equal(const std::vector<UiRenderVertex>& av,
         a.scissor_width != b.scissor_width || a.scissor_height != b.scissor_height ||
         a.nearest_sampling != b.nearest_sampling || a.index_count != b.index_count)
         return false;
-    if (a.first_index > ai.size() || a.index_count > ai.size() - a.first_index ||
-        b.first_index > bi.size() || b.index_count > bi.size() - b.first_index)
-        return false;
-    for (std::uint32_t k = 0; k < a.index_count; ++k) {
-        const std::uint32_t via = ai[a.first_index + k];
-        const std::uint32_t vib = bi[b.first_index + k];
-        if (via >= av.size() || vib >= bv.size())
-            return false;
-        if (std::memcmp(&av[via], &bv[vib], sizeof(UiRenderVertex)) != 0)
-            return false;
-    }
-    return true;
+    return ui_indexed_vertices_equal(av, ai, a.first_index, bv, bi, b.first_index, a.index_count);
 }
 
 inline std::uint64_t ui_overlay_hash_float(std::uint64_t h, float value) noexcept {
     std::uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
-    return ui_overlay_hash_mix(h, bits);
+    hash_combine(h, bits);
+    return h;
 }
 
 inline std::pair<std::uint64_t, UiPixelBox>
 ui_overlay_composite_meta(const UiRenderFrame& frame, const UiLayerComposite& c) noexcept {
     std::uint64_t h = 0x84222325cbf29ce4ull;
     // Hash destination==0 vs non-zero rather than raw layer IDs so layer-id shifts stay stable.
-    h = ui_overlay_hash_mix(h, c.destination == 0 ? 0u : 1u);
-    h = ui_overlay_hash_mix(
-        h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.left)) << 32) |
-               static_cast<std::uint32_t>(c.top));
-    h = ui_overlay_hash_mix(h, (static_cast<std::uint64_t>(c.width) << 32) | c.height);
-    h = ui_overlay_hash_mix(
-        h, (static_cast<std::uint64_t>(c.index_count) << 4) | static_cast<std::uint64_t>(c.blend));
-    h = ui_overlay_hash_mix(h, c.filters.size());
+    hash_combine(h, c.destination == 0 ? 0u : 1u);
+    hash_combine(h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.left)) << 32) |
+                        static_cast<std::uint32_t>(c.top));
+    hash_combine(h, (static_cast<std::uint64_t>(c.width) << 32) | c.height);
+    hash_combine(h, (static_cast<std::uint64_t>(c.index_count) << 4) |
+                        static_cast<std::uint64_t>(c.blend));
+    hash_combine(h, c.filters.size());
     for (const UiFilter& f : c.filters) {
-        h = ui_overlay_hash_mix(h, static_cast<std::uint64_t>(f.kind));
+        hash_combine(h, static_cast<std::uint64_t>(f.kind));
         h = ui_overlay_hash_float(h, f.sigma);
         h = ui_overlay_hash_float(h, f.offset_x);
         h = ui_overlay_hash_float(h, f.offset_y);
@@ -517,52 +554,19 @@ inline bool ui_overlay_composites_equal(const std::vector<UiRenderVertex>& av,
     if (a.left != b.left || a.top != b.top || a.width != b.width || a.height != b.height ||
         a.blend != b.blend || a.index_count != b.index_count || a.filters != b.filters)
         return false;
-    if (a.first_index > ai.size() || a.index_count > ai.size() - a.first_index ||
-        b.first_index > bi.size() || b.index_count > bi.size() - b.first_index)
-        return false;
-    for (std::uint32_t k = 0; k < a.index_count; ++k) {
-        const std::uint32_t via = ai[a.first_index + k];
-        const std::uint32_t vib = bi[b.first_index + k];
-        if (via >= av.size() || vib >= bv.size())
-            return false;
-        if (std::memcmp(&av[via], &bv[vib], sizeof(UiRenderVertex)) != 0)
-            return false;
-    }
-    return true;
+    return ui_indexed_vertices_equal(av, ai, a.first_index, bv, bi, b.first_index, a.index_count);
 }
 
 /**
  * What a changed frame repaints of the retained overlay: nothing, the disjoint `dirty_rects`,
- * or all of it.
+ * or all of it. `layer_summary` is the frame's, when the plan built it, for the snapshot the
+ * frame becomes.
  */
 struct UiOverlayPartialPlan {
     enum class Status { fallback_full, unchanged, partial };
     Status status = Status::fallback_full;
     UiOverlayDirtyRects dirty_rects;
-};
-
-struct UiOverlayLayerSummary {
-    struct NestedRef {
-        std::uint32_t composite_index = 0;
-        std::uint32_t draws_before = 0;
-    };
-    struct LayerInfo {
-        PixelViewport rect{};
-        std::vector<std::uint32_t> draws;
-        std::vector<NestedRef> nested_composites;
-        std::uint32_t reset_count = 0;
-        bool has_nested = false;
-    };
-    struct Item {
-        bool is_composite = false;
-        std::uint32_t index = 0;
-    };
-    std::vector<LayerInfo> layers;
-    std::vector<std::uint64_t> full_comp_hashes;
-    std::vector<std::uint32_t> comp_source_draw_count;
-    std::vector<std::uint32_t> comp_source_nested_count;
-    std::vector<Item> layer0_items;
-    bool valid = false;
+    std::optional<UiOverlayLayerSummary> layer_summary;
 };
 
 inline UiOverlayLayerSummary build_ui_overlay_layer_summary(
@@ -633,22 +637,22 @@ inline UiOverlayLayerSummary build_ui_overlay_layer_summary(
             sum.comp_source_nested_count[op.index] = nested_count;
 
             std::uint64_t h = comp_hashes[op.index];
-            h = ui_overlay_hash_mix(
-                h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(src_layer.rect.x))
-                    << 32) |
-                       static_cast<std::uint32_t>(src_layer.rect.y));
-            h = ui_overlay_hash_mix(
+            hash_combine(
+                h,
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(src_layer.rect.x)) << 32) |
+                    static_cast<std::uint32_t>(src_layer.rect.y));
+            hash_combine(
                 h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(src_layer.rect.width))
                     << 32) |
                        static_cast<std::uint32_t>(src_layer.rect.height));
-            h = ui_overlay_hash_mix(h, draw_count);
+            hash_combine(h, draw_count);
             for (std::uint32_t k = 0; k < draw_count; ++k)
-                h = ui_overlay_hash_mix(h, draw_meta[src_layer.draws[k]].hash);
-            h = ui_overlay_hash_mix(h, nested_count);
+                hash_combine(h, draw_meta[src_layer.draws[k]].hash);
+            hash_combine(h, nested_count);
             for (std::uint32_t m = 0; m < nested_count; ++m) {
                 const auto& ref = src_layer.nested_composites[m];
-                h = ui_overlay_hash_mix(h, ref.draws_before);
-                h = ui_overlay_hash_mix(h, sum.full_comp_hashes[ref.composite_index]);
+                hash_combine(h, ref.draws_before);
+                hash_combine(h, sum.full_comp_hashes[ref.composite_index]);
             }
             sum.full_comp_hashes[op.index] = h;
 
@@ -669,7 +673,7 @@ inline UiOverlayLayerSummary build_ui_overlay_layer_summary(
 }
 
 inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(
-    const SpriteUiOverlaySnapshot& prev, const UiRenderFrame& frame, std::size_t prefix_end,
+    SpriteUiOverlaySnapshot& prev, const UiRenderFrame& frame, std::size_t prefix_end,
     bool skip_backdrops, const std::vector<SpriteUiOverlaySnapshot::DrawMeta>& curr_draw_meta,
     const std::vector<std::uint64_t>& curr_comp_hashes,
     const std::vector<UiPixelBox>& curr_comp_boxes) {
@@ -681,12 +685,16 @@ inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(
         return plan;
     }
 
-    const UiOverlayLayerSummary prev_sum = build_ui_overlay_layer_summary(
-        prev.width, prev.height, prev.layer_count, prev.prefix_end, prev.draws, prev.draw_meta,
-        prev.composites, prev.composite_hashes, prev.operations, prev.bounded_layers);
-    const UiOverlayLayerSummary curr_sum = build_ui_overlay_layer_summary(
+    if (!prev.layer_summary) {
+        prev.layer_summary = build_ui_overlay_layer_summary(
+            prev.width, prev.height, prev.layer_count, prev.prefix_end, prev.draws, prev.draw_meta,
+            prev.composites, prev.composite_hashes, prev.operations, prev.bounded_layers);
+    }
+    const UiOverlayLayerSummary& prev_sum = *prev.layer_summary;
+    plan.layer_summary = build_ui_overlay_layer_summary(
         frame.width, frame.height, frame.layer_count, prefix_end, frame.draws, curr_draw_meta,
         frame.composites, curr_comp_hashes, frame.operations, frame.bounded_layers);
+    const UiOverlayLayerSummary& curr_sum = *plan.layer_summary;
     if (!prev_sum.valid || !curr_sum.valid)
         return plan;
 
@@ -928,6 +936,86 @@ struct SpriteUiSdlCpuSample {
     std::size_t textures_created = 0, textures_released = 0, texture_bytes = 0;
     std::size_t vertex_bytes = 0, index_bytes = 0, draws = 0, segments = 0;
     std::size_t pool_hits = 0, pool_misses = 0, pool_evictions = 0, pool_bytes = 0;
+};
+
+/**
+ * The draws of one UI render pass. Each binds its scissor, its pipeline and its sampled
+ * texture only where they differ from the previous draw's, and draws that follow each other
+ * with one texture id look it up once.
+ */
+struct SpriteUiDrawBinder {
+    /** `bound`: the pipeline the pass's owner bound before the draws, if any. */
+    SpriteUiDrawBinder(SDL_GPURenderPass* render_pass, const SpriteUiSdlResources& resources,
+                       SDL_GPUGraphicsPipeline* textured, SDL_GPUGraphicsPipeline* untextured,
+                       SpriteUiSdlCpuSample* sample, SDL_GPUGraphicsPipeline* bound = nullptr)
+        : bound_pipeline(bound), pass_(render_pass), ui_(resources), texture_pipeline_(textured),
+          color_pipeline_(untextured), cpu_sample_(sample) {}
+
+    /** The pipeline the pass has bound after the last draw. */
+    SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
+
+    /**
+     * `texture`: what `draw` samples, which `lookup(id)` finds, or null for an untextured
+     * draw. False when `lookup` finds none, and the draw is skipped.
+     */
+    template <typename Lookup>
+    [[nodiscard]] bool resolve(const UiRenderDraw& draw, const Lookup& lookup,
+                               SDL_GPUTexture*& texture) {
+        texture = nullptr;
+        if (!draw.texture_id)
+            return true;
+        if (draw.texture_id != cached_texture_id_) {
+            cached_texture_ = lookup(draw.texture_id);
+            cached_texture_id_ = draw.texture_id;
+        }
+        texture = cached_texture_;
+        return texture != nullptr;
+    }
+
+    /** Draws `draw` inside `clip`: textured with `texture`, plain without one. */
+    void emit(const UiRenderDraw& draw, const SDL_Rect& clip, SDL_GPUTexture* texture) {
+        emit(draw, clip, texture, texture ? texture_pipeline_ : color_pipeline_);
+    }
+    void emit(const UiRenderDraw& draw, const SDL_Rect& clip, SDL_GPUTexture* texture,
+              SDL_GPUGraphicsPipeline* pipeline) {
+        if (!has_bound_scissor_ || clip.x != bound_scissor_.x || clip.y != bound_scissor_.y ||
+            clip.w != bound_scissor_.w || clip.h != bound_scissor_.h) {
+            SDL_SetGPUScissor(pass_, &clip);
+            bound_scissor_ = clip;
+            has_bound_scissor_ = true;
+        }
+        if (bound_pipeline != pipeline) {
+            SDL_BindGPUGraphicsPipeline(pass_, pipeline);
+            bound_pipeline = pipeline;
+        }
+        if (texture) {
+            SDL_GPUSampler* const sampler =
+                draw.nearest_sampling ? ui_.nearest_sampler : ui_.sampler;
+            if (bound_texture_ != texture || bound_sampler_ != sampler) {
+                const SDL_GPUTextureSamplerBinding texture_binding{texture, sampler};
+                SDL_BindGPUFragmentSamplers(pass_, 0, &texture_binding, 1);
+                bound_texture_ = texture;
+                bound_sampler_ = sampler;
+            }
+        }
+        count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass_, draw.index_count, 1, draw.first_index,
+                       0, 0);
+        if (cpu_sample_)
+            ++cpu_sample_->draws;
+    }
+
+private:
+    SDL_GPURenderPass* pass_;
+    const SpriteUiSdlResources& ui_;
+    SDL_GPUGraphicsPipeline* texture_pipeline_;
+    SDL_GPUGraphicsPipeline* color_pipeline_;
+    SpriteUiSdlCpuSample* cpu_sample_;
+    SDL_GPUTexture* bound_texture_ = nullptr;
+    SDL_GPUSampler* bound_sampler_ = nullptr;
+    bool has_bound_scissor_ = false;
+    SDL_Rect bound_scissor_{};
+    std::uint64_t cached_texture_id_ = 0;
+    SDL_GPUTexture* cached_texture_ = nullptr;
 };
 
 enum class SpriteUiSdlShader {
@@ -1206,7 +1294,6 @@ inline void render_sprite_ui_sdl_gpu_frame(
     std::optional<SDL_FColor> destination_clear = std::nullopt, bool geometry_dirty = true,
     bool clear_destination = false,
     [[maybe_unused]] const UiOverlayPlan* precomputed_overlay_plan = nullptr,
-    [[maybe_unused]] SDL_GPUTextureFormat external_canvas_format = SDL_GPU_TEXTUREFORMAT_INVALID,
     std::uint32_t destination_width = 0, std::uint32_t destination_height = 0) {
     const double started = cpu_sample ? monotonic_milliseconds() : 0;
     const auto clear_target_pass = [&](SDL_GPUTexture* clear_tex, SDL_FColor color) {
@@ -1347,6 +1434,19 @@ inline void render_sprite_ui_sdl_gpu_frame(
             cpu_sample->texture_bytes += source_texture.rgba->size();
     }
     const double textures_uploaded = cpu_sample ? monotonic_milliseconds() : 0;
+    const auto owned_texture = [&ui](std::uint64_t id) -> SDL_GPUTexture* {
+        const auto owned = ui.textures.find(id);
+        return owned == ui.textures.end() ? nullptr : owned->second.resource.texture;
+    };
+    // The cache's texture, else the engine canvas the id names.
+    const auto drawn_texture = [&](std::uint64_t id) -> SDL_GPUTexture* {
+        SDL_GPUTexture* texture = owned_texture(id);
+        if constexpr (!std::is_same_v<ExternalTexture, std::nullptr_t>) {
+            if (!texture)
+                texture = external_texture(id);
+        }
+        return texture;
+    };
     const auto is_bucketed_group_layer = [&](std::uint32_t w, std::uint32_t h) noexcept {
         return w != frame.width || h != frame.height;
     };
@@ -1562,7 +1662,9 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                            std::optional<SDL_FColor> segment_clear,
                                            std::size_t segment_start, bool has_external,
                                            bool clear_root, bool skip_backdrops = false,
-                                           UiOverlayDirtyRects* dirty_rects = nullptr) {
+                                           UiOverlayDirtyRects* dirty_rects = nullptr,
+                                           const std::vector<SpriteUiOverlaySnapshot::DrawMeta>*
+                                               draw_meta = nullptr) {
         bool root_cleared = !clear_root || !segment_clear.has_value();
         const auto ensure_root_cleared = [&] {
             if (root_cleared)
@@ -1662,44 +1764,26 @@ inline void render_sprite_ui_sdl_gpu_frame(
                         SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
                                                                  sizeof(translation));
                         UiReachedRect reached;
-                        SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
-                        SDL_GPUTexture* bound_texture = nullptr;
-                        SDL_GPUSampler* bound_sampler = nullptr;
-                        bool has_bound_scissor = false;
-                        SDL_Rect bound_scissor{};
-                        std::uint64_t cached_texture_id = 0;
-                        SDL_GPUTexture* cached_texture = nullptr;
+                        SpriteUiDrawBinder binder(pass, ui, texture_pipeline, ui.color_pipeline,
+                                                  cpu_sample);
                         for (std::size_t draw_index = run; draw_index < run_end; ++draw_index) {
                             const UiRenderDraw& draw = frame.draws[draw_index];
                             const std::optional<UiScissorRect> scissor =
                                 clamped_ui_scissor(draw, width, height);
                             if (!scissor)
                                 continue;
-                            const SDL_Rect clip{scissor->left, scissor->top, scissor->width,
-                                                scissor->height};
                             if (layered)
                                 reached.add(frame, draw, *scissor);
                             SDL_GPUTexture* texture = nullptr;
-                            if (draw.texture_id) {
-                                if (draw.texture_id == cached_texture_id) {
-                                    texture = cached_texture;
-                                } else {
-                                    const auto owned = ui.textures.find(draw.texture_id);
-                                    texture = owned == ui.textures.end()
-                                                  ? nullptr
-                                                  : owned->second.resource.texture;
-                                    if constexpr (!std::is_same_v<ExternalTexture, std::nullptr_t>) {
-                                        if (!texture)
-                                            texture = external_texture(draw.texture_id);
-                                    }
-                                    cached_texture_id = draw.texture_id;
-                                    cached_texture = texture;
-                                }
-                                if (!texture)
-                                    continue;
-                            }
+                            if (!binder.resolve(draw, drawn_texture, texture))
+                                continue;
                             if (dirty_rects && draw_target == segment_root) {
-                                if (const auto clipped = detail::ui_draw_clipped_box(frame, draw)) {
+                                // A draw's box is what `ui_draw_clipped_box` finds for it.
+                                const auto* meta = draw_meta ? &(*draw_meta)[draw_index] : nullptr;
+                                if (const auto clipped =
+                                        meta && meta->has_box
+                                            ? std::optional<detail::UiPixelBox>(meta->box)
+                                            : detail::ui_draw_clipped_box(frame, draw)) {
                                     dirty_rects->add(
                                         UiScissorRect{clipped->left, clipped->top,
                                                       clipped->right - clipped->left,
@@ -1708,34 +1792,10 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                     dirty_rects->add(*scissor);
                                 }
                             }
-                            if (!has_bound_scissor || clip.x != bound_scissor.x ||
-                                clip.y != bound_scissor.y || clip.w != bound_scissor.w ||
-                                clip.h != bound_scissor.h) {
-                                SDL_SetGPUScissor(pass, &clip);
-                                bound_scissor = clip;
-                                has_bound_scissor = true;
-                            }
-                            SDL_GPUGraphicsPipeline* const next_pipeline =
-                                texture ? texture_pipeline : ui.color_pipeline;
-                            if (bound_pipeline != next_pipeline) {
-                                SDL_BindGPUGraphicsPipeline(pass, next_pipeline);
-                                bound_pipeline = next_pipeline;
-                            }
-                            if (texture) {
-                                SDL_GPUSampler* const sampler =
-                                    draw.nearest_sampling ? ui.nearest_sampler : ui.sampler;
-                                if (bound_texture != texture || bound_sampler != sampler) {
-                                    const SDL_GPUTextureSamplerBinding texture_binding{texture,
-                                                                                       sampler};
-                                    SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
-                                    bound_texture = texture;
-                                    bound_sampler = sampler;
-                                }
-                            }
-                            count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, draw.index_count, 1,
-                                           draw.first_index, 0, 0);
-                            if (cpu_sample)
-                                ++cpu_sample->draws;
+                            binder.emit(draw,
+                                        SDL_Rect{scissor->left, scissor->top, scissor->width,
+                                                 scissor->height},
+                                        texture);
                         }
                         pass.end();
                         const std::optional<UiScissorRect> composited = reached.rect();
@@ -1883,6 +1943,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     ui.prev_overlay.composite_boxes = std::move(curr_comp_boxes);
                     ui.prev_overlay.operations = frame.operations;
                     ui.prev_overlay.bounded_layers = frame.bounded_layers;
+                    ui.prev_overlay.layer_summary = std::move(partial_plan.layer_summary);
                 };
 
                 if (partial_plan.status == detail::UiOverlayPartialPlan::Status::unchanged) {
@@ -1953,15 +2014,10 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     const auto emit_intersecting_draws =
                         [&](SDL_GPURenderPass* draw_pass,
                             const std::vector<std::size_t>& draw_indices,
-                            SDL_GPUGraphicsPipeline* tex_pipe,
-                            SDL_GPUGraphicsPipeline* col_pipe, UiReachedRect* reached_out) {
-                            SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
-                            SDL_GPUTexture* bound_texture = nullptr;
-                            SDL_GPUSampler* bound_sampler = nullptr;
-                            bool has_bound_scissor = false;
-                            SDL_Rect bound_scissor{};
-                            std::uint64_t cached_texture_id = 0;
-                            SDL_GPUTexture* cached_texture = nullptr;
+                            SDL_GPUGraphicsPipeline* tex_pipe, SDL_GPUGraphicsPipeline* col_pipe,
+                            UiReachedRect* reached_out) {
+                            SpriteUiDrawBinder binder(draw_pass, ui, tex_pipe, col_pipe,
+                                                      cpu_sample);
                             for (const std::size_t draw_index : draw_indices) {
                                 const UiRenderDraw& draw = frame.draws[draw_index];
                                 const std::optional<UiScissorRect> scissor =
@@ -1969,20 +2025,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                 if (!scissor)
                                     continue;
                                 SDL_GPUTexture* texture = nullptr;
-                                if (draw.texture_id) {
-                                    if (draw.texture_id == cached_texture_id) {
-                                        texture = cached_texture;
-                                    } else {
-                                        const auto owned = ui.textures.find(draw.texture_id);
-                                        texture = owned == ui.textures.end()
-                                                      ? nullptr
-                                                      : owned->second.resource.texture;
-                                        cached_texture_id = draw.texture_id;
-                                        cached_texture = texture;
-                                    }
-                                    if (!texture)
-                                        continue;
-                                }
+                                if (!binder.resolve(draw, owned_texture, texture))
+                                    continue;
                                 // The rects are disjoint: a draw reaching several repaints each
                                 // of its pixels once.
                                 for (const SDL_Rect& dirty_clip : dirty_clips) {
@@ -1994,40 +2038,10 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                                             dirty_clip.y + dirty_clip.h);
                                     if (cr <= cl || cb <= ct)
                                         continue;
-                                    const UiScissorRect clipped_scissor{cl, ct, cr - cl, cb - ct};
                                     if (reached_out)
-                                        reached_out->add(frame, draw, clipped_scissor);
-                                    const SDL_Rect clip{cl, ct, cr - cl, cb - ct};
-                                    if (!has_bound_scissor || clip.x != bound_scissor.x ||
-                                        clip.y != bound_scissor.y || clip.w != bound_scissor.w ||
-                                        clip.h != bound_scissor.h) {
-                                        SDL_SetGPUScissor(draw_pass, &clip);
-                                        bound_scissor = clip;
-                                        has_bound_scissor = true;
-                                    }
-                                    SDL_GPUGraphicsPipeline* const next_pipeline =
-                                        texture ? tex_pipe : col_pipe;
-                                    if (bound_pipeline != next_pipeline) {
-                                        SDL_BindGPUGraphicsPipeline(draw_pass, next_pipeline);
-                                        bound_pipeline = next_pipeline;
-                                    }
-                                    if (texture) {
-                                        SDL_GPUSampler* const sampler = draw.nearest_sampling
-                                                                            ? ui.nearest_sampler
-                                                                            : ui.sampler;
-                                        if (bound_texture != texture || bound_sampler != sampler) {
-                                            const SDL_GPUTextureSamplerBinding texture_binding{
-                                                texture, sampler};
-                                            SDL_BindGPUFragmentSamplers(draw_pass, 0,
-                                                                        &texture_binding, 1);
-                                            bound_texture = texture;
-                                            bound_sampler = sampler;
-                                        }
-                                    }
-                                    count_gpu_draw(SDL_DrawGPUIndexedPrimitives, draw_pass,
-                                                   draw.index_count, 1, draw.first_index, 0, 0);
-                                    if (cpu_sample)
-                                        ++cpu_sample->draws;
+                                        reached_out->add(frame, draw,
+                                                         UiScissorRect{cl, ct, cr - cl, cb - ct});
+                                    binder.emit(draw, SDL_Rect{cl, ct, cr - cl, cb - ct}, texture);
                                 }
                             }
                         };
@@ -2171,18 +2185,11 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                     SdlGpuWriteDevice{}.write_vertex_uniform(
                                         command, 1, translation.data(), sizeof(translation));
                                     UiReachedRect reached;
-                                    SDL_GPUGraphicsPipeline* const tex_pipe =
-                                        layered ? ui.texture_pipeline : target_pipeline;
-                                    SDL_GPUGraphicsPipeline* const col_pipe =
+                                    SpriteUiDrawBinder layer_draws(
+                                        pass, ui, layered ? ui.texture_pipeline : target_pipeline,
                                         layered ? ui.color_pipeline
-                                                : sprite_ui_sdl_gpu_color_target_pipeline(ui);
-                                    SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
-                                    SDL_GPUTexture* bound_texture = nullptr;
-                                    SDL_GPUSampler* bound_sampler = nullptr;
-                                    bool has_bound_scissor = false;
-                                    SDL_Rect bound_scissor{};
-                                    std::uint64_t cached_texture_id = 0;
-                                    SDL_GPUTexture* cached_texture = nullptr;
+                                                : sprite_ui_sdl_gpu_color_target_pipeline(ui),
+                                        cpu_sample);
                                     for (std::size_t di = draw_begin; di < draw_end; ++di) {
                                         const UiRenderDraw& draw = frame.draws[di];
                                         const std::optional<UiScissorRect> scissor =
@@ -2192,55 +2199,12 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                         if (layered)
                                             reached.add(frame, draw, *scissor);
                                         SDL_GPUTexture* texture = nullptr;
-                                        if (draw.texture_id) {
-                                            if (draw.texture_id == cached_texture_id) {
-                                                texture = cached_texture;
-                                            } else {
-                                                const auto owned =
-                                                    ui.textures.find(draw.texture_id);
-                                                texture = owned == ui.textures.end()
-                                                              ? nullptr
-                                                              : owned->second.resource.texture;
-                                                cached_texture_id = draw.texture_id;
-                                                cached_texture = texture;
-                                            }
-                                            if (!texture)
-                                                continue;
-                                        }
-                                        const SDL_Rect clip{scissor->left, scissor->top,
-                                                            scissor->width, scissor->height};
-                                        if (!has_bound_scissor || clip.x != bound_scissor.x ||
-                                            clip.y != bound_scissor.y ||
-                                            clip.w != bound_scissor.w ||
-                                            clip.h != bound_scissor.h) {
-                                            SDL_SetGPUScissor(pass, &clip);
-                                            bound_scissor = clip;
-                                            has_bound_scissor = true;
-                                        }
-                                        SDL_GPUGraphicsPipeline* const next_pipeline =
-                                            texture ? tex_pipe : col_pipe;
-                                        if (bound_pipeline != next_pipeline) {
-                                            SDL_BindGPUGraphicsPipeline(pass, next_pipeline);
-                                            bound_pipeline = next_pipeline;
-                                        }
-                                        if (texture) {
-                                            SDL_GPUSampler* const sampler =
-                                                draw.nearest_sampling ? ui.nearest_sampler
-                                                                      : ui.sampler;
-                                            if (bound_texture != texture ||
-                                                bound_sampler != sampler) {
-                                                const SDL_GPUTextureSamplerBinding
-                                                    texture_binding{texture, sampler};
-                                                SDL_BindGPUFragmentSamplers(
-                                                    pass, 0, &texture_binding, 1);
-                                                bound_texture = texture;
-                                                bound_sampler = sampler;
-                                            }
-                                        }
-                                        count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass,
-                                                       draw.index_count, 1, draw.first_index, 0, 0);
-                                        if (cpu_sample)
-                                            ++cpu_sample->draws;
+                                        if (!layer_draws.resolve(draw, owned_texture, texture))
+                                            continue;
+                                        layer_draws.emit(draw,
+                                                         SDL_Rect{scissor->left, scissor->top,
+                                                                  scissor->width, scissor->height},
+                                                         texture);
                                     }
                                     pass.end();
                                     if (layered) {
@@ -2479,7 +2443,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     clear_pass.end();
                     record_frame_segments(overlay_target, SDL_FColor{0, 0, 0, 0},
                                           overlay_plan->prefix_end, false, false, skip_backdrops,
-                                          &ui.overlay_dirty_rects);
+                                          &ui.overlay_dirty_rects, &curr_draw_meta);
                     ui.overlay_prefix_end = overlay_plan->prefix_end;
                     ui.overlay_skip_backdrops = skip_backdrops;
                     ui.overlay_valid = true;
@@ -2518,7 +2482,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass UI overlay composite");
-            SDL_GPUGraphicsPipeline* bound_pass_pipeline =
+            SDL_GPUGraphicsPipeline* const bound_pass_pipeline =
                 prefix_overwrites_target ? ui.opaque_target_pipeline : target_pipeline;
             SDL_BindGPUGraphicsPipeline(pass, bound_pass_pipeline);
             SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
@@ -2527,8 +2491,9 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                                      sizeof(projection));
             SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
                                                      sizeof(translation));
-            SDL_GPUGraphicsPipeline* const color_target_pipeline =
-                sprite_ui_sdl_gpu_color_target_pipeline(ui);
+            SpriteUiDrawBinder prefix_draws(pass, ui, target_pipeline,
+                                            sprite_ui_sdl_gpu_color_target_pipeline(ui), cpu_sample,
+                                            bound_pass_pipeline);
             const std::size_t prefix_start = prefix_overwrites_target ? *opaque_draw : 0u;
             for (std::size_t draw_index = prefix_start; draw_index < overlay_plan->prefix_end;
                  ++draw_index) {
@@ -2538,33 +2503,15 @@ inline void render_sprite_ui_sdl_gpu_frame(
                 if (!scissor)
                     continue;
                 SDL_GPUTexture* texture = nullptr;
-                if (draw.texture_id) {
-                    texture = external_texture(draw.texture_id);
-                    if (!texture)
-                        continue;
-                }
+                if (!prefix_draws.resolve(draw, external_texture, texture))
+                    continue;
                 const SDL_Rect clip{scissor->left, scissor->top, scissor->width, scissor->height};
-                SDL_SetGPUScissor(pass, &clip);
-                SDL_GPUGraphicsPipeline* const next_pipeline =
-                    (prefix_overwrites_target && draw_index == *opaque_draw)
-                        ? ui.opaque_target_pipeline
-                        : (texture ? target_pipeline : color_target_pipeline);
-                if (bound_pass_pipeline != next_pipeline) {
-                    SDL_BindGPUGraphicsPipeline(pass, next_pipeline);
-                    bound_pass_pipeline = next_pipeline;
-                }
-                if (texture) {
-                    SDL_GPUSampler* const sampler =
-                        draw.nearest_sampling ? ui.nearest_sampler : ui.sampler;
-                    const SDL_GPUTextureSamplerBinding texture_binding{texture, sampler};
-                    SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
-                }
-                count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, draw.index_count, 1,
-                               draw.first_index, 0, 0);
-                if (cpu_sample)
-                    ++cpu_sample->draws;
+                if (prefix_overwrites_target && draw_index == *opaque_draw)
+                    prefix_draws.emit(draw, clip, texture, ui.opaque_target_pipeline);
+                else
+                    prefix_draws.emit(draw, clip, texture);
             }
-            if (bound_pass_pipeline != target_pipeline)
+            if (prefix_draws.bound_pipeline != target_pipeline)
                 SDL_BindGPUGraphicsPipeline(pass, target_pipeline);
             const SDL_Rect full_clip{0, 0, static_cast<int>(frame.width),
                                      static_cast<int>(frame.height)};

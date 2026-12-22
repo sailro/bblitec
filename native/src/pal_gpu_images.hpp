@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <stdexcept>
@@ -67,7 +68,12 @@ struct PreparedSceneTextureSource {
     TextureData data;
     bool srgb{};
     std::array<std::uint8_t, 4> fallback{};
-    std::optional<DecodedImage> decoded;
+    /** Shared by the sources whose image is the same, which then copy no texels. */
+    std::shared_ptr<const DecodedImage> decoded;
+
+    void decode() {
+        decoded = std::make_shared<const DecodedImage>(decode_uploadable_image(data, fallback));
+    }
 };
 
 /**

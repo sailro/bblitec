@@ -193,7 +193,7 @@ DecodedImage decode_image(std::span<const std::uint8_t> bytes) {
     // any unsupported or exotic format falls back to the locked SDL_image path below.
     if (is_png_or_jpeg(bytes)) {
         if (auto decoded = decode_image_wic(bytes))
-            return *decoded;
+            return std::move(*decoded);
     }
 #endif
     using Stream = std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)>;

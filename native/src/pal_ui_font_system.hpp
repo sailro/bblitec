@@ -76,12 +76,9 @@ private:
         static std::size_t mix(std::string_view family, Rml::Style::FontStyle style,
                                Rml::Style::FontWeight weight, std::uint32_t size_bits) noexcept {
             std::size_t h = std::hash<std::string_view>{}(family);
-            const auto combine = [&h](std::size_t v) noexcept {
-                h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            };
-            combine(static_cast<std::size_t>(style));
-            combine(static_cast<std::size_t>(weight));
-            combine(static_cast<std::size_t>(size_bits));
+            hash_combine(h, static_cast<std::size_t>(style));
+            hash_combine(h, static_cast<std::size_t>(weight));
+            hash_combine(h, static_cast<std::size_t>(size_bits));
             return h;
         }
         std::size_t operator()(const HandleKey& k) const noexcept {

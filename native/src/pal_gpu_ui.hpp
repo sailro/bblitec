@@ -269,6 +269,18 @@ ui_indexed_vertex_minmax(const UiRenderFrame& frame, std::uint32_t first_index,
     return UiVertexMinMax{min_x, min_y, max_x, max_y};
 }
 
+/** The bounds rounded to whole pixels, when every edge already sits on one. */
+inline std::optional<UiVertexMinMax> snapped_pixel_rect(const UiVertexMinMax& bounds) noexcept {
+    const UiVertexMinMax snapped{std::round(bounds.min_x), std::round(bounds.min_y),
+                                 std::round(bounds.max_x), std::round(bounds.max_y)};
+    if (std::abs(bounds.min_x - snapped.min_x) > 1e-3f ||
+        std::abs(bounds.min_y - snapped.min_y) > 1e-3f ||
+        std::abs(bounds.max_x - snapped.max_x) > 1e-3f ||
+        std::abs(bounds.max_y - snapped.max_y) > 1e-3f)
+        return std::nullopt;
+    return snapped;
+}
+
 inline std::optional<UiPixelBox>
 ui_indexed_vertex_box(const UiRenderFrame& frame, std::uint32_t first_index,
                       std::uint32_t index_count) noexcept {
@@ -319,13 +331,11 @@ classify_direct_canvas_draw(const UiRenderFrame& frame, const UiRenderDraw& draw
     const auto bounds = ui_indexed_vertex_minmax(frame, draw.first_index, draw.index_count, true);
     if (!bounds)
         return out;
-    const float rx0 = std::round(bounds->min_x);
-    const float ry0 = std::round(bounds->min_y);
-    const float rx1 = std::round(bounds->max_x);
-    const float ry1 = std::round(bounds->max_y);
-    if (std::abs(bounds->min_x - rx0) > 1e-3f || std::abs(bounds->min_y - ry0) > 1e-3f ||
-        std::abs(bounds->max_x - rx1) > 1e-3f || std::abs(bounds->max_y - ry1) > 1e-3f)
+    const auto snapped = snapped_pixel_rect(*bounds);
+    if (!snapped)
         return out;
+    const float rx0 = snapped->min_x, ry0 = snapped->min_y;
+    const float rx1 = snapped->max_x, ry1 = snapped->max_y;
     const auto min_i32 = static_cast<double>(std::numeric_limits<std::int32_t>::min());
     const auto max_i32 = static_cast<double>(std::numeric_limits<std::int32_t>::max());
     if (static_cast<double>(rx0) < min_i32 || static_cast<double>(rx0) > max_i32 ||
@@ -358,11 +368,11 @@ inline bool is_axis_aligned_rect_draw(const UiRenderFrame& frame, const UiRender
     const auto bounds = ui_indexed_vertex_minmax(frame, draw.first_index, draw.index_count);
     if (!bounds)
         return false;
-    const float rx0 = std::round(bounds->min_x), ry0 = std::round(bounds->min_y);
-    const float rx1 = std::round(bounds->max_x), ry1 = std::round(bounds->max_y);
-    if (std::abs(bounds->min_x - rx0) > 1e-3f || std::abs(bounds->min_y - ry0) > 1e-3f ||
-        std::abs(bounds->max_x - rx1) > 1e-3f || std::abs(bounds->max_y - ry1) > 1e-3f)
+    const auto snapped = snapped_pixel_rect(*bounds);
+    if (!snapped)
         return false;
+    const float rx0 = snapped->min_x, ry0 = snapped->min_y;
+    const float rx1 = snapped->max_x, ry1 = snapped->max_y;
     for (std::uint32_t i = 0; i < draw.index_count; ++i) {
         const UiRenderVertex& v = frame.vertices[frame.indices[draw.first_index + i]];
         const bool on_x = std::abs(v.x - rx0) <= 1e-3f || std::abs(v.x - rx1) <= 1e-3f;

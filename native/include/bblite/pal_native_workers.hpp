@@ -383,4 +383,120 @@ NativeWork<std::invoke_result_t<Work&>> start_native_work(Work work,
     return owner;
 }
 
+namespace detail {
+
+/**
+ * The indices below `count` and the `job` that runs each: every thread draining them claims
+ * one index at a time, and the first failure leaves the unclaimed indices unrun.
+ */
+template <typename Job> struct NativeBatchClaims {
+    NativeBatchClaims(Job work, std::size_t total) : job(std::forward<Job>(work)), count(total) {}
+
+    Job job;
+    const std::size_t count;
+    std::atomic<std::size_t> next{0};
+    std::mutex mutex;
+    std::exception_ptr failure;
+
+    void drain() noexcept {
+        for (;;) {
+            const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= count)
+                return;
+            try {
+                job(index);
+            } catch (...) {
+                next.store(count, std::memory_order_relaxed);
+                const std::lock_guard lock(mutex);
+                if (!failure)
+                    failure = std::current_exception();
+            }
+        }
+    }
+    /** Once every draining thread ended: the first failure, rethrown. */
+    void rethrow_failure() {
+        if (failure)
+            std::rethrow_exception(std::exchange(failure, {}));
+    }
+};
+
+} // namespace detail
+
+/**
+ * Runs `job(index)` for each index below `count`, on this thread and on the native workers
+ * free meanwhile, and returns once every claimed index ran. A helper no worker started is
+ * withdrawn, not awaited behind the workers' queue. The first failure leaves the unclaimed
+ * indices unrun and is rethrown here. A native worker runs the indices itself, in order.
+ */
+template <typename Job> void run_native_batch(std::size_t count, const Job& job) {
+    // This thread takes one share of the indices.
+    const std::size_t helper_count =
+        count < 2 || detail::on_native_worker
+            ? std::size_t{0}
+            : std::min(count - 1, NativeWorkers::instance().capacity());
+    if (helper_count == 0) {
+        for (std::size_t index = 0; index < count; ++index)
+            job(index);
+        return;
+    }
+    detail::NativeBatchClaims<const Job&> batch(job, count);
+    {
+        // Leaving this scope withdraws the helpers no worker started and awaits the others.
+        std::vector<NativeWork<void>> helpers;
+        helpers.reserve(helper_count);
+        for (std::size_t helper = 0; helper < helper_count; ++helper)
+            helpers.push_back(start_native_work([&batch] { batch.drain(); }));
+        batch.drain();
+    }
+    batch.rethrow_failure();
+}
+
+/**
+ * `job(index)` for each index below `count`, claimed in order by `workers` native workers
+ * while the thread that started them goes on. `finished`, when given, runs on a worker once
+ * the last of them ended. Its owner awaits them, like `NativeWork`: `get` rethrows the first
+ * failure, which left the unclaimed indices unrun.
+ */
+template <typename Job> class NativeBatchWork {
+public:
+    NativeBatchWork(std::size_t count, std::size_t workers, Job job,
+                    std::function<void()> finished = {})
+        : claims_(std::make_shared<detail::NativeBatchClaims<Job>>(std::move(job), count)) {
+        auto ended = std::make_shared<Ended>(workers, std::move(finished));
+        helpers_.reserve(workers);
+        for (std::size_t worker = 0; worker < workers; ++worker)
+            helpers_.push_back(start_native_work([claims = claims_] { claims->drain(); },
+                                                 [ended] { ended->worker_ended(); }));
+    }
+
+    /** Whether every worker ended; `get` then returns without waiting. */
+    bool ready() const {
+        return std::all_of(helpers_.begin(), helpers_.end(),
+                           [](const NativeWork<void>& helper) { return helper.ready(); });
+    }
+    /** Once the workers ended: nothing, or the first failure rethrown; never on a native worker. */
+    void get() {
+        for (NativeWork<void>& helper : helpers_)
+            helper.get();
+        claims_->rethrow_failure();
+    }
+
+private:
+    // A worker runs it after publishing its result, so it holds none of the job's captures:
+    // those stay with the work, which the owner releases.
+    struct Ended {
+        Ended(std::size_t workers, std::function<void()> done)
+            : remaining(workers), finished(std::move(done)) {}
+        std::atomic<std::size_t> remaining;
+        std::function<void()> finished;
+
+        void worker_ended() {
+            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1u && finished)
+                finished();
+        }
+    };
+    std::shared_ptr<detail::NativeBatchClaims<Job>> claims_;
+    std::vector<NativeWork<void>> helpers_;
+};
+
 } // namespace bbl::pal
