@@ -559,6 +559,8 @@ struct GltfPreparedMaterials {
     GltfLoadPromise<bool> variant_plan_check;
     /** Staged variant materials, in variant_plan.materials order. */
     std::vector<GltfLoadPromise<MaterialRecord>> staged_variant_materials;
+    /** PBR scene hooks registered while staging materials off the realm, replayed in load_gltf. */
+    std::vector<PbrSceneHook> scene_hooks;
     bool materials_staged = false;
 };
 MaterialRecord build_gltf_material(

@@ -1201,22 +1201,15 @@ inline void create_sprite_ui_sdl_gpu_resources(SDL_GPUDevice* device, SDL_GPUTex
 
 inline void ensure_sprite_ui_sdl_gpu_backdrop_pipeline(SDL_GPUDevice* device,
                                                        SpriteUiSdlResources& ui) {
-    if (ui.backdrop.pipeline && ui.backdrop.sample_pipeline)
+    if (ui.backdrop.pipeline)
         return;
     const OwnedSdlShader vertex =
         create_sprite_ui_sdl_gpu_shader(device, SpriteUiSdlShader::vertex);
     const OwnedSdlShader texture =
         create_sprite_ui_sdl_gpu_shader(device, SpriteUiSdlShader::texture_fragment);
-    if (!ui.backdrop.pipeline) {
-        ui.backdrop.pipeline = create_sprite_ui_sdl_gpu_pipeline(
-            device, vertex, texture.get(), SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-            SDL_GPU_SAMPLECOUNT_1, BlendFactors{});
-    }
-    if (!ui.backdrop.sample_pipeline) {
-        ui.backdrop.sample_pipeline = create_sprite_ui_sdl_gpu_pipeline(
-            device, vertex, texture.get(), SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-            SDL_GPU_SAMPLECOUNT_1, ui_source_over, false);
-    }
+    ui.backdrop.pipeline = create_sprite_ui_sdl_gpu_pipeline(
+        device, vertex, texture.get(), SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+        SDL_GPU_SAMPLECOUNT_1, BlendFactors{});
 }
 
 /**
@@ -1335,21 +1328,13 @@ inline void render_sprite_ui_sdl_gpu_frame(
             cpu_sample->resources_ms = monotonic_milliseconds() - started;
         return;
     }
-    const bool backdrop_uses_filter =
-        std::any_of(frame.backdrops.begin(), frame.backdrops.end(), [](const UiBackdrop& b) {
-            return b.blur_radius > 0 &&
-                   b.blur_radius < static_cast<std::int32_t>(b.blur_weights.size());
-        });
     if (cpu_sample) {
         cpu_sample->pipelines_created += ui.color_pipeline ? 0 : (layer_samples ? 6 : 4);
-        cpu_sample->pipelines_created += !frame.backdrops.empty() && !ui.backdrop.pipeline ? 2 : 0;
-        cpu_sample->pipelines_created += backdrop_uses_filter && !ui.filters.pipeline ? 1 : 0;
+        cpu_sample->pipelines_created += !frame.backdrops.empty() && !ui.backdrop.pipeline ? 1 : 0;
     }
     create_sprite_ui_sdl_gpu_resources(device, target_format, ui, layer_samples);
     if (!frame.backdrops.empty())
         ensure_sprite_ui_sdl_gpu_backdrop_pipeline(device, ui);
-    if (backdrop_uses_filter)
-        ui.filters.ensure_pipeline(device);
 
     // The recorder appended the full-frame composite quad after the RmlUi
     // draws (`frame.composite_first_index` names it), so the aggregate
@@ -1458,50 +1443,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
             overlay_plan = computed_overlay_plan ? &*computed_overlay_plan : nullptr;
         }
     }
-    // Compute per-backdrop UV remapping for direct step-0 sampling of source_texture (no snapshot
-    // copy pass): default source is the frame target; canvas-backed backdrops sample the 1:1
-    // external canvas texture directly.
-    std::vector<std::array<float, 4>> backdrop_sample_uvs;
-    if (!frame.backdrops.empty()) {
-        backdrop_sample_uvs.resize(frame.backdrops.size());
-        for (std::size_t bi = 0; bi < frame.backdrops.size(); ++bi) {
-            const UiBackdrop& backdrop = frame.backdrops[bi];
-            std::int32_t offset_x = 0;
-            std::int32_t offset_y = 0;
-            std::uint32_t src_w = destination_width ? destination_width : frame.width;
-            std::uint32_t src_h = destination_height ? destination_height : frame.height;
-            if constexpr (!std::is_same_v<ExternalTexture, std::nullptr_t>) {
-                if (overlay_plan) {
-                    for (const UiCanvasBackdropSource& source : overlay_plan->backdrops) {
-                        if (source.backdrop_index != bi)
-                            continue;
-                        if (source.source_width > 0 && source.source_height > 0) {
-                            src_w = source.source_width;
-                            src_h = source.source_height;
-                            offset_x = source.offset_x;
-                            offset_y = source.offset_y;
-                        }
-                        break;
-                    }
-                }
-            }
-            const float inv_w = 1.0f / static_cast<float>(std::max<std::uint32_t>(1u, src_w));
-            const float inv_h = 1.0f / static_cast<float>(std::max<std::uint32_t>(1u, src_h));
-            backdrop_sample_uvs[bi] = {
-                static_cast<float>(backdrop.left - offset_x) * inv_w,
-                static_cast<float>(backdrop.top - offset_y) * inv_h,
-                static_cast<float>(backdrop.width) * inv_w,
-                static_cast<float>(backdrop.height) * inv_h,
-            };
-        }
-    }
-    const bool backdrop_uvs_changed =
-        !backdrop_sample_uvs.empty() && backdrop_sample_uvs != ui.backdrop.uploaded_sample_uvs;
-    if (frame.backdrops.empty())
-        ui.backdrop.uploaded_sample_uvs.clear();
     const bool upload_geometry = geometry_dirty || !ui.geometry_uploaded || recreate_vertices ||
-                                 recreate_indices || textures_created_this_frame ||
-                                 backdrop_uvs_changed;
+                                 recreate_indices || textures_created_this_frame;
     if (upload_geometry) {
         const UiRenderVertex* vertex_data = frame.vertices.data();
         bool remapped_initialized = false;
@@ -1598,18 +1541,6 @@ inline void render_sprite_ui_sdl_gpu_frame(
             if (is_bucketed_group_layer(w, h))
                 remap_bucketed_quad(bounded.composite_first_index, 6u, w, h);
         }
-        for (std::size_t bi = 0; bi < backdrop_sample_uvs.size(); ++bi) {
-            const auto& [u0, v0, u_scale, v_scale] = backdrop_sample_uvs[bi];
-            if (u0 != 0.0f || v0 != 0.0f || u_scale != 1.0f || v_scale != 1.0f) {
-                const UiBackdrop& backdrop = frame.backdrops[bi];
-                const std::size_t idx_end =
-                    std::min<std::size_t>(static_cast<std::size_t>(backdrop.sample_index) +
-                                              UiBackdrop::sample_index_count,
-                                          frame.indices.size());
-                remap_uv_range(backdrop.sample_index, idx_end, u_scale, v_scale, u0, v0);
-            }
-        }
-        ui.backdrop.uploaded_sample_uvs = std::move(backdrop_sample_uvs);
         uploads.update(ui.vertices, vertex_data, vertex_bytes);
         uploads.update(ui.indices, frame.indices.data(), index_bytes);
         ui.geometry_uploaded = true;
@@ -1852,10 +1783,10 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                 dirty_rects->add(UiScissorRect{bl, bt, br - bl, bb - bt});
                             }
                             ensure_root_cleared();
-                            render_ui_backdrop_sdl_gpu(device, command, segment_root, ui.vertices,
-                                                       ui.indices, ui.sampler, target_pipeline,
-                                                       ui.backdrop, frame, operation.index,
-                                                       ui.filters.pipeline);
+                            render_ui_backdrop_sdl_gpu(device, command, segment_root, target_format,
+                                                       ui.vertices, ui.indices, ui.sampler,
+                                                       target_pipeline, ui.backdrop, frame,
+                                                       operation.index);
                         }
                     } else {
                         const auto& composite = frame.composites[operation.index];
@@ -2459,8 +2390,9 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     continue;
                 }
                 prepared_backdrops.push_back(prepare_ui_backdrop_sdl_gpu(
-                    device, command, canvas_tex, ui.vertices, ui.indices, ui.sampler, ui.backdrop,
-                    frame, source.backdrop_index, ui.filters.pipeline));
+                    device, command, canvas_tex, target_format, ui.vertices, ui.indices, ui.sampler,
+                    ui.backdrop, frame, source.backdrop_index, source.offset_x, source.offset_y,
+                    /*use_blit_snapshot=*/true));
             }
             const auto projection = ui_ortho_projection(frame.width, frame.height);
             const std::optional<std::size_t> opaque_draw = overlay_plan->opaque_full_frame_draw;

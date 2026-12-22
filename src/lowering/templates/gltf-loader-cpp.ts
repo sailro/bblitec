@@ -389,6 +389,8 @@ ${
     for (auto& variant_promise : file.materials.staged_variant_materials) {
         materials.push_back(store_material_record(engine, variant_promise.take()));
     }
+    for (const PbrSceneHook hook : file.materials.scene_hooks)
+        register_pbr_scene_hook(hook);
 
 ${
     containerProfiles
@@ -2492,6 +2494,18 @@ void stage_gltf_materials(
     }
     prepared.staged_materials.clear();
     prepared.staged_materials.reserve(planned_materials.size());
+    prepared.scene_hooks.clear();
+    struct PbrSceneHookCaptureScope {
+        PbrSceneHookRegistry& registry;
+        std::vector<PbrSceneHook>* previous;
+        PbrSceneHookCaptureScope(PbrSceneHookRegistry& target, std::vector<PbrSceneHook>* out)
+            : registry(target), previous(target.capture) {
+            registry.capture = out;
+        }
+        ~PbrSceneHookCaptureScope() { registry.capture = previous; }
+    };
+    const PbrSceneHookCaptureScope capture_scene_hooks(
+        js::realm_scratch<PbrSceneHookRegistry>(), &prepared.scene_hooks);
     for (const auto& core_index : planned_materials) {
         prepared.staged_materials.push_back(GltfLoadPromise<GltfPreparedMaterial>::settle([&] {
             GltfPreparedMaterial entry;

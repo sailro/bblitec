@@ -2817,9 +2817,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 services->stop();
                 throw;
             }
-            // Synchronous backends (no `pending_presenter`) create the presenter right away;
-            // async backends finish non-blockingly as soon as their device thread completes.
-            if (!presenter && !pending_presenter)
+            // Synchronous backends (no `pending_presenter`) and fixed-clock / capture runs
+            // complete the presenter before the frame loop starts so `presenter_ready` is true on
+            // frame 0; interactive async runs finish non-blockingly as soon as their device thread
+            // completes.
+            if (!presenter && (!pending_presenter || fixed_clock || capture_frame_count != 0))
                 complete_presenter(true);
             else
                 complete_presenter(false);
@@ -3480,7 +3482,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool presenter_ready = complete_presenter(false) && presenter->can_present();
                 latch_heartbeat();
                 const bool interactive_live_canvas =
-                    !fixed_clock && frame_options.frame_budget() == 0 && !latest.empty();
+                    !fixed_clock && frame_options.frame_budget() == 0 && !capture_frame_count &&
+                    frame_options.screenshot_path.empty() && !latest.empty();
                 bool layout_requested =
                     !layout || polled_any_event || (fixed_clock && presenter_ready);
                 int cur_w = width, cur_h = height;
@@ -3525,8 +3528,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 };
                 std::optional<TakenDocument> pre_taken;
                 if (batched_repaints && !fixed_clock && interactive_live_canvas &&
-                    frame_options.screenshot_path.empty() && presenter_ready && next_repaint &&
-                    layout && cur_w > 0 && cur_h > 0) {
+                    presenter_ready && next_repaint && layout && cur_w > 0 && cur_h > 0) {
                     if (repaint_batch && repaint_batch->ready()) {
                         bool can_overlap = false;
                         {

@@ -4568,8 +4568,13 @@ public:
                     }
 #endif
                     // Record staged frame uploads together with any shadow/storage
-                    // writes from this graph layer in one transfer map and copy pass.
-                    frame_buffer_uploads.record(command);
+                    // writes before the first pass in this command buffer; later
+                    // layers submit before `command` so writes staged during an
+                    // earlier layer's draw pass never land after that draw pass.
+                    if (whole_frame && graph_layer == 0)
+                        frame_buffer_uploads.record(command);
+                    else
+                        frame_buffer_uploads.submit();
                     SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, graph_matrix.data(),
                                                              sizeof(graph_matrix));
 
@@ -6291,7 +6296,7 @@ public:
                                     frame_buffer_uploads.update(geometry.params, &geometry_params,
                                                                 sizeof(geometry_params));
                                 }
-                                frame_buffer_uploads.record(command);
+                                frame_buffer_uploads.submit();
                             }
                             geometry.params_uploaded_this_frame = false;
 #endif
@@ -7118,7 +7123,6 @@ public:
         };
         if (current_frame().graph) {
             encode_frame_graphs(true);
-            frame_buffer_uploads.record(command);
         } else {
             frame_buffer_uploads.record(command);
             // The scene's own pass configures no clear colour.

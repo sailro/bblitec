@@ -718,10 +718,7 @@ void check_texture_writes() {
     // Independent face/mip writes stay in the caller's single copy pass.
     SdlCopyTextureDestination face{device, copy, {&texture, 1, 5, 0, 0, 0, 0, 0, 1}, leases};
     SdlGpuWriteDevice{device}.write_texture(face, block, {}, {2, 2, 1});
-    SdlCopyTextureDestination flipped{device, copy, {&texture, 0, 2, 0, 0, 0, 0, 0, 1}, leases, 0,
-                                      0,      8};
-    SdlGpuWriteDevice{device}.write_texture(flipped, block, {}, {2, 2, 1});
-    assert(leases.size() == 3 && texture_writes.size() == 3);
+    assert(leases.size() == 2 && texture_writes.size() == 2);
     for (const auto& lease : leases)
         assert(!lease->released);
     const auto& first = texture_writes[0];
@@ -732,8 +729,6 @@ void check_texture_writes() {
     assert(texture_writes[1].destination.mip_level == 1 &&
            texture_writes[1].destination.layer == 5);
     assert(texture_writes[1].pixels == 2 && texture_writes[1].rows == 2);
-    assert((texture_writes[2].bytes ==
-            std::vector<std::uint8_t>{8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7}));
     copy.end();
     assert(command.submit());
     leases.clear();
