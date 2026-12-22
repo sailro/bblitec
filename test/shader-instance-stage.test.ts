@@ -515,6 +515,51 @@ test("stages that cannot or need not be split keep their one vertex stage", () =
     );
 });
 
+test("a stage that still fetches per vertex keeps its one vertex stage", () => {
+    const samplers = ["tintTex", "heightTex"];
+    const tinted = (tint: string, declarations = ""): Shape => ({
+        body: `${instanceWork}
+    let tint = ${tint};
+    let local = input.position * vec3<f32>(1.0, height, 1.0) + vec3<f32>(sway * input.uv.y, 0.0, 0.0);
+    out.position = shaderSystem.viewProjection * vec4<f32>(origin + local, 1.0);
+    out.uv = input.uv * tint;`,
+        declarations,
+        samplers,
+    });
+
+    // The payload would ride beside a fetch every vertex still makes.
+    assert.match(
+        refusal(
+            tinted(
+                "textureSampleLevel(tintTex, tintTexSampler, input.uv, 0.0).r",
+            ),
+        ),
+        /would keep 1 of its texture fetches per vertex/,
+    );
+    // A helper's fetch is the stage's own.
+    assert.match(
+        refusal(
+            tinted(
+                "tintAt(input.uv)",
+                `
+fn tintAt(uv: vec2<f32>) -> f32 {
+    return textureSampleLevel(tintTex, tintTexSampler, uv, 0.0).r;
+}`,
+            ),
+        ),
+        /would keep 1 of its texture fetches per vertex/,
+    );
+
+    // Fetched over the instance alone, the same texture is hoisted with the rest.
+    const stage = staged(
+        tinted("textureSampleLevel(tintTex, tintTexSampler, origin.xz, 0.0).r"),
+    );
+    assert.equal(stage.plan.hoisted.textureFetches, 2);
+    assert.equal(stage.plan.residual.textureFetches, 0);
+    assert.doesNotMatch(entryPoint(stage.vertex), /textureSampleLevel/);
+    assert.match(stage.compute, /textureSampleLevel\(tintTex, tintTexSampler/);
+});
+
 test("a product that feeds a sum is cut at its operands", () => {
     // `sin(..) * cos(..) + position.x` may contract to one fused multiply-add
     // in the vertex stage: carrying the rounded product would change its result.
@@ -558,9 +603,8 @@ test("the cull entry binds what the instance stage reads in the free group", () 
     let origin = input.world3.xyz;
     let lift = sceneData[1u].x;
     let height = textureSampleLevel(heightTex, heightTexSampler, origin.xz * shaderUniforms.uScale, 0.0).r + lift;
-    let tint = textureSampleLevel(tintTex, tintTexSampler, input.uv, 0.0).r;
     out.position = shaderSystem.viewProjection * vec4<f32>(origin + input.position * height, 1.0);
-    out.uv = input.uv * tint;`,
+    out.uv = input.uv;`,
         samplers: ["tintTex", "heightTex"],
         storageBuffers: [{ name: "sceneData", type: "array<vec4<f32>>" }],
         colors: true,
@@ -596,11 +640,7 @@ test("the cull entry binds what the instance stage reads in the free group", () 
         stage.compute,
         /@group\(1\) @binding\(6\) var<storage, read> sceneData:/,
     );
-    // The per-vertex fetch stays in the staged vertex stage.
-    assert.match(
-        entryPoint(stage.vertex),
-        /textureSampleLevel\(tintTex, tintTexSampler/,
-    );
+    // The staged vertex stage reads the fetch from the payload.
     assert.doesNotMatch(entryPoint(stage.vertex), /heightTex/);
 
     // Instances with colours go through the pin's colour entry.

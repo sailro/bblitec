@@ -2785,6 +2785,13 @@ class InstanceStagePlanner {
             refuse(
                 `the instance stage would hoist ${hoisted.transcendentals} transcendental calls and no texture fetch`,
             );
+        // A stage that still fetches per vertex keeps the cost a split removes
+        // and pays the payload records on top of it.
+        const residual = this.statementsCost(vertexStatements);
+        if (residual.textureFetches > 0)
+            refuse(
+                `the staged vertex stage would keep ${residual.textureFetches} of its texture fetches per vertex`,
+            );
         const instanceMembers = this.inputStruct.members.filter(
             (member) =>
                 this.source.instanceAttributes.has(member.name) &&
@@ -2861,7 +2868,7 @@ class InstanceStagePlanner {
             recordsName: `${this.prefix}Records`,
             entryName: `${this.prefix}Main`,
             hoisted,
-            residual: this.statementsCost(vertexStatements),
+            residual,
         };
     }
 }
