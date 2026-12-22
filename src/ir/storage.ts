@@ -431,8 +431,9 @@ export function analyzeStorage(
         closedMethodClosure: (fn) => natives.closedMethodClosures.has(fn),
         speculativeMethodTargets: (call) =>
             natives.speculativeMethodCalls.get(call),
-        speculativeMethodClosure: (fn) =>
-            natives.speculativeMethodClosures.has(fn),
+        speculativeValueTargets: (call) =>
+            natives.speculativeValueCalls.get(call),
+        speculativeClosure: (fn) => natives.speculativeClosures.has(fn),
         layouts: (value) =>
             (storedNode(value)?.values ?? [])
                 .filter(isLayout)

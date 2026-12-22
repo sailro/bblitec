@@ -900,8 +900,12 @@ export interface IrStorage {
     speculativeMethodTargets(
         call: IrExpression,
     ): readonly IrClosedMethodTarget[] | undefined;
-    /** Whether `fn` is a closure target of a speculative guarded method call (emits tagged closure, keeps dynamic wrapper). */
-    speculativeMethodClosure(fn: IrFunction): boolean;
+    /** Speculative guarded closure targets for a call of a function value (always keeps dynamic fallback). */
+    speculativeValueTargets(
+        call: IrExpression,
+    ): readonly IrClosedMethodTarget[] | undefined;
+    /** Whether `fn` is a closure target of a speculative guarded call (emits tagged closure, keeps dynamic wrapper). */
+    speculativeClosure(fn: IrFunction): boolean;
     /**
      * The creation-site layouts whose objects can be the value, in id
      * order. Objects are shaped at run time and read through their shape;

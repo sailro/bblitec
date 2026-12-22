@@ -6030,6 +6030,18 @@ optional_typed_array(const Value& value, const char* what, bool null = false) {
     return typed_array<T>(value, what);
 }
 
+/** `optional_typed_array` of an argument storage holds natively: the typed array, or the one that may be absent. */
+template <typename T>
+[[nodiscard]] std::optional<js::TypedArray<T>> optional_typed_array(js::TypedArray<T> value,
+                                                                    const char*) {
+    return std::optional<js::TypedArray<T>>(std::move(value));
+}
+template <typename T>
+[[nodiscard]] std::optional<js::TypedArray<T>>
+optional_typed_array(std::optional<js::TypedArray<T>> value, const char*) {
+    return value;
+}
+
 /**
  * An engine operation's Uint8Array argument (`createTexture2DFromPixels`'s
  * pixels) as the `js::U8Array` view the engine takes, sharing its bytes.

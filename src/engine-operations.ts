@@ -2725,12 +2725,18 @@ function meshGeometryResizeCpp(
     return `bbl::${shared ? "resize_shared_retained_mesh_geometry" : "resize_retained_mesh_geometry"}(${[engine, meshes, ...streams].join(",")})`;
 }
 
-/** The four optional CPU vertex streams (`uvs`, `uvs2`, `tangents`, `colors`) passed to mesh geometry resize/update calls. */
+/**
+ * The four optional CPU vertex streams (`uvs`, `uvs2`, `tangents`, `colors`)
+ * passed to mesh geometry resize/update calls: each a Float32Array as it is
+ * held (a value, a native typed array, one that may be absent), none where
+ * it is undefined.
+ */
 function optionalGeometryStreams(name: string): EngineArgument[] {
     return Array.from({ length: 4 }, (): EngineArgument => ({
         kind: "bag",
+        typedArrayElements: ["f32"],
         spell: (stream) =>
-            `bbl::ir::optional_typed_array<float>(${stream.boxed?.() ?? stream.fail(`${name}'s optional streams are held as values here.`)}, "${name}")`,
+            `bbl::ir::optional_typed_array<float>(${stream.cpp}, "${name}")`,
     }));
 }
 

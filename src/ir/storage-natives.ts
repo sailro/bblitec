@@ -956,6 +956,9 @@ export function analyzeNativeAllocations(
         fieldClosureOwners.set(inner.function, list);
     };
     const methodCalls: Array<IrExpression & { kind: "call" }> = [];
+    // The calls of a function value no direct call spells: no local every
+    // read calls (`directLocal`), not optional, no spread argument.
+    const valueCalls: Array<IrExpression & { kind: "call" }> = [];
     const spreadConstructedClasses = new Set<IrClass>();
     for (const fn of program.functions)
         walkFunction(
@@ -1118,6 +1121,12 @@ export function analyzeNativeAllocations(
                             markTracked(callee.value);
                             for (const arg of value.arguments)
                                 markTracked(arg.value);
+                        } else if (
+                            callee.kind === "value" &&
+                            !value.optional &&
+                            value.arguments.every((a) => !a.spread)
+                        ) {
+                            valueCalls.push(value);
                         } else if (callee.kind === "method") {
                             methodCalls.push(value);
                             if (
@@ -5476,15 +5485,34 @@ export function analyzeNativeAllocations(
         )
             sealedMethodCalls.add(call);
     }
-    // Speculative guarded closure dispatch for open method calls: purely
-    // downstream of representation and escape analysis, never feeding back
-    // into `closedMethodClosures`, `closedMethodOnly`, `openMethods` or
-    // `leakedAllocations`. Every site keeps `call_method` as fallback.
+    // Speculative guarded closure dispatch for open method calls and calls
+    // of a function value: purely downstream of representation and escape
+    // analysis, never feeding back into `closedMethodClosures`,
+    // `closedMethodOnly`, `openMethods` or `leakedAllocations`. Every site
+    // keeps its dynamic call (`call_method`, `call`) as fallback.
     const speculativeMethodCalls = new Map<
         IrExpression,
         readonly IrClosedMethodTarget[]
     >();
-    const speculativeMethodClosures = new Set<IrFunction>();
+    const speculativeValueCalls = new Map<
+        IrExpression,
+        readonly IrClosedMethodTarget[]
+    >();
+    const speculativeClosures = new Set<IrFunction>();
+    // A site's one or two candidate closures, in id order, are its targets.
+    const speculate = (
+        calls: Map<IrExpression, readonly IrClosedMethodTarget[]>,
+        call: IrExpression,
+        candidates: ReadonlySet<IrFunction>,
+    ): void => {
+        if (candidates.size === 0 || candidates.size > 2) return;
+        const ordered = [...candidates].sort((a, b) => a.id - b.id);
+        calls.set(
+            call,
+            ordered.map((fn) => ({ kind: "closure", fn })),
+        );
+        for (const fn of ordered) speculativeClosures.add(fn);
+    };
     const eligibleSpeculativeClosure = (
         alloc: Allocation,
     ): alloc is IrFunction =>
@@ -5516,28 +5544,32 @@ export function analyzeNativeAllocations(
         )
             continue;
         const name = call.callee.name;
-        const candidates = new Map<IrFunction, IrClosedMethodTarget>();
+        const candidates = new Set<IrFunction>();
         for (const receiver of holds(call.callee.receiver)) {
             if (!isLayout(receiver)) continue;
             for (const held of fields.get(`${receiver.id}.${name}`)?.values ??
                 []) {
-                if (eligibleSpeculativeClosure(held))
-                    candidates.set(held, { kind: "closure", fn: held });
+                if (eligibleSpeculativeClosure(held)) candidates.add(held);
             }
         }
-        if (candidates.size === 0) {
-            for (const fn of closuresByPropertyName.get(name) ?? [])
-                candidates.set(fn, { kind: "closure", fn });
-        }
-        if (candidates.size > 0 && candidates.size <= 2) {
-            const ordered = [...candidates.values()].sort(
-                (a, b) => a.fn.id - b.fn.id,
-            );
-            speculativeMethodCalls.set(call, ordered);
-            for (const target of ordered)
-                speculativeMethodClosures.add(target.fn);
-        }
+        speculate(
+            speculativeMethodCalls,
+            call,
+            candidates.size > 0
+                ? candidates
+                : (closuresByPropertyName.get(name) ?? candidates),
+        );
     }
+    // A function value's call: the closures its callee holds.
+    for (const call of valueCalls)
+        if (call.callee.kind === "value")
+            speculate(
+                speculativeValueCalls,
+                call,
+                new Set(
+                    holds(call.callee.value).filter(eligibleSpeculativeClosure),
+                ),
+            );
     // A field closure on a native struct whose field degraded to `Value`
     // (e.g. united multi-arity field closures) is invoked dynamically via
     // `bbl::ir::call` in `emit-cpp.ts`, so its dynamic Args thunk is live.
@@ -5576,7 +5608,8 @@ export function analyzeNativeAllocations(
         reachableFunctions,
         closedMethodClosures,
         speculativeMethodCalls,
-        speculativeMethodClosures,
+        speculativeValueCalls,
+        speculativeClosures,
         settledAsync,
         promises,
         untrackedPlaces,

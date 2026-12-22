@@ -4931,3 +4931,188 @@ console.log(bits(), hash(1.5, -2.25), hash(0, 0), ranges());
     );
     return expectNodeOutput(t, "typed-buffer-view", cpp, source);
 });
+
+test("calls the typed body of a closure a dynamically held function value is, another function dynamically, as Node does", (t) => {
+    const source = `
+type Op = (x: number) => number;
+function scale(k: number): Op {
+    return (x: number): number => x * k;
+}
+function apply(fn: unknown, x: number): number {
+    return (fn as Op)(x) + 1;
+}
+let calls = 0;
+function bump(): number {
+    return ++calls;
+}
+function biased(fn: unknown, x: number): number {
+    return (fn as (x: number, extra: number) => number)(x, bump());
+}
+function receiver(fn: unknown): string {
+    return (fn as () => string)();
+}
+let total = 0;
+for (let i = 0; i < 4; i++) total += apply(scale(i), i);
+total += apply((x: number): number => x - 100, 7);
+total += apply(Math.abs, -7);
+const withDefault = (x: number, bias = 10): number => x + bias;
+total += biased(withDefault, 2) + biased(Math.abs, -3);
+const self = function (this: unknown): string {
+    return typeof this;
+};
+console.log(total, calls, receiver(self), receiver(() => "arrow"));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "speculative-value-call.ts",
+    });
+    // Each closure the parameter may hold: its typed body over its
+    // environment, the number passed and returned unboxed.
+    assert.match(
+        cpp,
+        /\[&\]\(const bbl::ir::Value& (t\d+)\) -> double \{ if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\1, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<env_\d+>\(\1, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(\2->c0, l\d+_x\);/,
+    );
+    // Another function (`Math.abs`): the dynamic call, its result unboxed.
+    assert.match(
+        cpp,
+        /return bbl::ir::unbox<double>\(bbl::ir::call\(t\d+, bbl::ir::Value\(\), std::array<bbl::ir::Value, 1>\{bbl::ir::box\(l\d+_x\)\}\)\); \}\(l\d+_fn\)/,
+    );
+    // A defaulted parameter takes the argument present; a function reading
+    // `this` takes undefined, as the dynamic call gives it.
+    assert.match(
+        cpp,
+        /calls_tagged_closure<env_\d+>\(t\d+, &f\d+_withDefault_tag\)\) return f\d+_withDefault\(l\d+_x, std::optional<double>\(f\d+_bump\(\)\)\);/,
+    );
+    assert.match(
+        cpp,
+        /calls_tagged_closure<env_\d+>\(t\d+, &f\d+_self_tag\)\) return f\d+_self\(bbl::ir::Value\(\)\);/,
+    );
+    return expectNodeOutput(t, "speculative-value-call", cpp, source);
+});
+
+test("writes and reads a typed array held as a value through a native handle of its elements, one object to every holder, as Node does", (t) => {
+    const source = `
+function poke(value: unknown): void {
+    (value as Float32Array)[2] = 42;
+}
+function build(count: number, sink: unknown[]): Float32Array {
+    const data = new Float32Array(count);
+    const bytes = new Uint8Array(count);
+    for (let i = 0; i < count; i++) {
+        data[i] = i * 0.5;
+        bytes[i] = i * 100;
+    }
+    const holder: Record<string, unknown> = {};
+    holder[["da", "ta"].join("")] = data;
+    sink.push(holder, data, bytes);
+    poke(holder["data"]);
+    data[count] = 5;
+    bytes[1]++;
+    let sum = 0;
+    for (let i = 0; i <= count; i++) sum += data[i]! + bytes[i]!;
+    sink.push(sum, data[count] === undefined);
+    return data;
+}
+const sink: unknown[] = [];
+const made = build(4, sink);
+const held = (sink[0] as Record<string, unknown>)["data"] as Float32Array;
+held[1] = 9;
+console.log(made === held, made === sink[1], made[1], made[2], (sink[2] as Uint8Array)[3], sink[3], sink[4]);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "typed-value-handle.ts",
+    });
+    // The arrays escape (a dynamic object, an unknown list, a returned
+    // value hold them): each is one dynamic object, and its function's
+    // number stores and reads go through a native handle sharing its
+    // elements.
+    assert.match(
+        cpp,
+        /bbl::ir::Value (l\d+_data) = bbl::ir::make_typed<float>\([^;]*\);\s+\[\[maybe_unused\]\] bbl::js::TypedArray<float> \1_typed = bbl::ir::typed_array<float>\(\1, "A typed array"\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<std::uint8_t> (l\d+_bytes)_typed = bbl::ir::typed_array<std::uint8_t>\(\1, "A typed array"\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::typed_array_write\(l\d+_data_typed, t\d+, \(l\d+_i \* 0\.5\)\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::typed_array_write\(l\d+_bytes_typed, t\d+, \(l\d+_i \* 100\.0\)\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::number_at\(l\d+_data_typed, l\d+_i\) \+ bbl::js::number_at\(l\d+_bytes_typed, l\d+_i\)/,
+    );
+    // Another holder of the object (a parameter, a global) stores dynamically.
+    assert.match(cpp, /bbl::ir::set_element<float>\(t\d+, t\d+, 42\.0\);/);
+    assert.doesNotMatch(cpp, /set_element<float>\([^;]*l\d+_i/);
+    return expectNodeOutput(t, "typed-value-handle", cpp, source);
+});
+
+test("loops over a native array a binding keeps by reference, a captured one its closure only reads taken by reference, as Node does", (t) => {
+    const source = `
+function total(values: number[]): () => number {
+    return () => {
+        let sum = 0;
+        for (const v of values) sum += v;
+        return sum;
+    };
+}
+function grower(values: number[]): () => number {
+    return () => {
+        let sum = 0;
+        for (const v of values) {
+            if (v === 1 && values.length < 6) values.push(9);
+            sum += v;
+        }
+        return sum;
+    };
+}
+function swapped(values: number[]): number {
+    let current = values;
+    let sum = 0;
+    for (const v of current) {
+        sum += v;
+        if (v === 2) current = [100];
+    }
+    return sum + current.length;
+}
+async function waited(values: number[]): Promise<number> {
+    let sum = 0;
+    for (const v of values) sum += await Promise.resolve(v);
+    return sum;
+}
+const xs = [1, 2, 3];
+const sum = total(xs);
+const grow = grower(xs);
+xs.push(4);
+console.log(sum(), grow(), sum(), swapped(xs));
+waited(xs).then((n) => console.log(n));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "for-of-array-binding.ts",
+    });
+    // A closure that only loops over its captured array takes it by
+    // reference, and the loop holds that binding by reference.
+    assert.match(
+        cpp,
+        /double f\d+_anonymous\(\[\[maybe_unused\]\] const bbl::js::Array<double>& (l\d+_values)\) \{\s+\[\[maybe_unused\]\] double l\d+_sum = 0\.0;\s+\{\s+const auto& t\d+ = \1;/,
+    );
+    // One that pushes takes its own handle; its binding still keeps its
+    // value, so the loop sees the growth through it.
+    assert.match(
+        cpp,
+        /double f\d+_anonymous\(\[\[maybe_unused\]\] bbl::js::Array<double> (l\d+_values)\) \{\s+\[\[maybe_unused\]\] double l\d+_sum = 0\.0;\s+\{\s+const auto& t\d+ = \1;/,
+    );
+    // A reassigned binding, and a loop that awaits, keep a handle of their own.
+    assert.match(cpp, /const auto t\d+ = bbl::ir::read_now\(l\d+_current\);/);
+    assert.match(
+        cpp,
+        /f\d+_waited_async\(\[\[maybe_unused\]\] bbl::js::Array<double> (l\d+_values)\) \{\s+\[\[maybe_unused\]\] double l\d+_sum = 0\.0;\s+\{\s+const auto t\d+ = \1;/,
+    );
+    return expectNodeOutput(t, "for-of-array-binding", cpp, source, {
+        settled: true,
+    });
+});

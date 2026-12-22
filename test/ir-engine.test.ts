@@ -10845,6 +10845,63 @@ main().catch(console.error);
     );
 });
 
+test("keeps the Float32Arrays a geometry update takes as optional streams native, one that may be absent optional", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, startEngine, updateMeshGeometry } from "babylon-lite";
+function streams(count: number, colored: boolean): { uvs: Float32Array; colors: Float32Array | undefined } {
+    const uvs = new Float32Array(count * 2);
+    for (let i = 0; i < uvs.length; i++) uvs[i] = i / uvs.length;
+    let colors: Float32Array | undefined;
+    if (colored) {
+        const made = new Float32Array(count * 4);
+        for (let i = 0; i < made.length; i++) made[i] = 1;
+        colors = made;
+    }
+    return { uvs, colors };
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const indices = new Uint32Array([0, 1, 2]);
+    const mesh = createMeshFromData(engine, "tri", positions, normals, indices);
+    addToScene(scene, mesh);
+    const uvs = new Float32Array(6);
+    for (let i = 0; i < 6; i++) uvs[i] = i * 0.1;
+    const extra = streams(3, Math.random() > 0.5);
+    updateMeshGeometry(engine, mesh, positions, normals, indices, uvs, extra.uvs, undefined, extra.colors);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "optional-geometry-streams.ts" },
+    );
+    // Each stream's array is native where it is made and filled.
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<float> (l\d+_uvs) = bbl::ir::native_typed_of_length<float>\(6\.0\);[\s\S]*?bbl::js::typed_array_write\(\1, t\d+, \(l\d+_i \* 0\.1\)\);/,
+    );
+    assert.match(
+        cpp,
+        /std::optional<bbl::js::TypedArray<float>> l\d+_colors\{\};/,
+    );
+    assert.doesNotMatch(cpp, /set_element<float>/);
+    // The update takes each as it is held: native, optional, undefined.
+    assert.match(
+        cpp,
+        /bbl::update_mesh_geometry\(l\d+_engine, l\d+_mesh, l\d+_positions, l\d+_normals, l\d+_indices, bbl::ir::optional_typed_array<float>\(l\d+_uvs, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_extra->f0_uvs, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(bbl::ir::Value\(\), "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_extra->f1_colors, "updateMeshGeometry"\)\);/,
+    );
+    buildIrNative(
+        t,
+        "ir-engine-native/optional-geometry-streams",
+        cpp,
+        manifest.features,
+    );
+});
+
 test("re-registers a scene after a topology change and reads its rebuild sentinel through a view alias", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, rebuildSceneRenderables, registerScene, removeFromScene, startEngine, unregisterScene } from "babylon-lite";
