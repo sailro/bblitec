@@ -364,7 +364,7 @@ test("minimal mode has dedicated MSVC and clang-cl size flags", () => {
     assert.match(block, /INTERFACE -Os -ffunction-sections/);
 });
 
-test("speed builds fold what nothing reaches and round with SSE4.1 on x64 clang-cl alone", () => {
+test("speed builds drop what nothing reaches without folding, and round with SSE4.1 on x64 clang-cl alone", () => {
     const cmake = readFileSync("native/CMakeLists.txt", "utf8");
     const start = cmake.indexOf(
         "\nelseif(MSVC)",
@@ -375,8 +375,10 @@ test("speed builds fold what nothing reaches and round with SSE4.1 on x64 clang-
     assert.match(block, /bblite_core INTERFACE \/Gy \/Gw\)/);
     assert.match(
         block,
-        /\$<\$<CONFIG:Release,RelWithDebInfo>:\/OPT:REF;\/OPT:ICF;\/INCREMENTAL:NO>/,
+        /\$<\$<CONFIG:Release,RelWithDebInfo>:\/OPT:REF;\/OPT:NOICF;\/INCREMENTAL:NO>/,
     );
+    // Folding would give identical one-byte type tags one address.
+    assert.doesNotMatch(block, /\/OPT:ICF/);
     assert.match(
         block,
         /CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND\s+CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"\)[\s\S]*\/clang:-msse4\.1>/,

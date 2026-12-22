@@ -975,13 +975,16 @@ if(BBLITE_MINSIZE)
     endif()
 elseif(MSVC)
     # Speed builds keep each function and datum in its own section, so the
-    # linker drops and folds what nothing reaches. /DEBUG turns both off
-    # unless they are stated, also when the LINK environment variable
-    # supplies it; they exclude incremental linking.
+    # linker drops what nothing reaches. It folds nothing: identical
+    # read-only data would share one address, and the one-byte type tags
+    # (engine_object_tag, BaseEventRef::type_tag, a closure's tag) are
+    # identities by address. /DEBUG changes both defaults unless they are
+    # stated, also when the LINK environment variable supplies it; dropping
+    # excludes incremental linking.
     target_compile_options(bblite_core INTERFACE /Gy /Gw)
     target_link_options(
         bblite_native
-        PRIVATE "$<$<CONFIG:Release,RelWithDebInfo>:/OPT:REF;/OPT:ICF;/INCREMENTAL:NO>"
+        PRIVATE "$<$<CONFIG:Release,RelWithDebInfo>:/OPT:REF;/OPT:NOICF;/INCREMENTAL:NO>"
     )
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
        CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")

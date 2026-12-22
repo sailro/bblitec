@@ -253,6 +253,7 @@ import {
 import {
     accessorNames,
     hasEffects,
+    keyMayRunAccessor,
     primitiveType,
     primitiveValue,
     readsNoState,
@@ -1364,18 +1365,11 @@ function runSummary(
         for (let current = cls; current; current = current.base)
             if (current.construct) runs.add(current.construct);
     };
-    // A key that may name an accessor (`readsRunAccessor`).
-    const keyed = (index: IrExpression): boolean =>
-        !(
-            index.kind === "constant" &&
-            (typeof index.value === "number" ||
-                typeof index.value === "string") &&
-            !accessors.has(String(index.value))
-        );
     const stores = (target: IrPlace): void => {
         if (
             (target.kind === "property" && accessors.has(target.name)) ||
-            (target.kind === "element" && keyed(target.index)) ||
+            (target.kind === "element" &&
+                keyMayRunAccessor(target.index, accessors)) ||
             (target.kind === "private" &&
                 target.name.member.kind === "accessor")
         )
@@ -1456,7 +1450,8 @@ function runSummary(
                 if (accessors.has(expression.name)) opaque = true;
                 return;
             case "element":
-                if (keyed(expression.index)) opaque = true;
+                if (keyMayRunAccessor(expression.index, accessors))
+                    opaque = true;
                 return;
             case "private": {
                 const member = expression.name.member;
@@ -1696,6 +1691,9 @@ function initializedConstants(program: IrProgram): {
             const initializer = unview(statement.initializer);
             if (initializer.kind === "closure" && !local.reassigned) {
                 bound.set(local, initializer.function);
+                // A function that ran read the binding ahead of it, and
+                // holds this value when it runs again.
+                if (read.has(local)) make(initializer.function);
                 continue;
             }
             if (
@@ -7101,6 +7099,7 @@ class ProgramEmitter {
             !fn.generator &&
             !this.constructors.has(fn) &&
             !this.withSelf.has(fn) &&
+            this.cellCaptures(fn).length === 0 &&
             this.storage.reachable(fn) &&
             scalar(held(this.resultRepresentation(fn))) &&
             fn.parameters.every(

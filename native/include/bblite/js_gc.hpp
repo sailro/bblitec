@@ -506,7 +506,8 @@ struct CountedNodeGuard {
  * the cells, records and containers a frame creates and drops reuse their
  * memory instead of reaching the heap each time. `Free` releases an item the
  * list does not keep. An item released on another thread joins that
- * thread's list. Inline fixed storage keeps a list one allocation.
+ * thread's list. Inline fixed storage keeps a list one allocation, which the
+ * thread's first release of an item makes (`recycled_list`).
  */
 template <typename Item, std::size_t Kept, typename Free> struct RecycledList {
     RecycledList() noexcept = default;
@@ -581,13 +582,26 @@ template <typename List> [[nodiscard]] BBLITE_NOINLINE List* init_recycled_list(
     return thread_list<List>;
 }
 
-/** The thread's list, created on first use; null once the thread is tearing down. */
+/**
+ * The thread's list for an item to release, created by the first release;
+ * null once the thread is tearing down.
+ */
 template <typename List> [[nodiscard]] List* recycled_list() noexcept {
     if (thread_list<List> != nullptr) [[likely]]
         return thread_list<List>;
     if (thread_list_retired<List>) [[unlikely]]
         return nullptr;
     return init_recycled_list<List>();
+}
+
+/**
+ * An item the thread's list keeps, or null. A list no release created keeps
+ * none, and a take creates none: an allocation reaches the heap for its item
+ * alone.
+ */
+template <typename List> [[nodiscard]] auto* take_recycled() noexcept {
+    List* list = thread_list<List>;
+    return list != nullptr ? list->take() : nullptr;
 }
 
 template <typename T> struct FreeBlock {
@@ -613,16 +627,15 @@ inline void destroy_recycled_node(Block* block) noexcept {
 /** Allocates, constructs, and (when traceable) GC-attaches a recycled `gc::Node` block. */
 template <typename Block, typename Tag, bool Traceable, typename... Args>
 [[nodiscard]] BBLITE_NOINLINE inline Block* create_recycled_node(Args&&... args) {
-    Block* raw = nullptr;
-    if (auto* list = recycled_list<RecycledBlocks<Block, Tag>>())
-        raw = list->take();
+    Block* raw = take_recycled<RecycledBlocks<Block, Tag>>();
     if (raw == nullptr)
         raw = std::allocator<Block>{}.allocate(1);
     Block* built = nullptr;
     try {
         built = ::new (static_cast<void*>(raw)) Block(std::forward<Args>(args)...);
     } catch (...) {
-        auto* list = recycled_list<RecycledBlocks<Block, Tag>>();
+        // An allocation creates no list, also where its construction fails.
+        auto* list = thread_list<RecycledBlocks<Block, Tag>>;
         if (list == nullptr || !list->keep(raw))
             std::allocator<Block>{}.deallocate(raw, 1);
         throw;
@@ -649,17 +662,17 @@ template <typename T, typename Tag> struct RecycledBlockAllocator {
     };
     [[nodiscard]] T* allocate(std::size_t count) {
         if (count == 1) {
-            if (auto* list = recycled_list<RecycledBlocks<T, Tag>>()) {
-                if (T* block = list->take())
-                    return block;
-            }
+            if (T* block = take_recycled<RecycledBlocks<T, Tag>>())
+                return block;
         }
         return std::allocator<T>{}.allocate(count);
     }
     void deallocate(T* block, std::size_t count) noexcept {
-        auto* list = thread_list<RecycledBlocks<T, Tag>>;
-        if (count == 1 && list != nullptr && list->keep(block))
-            return;
+        if (count == 1) {
+            auto* list = recycled_list<RecycledBlocks<T, Tag>>();
+            if (list != nullptr && list->keep(block))
+                return;
+        }
         std::allocator<T>{}.deallocate(block, count);
     }
     template <typename U>

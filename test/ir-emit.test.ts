@@ -289,6 +289,25 @@ console.log(seen, readEarly(), READ_EARLY, FREE, STEP);
     });
 });
 
+test("a constant read by a function value bound after a function that reads its binding ran keeps its check", (t) => {
+    // `callEarly` ran, and failed, before `early` held its function: its
+    // next run calls that function, which reads `LATE` ahead of it.
+    const source = `
+function callEarly(): number { const f = early; return f(); }
+try { callEarly(); } catch {}
+const early = () => LATE;
+let failed = "";
+try { callEarly(); } catch { failed = "unset"; }
+const LATE = 7;
+console.log(failed, callEarly());
+`;
+    const { cpp } = compileIrSource(source, { fileName: "rebound.ts" });
+    assert.doesNotMatch(cpp, /constexpr \w+ g\d+_LATE\b/);
+    assert.match(cpp, /^thread_local bbl::ir::Binding<double> g\d+_LATE;$/m);
+    assert.match(cpp, /g\d+_LATE\.ref\("LATE"\)/);
+    return expectNodeOutput(t, "constants-rebound", cpp, source);
+});
+
 test("the access sites of a unit share one block of inline caches their thread makes at its first access", (t) => {
     const source = `
 class Counter {

@@ -113,9 +113,24 @@ export function accessorNames(program: IrProgram): ReadonlySet<string> {
 }
 
 /**
+ * Whether an element's key may name an accessor: any key but a constant
+ * number or string none of `accessors` (`accessorNames`) runs for.
+ */
+export function keyMayRunAccessor(
+    index: IrExpression,
+    accessors: ReadonlySet<string>,
+): boolean {
+    return !(
+        index.kind === "constant" &&
+        (typeof index.value === "number" || typeof index.value === "string") &&
+        !accessors.has(String(index.value))
+    );
+}
+
+/**
  * Whether evaluating the expression may run an accessor: a read of a name
- * one of `accessors` (`accessorNames`) runs for, or by a key other than
- * a constant none runs for.
+ * one of `accessors` (`accessorNames`) runs for, or by a key that may name
+ * one (`keyMayRunAccessor`).
  */
 export function readsRunAccessor(
     expression: IrExpression,
@@ -127,12 +142,7 @@ export function readsRunAccessor(
             (value.kind === "property" && accessors.has(value.name)) ||
             value.kind === "super-property" ||
             (value.kind === "element" &&
-                !(
-                    value.index.kind === "constant" &&
-                    (typeof value.index.value === "number" ||
-                        typeof value.index.value === "string") &&
-                    !accessors.has(String(value.index.value))
-                ))
+                keyMayRunAccessor(value.index, accessors))
         )
             runs = true;
     }).expression(expression);

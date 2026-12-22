@@ -222,13 +222,13 @@ using RecycledBufferOwners =
 
 template <typename T> struct RecycleBufferOwner {
     void operator()(BufferOwner<std::vector<T>>* owner) const noexcept {
-        auto* list = thread_list<RecycledBufferOwners<T>>;
-        if (!owner->detached && list != nullptr &&
-            owner->storage.capacity() <= recycled_vector_capacity) {
-            owner->storage.clear();
-            const std::uint8_t allocs = owner->storage.capacity() > 0 ? 2u : 1u;
-            if (list->keep(owner, allocs))
-                return;
+        if (!owner->detached && owner->storage.capacity() <= recycled_vector_capacity) {
+            if (auto* list = recycled_list<RecycledBufferOwners<T>>()) {
+                owner->storage.clear();
+                const std::uint8_t allocs = owner->storage.capacity() > 0 ? 2u : 1u;
+                if (list->keep(owner, allocs))
+                    return;
+            }
         }
         delete owner;
     }
@@ -237,9 +237,7 @@ template <typename T> struct RecycleBufferOwner {
 template <class T, class Fill>
 std::shared_ptr<std::vector<T>> make_recycled_buffer_storage(bool*& detached, Fill&& fill) {
     using Owner = BufferOwner<std::vector<T>>;
-    Owner* owner = nullptr;
-    if (auto* list = recycled_list<RecycledBufferOwners<T>>())
-        owner = list->take();
+    Owner* owner = take_recycled<RecycledBufferOwners<T>>();
     if (owner == nullptr)
         owner = new Owner();
     owner->detached = false;
@@ -1511,12 +1509,13 @@ template <typename Vector> using RecycledVectors = RecycledList<Vector, 256, Del
 /** Returns a vector to its thread's list, cleared, or frees it. */
 template <typename Vector> struct RecycleVector {
     void operator()(Vector* vector) const noexcept {
-        auto* list = thread_list<RecycledVectors<Vector>>;
-        if (list != nullptr && vector->capacity() <= recycled_vector_capacity) {
-            vector->clear();
-            const std::uint8_t allocs = vector->capacity() > 0 ? 2u : 1u;
-            if (list->keep(vector, allocs))
-                return;
+        if (vector->capacity() <= recycled_vector_capacity) {
+            if (auto* list = recycled_list<RecycledVectors<Vector>>()) {
+                vector->clear();
+                const std::uint8_t allocs = vector->capacity() > 0 ? 2u : 1u;
+                if (list->keep(vector, allocs))
+                    return;
+            }
         }
         delete vector;
     }
@@ -1528,9 +1527,7 @@ template <typename Vector> struct RecycleVector {
  */
 template <typename Vector, typename Fill>
 [[nodiscard]] std::shared_ptr<Vector> make_recycled_vector(Fill&& fill) {
-    Vector* vector = nullptr;
-    if (auto* list = recycled_list<RecycledVectors<Vector>>())
-        vector = list->take();
+    Vector* vector = take_recycled<RecycledVectors<Vector>>();
     if (vector == nullptr)
         vector = new Vector();
     try {
