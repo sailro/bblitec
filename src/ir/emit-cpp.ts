@@ -266,6 +266,7 @@ import {
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
+import { findStackStructs, type StackStructs } from "./stack-structs.js";
 import {
     calledFunction,
     constantIndex,
@@ -1032,6 +1033,8 @@ interface Spelled {
     readonly awaitNode?: ts.Node;
     /** Whether spelling this value emitted a narrowing conversion that may throw (`present_optional`, `unbox`). */
     readonly throws?: true;
+    /** Whether `cpp` is the native struct `held` names itself (`native_N`), new and by value, where `held` is a reference to one (`StackStructs`). */
+    readonly stack?: true;
 }
 
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
@@ -1113,6 +1116,8 @@ interface Scope {
     /** Factored prepared engine calls mapped to their shared post-creation helper lambda name. */
     readonly factoredCalls?: ReadonlyMap<IrExpression, string>;
     readonly result: Held;
+    /** Whether the body returns the native struct `result` names by value (`StackStructs.functions`). */
+    readonly stackResult?: true;
     /** Whether `self`, the receiver, is in scope. */
     readonly self: boolean;
     /** The locals the body may name: its own, its parameters' and its captures. */
@@ -2032,6 +2037,8 @@ class ProgramEmitter {
     private labels = 0;
     /** Active scopes tracking whether an IR `await` was emitted within them. */
     private readonly awaitStack: (ts.Node | undefined)[] = [];
+    /** The native structs held on the stack, which no reference holds. */
+    private readonly stackStructs: StackStructs;
 
     /** In collect mode, the functions, classes and globals a refusal skipped. */
     private readonly refused = new Set<IrFunction | IrClass | IrLocal>();
@@ -2151,6 +2158,17 @@ class ProgramEmitter {
         this.findReceivers();
         this.findPrivateNames();
         this.accessorNames = accessorNames(program);
+        this.stackStructs = findStackStructs(program, storage, {
+            defined: (fn) =>
+                fn !== program.entry &&
+                !this.constructors.has(fn) &&
+                !engineProgram?.absorbed.has(fn),
+            variable: (local) =>
+                !this.globals.has(local) && !this.isEngineLocal(local),
+            fieldOwner: (object) =>
+                this.engineTypeOf(object, true) === undefined &&
+                presentEngineHandleKind(unview(object).type) === undefined,
+        });
     }
 
     public emitUnits(entrySource?: string): EmittedProgram {
@@ -2327,16 +2345,19 @@ class ProgramEmitter {
                     ? [this.defaultsHead(fn)]
                     : [],
             )[0];
+            const stack = this.stackStructs.functions.has(fn);
             const lines = this.lines(fn, () => [
                 `${leaf ? "inline " : ""}${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
                 ...(overload ? [`${leaf ? "inline " : ""}${overload};`] : []),
                 ...(tagged ? [`inline constexpr char ${fnName}_tag = 0;`] : []),
+                ...(stack ? [`${this.stackResultHead(fn)};`] : []),
             ]);
             if (lines.length > 0) {
                 forwardDeclEntries.push({
                     names: [
                         settled ? `${fnName}_async` : fnName,
                         ...(tagged ? [`${fnName}_tag`] : []),
+                        ...(stack ? [this.stackResultName(fn)] : []),
                     ],
                     text: lines.join("\n"),
                 });
@@ -7727,6 +7748,24 @@ class ProgramEmitter {
         return `${this.heldType(held(this.resultRepresentation(fn)))} ${this.functionNames.get(fn)!}(${this.parameterList(fn)})`;
     }
 
+    /** The body of a function of `StackStructs.functions`, which returns its native struct by value. */
+    private stackResultName(fn: IrFunction): string {
+        return `${this.functionNames.get(fn)!}_struct`;
+    }
+
+    private stackResultHead(fn: IrFunction): string {
+        return `${this.stackStructType(held(this.resultRepresentation(fn)))} ${this.stackResultName(fn)}(${this.parameterList(fn)})`;
+    }
+
+    /** A function's inputs as its parameter list names them: its cells, its receiver, its parameters. */
+    private inputNames(fn: IrFunction): string[] {
+        return [
+            ...this.cellCaptures(fn).map((local) => this.localName(local)),
+            ...(this.withSelf.has(fn) ? ["self"] : []),
+            ...fn.parameters.map((parameter) => this.parameterName(parameter)),
+        ];
+    }
+
     /** What an async function's coroutine settles its promise with: its native result (`IrStorage.settled`), else a value. */
     private settledHeld(fn: IrFunction): Held {
         const settled = this.storage.settled(fn);
@@ -8028,6 +8067,21 @@ class ProgramEmitter {
             fn.async && !fn.generator ? this.settledHeld(fn) : result,
         );
         if (fn.generator) return this.generatorDefinition(fn, scope);
+        // A body returning its struct by value, and the function allocating
+        // it for the calls and values that hold a reference.
+        if (this.stackStructs.functions.has(fn))
+            return [
+                `${this.stackResultHead(fn)} {`,
+                ...indent(
+                    this.functionBody(fn, { ...scope, stackResult: true }),
+                ),
+                "}",
+                "",
+                `${this.functionHead(fn)} {`,
+                `${indentUnit}return bbl::js::make_ref<${this.stackStructType(result)}>(${this.stackResultName(fn)}(${this.inputNames(fn).join(", ")}));`,
+                "}",
+                "",
+            ];
         if (!fn.async)
             return [
                 `${this.functionHead(fn)} {`,
@@ -8049,11 +8103,7 @@ class ProgramEmitter {
                 `An async function's result is held as ${formatHeld(result)}, not as its promise.`,
             );
         const coroutine = `${this.functionNames.get(fn)!}_async`;
-        const inputs = [
-            ...this.cellCaptures(fn).map((local) => this.localName(local)),
-            ...(this.withSelf.has(fn) ? ["self"] : []),
-            ...fn.parameters.map((parameter) => this.parameterName(parameter)),
-        ];
+        const inputs = this.inputNames(fn);
         return [
             `${this.coroutineHead(fn)} {`,
             ...indent(this.functionBody(fn, scope)),
@@ -9129,6 +9179,22 @@ class ProgramEmitter {
             }
             case "declare": {
                 const local = statement.local;
+                // A struct on the stack, which the local's reads reach
+                // through its address, as they reach a referenced one.
+                if (
+                    statement.initializer &&
+                    this.stackStructs.locals.has(local)
+                ) {
+                    const name = this.localName(local);
+                    const struct = this.stackStruct(
+                        statement.initializer,
+                        scope,
+                    );
+                    return [
+                        `[[maybe_unused]] ${this.spelledType(struct)} ${name}_struct = ${struct.cpp};`,
+                        `[[maybe_unused]] ${this.spelledType(struct)}* const ${name} = &${name}_struct;`,
+                    ];
+                }
                 if (
                     !local.reassigned &&
                     statement.initializer &&
@@ -9295,6 +9361,8 @@ class ProgramEmitter {
         }
         if (scope.generator) return [...prefix, "co_return;"];
         if (scope.async) return [...prefix, ...this.asyncReturn(value, scope)];
+        if (scope.stackResult && value)
+            return [...prefix, `return ${this.stackStruct(value, scope).cpp};`];
         if (scope.result === "void") {
             if (!value) return [...prefix, "return;"];
             const discarded = this.unconverted(value, scope);
@@ -10344,6 +10412,7 @@ class ProgramEmitter {
             ),
             held: combined.held,
             ...(combined.promise ? { promise: true as const } : {}),
+            ...(combined.stack ? { stack: true as const } : {}),
         };
     }
 
@@ -10401,8 +10470,17 @@ class ProgramEmitter {
 
     /** The C++ type of a spelled value. */
     private spelledType(spelled: Spelled): string {
+        if (spelled.stack) return this.stackStructType(spelled.held);
         const type = this.heldType(spelled.held);
         return spelled.promise ? `bbl::js::Promise<${type}>` : type;
+    }
+
+    /** The native struct `kind` holds a reference to, as the stack holds it (`StackStructs`). */
+    private stackStructType(kind: Held): string {
+        const struct = structOf(kind);
+        if (struct === undefined)
+            throw new Error(`No native struct is held as ${formatHeld(kind)}.`);
+        return `native_${struct}`;
     }
 
     /** The expression's C++ as it is naturally held. */
@@ -10569,6 +10647,32 @@ class ProgramEmitter {
                     return refuse(
                         node,
                         "An optional link outside its optional chain is not spelled.",
+                    );
+                // A field of the struct a call's body returns by value.
+                const owner = unview(expression.object);
+                if (this.stackStructs.calls.has(owner)) {
+                    const struct = this.stackStruct(owner, scope);
+                    const member = this.nativeField(
+                        structOf(struct.held)!,
+                        expression.name,
+                        node,
+                    );
+                    return {
+                        cpp: `${struct.cpp}.${member.cpp}`,
+                        held: member.held,
+                    };
+                }
+                // A field of a struct on the stack: its own, whatever an
+                // engine object's property of that name is.
+                if (
+                    owner.kind === "local" &&
+                    this.stackStructs.locals.has(owner.local)
+                )
+                    return this.propertyRead(
+                        this.spell(expression.object, scope),
+                        expression.name,
+                        node,
+                        expression,
                     );
                 const field = this.staticField(
                     expression.object,
@@ -14776,10 +14880,29 @@ class ProgramEmitter {
         return kind === "void" ? "value" : kind;
     }
 
-    /** A literal: its layout's shape, the values in order (a braced list evaluates in order). */
+    /**
+     * A new native struct by value (`Spelled.stack`): the object literal
+     * `value` is under its views, or the call of its function's body
+     * (`StackStructs.calls`).
+     */
+    private stackStruct(value: IrExpression, scope: Scope): Spelled {
+        const made = unview(value);
+        if (made.kind === "call" && this.stackStructs.calls.has(made))
+            return this.call(made, scope, false, true);
+        if (made.kind === "object" && structOf(this.heldOf(made)) !== undefined)
+            return this.objectLiteral(made, scope, true);
+        throw new Error("No native struct is made by value here.");
+    }
+
+    /**
+     * A literal: its layout's shape, the values in order (a braced list
+     * evaluates in order). `stack`: a native struct's, by value
+     * (`Spelled.stack`).
+     */
     private objectLiteral(
         expression: IrExpression & { kind: "object" },
         scope: Scope,
+        stack = false,
     ): Spelled {
         const kind = this.heldOf(expression);
         // A dictionary (`Record<string, V>`), empty or initialized with fields in order.
@@ -14814,6 +14937,7 @@ class ProgramEmitter {
                 native,
                 expression.node,
                 scope,
+                stack,
             );
         const layout = expression.layout;
         const shape = this.shapeNames.get(layout);
@@ -15026,7 +15150,8 @@ class ProgramEmitter {
 
     /**
      * A literal storage holds natively: its struct, the values evaluated in
-     * the literal's order, into temporaries where the struct's differs.
+     * the literal's order, into temporaries where the struct's differs; a
+     * reference to it, or with `stack` the struct itself (`Spelled.stack`).
      */
     private nativeStructLiteral(
         entries: readonly {
@@ -15036,9 +15161,13 @@ class ProgramEmitter {
         struct: number,
         node: ts.Node,
         scope: Scope,
+        stack = false,
     ): Spelled {
         const kind: Held = heldStruct(struct);
         const type = `native_${struct}`;
+        const made = (value: string): string =>
+            stack ? value : `bbl::js::make_ref<${type}>(${value})`;
+        const form = stack ? { stack: true as const } : {};
         const structMeta = this.nativeStruct(struct);
         const fields = structMeta.fields;
         const { value: values, awaitNode } = this.trackAwait(() =>
@@ -15070,18 +15199,22 @@ class ProgramEmitter {
                 .join(", ");
         if (ordered.every((value, index) => value === values[index]))
             return {
-                cpp: `bbl::js::make_ref<${type}>(${type}{${initializers((index) => values[index]!.cpp)}})`,
+                cpp: made(
+                    `${type}{${initializers((index) => values[index]!.cpp)}}`,
+                ),
                 held: kind,
+                ...form,
                 ...(awaitNode ? { awaitNode } : {}),
             };
         const temporaries = values.map(() => this.temporary());
         return {
             cpp: this.immediate(
-                this.heldType(kind),
-                `${values.map((value, index) => `auto ${temporaries[index]!} = ${value.cpp};`).join(" ")} return bbl::js::make_ref<${type}>(${type}{${initializers((index) => (copiesTrivially(values[index]!.member.held) ? temporaries[index]! : `std::move(${temporaries[index]!})`))}});`,
+                this.spelledType({ cpp: type, held: kind, ...form }),
+                `${values.map((value, index) => `auto ${temporaries[index]!} = ${value.cpp};`).join(" ")} return ${made(`${type}{${initializers((index) => (copiesTrivially(values[index]!.member.held) ? temporaries[index]! : `std::move(${temporaries[index]!})`))}}`)};`,
                 awaitNode,
             ),
             held: kind,
+            ...form,
         };
     }
 
@@ -15911,10 +16044,15 @@ class ProgramEmitter {
         );
     }
 
+    /**
+     * A call. `stack`: a call of `StackStructs.calls`, of its function's
+     * body that returns its native struct by value (`Spelled.stack`).
+     */
     private call(
         expression: IrExpression & { kind: "call" },
         scope: Scope,
         awaited = false,
+        stack = false,
     ): Spelled {
         const node = expression.node;
         const callee = expression.callee;
@@ -15959,16 +16097,22 @@ class ProgramEmitter {
                 // (`IrStorage.settled`) calls its coroutine directly: either
                 // awaited in place, or held as a native `bbl::js::Promise<T>`.
                 const settledFn = this.storage.settled(fn) !== undefined;
-                const name =
-                    awaited || settledFn
-                        ? `${this.functionNames.get(fn)!}_async`
-                        : this.functionNames.get(fn)!;
+                const name = stack
+                    ? this.stackResultName(fn)
+                    : awaited || settledFn
+                      ? `${this.functionNames.get(fn)!}_async`
+                      : this.functionNames.get(fn)!;
                 const result = awaited
                     ? this.settledHeld(fn)
                     : settledFn
                       ? heldPromise(this.settledHeld(fn))
                       : held(this.resultRepresentation(fn));
-                const promise = awaited ? { promise: true as const } : {};
+                // What the call's C++ is of `result`: its promise, or the struct itself.
+                const form = awaited
+                    ? { promise: true as const }
+                    : stack
+                      ? { stack: true as const }
+                      : {};
                 // Spread arguments of non-tuple values bind through a dynamic array;
                 // native tuple spreads expand directly into the function's parameters.
                 if (
@@ -15994,7 +16138,7 @@ class ProgramEmitter {
                             this.spelledType({
                                 cpp: invoke,
                                 held: result,
-                                ...promise,
+                                ...form,
                             }),
                             `const auto ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
                             receiverAwait ??
@@ -16002,7 +16146,7 @@ class ProgramEmitter {
                                     ?.awaitNode,
                         ),
                         held: result,
-                        ...promise,
+                        ...form,
                     };
                 }
                 const { operands, spell, bindOnce } = this.callArguments(
@@ -16016,7 +16160,7 @@ class ProgramEmitter {
                     (values) => ({
                         cpp: `${name}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
                         held: result,
-                        ...promise,
+                        ...form,
                     }),
                     bindOnce,
                 );

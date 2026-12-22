@@ -5732,3 +5732,270 @@ console.log(first, held, listed, cb(), holder.cb(), cbs[1]!(), cbs.length, steps
     assert.doesNotMatch(cpp, /_anonymous\(g\d+_\w+[^,()]*\.c0\)/);
     return expectNodeOutput(t, "closure-capture-alias", cpp, source);
 });
+
+test("returns a new object literal by value to the callers that only read its fields, as Node does", (t) => {
+    const source = `interface Hit { d2: number; t: number; x: number; z: number }
+function segmentDistance2(px: number, pz: number, ax: number, az: number, bx: number, bz: number): Hit {
+    const dx = bx - ax, dz = bz - az;
+    const length2 = dx * dx + dz * dz;
+    const t = length2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / length2)) : 0;
+    const x = ax + dx * t, z = az + dz * t;
+    return { d2: (px - x) ** 2 + (pz - z) ** 2, t, x, z };
+}
+function nearest(points: number[], px: number, pz: number): string {
+    let best = Infinity, at = -1, along = 0;
+    for (let i = 0; i + 3 < points.length; i += 2) {
+        const { d2, t } = segmentDistance2(px, pz, points[i]!, points[i + 1]!, points[i + 2]!, points[i + 3]!);
+        if (d2 < best) { best = d2; at = i / 2; along = t; }
+    }
+    return at + ":" + best.toFixed(3) + ":" + along.toFixed(3);
+}
+function projected(px: number, pz: number): number {
+    const hit = segmentDistance2(px, pz, 0, 0, 10, 0);
+    hit.x += hit.t;
+    return hit.x + hit.z + segmentDistance2(px, pz, 0, 0, 0, 10).d2;
+}
+console.log(nearest([0, 0, 4, 0, 4, 4, 0, 4], 3, 1), projected(2, 5));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-by-value.ts",
+    });
+    // The body returns its struct by value. The function a value or an
+    // escaping call would take allocates through it: nothing here calls it.
+    assert.match(cpp, /\nnative_\d+ f\d+_segmentDistance2_struct\(/);
+    assert.match(cpp, /return native_\d+\{\.f0_d2 = /);
+    assert.match(
+        cpp,
+        /return bbl::js::make_ref<native_\d+>\(f\d+_segmentDistance2_struct\(/,
+    );
+    assert.equal(cpp.match(/make_ref<native_\d+>/g)?.length, 1);
+    assert.equal(cpp.match(/f\d+_segmentDistance2\(/g)?.length, 2);
+    // A destructured result, a local and a field read at once hold the struct itself.
+    for (const name of ["tmp", "hit"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `native_(\\d+) (l\\d+_${name})_struct = [^\\n]*f\\d+_segmentDistance2_struct\\([^\\n]*;\\s+\\[\\[maybe_unused\\]\\] native_\\1\\* const \\2 = &\\2_struct;`,
+            ),
+        );
+    assert.match(cpp, /f\d+_segmentDistance2_struct\([^;]*\)\.f0_d2/);
+    return expectNodeOutput(t, "struct-by-value", cpp, source);
+});
+
+test("holds an object literal only its function's field reads and stores reach on the stack, as Node does", (t) => {
+    const source = `function centroid(values: number[]): string {
+    const sum = { x: 0, y: 0, count: 0 };
+    for (let i = 0; i + 1 < values.length; i += 2) {
+        const point = { x: values[i]!, y: values[i + 1]! };
+        sum.x += point.x;
+        sum.y += point.y;
+        sum.count++;
+    }
+    const label = { text: "c", parts: [sum.x / sum.count, sum.y / sum.count] };
+    label.text += "=";
+    label.parts.push(sum.count);
+    return label.text + label.parts.join(",");
+}
+console.log(centroid([1, 2, 3, 4, 5, 9]), centroid([]));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-on-stack.ts",
+    });
+    assert.doesNotMatch(cpp, /make_ref<native_/);
+    for (const name of ["sum", "point", "label"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `native_(\\d+) (l\\d+_${name})_struct = native_\\1\\{[^;]*\\};\\s+\\[\\[maybe_unused\\]\\] native_\\1\\* const \\2 = &\\2_struct;`,
+            ),
+        );
+    assert.match(cpp, /l\d+_sum->f2_count\b/);
+    return expectNodeOutput(t, "struct-on-stack", cpp, source);
+});
+
+test("keeps an object another holder, a comparison, a call or a closure can reach one allocated object, as Node does", (t) => {
+    const source = `interface P { x: number; y: number }
+function makeStored(x: number, y: number): P { return { x, y }; }
+function makeCompared(x: number, y: number): P { return { x, y }; }
+function makeDynamic(x: number, y: number): P { return { x, y }; }
+function makeShared(x: number, y: number): P { return { x, y }; }
+function grow(p: P): void { p.x *= 10; }
+function inArray(): string {
+    const list: P[] = [];
+    const stored = makeStored(1, 2);
+    list.push(stored);
+    stored.x = 5;
+    return list[0]!.x + ":" + (list[0] === stored);
+}
+function inMap(): number {
+    const keyed = { x: 1, y: 2 };
+    const map = new Map<string, P>();
+    map.set("k", keyed);
+    keyed.x = 4;
+    return map.get("k")!.x;
+}
+function inObject(): number {
+    const inner = { x: 1, y: 2 };
+    const holder = { inner };
+    holder.inner.x = 9;
+    return inner.x;
+}
+function inUnknowns(): number {
+    const boxed = { x: 1, y: 2 };
+    const all: unknown[] = [boxed];
+    boxed.y = 3;
+    return all.length + (all[0] as P).y;
+}
+function dynamic(): string {
+    const loose = makeDynamic(1, 2);
+    loose.y = 6;
+    return JSON.stringify(loose) + Object.keys(loose).join("");
+}
+function identity(): string {
+    const compared = makeCompared(1, 2);
+    const other = makeCompared(1, 2);
+    const twin = compared;
+    return (compared === twin) + ":" + (compared === other) + ":" + (compared !== other);
+}
+function alias(): number {
+    const aliased = { x: 1, y: 2 };
+    const second = aliased;
+    second.x = 7;
+    return aliased.x;
+}
+function closure(): number {
+    const captured = { x: 1, y: 2 };
+    const bump = (): void => { captured.x++; };
+    bump();
+    bump();
+    return captured.x;
+}
+function argument(): number {
+    const passed = { x: 1, y: 2 };
+    grow(passed);
+    return passed.x;
+}
+function result(): P {
+    const returned = { x: 1, y: 2 };
+    returned.y = 9;
+    return returned;
+}
+function rebound(flag: boolean): number {
+    let reassigned = makeShared(1, 2);
+    if (flag) reassigned = makeShared(3, 4);
+    return reassigned.x;
+}
+function nullable(flag: boolean): P | null {
+    return flag ? { x: 1, y: 2 } : null;
+}
+function guarded(log: string[]): P {
+    try { return { x: 1, y: 2 }; } finally { log.push("done"); }
+}
+function absent(flag: boolean): number {
+    const maybe = nullable(flag);
+    const settled = guarded([]);
+    return (maybe?.x ?? -1) + settled.y;
+}
+const factory: (x: number, y: number) => P = makeShared;
+function firstClass(): number {
+    const made = factory(3, 4);
+    return made.x + made.y;
+}
+export function exported(): P { return makeShared(8, 9); }
+const held = exported();
+held.x++;
+console.log(inArray(), inMap(), inObject(), inUnknowns(), dynamic(), identity(), alias(), closure(), argument(), result().y, rebound(true), absent(true), absent(false), firstClass(), held.x, exported().x);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-escapes.ts",
+    });
+    // No call takes a struct by value: every result escapes its caller.
+    assert.doesNotMatch(cpp, /f\d+_\w+_struct\(/);
+    // An array, a map, a field, a list of unknowns, a comparison, an alias,
+    // a closure, an argument, a result, a reassignment, a result that may
+    // be null, one a finally block completes and one a function value
+    // gives: each local holds a reference.
+    for (const name of [
+        "stored",
+        "keyed",
+        "inner",
+        "boxed",
+        "compared",
+        "other",
+        "twin",
+        "aliased",
+        "second",
+        "captured",
+        "passed",
+        "returned",
+        "reassigned",
+        "maybe",
+        "settled",
+        "made",
+    ])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::js::Ref<native_\\d+> l\\d+_${name} = `),
+        );
+    for (const name of ["keyed", "inner", "boxed", "aliased", "captured"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `l\\d+_${name} = bbl::js::make_ref<native_(\\d+)>\\(native_\\1\\{`,
+            ),
+        );
+    // An object held as a value everywhere is no struct at all.
+    assert.match(cpp, /bbl::ir::Value l\d+_loose = f\d+_makeDynamic\(/);
+    // The holder of a reference is itself only read: its field aliases the object.
+    assert.match(
+        cpp,
+        /native_\d+ l\d+_holder_struct = native_\d+\{\.f0_inner = l\d+_inner\};/,
+    );
+    return expectNodeOutput(t, "struct-escapes", cpp, source);
+});
+
+test("decides each call of a function returning a new object literal on its own, its arguments and its throw in order, as Node does", (t) => {
+    const source = `interface P { x: number; y: number }
+function make(x: number, y: number): P { return { x, y }; }
+function mixed(): string {
+    const kept: P[] = [];
+    const a = make(1, 2);
+    kept.push(a);
+    const b = make(3, 4);
+    b.x += a.x;
+    a.y = b.x;
+    return kept[0]!.y + ":" + (kept[0] === a) + ":" + b.x + ":" + make(5, 6).y;
+}
+function thrower(n: number): P {
+    if (n > 2) throw new Error("too many " + n);
+    return { x: n, y: step("y" + n) };
+}
+const order: string[] = [];
+function step(name: string): number { order.push(name); return order.length; }
+function ordered(): string {
+    let total = 0;
+    try {
+        for (let n = 1; n < 5; n++) {
+            const p = thrower(step("n" + n));
+            total += p.x + p.y;
+        }
+    } catch (error) {
+        return total + ":" + String(error) + ":" + order.join(",");
+    }
+    return "none";
+}
+console.log(mixed(), ordered());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-call-sites.ts",
+    });
+    // The result an array holds is the allocated object; the others are
+    // structs of their caller.
+    assert.match(
+        cpp,
+        /bbl::js::Ref<native_\d+> l\d+_a = f\d+_make\(1\.0, 2\.0\);/,
+    );
+    assert.match(
+        cpp,
+        /native_\d+ l\d+_b_struct = f\d+_make_struct\(3\.0, 4\.0\);/,
+    );
+    assert.match(cpp, /f\d+_make_struct\(5\.0, 6\.0\)\.f1_y/);
+    assert.match(cpp, /native_\d+ l\d+_p_struct = f\d+_thrower_struct\(/);
+    return expectNodeOutput(t, "struct-call-sites", cpp, source);
+});
