@@ -1576,20 +1576,22 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         }
         if (delta_css.empty())
             return;
-        const std::string delta_projected = project_css(std::move(delta_css));
-        cached_param_kf_css += delta_projected;
-        auto delta_sheet = Rml::Factory::InstanceStyleSheetString(delta_projected);
+        Rml::SharedPtr<Rml::StyleSheetContainer> delta_sheet;
+        {
+            const UiCpuProfile::Timer parse_timer(cpu, cpu.phases.sheet_parse);
+            const std::string delta_projected = project_css(std::move(delta_css));
+            cached_param_kf_css += delta_projected;
+            delta_sheet = Rml::Factory::InstanceStyleSheetString(delta_projected);
+        }
         if (!delta_sheet)
             throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
-        // The document shares a base without keyframe variants with the cache, which RmlUi
-        // does not extend.
-        const bool appends = cached_param_kf_sheet != nullptr;
         cached_param_kf_sheet =
             cached_param_kf_sheet
                 ? cached_param_kf_sheet->CombineStyleSheetContainer(*delta_sheet)
                 : std::move(delta_sheet);
-        relink(cached_base_style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet),
-               appends);
+        // The document alone holds a container of the base and the variants before these, the
+        // first ones included, and this one repeats its sheets: RmlUi extends it in place.
+        relink(cached_base_style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet), true);
         return;
     }
 
@@ -2636,25 +2638,23 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         projected_style_revision = engine.ui_style_revision;
         return;
     }
-    // The document holds the last base alone when no keyframe variants follow it. A base that
-    // repeats its sheets, the user-agent sheet and a chunk at least, and appends to them is the
-    // container RmlUi extends in place.
+    // The document holds the last base alone when no keyframe variants follow it. A container
+    // that repeats its sheets, the user-agent sheet and a chunk at least, and appends chunks or
+    // the first variants to them is the one RmlUi extends in place. Past the return above, a
+    // base of the same sheets appends variants.
     const bool appends =
-        cached_param_kf_css.empty() && next_param_kf_css.empty() &&
-        cached_base_sheets.size() >= 2 && cached_base_sheets.size() < next_base_sheets.size() &&
+        document->GetStyleSheetContainer() && cached_param_kf_css.empty() &&
+        cached_base_sheets.size() >= 2 && cached_base_sheets.size() <= next_base_sheets.size() &&
         std::equal(cached_base_sheets.begin(), cached_base_sheets.end(), next_base_sheets.begin());
     cached_param_kf_css = std::move(next_param_kf_css);
     sheet_has_text_gradient = next_has_text_gradient;
     sheet_has_interaction_text_gradient = next_has_interaction_text_gradient;
     invalidate_gradient_text();
-    Rml::SharedPtr<Rml::StyleSheetContainer> style_sheet;
-    if (base_unchanged) {
-        style_sheet = cached_base_style_sheet;
-    } else {
-        style_sheet = cached_ua_sheet->CombineStyleSheetContainer(Rml::StyleSheetContainer());
+    const Rml::StyleSheetContainer no_sheets;
+    if (!base_unchanged) {
+        cached_base_style_sheet = cached_ua_sheet->CombineStyleSheetContainer(no_sheets);
         for (std::size_t index = 1; index < next_base_sheets.size(); ++index)
-            style_sheet->MergeStyleSheetContainer(*next_base_sheets[index]);
-        cached_base_style_sheet = style_sheet;
+            cached_base_style_sheet->MergeStyleSheetContainer(*next_base_sheets[index]);
         cached_base_sheets = std::move(next_base_sheets);
     }
     if (!cached_param_kf_css.empty()) {
@@ -2662,11 +2662,17 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         cached_param_kf_sheet = Rml::Factory::InstanceStyleSheetString(cached_param_kf_css);
         if (!cached_param_kf_sheet)
             throw std::runtime_error("RmlUi could not create the retained UI keyframe stylesheet.");
-        style_sheet = style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet);
     } else {
         cached_param_kf_sheet.reset();
     }
-    relink(std::move(style_sheet), appends);
+    // RmlUi compiles the container a document holds, and extends only one the document alone
+    // holds. The document therefore always takes a container of its own, here and above, and
+    // the cached base stays uncompiled: a base the document held before would come back
+    // compiled, which RmlUi takes for an unchanged sheet, and the elements would keep the
+    // definitions of the container held in between.
+    relink(cached_base_style_sheet->CombineStyleSheetContainer(
+               cached_param_kf_sheet ? *cached_param_kf_sheet : no_sheets),
+           appends);
     if (!svg_elements.empty())
         svg_style_sheet_dirty = true;
     projected_style_revision = engine.ui_style_revision;
