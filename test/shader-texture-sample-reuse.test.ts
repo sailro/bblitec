@@ -6,8 +6,11 @@ import type { ShaderMaterialProgramSource } from "../src/shader-material-program
 
 const sample = "textureSampleLevel(dataTex, dataTexSampler, coord, 0.0)";
 
-/** A vertex stage whose body reads `dataTex` at the local `coord`. */
-function vertexProgram(body: string): ShaderMaterialProgramSource {
+/** A vertex stage whose body reads `dataTex` at the local `coord`, after the `helpers` it calls. */
+function vertexProgram(
+    body: string,
+    helpers: string,
+): ShaderMaterialProgramSource {
     return {
         name: "test-shader",
         vertexSource: `
@@ -15,6 +18,7 @@ struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
+${helpers}
 @vertex fn mainVertex(input: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     var coord = input.uv;
@@ -34,7 +38,7 @@ struct FragmentInput {
 }
 `,
         attributes: ["position", "uv"],
-        uniforms: [],
+        uniforms: ["uMap:vec4<f32>"],
         samplers: ["dataTex"],
         needAlphaBlending: false,
         needAlphaTesting: false,
@@ -43,17 +47,36 @@ struct FragmentInput {
     };
 }
 
-function emitVertex(body: string): string {
+function emitVertex(body: string, helpers = ""): string {
     return emitNativeWgslProgram(
-        lowerWgslShaderProgram(vertexProgram(body)),
+        lowerWgslShaderProgram(vertexProgram(body, helpers)),
         "vertex",
     );
 }
 
-/** How many times the stage evaluates the sample. */
+/** How many times the text evaluates the sample. */
 function sampleCount(wgsl: string): number {
     return wgsl.split("textureSampleLevel(").length - 1;
 }
+
+/** The emitted entry point, without the helpers in front of it. */
+function entryPoint(wgsl: string): string {
+    return wgsl.slice(wgsl.indexOf("@vertex"));
+}
+
+/** Two helpers that read two channels of one texel, each through its own locals. */
+const channelHelpers = `
+fn heightAt(p: vec2<f32>) -> f32 {
+    let m = shaderUniforms.uMap;
+    let at = (p - m.xy) * m.z;
+    return textureSampleLevel(dataTex, dataTexSampler, at, 0.0).r * m.w;
+}
+fn maskAt(p: vec2<f32>) -> f32 {
+    let m = shaderUniforms.uMap;
+    let spot = (p - m.xy) * m.z;
+    return textureSampleLevel(dataTex, dataTexSampler, spot, 0.0).g;
+}
+`;
 
 test("binds identical samples of unchanged coordinates once", () => {
     const wgsl = emitVertex(`    let height = ${sample}.x;
@@ -148,4 +171,176 @@ test("does not reuse a sample across a shadowing declaration", () => {
     }`);
     assert.equal(sampleCount(wgsl), 2);
     assert.doesNotMatch(wgsl, /_bbl_cse_/);
+});
+
+test("reuses one sample across declarations of one value", () => {
+    const wgsl = emitVertex(`    let first = coord * 2.0 + vec2<f32>(0.5);
+    offset.x = textureSampleLevel(dataTex, dataTexSampler, first, 0.0).x;
+    let second = coord * 2.0 + vec2<f32>(0.5);
+    offset.y = textureSampleLevel(dataTex, dataTexSampler, second, 0.0).y;`);
+    assert.equal(sampleCount(wgsl), 1);
+    assert.match(
+        wgsl,
+        /let _bbl_cse_0 = textureSampleLevel\(dataTex, dataTexSampler, first, 0\.0\);/,
+    );
+    assert.match(wgsl, /offset\)?\.y = \(_bbl_cse_0\)\.y;/);
+
+    // The second declaration reads a coordinate the first did not.
+    const moved = emitVertex(`    let first = coord * 2.0;
+    offset.x = textureSampleLevel(dataTex, dataTexSampler, first, 0.0).x;
+    coord = coord + vec2<f32>(0.5, 0.0);
+    let second = coord * 2.0;
+    offset.y = textureSampleLevel(dataTex, dataTexSampler, second, 0.0).y;`);
+    assert.equal(sampleCount(moved), 2);
+    assert.doesNotMatch(moved, /_bbl_cse_/);
+
+    // A declaration keeps its value when what it read changes.
+    const kept = emitVertex(`    let first = coord * 2.0;
+    offset.x = textureSampleLevel(dataTex, dataTexSampler, first, 0.0).x;
+    coord = coord + vec2<f32>(0.5, 0.0);
+    offset.y = textureSampleLevel(dataTex, dataTexSampler, first, 0.0).y;`);
+    assert.equal(sampleCount(kept), 1);
+
+    // A declared type converts the value: it is part of what is compared.
+    const typed = emitVertex(`    let first: vec2<f32> = coord * 2.0;
+    offset.x = textureSampleLevel(dataTex, dataTexSampler, first, 0.0).x;
+    let second = coord * 2.0;
+    offset.y = textureSampleLevel(dataTex, dataTexSampler, second, 0.0).y;`);
+    assert.equal(sampleCount(typed), 2);
+});
+
+test("inlines pure helpers that sample one texel and binds it once", () => {
+    const wgsl = emitVertex(
+        `    offset.x = heightAt(coord);
+    offset.y = maskAt(coord);`,
+        channelHelpers,
+    );
+    const entry = entryPoint(wgsl);
+    assert.equal(sampleCount(entry), 1);
+    assert.doesNotMatch(entry, /heightAt\(|maskAt\(/);
+    // A parameter and the result keep the types the call converts to.
+    assert.match(
+        entry,
+        /let _bbl_inl_0: vec2<f32> = coord;\n\s*let _bbl_inl_1 = shaderUniforms\.uMap;\n\s*let _bbl_inl_2 = \(\(_bbl_inl_0 - _bbl_inl_1\.xy\) \* _bbl_inl_1\.z\);\n\s*let _bbl_cse_0 = textureSampleLevel\(dataTex, dataTexSampler, _bbl_inl_2, 0\.0\);\n\s*let _bbl_inl_3: f32 = \(\(_bbl_cse_0\)\.r \* _bbl_inl_1\.w\);\n\s*\(?offset\)?\.x = _bbl_inl_3;/,
+    );
+    assert.match(
+        entry,
+        /let _bbl_inl_7: f32 = \(_bbl_cse_0\)\.g;\n\s*\(?offset\)?\.y = _bbl_inl_7;/,
+    );
+    // The helpers themselves stay as they were written.
+    assert.equal(sampleCount(wgsl), 3);
+
+    // A helper another pure helper calls is inlined with it.
+    const nested = emitVertex(
+        `    offset.x = heightAt(coord);
+    offset.y = shoreAt(coord);`,
+        `${channelHelpers}
+fn shoreAt(p: vec2<f32>) -> f32 {
+    let ripple = p.x * 0.5;
+    return heightAt(p) + ripple;
+}
+`,
+    );
+    assert.equal(sampleCount(entryPoint(nested)), 1);
+    assert.doesNotMatch(entryPoint(nested), /heightAt\(|shoreAt\(/);
+});
+
+test("keeps the call of a helper whose sample nothing shares", () => {
+    // Different coordinates.
+    const apart = emitVertex(
+        `    offset.x = heightAt(coord);
+    offset.y = maskAt(coord + vec2<f32>(1.0, 0.0));`,
+        channelHelpers,
+    );
+    assert.doesNotMatch(apart, /_bbl_inl_|_bbl_cse_/);
+    assert.match(entryPoint(apart), /heightAt\(coord\)/);
+
+    // Only the calls that share a sample are inlined.
+    const mixed = emitVertex(
+        `    offset.x = heightAt(coord);
+    offset.y = maskAt(coord);
+    offset.z = maskAt(coord * 3.0);`,
+        channelHelpers,
+    );
+    assert.equal(sampleCount(entryPoint(mixed)), 1);
+    assert.match(entryPoint(mixed), /maskAt\(\(coord \* 3\.0\)\)/);
+
+    // A call a short-circuit may skip is not evaluated in front of its statement.
+    const skipped = emitVertex(
+        `    offset.x = heightAt(coord);
+    if (input.uv.x > 0.5 && maskAt(coord) > 0.0) {
+        offset.y = 1.0;
+    }`,
+        channelHelpers,
+    );
+    assert.doesNotMatch(skipped, /_bbl_inl_|_bbl_cse_/);
+
+    // The coordinate moved between the two calls.
+    const moved = emitVertex(
+        `    offset.x = heightAt(coord);
+    coord = coord + vec2<f32>(0.5, 0.0);
+    offset.y = maskAt(coord);`,
+        channelHelpers,
+    );
+    assert.doesNotMatch(moved, /_bbl_inl_|_bbl_cse_/);
+});
+
+test("leaves helpers that are not pure as calls", () => {
+    const calls = (helpers: string): void => {
+        const wgsl = emitVertex(
+            `    offset.x = firstAt(coord);
+    offset.y = secondAt(coord);`,
+            helpers,
+        );
+        assert.doesNotMatch(wgsl, /_bbl_inl_|_bbl_cse_/);
+        assert.match(entryPoint(wgsl), /firstAt\(coord\)/);
+        assert.match(entryPoint(wgsl), /secondAt\(coord\)/);
+    };
+    const secondAt = `
+fn secondAt(p: vec2<f32>) -> f32 {
+    return textureSampleLevel(dataTex, dataTexSampler, p, 0.0).g;
+}
+`;
+
+    // A variable the helper assigns.
+    calls(`
+fn firstAt(p: vec2<f32>) -> f32 {
+    var at = p;
+    at = at * 1.0;
+    return textureSampleLevel(dataTex, dataTexSampler, at, 0.0).r;
+}
+fn secondAt(p: vec2<f32>) -> f32 {
+    var at = p;
+    at = at * 1.0;
+    return textureSampleLevel(dataTex, dataTexSampler, at, 0.0).g;
+}
+`);
+
+    // A private variable the helper reads, which another call can write.
+    calls(`
+var<private> shift: vec2<f32>;
+fn firstAt(p: vec2<f32>) -> f32 {
+    return textureSampleLevel(dataTex, dataTexSampler, p + shift, 0.0).r;
+}
+fn secondAt(p: vec2<f32>) -> f32 {
+    return textureSampleLevel(dataTex, dataTexSampler, p + shift, 0.0).g;
+}
+`);
+
+    // A helper that calls itself.
+    calls(`
+fn firstAt(p: vec2<f32>) -> f32 {
+    return textureSampleLevel(dataTex, dataTexSampler, p, 0.0).r + firstAt(p * 0.5);
+}
+${secondAt}`);
+
+    // A helper that leaves early.
+    calls(`
+fn firstAt(p: vec2<f32>) -> f32 {
+    if (p.x < 0.0) {
+        return 0.0;
+    }
+    return textureSampleLevel(dataTex, dataTexSampler, p, 0.0).r;
+}
+${secondAt}`);
 });

@@ -6,6 +6,7 @@ import type { CompiledBlendState } from "./compiler/types.js";
 import {
     expressionSome,
     forEachShaderStatement,
+    mapShaderExpression,
     mapShaderModule,
     mapShaderStatements,
     shaderSystemUniformType,
@@ -6209,6 +6210,152 @@ interface TextureSampleReuse {
     readonly site: number;
     /** The binding; absent while the walk only counts, and for a call nothing repeats. */
     readonly name: string | undefined;
+    /** The inlined helper call that evaluates it; absent for a call the function states. */
+    readonly call: number | undefined;
+}
+
+/** A `let` whose value the names it reads still determine. */
+interface LetAlias {
+    /** What stands for the name in a sample's key: the declaration, with its type and value. */
+    readonly value: ShaderExpression;
+    /** Every name the value reads, the aliases it reads and their own roots included. */
+    readonly roots: ReadonlySet<string>;
+}
+
+/** What a statement list knows at one of its statements. */
+interface TextureSampleScope {
+    /** The reusable samples, by key. */
+    readonly samples: Map<string, TextureSampleReuse>;
+    /** The aliases, by name. */
+    readonly aliases: Map<string, LetAlias>;
+}
+
+/** The most statements a helper may have for its calls to be inlined. */
+const MAX_INLINED_HELPER_STATEMENTS = 8;
+
+/** A helper whose call is a value of its arguments and of names nothing writes. */
+interface PureHelper {
+    readonly fn: ShaderFunction;
+    /** The `let` declarations its body is, in order. */
+    readonly locals: ReadonlyArray<Extract<ShaderStatement, { kind: "let" }>>;
+    /** The value it returns. */
+    readonly result: ShaderExpression;
+    /** The names its body reads from outside, the functions it calls among them. */
+    readonly free: ReadonlySet<string>;
+    /** Whether a call evaluates `textureSampleLevel`, in its body or in a pure helper's. */
+    readonly samples: boolean;
+}
+
+/**
+ * The helpers that are `let` declarations and one `return`, of values without
+ * a side effect or a pointer, that read none of the `unstable` names and call
+ * only builtins and each other, without recursion.
+ */
+function pureHelpers(
+    helpers: readonly ShaderFunction[],
+    unstable: ReadonlySet<string>,
+): Map<string, PureHelper> {
+    const byName = new Map(helpers.map((fn) => [fn.name, fn]));
+    // Absent while a helper is analysed, which refuses a recursive call.
+    const analysed = new Map<string, PureHelper | undefined>();
+    const analyse = (fn: ShaderFunction): PureHelper | undefined => {
+        if (analysed.has(fn.name)) return analysed.get(fn.name);
+        analysed.set(fn.name, undefined);
+        const last = fn.statements.at(-1);
+        if (
+            fn.returnType === undefined ||
+            fn.statements.length > MAX_INLINED_HELPER_STATEMENTS ||
+            last?.kind !== "return" ||
+            last.value === undefined ||
+            // A `let` cannot hold what these parameters take.
+            fn.parameters.some(({ type }) =>
+                /^(ptr<|texture|sampler)/.test(type),
+            )
+        )
+            return undefined;
+        const bound = new Set(fn.parameters.map(({ name }) => name));
+        const free = new Set<string>();
+        const locals: Array<Extract<ShaderStatement, { kind: "let" }>> = [];
+        let samples = false;
+        const impure = (value: ShaderExpression): boolean =>
+            expressionHasSideEffect(value) ||
+            expressionSome(value, (node) => {
+                if (node.kind === "unary")
+                    return node.operator === "&" || node.operator === "*";
+                if (node.kind === "path") {
+                    const root = node.parts[0];
+                    if (root === undefined || bound.has(root)) return false;
+                    free.add(root);
+                    return unstable.has(root);
+                }
+                if (node.kind !== "call") return false;
+                free.add(node.name);
+                if (node.name === "textureSampleLevel") samples = true;
+                const callee = byName.get(node.name);
+                if (!callee) return false;
+                const pure = analyse(callee);
+                if (!pure) return true;
+                for (const name of pure.free) free.add(name);
+                if (pure.samples) samples = true;
+                return false;
+            });
+        for (const statement of fn.statements.slice(0, -1)) {
+            if (statement.kind !== "let" || impure(statement.value))
+                return undefined;
+            locals.push(statement);
+            bound.add(statement.name);
+        }
+        if (impure(last.value)) return undefined;
+        const pure = { fn, locals, result: last.value, free, samples };
+        analysed.set(fn.name, pure);
+        return pure;
+    };
+    const pure = new Map<string, PureHelper>();
+    for (const fn of helpers) {
+        const analysis = analyse(fn);
+        if (analysis) pure.set(fn.name, analysis);
+    }
+    return pure;
+}
+
+/** A prefix none of the `declared` texts contains, so a name that starts with it is new. */
+function freshNamePrefix(declared: readonly string[], base: string): string {
+    let prefix = base;
+    while (declared.some((text) => text.includes(prefix))) prefix += "_";
+    return prefix;
+}
+
+/** Every name a module declares, and the text declared around it. */
+function declaredModuleNames(
+    module: ShaderModule,
+    reservedText: readonly string[],
+): string[] {
+    return [
+        ...reservedText,
+        ...(module.constants ?? []).map(({ name }) => name),
+        ...(module.privates ?? []).map(({ name }) => name),
+        ...(module.bindings ?? []).map(({ name }) => name),
+        ...module.structs.map(({ name }) => name),
+        ...[...(module.functions ?? []), module.entryPoint].flatMap((fn) => [
+            fn.name,
+            ...fn.parameters.map(({ name }) => name),
+            ...declaredLocalNames(fn.statements),
+        ]),
+    ];
+}
+
+/** The module-scope names whose value can change without an assignment the walk of one function sees. */
+function sharedMutableNames(
+    module: ShaderModule,
+    storageNames: readonly string[],
+): Set<string> {
+    return new Set([
+        ...storageNames,
+        ...(module.privates ?? []).map(({ name }) => name),
+        ...(module.bindings ?? [])
+            .filter(({ addressSpace }) => addressSpace?.startsWith("storage"))
+            .map(({ name }) => name),
+    ]);
 }
 
 /** The names the statements can change the meaning of: assigned, incremented or declared, at any depth. */
@@ -6240,9 +6387,20 @@ function changedNames(statements: readonly ShaderStatement[]): Set<string> {
  * nested bodies, which it dominates. It stops serving at the first statement
  * that assigns or redeclares a name the arguments read; a loop does so for its
  * whole body when any of its statements does. Calls whose arguments call a
- * helper, dereference a pointer, or read a name whose value can change unseen
- * (a private, a storage buffer, a pointer, a variable whose address is taken)
- * are left alone.
+ * helper that is not pure (`pureHelpers`), dereference a pointer, or read a
+ * name whose value can change unseen (a private, a storage buffer, a pointer,
+ * a variable whose address is taken) are left alone.
+ *
+ * Two calls are identical when their arguments are, with each `let` they name
+ * standing for its declaration while the names that one reads are unchanged:
+ * two declarations of one type and one value hold one value.
+ *
+ * A pure helper that samples hides its call from the statement that calls it.
+ * Where that call is always evaluated and its sample serves or reads a
+ * binding, the call is inlined in front of the statement: one typed `let` per
+ * parameter, the helper's own declarations, and one `let` of the return type
+ * for the value, which is what a call converts its arguments and its result
+ * to. The other calls stay.
  */
 function reuseTextureSamples(
     module: ShaderModule,
@@ -6261,35 +6419,25 @@ function reuseTextureSamples(
     )
         return module;
     const helperNames = new Set(functions.map((fn) => fn.name));
-    const declared = [
-        ...reservedText,
-        ...(module.constants ?? []).map(({ name }) => name),
-        ...(module.privates ?? []).map(({ name }) => name),
-        ...(module.bindings ?? []).map(({ name }) => name),
-        ...module.structs.map(({ name }) => name),
-        ...functions.flatMap((fn) => [
-            fn.name,
-            ...fn.parameters.map(({ name }) => name),
-            ...declaredLocalNames(fn.statements),
-        ]),
-    ];
-    let prefix = "_bbl_cse_";
-    while (declared.some((text) => text.includes(prefix))) prefix += "_";
+    const shared = sharedMutableNames(module, storageNames);
+    const pure = pureHelpers(module.functions ?? [], shared);
+    const declared = declaredModuleNames(module, reservedText);
+    const prefix = freshNamePrefix(declared, "_bbl_cse_");
+    const inlinePrefix = freshNamePrefix(declared, "_bbl_inl_");
     let bindings = 0;
 
     const rewriteFunction = <T extends ShaderFunction>(fn: T): T => {
         // Names whose value can change without an assignment this walk sees.
         const unstable = new Set([
-            ...storageNames,
-            ...(module.privates ?? []).map(({ name }) => name),
-            ...(module.bindings ?? [])
-                .filter(({ addressSpace }) =>
-                    addressSpace?.startsWith("storage"),
-                )
-                .map(({ name }) => name),
+            ...shared,
             ...fn.parameters
                 .filter(({ type }) => type.startsWith("ptr<"))
                 .map(({ name }) => name),
+        ]);
+        // An inlined body must not read one of these in place of a module name.
+        const locals = new Set([
+            ...fn.parameters.map(({ name }) => name),
+            ...declaredLocalNames(fn.statements),
         ]);
         forEachShaderStatement(fn.statements, (statement) => {
             if (
@@ -6320,23 +6468,20 @@ function reuseTextureSamples(
             }
         });
 
-        /** The names a reusable call reads; nothing for any other expression. */
-        const sampleRoots = (
-            expression: ShaderExpression,
+        /** The names the values read, when those names alone determine them; nothing otherwise. */
+        const stableRoots = (
+            values: readonly ShaderExpression[],
         ): Set<string> | undefined => {
-            if (
-                expression.kind !== "call" ||
-                expression.name !== "textureSampleLevel" ||
-                expression.arguments.some(expressionHasSideEffect)
-            )
-                return undefined;
+            if (values.some(expressionHasSideEffect)) return undefined;
             const roots = new Set<string>();
-            const opaque = expression.arguments.some((argument) =>
-                expressionSome(argument, (node) => {
+            const opaque = values.some((value) =>
+                expressionSome(value, (node) => {
                     if (node.kind === "path" && node.parts[0] !== undefined)
                         roots.add(node.parts[0]);
                     return (
-                        (node.kind === "call" && helperNames.has(node.name)) ||
+                        (node.kind === "call" &&
+                            helperNames.has(node.name) &&
+                            !pure.has(node.name)) ||
                         (node.kind === "unary" &&
                             (node.operator === "*" || node.operator === "&"))
                     );
@@ -6347,27 +6492,129 @@ function reuseTextureSamples(
             return roots;
         };
 
+        /** The expression with each alias it names replaced by that alias's value; `roots` takes what those read. */
+        const canonical = (
+            expression: ShaderExpression,
+            aliases: ReadonlyMap<string, LetAlias>,
+            roots: Set<string>,
+        ): ShaderExpression =>
+            mapShaderExpression(expression, (node) => {
+                const alias =
+                    node.kind === "path" && node.parts[0] !== undefined
+                        ? aliases.get(node.parts[0])
+                        : undefined;
+                if (node.kind !== "path" || !alias) return node;
+                for (const root of alias.roots) roots.add(root);
+                return node.parts.slice(1).reduce<ShaderExpression>(
+                    (base, member) => ({
+                        kind: "member",
+                        expression: base,
+                        member,
+                    }),
+                    alias.value,
+                );
+            });
+
         /**
-         * One walk of the body. Without `bound` it only counts, per first
+         * A reusable call's keys, each with the names it reads; nothing for
+         * any other expression. The call as written outlives a change of what
+         * a `let` it names read; the call with its aliases replaced equals
+         * the same call through other declarations.
+         */
+        const sampleKeys = (
+            expression: ShaderExpression,
+            scope: TextureSampleScope,
+        ): Array<{ key: string; roots: Set<string> }> | undefined => {
+            if (
+                expression.kind !== "call" ||
+                expression.name !== "textureSampleLevel"
+            )
+                return undefined;
+            const written = stableRoots(expression.arguments);
+            if (!written) return undefined;
+            const key = emitExpression(expression);
+            const roots = new Set(written);
+            const replaced = emitExpression(
+                canonical(expression, scope.aliases, roots),
+            );
+            return replaced === key
+                ? [{ key, roots: written }]
+                : [
+                      { key: replaced, roots },
+                      { key, roots: written },
+                  ];
+        };
+
+        /** What a `let` of this type and value stands for in a key; nothing when names do not determine it. */
+        const letAlias = (
+            scope: TextureSampleScope,
+            type: string | undefined,
+            value: ShaderExpression,
+        ): LetAlias | undefined => {
+            const roots = stableRoots([value]);
+            if (!roots) return undefined;
+            const stated = canonical(value, scope.aliases, roots);
+            // A declaration of another declaration's value is that value: it
+            // has one type already, which no declaration converts.
+            if (
+                value.kind === "path" &&
+                value.parts.length === 1 &&
+                stated !== value
+            )
+                return { value: stated, roots };
+            // `let` is a keyword, so no function a key names is spelled so.
+            // The type is part of it: a declaration converts its value.
+            return {
+                value: {
+                    kind: "call",
+                    name: type === undefined ? "let" : `let<${type}>`,
+                    arguments: [stated],
+                },
+                roots,
+            };
+        };
+
+        /**
+         * One walk of the body, which inlines the sampling helper calls
+         * `inline` holds, by their order among those the function states, or
+         * all of them without it. Without `bound` it only counts, per first
          * evaluation, the later calls that evaluation can serve; with it, the
          * same walk binds the evaluations that serve at least one.
          */
         const walk = (
+            inline: ReadonlySet<number> | undefined,
             bound: readonly boolean[] | undefined,
-        ): { statements: ShaderStatement[]; served: number[] } => {
+        ): {
+            statements: ShaderStatement[];
+            served: number[];
+            /** The sampling helper calls the function states that can be inlined. */
+            calls: number;
+            /** Those whose samples serve or read a binding. */
+            merged: Set<number>;
+        } => {
             const served: number[] = [];
+            const merged = new Set<number>();
+            let calls = 0;
+            let inlined = 0;
+            /** The call whose body is being inlined. */
+            let current: number | undefined;
             /** `pending` takes a new binding; absent where the expression may not be evaluated. */
             const rewriteExpression = (
                 expression: ShaderExpression,
-                available: Map<string, TextureSampleReuse>,
+                available: TextureSampleScope,
                 pending: ShaderStatement[] | undefined,
             ): ShaderExpression => {
-                const roots = sampleRoots(expression);
-                const key = roots ? emitExpression(expression) : undefined;
-                const known =
-                    key === undefined ? undefined : available.get(key);
+                const value =
+                    pending && inlineCall(expression, available, pending);
+                if (value) return value;
+                const sample = sampleKeys(expression, available);
+                const known = sample
+                    ?.map(({ key }) => available.samples.get(key))
+                    .find((reuse) => reuse !== undefined);
                 if (known) {
                     served[known.site] = (served[known.site] ?? 0) + 1;
+                    for (const call of [known.call, current])
+                        if (call !== undefined) merged.add(call);
                     return known.name === undefined
                         ? expression
                         : { kind: "path", parts: [known.name] };
@@ -6376,22 +6623,103 @@ function reuseTextureSamples(
                 const inner = rewriteOperands(
                     expression,
                     available,
-                    roots ? undefined : pending,
+                    sample ? undefined : pending,
                 );
-                if (!roots || key === undefined || !pending) return inner;
+                if (!sample || !pending) return inner;
                 const site = served.length;
                 served.push(0);
                 const name = bound?.[site]
                     ? `${prefix}${bindings++}`
                     : undefined;
-                available.set(key, { roots, site, name });
+                for (const { key, roots } of sample)
+                    available.samples.set(key, {
+                        roots,
+                        site,
+                        name,
+                        call: current,
+                    });
                 if (name === undefined) return inner;
                 pending.push({ kind: "let", name, value: inner });
                 return { kind: "path", parts: [name] };
             };
+            /** The value of a sampling helper's call, its body bound in `pending`; nothing where the call stays. */
+            const inlineCall = (
+                expression: ShaderExpression,
+                available: TextureSampleScope,
+                pending: ShaderStatement[],
+            ): ShaderExpression | undefined => {
+                const helper =
+                    expression.kind === "call"
+                        ? pure.get(expression.name)
+                        : undefined;
+                if (
+                    expression.kind !== "call" ||
+                    !helper?.samples ||
+                    expression.arguments.length !==
+                        helper.fn.parameters.length ||
+                    [...helper.free].some((name) => locals.has(name)) ||
+                    // The body is evaluated in front of the statement.
+                    !stableRoots(expression.arguments)
+                )
+                    return undefined;
+                // A call of an inlined body goes with the call that body is of.
+                const call = current ?? calls++;
+                if (current === undefined && inline && !inline.has(call))
+                    return undefined;
+                const bind = (
+                    type: string | undefined,
+                    stated: ShaderExpression,
+                ): string => {
+                    const name = `${inlinePrefix}${inlined++}`;
+                    const alias = letAlias(available, type, stated);
+                    const bound = rewriteExpression(stated, available, pending);
+                    pending.push({
+                        kind: "let",
+                        name,
+                        ...(type === undefined ? {} : { type }),
+                        value: bound,
+                    });
+                    if (alias) available.aliases.set(name, alias);
+                    return name;
+                };
+                const names = new Map<string, string>();
+                const renamed = (stated: ShaderExpression): ShaderExpression =>
+                    mapShaderExpression(stated, (node) => {
+                        const name =
+                            node.kind === "path" && node.parts[0] !== undefined
+                                ? names.get(node.parts[0])
+                                : undefined;
+                        return node.kind === "path" && name !== undefined
+                            ? {
+                                  kind: "path",
+                                  parts: [name, ...node.parts.slice(1)],
+                              }
+                            : node;
+                    });
+                // The arguments are the caller's own text: none reads a parameter.
+                const parameters = expression.arguments.map((argument, index) =>
+                    bind(helper.fn.parameters[index]?.type, argument),
+                );
+                helper.fn.parameters.forEach(({ name }, index) => {
+                    const parameter = parameters[index];
+                    if (parameter !== undefined) names.set(name, parameter);
+                });
+                const outer = current;
+                current = call;
+                for (const local of helper.locals) {
+                    const name = bind(local.type, renamed(local.value));
+                    names.set(local.name, name);
+                }
+                const result = bind(
+                    helper.fn.returnType,
+                    renamed(helper.result),
+                );
+                current = outer;
+                return { kind: "path", parts: [result] };
+            };
             const rewriteOperands = (
                 expression: ShaderExpression,
-                available: Map<string, TextureSampleReuse>,
+                available: TextureSampleScope,
                 pending: ShaderStatement[] | undefined,
             ): ShaderExpression => {
                 const rewrite = (
@@ -6446,23 +6774,40 @@ function reuseTextureSamples(
                 }
             };
             const forget = (
-                available: Map<string, TextureSampleReuse>,
+                available: TextureSampleScope,
                 statement: ShaderStatement,
             ): void => {
                 const names = changedNames([statement]);
-                for (const [key, reuse] of available) {
-                    if ([...reuse.roots].some((root) => names.has(root)))
-                        available.delete(key);
+                const changed = (roots: ReadonlySet<string>): boolean =>
+                    [...roots].some((root) => names.has(root));
+                for (const [key, reuse] of available.samples) {
+                    if (changed(reuse.roots)) available.samples.delete(key);
+                }
+                for (const [name, alias] of available.aliases) {
+                    if (names.has(name) || changed(alias.roots))
+                        available.aliases.delete(name);
                 }
             };
             const rewriteList = (
                 statements: readonly ShaderStatement[],
-                inherited: ReadonlyMap<string, TextureSampleReuse>,
+                inherited: TextureSampleScope,
             ): ShaderStatement[] => {
-                const available = new Map(inherited);
+                const available: TextureSampleScope = {
+                    samples: new Map(inherited.samples),
+                    aliases: new Map(inherited.aliases),
+                };
                 const result: ShaderStatement[] = [];
                 for (const statement of statements) {
                     const pending: ShaderStatement[] = [];
+                    // The value reads the names as they are before the declaration.
+                    const alias =
+                        statement.kind === "let"
+                            ? letAlias(
+                                  available,
+                                  statement.type,
+                                  statement.value,
+                              )
+                            : undefined;
                     const rewritten = rewriteStatement(
                         statement,
                         available,
@@ -6470,12 +6815,18 @@ function reuseTextureSamples(
                     );
                     result.push(...pending, rewritten);
                     forget(available, statement);
+                    if (
+                        statement.kind === "let" &&
+                        alias &&
+                        !alias.roots.has(statement.name)
+                    )
+                        available.aliases.set(statement.name, alias);
                 }
                 return result;
             };
             const rewriteStatement = (
                 statement: ShaderStatement,
-                available: Map<string, TextureSampleReuse>,
+                available: TextureSampleScope,
                 pending: ShaderStatement[] | undefined,
             ): ShaderStatement => {
                 const rewrite = (
@@ -6640,15 +6991,21 @@ function reuseTextureSamples(
                         return statement;
                 }
             };
-            return {
-                statements: rewriteList(fn.statements, new Map()),
-                served,
-            };
+            const statements = rewriteList(fn.statements, {
+                samples: new Map(),
+                aliases: new Map(),
+            });
+            return { statements, served, calls, merged };
         };
 
-        const bound = walk(undefined).served.map((count) => count > 0);
+        // Only the calls whose samples serve or read a binding are inlined.
+        const all = walk(undefined, undefined);
+        const inline = all.merged;
+        const counted =
+            inline.size === all.calls ? all : walk(inline, undefined);
+        const bound = counted.served.map((count) => count > 0);
         return bound.includes(true)
-            ? { ...fn, statements: walk(bound).statements }
+            ? { ...fn, statements: walk(inline, bound).statements }
             : fn;
     };
 
@@ -6658,6 +7015,547 @@ function reuseTextureSamples(
             ? { functions: module.functions.map(rewriteFunction) }
             : {}),
         entryPoint: rewriteFunction(module.entryPoint),
+    };
+}
+
+/** The builtins whose value takes screen-space derivatives from the neighbouring invocations. */
+const implicitDerivativeBuiltins: ReadonlySet<string> = new Set([
+    "textureSample",
+    "textureSampleBias",
+    "textureSampleCompare",
+    "dpdx",
+    "dpdxCoarse",
+    "dpdxFine",
+    "dpdy",
+    "dpdyCoarse",
+    "dpdyFine",
+    "fwidth",
+    "fwidthCoarse",
+    "fwidthFine",
+]);
+
+/** The helpers `direct` holds for, and the helpers that call one of those. */
+function helpersReaching(
+    helpers: readonly ShaderFunction[],
+    direct: (fn: ShaderFunction) => boolean,
+): Set<string> {
+    const names = new Set(helpers.map(({ name }) => name));
+    const callees = new Map(
+        helpers.map((fn) => {
+            const called = new Set<string>();
+            collectDirectHelperCallsInStatements(fn.statements, names, called);
+            return [fn.name, called] as const;
+        }),
+    );
+    const reaching = new Set(helpers.filter(direct).map(({ name }) => name));
+    for (let grown = true; grown;) {
+        grown = false;
+        for (const [name, called] of callees) {
+            if (
+                reaching.has(name) ||
+                ![...called].some((callee) => reaching.has(callee))
+            )
+                continue;
+            reaching.add(name);
+            grown = true;
+        }
+    }
+    return reaching;
+}
+
+/** What an invocation still evaluates after a point of a function. */
+interface EvaluatedAfter {
+    /** An implicit derivative, which reads what the neighbouring invocations evaluate. */
+    readonly blocked: boolean;
+    /** The coordinates, as emitted, of the `textureSample` calls an explicit gradient can replace. */
+    readonly coordinates: ReadonlySet<string>;
+}
+
+const NOTHING_AFTER: EvaluatedAfter = {
+    blocked: false,
+    coordinates: new Set(),
+};
+
+function evaluatedAfterEither(
+    a: EvaluatedAfter,
+    b: EvaluatedAfter,
+): EvaluatedAfter {
+    if (a === NOTHING_AFTER) return b;
+    if (b === NOTHING_AFTER) return a;
+    return {
+        blocked: a.blocked || b.blocked,
+        coordinates: new Set([...a.coordinates, ...b.coordinates]),
+    };
+}
+
+/** How one function returns after a `discard`. */
+interface ReturnAfterDiscard {
+    /** The `return` that follows a `discard`. */
+    readonly exit: ShaderStatement;
+    /** What a `return` without a value becomes; absent where it stays. */
+    readonly bare?: ShaderStatement;
+    /** Whether an explicit gradient can replace a `textureSample` of the function. */
+    readonly gradients: boolean;
+    /** The helpers whose call tells whether they discarded. */
+    readonly telling: ReadonlySet<string>;
+}
+
+/**
+ * Returns from a fragment entry point right after its `discard`.
+ *
+ * A `discard` only demotes the invocation: it goes on to the end of the entry
+ * point, because the implicit derivatives of its neighbours read what it
+ * evaluates. Where it evaluates no implicit derivative after the `discard`,
+ * nothing reads the rest, and a `return` of the zero value ends it.
+ *
+ * A `return` under a condition leaves the control flow after it non-uniform,
+ * where an implicit derivative is refused. So a `discard` keeps the rest of
+ * the entry point when an implicit derivative follows it, in the entry point
+ * or in a helper it calls. One kind is replaced instead: a `textureSample` of
+ * the entry point, of a texture `textureSampleGrad` takes with the same
+ * arguments, whose coordinates are a value of names that mean the same from
+ * the first statement that can discard on. Those coordinates and their `dpdx`
+ * and `dpdy` are bound in front of that statement, which the control flow
+ * reaches as uniformly as it reaches the call, and the call takes them as its
+ * gradient.
+ *
+ * A helper that returns nothing, discards, and that only statements of the
+ * entry point call returns whether it discarded, when each of these
+ * statements can return on it.
+ */
+function returnAfterDiscards(
+    module: ShaderModule,
+    /** The view dimension of each texture `textureSampleGrad` samples as `textureSample` does. */
+    gradientTextures: ReadonlyMap<string, "2d" | "2d-array">,
+    /** Module-scope names the prelude declares that a stage can write. */
+    storageNames: readonly string[],
+    /** Text declared outside the module, where a binding's name must not appear. */
+    reservedText: readonly string[],
+): ShaderModule {
+    const entry = module.entryPoint;
+    const helpers = module.functions ?? [];
+    const helperNames = new Set(helpers.map(({ name }) => name));
+    const callsOneOf =
+        (names: ReadonlySet<string>) =>
+        (node: ShaderExpression): boolean =>
+            node.kind === "call" && names.has(node.name);
+    const discarding = helpersReaching(helpers, (fn) =>
+        statementsHaveDiscard(fn.statements),
+    );
+    // Every statement in front of this one runs before any `discard`.
+    const first = entry.statements.findIndex(
+        (statement) =>
+            statementsHaveDiscard([statement]) ||
+            statementSome(statement, callsOneOf(discarding)),
+    );
+    if (first < 0) return module;
+    const derivative = helpersReaching(helpers, (fn) =>
+        fn.statements.some((statement) =>
+            statementSome(statement, callsOneOf(implicitDerivativeBuiltins)),
+        ),
+    );
+
+    const declarations = new Map<string, number>();
+    forEachShaderStatement(entry.statements, (statement) => {
+        if (
+            statement.kind === "let" ||
+            statement.kind === "const" ||
+            statement.kind === "var"
+        )
+            declarations.set(
+                statement.name,
+                (declarations.get(statement.name) ?? 0) + 1,
+            );
+    });
+    const parameters = new Set(entry.parameters.map(({ name }) => name));
+    const early = new Set(
+        entry.statements
+            .slice(0, first)
+            .flatMap((statement) =>
+                statement.kind === "let" ? [statement.name] : [],
+            ),
+    );
+    const shared = sharedMutableNames(module, storageNames);
+    /** Whether the name means one value from the first statement that can discard on. */
+    const fixed = (name: string): boolean => {
+        const declared = declarations.get(name);
+        return declared === undefined
+            ? !shared.has(name)
+            : declared === 1 && early.has(name);
+    };
+    /** The coordinates of a `textureSample` an explicit gradient can replace; nothing for any other expression. */
+    const gradientCoordinates = (
+        node: ShaderExpression,
+    ): ShaderExpression | undefined => {
+        if (node.kind !== "call" || node.name !== "textureSample")
+            return undefined;
+        const [texture, , coordinates] = node.arguments;
+        const name =
+            texture?.kind === "path" && texture.parts.length === 1
+                ? texture.parts[0]
+                : undefined;
+        const dimension =
+            name === undefined || declarations.has(name) || parameters.has(name)
+                ? undefined
+                : gradientTextures.get(name);
+        if (
+            coordinates === undefined ||
+            dimension === undefined ||
+            // Neither form takes an offset here; the array one takes its layer.
+            node.arguments.length !== (dimension === "2d" ? 3 : 4) ||
+            expressionHasSideEffect(coordinates) ||
+            expressionSome(
+                coordinates,
+                (part) =>
+                    (part.kind === "path" &&
+                        (part.parts[0] === undefined ||
+                            !fixed(part.parts[0]))) ||
+                    (part.kind === "call" &&
+                        (helperNames.has(part.name) ||
+                            part.name === entry.name ||
+                            implicitDerivativeBuiltins.has(part.name))) ||
+                    (part.kind === "unary" &&
+                        (part.operator === "&" || part.operator === "*")),
+            )
+        )
+            return undefined;
+        return coordinates;
+    };
+    /** What evaluating the expressions adds to what follows them. */
+    const evaluated = (
+        expressions: readonly ShaderExpression[],
+        gradients: boolean,
+    ): EvaluatedAfter => {
+        const coordinates = new Set<string>();
+        const blocked = expressions.some((expression) =>
+            expressionSome(expression, (node) => {
+                if (node.kind !== "call") return false;
+                const replaced = gradients
+                    ? gradientCoordinates(node)
+                    : undefined;
+                if (replaced) {
+                    coordinates.add(emitExpression(replaced));
+                    return false;
+                }
+                return (
+                    implicitDerivativeBuiltins.has(node.name) ||
+                    derivative.has(node.name)
+                );
+            }),
+        );
+        return blocked || coordinates.size > 0
+            ? { blocked, coordinates }
+            : NOTHING_AFTER;
+    };
+
+    /**
+     * One walk of a body, last statement first, so that each statement knows
+     * what follows it.
+     */
+    const walk = (
+        body: readonly ShaderStatement[],
+        how: ReturnAfterDiscard,
+    ): {
+        statements: ShaderStatement[];
+        /** The `return` statements the walk added. */
+        exits: number;
+        /** The coordinates that follow one of them. */
+        coordinates: Set<string>;
+        /** Per telling helper, the statements that return on its call. */
+        told: Map<string, number>;
+    } => {
+        const coordinates = new Set<string>();
+        const told = new Map<string, number>();
+        let exits = 0;
+        const exitBefore = (after: EvaluatedAfter): void => {
+            exits += 1;
+            for (const key of after.coordinates) coordinates.add(key);
+        };
+        const own = (statement: ShaderStatement): EvaluatedAfter =>
+            evaluated(statementExpressions(statement), how.gradients);
+        const walkList = (
+            statements: readonly ShaderStatement[],
+            after: EvaluatedAfter,
+        ): { statements: ShaderStatement[]; before: EvaluatedAfter } => {
+            let before = after;
+            let result: ShaderStatement[] = [];
+            for (const statement of [...statements].reverse()) {
+                if (statement.kind === "discard" && !before.blocked) {
+                    exitBefore(before);
+                    // The `return` ends the list: nothing after it runs.
+                    result = [statement, how.exit];
+                    before = NOTHING_AFTER;
+                    continue;
+                }
+                const walked = walkStatement(statement, before);
+                result.unshift(walked.statement);
+                before = walked.before;
+            }
+            return { statements: result, before };
+        };
+        const walkStatement = (
+            statement: ShaderStatement,
+            after: EvaluatedAfter,
+        ): { statement: ShaderStatement; before: EvaluatedAfter } => {
+            switch (statement.kind) {
+                case "if": {
+                    const then = walkList(statement.statements, after);
+                    const otherwise = statement.alternative
+                        ? walkList(statement.alternative, after)
+                        : undefined;
+                    return {
+                        statement: {
+                            ...statement,
+                            statements: then.statements,
+                            ...(otherwise
+                                ? { alternative: otherwise.statements }
+                                : {}),
+                        },
+                        before: evaluatedAfterEither(
+                            own(statement),
+                            evaluatedAfterEither(
+                                then.before,
+                                otherwise?.before ?? after,
+                            ),
+                        ),
+                    };
+                }
+                case "block": {
+                    const inner = walkList(statement.statements, after);
+                    return {
+                        statement: {
+                            ...statement,
+                            statements: inner.statements,
+                        },
+                        before: inner.before,
+                    };
+                }
+                case "switch": {
+                    const clauses = statement.clauses.map((clause) =>
+                        walkList(clause.statements, after),
+                    );
+                    return {
+                        statement: {
+                            ...statement,
+                            clauses: statement.clauses.map((clause, index) => ({
+                                ...clause,
+                                statements:
+                                    clauses[index]?.statements ??
+                                    clause.statements,
+                            })),
+                        },
+                        before: clauses.reduce(
+                            (before, clause) =>
+                                evaluatedAfterEither(before, clause.before),
+                            evaluatedAfterEither(own(statement), after),
+                        ),
+                    };
+                }
+                case "for":
+                case "while":
+                case "loop": {
+                    // Another iteration can follow any statement of the loop.
+                    const stated: ShaderExpression[] = [];
+                    forEachShaderStatement([statement], (nested) => {
+                        stated.push(...statementExpressions(nested));
+                    });
+                    const inside = evaluatedAfterEither(
+                        evaluated(stated, how.gradients),
+                        after,
+                    );
+                    const statements = walkList(
+                        statement.statements,
+                        inside,
+                    ).statements;
+                    return {
+                        statement:
+                            statement.kind === "loop" && statement.continuing
+                                ? {
+                                      ...statement,
+                                      statements,
+                                      continuing: walkList(
+                                          statement.continuing,
+                                          inside,
+                                      ).statements,
+                                  }
+                                : { ...statement, statements },
+                        before: inside,
+                    };
+                }
+                case "return":
+                    // Nothing follows a `return`.
+                    return {
+                        statement:
+                            statement.value === undefined && how.bare
+                                ? how.bare
+                                : statement,
+                        before: own(statement),
+                    };
+                case "expression": {
+                    const before = evaluatedAfterEither(own(statement), after);
+                    const name =
+                        statement.value.kind === "call" &&
+                        how.telling.has(statement.value.name)
+                            ? statement.value.name
+                            : undefined;
+                    if (name === undefined || after.blocked)
+                        return { statement, before };
+                    exitBefore(after);
+                    told.set(name, (told.get(name) ?? 0) + 1);
+                    return {
+                        statement: {
+                            kind: "if",
+                            condition: statement.value,
+                            statements: [how.exit],
+                        },
+                        before,
+                    };
+                }
+                default:
+                    return {
+                        statement,
+                        before: evaluatedAfterEither(own(statement), after),
+                    };
+            }
+        };
+        const statements = walkList(body, NOTHING_AFTER).statements;
+        return { statements, exits, coordinates, told };
+    };
+
+    const boolean = (value: boolean): ShaderStatement => ({
+        kind: "return",
+        value: { kind: "path", parts: [String(value)] },
+    });
+    /** The helpers that can tell their caller they discarded, as they then read. */
+    const telling = new Map<string, ShaderFunction>();
+    for (const fn of helpers) {
+        if (
+            fn.returnType !== undefined ||
+            !statementsHaveDiscard(fn.statements) ||
+            helpers.some((caller) =>
+                caller.statements.some((statement) =>
+                    statementSome(statement, callsOneOf(new Set([fn.name]))),
+                ),
+            )
+        )
+            continue;
+        const walked = walk(fn.statements, {
+            exit: boolean(true),
+            bare: boolean(false),
+            gradients: false,
+            telling: new Set(),
+        });
+        if (walked.exits === 0) continue;
+        telling.set(fn.name, {
+            ...fn,
+            returnType: "bool",
+            statements: alwaysReturns(walked.statements)
+                ? walked.statements
+                : [...walked.statements, boolean(false)],
+        });
+    }
+    /** The calls of each telling helper the entry point states. */
+    const stated = new Map<string, number>();
+    for (const statement of entry.statements) {
+        statementSome(statement, (node) => {
+            if (node.kind === "call" && telling.has(node.name))
+                stated.set(node.name, (stated.get(node.name) ?? 0) + 1);
+            return false;
+        });
+    }
+
+    const exit: ShaderStatement =
+        entry.returnType === undefined
+            ? { kind: "return" }
+            : {
+                  kind: "return",
+                  // The zero value: nothing reads what a discarded invocation returns.
+                  value: {
+                      kind: "call",
+                      name: entry.returnType,
+                      arguments: [],
+                  },
+              };
+    const walkEntry = (names: ReadonlySet<string>): ReturnType<typeof walk> =>
+        walk(entry.statements, { exit, gradients: true, telling: names });
+    let walked = walkEntry(new Set(telling.keys()));
+    // A helper that returns after its `discard` skips what it did next, so
+    // every statement that calls it returns on it, or it stays as it is.
+    const complete = [...walked.told.keys()].filter(
+        (name) => walked.told.get(name) === stated.get(name),
+    );
+    if (complete.length < walked.told.size)
+        walked = walkEntry(new Set(complete));
+    if (walked.exits === 0) return module;
+
+    const prefix = freshNamePrefix(
+        declaredModuleNames(module, reservedText),
+        "_bbl_grad_",
+    );
+    const bindings = new Map<string, string>();
+    const hoisted: ShaderStatement[] = [];
+    const named = (name: string): ShaderExpression => ({
+        kind: "path",
+        parts: [name],
+    });
+    const rest = mapShaderStatements(walked.statements.slice(first), (node) => {
+        const coordinates = gradientCoordinates(node);
+        const key = coordinates && emitExpression(coordinates);
+        if (
+            node.kind !== "call" ||
+            coordinates === undefined ||
+            key === undefined ||
+            !walked.coordinates.has(key)
+        )
+            return node;
+        const bound = bindings.get(key);
+        const name = bound ?? `${prefix}${bindings.size}`;
+        if (bound === undefined) {
+            bindings.set(key, name);
+            hoisted.push(
+                { kind: "let", name, value: coordinates },
+                ...["x", "y"].map((axis): ShaderStatement => ({
+                    kind: "let",
+                    name: `${name}${axis}`,
+                    value: {
+                        kind: "call",
+                        name: `dpd${axis}`,
+                        arguments: [named(name)],
+                    },
+                })),
+            );
+        }
+        return {
+            ...node,
+            name: "textureSampleGrad",
+            arguments: [
+                ...node.arguments.slice(0, 2),
+                named(name),
+                ...node.arguments.slice(3),
+                named(`${name}x`),
+                named(`${name}y`),
+            ],
+        };
+    });
+    return {
+        ...module,
+        ...(module.functions
+            ? {
+                  functions: module.functions.map((fn) =>
+                      walked.told.has(fn.name)
+                          ? (telling.get(fn.name) ?? fn)
+                          : fn,
+                  ),
+              }
+            : {}),
+        entryPoint: {
+            ...entry,
+            statements: [
+                ...walked.statements.slice(0, first),
+                ...hoisted,
+                ...rest,
+            ],
+        },
     };
 }
 
@@ -6691,17 +7589,42 @@ export function emitNativeWgslProgram(
         throw new Error(
             `Shader '${program.name}' fragment cannot take the interstage inputs its vertex stage emits.`,
         );
-    const module = reuseTextureSamples(
+    const storageNames = program.reflection.storageBuffers.map(
+        ({ name }) => name,
+    );
+    const reservedText = [
+        defineText,
+        ...program.reflection.samplerDeclarations.map(({ name }) => name),
+    ];
+    const reused = reuseTextureSamples(
         specializeExternalTextureLoads(
             specializeMixedUniformRoot(stageModule, block),
             program,
         ),
-        program.reflection.storageBuffers.map(({ name }) => name),
-        [
-            defineText,
-            ...program.reflection.samplerDeclarations.map(({ name }) => name),
-        ],
+        storageNames,
+        reservedText,
     );
+    const module =
+        stage === "fragment"
+            ? returnAfterDiscards(
+                  reused,
+                  new Map(
+                      program.reflection.samplerDeclarations
+                          .filter(
+                              (declaration) =>
+                                  declaration.sampleType === "float" &&
+                                  !declaration.comparison &&
+                                  !declaration.external,
+                          )
+                          .map(({ name, viewDimension }) => [
+                              name,
+                              viewDimension,
+                          ]),
+                  ),
+                  storageNames,
+                  reservedText,
+              )
+            : reused;
     // SDL_GPU's graphics binding convention puts vertex resources in group 0
     // and fragment resources in group 2. Texture/sampler pairs occupy bindings
     // `2n`/`2n + 1`, with external textures bound as plain `texture_2d<f32>`
