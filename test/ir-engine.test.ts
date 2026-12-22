@@ -10902,6 +10902,76 @@ main().catch(console.error);
     );
 });
 
+test("boxes an optional geometry stream whose type admits null or another value, which the run checks, a Float32Array beside it native", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, startEngine, updateMeshGeometry } from "babylon-lite";
+function filled(count: number): Float32Array {
+    const made = new Float32Array(count);
+    for (let i = 0; i < made.length; i++) made[i] = i / count;
+    return made;
+}
+function nullable(present: boolean): Float32Array | null {
+    return present ? filled(6) : null;
+}
+function either(present: boolean): Float32Array | null | undefined {
+    if (present) return filled(6);
+    if (Math.random() > 0.5) return null;
+    return undefined;
+}
+function mixed(present: boolean): Float32Array | number {
+    return present ? filled(12) : 7;
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const indices = new Uint32Array([0, 1, 2]);
+    const mesh = createMeshFromData(engine, "tri", positions, normals, indices);
+    addToScene(scene, mesh);
+    const uvs = nullable(Math.random() > 0.5);
+    const uvs2 = either(Math.random() > 0.5);
+    const tangents = new Float32Array(12);
+    for (let i = 0; i < 12; i++) tangents[i] = i % 4 === 3 ? 1 : 0;
+    const colors = mixed(Math.random() > 0.5);
+    updateMeshGeometry(engine, mesh, positions, normals, indices, uvs, uvs2, tangents, colors);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "optional-geometry-stream-forms.ts" },
+    );
+    // A stream that may be null, null or undefined, or a number is a value:
+    // `optional_typed_array`'s value overload takes undefined as none and
+    // throws a TypeError for null or the number.
+    for (const name of ["uvs", "uvs2", "colors"])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::ir::Value l\\d+_${name} = f\\d+_\\w+\\(`),
+        );
+    assert.doesNotMatch(
+        cpp,
+        /std::optional<(?:std::optional<)?bbl::js::TypedArray<float>>|std::variant<double, bbl::js::TypedArray<float>>/,
+    );
+    // The Float32Array beside them stays native.
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<float> l\d+_tangents = bbl::ir::native_typed_of_length<float>\(12\.0\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::update_mesh_geometry\(l\d+_engine, l\d+_mesh, l\d+_positions, l\d+_normals, l\d+_indices, bbl::ir::optional_typed_array<float>\(l\d+_uvs, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_uvs2, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_tangents, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_colors, "updateMeshGeometry"\)\);/,
+    );
+    buildIrNative(
+        t,
+        "ir-engine-native/optional-geometry-stream-forms",
+        cpp,
+        manifest.features,
+    );
+});
+
 test("re-registers a scene after a topology change and reads its rebuild sentinel through a view alias", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, rebuildSceneRenderables, registerScene, removeFromScene, startEngine, unregisterScene } from "babylon-lite";

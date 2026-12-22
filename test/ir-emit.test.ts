@@ -2963,6 +2963,41 @@ int main() {
     },
 );
 
+test(
+    "an engine operation's optional typed-array argument is none where it is undefined, a TypeError where it is null, held as a value or natively",
+    { skip: !native },
+    () => {
+        const output = runGeneratedProgram(
+            native!,
+            "ir-emit/optional-typed-array-bridge",
+            `#include <bblite/ir_runtime.hpp>
+#include <cstdio>
+
+int main() {
+    const auto values = bbl::ir::make_typed<float>(bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(1.0), bbl::ir::Value(2.0)}));
+    const auto typed = bbl::ir::typed_array<float>(values, "updateMeshGeometry");
+    std::printf("%d %d %d %d\\n",
+        bbl::ir::optional_typed_array<float>(values, "updateMeshGeometry").has_value(),
+        bbl::ir::optional_typed_array<float>(bbl::ir::Value(), "updateMeshGeometry").has_value(),
+        bbl::ir::optional_typed_array<float>(typed, "updateMeshGeometry").has_value(),
+        bbl::ir::optional_typed_array<float>(std::optional<bbl::js::TypedArray<float>>(), "updateMeshGeometry").has_value());
+    for (const auto& other : {bbl::ir::Value(bbl::js::Null{}), bbl::ir::Value(7.0)}) {
+        try {
+            static_cast<void>(bbl::ir::optional_typed_array<float>(other, "updateMeshGeometry"));
+        } catch (const bbl::js::NamedError& error) {
+            std::printf("%s: %s\\n", error.name.c_str(), error.what());
+        }
+    }
+}
+`,
+        );
+        assert.equal(
+            output.replaceAll("\r\n", "\n"),
+            "1 0 1 0\nTypeError: updateMeshGeometry takes a Float32Array.\nTypeError: updateMeshGeometry takes a Float32Array.\n",
+        );
+    },
+);
+
 test("refuses a dynamic import emission still reaches, at its site", () => {
     assert.throws(
         () =>
@@ -5115,4 +5150,170 @@ waited(xs).then((n) => console.log(n));
     return expectNodeOutput(t, "for-of-array-binding", cpp, source, {
         settled: true,
     });
+});
+
+test("evaluates once an argument a dispatch target omits, for function values and closed methods of differing arity, as Node does", (t) => {
+    const source = `
+let calls = 0;
+function bump(): number {
+    return ++calls;
+}
+function pick(two: boolean): unknown {
+    return two
+        ? (x: number, y: number): number => x + y
+        : (x: number): number => x + 1;
+}
+function apply(fn: unknown, x: number): number {
+    return (fn as (x: number, y: number) => number)(x, bump());
+}
+interface Op {
+    run(x: number, y: number): number;
+}
+class Inc implements Op {
+    run(x: number): number {
+        return x + 1;
+    }
+}
+class Add implements Op {
+    run(x: number, y: number): number {
+        return x + y;
+    }
+}
+function run(op: Op, x: number): number {
+    return op.run(x, bump());
+}
+const one = apply(pick(false), 10);
+const afterOne = calls;
+const two = apply(pick(true), 10);
+const other = apply(Math.abs, -5);
+const ops: Op[] = [new Inc(), new Add()];
+const inc = run(ops[0]!, 20);
+const afterInc = calls;
+console.log(one, afterOne, two, other, inc, afterInc, run(ops[1]!, 20), calls);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "dispatch-omitted-argument.ts",
+    });
+    // The one-parameter closure's branch spells no second argument: it is
+    // evaluated before the dispatch, for every branch and the fallback.
+    assert.match(
+        cpp,
+        /auto (t\d+) = f\d+_bump\(\); return \[&\]\(const bbl::ir::Value& (t\d+)\) -> double \{ if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x, \1\); if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x\); return bbl::ir::unbox<double>\(bbl::ir::call\(\2, bbl::ir::Value\(\), std::array<bbl::ir::Value, 2>\{bbl::ir::box\(l\d+_x\), bbl::ir::box\(\1\)\}\)\); \}/,
+    );
+    // A closed set of methods, one taking fewer parameters, as well.
+    assert.match(
+        cpp,
+        /auto (t\d+) = f\d+_bump\(\); return \[&\]\(const bbl::ir::Value& object\) -> double \{[^;]*; if \(bbl::ir::calls_method\(resolved_, &f\d+_Inc_run_thunk\)\) return f\d+_Inc_run\(object, l\d+_x\); if \(bbl::ir::calls_method\(resolved_, &f\d+_Add_run_thunk\)\) return f\d+_Add_run\(object, l\d+_x, \1\);/,
+    );
+    assert.doesNotMatch(cpp, /_anonymous\([^;]*f\d+_bump\(\)/);
+    return expectNodeOutput(t, "dispatch-omitted-argument", cpp, source);
+});
+
+test("keeps the dynamic call of a function value whose argument awaits where no statement holds the await, as Node does", (t) => {
+    const source = `
+function pick(two: boolean): unknown {
+    return two
+        ? (x: number): number => x * 2
+        : (x: number): number => x + 1;
+}
+let served = 0;
+async function next(): Promise<number> {
+    return ++served;
+}
+async function rounds(fn: unknown): Promise<number> {
+    let count = 0;
+    while ((fn as (x: number) => number)(await next()) < 8) count++;
+    return count + (fn as (x: number) => number)(await next());
+}
+rounds(pick(false)).then((n) => console.log(n, served));
+rounds(pick(true)).then((n) => console.log(n, served));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "speculative-value-call-await.ts",
+    });
+    // A loop's test awaits in place: no dispatch lambda holds the co_await.
+    assert.match(
+        cpp,
+        /for \(; bbl::ir::unbox<double>\(bbl::ir::call\(l\d+_fn, bbl::ir::Value\(\), std::array<bbl::ir::Value, 1>\{bbl::ir::box\(\(co_await f\d+_next_async\(\)\)\)\}\)\) < 8\.0; \)/,
+    );
+    assert.doesNotMatch(cpp, /calls_tagged_closure[^\n]*co_await/);
+    // An await a statement holds leaves the call its guarded dispatch.
+    assert.match(
+        cpp,
+        /double (l\d+___await_\d+) = \(co_await f\d+_next_async\(\)\);[\s\S]*?calls_tagged_closure<env_\d+>\(t\d+, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(\1\);/,
+    );
+    return expectNodeOutput(t, "speculative-value-call-await", cpp, source, {
+        settled: true,
+    });
+});
+
+test("copies the captures of a native closure called through a place its body replaces, a looped array kept alive, as Node does", (t) => {
+    const source = `
+let onStep: () => void = () => {};
+function makeReader(xs: number[]): () => number {
+    return () => {
+        let sum = 0;
+        for (const x of xs) {
+            sum += x;
+            onStep();
+        }
+        return sum;
+    };
+}
+function makeListed(xs: number[]): () => number {
+    return () => {
+        let sum = 0;
+        for (const x of xs) {
+            sum += x;
+            onStep();
+        }
+        return sum;
+    };
+}
+interface Holder {
+    cb: () => number;
+}
+function stable(): number {
+    const reader = makeReader([100, 200]);
+    return reader();
+}
+let cb = makeReader([1, 2, 3]);
+const holder: Holder = { cb: makeReader([4, 5, 6]) };
+const cbs = [makeListed([7, 8, 9])];
+let steps = 0;
+onStep = (): void => {
+    steps++;
+    if (steps > 12) return;
+    cb = makeReader([10 * steps, 20, 30]);
+    holder.cb = makeReader([40, 50 * steps, 60]);
+    for (let i = 0; i < 8; i++) cbs.push(makeListed([steps, i, 70]));
+};
+const first = cb();
+const held = holder.cb();
+const listed = cbs[0]!();
+console.log(first, held, listed, cb(), holder.cb(), cbs[1]!(), cbs.length, steps, stable());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "closure-capture-alias.ts",
+    });
+    // The closure only loops over its array: it takes it by reference and
+    // its loop binds that reference.
+    assert.match(
+        cpp,
+        /double (f\d+)_anonymous\(\[\[maybe_unused\]\] const bbl::js::Array<double>& (l\d+_xs)\) \{\s+\[\[maybe_unused\]\] double l\d+_sum = 0\.0;\s+\{\s+const auto& t\d+ = \2;/,
+    );
+    // Called through a global or a field, which its body reassigns, it
+    // takes a copy of the capture; through a local nothing else writes,
+    // the capture itself.
+    assert.match(
+        cpp,
+        /f\d+_anonymous\(bbl::js::Array<double>\(g\d+_cb\.ref\("cb"\)\.c0\)\)/,
+    );
+    assert.match(
+        cpp,
+        /f\d+_anonymous\(bbl::js::Array<double>\(g\d+_holder\.ref\("holder"\)->f0_cb\.c0\)\)/,
+    );
+    assert.match(cpp, /return f\d+_anonymous\(l\d+_reader\.c0\);/);
+    assert.doesNotMatch(cpp, /_anonymous\(g\d+_\w+[^,()]*\.c0\)/);
+    return expectNodeOutput(t, "closure-capture-alias", cpp, source);
 });

@@ -5,6 +5,7 @@ import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
 import {
     arrayElementType,
     fixedTupleElements,
+    presentMembers,
     unionMembers,
 } from "../compiler/type-facts.js";
 import {
@@ -471,9 +472,24 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                         typedArrayElementCpp(each),
                     ),
                 );
+                // One the run may leave undefined is taken as held where
+                // its type names the array alone: null, or another member,
+                // is the run's to check, boxed.
+                const type = argument.value.type;
+                const held =
+                    !parameter.optionalTypedArray ||
+                    (["none", "undefined"].includes(absentOf(type)) &&
+                        presentMembers(type).every((member) =>
+                            allowed.has(
+                                typedArrayClassElementCpp(
+                                    member.getSymbol()?.getName() ?? "",
+                                ) ?? "",
+                            ),
+                        ));
                 use(
                     argument.value,
-                    (native) => isTypedSite(native) && allowed.has(native.type),
+                    (native) =>
+                        held && isTypedSite(native) && allowed.has(native.type),
                 );
                 return;
             }

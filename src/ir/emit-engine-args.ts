@@ -305,6 +305,15 @@ export interface EngineOperand {
         what: string,
     ) => string | undefined;
     /**
+     * A typed-array operand the run may leave undefined, as storage holds
+     * it natively: the `js::TypedArray` of `element`, or the optional one
+     * whose none is undefined. Undefined for another form (a value, one
+     * whose none is null, a union), which the run checks boxed.
+     */
+    readonly optionalTypedArray?: (
+        element: TypedArrayElement,
+    ) => string | undefined;
+    /**
      * The operand's first `count` number lanes as a `bbl::js::Array<double>`,
      * the operand evaluated once; undefined when it is not held as a value.
      */
@@ -1092,6 +1101,9 @@ export function spelledField(
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.text ? { text: operand.text } : {}),
         ...(operand.typedArray ? { typedArray: operand.typedArray } : {}),
+        ...(operand.optionalTypedArray
+            ? { optionalTypedArray: operand.optionalTypedArray }
+            : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.orAbsent ? { orAbsent: operand.orAbsent } : {}),
         ...(operand.readOnce ? { readOnce: operand.readOnce } : {}),

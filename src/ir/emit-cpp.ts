@@ -3817,6 +3817,20 @@ class ProgramEmitter {
                           ? `bbl::ir::typed_array<${cpp}>(${spelled.cpp}, ${stringLiteral(what)})`
                           : spelled.cpp;
                 },
+                optionalTypedArray: (element) => {
+                    const raw = spelledValue();
+                    const optional = optionalOf(raw.held);
+                    const present =
+                        optional === undefined
+                            ? raw.held
+                            : optional.absent === "undefined"
+                              ? optional.value
+                              : undefined;
+                    return present !== undefined &&
+                        typedOf(present) === typedArrayElementCpp(element)
+                        ? raw.cpp
+                        : undefined;
+                },
                 arrayBuffer: (what) => {
                     const spelled = spelledValue();
                     return spelled.held === "value"
@@ -7404,19 +7418,21 @@ class ProgramEmitter {
     }
 
     /**
-     * An argument for a reference parameter: a read of a global, a cell, or
-     * any non-local expression (such as a struct field or array element that
-     * the call could overwrite or reallocate) is copied; for an rvalue
-     * temporary, C++17 copy elision makes this free.
+     * An argument for a reference parameter, `cpp` of C++ type `type` read
+     * off `operand` (the argument, or the closure whose capture it is): a
+     * read of a global, a cell, or any non-local expression (such as a
+     * struct field or array element that the call could overwrite or
+     * reallocate) is copied; for an rvalue temporary, C++17 copy elision
+     * makes this free.
      */
     private referenceArgument(
         operand: Operand,
         cpp: string,
-        kind: Held,
+        type: string,
     ): string {
         const local = operand.local;
         return !local || this.globals.has(local) || this.celled(local)
-            ? `${this.heldType(kind)}(${cpp})`
+            ? `${type}(${cpp})`
             : cpp;
     }
 
@@ -15035,7 +15051,7 @@ class ProgramEmitter {
             operands.push({
                 ...spelled,
                 cpp: reference
-                    ? this.referenceArgument(spelled, cpp, kind)
+                    ? this.referenceArgument(spelled, cpp, this.heldType(kind))
                     : cpp,
                 held: kind,
             });
@@ -15241,6 +15257,28 @@ class ProgramEmitter {
             operands,
             bindOnce: bindOnce.size > 0 ? bindOnce : undefined,
         };
+    }
+
+    /**
+     * A dispatch's arguments after its receiver or callee, those past the
+     * parameters of its target taking the fewest bound as surplus
+     * (`bindSurplusArguments`): a branch whose target omits one spells none
+     * of it, so one that runs code is evaluated once, before the dispatch.
+     */
+    private bindOmittedArguments(
+        rawArgs: readonly Operand[],
+        targets: readonly IrClosedMethodTarget[],
+        node: ts.Node,
+    ): {
+        readonly operands: Operand[];
+        readonly bindOnce: ReadonlySet<number> | undefined;
+    } {
+        return this.bindSurplusArguments(
+            rawArgs,
+            Math.min(...targets.map((target) => target.fn.parameters.length)),
+            1,
+            node,
+        );
     }
 
     /** Shift a `bindOnce` index set when leading operands (callee / receiver) are prepended. */
@@ -16132,17 +16170,19 @@ class ProgramEmitter {
                 : undefined;
         const cache =
             directSealed || sealedClosureSlot ? "" : this.cache("MethodCache");
-        const maxTargetParams = targets.reduce(
-            (max, target) => Math.max(max, target.fn.parameters.length),
-            0,
-        );
         const { operands: normalizedArgs, bindOnce: closedBindOnce } =
-            this.bindSurplusArguments(argOperands, maxTargetParams, 1, node);
+            this.bindOmittedArguments(argOperands, targets, node);
         return this.sequenced(
             [receiverChecked, ...normalizedArgs],
             ([receiverValue, ...values]) => {
                 const buildPassed = (fn: IrFunction): string[] =>
-                    this.targetArguments(fn, args, argOperands, values, node);
+                    this.targetArguments(
+                        fn,
+                        args,
+                        normalizedArgs,
+                        values,
+                        node,
+                    );
                 if (directSealed && sealedSingle) {
                     const fn = sealedSingle.fn;
                     const fnName = this.functionNames.get(fn)!;
@@ -16330,7 +16370,7 @@ class ProgramEmitter {
             if (parameter.initializer)
                 return `std::optional<${paramType}>(${converted})`;
             return this.referenceParameter(parameter)
-                ? this.referenceArgument(argOperand, converted, paramKind)
+                ? this.referenceArgument(argOperand, converted, paramType)
                 : converted;
         });
     }
@@ -16392,12 +16432,22 @@ class ProgramEmitter {
         )
             return undefined;
         const node = site.node;
-        const argOperands = args.map((argument): Operand => {
-            const operand = this.operand(argument.value, scope);
-            return operand.held === "void"
-                ? { ...operand, cpp: this.boxed(operand, node), held: "value" }
-                : operand;
-        });
+        const { value: argOperands, awaitNode } = this.trackAwait(() =>
+            args.map((argument): Operand => {
+                const operand = this.operand(argument.value, scope);
+                return operand.held === "void"
+                    ? {
+                          ...operand,
+                          cpp: this.boxed(operand, node),
+                          held: "value",
+                      }
+                    : operand;
+            }),
+        );
+        // The dispatch is a lambda, where a coroutine cannot suspend
+        // (`immediate`): a call that awaits keeps its dynamic call.
+        if (callee.awaitNode !== undefined || awaitNode !== undefined)
+            return undefined;
         const result = this.heldOf(site);
         const targets = this.speculativeClosureTargets(
             candidates,
@@ -16405,13 +16455,9 @@ class ProgramEmitter {
             result,
         );
         if (targets.length === 0) return undefined;
-        const { operands, bindOnce } = this.bindSurplusArguments(
+        const { operands, bindOnce } = this.bindOmittedArguments(
             argOperands,
-            targets.reduce(
-                (max, target) => Math.max(max, target.fn.parameters.length),
-                0,
-            ),
-            1,
+            targets,
             node,
         );
         // Each target's branch and the fallback spell every argument: a
@@ -16719,7 +16765,7 @@ class ProgramEmitter {
         if (native !== undefined) {
             const fn = this.closureFunction(native);
             const settledFn = this.storage.settled(fn) !== undefined;
-            const cells = this.cellCaptures(fn).length;
+            const captures = this.cellCaptures(fn);
             const { operands, spell, bindOnce } = this.callArguments(
                 fn.parameters,
                 args,
@@ -16733,15 +16779,21 @@ class ProgramEmitter {
                     const envExpr = optionalCallee
                         ? `bbl::ir::present_optional(${environment!}, ${siteLiteral(node)})`
                         : environment!;
+                    // The body takes its captures by reference
+                    // (`parameterList`), and may replace the closure it is
+                    // called through.
                     const call = `${this.functionNames.get(fn)!}${settledFn ? "_async" : ""}(${[
-                        ...Array.from(
-                            { length: cells },
-                            (_, index) => `${envExpr}.c${index}`,
+                        ...captures.map((local, index) =>
+                            this.referenceArgument(
+                                callee,
+                                `${envExpr}.c${index}`,
+                                this.cellType(local),
+                            ),
                         ),
                         ...spell(values),
                     ].join(", ")})`;
                     const mustEvalCallee =
-                        cells === 0 &&
+                        captures.length === 0 &&
                         (optionalCallee !== undefined ||
                             callee.effects ||
                             (!callee.constant && callee.local === undefined));

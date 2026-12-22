@@ -227,6 +227,10 @@ export interface SpelledField {
         element: TypedArrayElement,
         what: string,
     ) => string | undefined;
+    /** A typed array the run may leave undefined, as storage holds it natively (`EngineOperand.optionalTypedArray`). */
+    readonly optionalTypedArray?: (
+        element: TypedArrayElement,
+    ) => string | undefined;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
     readonly color4?: () => string | undefined;
     /** A render texture a task publishes that the value reads (`geomTask.geometryDepthTexture`), its reference. */
@@ -1691,6 +1695,8 @@ export type EngineArgument =
           readonly callbacks?: readonly BagCallback[];
           /** Native typed-array element kinds this bag argument accepts without boxing. */
           readonly typedArrayElements?: readonly TypedArrayElement[];
+          /** True when the typed array may be undefined and `spell` takes it as held (`SpelledField.optionalTypedArray`): an argument whose type admits null or another value is boxed. */
+          readonly optionalTypedArray?: true;
           /** Native engine-handle array element kind this bag argument accepts without boxing. */
           readonly handleListElement?: EngineObjectKind;
           /** True when `spell` reads the outer argument as a boxed `bbl::ir::Value` instead of by fields. */
@@ -2727,16 +2733,24 @@ function meshGeometryResizeCpp(
 
 /**
  * The four optional CPU vertex streams (`uvs`, `uvs2`, `tangents`, `colors`)
- * passed to mesh geometry resize/update calls: each a Float32Array as it is
- * held (a value, a native typed array, one that may be absent), none where
- * it is undefined.
+ * passed to mesh geometry resize/update calls: each none where it is
+ * undefined, else a Float32Array. A native one, or one whose none is
+ * undefined, is taken as held; any other form (one that may be null, a
+ * union, a value) is boxed, which the run checks.
  */
 function optionalGeometryStreams(name: string): EngineArgument[] {
     return Array.from({ length: 4 }, (): EngineArgument => ({
         kind: "bag",
         typedArrayElements: ["f32"],
+        optionalTypedArray: true,
         spell: (stream) =>
-            `bbl::ir::optional_typed_array<float>(${stream.cpp}, "${name}")`,
+            `bbl::ir::optional_typed_array<float>(${
+                stream.optionalTypedArray?.("f32") ??
+                stream.boxed?.() ??
+                stream.fail(
+                    `${name}'s optional streams are held as values here.`,
+                )
+            }, "${name}")`,
     }));
 }
 

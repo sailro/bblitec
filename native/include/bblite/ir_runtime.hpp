@@ -6030,7 +6030,11 @@ optional_typed_array(const Value& value, const char* what, bool null = false) {
     return typed_array<T>(value, what);
 }
 
-/** `optional_typed_array` of an argument storage holds natively: the typed array, or the one that may be absent. */
+/**
+ * `optional_typed_array` of an argument storage holds natively: the typed
+ * array, or the one whose none is undefined. One whose none is null is
+ * passed boxed, as the overload above checks it.
+ */
 template <typename T>
 [[nodiscard]] std::optional<js::TypedArray<T>> optional_typed_array(js::TypedArray<T> value,
                                                                     const char*) {
