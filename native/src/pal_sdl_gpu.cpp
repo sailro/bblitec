@@ -1186,10 +1186,35 @@ namespace {
  * enumerator), shader variant, discard-free fragment (`nd`) and blending. An instance count is
  * the thin-instance pool's, so a GPU-culled draw (`culled`) counts its instances before
  * culling.
+ *
+ * On the same frame a colour pass also times its draws for `[gpu][scene-groups]`
+ * (`time_groups`): one interval per run of consecutive draws of one group, named
+ * `<pass>/kind<k>.v<variant>[.nd][.blend]` and summed by name. `<pass>/other` is what the pass
+ * draws before its meshes and between its opaque and transparent ones, and `<pass>/rest`
+ * every draw after `timed_groups` intervals. A draw sorted among the meshes that is not one
+ * counts with the group before it.
  */
 class SdlSceneDrawProfile {
 public:
     static constexpr long report_frame = 300;
+    /** The intervals one pass times, and so the times it splits. */
+    static constexpr std::uint32_t timed_groups = 48;
+
+    /** What the draws of one group share. */
+    struct GroupKey {
+        upstream::RenderMaterialKind kind{};
+        std::uint32_t variant = 0;
+        bool no_discard = false;
+        bool alpha_blend = false;
+
+        [[nodiscard]] bool operator==(const GroupKey&) const = default;
+    };
+
+    /**
+     * Ends the pass, writes the timestamp that starts the named group and returns the pass
+     * reopened on its stored attachments: SDL_GPU writes timestamps outside passes.
+     */
+    using Split = pal::FunctionRef<SDL_GPURenderPass*(std::string)>;
 
     /** Collects the draws encoded until it closes. */
     class Scope {
@@ -1204,6 +1229,7 @@ public:
             if (owner_) {
                 owner_->collecting_ = false;
                 owner_->current_pass_.clear();
+                owner_->stop_timing_groups();
             }
         }
         Scope(const Scope&) = delete;
@@ -1225,21 +1251,49 @@ public:
 
     [[nodiscard]] bool collecting() const noexcept { return collecting_; }
 
-    void add(upstream::RenderMaterialKind kind, std::uint32_t variant, bool no_discard,
-             bool alpha_blend, bool gpu_culled, std::uint32_t index_count,
+    /** The name of the interval that times `key`'s draws; no key names `other`. */
+    [[nodiscard]] std::string group_label(const std::optional<GroupKey>& key) const {
+        if (!key)
+            return current_pass_ + "/other";
+        return current_pass_ + "/kind" + std::to_string(static_cast<unsigned>(key->kind)) + ".v" +
+               std::to_string(key->variant) + (key->no_discard ? ".nd" : "") +
+               (key->alpha_blend ? ".blend" : "");
+    }
+
+    /**
+     * Times the draw groups of the collected pass, which starts in `other`: `split` runs
+     * where its draws change group, until `stop_timing_groups` or the pass's scope closes.
+     */
+    void time_groups(Split split) noexcept {
+        split_ = split;
+        timed_group_.reset();
+        splits_left_ = timed_groups;
+    }
+
+    void stop_timing_groups() noexcept { split_.reset(); }
+
+    /**
+     * The pass to draw `key`'s group in when it is not the group being timed, null when it is
+     * or when no pass times its groups.
+     */
+    [[nodiscard]] SDL_GPURenderPass* enter_group(const std::optional<GroupKey>& key) {
+        if (!split_ || key == timed_group_)
+            return nullptr;
+        timed_group_ = key;
+        const Split split = *split_;
+        if (--splits_left_ > 0)
+            return split(group_label(key));
+        split_.reset();
+        return split(current_pass_ + "/rest");
+    }
+
+    void add(const GroupKey& key, bool gpu_culled, std::uint32_t index_count,
              std::uint32_t instances) {
         auto group = std::find_if(groups_.begin(), groups_.end(), [&](const Group& candidate) {
-            return candidate.pass == current_pass_ && candidate.kind == kind &&
-                   candidate.variant == variant && candidate.no_discard == no_discard &&
-                   candidate.alpha_blend == alpha_blend;
+            return candidate.pass == current_pass_ && candidate.key == key;
         });
-        if (group == groups_.end()) {
-            group = groups_.insert(groups_.end(), Group{.pass = current_pass_,
-                                                        .kind = kind,
-                                                        .variant = variant,
-                                                        .no_discard = no_discard,
-                                                        .alpha_blend = alpha_blend});
-        }
+        if (group == groups_.end())
+            group = groups_.insert(groups_.end(), Group{.pass = current_pass_, .key = key});
         ++group->draws;
         group->instances += instances;
         group->indices += std::uint64_t{index_count} * instances;
@@ -1277,9 +1331,10 @@ public:
             std::fprintf(stderr,
                          "  pass=%s kind=%u variant=%u nd=%d blend=%d culled=%llu draws=%llu "
                          "inst=%llu idx=%llu\n",
-                         group.pass.c_str(), static_cast<unsigned>(group.kind), group.variant,
-                         group.no_discard ? 1 : 0, group.alpha_blend ? 1 : 0, count(group.culled),
-                         count(group.draws), count(group.instances), count(group.indices));
+                         group.pass.c_str(), static_cast<unsigned>(group.key.kind),
+                         group.key.variant, group.key.no_discard ? 1 : 0,
+                         group.key.alpha_blend ? 1 : 0, count(group.culled), count(group.draws),
+                         count(group.instances), count(group.indices));
         }
         groups_.clear();
     }
@@ -1287,10 +1342,7 @@ public:
 private:
     struct Group {
         std::string pass;
-        upstream::RenderMaterialKind kind{};
-        std::uint32_t variant = 0;
-        bool no_discard = false;
-        bool alpha_blend = false;
+        GroupKey key;
         std::uint64_t draws = 0;
         std::uint64_t instances = 0;
         std::uint64_t indices = 0;
@@ -1299,6 +1351,9 @@ private:
 
     std::vector<Group> groups_;
     std::string current_pass_;
+    std::optional<Split> split_;
+    std::optional<GroupKey> timed_group_;
+    std::uint32_t splits_left_ = 0;
     bool collecting_ = false;
     bool reported_ = false;
 };
@@ -3854,9 +3909,6 @@ public:
             } else {
                 uploads.update(buffer, data, bytes);
             }
-#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-            state.node_capture.update(buffer, data, bytes);
-#endif
         }
 
         void upload_vertices(GpuMesh& gpu, const ModelGeometry& geometry, const MeshRecord& mesh) {
@@ -3865,6 +3917,9 @@ public:
             if (bytes == 0) {
                 upload_geometry_stream(gpu.vertices, gpu.owns_vertex_buffer,
                                        SDL_GPU_BUFFERUSAGE_VERTEX, nullptr, 0);
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+                state.node_capture.update(gpu.vertices, nullptr, 0);
+#endif
                 gpu.uploaded_vertex_count = 0;
                 return;
             }
@@ -3925,21 +3980,45 @@ public:
             if (can_partial) {
                 const std::size_t begin = geometry.dirty_indices.begin;
                 const std::size_t end = geometry.dirty_indices.end;
-                if (begin < end) {
-                    uploads.update(gpu.indices, begin * sizeof(std::uint32_t),
-                                   indices.data() + begin, (end - begin) * sizeof(std::uint32_t));
+                if (begin >= end)
+                    return;
+                const std::span<const std::uint32_t> dirty{indices.data() + begin, end - begin};
+                // A 16-bit buffer takes the range only while each of its indices still fits;
+                // one that does not re-uploads the whole list below, 32-bit.
+                if (gpu.index_element_size == SDL_GPU_INDEXELEMENTSIZE_32BIT ||
+                    mesh_index_element_size(dirty) == SDL_GPU_INDEXELEMENTSIZE_16BIT) {
+                    const PackedMeshIndices packed =
+                        pack_mesh_indices(dirty, gpu.index_element_size);
+                    uploads.update(gpu.indices,
+                                   begin * sdl_index_element_bytes(gpu.index_element_size),
+                                   packed.data(), packed.bytes());
+                    return;
                 }
-                return;
             }
-            if (gpu.owns_index_buffer && gpu.indices && gpu.uploaded_index_count != count) {
+            // A 32-bit buffer of an unchanged count stays 32-bit, so a list whose highest index
+            // moves around 0xFFFF does not reallocate on every update.
+            const bool stays_wide = gpu.owns_index_buffer && gpu.indices &&
+                                    gpu.uploaded_index_count == count &&
+                                    gpu.index_element_size == SDL_GPU_INDEXELEMENTSIZE_32BIT;
+            const PackedMeshIndices packed =
+                pack_mesh_indices(indices, stays_wide ? SDL_GPU_INDEXELEMENTSIZE_32BIT
+                                                      : mesh_index_element_size(indices));
+            if (gpu.owns_index_buffer && gpu.indices &&
+                (gpu.uploaded_index_count != count ||
+                 gpu.index_element_size != packed.element_size)) {
                 uploads.discard(gpu.indices);
                 state.kept_buffers.release(state.device, gpu.indices);
                 gpu.indices = nullptr;
                 gpu.owns_index_buffer = false;
             }
             upload_geometry_stream(gpu.indices, gpu.owns_index_buffer, SDL_GPU_BUFFERUSAGE_INDEX,
-                                   indices.data(), count * sizeof(std::uint32_t));
+                                   packed.data(), packed.bytes());
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+            // The capture identifies the index list itself, whatever the buffer packs.
+            state.node_capture.update(gpu.indices, indices.data(), count * sizeof(std::uint32_t));
+#endif
             gpu.uploaded_index_count = count;
+            gpu.index_element_size = packed.element_size;
         }
 #endif
 
@@ -4949,6 +5028,19 @@ public:
                             shadow_generator != nullptr ||
                             (shader_target &&
                              shader_target->color == SDL_GPU_TEXTUREFORMAT_INVALID);
+                        // `[gpu][scene-groups]`: the pass segment that starts another timed
+                        // group, on the frame that times them; no key is `other`.
+                        const auto enter_profile_group =
+                            [&](const std::optional<SdlSceneDrawProfile::GroupKey>& group) {
+                                if (!data_.scene_draw_profile.collecting())
+                                    return;
+                                if (SDL_GPURenderPass* const segment =
+                                        data_.scene_draw_profile.enter_group(group)) {
+                                    task_pass = segment;
+                                    bound_pipeline = nullptr;
+                                    state.pass_uniforms.reset();
+                                }
+                            };
                         const auto draw_one =
                             [&](const upstream::RenderDrawCommand& draw,
                                 const GpuState::SortedDrawEntry* resolved = nullptr) {
@@ -4961,15 +5053,21 @@ public:
                                 const upstream::RenderItem& draw_item = draw.item;
                                 const MaterialRecord* material =
                                     handle_find(engine.materials, draw_item.material);
-                                // `[gpu][scene-draws]`: this draw, on the frame that collects it.
+                                // `[gpu][scene-draws]`: this draw, on the frame that collects
+                                // it, before anything of it binds to the pass.
                                 const auto profile_scene_draw = [&](std::size_t variant,
                                                                     bool no_discard) {
                                     if (!data_.scene_draw_profile.collecting())
                                         return;
+                                    const SdlSceneDrawProfile::GroupKey group{
+                                        .kind = draw_item.material_kind,
+                                        .variant = static_cast<std::uint32_t>(variant),
+                                        .no_discard = no_discard,
+                                        .alpha_blend = draw_item.bucket ==
+                                                       upstream::RenderBucket::alpha_blend};
+                                    enter_profile_group(group);
                                     data_.scene_draw_profile.add(
-                                        draw_item.material_kind,
-                                        static_cast<std::uint32_t>(variant), no_discard,
-                                        draw_item.bucket == upstream::RenderBucket::alpha_blend,
+                                        group,
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                                         thin_cull && thin_cull->find(draw.item_index) != nullptr,
 #else
@@ -5161,6 +5259,7 @@ public:
                                     state, draw_context, engine, draw_item, material,
                                     draw_pass_matrices, resolved, no_discard_draw_matrices,
                                     no_discard_pass_matrices, no_discard_frag_block);
+                                profile_scene_draw(draw_item.shader_variant, use_no_discard);
                                 SDL_GPUGraphicsPipeline* pipeline = pipeline_for(
                                     draw.pipeline, draw.item.shader_variant, use_no_discard);
                                 if (!pipeline) {
@@ -5183,9 +5282,9 @@ public:
                                         no_discard_frag_block ? &*no_discard_frag_block : nullptr);
                                 }
                                 bind_mesh_vertex_buffers(task_pass, mesh, &state.pass_uniforms);
-                                state.pass_uniforms.bind_index_buffer(task_pass, mesh.indices);
+                                state.pass_uniforms.bind_index_buffer(task_pass, mesh.indices,
+                                                                      mesh.index_element_size);
                                 ++state.pass_uniforms.counters.draws;
-                                profile_scene_draw(draw_item.shader_variant, use_no_discard);
                                 encode_sdl_gpu_indexed_draw(
                                     task_pass, mesh.index_count,
                                     mesh.indirect_args ? 0u : mesh.instance_count(),
@@ -5240,6 +5339,7 @@ public:
                             draw_opaque_list(draw_lists.opaque);
 #endif
                         }
+                        enter_profile_group(std::nullopt);
 #if BBLITE_HAS_BILLBOARDS
                         if (draw_scene_billboard_stages) {
                             if (!draw_pass_matrices.view)
@@ -6076,13 +6176,22 @@ public:
                             }
                             std::size_t remaining_splits =
                                 transmission_splits + (will_run_volumetric_fog ? 1u : 0u);
+                            // `[gpu][scene-groups]`: this pass times its draw groups on the
+                            // frame that collects it, while half of the frame's timestamps
+                            // stay for the passes after it. Its segments store without
+                            // resolving, like the ones the plan splits.
+                            const bool times_groups = data_.scene_draw_profile.collecting() &&
+                                                      data_.gpu_pass_profiler.can_mark(
+                                                          SdlSceneDrawProfile::timed_groups + 2u +
+                                                          SdlGpuPassProfiler::capacity / 2u);
+                            bool group_segments_open = times_groups;
                             const SDL_GPUStoreOp final_color_store_op = target_info.store_op;
                             SDL_GPUTexture* const final_resolve_texture =
                                 target_info.resolve_texture;
                             const SDL_GPUStoreOp final_depth_store_op =
                                 task_depth_pointer ? task_depth.store_op : SDL_GPU_STOREOP_STORE;
                             const auto apply_segment_store_op = [&] {
-                                if (remaining_splits > 0) {
+                                if (remaining_splits > 0 || group_segments_open) {
                                     target_info.store_op = SDL_GPU_STOREOP_STORE;
                                     target_info.resolve_texture = nullptr;
                                     if (task_depth_pointer)
@@ -6105,17 +6214,16 @@ public:
                                     : SdlThinCullPassOverrides{};
 #endif
                             auto color_timing = sdl_timed_pass(command, timing_sequence.pass());
+                            if (times_groups) {
+                                data_.gpu_pass_profiler.mark(
+                                    command, data_.scene_draw_profile.group_label(std::nullopt));
+                            }
                             SdlRenderPass task_pass{SDL_BeginGPURenderPass(command, &target_info, 1,
                                                                            task_depth_pointer)};
                             set_task_camera_viewport(task_pass, task_camera, target.width,
                                                      target.height);
-                            const auto resume_pass = [&]() -> SDL_GPURenderPass* {
-                                task_pass.end();
-#if BBLITE_RENDER_TASK_TRANSMISSION
-                                encode_task_transmission_grab(state, engine, command, handle);
-#endif
-                                if (remaining_splits > 0)
-                                    --remaining_splits;
+                            // The next segment of the ended pass, on its stored attachments.
+                            const auto reopen_task_pass = [&]() -> SDL_GPURenderPass* {
                                 apply_segment_store_op();
                                 target_info.load_op = SDL_GPU_LOADOP_LOAD;
                                 if (task_depth_pointer) {
@@ -6128,6 +6236,23 @@ public:
                                                          target.height);
                                 return task_pass;
                             };
+                            const auto resume_pass = [&]() -> SDL_GPURenderPass* {
+                                task_pass.end();
+#if BBLITE_RENDER_TASK_TRANSMISSION
+                                encode_task_transmission_grab(state, engine, command, handle);
+#endif
+                                if (remaining_splits > 0)
+                                    --remaining_splits;
+                                return reopen_task_pass();
+                            };
+                            const auto split_draw_group =
+                                [&](std::string group) -> SDL_GPURenderPass* {
+                                task_pass.end();
+                                data_.gpu_pass_profiler.mark(command, std::move(group));
+                                return reopen_task_pass();
+                            };
+                            if (times_groups)
+                                data_.scene_draw_profile.time_groups(split_draw_group);
                             if (handle_at(task_draw_lists, handle).transparent.commands.size() > 1u)
                                 upstream::sort_transparent_draws(
                                     handle_at(task_draw_lists, handle).transparent, engine,
@@ -6158,16 +6283,7 @@ public:
                                         target_sample_count(state, target_record));
                                     if (remaining_splits > 0)
                                         --remaining_splits;
-                                    apply_segment_store_op();
-                                    target_info.load_op = SDL_GPU_LOADOP_LOAD;
-                                    if (task_depth_pointer) {
-                                        task_depth.load_op = SDL_GPU_LOADOP_LOAD;
-                                        task_depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
-                                    }
-                                    task_pass = SDL_BeginGPURenderPass(command, &target_info, 1,
-                                                                       task_depth_pointer);
-                                    set_task_camera_viewport(task_pass, task_camera, target.width,
-                                                             target.height);
+                                    reopen_task_pass();
                                 }
 #endif
                                 return task_pass;
@@ -6190,6 +6306,13 @@ public:
                                        ,
                                        transparent_bindings_synced
                             );
+                            if (times_groups) {
+                                // The last segment stores and resolves as the pass does
+                                // unsplit; its timestamp ends the last timed group.
+                                data_.scene_draw_profile.stop_timing_groups();
+                                group_segments_open = false;
+                                split_draw_group({});
+                            }
                             if (task.render.scene_stages && !task.render.split_linear_opaque) {
 #if BBLITE_HAS_TEXT
                                 // The scene's text, bound for this pass's
@@ -7577,7 +7700,8 @@ public:
                             no_discard_frag_block ? &*no_discard_frag_block : nullptr);
                     }
                     bind_mesh_vertex_buffers(pass, mesh, &state.pass_uniforms);
-                    state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
+                    state.pass_uniforms.bind_index_buffer(pass, mesh.indices,
+                                                          mesh.index_element_size);
                     ++state.pass_uniforms.counters.draws;
                     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                                 mesh.indirect_args ? 0u : mesh.instance_count(),

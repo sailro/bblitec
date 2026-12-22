@@ -1162,6 +1162,7 @@ void append_prepared_sdl_draw(std::vector<PreparedSdlDraw>& deferred,
         prepared.thin_draw_args = mesh.thin_draw_args;
     }
     prepared.indices = {mesh.indices, 0};
+    prepared.index_element_size = mesh.index_element_size;
     prepared.index_count = mesh.index_count;
     prepared.instance_count =
         instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count()) : 1;
@@ -1479,7 +1480,7 @@ void draw_pinned_variant(
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,
                                       instanced_draw ? mesh.instances : nullptr, pinned_colors,
                                       &state.pass_uniforms);
-    state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
+    state.pass_uniforms.bind_index_buffer(pass, mesh.indices, mesh.index_element_size);
     ++state.pass_uniforms.counters.draws;
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
@@ -1966,7 +1967,7 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,
                                       instanced_draw ? mesh.instances : nullptr, nullptr,
                                       &state.pass_uniforms);
-    state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
+    state.pass_uniforms.bind_index_buffer(pass, mesh.indices, mesh.index_element_size);
     ++state.pass_uniforms.counters.draws;
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())
@@ -1979,9 +1980,9 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
         receipt.mesh = draw.item.mesh.value;
         receipt.material = draw.item.material.value;
         receipt.vertices = state.node_capture.identity(mesh.vertices, "node-vertices");
-        receipt.indices = state.node_capture.identity(index_binding.buffer, "node-indices");
+        receipt.indices = state.node_capture.identity(mesh.indices, "node-indices");
         receipt.vertex_offset = 0;
-        receipt.index_offset = index_binding.offset;
+        receipt.index_offset = 0;
         receipt.index_count = mesh.index_count;
         receipt.instance_count =
             instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count()) : 1u;
@@ -2481,7 +2482,7 @@ void draw_standard_variant(
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,
                                       instanced_draw ? mesh.instances : nullptr, instance_colors,
                                       &state.pass_uniforms);
-    state.pass_uniforms.bind_index_buffer(pass, mesh.indices);
+    state.pass_uniforms.bind_index_buffer(pass, mesh.indices, mesh.index_element_size);
     ++state.pass_uniforms.counters.draws;
     encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                 instanced_draw ? (mesh.indirect_args ? 0u : mesh.instance_count())

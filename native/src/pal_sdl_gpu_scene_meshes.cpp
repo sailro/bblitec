@@ -579,6 +579,13 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
                                                         const void* data, std::size_t size) {
         return upload_nonempty_sdl_buffer(state, buffer_uploads, usage, data, size);
     };
+    // The indices in the narrowest element size that holds them, which the owner records.
+    const auto upload_index_buffer = [&](SDL_GPUIndexElementSize& element_size) {
+        const PackedMeshIndices packed =
+            pack_mesh_indices(upload_indices, mesh_index_element_size(upload_indices));
+        element_size = packed.element_size;
+        return upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, packed.data(), packed.bytes());
+    };
     const auto upload_direct_vertices = [&](bool capture_node) -> SDL_GPUBuffer* {
         if (buffer_uploads && vertex_bytes > 0) {
             void* staging = nullptr;
@@ -637,30 +644,27 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
                     OwnedSdlBuffer{upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
                                                       vertices.size() * sizeof(GpuVertex)),
                                    {state.device}};
-                created->index_buffer =
-                    OwnedSdlBuffer{upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX,
-                                                      upload_indices.data(),
-                                                      upload_indices.size() * sizeof(std::uint32_t)),
-                                   {state.device}};
+                created->index_buffer = OwnedSdlBuffer{
+                    upload_index_buffer(created->index_element_size), {state.device}};
                 state.shared_shader_geometries.push_back(std::move(created));
                 gpu_mesh.shared_geometry = state.shared_shader_geometries.back().get();
             }
             ++gpu_mesh.shared_geometry->users;
             gpu_mesh.vertices = gpu_mesh.shared_geometry->vertex_buffer.get();
             gpu_mesh.indices = gpu_mesh.shared_geometry->index_buffer.get();
+            gpu_mesh.index_element_size = gpu_mesh.shared_geometry->index_element_size;
             gpu_mesh.owns_vertex_buffer = false;
             gpu_mesh.owns_index_buffer = false;
         } else {
             gpu_mesh.vertices = upload_direct_vertices(false);
-            gpu_mesh.indices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, upload_indices.data(),
-                                                  upload_indices.size() * sizeof(std::uint32_t));
+            gpu_mesh.indices = upload_index_buffer(gpu_mesh.index_element_size);
         }
     } else {
         const bool capture_node = item.material_kind == upstream::RenderMaterialKind::node;
         gpu_mesh.vertices = upload_direct_vertices(capture_node);
-        gpu_mesh.indices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, upload_indices.data(),
-                                              upload_indices.size() * sizeof(std::uint32_t));
+        gpu_mesh.indices = upload_index_buffer(gpu_mesh.index_element_size);
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+        // The capture identifies the index list itself, whatever element size the buffer packs.
         if (capture_node) {
             state.node_capture.upload(gpu_mesh.indices, "node-indices", upload_indices.data(),
                                       upload_indices.size() * sizeof(std::uint32_t));

@@ -678,7 +678,7 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
             SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(),
                                             static_cast<Uint32>(storage.size()));
 #endif
-            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            SDL_BindGPUIndexBuffer(pass, &index_binding, mesh.index_element_size);
             SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
             encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                         mesh.indirect_args ? 0u : mesh.instance_count(),

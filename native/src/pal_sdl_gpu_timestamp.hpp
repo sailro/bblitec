@@ -199,14 +199,25 @@ struct SdlGpuPassProfiler {
         return active;
     }
 
+    /** The timestamps one timed frame can write. */
+    static constexpr std::uint32_t capacity = 256;
+
+    /** One timestamp between two passes: the interval it names ends at the next mark. */
+    struct Mark {
+        std::string name;
+        std::uint32_t query = 0;
+    };
+
     bool active_frame = false;
     long active_frame_index = 0;
     std::uint32_t next_query = 0;
     std::vector<Span> active_spans;
+    std::vector<Mark> active_marks;
     std::shared_ptr<SdlGpuTimestampQuerySet> queries;
     std::unique_ptr<SdlGpuTimestampReadback> pending;
     long pending_frame_index = 0;
     std::vector<Span> pending_spans;
+    std::vector<Mark> pending_marks;
 
     void begin_frame(SDL_GPUDevice* device, long frame_index) {
         if (!enabled())
@@ -218,12 +229,31 @@ struct SdlGpuPassProfiler {
         if (!queries) {
             if (SDL_BBLiteGetGPUTimestampFrequency(device) == 0)
                 return;
-            queries = std::make_shared<SdlGpuTimestampQuerySet>(device, 256u);
+            queries = std::make_shared<SdlGpuTimestampQuerySet>(device, capacity);
         }
         active_frame = true;
         active_frame_index = frame_index;
         next_query = 0;
         active_spans.clear();
+        active_marks.clear();
+    }
+
+    /** Whether the timed frame still has `count` timestamps to give. */
+    [[nodiscard]] bool can_mark(std::uint32_t count) const noexcept {
+        return active_frame && queries && next_query + count <= queries->count;
+    }
+
+    /**
+     * Ends the interval the previous mark named and starts `name`; an empty name starts none.
+     * SDL_GPU writes timestamps outside passes, so the caller ends its pass first.
+     */
+    void mark(SDL_GPUCommandBuffer* command, std::string name) {
+        if (!can_mark(1u))
+            return;
+        const std::uint32_t query = next_query++;
+        if (!SDL_BBLiteWriteGPUTimestamp(command, queries->pool, query))
+            gpu_error("SDL pass profile timestamp mark");
+        active_marks.push_back({std::move(name), query});
     }
 
     template <class NameFn>
@@ -255,6 +285,7 @@ struct SdlGpuPassProfiler {
         pending = std::make_unique<SdlGpuTimestampReadback>(queries, next_query);
         pending_frame_index = active_frame_index;
         pending_spans = std::move(active_spans);
+        pending_marks = std::move(active_marks);
     }
 
     void poll() {
@@ -263,30 +294,54 @@ struct SdlGpuPassProfiler {
         const auto raw = pending->poll();
         if (!raw)
             return;
-        std::vector<std::pair<std::string, double>> totals;
-        double total_ms = 0.0;
-        for (const Span& span : pending_spans) {
-            if (span.end >= raw->size() || (*raw)[span.end] < (*raw)[span.begin])
-                continue;
-            const double ms = static_cast<double>((*raw)[span.end] - (*raw)[span.begin]) / 1e6;
-            total_ms += ms;
-            const auto it = std::find_if(totals.begin(), totals.end(), [&](const auto& entry) {
-                return entry.first == span.name;
-            });
-            if (it != totals.end())
-                it->second += ms;
-            else
-                totals.emplace_back(span.name, ms);
+        /** The milliseconds between two timestamps, summed by name and printed slowest first. */
+        struct Totals {
+            std::vector<std::pair<std::string, double>> by_name;
+            double total_ms = 0.0;
+
+            void add(const std::vector<std::uint64_t>& values, const std::string& name,
+                     std::uint32_t begin, std::uint32_t end) {
+                if (end >= values.size() || values[end] < values[begin])
+                    return;
+                const double ms = static_cast<double>(values[end] - values[begin]) / 1e6;
+                total_ms += ms;
+                const auto it = std::find_if(by_name.begin(), by_name.end(),
+                                             [&](const std::pair<std::string, double>& entry) {
+                                                 return entry.first == name;
+                                             });
+                if (it != by_name.end())
+                    it->second += ms;
+                else
+                    by_name.emplace_back(name, ms);
+            }
+
+            void print(const char* tag, long frame_index) {
+                std::stable_sort(
+                    by_name.begin(), by_name.end(),
+                    [](const std::pair<std::string, double>& a,
+                       const std::pair<std::string, double>& b) { return a.second > b.second; });
+                std::fprintf(stderr, "[gpu][%s] frame=%ld total_ms=%.3f |", tag, frame_index,
+                             total_ms);
+                for (const auto& [name, ms] : by_name)
+                    std::fprintf(stderr, " %s=%.3f", name.c_str(), ms);
+                std::fputc('\n', stderr);
+            }
+        };
+        Totals passes;
+        for (const Span& span : pending_spans)
+            passes.add(*raw, span.name, span.begin, span.end);
+        passes.print("passes", pending_frame_index);
+        Totals groups;
+        for (std::size_t index = 0; index + 1u < pending_marks.size(); ++index) {
+            const Mark& opened = pending_marks[index];
+            if (!opened.name.empty())
+                groups.add(*raw, opened.name, opened.query, pending_marks[index + 1u].query);
         }
-        std::stable_sort(totals.begin(), totals.end(),
-                         [](const auto& a, const auto& b) { return a.second > b.second; });
-        std::fprintf(stderr, "[gpu][passes] frame=%ld total_ms=%.3f |", pending_frame_index,
-                     total_ms);
-        for (const auto& [name, ms] : totals)
-            std::fprintf(stderr, " %s=%.3f", name.c_str(), ms);
-        std::fputc('\n', stderr);
+        if (!groups.by_name.empty())
+            groups.print("scene-groups", pending_frame_index);
         pending.reset();
         pending_spans.clear();
+        pending_marks.clear();
     }
 };
 

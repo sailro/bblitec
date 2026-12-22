@@ -362,6 +362,51 @@ struct SdlPassEncodeCounters {
     void reset() noexcept { *this = {}; }
 };
 
+/** Bytes of one index of an SDL_GPU element size. */
+[[nodiscard]] constexpr std::size_t sdl_index_element_bytes(SDL_GPUIndexElementSize size) noexcept {
+    return size == SDL_GPU_INDEXELEMENTSIZE_16BIT ? sizeof(std::uint16_t) : sizeof(std::uint32_t);
+}
+
+/**
+ * The narrowest element size that holds every index. 0xFFFF stays 32-bit: a 16-bit strip reads
+ * it as its cut value.
+ */
+[[nodiscard]] inline SDL_GPUIndexElementSize
+mesh_index_element_size(std::span<const std::uint32_t> indices) noexcept {
+    std::uint32_t highest = 0;
+    for (const std::uint32_t index : indices)
+        highest = std::max(highest, index);
+    return highest < 0xFFFFu ? SDL_GPU_INDEXELEMENTSIZE_16BIT : SDL_GPU_INDEXELEMENTSIZE_32BIT;
+}
+
+/** Mesh indices as the bytes of an index buffer of one element size. */
+struct PackedMeshIndices {
+    std::span<const std::uint32_t> wide;
+    std::vector<std::uint16_t> narrow;
+    SDL_GPUIndexElementSize element_size = SDL_GPU_INDEXELEMENTSIZE_32BIT;
+
+    [[nodiscard]] const void* data() const noexcept {
+        if (element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT)
+            return narrow.data();
+        return wide.data();
+    }
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return wide.size() * sdl_index_element_bytes(element_size);
+    }
+};
+
+/** `indices` for a buffer of `element_size`, which `mesh_index_element_size` says they fit. */
+[[nodiscard]] inline PackedMeshIndices pack_mesh_indices(std::span<const std::uint32_t> indices,
+                                                         SDL_GPUIndexElementSize element_size) {
+    PackedMeshIndices packed{.wide = indices, .narrow = {}, .element_size = element_size};
+    if (element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT) {
+        packed.narrow.resize(indices.size());
+        std::transform(indices.begin(), indices.end(), packed.narrow.begin(),
+                       [](std::uint32_t index) { return static_cast<std::uint16_t>(index); });
+    }
+    return packed;
+}
+
 /** Per-render-pass SDL_GPU bind cache: skips byte-identical uniforms and duplicate resource binds. */
 struct SdlPassUniformCache {
     static constexpr std::size_t inline_sampler_cap = 16;
@@ -389,6 +434,7 @@ struct SdlPassUniformCache {
     std::array<SDL_GPUBufferBinding, 3> vertex_buffers{};
     Uint32 vertex_buffer_count = 0;
     SDL_GPUBuffer* index_buffer = nullptr;
+    SDL_GPUIndexElementSize index_element_size = SDL_GPU_INDEXELEMENTSIZE_32BIT;
     MaterialHandle shader_material{};
     std::uint32_t shader_variant = invalid_handle;
     const void* shader_textures_key = nullptr;
@@ -592,15 +638,17 @@ struct SdlPassUniformCache {
         }
     }
 
-    void bind_index_buffer(SDL_GPURenderPass* pass, SDL_GPUBuffer* buffer) {
-        if (index_buffer == buffer) {
+    void bind_index_buffer(SDL_GPURenderPass* pass, SDL_GPUBuffer* buffer,
+                           SDL_GPUIndexElementSize element_size) {
+        if (index_buffer == buffer && index_element_size == element_size) {
             ++counters.ib_skips;
             return;
         }
         ++counters.ib_binds;
         const SDL_GPUBufferBinding binding{buffer, 0};
-        SDL_BindGPUIndexBuffer(pass, &binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        SDL_BindGPUIndexBuffer(pass, &binding, element_size);
         index_buffer = buffer;
+        index_element_size = element_size;
     }
 };
 

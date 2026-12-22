@@ -291,6 +291,8 @@ struct GpuMeshResources {
     std::uint64_t pinned_bone_version = unsynced_bone_palette;
 #endif
     SDL_GPUBuffer* indices = nullptr;
+    // What `indices` holds and every bind of it names: 16-bit when the upload's indices all fit.
+    SDL_GPUIndexElementSize index_element_size = SDL_GPU_INDEXELEMENTSIZE_32BIT;
     SDL_GPUBuffer* instances = nullptr;
 #if BBLITE_GPU_INSTANCE_COLORS
     // The per-instance RGBA stream a material with useThinInstanceColors
@@ -540,6 +542,7 @@ struct SharedShaderGeometry {
     std::vector<std::uint32_t> indices;
     OwnedSdlBuffer vertex_buffer{};
     OwnedSdlBuffer index_buffer{};
+    SDL_GPUIndexElementSize index_element_size = SDL_GPU_INDEXELEMENTSIZE_32BIT;
     std::size_t users = 0;
 };
 

@@ -2634,7 +2634,7 @@ export function mapShaderModule(
 }
 
 /** Whether any sub-expression, the expression itself included, satisfies `test`. */
-function expressionSome(
+export function expressionSome(
     expression: ShaderExpression,
     test: (expression: ShaderExpression) => boolean,
 ): boolean {
@@ -2666,7 +2666,7 @@ function expressionSome(
 }
 
 /** Every statement, nested bodies included, in source order. */
-function forEachShaderStatement(
+export function forEachShaderStatement(
     statements: readonly ShaderStatement[],
     visit: (statement: ShaderStatement) => void,
 ): void {
@@ -2705,7 +2705,9 @@ function forEachShaderStatement(
 }
 
 /** The expressions one statement states directly (not its nested bodies). */
-function statementExpressions(statement: ShaderStatement): ShaderExpression[] {
+export function statementExpressions(
+    statement: ShaderStatement,
+): ShaderExpression[] {
     switch (statement.kind) {
         case "assign":
             return [statement.target, statement.value];

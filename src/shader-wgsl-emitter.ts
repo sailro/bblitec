@@ -3,7 +3,16 @@ import {
     type ShaderWgslPreludeSpec,
 } from "./shader-material-programs.js";
 import type { CompiledBlendState } from "./compiler/types.js";
-import { mapShaderModule, shaderSystemUniformType } from "./shader-ir.js";
+import {
+    expressionSome,
+    forEachShaderStatement,
+    mapShaderModule,
+    mapShaderStatements,
+    shaderSystemUniformType,
+    statementExpressions,
+    statementSome,
+    statementUsesPath,
+} from "./shader-ir.js";
 import type {
     ShaderConstant,
     ShaderEntryPoint,
@@ -400,26 +409,81 @@ function specializeExternalTextureLoads(
     });
 }
 
-/**
- * D3D12 links separately compiled vertex and fragment stages by signature
- * register, and DXC packs interstage rows across all declared outputs. Strip
- * vertex `@location` outputs that the paired fragment stage does not read into
- * a thin stage-output struct so both stages declare identical interstage rows.
- */
-function pruneUnusedVertexOutputs(
-    vertex: ShaderModule,
-    fragment: ShaderModule,
-): ShaderModule {
-    const returnType = vertex.entryPoint.returnType;
-    if (!returnType || vertex.entryPoint.returnAttribute) return vertex;
-    const returnStruct = vertex.structs.find(
-        (structure) => structure.name === returnType,
+type ShaderAssignment = Extract<ShaderStatement, { kind: "assign" }>;
+
+/** Whether the statements, nested bodies included, hold one that satisfies `test`. */
+function statementsSome(
+    statements: readonly ShaderStatement[],
+    test: (statement: ShaderStatement) => boolean,
+): boolean {
+    let found = false;
+    forEachShaderStatement(statements, (statement) => {
+        found ||= test(statement);
+    });
+    return found;
+}
+
+/** Whether any expression the module states satisfies `test`. */
+function moduleExpressionSome(
+    module: ShaderModule,
+    test: (expression: ShaderExpression) => boolean,
+): boolean {
+    return (
+        (module.constants ?? []).some(({ value }) =>
+            expressionSome(value, test),
+        ) ||
+        (module.privates ?? []).some(
+            ({ value }) => value !== undefined && expressionSome(value, test),
+        ) ||
+        [...(module.functions ?? []), module.entryPoint].some((fn) =>
+            fn.statements.some((statement) => statementSome(statement, test)),
+        )
     );
-    if (!returnStruct) return vertex;
-    const fragmentLocations = new Set<number>();
+}
+
+/** Every name the statements declare, nested scopes and `for` initializers included. */
+function declaredLocalNames(
+    statements: readonly ShaderStatement[],
+): Set<string> {
+    const names = new Set<string>();
+    forEachShaderStatement(statements, (statement) => {
+        if (
+            statement.kind === "let" ||
+            statement.kind === "const" ||
+            statement.kind === "var"
+        )
+            names.add(statement.name);
+    });
+    return names;
+}
+
+/** Whether a WGSL type spells the named type, alone or as a template argument. */
+function typeSpellsName(type: string | undefined, name: string): boolean {
+    return type !== undefined && type.split(/[^A-Za-z0-9_]+/).includes(name);
+}
+
+/** A fragment `@location` input: a direct entry parameter, or a member of an entry input struct. */
+interface FragmentStageInput {
+    readonly location: number;
+    readonly name: string;
+    readonly type: string;
+    /** The entry parameter that carries it; a direct input is its own. */
+    readonly parameter: string;
+    /** The struct that declares it, for a member. */
+    readonly structName?: string;
+}
+
+function fragmentStageInputs(fragment: ShaderModule): FragmentStageInput[] {
+    const inputs: FragmentStageInput[] = [];
     for (const parameter of fragment.entryPoint.parameters) {
-        if (parameter.attribute?.kind === "location") {
-            fragmentLocations.add(Number(parameter.attribute.value));
+        if (parameter.attribute) {
+            if (parameter.attribute.kind === "location")
+                inputs.push({
+                    location: Number(parameter.attribute.value),
+                    name: parameter.name,
+                    type: parameter.type,
+                    parameter: parameter.name,
+                });
             continue;
         }
         const structure = fragment.structs.find(
@@ -427,15 +491,530 @@ function pruneUnusedVertexOutputs(
         );
         for (const member of structure?.members ?? []) {
             if (member.attribute?.kind === "location")
-                fragmentLocations.add(Number(member.attribute.value));
+                inputs.push({
+                    location: Number(member.attribute.value),
+                    name: member.name,
+                    type: member.type,
+                    parameter: parameter.name,
+                    structName: parameter.type,
+                });
         }
     }
+    return inputs;
+}
+
+/**
+ * Whether the fragment can read a stage input. A direct parameter is read by
+ * its name in the entry body. A struct member is read by its field name
+ * anywhere in the module, since the struct value can travel to a helper; a
+ * field of another struct with that name keeps the input too.
+ */
+function fragmentMentionsInput(
+    fragment: ShaderModule,
+    input: FragmentStageInput,
+    entryLocals: ReadonlySet<string>,
+): boolean {
+    if (input.structName === undefined) {
+        return (
+            entryLocals.has(input.name) ||
+            fragment.entryPoint.statements.some((statement) =>
+                statementUsesPath(
+                    statement,
+                    (parts) => parts[0] === input.name,
+                ),
+            )
+        );
+    }
+    return moduleExpressionSome(fragment, (node) =>
+        node.kind === "member"
+            ? node.member === input.name
+            : node.kind === "path" && node.parts.includes(input.name, 1),
+    );
+}
+
+/** Whether the struct is more than a stage-input carrier: built by value, returned by the entry, or nested in another declaration. */
+function structHasOtherRoles(module: ShaderModule, name: string): boolean {
+    return (
+        typeSpellsName(module.entryPoint.returnType, name) ||
+        module.structs.some(
+            (structure) =>
+                structure.name !== name &&
+                structure.members.some((member) =>
+                    typeSpellsName(member.type, name),
+                ),
+        ) ||
+        (module.bindings ?? []).some((binding) =>
+            typeSpellsName(binding.type, name),
+        ) ||
+        moduleExpressionSome(
+            module,
+            (node) => node.kind === "call" && node.name === name,
+        )
+    );
+}
+
+/** Whether anything but an entry parameter of exactly that type spells the struct's name. */
+function structTypeIsSpelled(module: ShaderModule, name: string): boolean {
+    return (
+        (module.functions ?? []).some(
+            (fn) =>
+                typeSpellsName(fn.returnType, name) ||
+                fn.parameters.some((parameter) =>
+                    typeSpellsName(parameter.type, name),
+                ),
+        ) ||
+        module.entryPoint.parameters.some(
+            (parameter) =>
+                parameter.type !== name && typeSpellsName(parameter.type, name),
+        ) ||
+        (module.privates ?? []).some((variable) =>
+            typeSpellsName(variable.type, name),
+        ) ||
+        (module.constants ?? []).some((constant) =>
+            typeSpellsName(constant.type, name),
+        ) ||
+        [...(module.functions ?? []), module.entryPoint].some((fn) =>
+            statementsSome(
+                fn.statements,
+                (statement) =>
+                    (statement.kind === "let" ||
+                        statement.kind === "const" ||
+                        statement.kind === "var") &&
+                    typeSpellsName(statement.type, name),
+            ),
+        )
+    );
+}
+
+/** The long spelling of a scalar or vector interstage type; nothing for any other type. */
+function interstageValueType(type: string): string | undefined {
+    const compact = type.replace(/\s+/g, "");
+    const short = /^vec([234])([fiu])$/.exec(compact);
+    const long = short ? `vec${short[1] ?? ""}<${short[2] ?? ""}32>` : compact;
+    return /^(?:[fiu]32|vec[234]<[fiu]32>)$/.test(long) ? long : undefined;
+}
+
+/** A scalar or vector value written with literals alone. */
+function isInterstageLiteral(expression: ShaderExpression): boolean {
+    switch (expression.kind) {
+        case "number":
+            return true;
+        case "unary":
+            return (
+                expression.operator === "-" &&
+                expression.operand.kind === "number"
+            );
+        case "construct":
+        case "call": {
+            const type =
+                expression.kind === "call" ? expression.name : expression.type;
+            return (
+                (interstageValueType(type) !== undefined ||
+                    /^vec[234]$/.test(type)) &&
+                expression.arguments.every(isInterstageLiteral)
+            );
+        }
+        default:
+            return false;
+    }
+}
+
+/** The struct a vertex entry returns its stage outputs in; a directly attributed return has none. */
+function vertexOutputStruct(vertex: ShaderModule): ShaderStruct | undefined {
+    const returnType = vertex.entryPoint.returnType;
+    if (!returnType || vertex.entryPoint.returnAttribute) return undefined;
+    return vertex.structs.find((structure) => structure.name === returnType);
+}
+
+/** How a vertex entry writes the one variable it returns its outputs in. */
+interface VertexOutputUse {
+    /** Assigned or read whole outside a `return`, or its address taken: no per-field fact holds. */
+    readonly opaque: boolean;
+    /** The plain `variable.field = value` statements, by field. */
+    readonly stores: ReadonlyMap<string, readonly ShaderAssignment[]>;
+    /** Fields read, or written any other way (a component, a compound assignment). */
+    readonly touched: ReadonlySet<string>;
+    /** Fields a top-level store writes before any `return` can run. */
+    readonly always: ReadonlySet<string>;
+}
+
+/**
+ * The per-field writes of a vertex entry whose every `return` names one
+ * variable, declared once at the top of the body as an uninitialized `var` of
+ * the output struct. Any other shape has no answer.
+ */
+function vertexOutputUse(
+    vertex: ShaderModule,
+    returnStruct: ShaderStruct,
+): VertexOutputUse | undefined {
+    const entry = vertex.entryPoint;
+    const returned: Array<string | undefined> = [];
+    forEachShaderStatement(entry.statements, (statement) => {
+        if (statement.kind !== "return") return;
+        const value = statement.value;
+        returned.push(
+            value?.kind === "path" && value.parts.length === 1
+                ? value.parts[0]
+                : undefined,
+        );
+    });
+    const variable = returned[0];
+    if (
+        variable === undefined ||
+        returned.some((other) => other !== variable) ||
+        entry.parameters.some((parameter) => parameter.name === variable)
+    )
+        return undefined;
+    const declarations: ShaderStatement[] = [];
+    forEachShaderStatement(entry.statements, (statement) => {
+        if (
+            (statement.kind === "let" ||
+                statement.kind === "const" ||
+                statement.kind === "var") &&
+            statement.name === variable
+        )
+            declarations.push(statement);
+    });
+    const [declaration] = declarations;
+    if (
+        declarations.length !== 1 ||
+        declaration?.kind !== "var" ||
+        declaration.type !== returnStruct.name ||
+        declaration.value !== undefined ||
+        !entry.statements.includes(declaration)
+    )
+        return undefined;
+
+    const storedField = (statement: ShaderStatement): string | undefined =>
+        statement.kind === "assign" &&
+        statement.operator === undefined &&
+        statement.target.kind === "path" &&
+        statement.target.parts.length === 2 &&
+        statement.target.parts[0] === variable
+            ? statement.target.parts[1]
+            : undefined;
+    const facts = { opaque: false };
+    const stores = new Map<string, ShaderAssignment[]>();
+    const touched = new Set<string>();
+    const inspect = (expression: ShaderExpression): void => {
+        expressionSome(expression, (node) => {
+            if (node.kind === "path" && node.parts[0] === variable) {
+                const field = node.parts[1];
+                if (field === undefined) facts.opaque = true;
+                else touched.add(field);
+            }
+            return false;
+        });
+    };
+    forEachShaderStatement(entry.statements, (statement) => {
+        // Every `return` names the variable whole, by the shape checked above.
+        if (statement.kind === "return") return;
+        const field = storedField(statement);
+        if (field !== undefined && statement.kind === "assign") {
+            const fieldStores = stores.get(field) ?? [];
+            fieldStores.push(statement);
+            stores.set(field, fieldStores);
+            inspect(statement.value);
+            return;
+        }
+        statementExpressions(statement).forEach(inspect);
+    });
+    const always = new Set<string>();
+    for (const statement of entry.statements) {
+        const field = storedField(statement);
+        if (field !== undefined) always.add(field);
+        if (statementsSome([statement], (nested) => nested.kind === "return"))
+            break;
+    }
+    return { opaque: facts.opaque, stores, touched, always };
+}
+
+/**
+ * The output fields the vertex stage always writes one literal to: a store at
+ * the top of the body before any `return`, and every other store of the field,
+ * on any branch, writing that same literal.
+ */
+function vertexConstantOutputs(
+    use: VertexOutputUse | undefined,
+): Map<string, ShaderExpression> {
+    const constants = new Map<string, ShaderExpression>();
+    if (!use || use.opaque) return constants;
+    for (const field of use.always) {
+        if (use.touched.has(field)) continue;
+        const values = (use.stores.get(field) ?? []).map(({ value }) => value);
+        const [first] = values;
+        if (first === undefined || !values.every(isInterstageLiteral)) continue;
+        const text = emitExpression(first);
+        if (values.every((value) => emitExpression(value) === text))
+            constants.set(field, first);
+    }
+    return constants;
+}
+
+/** What a paired vertex + fragment program leaves out of its interstage signature. */
+interface InterstagePlan {
+    /** Fragment-declared locations that no stage needs interpolated. */
+    readonly dropped: ReadonlySet<number>;
+    /** The dropped locations a fragment still reads, with the literal the vertex stage always writes. */
+    readonly constants: ReadonlyMap<number, ShaderExpression>;
+}
+
+/**
+ * The fragment without the plan's dropped inputs, each read of a constant one
+ * replaced by its literal. Nothing when the fragment cannot lose them: it
+ * still reads one, rebinds the parameter that carries one, or uses the input
+ * struct for more than its stage inputs.
+ */
+function fragmentWithoutInterstageInputs(
+    fragment: ShaderModule,
+    plan: InterstagePlan,
+): ShaderModule | undefined {
+    const dropped = fragmentStageInputs(fragment).filter((input) =>
+        plan.dropped.has(input.location),
+    );
+    if (dropped.length === 0) return fragment;
+    const entry = fragment.entryPoint;
+    const entryLocals = declaredLocalNames(entry.statements);
+    const constantReads = dropped.flatMap((input) => {
+        const literal = plan.constants.get(input.location);
+        if (!literal) return [];
+        const typed =
+            (literal.kind === "call" && literal.name === input.type) ||
+            (literal.kind === "construct" && literal.type === input.type);
+        // The input's own type, whatever the literal's spelling infers.
+        const value: ShaderExpression = typed
+            ? literal
+            : { kind: "call", name: input.type, arguments: [literal] };
+        return [{ input, value }];
+    });
+    if (constantReads.some(({ input }) => entryLocals.has(input.parameter)))
+        return undefined;
+    const statements =
+        constantReads.length === 0
+            ? entry.statements
+            : mapShaderStatements(entry.statements, (expression) => {
+                  if (expression.kind !== "path") return expression;
+                  for (const { input, value } of constantReads) {
+                      const depth = input.structName === undefined ? 1 : 2;
+                      if (
+                          expression.parts[0] !== input.parameter ||
+                          expression.parts[depth - 1] !== input.name
+                      )
+                          continue;
+                      return expression.parts
+                          .slice(depth)
+                          .reduce<ShaderExpression>(
+                              (inner, member) => ({
+                                  kind: "member",
+                                  expression: inner,
+                                  member,
+                              }),
+                              value,
+                          );
+                  }
+                  return expression;
+              });
+    const reduced: ShaderModule = {
+        ...fragment,
+        entryPoint: { ...entry, statements },
+    };
+    if (
+        dropped.some((input) =>
+            fragmentMentionsInput(reduced, input, entryLocals),
+        )
+    )
+        return undefined;
+
+    const droppedParameters = new Set<string>();
+    const droppedMembers = new Map<string, Set<string>>();
+    for (const input of dropped) {
+        if (input.structName === undefined) {
+            droppedParameters.add(input.name);
+            continue;
+        }
+        const names = droppedMembers.get(input.structName) ?? new Set<string>();
+        names.add(input.name);
+        droppedMembers.set(input.structName, names);
+    }
+    const structs: ShaderStruct[] = [];
+    for (const structure of reduced.structs) {
+        const names = droppedMembers.get(structure.name);
+        if (!names) {
+            structs.push(structure);
+            continue;
+        }
+        if (structHasOtherRoles(reduced, structure.name)) return undefined;
+        const members = structure.members.filter(
+            (member) => !names.has(member.name),
+        );
+        if (members.length > 0) {
+            structs.push({ ...structure, members });
+            continue;
+        }
+        // WGSL has no empty struct: its parameters leave with it, when
+        // nothing else names either.
+        const carriers = new Set(
+            entry.parameters
+                .filter((parameter) => parameter.type === structure.name)
+                .map((parameter) => parameter.name),
+        );
+        if (
+            structTypeIsSpelled(reduced, structure.name) ||
+            [...carriers].some((carrier) => entryLocals.has(carrier)) ||
+            statements.some((statement) =>
+                statementUsesPath(
+                    statement,
+                    ([root]) => root !== undefined && carriers.has(root),
+                ),
+            )
+        )
+            return undefined;
+        for (const carrier of carriers) droppedParameters.add(carrier);
+    }
+    return {
+        ...reduced,
+        structs,
+        entryPoint: {
+            ...reduced.entryPoint,
+            parameters: entry.parameters.filter(
+                (parameter) => !droppedParameters.has(parameter.name),
+            ),
+        },
+    };
+}
+
+/**
+ * The interstage inputs a program drops from every stage it emits: the ones
+ * its fragment never reads, and the ones its vertex stage always writes one
+ * literal to, which the fragment reads as that literal instead. A constant
+ * the fragment cannot take in place of its reads stays an input.
+ *
+ * `fragment` is the program's discarding fragment. Its discard-free
+ * specialization pairs with the same vertex stage and takes the same plan
+ * (`specializeNoDiscardFragment`), so an input only that one would not read
+ * stays in all three stages.
+ */
+function planInterstage(
+    vertex: ShaderModule,
+    fragment: ShaderModule,
+): InterstagePlan {
+    const none: InterstagePlan = { dropped: new Set(), constants: new Map() };
+    const returnStruct = vertexOutputStruct(vertex);
+    if (!returnStruct) return none;
+    const inputs = fragmentStageInputs(fragment);
+    const entryLocals = declaredLocalNames(fragment.entryPoint.statements);
+    const dead = new Set(
+        inputs
+            .filter(
+                (input) => !fragmentMentionsInput(fragment, input, entryLocals),
+            )
+            .map(({ location }) => location),
+    );
+    const literals = vertexConstantOutputs(
+        vertexOutputUse(vertex, returnStruct),
+    );
+    const constants = new Map<number, ShaderExpression>();
+    for (const input of inputs) {
+        if (dead.has(input.location)) continue;
+        const output = returnStruct.members.find(
+            (member) =>
+                member.attribute?.kind === "location" &&
+                Number(member.attribute.value) === input.location,
+        );
+        const literal = output && literals.get(output.name);
+        const type = output && interstageValueType(output.type);
+        if (
+            literal &&
+            type !== undefined &&
+            type === interstageValueType(input.type)
+        )
+            constants.set(input.location, literal);
+    }
+    const candidates: InterstagePlan[] = [
+        { dropped: new Set([...dead, ...constants.keys()]), constants },
+        { dropped: dead, constants: new Map() },
+    ];
+    return (
+        candidates.find(
+            (plan) =>
+                fragmentWithoutInterstageInputs(fragment, plan) !== undefined,
+        ) ?? none
+    );
+}
+
+/**
+ * The discarding fragment each discard-free specialization was derived from.
+ * The two pair with one vertex stage, so the discarding fragment's interstage
+ * plan is the one a specialization is emitted with.
+ */
+const noDiscardSourceFragments = new WeakMap<ShaderModule, ShaderModule>();
+
+/**
+ * D3D12 links separately compiled vertex and fragment stages by signature
+ * register, and DXC packs interstage rows across all declared outputs. Strip
+ * the vertex `@location` outputs the paired fragment stage does not declare,
+ * or that the interstage plan drops from it, into a thin stage-output struct
+ * so both stages declare identical interstage rows. A top-level store of a
+ * stripped output that nothing reads back leaves the body too, when its value
+ * reads locals alone: the stage keeps every resource it names.
+ */
+function pruneUnusedVertexOutputs(
+    vertex: ShaderModule,
+    fragment: ShaderModule,
+    plan: InterstagePlan,
+): ShaderModule {
+    const returnStruct = vertexOutputStruct(vertex);
+    if (!returnStruct) return vertex;
+    const fragmentLocations = new Set(
+        fragmentStageInputs(fragment)
+            .map(({ location }) => location)
+            .filter((location) => !plan.dropped.has(location)),
+    );
     const keptMembers = returnStruct.members.filter(
         (member) =>
             member.attribute?.kind !== "location" ||
             fragmentLocations.has(Number(member.attribute.value)),
     );
     if (keptMembers.length === returnStruct.members.length) return vertex;
+    const strippedNames = new Set(
+        returnStruct.members
+            .filter((member) => !keptMembers.includes(member))
+            .map((member) => member.name),
+    );
+    const use = vertexOutputUse(vertex, returnStruct);
+    const helperNames = new Set(
+        (vertex.functions ?? []).map((helper) => helper.name),
+    );
+    const visibleLocals = new Set(
+        vertex.entryPoint.parameters.map((parameter) => parameter.name),
+    );
+    const liveStatements = vertex.entryPoint.statements.filter((statement) => {
+        if (
+            statement.kind === "let" ||
+            statement.kind === "const" ||
+            statement.kind === "var"
+        )
+            visibleLocals.add(statement.name);
+        if (!use || use.opaque || statement.kind !== "assign") return true;
+        const field = [...use.stores].find(([, stores]) =>
+            stores.includes(statement),
+        )?.[0];
+        return (
+            field === undefined ||
+            !strippedNames.has(field) ||
+            use.touched.has(field) ||
+            expressionHasSideEffect(statement.value) ||
+            expressionSome(statement.value, (node) =>
+                node.kind === "call"
+                    ? helperNames.has(node.name)
+                    : node.kind === "path" &&
+                      !(
+                          node.parts[0] !== undefined &&
+                          visibleLocals.has(node.parts[0])
+                      ),
+            )
+        );
+    });
     const structNames = new Set(
         vertex.structs.map((structure) => structure.name),
     );
@@ -545,7 +1124,7 @@ function pruneUnusedVertexOutputs(
         entryPoint: {
             ...vertex.entryPoint,
             returnType: stageOutName,
-            statements: rewriteStatements(vertex.entryPoint.statements),
+            statements: rewriteStatements(liveStatements),
         },
     };
 }
@@ -5380,6 +5959,16 @@ export function specializeNoDiscardFragment(
         ...(fragment.functions ? { functions: prunedFunctions } : {}),
     };
     if (fragmentDiscards(specializedFragment)) return undefined;
+    // One vertex stage serves both fragments, so the specialization is
+    // emitted with the discarding fragment's interstage plan or not at all.
+    if (
+        !fragmentWithoutInterstageInputs(
+            specializedFragment,
+            planInterstage(program.vertex, fragment),
+        )
+    )
+        return undefined;
+    noDiscardSourceFragments.set(specializedFragment, fragment);
 
     return {
         program: {
@@ -5612,6 +6201,466 @@ export function stripDeadBlendFragment(
     };
 }
 
+/** A `textureSampleLevel` value a statement list can still read from its binding. */
+interface TextureSampleReuse {
+    /** Every name the call reads: a write or a redeclaration of one ends the reuse. */
+    readonly roots: ReadonlySet<string>;
+    /** The call's first evaluation, in walk order. */
+    readonly site: number;
+    /** The binding; absent while the walk only counts, and for a call nothing repeats. */
+    readonly name: string | undefined;
+}
+
+/** The names the statements can change the meaning of: assigned, incremented or declared, at any depth. */
+function changedNames(statements: readonly ShaderStatement[]): Set<string> {
+    const names = new Set<string>();
+    forEachShaderStatement(statements, (statement) => {
+        if (statement.kind === "assign" || statement.kind === "increment") {
+            const root = rootPathName(statement.target);
+            if (root !== undefined) names.add(root);
+        } else if (
+            statement.kind === "let" ||
+            statement.kind === "const" ||
+            statement.kind === "var"
+        ) {
+            names.add(statement.name);
+        }
+    });
+    return names;
+}
+
+/**
+ * Binds a `textureSampleLevel` call that a function evaluates again with the
+ * same arguments to one `let`, which DXC does not do across statements.
+ *
+ * The call has an explicit level, so its value depends on its arguments
+ * alone. The binding sits right before the statement that evaluates the call
+ * first, in a position that statement always evaluates, and serves the
+ * identical calls of the statements after it in the same list and of their
+ * nested bodies, which it dominates. It stops serving at the first statement
+ * that assigns or redeclares a name the arguments read; a loop does so for its
+ * whole body when any of its statements does. Calls whose arguments call a
+ * helper, dereference a pointer, or read a name whose value can change unseen
+ * (a private, a storage buffer, a pointer, a variable whose address is taken)
+ * are left alone.
+ */
+function reuseTextureSamples(
+    module: ShaderModule,
+    /** Module-scope names the prelude declares that a stage can write. */
+    storageNames: readonly string[],
+    /** Text declared outside the module, where a binding's name must not appear. */
+    reservedText: readonly string[],
+): ShaderModule {
+    const functions = [...(module.functions ?? []), module.entryPoint];
+    if (
+        !moduleExpressionSome(
+            module,
+            (node) =>
+                node.kind === "call" && node.name === "textureSampleLevel",
+        )
+    )
+        return module;
+    const helperNames = new Set(functions.map((fn) => fn.name));
+    const declared = [
+        ...reservedText,
+        ...(module.constants ?? []).map(({ name }) => name),
+        ...(module.privates ?? []).map(({ name }) => name),
+        ...(module.bindings ?? []).map(({ name }) => name),
+        ...module.structs.map(({ name }) => name),
+        ...functions.flatMap((fn) => [
+            fn.name,
+            ...fn.parameters.map(({ name }) => name),
+            ...declaredLocalNames(fn.statements),
+        ]),
+    ];
+    let prefix = "_bbl_cse_";
+    while (declared.some((text) => text.includes(prefix))) prefix += "_";
+    let bindings = 0;
+
+    const rewriteFunction = <T extends ShaderFunction>(fn: T): T => {
+        // Names whose value can change without an assignment this walk sees.
+        const unstable = new Set([
+            ...storageNames,
+            ...(module.privates ?? []).map(({ name }) => name),
+            ...(module.bindings ?? [])
+                .filter(({ addressSpace }) =>
+                    addressSpace?.startsWith("storage"),
+                )
+                .map(({ name }) => name),
+            ...fn.parameters
+                .filter(({ type }) => type.startsWith("ptr<"))
+                .map(({ name }) => name),
+        ]);
+        forEachShaderStatement(fn.statements, (statement) => {
+            if (
+                statement.kind === "let" ||
+                statement.kind === "const" ||
+                statement.kind === "var"
+            ) {
+                const value = statement.value;
+                const copied =
+                    value?.kind === "path" && value.parts.length === 1
+                        ? value.parts[0]
+                        : undefined;
+                if (
+                    statement.type?.startsWith("ptr<") ||
+                    (value?.kind === "unary" && value.operator === "&") ||
+                    (copied !== undefined && unstable.has(copied))
+                )
+                    unstable.add(statement.name);
+            }
+            for (const expression of statementExpressions(statement)) {
+                expressionSome(expression, (node) => {
+                    if (node.kind === "unary" && node.operator === "&") {
+                        const root = rootPathName(node.operand);
+                        if (root !== undefined) unstable.add(root);
+                    }
+                    return false;
+                });
+            }
+        });
+
+        /** The names a reusable call reads; nothing for any other expression. */
+        const sampleRoots = (
+            expression: ShaderExpression,
+        ): Set<string> | undefined => {
+            if (
+                expression.kind !== "call" ||
+                expression.name !== "textureSampleLevel" ||
+                expression.arguments.some(expressionHasSideEffect)
+            )
+                return undefined;
+            const roots = new Set<string>();
+            const opaque = expression.arguments.some((argument) =>
+                expressionSome(argument, (node) => {
+                    if (node.kind === "path" && node.parts[0] !== undefined)
+                        roots.add(node.parts[0]);
+                    return (
+                        (node.kind === "call" && helperNames.has(node.name)) ||
+                        (node.kind === "unary" &&
+                            (node.operator === "*" || node.operator === "&"))
+                    );
+                }),
+            );
+            if (opaque || [...roots].some((root) => unstable.has(root)))
+                return undefined;
+            return roots;
+        };
+
+        /**
+         * One walk of the body. Without `bound` it only counts, per first
+         * evaluation, the later calls that evaluation can serve; with it, the
+         * same walk binds the evaluations that serve at least one.
+         */
+        const walk = (
+            bound: readonly boolean[] | undefined,
+        ): { statements: ShaderStatement[]; served: number[] } => {
+            const served: number[] = [];
+            /** `pending` takes a new binding; absent where the expression may not be evaluated. */
+            const rewriteExpression = (
+                expression: ShaderExpression,
+                available: Map<string, TextureSampleReuse>,
+                pending: ShaderStatement[] | undefined,
+            ): ShaderExpression => {
+                const roots = sampleRoots(expression);
+                const key = roots ? emitExpression(expression) : undefined;
+                const known =
+                    key === undefined ? undefined : available.get(key);
+                if (known) {
+                    served[known.site] = (served[known.site] ?? 0) + 1;
+                    return known.name === undefined
+                        ? expression
+                        : { kind: "path", parts: [known.name] };
+                }
+                // Inside a first evaluation, earlier bindings still serve.
+                const inner = rewriteOperands(
+                    expression,
+                    available,
+                    roots ? undefined : pending,
+                );
+                if (!roots || key === undefined || !pending) return inner;
+                const site = served.length;
+                served.push(0);
+                const name = bound?.[site]
+                    ? `${prefix}${bindings++}`
+                    : undefined;
+                available.set(key, { roots, site, name });
+                if (name === undefined) return inner;
+                pending.push({ kind: "let", name, value: inner });
+                return { kind: "path", parts: [name] };
+            };
+            const rewriteOperands = (
+                expression: ShaderExpression,
+                available: Map<string, TextureSampleReuse>,
+                pending: ShaderStatement[] | undefined,
+            ): ShaderExpression => {
+                const rewrite = (
+                    operand: ShaderExpression,
+                    always = true,
+                ): ShaderExpression =>
+                    rewriteExpression(
+                        operand,
+                        available,
+                        always ? pending : undefined,
+                    );
+                switch (expression.kind) {
+                    case "binary": {
+                        const left = rewrite(expression.left);
+                        // A short-circuit operator may skip its right operand.
+                        const right = rewrite(
+                            expression.right,
+                            expression.operator !== "&&" &&
+                                expression.operator !== "||",
+                        );
+                        return { ...expression, left, right };
+                    }
+                    case "unary":
+                        return {
+                            ...expression,
+                            operand: rewrite(expression.operand),
+                        };
+                    case "call":
+                    case "construct":
+                        return {
+                            ...expression,
+                            arguments: expression.arguments.map((argument) =>
+                                rewrite(argument),
+                            ),
+                        };
+                    case "index": {
+                        const base = rewrite(expression.expression);
+                        return {
+                            ...expression,
+                            expression: base,
+                            index: rewrite(expression.index),
+                        };
+                    }
+                    case "member":
+                        return {
+                            ...expression,
+                            expression: rewrite(expression.expression),
+                        };
+                    case "number":
+                    case "path":
+                        return expression;
+                }
+            };
+            const forget = (
+                available: Map<string, TextureSampleReuse>,
+                statement: ShaderStatement,
+            ): void => {
+                const names = changedNames([statement]);
+                for (const [key, reuse] of available) {
+                    if ([...reuse.roots].some((root) => names.has(root)))
+                        available.delete(key);
+                }
+            };
+            const rewriteList = (
+                statements: readonly ShaderStatement[],
+                inherited: ReadonlyMap<string, TextureSampleReuse>,
+            ): ShaderStatement[] => {
+                const available = new Map(inherited);
+                const result: ShaderStatement[] = [];
+                for (const statement of statements) {
+                    const pending: ShaderStatement[] = [];
+                    const rewritten = rewriteStatement(
+                        statement,
+                        available,
+                        pending,
+                    );
+                    result.push(...pending, rewritten);
+                    forget(available, statement);
+                }
+                return result;
+            };
+            const rewriteStatement = (
+                statement: ShaderStatement,
+                available: Map<string, TextureSampleReuse>,
+                pending: ShaderStatement[] | undefined,
+            ): ShaderStatement => {
+                const rewrite = (
+                    expression: ShaderExpression,
+                ): ShaderExpression =>
+                    rewriteExpression(expression, available, pending);
+                switch (statement.kind) {
+                    case "let":
+                        return {
+                            ...statement,
+                            value: rewrite(statement.value),
+                        };
+                    case "var":
+                        return statement.value
+                            ? { ...statement, value: rewrite(statement.value) }
+                            : statement;
+                    case "assign": {
+                        const target = rewrite(statement.target);
+                        return {
+                            ...statement,
+                            target,
+                            value: rewrite(statement.value),
+                        };
+                    }
+                    case "increment":
+                        return {
+                            ...statement,
+                            target: rewrite(statement.target),
+                        };
+                    case "expression":
+                        return {
+                            ...statement,
+                            value: rewrite(statement.value),
+                        };
+                    case "return":
+                        return statement.value
+                            ? { ...statement, value: rewrite(statement.value) }
+                            : statement;
+                    case "if": {
+                        const condition = rewrite(statement.condition);
+                        return {
+                            ...statement,
+                            condition,
+                            statements: rewriteList(
+                                statement.statements,
+                                available,
+                            ),
+                            ...(statement.alternative
+                                ? {
+                                      alternative: rewriteList(
+                                          statement.alternative,
+                                          available,
+                                      ),
+                                  }
+                                : {}),
+                        };
+                    }
+                    case "switch": {
+                        const selector = rewrite(statement.selector);
+                        return {
+                            ...statement,
+                            selector,
+                            clauses: statement.clauses.map((clause) => ({
+                                ...clause,
+                                statements: rewriteList(
+                                    clause.statements,
+                                    available,
+                                ),
+                            })),
+                        };
+                    }
+                    case "block":
+                        return {
+                            ...statement,
+                            statements: rewriteList(
+                                statement.statements,
+                                available,
+                            ),
+                        };
+                    case "for": {
+                        // An iteration runs after everything the loop changes.
+                        forget(available, statement);
+                        const initializer = statement.initializer
+                            ? rewriteStatement(
+                                  statement.initializer,
+                                  available,
+                                  undefined,
+                              )
+                            : undefined;
+                        const condition = statement.condition
+                            ? rewriteExpression(
+                                  statement.condition,
+                                  available,
+                                  undefined,
+                              )
+                            : undefined;
+                        const update = statement.update
+                            ? rewriteStatement(
+                                  statement.update,
+                                  available,
+                                  undefined,
+                              )
+                            : undefined;
+                        return {
+                            ...statement,
+                            ...(initializer ? { initializer } : {}),
+                            ...(condition ? { condition } : {}),
+                            ...(update ? { update } : {}),
+                            statements: rewriteList(
+                                statement.statements,
+                                available,
+                            ),
+                        };
+                    }
+                    case "while":
+                        forget(available, statement);
+                        return {
+                            ...statement,
+                            condition: rewriteExpression(
+                                statement.condition,
+                                available,
+                                undefined,
+                            ),
+                            statements: rewriteList(
+                                statement.statements,
+                                available,
+                            ),
+                        };
+                    case "loop":
+                        forget(available, statement);
+                        return {
+                            ...statement,
+                            statements: rewriteList(
+                                statement.statements,
+                                available,
+                            ),
+                            // A `continue` may skip a binding of the body.
+                            ...(statement.continuing
+                                ? {
+                                      continuing: rewriteList(
+                                          statement.continuing,
+                                          available,
+                                      ),
+                                  }
+                                : {}),
+                            ...(statement.breakIf
+                                ? {
+                                      breakIf: rewriteExpression(
+                                          statement.breakIf,
+                                          available,
+                                          undefined,
+                                      ),
+                                  }
+                                : {}),
+                        };
+                    // A const-expression reads no texture.
+                    case "const":
+                    case "assert":
+                    case "discard":
+                    case "break":
+                    case "continue":
+                        return statement;
+                }
+            };
+            return {
+                statements: rewriteList(fn.statements, new Map()),
+                served,
+            };
+        };
+
+        const bound = walk(undefined).served.map((count) => count > 0);
+        return bound.includes(true)
+            ? { ...fn, statements: walk(bound).statements }
+            : fn;
+    };
+
+    return {
+        ...module,
+        ...(module.functions
+            ? { functions: module.functions.map(rewriteFunction) }
+            : {}),
+        entryPoint: rewriteFunction(module.entryPoint),
+    };
+}
+
 export function emitNativeWgslProgram(
     program: ShaderIrProgram,
     stage: ShaderStage,
@@ -5627,13 +6676,31 @@ export function emitNativeWgslProgram(
     const block = program.reflection.uniformBlocks.find(
         (candidate) => candidate.stage === stage,
     );
+    const interstageFragment =
+        noDiscardSourceFragments.get(program.fragment) ?? program.fragment;
+    const interstage = planInterstage(program.vertex, interstageFragment);
     const stageModule =
         stage === "vertex"
-            ? pruneUnusedVertexOutputs(program.vertex, program.fragment)
-            : program.fragment;
-    const module = specializeExternalTextureLoads(
-        specializeMixedUniformRoot(stageModule, block),
-        program,
+            ? pruneUnusedVertexOutputs(
+                  program.vertex,
+                  interstageFragment,
+                  interstage,
+              )
+            : fragmentWithoutInterstageInputs(program.fragment, interstage);
+    if (!stageModule)
+        throw new Error(
+            `Shader '${program.name}' fragment cannot take the interstage inputs its vertex stage emits.`,
+        );
+    const module = reuseTextureSamples(
+        specializeExternalTextureLoads(
+            specializeMixedUniformRoot(stageModule, block),
+            program,
+        ),
+        program.reflection.storageBuffers.map(({ name }) => name),
+        [
+            defineText,
+            ...program.reflection.samplerDeclarations.map(({ name }) => name),
+        ],
     );
     // SDL_GPU's graphics binding convention puts vertex resources in group 0
     // and fragment resources in group 2. Texture/sampler pairs occupy bindings
