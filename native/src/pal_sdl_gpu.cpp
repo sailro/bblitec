@@ -1458,7 +1458,7 @@ public:
         return split(current_pass_ + "/rest");
     }
 
-    void add(const GroupKey& key, bool gpu_culled, std::uint32_t index_count,
+    void add(const GroupKey& key, bool gpu_culled, bool gpu_staged, std::uint32_t index_count,
              std::uint32_t instances) {
         auto group = std::find_if(groups_.begin(), groups_.end(), [&](const Group& candidate) {
             return candidate.pass == current_pass_ && candidate.key == key;
@@ -1470,6 +1470,8 @@ public:
         group->indices += std::uint64_t{index_count} * instances;
         if (gpu_culled)
             ++group->culled;
+        if (gpu_staged)
+            ++group->staged;
     }
 
     /** Prints the collected frame, once; nothing on any other frame. */
@@ -1500,12 +1502,12 @@ public:
         for (std::size_t index = 0; index < std::min(groups_.size(), printed_groups); ++index) {
             const Group& group = groups_[index];
             std::fprintf(stderr,
-                         "  pass=%s kind=%u variant=%u nd=%d blend=%d culled=%llu draws=%llu "
-                         "inst=%llu idx=%llu\n",
+                         "  pass=%s kind=%u variant=%u nd=%d blend=%d culled=%llu staged=%llu "
+                         "draws=%llu inst=%llu idx=%llu\n",
                          group.pass.c_str(), static_cast<unsigned>(group.key.kind),
                          group.key.variant, group.key.no_discard ? 1 : 0,
-                         group.key.alpha_blend ? 1 : 0, count(group.culled), count(group.draws),
-                         count(group.instances), count(group.indices));
+                         group.key.alpha_blend ? 1 : 0, count(group.culled), count(group.staged),
+                         count(group.draws), count(group.instances), count(group.indices));
         }
         groups_.clear();
     }
@@ -1518,6 +1520,7 @@ private:
         std::uint64_t instances = 0;
         std::uint64_t indices = 0;
         std::uint64_t culled = 0;
+        std::uint64_t staged = 0;
     };
 
     std::vector<Group> groups_;
@@ -5267,7 +5270,8 @@ public:
                                 // `[gpu][scene-draws]`: this draw, on the frame that collects
                                 // it, before anything of it binds to the pass.
                                 const auto profile_scene_draw = [&](std::size_t variant,
-                                                                    bool no_discard) {
+                                                                    bool no_discard,
+                                                                    bool gpu_staged = false) {
                                     if (!data_.scene_draw_profile.collecting())
                                         return;
                                     const SdlSceneDrawProfile::GroupKey group{
@@ -5284,7 +5288,7 @@ public:
 #else
                                         false,
 #endif
-                                        mesh.index_count, mesh.instance_count());
+                                        gpu_staged, mesh.index_count, mesh.instance_count());
                                 };
 #if BBLITE_HAS_TAA
                                 if (deferred &&
@@ -5470,7 +5474,6 @@ public:
                                     state, draw_context, engine, draw_item, material,
                                     draw_pass_matrices, resolved, no_discard_draw_matrices,
                                     no_discard_pass_matrices, no_discard_frag_block);
-                                profile_scene_draw(draw_item.shader_variant, use_no_discard);
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                                 // A draw whose cull ran its instance stage reads that stage's
                                 // payload records through the variant's staged vertex stage.
@@ -5482,6 +5485,8 @@ public:
                                         : nullptr;
                                 SdlThinCullStageProgram* const stage =
                                     culled && culled->stage_records ? culled->stage : nullptr;
+                                profile_scene_draw(draw_item.shader_variant, use_no_discard,
+                                                   stage != nullptr);
                                 const StagedShaderVertex staged_vertex =
                                     stage ? stage->vertex() : StagedShaderVertex{};
                                 const StagedShaderVertex* const staged =
@@ -5492,6 +5497,7 @@ public:
                                           : pipeline_for(draw.pipeline, draw.item.shader_variant,
                                                          use_no_discard);
 #else
+                                profile_scene_draw(draw_item.shader_variant, use_no_discard, false);
                                 const StagedShaderVertex* const staged = nullptr;
                                 SDL_GPUGraphicsPipeline* pipeline = pipeline_for(
                                     draw.pipeline, draw.item.shader_variant, use_no_discard);
