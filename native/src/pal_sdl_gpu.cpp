@@ -297,7 +297,6 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
         upstream::shader_variant_info(draw_item.shader_variant);
     if (!shader_info.has_no_discard_variant)
         return false;
-    const auto mat_bind_detail = state.frame0_enc_details.scope(Frame0EncodeDetail::mat_bind);
     NoDiscardDrawCounters& counters = state.no_discard_draws;
     const std::size_t guard_count = (std::min)(
         static_cast<std::size_t>(shader_info.no_discard_guard_count),
@@ -375,7 +374,6 @@ void encode_shader_material_draw(GpuState& state, SDL_GPUCommandBuffer* command,
     if (!material) {
         pal::refuse_invalid_frame_handle("Shader draw has an invalid material.");
     }
-    const auto mat_bind_detail = state.frame0_enc_details.scope(Frame0EncodeDetail::mat_bind);
     std::optional<ShaderDrawMatrices> local_matrices;
     ShaderPassMatrices resolved_pass{};
     if (precomputed_pass) {
@@ -1102,12 +1100,9 @@ SDL_GPUGraphicsPipeline* thin_cull_stage_pipeline(GpuState& state,
                                                   upstream::RenderPipelineKind kind,
                                                   const ShaderTaskTarget& target,
                                                   bool no_discard) {
-    const bool track_lazy = state.track_frame0_lazy_pso && !on_native_worker_thread();
     return program.task.get(state.device, target, pipeline_kind_wants_a2c(kind),
                             kind.clockwise_front_face, nullptr, nullptr,
-                            state.pipeline_cache_mutex.get(), no_discard,
-                            track_lazy ? &state.frame0_lazy_pso_count : nullptr,
-                            track_lazy ? &state.frame0_lazy_pso_ms : nullptr);
+                            state.pipeline_cache_mutex.get(), no_discard);
 }
 
 /** True when a staged shader draw's pipeline on a task target is already built. */
@@ -1194,8 +1189,6 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::ui
     if (clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, false) &&
         clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
         return nullptr;
-    const bool track_lazy = state.track_frame0_lazy_pso && !on_native_worker_thread();
-    const double lazy_start = track_lazy ? monotonic_milliseconds() : 0.0;
     ensure_shader_variant(state, variant);
     const ShaderTaskPipeline& tp = state.shader_task_pipelines.at(variant);
     if (!tp.vertex || !tp.fragment || tp.depth_only_fragment)
@@ -1243,10 +1236,6 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_pipeline(GpuState& state, std::ui
              " depth_only=" + std::to_string(info.depth_only_fragment ? 1 : 0))
                 .c_str());
     }
-    if (track_lazy) {
-        ++state.frame0_lazy_pso_count;
-        state.frame0_lazy_pso_ms += monotonic_milliseconds() - lazy_start;
-    }
     std::lock_guard lock(*state.pipeline_cache_mutex);
     if (!cache.at(slot))
         cache.at(slot) = built.release();
@@ -1262,8 +1251,6 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
     if (clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, false) &&
         clockwise != render_pipeline_clockwise(upstream::RenderMaterialKind::shader, true))
         return nullptr;
-    const bool track_lazy = state.track_frame0_lazy_pso && !on_native_worker_thread();
-    const double lazy_start = track_lazy ? monotonic_milliseconds() : 0.0;
     ensure_shader_variant(state, variant);
     const ShaderTaskPipeline& tp = state.shader_task_pipelines.at(variant);
     if (!tp.vertex)
@@ -1302,10 +1289,6 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
                            {state.device}};
     if (!built)
         gpu_error("SDL_CreateGPUGraphicsPipeline shader shadow caster");
-    if (track_lazy) {
-        ++state.frame0_lazy_pso_count;
-        state.frame0_lazy_pso_ms += monotonic_milliseconds() - lazy_start;
-    }
     std::lock_guard lock(*state.pipeline_cache_mutex);
     if (!cache.at(slot))
         cache.at(slot) = built.release();
@@ -1331,253 +1314,6 @@ namespace {
         return 0;
     }
 }
-
-[[nodiscard]] bool opaque_color_sort_enabled() {
-    static const bool enabled = environment_variable("BBLITE_OPAQUE_SORT") != "0";
-    return enabled;
-}
-
-/** Label for one FrameGraph task in `BBLITE_GPU_PASS_PROFILE=1` output. */
-[[nodiscard]] std::string gpu_pass_profile_name(const FrameTaskRecord& task) {
-    if (task.kind == FrameTaskKind::compute)
-        return "compute";
-    const std::string& label = gpu_timing_task_name(task);
-    if (!label.empty())
-        return label;
-    if (task.kind == FrameTaskKind::render &&
-        task.render.shadow_generator.value != invalid_handle)
-        return "shadow";
-    return "pass";
-}
-
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-/**
- * Runs a pass's thin-instance cull and, on a frame `[gpu][passes]` times, gives it the span
- * `<pass>/thin-cull`, cut out of the pass's own: `pass_span`, the pass's open span among the
- * profiler's, ends where the cull starts, and a span of its name from the cull's end takes its
- * place. The profiler sums spans by name, so the pass's time leaves the cull out. A cull that
- * culls nothing takes no span.
- */
-template <class Cull>
-[[nodiscard]] SdlThinCullPassOverrides profiled_sdl_thin_cull(SdlGpuPassProfiler& profiler,
-                                                              SDL_GPUCommandBuffer* command,
-                                                              std::size_t& pass_span, Cull&& cull) {
-    if (!profiler.active_frame || pass_span >= profiler.active_spans.size())
-        return cull();
-    const std::size_t cull_span = profiler.active_spans.size();
-    SdlThinCullPassOverrides culled;
-    {
-        const auto cull_scope = profiler.scope(command, [&]() -> std::string {
-            return profiler.active_spans[pass_span].name + "/thin-cull";
-        });
-        culled = cull();
-    }
-    // No span: the frame's timestamps ran out.
-    if (cull_span == profiler.active_spans.size())
-        return culled;
-    if (culled.empty()) {
-        profiler.active_spans.pop_back();
-        return culled;
-    }
-    const std::uint32_t cull_begin = profiler.active_spans[cull_span].begin;
-    const std::uint32_t cull_end = profiler.active_spans[cull_span].end;
-    SdlGpuPassProfiler::Span rest{profiler.active_spans[pass_span].name, cull_end,
-                                  profiler.active_spans[pass_span].end};
-    profiler.active_spans[pass_span].end = cull_begin;
-    pass_span = profiler.active_spans.size();
-    profiler.active_spans.push_back(std::move(rest));
-    return culled;
-}
-#endif
-
-/**
- * The one-shot `[gpu][scene-draws]` breakdown under `BBLITE_GPU_PASS_PROFILE=1`: what every
- * non-shadow render pass draws on the first collected frame that draws, grouped by pass label,
- * material family (`kind`, the `upstream::RenderMaterialKind` enumerator), shader variant,
- * discard-free fragment (`nd`) and blending. An instance count is the thin-instance pool's, so
- * a GPU-culled draw (`culled`) counts its instances before culling.
- *
- * A collected frame is `report_frame` and every `report_period`th frame after it, each one of
- * the frames `[gpu][passes]` times. On each a colour pass also times its draws for
- * `[gpu][scene-groups]` (`time_groups`): one interval per run of consecutive draws of one
- * group, named `<pass>/kind<k>.v<variant>[.nd][.blend]` and summed by name. `<pass>/other` is
- * what the pass draws before its meshes and between its opaque and transparent ones, and
- * `<pass>/rest` every draw after `timed_groups` intervals. A draw sorted among the meshes that
- * is not one counts with the group before it.
- */
-class SdlSceneDrawProfile {
-public:
-    static constexpr long report_frame = 300;
-    /** Twice the `[gpu][passes]` period: every other frame it times keeps its passes unsplit. */
-    static constexpr long report_period = 600;
-    /** The intervals one pass times, and so the times it splits. */
-    static constexpr std::uint32_t timed_groups = 48;
-
-    /** What the draws of one group share. */
-    struct GroupKey {
-        upstream::RenderMaterialKind kind{};
-        std::uint32_t variant = 0;
-        bool no_discard = false;
-        bool alpha_blend = false;
-
-        [[nodiscard]] bool operator==(const GroupKey&) const = default;
-    };
-
-    /**
-     * Ends the pass, writes the timestamp that starts the named group and returns the pass
-     * reopened on its stored attachments: SDL_GPU writes timestamps outside passes.
-     */
-    using Split = pal::FunctionRef<SDL_GPURenderPass*(std::string)>;
-
-    /** Collects the draws encoded until it closes. */
-    class Scope {
-    public:
-        Scope(SdlSceneDrawProfile* owner, std::string pass_name) noexcept : owner_(owner) {
-            if (owner_) {
-                owner_->current_pass_ = std::move(pass_name);
-                owner_->collecting_ = true;
-            }
-        }
-        ~Scope() {
-            if (owner_) {
-                owner_->collecting_ = false;
-                owner_->current_pass_.clear();
-                owner_->stop_timing_groups();
-            }
-        }
-        Scope(const Scope&) = delete;
-        Scope& operator=(const Scope&) = delete;
-
-    private:
-        SdlSceneDrawProfile* owner_;
-    };
-
-    /** A collecting scope when `task` is a non-shadow render pass on a collected frame. */
-    template <class NameFn>
-    [[nodiscard]] Scope scope(long frame, const FrameTaskRecord& task, NameFn&& pass_name) {
-        const bool collect = frame >= report_frame && (frame - report_frame) % report_period == 0 &&
-                             task.kind == FrameTaskKind::render &&
-                             task.render.shadow_generator.value == invalid_handle &&
-                             SdlGpuPassProfiler::enabled();
-        if (collect)
-            frame_ = frame;
-        return Scope{collect ? this : nullptr, collect ? pass_name() : std::string{}};
-    }
-
-    [[nodiscard]] bool collecting() const noexcept { return collecting_; }
-
-    /** The name of the interval that times `key`'s draws; no key names `other`. */
-    [[nodiscard]] std::string group_label(const std::optional<GroupKey>& key) const {
-        if (!key)
-            return current_pass_ + "/other";
-        return current_pass_ + "/kind" + std::to_string(static_cast<unsigned>(key->kind)) + ".v" +
-               std::to_string(key->variant) + (key->no_discard ? ".nd" : "") +
-               (key->alpha_blend ? ".blend" : "");
-    }
-
-    /**
-     * Times the draw groups of the collected pass, which starts in `other`: `split` runs
-     * where its draws change group, until `stop_timing_groups` or the pass's scope closes.
-     */
-    void time_groups(Split split) noexcept {
-        split_ = split;
-        timed_group_.reset();
-        splits_left_ = timed_groups;
-    }
-
-    void stop_timing_groups() noexcept { split_.reset(); }
-
-    /**
-     * The pass to draw `key`'s group in when it is not the group being timed, null when it is
-     * or when no pass times its groups.
-     */
-    [[nodiscard]] SDL_GPURenderPass* enter_group(const std::optional<GroupKey>& key) {
-        if (!split_ || key == timed_group_)
-            return nullptr;
-        timed_group_ = key;
-        const Split split = *split_;
-        if (--splits_left_ > 0)
-            return split(group_label(key));
-        split_.reset();
-        return split(current_pass_ + "/rest");
-    }
-
-    void add(const GroupKey& key, bool gpu_culled, bool gpu_staged, std::uint32_t index_count,
-             std::uint32_t instances) {
-        if (reported_)
-            return;
-        auto group = std::find_if(groups_.begin(), groups_.end(), [&](const Group& candidate) {
-            return candidate.pass == current_pass_ && candidate.key == key;
-        });
-        if (group == groups_.end())
-            group = groups_.insert(groups_.end(), Group{.pass = current_pass_, .key = key});
-        ++group->draws;
-        group->instances += instances;
-        group->indices += std::uint64_t{index_count} * instances;
-        if (gpu_culled)
-            ++group->culled;
-        if (gpu_staged)
-            ++group->staged;
-    }
-
-    /** Prints the draws of the first collected frame that drew, once; nothing afterwards. */
-    void report() {
-        if (groups_.empty())
-            return;
-        reported_ = true;
-        std::uint64_t draws = 0;
-        std::uint64_t instances = 0;
-        std::uint64_t indices = 0;
-        for (const Group& group : groups_) {
-            draws += group.draws;
-            instances += group.instances;
-            indices += group.indices;
-        }
-        std::stable_sort(groups_.begin(), groups_.end(), [](const Group& a, const Group& b) {
-            return a.indices > b.indices;
-        });
-        const auto count = [](std::uint64_t value) {
-            return static_cast<unsigned long long>(value);
-        };
-        std::fprintf(stderr,
-                     "[gpu][scene-draws] frame=%ld total_draws=%llu total_instances=%llu "
-                     "total_indices=%llu groups=%zu\n",
-                     frame_, count(draws), count(instances), count(indices), groups_.size());
-        constexpr std::size_t printed_groups = 15;
-        for (std::size_t index = 0; index < std::min(groups_.size(), printed_groups); ++index) {
-            const Group& group = groups_[index];
-            std::fprintf(stderr,
-                         "  pass=%s kind=%u variant=%u nd=%d blend=%d culled=%llu staged=%llu "
-                         "draws=%llu inst=%llu idx=%llu\n",
-                         group.pass.c_str(), static_cast<unsigned>(group.key.kind),
-                         group.key.variant, group.key.no_discard ? 1 : 0,
-                         group.key.alpha_blend ? 1 : 0, count(group.culled), count(group.staged),
-                         count(group.draws), count(group.instances), count(group.indices));
-        }
-        groups_.clear();
-    }
-
-private:
-    struct Group {
-        std::string pass;
-        GroupKey key;
-        std::uint64_t draws = 0;
-        std::uint64_t instances = 0;
-        std::uint64_t indices = 0;
-        std::uint64_t culled = 0;
-        std::uint64_t staged = 0;
-    };
-
-    std::vector<Group> groups_;
-    std::string current_pass_;
-    std::optional<Split> split_;
-    std::optional<GroupKey> timed_group_;
-    std::uint32_t splits_left_ = 0;
-    /** The collected frame. */
-    long frame_ = 0;
-    bool collecting_ = false;
-    bool reported_ = false;
-};
 
 /** Cached local-space bounding sphere of a mesh's thin-instance pool, refreshed on version change. */
 [[nodiscard]] bool compute_thin_pool_local_bounding_sphere(
@@ -1740,7 +1476,7 @@ void draw_sorted_opaque_list(GpuState& state, const Scene& draw_context, const E
                              const ShaderPassMatrices& shader_pass_matrices,
                              const std::array<float, 16>* sort_view,
                              [[maybe_unused]] std::size_t geometry_task_shader, DrawFn&& draw_one) {
-    const bool sort_active = depth_only_pass || (has_depth && opaque_color_sort_enabled());
+    const bool sort_active = depth_only_pass || has_depth;
     if (!sort_active || list.commands.size() <= 1u) {
         for (const upstream::RenderDrawCommand& draw : list.commands)
             draw_one(draw, nullptr);
@@ -1960,99 +1696,9 @@ class SdlSceneRun {
         }
     };
 
-    /**
-     * The one-shot `[cpu][frame0-enc]` breakdown of `frame == 0`'s `uploaded -> encoded`
-     * interval under `BBLITE_CPU_PROFILE=1`. Each instant is billed to the innermost open
-     * phase, so the phases sum to that frame's `enc_ms`; the `Frame0EncodeDetail` fields
-     * that follow them are parts of those phases, not further terms of the sum. A
-     * `[cpu][frame0-thin-sync]` line then splits `thin_sync_ms` into `SDL_CreateGPUBuffer`
-     * (`create_buf_ms`), the staging of the created buffers' first contents (`fill_ms`) and of
-     * their writes (`write_ms`), and the pinned synchronization around them (`other_ms`).
-     */
-    class Frame0EncodeProfile {
-    public:
-        enum Phase : std::uint8_t {
-            other,
-            fg_tex,
-            shadows,
-            cookies,
-            compute_prefix,
-            external,
-            vol_fog,
-            draw,
-            effects,
-            ui,
-            phase_count,
-        };
-
-        /** Bills the time until the scope closes to `phase`. */
-        [[nodiscard]] auto scope(Phase phase) noexcept { return phases_.scope(phase); }
-
-        /** Opens the interval at the frame's `uploaded` stamp. */
-        void begin(double uploaded, Frame0EncodeDetails& details) noexcept {
-            start_ = uploaded;
-            phases_.begin(uploaded);
-            details.begin(uploaded);
-        }
-
-        /** Closes the interval at the frame's `encoded` stamp and prints its one line. */
-        void finish(double encoded, Frame0EncodeDetails& details) {
-            if (!phases_.finish(encoded))
-                return;
-            details.finish(encoded);
-            std::fprintf(stderr,
-                         "[cpu][frame0-enc] total_ms=%.3f fg_tex_ms=%.3f shadows_ms=%.3f "
-                         "cookies_ms=%.3f compute_prefix_ms=%.3f external_ms=%.3f vol_fog_ms=%.3f "
-                         "draw_ms=%.3f effects_ms=%.3f ui_ms=%.3f other_ms=%.3f "
-                         "thin_sync_ms=%.3f thin_cull_ms=%.3f mat_bind_ms=%.3f\n",
-                         encoded - start_, phases_.ms(fg_tex), phases_.ms(shadows),
-                         phases_.ms(cookies), phases_.ms(compute_prefix), phases_.ms(external),
-                         phases_.ms(vol_fog), phases_.ms(draw), phases_.ms(effects),
-                         phases_.ms(ui), phases_.ms(other),
-                         details.ms(Frame0EncodeDetail::thin_sync),
-                         details.ms(Frame0EncodeDetail::thin_cull),
-                         details.ms(Frame0EncodeDetail::mat_bind));
-            const SdlStorageWriteProfile& writes = details.thin_sync_writes();
-            std::fprintf(stderr,
-                         "[cpu][frame0-thin-sync] calls=%u create_buf_n=%u create_buf_ms=%.3f "
-                         "write_n=%u write_ms=%.3f staged_bytes=%llu folded_n=%u fill_ms=%.3f "
-                         "write_bytes=%llu zeroed_bytes=%llu other_ms=%.3f\n",
-                         writes.calls, writes.create_count, writes.create_ms, writes.write_count,
-                         writes.write_ms, static_cast<unsigned long long>(writes.staged_bytes),
-                         writes.folded_count, writes.fill_ms,
-                         static_cast<unsigned long long>(writes.write_bytes),
-                         static_cast<unsigned long long>(writes.zeroed_bytes),
-                         details.ms(Frame0EncodeDetail::thin_sync) - writes.create_ms -
-                             writes.fill_ms - writes.write_ms);
-        }
-
-    private:
-        double start_ = 0.0;
-        SdlExclusiveStopwatch<Phase, phase_count> phases_;
-    };
-
-    /** The frame-0 encode phase a frame task's encoding is billed to. */
-    static Frame0EncodeProfile::Phase frame0_task_phase(const FrameTaskRecord& task) noexcept {
-        switch (task.kind) {
-        case FrameTaskKind::render:
-            return task.render.shadow_generator.value != invalid_handle
-                       ? Frame0EncodeProfile::shadows
-                       : Frame0EncodeProfile::draw;
-        case FrameTaskKind::geometry:
-        case FrameTaskKind::linear_transparent:
-            return Frame0EncodeProfile::draw;
-        case FrameTaskKind::linear_after_opaque:
-        case FrameTaskKind::volumetric_fog_dust:
-            return Frame0EncodeProfile::vol_fog;
-        default:
-            return Frame0EncodeProfile::effects;
-        }
-    }
-
     struct State : FrameSession {
         const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
         CpuStartupMark cpu_startup_mark{cpu_profile, "sdl"};
-        Frame0EncodeProfile frame0_enc;
         const std::vector<std::shared_ptr<Scene>> active_registered_scenes =
             composited_scenes(engine);
         const std::shared_ptr<Scene> active_scene = active_registered_scenes.front();
@@ -2072,8 +1718,6 @@ class SdlSceneRun {
         /** The application realm's presentation endpoint, bound for the run; null in a window. */
         OffscreenRun* offscreen = nullptr;
         SdlFramePresentation presentation;
-        SdlGpuPassProfiler gpu_pass_profiler;
-        SdlSceneDrawProfile scene_draw_profile;
         upstream::RenderPlan render_plan;
         std::vector<upstream::RenderPlan> overlay_plans;
         std::vector<std::uint64_t> overlay_topology_versions;
@@ -3145,10 +2789,9 @@ class SdlSceneRun {
     }
 
 #if BBLITE_WORKERS && BBLITE_SHADOW_RECEIVERS
-    std::size_t prewarm_task_handles(const Scene& layer_scene,
-                                     std::span<const TaskHandle> handles) {
+    void prewarm_task_handles(const Scene& layer_scene, std::span<const TaskHandle> handles) {
         if (handles.empty())
-            return 0u;
+            return;
         const auto& engine = data_.engine;
         std::vector<std::function<void()>> jobs;
         std::vector<std::uint32_t> shader_variants;
@@ -3169,26 +2812,11 @@ class SdlSceneRun {
                 }
             }
         }
-        const bool prev_track =
-            std::exchange(data_.resources.state.track_frame0_lazy_pso, false);
-        const SdlFrame0LazyPsoSink prev_sink =
-            std::exchange(active_sdl_frame0_lazy_pso_sink(), SdlFrame0LazyPsoSink{});
-        struct RestoreTrack {
-            bool& flag;
-            bool previous;
-            SdlFrame0LazyPsoSink previous_sink;
-            ~RestoreTrack() {
-                flag = previous;
-                active_sdl_frame0_lazy_pso_sink() = previous_sink;
-            }
-        } restore_track{data_.resources.state.track_frame0_lazy_pso, prev_track, prev_sink};
         auto module_jobs = build_shader_module_preload_jobs(shader_variants);
         if (!module_jobs.empty())
             run_parallel_native_jobs(std::move(module_jobs));
-        const std::size_t job_count = jobs.size();
         if (!jobs.empty())
             run_parallel_native_jobs(std::move(jobs));
-        return job_count;
     }
 #endif
 
@@ -3234,8 +2862,6 @@ public:
 
     Iteration<bool> setup() {
         StartupWorkBudget startup_budget;
-        if (data_.cpu_profile)
-            boot_profile().report("setup_start");
         [[maybe_unused]] auto& engine = data_.engine;
         [[maybe_unused]] auto& frame_options = data_.frame_options;
         [[maybe_unused]] auto& cpu_startup_mark = data_.cpu_startup_mark;
@@ -3961,7 +3587,6 @@ public:
         cpu_startup_mark("draw-pipelines");
         prewarm_frame0_resources(fg_width, fg_height);
         submit_warmup_command();
-        cpu_startup_mark("frame0-resources");
 
 #if BBLITE_HAS_TEXT
         state.text = std::make_unique<SdlTextRenderer>(
@@ -4594,13 +4219,8 @@ public:
                                      data.camera_trace_state,
                                      data.pass_blocks};
         current_frame().topology_updated = synchronize_scene(sync, hooks).topology_updated;
-        if (data.cpu_profile && data.frame == 0) {
-            boot_profile().report("frame0_sync");
-            boot_profile().finish_boot();
-        }
 #if BBLITE_WORKERS
         if (data.frame == 0) {
-            const double prewarm_t0 = data.cpu_profile ? monotonic_milliseconds() : 0.0;
             const bool need_fg_refresh =
                 current_frame().topology_updated ||
                 (!data.engine.render_targets.empty() &&
@@ -4628,23 +4248,13 @@ public:
                 /*include_disabled_tasks=*/false, /*include_shadow_casters=*/true);
             collect_extra_pipeline_jobs(jobs);
             auto module_jobs = build_shader_module_preload_jobs(shader_variants_to_load);
-            const std::size_t module_job_count = module_jobs.size();
-            const std::size_t pso_job_count = jobs.size();
             if (!module_jobs.empty())
                 run_parallel_native_jobs(std::move(module_jobs));
             if (!jobs.empty())
                 run_parallel_native_jobs(std::move(jobs));
-            if (data.cpu_profile && (need_fg_refresh || module_job_count > 0u || pso_job_count > 0u)) {
-                std::fprintf(stderr,
-                             "[cpu][frame0-sync-prewarm] ms=%.3f modules=%zu jobs=%zu fg_refresh=%d\n",
-                             monotonic_milliseconds() - prewarm_t0, module_job_count, pso_job_count,
-                             need_fg_refresh ? 1 : 0);
-            }
         }
 #endif
         frame.uploaded = data.cpu_profile ? monotonic_milliseconds() : 0.0;
-        if (data.cpu_profile && data.frame == 0)
-            data.frame0_enc.begin(frame.uploaded, data.resources.state.frame0_enc_details);
     }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
@@ -4702,54 +4312,9 @@ public:
         [[maybe_unused]] const bool linear_scene_enabled =
             transmission_enabled || volumetric_fog_enabled;
         [[maybe_unused]] auto& state = data_.resources.state;
-        Frame0EncodeProfile& enc_profile = data_.frame0_enc;
-        using EncPhase = Frame0EncodeProfile;
-        struct ScopedLazyPsoTrack {
-            GpuState& tracked;
-            bool active = false;
-            SdlFrame0LazyPsoSink previous_sink{};
-            ScopedLazyPsoTrack(GpuState& s, bool enable) noexcept : tracked(s), active(enable) {
-                if (active) {
-                    tracked.frame0_lazy_pso_count = 0;
-                    tracked.frame0_lazy_pso_ms = 0.0;
-                    tracked.track_frame0_lazy_pso = true;
-                    previous_sink = std::exchange(
-                        active_sdl_frame0_lazy_pso_sink(),
-                        SdlFrame0LazyPsoSink{&tracked.frame0_lazy_pso_count,
-                                             &tracked.frame0_lazy_pso_ms});
-                }
-            }
-            ~ScopedLazyPsoTrack() {
-                if (active) {
-                    tracked.track_frame0_lazy_pso = false;
-                    active_sdl_frame0_lazy_pso_sink() = previous_sink;
-                }
-            }
-        } lazy_pso_track{state, data_.cpu_profile};
-        [[maybe_unused]] const auto track_lazy_pso_growth = [&](const auto& cache, auto&& body) {
-            if (!state.track_frame0_lazy_pso) {
-                body();
-                return;
-            }
-            const std::size_t before = cache.size();
-            const double t0 = monotonic_milliseconds();
-            body();
-            if (const std::size_t after = cache.size(); after > before) {
-                state.frame0_lazy_pso_count += static_cast<std::uint32_t>(after - before);
-                state.frame0_lazy_pso_ms += monotonic_milliseconds() - t0;
-            }
-        };
         const auto bind_thin_buffers = [](GpuMesh& row, const GpuHandle& args) {
             bind_sdl_thin_buffers(row, args);
         };
-        // `update_material_bindings`, billed to the frame-0 encode profile's `thin_sync`.
-        [[maybe_unused]] const auto sync_material_bindings =
-            [&](const Scene& pass_scene, const upstream::RenderDrawList& list,
-                const ShaderPassMatrices& pass, auto& rows) {
-                const auto sync_detail =
-                    state.frame0_enc_details.scope(Frame0EncodeDetail::thin_sync);
-                update_material_bindings(pass_scene, engine, list, pass, rows, bind_thin_buffers);
-            };
         [[maybe_unused]] auto& pass_blocks = data_.pass_blocks;
 #if BBLITE_EXTERNAL_RENDERABLES
         state.external_passes.release_disposed(engine);
@@ -4787,8 +4352,7 @@ public:
         swapchain_opaque = scene_pass_clear_color(scene).a >= 1.0f;
 #if BBLITE_COMPUTE_FRAME_GRAPH
         SdlGpuCommand surface_command{nullptr};
-        if (const auto prefix_phase = enc_profile.scope(EncPhase::compute_prefix);
-            compute_frame_prefix_deferred(engine)) {
+        if (compute_frame_prefix_deferred(engine)) {
             surface_command = std::move(command);
             command = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(state.device)};
             if (!command)
@@ -4815,21 +4379,15 @@ public:
 #endif
         current_frame().graph = scene.has_frame_passes();
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
-        {
-            const auto ui_phase = enc_profile.scope(EncPhase::ui);
-            current_frame().ui_frame =
-                &record_ui_rml_frame(*data_.resources.ui_runtime, width, height);
-            current_frame().present_swapchain = swapchain;
-            swapchain = state.ui_readable_surface.target(
-                state.device, swapchain, swapchain_format, width, height,
-                ui_frame_reads_target(*current_frame().ui_frame) &&
-                    !(capture_frame && data_.frame_options.capture_ui));
-        }
+        current_frame().ui_frame = &record_ui_rml_frame(*data_.resources.ui_runtime, width, height);
+        current_frame().present_swapchain = swapchain;
+        swapchain = state.ui_readable_surface.target(
+            state.device, swapchain, swapchain_format, width, height,
+            ui_frame_reads_target(*current_frame().ui_frame) &&
+                !(capture_frame && data_.frame_options.capture_ui));
 #endif
-        if (!engine.render_targets.empty()) {
-            const auto fg_tex_phase = enc_profile.scope(EncPhase::fg_tex);
+        if (!engine.render_targets.empty())
             create_frame_graph_textures(state, engine, swapchain_format, width, height);
-        }
 
         // Every registered scene's frame graph (`whole_frame`), or, after a
         // direct scene pass, what each later scene records.
@@ -4880,27 +4438,19 @@ public:
                         graph_scene, engine, geometry_pass_camera(engine, graph_scene),
                         graph_extent.width, graph_extent.height);
 #if BBLITE_SHADOW_RECEIVERS
-                    auto shadows_phase = enc_profile.scope(EncPhase::shadows);
                     update_shadow_generators(state, graph_scene, engine, frame_buffer_uploads);
                     if (const std::vector<TaskHandle> moved =
                             take_moved_task_lists(state.shadow_refresh);
                         !moved.empty()) {
                         rebuild_task_draw_lists(&moved);
 #if BBLITE_WORKERS
-                        const double prewarm_t0 =
-                            state.track_frame0_lazy_pso ? monotonic_milliseconds() : 0.0;
-                        const std::size_t built = prewarm_task_handles(graph_scene, moved);
-                        if (state.track_frame0_lazy_pso && built > 0u) {
-                            state.frame0_lazy_pso_count += static_cast<std::uint32_t>(built);
-                            state.frame0_lazy_pso_ms += monotonic_milliseconds() - prewarm_t0;
-                        }
+                        prewarm_task_handles(graph_scene, moved);
 #endif
                     }
                     // CSM receiver-data callbacks can rewrite a shader storage
                     // buffer; publish that rewrite before any caster or colour
                     // draw in this command buffer reads it.
                     sync_shader_storage_buffers(state, engine, frame_buffer_uploads);
-                    shadows_phase.end();
 #endif
                     // Pre-stage steady-frame geometry task params so they share the
                     // single pre-graph transfer map and copy pass instead of opening
@@ -5138,12 +4688,14 @@ public:
                             false;
 #endif
                         if (!opaque_bindings_synced) {
-                            sync_material_bindings(draw_context, draw_lists.opaque,
-                                                   draw_pass_matrices, draw_meshes);
+                            update_material_bindings(draw_context, engine, draw_lists.opaque,
+                                                     draw_pass_matrices, draw_meshes,
+                                                     bind_thin_buffers);
                         }
                         if (!transparent_bindings_synced) {
-                            sync_material_bindings(draw_context, draw_lists.transparent,
-                                                   draw_pass_matrices, draw_meshes);
+                            update_material_bindings(draw_context, engine, draw_lists.transparent,
+                                                     draw_pass_matrices, draw_meshes,
+                                                     bind_thin_buffers);
                         }
                         // Composed materials must use the render task's sample count,
                         // just as custom materials do, rather than the main target's.
@@ -5285,19 +4837,6 @@ public:
                             shadow_generator != nullptr ||
                             (shader_target &&
                              shader_target->color == SDL_GPU_TEXTUREFORMAT_INVALID);
-                        // `[gpu][scene-groups]`: the pass segment that starts another timed
-                        // group, on the frame that times them; no key is `other`.
-                        const auto enter_profile_group =
-                            [&](const std::optional<SdlSceneDrawProfile::GroupKey>& group) {
-                                if (!data_.scene_draw_profile.collecting())
-                                    return;
-                                if (SDL_GPURenderPass* const segment =
-                                        data_.scene_draw_profile.enter_group(group)) {
-                                    task_pass = segment;
-                                    bound_pipeline = nullptr;
-                                    state.pass_uniforms.reset();
-                                }
-                            };
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                         // The pass's culls, while the opaque bucket draws from their buffers.
                         const SdlThinCullPassOverrides* bound_thin_cull = nullptr;
@@ -5314,29 +4853,6 @@ public:
                                 const upstream::RenderItem& draw_item = draw.item;
                                 const MaterialRecord* material =
                                     handle_find(engine.materials, draw_item.material);
-                                // `[gpu][scene-draws]`: this draw, on the frame that collects
-                                // it, before anything of it binds to the pass.
-                                const auto profile_scene_draw = [&](std::size_t variant,
-                                                                    bool no_discard,
-                                                                    bool gpu_staged = false) {
-                                    if (!data_.scene_draw_profile.collecting())
-                                        return;
-                                    const SdlSceneDrawProfile::GroupKey group{
-                                        .kind = draw_item.material_kind,
-                                        .variant = static_cast<std::uint32_t>(variant),
-                                        .no_discard = no_discard,
-                                        .alpha_blend = draw_item.bucket ==
-                                                       upstream::RenderBucket::alpha_blend};
-                                    enter_profile_group(group);
-                                    data_.scene_draw_profile.add(
-                                        group,
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                                        thin_cull && thin_cull->find(draw.item_index) != nullptr,
-#else
-                                        false,
-#endif
-                                        gpu_staged, mesh.index_count, mesh.instance_count());
-                                };
 #if BBLITE_HAS_TAA
                                 if (deferred &&
                                     draw_item.material_kind !=
@@ -5373,7 +4889,6 @@ public:
                                                 .c_str());
                                     }
                                     ensure_pinned_slots(state, pinned_variant);
-                                    profile_scene_draw(pinned_variant, false);
                                     draw_pinned_variant(
                                         state, command, task_pass, draw_context, engine,
                                         pass_scene_block, pass_lights_block, draw, mesh, material,
@@ -5434,7 +4949,6 @@ public:
                                              standard_variant_request(draw_context, engine, draw))
                                                 .c_str());
                                     }
-                                    profile_scene_draw(standard_variant, false);
                                     draw_standard_variant(
                                         state, command, task_pass, draw_context, engine,
                                         pass_scene_block, pass_lights_block, draw, mesh, material,
@@ -5490,7 +5004,6 @@ public:
                                                                    bind_thin_buffers);
                                     }
 #endif
-                                    profile_scene_draw(draw_item.shader_variant, false);
                                     draw_node_variant(
                                         state, command, task_pass, draw_context, engine,
                                         pass_scene_block, pass_lights_block, draw, mesh,
@@ -5532,8 +5045,6 @@ public:
                                         : nullptr;
                                 SdlThinCullStageProgram* const stage =
                                     culled && culled->stage_records ? culled->stage : nullptr;
-                                profile_scene_draw(draw_item.shader_variant, use_no_discard,
-                                                   stage != nullptr);
                                 const StagedShaderVertex staged_vertex =
                                     stage ? stage->vertex() : StagedShaderVertex{};
                                 const StagedShaderVertex* const staged =
@@ -5544,7 +5055,6 @@ public:
                                           : pipeline_for(draw.pipeline, draw.item.shader_variant,
                                                          use_no_discard);
 #else
-                                profile_scene_draw(draw_item.shader_variant, use_no_discard, false);
                                 const StagedShaderVertex* const staged = nullptr;
                                 SDL_GPUGraphicsPipeline* pipeline = pipeline_for(
                                     draw.pipeline, draw.item.shader_variant, use_no_discard);
@@ -5638,7 +5148,6 @@ public:
                             bound_thin_cull = nullptr;
 #endif
                         }
-                        enter_profile_group(std::nullopt);
 #if BBLITE_HAS_BILLBOARDS
                         if (draw_scene_billboard_stages) {
                             if (!draw_pass_matrices.view)
@@ -5737,12 +5246,10 @@ public:
                                 upstream::record_taa_post_process(*recorded.post_process.taa, [&] {
                                     for (std::size_t child = 0;
                                          child < recorded.post_process.passes.size(); ++child) {
-                                        track_lazy_pso_growth(state.post_process_programs, [&] {
-                                            (void)prepare_post_process_pass(
-                                                state, engine, recorded_handle, swapchain,
-                                                swapchain_format, width, height, child,
-                                                source_texture, target_texture);
-                                        });
+                                        (void)prepare_post_process_pass(
+                                            state, engine, recorded_handle, swapchain,
+                                            swapchain_format, width, height, child, source_texture,
+                                            target_texture);
                                     }
                                 });
                                 first.temporal_recorded = true;
@@ -5751,13 +5258,8 @@ public:
                     }
 #endif
                     GpuTaskTimingSequence timing_sequence(engine, &graph_scene);
-                    if (graph_layer == 0)
-                        data_.gpu_pass_profiler.begin_frame(state.device, data_.frame);
 #if BBLITE_LIGHT_COOKIES
-                    {
-                        const auto cookies_phase = enc_profile.scope(EncPhase::cookies);
-                        prepare_light_cookies(state, engine, graph_scene, command);
-                    }
+                    prepare_light_cookies(state, engine, graph_scene, command);
 #endif
                     const auto& frame_passes = graph_scene.frame_passes();
                     const RenderTargetHandle linear_scene_color_target =
@@ -5869,7 +5371,6 @@ public:
                         const auto timing_scope = timing_sequence.scoped_task(engine, handle);
 #if BBLITE_COMPUTE_FRAME_GRAPH
                         if (task.kind == FrameTaskKind::compute) {
-                            const auto prefix_phase = enc_profile.scope(EncPhase::compute_prefix);
                             if (surface_command) {
                                 if (!command.submit())
                                     gpu_error("SDL_SubmitGPUCommandBuffer shadow prefix");
@@ -5886,16 +5387,6 @@ public:
                             continue;
                         }
 #endif
-                        const auto task_phase = enc_profile.scope(frame0_task_phase(task));
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                        // The span the profiler opens for this task on a frame it times.
-                        std::size_t pass_profile_span = data_.gpu_pass_profiler.active_spans.size();
-#endif
-                        const auto pass_profile_scope = data_.gpu_pass_profiler.scope(
-                            command, [&]() -> std::string { return gpu_pass_profile_name(task); });
-                        const auto scene_draws_scope = data_.scene_draw_profile.scope(
-                            data_.frame, task,
-                            [&]() -> std::string { return gpu_pass_profile_name(task); });
 #if BBLITE_HAS_TAA
                         if (temporal && task.kind != FrameTaskKind::render &&
                             task.kind != FrameTaskKind::post_process &&
@@ -6058,15 +5549,12 @@ public:
                                 caster_pass_matrices.shadow_camera_facade = true;
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                                 const SdlThinCullPassOverrides shadow_thin_cull =
-                                    profiled_sdl_thin_cull(
-                                        data_.gpu_pass_profiler, command, pass_profile_span, [&] {
-                                            return run_sdl_thin_instance_cull(
-                                                state, command, graph_scene, engine,
-                                                caster_view_projection, caster_pass_matrices,
-                                                handle_at(task_draw_lists, handle).opaque,
-                                                graph_meshes, bind_thin_buffers,
-                                                /*allow_colors=*/false);
-                                        });
+                                    run_sdl_thin_instance_cull(
+                                        state, command, graph_scene, engine, caster_view_projection,
+                                        caster_pass_matrices,
+                                        handle_at(task_draw_lists, handle).opaque, graph_meshes,
+                                        bind_thin_buffers,
+                                        /*allow_colors=*/false);
 #endif
                                 auto caster_timing =
                                     sdl_timed_pass(command, timing_sequence.pass());
@@ -6228,11 +5716,7 @@ public:
                                     }
                                 }
                                 const SdlThinCullPassOverrides depth_thin_cull =
-                                    task_camera
-                                        ? profiled_sdl_thin_cull(
-                                              data_.gpu_pass_profiler, command, pass_profile_span,
-                                              [&] {
-                                                  return run_sdl_thin_instance_cull(
+                                    task_camera ? run_sdl_thin_instance_cull(
                                                       state, command, graph_scene, engine,
                                                       task_matrix, task_pass_matrices,
                                                       handle_at(task_draw_lists, handle).opaque,
@@ -6245,9 +5729,8 @@ public:
                                                               state, graph_scene, engine,
                                                               task_pass_matrices, draw, mesh,
                                                               inputs);
-                                                      });
-                                              })
-                                        : SdlThinCullPassOverrides{};
+                                                      })
+                                                : SdlThinCullPassOverrides{};
 #endif
                                 auto depth_timing = sdl_timed_pass(command, timing_sequence.pass());
                                 SdlRenderPass task_pass{
@@ -6400,7 +5883,6 @@ public:
                             }
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
-                            auto external_phase = enc_profile.scope(EncPhase::external);
 #if BBLITE_PINNED_MATERIALS
                             // The task's block, which its draws push, written before its
                             // external renderables' group reads it.
@@ -6438,7 +5920,6 @@ public:
                                           open_task_frame);
                             if (task_frame)
                                 task_frame->encode(command);
-                            external_phase.end();
 #else
                         const ExternalRenderablePass* const task_externals = nullptr;
 #endif
@@ -6446,7 +5927,6 @@ public:
                             if ((task.render.scene_stages ||
                                  task.render.volumetric_fog_after_opaque) &&
                                 graph_scene.volumetric_fog) {
-                                const auto fog_phase = enc_profile.scope(EncPhase::vol_fog);
                                 prepare_volumetric_fog_surfaces_before_opaque(state, engine,
                                                                               graph_scene, command);
                             }
@@ -6480,8 +5960,9 @@ public:
                             bool transparent_bindings_synced = false;
                             std::size_t transmission_splits = 0u;
                             if (pass_breaks.enabled()) {
-                                sync_material_bindings(graph_scene, pass_draw_lists.transparent,
-                                                       task_pass_matrices, graph_meshes);
+                                update_material_bindings(
+                                    graph_scene, engine, pass_draw_lists.transparent,
+                                    task_pass_matrices, graph_meshes, bind_thin_buffers);
                                 transparent_bindings_synced = true;
                                 pal::TaskPassBreaks split_probe = pass_breaks;
                                 for (const upstream::RenderDrawCommand& draw_cmd :
@@ -6495,22 +5976,13 @@ public:
                             }
                             std::size_t remaining_splits =
                                 transmission_splits + (will_run_volumetric_fog ? 1u : 0u);
-                            // `[gpu][scene-groups]`: this pass times its draw groups on the
-                            // frame that collects it, while half of the frame's timestamps
-                            // stay for the passes after it. Its segments store without
-                            // resolving, like the ones the plan splits.
-                            const bool times_groups = data_.scene_draw_profile.collecting() &&
-                                                      data_.gpu_pass_profiler.can_mark(
-                                                          SdlSceneDrawProfile::timed_groups + 2u +
-                                                          SdlGpuPassProfiler::capacity / 2u);
-                            bool group_segments_open = times_groups;
                             const SDL_GPUStoreOp final_color_store_op = target_info.store_op;
                             SDL_GPUTexture* const final_resolve_texture =
                                 target_info.resolve_texture;
                             const SDL_GPUStoreOp final_depth_store_op =
                                 task_depth_pointer ? task_depth.store_op : SDL_GPU_STOREOP_STORE;
                             const auto apply_segment_store_op = [&] {
-                                if (remaining_splits > 0 || group_segments_open) {
+                                if (remaining_splits > 0) {
                                     target_info.store_op = SDL_GPU_STOREOP_STORE;
                                     target_info.resolve_texture = nullptr;
                                     if (task_depth_pointer)
@@ -6525,11 +5997,7 @@ public:
                             apply_segment_store_op();
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                             const SdlThinCullPassOverrides color_thin_cull =
-                                task_camera
-                                    ? profiled_sdl_thin_cull(
-                                          data_.gpu_pass_profiler, command, pass_profile_span,
-                                          [&] {
-                                              return run_sdl_thin_instance_cull(
+                                task_camera ? run_sdl_thin_instance_cull(
                                                   state, command, graph_scene, engine, task_matrix,
                                                   task_pass_matrices, pass_draw_lists.opaque,
                                                   graph_meshes, bind_thin_buffers,
@@ -6540,15 +6008,10 @@ public:
                                                       return resolve_thin_cull_stage(
                                                           state, graph_scene, engine,
                                                           task_pass_matrices, draw, mesh, inputs);
-                                                  });
-                                          })
-                                    : SdlThinCullPassOverrides{};
+                                                  })
+                                            : SdlThinCullPassOverrides{};
 #endif
                             auto color_timing = sdl_timed_pass(command, timing_sequence.pass());
-                            if (times_groups) {
-                                data_.gpu_pass_profiler.mark(
-                                    command, data_.scene_draw_profile.group_label(std::nullopt));
-                            }
                             SdlRenderPass task_pass{SDL_BeginGPURenderPass(command, &target_info, 1,
                                                                            task_depth_pointer)};
                             set_task_camera_viewport(task_pass, task_camera, target.width,
@@ -6576,14 +6039,6 @@ public:
                                     --remaining_splits;
                                 return reopen_task_pass();
                             };
-                            const auto split_draw_group =
-                                [&](std::string group) -> SDL_GPURenderPass* {
-                                task_pass.end();
-                                data_.gpu_pass_profiler.mark(command, std::move(group));
-                                return reopen_task_pass();
-                            };
-                            if (times_groups)
-                                data_.scene_draw_profile.time_groups(split_draw_group);
                             if (handle_at(task_draw_lists, handle).transparent.commands.size() > 1u)
                                 upstream::sort_transparent_draws(
                                     handle_at(task_draw_lists, handle).transparent, engine,
@@ -6606,7 +6061,6 @@ public:
                             const auto after_opaque_fog = [&]() -> SDL_GPURenderPass* {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
                                 if (will_run_volumetric_fog) {
-                                    const auto fog_phase = enc_profile.scope(EncPhase::vol_fog);
                                     task_pass.end();
                                     record_volumetric_fog_phase(
                                         state, engine, graph_scene, *task_camera, command,
@@ -6637,13 +6091,6 @@ public:
                                        ,
                                        transparent_bindings_synced
                             );
-                            if (times_groups) {
-                                // The last segment stores and resolves as the pass does
-                                // unsplit; its timestamp ends the last timed group.
-                                data_.scene_draw_profile.stop_timing_groups();
-                                group_segments_open = false;
-                                split_draw_group({});
-                            }
                             if (task.render.scene_stages && !task.render.split_linear_opaque) {
 #if BBLITE_HAS_TEXT
                                 // The scene's text, bound for this pass's
@@ -6803,14 +6250,11 @@ public:
                                 task_geometry_pass.pass();
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                             const SdlThinCullPassOverrides geometry_thin_cull =
-                                profiled_sdl_thin_cull(
-                                    data_.gpu_pass_profiler, command, pass_profile_span, [&] {
-                                        return run_sdl_thin_instance_cull(
-                                            state, command, graph_scene, engine, geometry_matrix,
-                                            geometry_pass_matrices,
-                                            handle_at(task_draw_lists, handle).opaque, graph_meshes,
-                                            bind_thin_buffers);
-                                    });
+                                run_sdl_thin_instance_cull(
+                                    state, command, graph_scene, engine, geometry_matrix,
+                                    geometry_pass_matrices,
+                                    handle_at(task_draw_lists, handle).opaque, graph_meshes,
+                                    bind_thin_buffers);
 #endif
                             const auto geometry_timing =
                                 sdl_timed_pass(command, timing_sequence.pass());
@@ -6884,11 +6328,9 @@ public:
                                     find_cached_effect_pipeline(state.effect_pipeline_cache,
                                                                 variant, fmt, samples);
                                 if (!compiled) {
-                                    track_lazy_pso_growth(state.effect_pipeline_cache, [&] {
-                                        compiled = create_effect_pipeline_entry(
-                                            state.device, variant, fmt, samples);
-                                        state.effect_pipeline_cache.push_back(compiled);
-                                    });
+                                    compiled = create_effect_pipeline_entry(state.device, variant,
+                                                                            fmt, samples);
+                                    state.effect_pipeline_cache.push_back(compiled);
                                 }
                                 pass = create_effect_pass_from_pipeline(
                                     state.device, engine, task.effect.effect, std::move(compiled));
@@ -7015,24 +6457,20 @@ public:
                                  ++index) {
                                 const auto post_process_timing =
                                     sdl_timed_pass(command, timing_sequence.pass());
-                                track_lazy_pso_growth(state.post_process_programs, [&] {
-                                    record_post_process_pass(
-                                        state, engine, handle, command, swapchain, swapchain_format,
-                                        width, height, index, capture_texture, source_texture,
-                                        target_texture, need_readable_present);
-                                });
+                                record_post_process_pass(state, engine, handle, command, swapchain,
+                                                         swapchain_format, width, height, index,
+                                                         capture_texture, source_texture,
+                                                         target_texture, need_readable_present);
                             }
                             continue;
                         }
 #endif
 #if BBLITE_HAS_SCREEN_SPACE
                         if (task.kind == FrameTaskKind::screen_space) {
-                            track_lazy_pso_growth(state.screen_space_programs, [&] {
-                                record_screen_space_task(
-                                    state, engine, handle, command, swapchain, swapchain_format,
-                                    width, height, capture_texture, source_texture, target_texture,
-                                    need_readable_present);
-                            });
+                            record_screen_space_task(state, engine, handle, command, swapchain,
+                                                     swapchain_format, width, height,
+                                                     capture_texture, source_texture,
+                                                     target_texture, need_readable_present);
                             continue;
                         }
 #endif
@@ -7638,7 +7076,6 @@ public:
                                  clear_color.a}
                     : SDL_FColor{clear_color.r, clear_color.g, clear_color.b, clear_color.a};
             const SdlOptimizedClear scene_color_clear{scene_clear_color, std::nullopt};
-            auto fg_tex_phase = enc_profile.scope(EncPhase::fg_tex);
             if (capture_frame || linear_scene_enabled) {
                 create_color(state,
                              linear_scene_enabled ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
@@ -7660,16 +7097,11 @@ public:
                                                    : swapchain_format,
                               width, height, scene_color_clear);
             create_depth(state, width, height);
-            fg_tex_phase.end();
 #if BBLITE_LIGHT_COOKIES
-            {
-                const auto cookies_phase = enc_profile.scope(EncPhase::cookies);
-                prepare_light_cookies(state, engine, scene, command);
-            }
+            prepare_light_cookies(state, engine, scene, command);
 #endif
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
             if (volumetric_fog_enabled) {
-                const auto fog_phase = enc_profile.scope(EncPhase::vol_fog);
                 prepare_volumetric_fog_surfaces_before_opaque(state, engine, scene, command);
             }
 #endif
@@ -7724,7 +7156,6 @@ public:
 #if BBLITE_EXTERNAL_RENDERABLES
             // External renderables bind to this pass's target, update, and encode
             // their batches' compute into the frame's command buffer before the pass.
-            auto external_phase = enc_profile.scope(EncPhase::external);
             std::shared_ptr<SdlWebGpuCommandEncoder> external_frame;
             const auto open_external_frame = [&]() -> GpuCommandEncoderHandle {
                 external_frame =
@@ -7746,9 +7177,7 @@ public:
                 open_external_frame);
             if (external_frame)
                 external_frame->encode(command);
-            external_phase.end();
 #endif
-            auto draw_phase = enc_profile.scope(EncPhase::draw);
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
             const SdlThinCullPassOverrides main_thin_cull =
                 camera ? run_sdl_thin_instance_cull(
@@ -7832,7 +7261,6 @@ public:
 #endif
             const auto draw_external = [&]([[maybe_unused]] std::size_t index) {
 #if BBLITE_EXTERNAL_RENDERABLES
-                const auto external_draw_phase = enc_profile.scope(EncPhase::external);
                 if (externals->draw(
                         SdlWebGpuDevice::lend_render_pass(externals->lent, command, pass,
                                                           split_pass ? &pass_drawn : nullptr,
@@ -7854,11 +7282,11 @@ public:
                 false;
 #endif
             if (!main_opaque_bindings_synced) {
-                sync_material_bindings(scene, render_plan.draw_lists.opaque, active_shader_pass,
-                                       *pass_meshes);
+                update_material_bindings(scene, engine, render_plan.draw_lists.opaque,
+                                         active_shader_pass, *pass_meshes, bind_thin_buffers);
             }
-            sync_material_bindings(scene, render_plan.draw_lists.transparent, active_shader_pass,
-                                   *pass_meshes);
+            update_material_bindings(scene, engine, render_plan.draw_lists.transparent,
+                                     active_shader_pass, *pass_meshes, bind_thin_buffers);
             const auto draw_render_one =
                 [&](const upstream::RenderDrawCommand& draw,
                     const GpuState::SortedDrawEntry* resolved = nullptr) {
@@ -8123,7 +7551,6 @@ public:
                 case upstream::RenderStage::transparent:
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
                     if (volumetric_fog_enabled && camera) {
-                        const auto fog_phase = enc_profile.scope(EncPhase::vol_fog);
                         restart_scene_pass([&] {
                             record_volumetric_fog_phase(state, engine, scene, *camera, command,
                                                         color_info.texture, state.depth, width,
@@ -8196,11 +7623,9 @@ public:
 #if BBLITE_HAS_TEXT || BBLITE_NODE_GEOMETRY_VARIANTS > 0
             capture_render_state();
 #endif
-            draw_phase.end();
             visible_color = capture_frame ? state.color : swapchain;
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
             if (linear_scene_enabled) {
-                const auto effects_phase = enc_profile.scope(EncPhase::effects);
                 encode_sdl_image_processing(state, command, scene,
                                             state.per_sample_image_processing ? state.msaa_color
                                                                               : state.color);
@@ -8219,7 +7644,6 @@ public:
             // colour, in registration order. Rendering before the blit keeps
             // screenshots and presentation on the same composed image.
             if (!engine.sprite_renderer_contexts().empty()) {
-                const auto sprites_phase = enc_profile.scope(EncPhase::draw);
                 for (const SpriteRendererHandle handle : engine.sprite_renderer_contexts()) {
                     if (handle.value >= sprite_passes.size()) {
                         throw std::runtime_error("A SpriteRenderer created after the scene frame "
@@ -8309,11 +7733,9 @@ public:
             if (!ui_target) {
                 throw std::runtime_error("Frame graph did not present a native UI target.");
             }
-            auto ui_phase = data_.frame0_enc.scope(Frame0EncodeProfile::ui);
             render_sprite_ui_sdl_gpu_frame(state.device, command, ui_target, swapchain_format,
                                            state.ui, *current_frame().ui_frame, nullptr, nullptr,
                                            state.ui_samples);
-            ui_phase.end();
             if (ui_target != swapchain) {
                 // The graph presented before the overlay was recorded.
                 // Present the same composite that the explicit UI
@@ -8331,7 +7753,6 @@ public:
                 encode_sdl_gpu_timestamp(command, *frame_timer);
             present_readable_surface();
             current_frame().encoded = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
-            data_.frame0_enc.finish(current_frame().encoded, state.frame0_enc_details);
             if (current_frame().capture_save && !capture_texture) {
                 throw std::runtime_error("Frame graph did not present a capture source.");
             }
@@ -8344,15 +7765,12 @@ public:
                            swapchain_opaque)) {
                 gpu_error("SDL_SubmitGPUCommandBuffer frame graph");
             }
-            data_.gpu_pass_profiler.end_frame();
-            data_.scene_draw_profile.report();
             frozen_capture_ = {capture_frame ? capture_texture : nullptr, width, height};
         } else {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
             if (capture_frame && capture_ui) {
                 // Render the UI into the readback texture, then present that
                 // exact result below.
-                const auto ui_phase = data_.frame0_enc.scope(Frame0EncodeProfile::ui);
                 render_sprite_ui_sdl_gpu_frame(
                     state.device, command, visible_color, swapchain_format, state.ui,
                     *current_frame().ui_frame, nullptr, nullptr, state.ui_samples);
@@ -8372,7 +7790,6 @@ public:
                 // A canvas-only attribution capture omits the UI from
                 // `visible_color` but still draws it over the presented
                 // swapchain.
-                const auto ui_phase = data_.frame0_enc.scope(Frame0EncodeProfile::ui);
                 render_sprite_ui_sdl_gpu_frame(state.device, command, swapchain, swapchain_format,
                                                state.ui, *current_frame().ui_frame, nullptr,
                                                nullptr, state.ui_samples);
@@ -8382,7 +7799,6 @@ public:
                 encode_sdl_gpu_timestamp(command, *frame_timer);
             present_readable_surface();
             current_frame().encoded = data_.cpu_profile ? monotonic_milliseconds() : 0.0;
-            data_.frame0_enc.finish(current_frame().encoded, state.frame0_enc_details);
             if (current_frame().capture_save) {
                 save_texture_png(state.device, command, visible_color, swapchain_format, width,
                                  height, screenshot_path);
@@ -8455,36 +7871,12 @@ public:
         const double end = monotonic_milliseconds();
         const long completed_frame = frame - 1;
         data_.frame_rate_profile.complete(completed_frame);
-        data_.gpu_pass_profiler.poll();
-        if (cpu_profile && completed_frame == 0) {
-            std::fprintf(stderr, "[cpu][frame0-lazy-pso] count=%u ms=%.3f\n",
-                         static_cast<unsigned>(state.frame0_lazy_pso_count),
-                         state.frame0_lazy_pso_ms);
-        }
-        const NoDiscardDrawCounters& nd = state.no_discard_draws;
-        // A steady-state encode stall, with what that frame's encode built and bound.
-        if (cpu_profile && completed_frame > 5 && encoded - uploaded > 8.0) {
-            const auto& c = state.pass_uniforms.counters;
-            std::fprintf(stderr,
-                         "[cpu][enc-stall] frame=%llu enc_ms=%.3f draws=%u pipes=%u lazy_pso=%u "
-                         "lazy_pso_ms=%.3f upload_ms=%.3f upush=%u stor=%u samp=%u topo=%d "
-                         "nd=%u/%u nd_skip=%u\n",
-                         static_cast<unsigned long long>(completed_frame), encoded - uploaded,
-                         static_cast<unsigned>(c.draws), static_cast<unsigned>(c.pipelines),
-                         static_cast<unsigned>(state.frame0_lazy_pso_count),
-                         state.frame0_lazy_pso_ms, uploaded - updated,
-                         static_cast<unsigned>(c.uniform_pushes),
-                         static_cast<unsigned>(c.storage_binds),
-                         static_cast<unsigned>(c.sampler_binds),
-                         current_frame().topology_updated ? 1 : 0,
-                         static_cast<unsigned>(nd.no_discard), static_cast<unsigned>(nd.discarding),
-                         static_cast<unsigned>(nd.unreadable_guards));
-        }
         if (cpu_profile && frame_profile_due(completed_frame, end - start)) {
             const std::size_t draw_commands = count_scene_draw_commands(
                 render_plan.draw_lists, task_draw_lists,
                 [](const upstream::RenderDrawLists& lists) -> const auto& { return lists; });
             const auto& c = state.pass_uniforms.counters;
+            const NoDiscardDrawCounters& nd = state.no_discard_draws;
             std::ostringstream enc_stats;
             enc_stats << std::fixed << std::setprecision(3) << "enc_ms=" << (encoded - uploaded)
                       << " sub_ms=" << (submitted - encoded) << " fin_ms=" << (end - submitted)

@@ -78,7 +78,6 @@ struct SdlSsrTaskEntry {
 SdlSsrProgram build_ssr_program(SDL_GPUDevice* device, const std::string& vertex_stem,
                                 const std::string& fragment_stem,
                                 std::span<const SDL_GPUTextureFormat> formats, const char* label) {
-    const ScopedSdlLazyPsoBuild lazy_pso_track;
     SdlSsrProgram program;
     const PinnedStageSlots vertex_slots = read_pinned_stage_slots(vertex_stem);
     program.fragment_slots = read_pinned_stage_slots(fragment_stem);

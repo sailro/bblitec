@@ -1192,34 +1192,11 @@ struct UiCpuProfile {
         std::uint32_t fallback_node = invalid_handle;
         double projection = 0, context = 0, decorations = 0, intrinsic = 0;
         double rectangles = 0, outlines = 0, clipping = 0;
-        double decor_hover = 0, decor_gen = 0, decor_wrap_ctrl = 0, decor_bg = 0;
-        double decor_layout = 0, decor_post_ctrl = 0;
-        std::uint32_t targeted_n = 0, full_update_n = 0, layout_only_n = 0, post_ctrl_update_n = 0;
-        std::uint32_t gen_changed_n = 0, wrap_changed_n = 0, bg_changed_n = 0;
         std::uint32_t svg_hits = 0, svg_misses = 0;
         double svg_raster_ms = 0;
         double compile_ms = 0, release_geometry_ms = 0, texture_ms = 0, release_texture_ms = 0;
-        /** Raster decodes a texture load waited for, where a header declares no size. */
-        double decode_ms = 0;
         double mask_ms = 0, snapshot_ms = 0, gradient_ms = 0, draw_ms = 0;
     } sample;
-    /**
-     * The parts of a display update's projection, context and layout time, which the update
-     * prints as `[cpu][rml-proj]`. `font_load` and `container_queries` are spent inside the
-     * others: a face loads in a style or layout update, and a container-query reprojection
-     * runs the tree and the context again. `sheet_prep`, `sheet_project` and `sheet_instance`
-     * are the parts of `sheet` that prepare the rules of changed style elements, project changed
-     * sheet text and have RmlUi parse it. `relink_appends` counts the `relinks` whose container
-     * appends to the document's, which RmlUi extends in place. `update_font_load` is the part
-     * of `font_load` spent inside `update`.
-     */
-    struct Phases {
-        double sheet = 0, relink = 0, tree = 0, font_load = 0;
-        double styles = 0, update = 0, layout_only = 0, container_queries = 0;
-        double sheet_prep = 0, sheet_project = 0, sheet_instance = 0, update_font_load = 0;
-        std::uint32_t root_font_passes = 0, relinks = 0, relink_appends = 0;
-    } phases;
-
     double now() const {
         if (!enabled)
             return 0;
@@ -1813,26 +1790,6 @@ struct UiRmlRuntime {
                                 const std::string& name, const std::string& stored) const;
 
     bool sync_root_font_math();
-    /** RmlUi's context updates of the display, timed for `[cpu][rml-proj]`. */
-    void update_context(bool update_hover = true, bool allow_continuous = true) {
-        auto& phases = render_interface.cpu.phases;
-        const UiCpuProfile::Timer timer(render_interface.cpu, phases.update);
-        const double loaded = system_fonts->load_ms();
-        context->Update(update_hover, allow_continuous);
-        phases.update_font_load += system_fonts->load_ms() - loaded;
-    }
-    void update_context_styles(bool update_hover = true, bool allow_continuous = true) {
-        const UiCpuProfile::Timer timer(render_interface.cpu, render_interface.cpu.phases.styles);
-        context->UpdateStyles(update_hover, allow_continuous);
-    }
-    void update_context_layout(bool check_container_queries = false) {
-        const UiCpuProfile::Timer timer(render_interface.cpu,
-                                        render_interface.cpu.phases.layout_only);
-        context->UpdateLayoutOnly(check_container_queries);
-    }
-    /** Prints and clears the phases of `phase`: over a millisecond of them, or `always`. */
-    void print_cpu_phases(const char* phase, bool always);
-
     /**
      * The RmlUi attribute a retained attribute projects to; none for one RmlUi does not see. A
      * video renders its poster as an img renders its src; its media source is not rendered.

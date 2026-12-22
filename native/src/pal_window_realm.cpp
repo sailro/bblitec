@@ -479,12 +479,7 @@ struct WindowServices final : CanvasProvider, std::enable_shared_from_this<Windo
     }
     std::shared_ptr<OffscreenDevice> wait_graphics() const {
         std::unique_lock lock(graphics_mutex);
-        if (!graphics_ready && !graphics_stopping) {
-            auto& boot = boot_profile();
-            const BootProfile::ScopeTimer blocked(boot.profiling_realm_boot(),
-                                                  boot.realm_blocked_graphics_us);
-            graphics_wake.wait(lock, [&] { return graphics_ready || graphics_stopping; });
-        }
+        graphics_wake.wait(lock, [&] { return graphics_ready || graphics_stopping; });
         if (graphics_error)
             std::rethrow_exception(graphics_error);
         if (!graphics_ready)
@@ -597,8 +592,6 @@ struct WindowServices final : CanvasProvider, std::enable_shared_from_this<Windo
      * `layout_awaits_render`. Guarded by `mutex`.
      */
     std::optional<std::uint64_t> render_release;
-    /** When the profiled realm began its current wait on `completed`, else 0; guarded by `mutex`. */
-    std::uint64_t wait_started_us = 0;
     /** The realm's fixed capture time at its latest publication or rendering update. */
     std::optional<double> time;
     /** When the display's time-driven work next changes the document after its latest update. */
@@ -827,12 +820,9 @@ bool end_page_fullscreen(WindowServices& services, SDL_Window* window, PageFulls
 void adopt_window_pointer_states();
 std::pair<double, double> window_gpu_canvas_size(UiElementHandle element);
 /** Publish the document's changes and adopt the layout the display computes for them. */
-void flush_window_document(BootProfile::DocumentSync caller);
+void flush_window_document();
 /** Publish the document's changes as an update of their own, after the snapshot before them. */
 void follow_window_document();
-/** `window_element_size` for `caller`, which the boot profile charges the wait to. */
-UiClientRect measure_window_element(UiElementHandle element, BootProfile::DocumentSync caller,
-                                    std::span<const UiElementHandle> batch = {});
 
 struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
     explicit WindowDocument(std::shared_ptr<WindowServices> host, EngineOptions options)
@@ -1489,7 +1479,7 @@ void update_window_surfaces(Engine& engine, std::vector<WindowSurface>& surfaces
         engine.offscreen_run->set_views(engine.offscreen_run->extent(), {});
         return;
     }
-    flush_window_document(BootProfile::DocumentSync::surfaces);
+    flush_window_document();
     if (engine.resize_surface)
         engine.resize_surface(engine);
     std::erase_if(surfaces, [](const auto& surface) {
@@ -1570,8 +1560,7 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
                 if (current_target == locked_doc->input_targets.end() ||
                     !current_target->second.canvas_box_pending)
                     return;
-                const auto box =
-                    measure_window_element(element, BootProfile::DocumentSync::canvas_box);
+                const auto box = window_element_size(element);
                 // The measurement publishes to the display and invokes `apply_host_layout`,
                 // which clears `canvas_box_pending` and resizes the engine surface. Sync here as
                 // well in case the layout snapshot was already equal to `doc.layout`.
@@ -1584,8 +1573,7 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
                 }
             };
     } else {
-        const auto box =
-            measure_window_element({entry->first}, BootProfile::DocumentSync::canvas_box);
+        const auto box = window_element_size({entry->first});
         engine->canvas_client_width = box.width;
         engine->canvas_client_height = box.height;
     }
@@ -1965,27 +1953,15 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
  * Publish the document's changes, stamped with the realm's fixed capture time. A targeted
  * update of the display measures `metric_batch` with `metric_target`.
  */
-void publish_window_document(DocumentPublication mode, BootProfile::DocumentSync caller,
-                             UiElementHandle metric_target = {},
+void publish_window_document(DocumentPublication mode, UiElementHandle metric_target = {},
                              std::span<const UiElementHandle> metric_batch = {}) {
     auto& doc = current_document();
     auto& host = *doc.host;
     const bool ordered = mode != DocumentPublication::post;
     const bool wait = ordered && mode != DocumentPublication::follow &&
                       mode != DocumentPublication::frame;
-    auto& boot = boot_profile();
-    bool first_wait = true;
     const auto await_display = [&](std::unique_lock<std::mutex>& lock, std::uint64_t revision) {
-        const bool profiled = boot.profiling_realm_boot();
-        const std::uint64_t started = profiled ? BootProfile::now_us() : 0;
-        host.wait_started_us = started;
         host.wake.wait(lock, [&] { return host.stopping || host.completed >= revision; });
-        host.wait_started_us = 0;
-        if (profiled) {
-            const std::uint64_t ended = BootProfile::now_us();
-            boot.record_document_sync(caller, ended > started ? ended - started : 0,
-                                      std::exchange(first_wait, false));
-        }
         if (host.stopping)
             throw WorkerTerminated{};
     };
@@ -2141,36 +2117,35 @@ void publish_window_document(DocumentPublication mode, BootProfile::DocumentSync
 void render_window_document() {
     auto& doc = current_document();
     auto& host = *doc.host;
-    const auto caller = BootProfile::DocumentSync::render;
     if (EventLoop::current().fixed_animation_time())
-        publish_window_document(DocumentPublication::render, caller);
+        publish_window_document(DocumentPublication::render);
     // A canvas can start publishing before the engine selects a fixed clock.
     // Waiting for the periodic document tick would lose its first capture frames.
     else if (host.capture_frame_count && (host.layout_awaits_render || !doc.canvases.empty()))
-        publish_window_document(DocumentPublication::await_display, caller);
+        publish_window_document(DocumentPublication::await_display);
     else {
         // The realm goes on: the display ends the hold with its update of this frame's document.
         if (host.layout_awaits_render)
-            publish_window_document(DocumentPublication::frame, caller);
+            publish_window_document(DocumentPublication::frame);
         return;
     }
     host.layout_awaits_render = false;
     host.wake.notify_all();
 }
 
-void flush_window_document(BootProfile::DocumentSync caller) {
+void flush_window_document() {
     sync_ui_packaged_responses();
-    publish_window_document(DocumentPublication::await_display, caller);
+    publish_window_document(DocumentPublication::await_display);
 }
 
 void follow_window_document() {
     // A screenshot run waits for the display's layout of the changes too.
     if (current_document().host->capture_frame_count) {
-        flush_window_document(BootProfile::DocumentSync::flush);
+        flush_window_document();
         return;
     }
     sync_ui_packaged_responses();
-    publish_window_document(DocumentPublication::follow, BootProfile::DocumentSync::flush);
+    publish_window_document(DocumentPublication::follow);
 }
 } // namespace
 
@@ -2185,11 +2160,11 @@ void update_window_document(bool wait) {
         wait = !host.layout || !host.layout->preseeded;
     }
     if (wait) {
-        flush_window_document(BootProfile::DocumentSync::flush);
+        flush_window_document();
         return;
     }
     sync_ui_packaged_responses();
-    publish_window_document(DocumentPublication::post, BootProfile::DocumentSync::flush);
+    publish_window_document(DocumentPublication::post);
 }
 namespace {
 /** The display's latest layout; `screen` asks for one that carries the screen's metrics. */
@@ -2207,8 +2182,7 @@ std::shared_ptr<const LayoutSnapshot> window_host_layout(bool screen = false) {
             return doc.host->layout;
     }
     // The first read still needs the host's initial layout and display scale.
-    flush_window_document(screen ? BootProfile::DocumentSync::screen
-                                 : BootProfile::DocumentSync::viewport);
+    flush_window_document();
     return doc.layout;
 }
 } // namespace
@@ -2275,37 +2249,35 @@ std::optional<DomEventTarget> window_element_at(double x, double y) {
             throw WorkerTerminated{};
         doc.host->hit_point = std::pair{x, y};
     }
-    publish_window_document(DocumentPublication::query, BootProfile::DocumentSync::hit_test);
+    publish_window_document(DocumentPublication::query);
     const std::lock_guard lock(doc.host->mutex);
     doc.host->hit_point.reset();
     return std::exchange(doc.host->hit_target, std::nullopt);
 }
 namespace {
 const LayoutSnapshot& window_measure_element_layout(UiElementHandle element,
-                                                    BootProfile::DocumentSync caller,
                                                     std::span<const UiElementHandle> batch = {}) {
     sync_ui_packaged_responses();
     auto& doc = current_document();
     if (element.value < doc.engine.ui_elements.size())
         doc.engine.ui_elements[element.value].client_rect_requested = true;
-    publish_window_document(DocumentPublication::await_display, caller, element, batch);
+    publish_window_document(DocumentPublication::await_display, element, batch);
     const auto& layout = doc.layout;
     if (!layout || element.value >= layout->elements.size())
         throw std::out_of_range("Window element has no layout box.");
     return *layout;
 }
-UiClientRect measure_window_element(UiElementHandle element, BootProfile::DocumentSync caller,
-                                    std::span<const UiElementHandle> batch) {
-    const auto& layout = window_measure_element_layout(element, caller, batch);
+UiClientRect measure_window_element(UiElementHandle element,
+                                    std::span<const UiElementHandle> batch = {}) {
+    const auto& layout = window_measure_element_layout(element, batch);
     return handle_at(layout.elements, element).rectangle.scaled(1.0 / layout.pixel_ratio);
 }
 } // namespace
 UiClientRect window_element_size(UiElementHandle element) {
-    return measure_window_element(element, BootProfile::DocumentSync::measure);
+    return measure_window_element(element);
 }
 UiContentBox window_element_content_box(UiElementHandle element) {
-    const auto& layout =
-        window_measure_element_layout(element, BootProfile::DocumentSync::measure);
+    const auto& layout = window_measure_element_layout(element);
     return handle_at(layout.elements, element).content_box.scaled(1.0 / layout.pixel_ratio);
 }
 std::shared_ptr<CanvasElement> window_canvas(UiElementHandle element) {
@@ -2395,8 +2367,7 @@ void ResizeObserver::deliver() {
                 ++run;
         }
         const auto batch = std::span<const UiElementHandle>(upcoming).subspan(position + 1, run);
-        const auto next =
-            measure_window_element({index}, BootProfile::DocumentSync::observer, batch);
+        const auto next = measure_window_element({index}, batch);
         changed |= prior.width != next.width || prior.height != next.height;
         prior = next;
         ++position;
@@ -2518,8 +2489,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         const GpuBackend& backend = selected_gpu_backend();
         std::shared_ptr<WindowPresenter> presenter;
         const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
-        if (cpu_profile)
-            boot_profile().record_window_start();
         // A frame budget or capture bounds the run: a clock that stops ticking fails it.
         WindowFrameClock compositor_clock(cpu_profile, capture_frame_count != 0 ||
                                                            frame_options.frame_budget() > 0);
@@ -2627,8 +2596,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 try {
                     const js::RealmScope state;
                     EventLoop loop(services->inbox);
-                    loop.enable_boot_profiling();
-                    boot_profile().mark_realm_thread();
 #if !BBLITE_HAS_ENGINE
                     // No engine startup will select this realm's capture clock.
                     if (frame_options.frame_delta_ms > 0)
@@ -2817,8 +2784,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 if (pending_presenter && !wait && !pending_presenter->ready())
                     return false;
                 try {
-                    auto& boot = boot_profile();
-                    const BootProfile::ScopeTimer presenter_timer(boot.enabled, boot.presenter_us);
                     if (const SDL_PropertiesID window_props = SDL_GetWindowProperties(window.get()))
                         static_cast<void>(SDL_SetBooleanProperty(
                             window_props, "bblite.gpu.display_paced",
@@ -2850,8 +2815,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             // Initialize RmlUi immediately on the main thread (pure CPU) so the host can
             // service initial layout queries while background GPU device creation runs.
             try {
-                auto& boot = boot_profile();
-                const BootProfile::ScopeTimer ui_rml_timer(boot.enabled, boot.ui_rml_us);
                 ui.reset(
                     create_ui_rml_runtime(display, window.get(), options.width, options.height));
                 set_ui_rml_lazy_client_rects(*ui, true);
@@ -2964,9 +2927,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             decltype(window_safe_area(window.get(), display)) cached_safe_area{};
             InputCapabilities cached_input_caps{};
             const auto update_layout = [&](std::optional<TakenDocument> pre_taken = std::nullopt) {
-                auto& boot = boot_profile();
-                const std::uint64_t update_started_us =
-                    boot.profiling_boot() ? BootProfile::now_us() : 0;
                 TakenDocument taken;
                 if (pre_taken) {
                     width = pre_taken->width;
@@ -3215,12 +3175,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     }
                     if (!metric_read_only)
                         services->next_update = next_update;
-                    if (update_started_us && services->wait_started_us) {
-                        const std::uint64_t ended_us = BootProfile::now_us();
-                        boot.record_document_update(services->wait_started_us, update_started_us,
-                                                    ended_us);
-                        services->wait_started_us = ended_us;
-                    }
                 }
                 services->wake.notify_all();
                 dispatch_ui_rml_scrolls(*ui);

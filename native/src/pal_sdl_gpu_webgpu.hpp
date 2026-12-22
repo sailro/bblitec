@@ -1293,7 +1293,6 @@ struct SdlWebGpuDevice : GpuDevice {
                 ->code,
             *descriptor.fragment->entry_point, "frag");
         auto* device = owner->live_device();
-        const ScopedSdlLazyPsoBuild lazy_pso_track;
         PinnedStage vertex = load_sdl_webgpu_stage(vertex_stem, [&] {
             return load_pinned_stage(device, vertex_stem, SDL_GPU_SHADERSTAGE_VERTEX);
         });

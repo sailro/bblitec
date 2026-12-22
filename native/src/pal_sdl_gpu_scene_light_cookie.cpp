@@ -39,7 +39,6 @@ struct SdlCachedCookieSource {
 };
 
 SdlLightCookieBlitProgram build_sdl_light_cookie_blit(SDL_GPUDevice* device) {
-    const ScopedSdlLazyPsoBuild lazy_pso_track;
     SdlLightCookieBlitProgram prog{};
     const PinnedStageSlots vertex_slots = read_pinned_stage_slots("light-cookie-blit.vert");
     prog.fragment_slots = read_pinned_stage_slots("light-cookie-blit.frag");

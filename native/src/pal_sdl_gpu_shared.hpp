@@ -1089,35 +1089,6 @@ inline void upload_2d_texture_into(SDL_GPUDevice* device, SDL_GPUTexture* textur
 }
 
 /**
- * What the storage-buffer creates and writes of one profiled interval cost, as
- * `[cpu][frame0-thin-sync]` reports them under `BBLITE_CPU_PROFILE=1`.
- */
-struct SdlStorageWriteProfile {
-    /** Intervals billed. */
-    std::uint32_t calls = 0;
-    /** `SDL_CreateGPUBuffer` calls and their time. */
-    std::uint32_t create_count = 0;
-    double create_ms = 0.0;
-    /** Staging of the created buffers' first contents. */
-    double fill_ms = 0.0;
-    /** `queue.writeBuffer` calls, their source bytes and their staging time. */
-    std::uint32_t write_count = 0;
-    std::uint64_t write_bytes = 0;
-    double write_ms = 0.0;
-    /** Bytes added to the frame's upload, and the writes that added none (folded). */
-    std::uint64_t staged_bytes = 0;
-    std::uint32_t folded_count = 0;
-    /** Bytes of zero fill actually written. */
-    std::uint64_t zeroed_bytes = 0;
-};
-
-/** The profile this thread's storage-buffer transport bills; null outside a profiled interval. */
-inline SdlStorageWriteProfile*& active_sdl_storage_write_profile() noexcept {
-    static thread_local SdlStorageWriteProfile* profile = nullptr;
-    return profile;
-}
-
-/**
  * Collect small buffer creates and rewrites into one SDL_GPU copy pass.
  *
  * Dynamic scenes can add or animate hundreds of independent meshes in one
@@ -1245,9 +1216,6 @@ public:
     // The queue's `submit(commandBuffers)` stays visible beside the batch's own.
     using SdlGpuWriteDevice::submit;
     std::size_t pending_bytes() const noexcept { return bytes_size_; }
-    /** Writes folded into an upload already staged, and zero-fill bytes written, since creation. */
-    std::uint64_t folded_writes() const noexcept { return folded_writes_; }
-    std::uint64_t zeroed_bytes() const noexcept { return zeroed_bytes_; }
     void submit() {
         if (uploads_.empty() && texture_uploads_.empty())
             return;
@@ -1435,7 +1403,6 @@ private:
                 destination_offset >= latest.destination_offset) {
                 const std::size_t skipped = destination_offset - latest.destination_offset;
                 if (skipped <= latest.size && size <= latest.size - skipped) {
-                    ++folded_writes_;
                     settle_zero_fill(skipped, skipped + size);
                     return latest.bytes + skipped;
                 }
@@ -1475,10 +1442,8 @@ private:
         const OwedZeroFill owed = std::exchange(owed_zero_, {});
         std::uint8_t* const bytes = uploads_.back().bytes;
         const auto zero = [&](std::size_t begin, std::size_t end) {
-            if (end > begin) {
+            if (end > begin)
                 std::memset(bytes + begin, 0, end - begin);
-                zeroed_bytes_ += end - begin;
-            }
         };
         zero(owed.begin, std::clamp(written_begin, owed.begin, owed.end));
         zero(std::clamp(written_end, owed.begin, owed.end), owed.end);
@@ -1593,8 +1558,6 @@ private:
     std::size_t bytes_size_ = 0;
     std::size_t bytes_capacity_ = 0;
     OwedZeroFill owed_zero_;
-    std::uint64_t folded_writes_ = 0;
-    std::uint64_t zeroed_bytes_ = 0;
     // Capacity at or below the floor is kept however little of it a record uses.
     static constexpr std::size_t trim_floor = std::size_t{1} << 20u;
     static constexpr std::uint32_t trim_after_records = 64;

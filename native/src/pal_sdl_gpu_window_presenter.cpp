@@ -5,7 +5,6 @@
 #include "pal_sdl_gpu_offscreen.hpp"
 #include "pal_gpu_frame.hpp"
 #include "pal_sdl_gpu_sprite_ui.hpp"
-#include "pal_sdl_gpu_timestamp.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -17,181 +16,12 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 namespace bbl::pal {
 namespace {
-/**
- * Opt-in per-pass GPU timestamp dump for the Window presenter (`BBLITE_GPU_PASS_PROFILE=1`):
- * `[gpu][window-passes]` for every `periodic_presents`th present, and
- * `[gpu][window-passes-dirty]` for a present that draws more than `heavy_draws` UI draws, at
- * most once every `heavy_spacing` presents.
- */
-struct WindowGpuPassProfiler {
-    static constexpr std::size_t periodic_presents = 300;
-    static constexpr std::size_t heavy_draws = 32;
-    static constexpr std::size_t heavy_spacing = 30;
-
-    struct Span {
-        const char* name = "";
-        std::uint32_t begin = 0;
-        std::uint32_t end = 0;
-    };
-
-    static bool enabled() noexcept {
-        static const bool active = environment_variable("BBLITE_GPU_PASS_PROFILE") == "1";
-        return active;
-    }
-
-    /** One sampled present: its index and, for a heavy one, the UI draws it encoded. */
-    struct Sample {
-        std::size_t present_index = 0;
-        bool heavy = false;
-        std::size_t draws = 0;
-    };
-
-    bool active_frame = false;
-    Sample active_sample;
-    std::size_t next_heavy_present = 0;
-    std::uint32_t next_query = 0;
-    std::vector<Span> active_spans;
-    std::shared_ptr<SdlGpuTimestampQuerySet> queries;
-    std::unique_ptr<SdlGpuTimestampReadback> pending;
-    Sample pending_sample;
-    std::vector<Span> pending_spans;
-
-    /** `recorded_draws`: the draws of the UI frame about to be encoded when it changed, else 0. */
-    void begin_present(SDL_GPUDevice* device, std::size_t present_index,
-                       std::size_t recorded_draws) {
-        if (!enabled())
-            return;
-        poll();
-        active_frame = false;
-        const bool periodic = present_index != 0 && (present_index % periodic_presents) == 0;
-        const bool heavy = recorded_draws > heavy_draws && present_index >= next_heavy_present;
-        if (pending || !(periodic || heavy))
-            return;
-        if (!queries) {
-            if (SDL_BBLiteGetGPUTimestampFrequency(device) == 0)
-                return;
-            queries = std::make_shared<SdlGpuTimestampQuerySet>(device, 256u);
-        }
-        active_frame = true;
-        active_sample = {present_index, !periodic, 0};
-        next_query = 0;
-        active_spans.clear();
-    }
-
-    bool begin_span(SDL_GPUCommandBuffer* command, const char* name,
-                    std::uint32_t* out_end_index) {
-        if (!active_frame || !queries || next_query + 2u > queries->count)
-            return false;
-        const std::uint32_t begin_index = next_query;
-        const std::uint32_t end_index = next_query + 1u;
-        next_query += 2u;
-        active_spans.push_back({name, begin_index, end_index});
-        if (!SDL_BBLiteWriteGPUTimestamp(command, queries->pool, begin_index))
-            gpu_error("SDL window pass profile timestamp begin");
-        *out_end_index = end_index;
-        return true;
-    }
-
-    void end_span(SDL_GPUCommandBuffer* command, std::uint32_t end_index) {
-        if (!queries)
-            return;
-        if (!SDL_BBLiteWriteGPUTimestamp(command, queries->pool, end_index))
-            gpu_error("SDL window pass profile timestamp end");
-    }
-
-    /** The UI draws the sampled present encoded; a heavy one starts the spacing. */
-    void record_draws(std::size_t encoded_draws) noexcept {
-        if (!active_frame || !active_sample.heavy)
-            return;
-        active_sample.draws = encoded_draws;
-        if (encoded_draws > heavy_draws)
-            next_heavy_present = active_sample.present_index + heavy_spacing;
-    }
-
-    SpriteUiSdlGpuProfileHooks hooks() noexcept {
-        if (!active_frame)
-            return {};
-        return SpriteUiSdlGpuProfileHooks{
-            this,
-            [](void* ctx, SDL_GPUCommandBuffer* cmd, const char* name, std::uint32_t* out_end) {
-                return static_cast<WindowGpuPassProfiler*>(ctx)->begin_span(cmd, name, out_end);
-            },
-            [](void* ctx, SDL_GPUCommandBuffer* cmd, std::uint32_t end_idx) {
-                static_cast<WindowGpuPassProfiler*>(ctx)->end_span(cmd, end_idx);
-            },
-        };
-    }
-
-    void resolve_in_command(SDL_GPUCommandBuffer* command,
-                            std::shared_ptr<OwnedSdlFence> shared_fence) {
-        if (!active_frame)
-            return;
-        active_frame = false;
-        if (!queries || next_query == 0)
-            return;
-        pending = std::make_unique<SdlGpuTimestampReadback>(queries, next_query, command,
-                                                            std::move(shared_fence));
-        pending_sample = active_sample;
-        pending_spans = std::move(active_spans);
-    }
-
-    void discard_pending() noexcept {
-        pending.reset();
-        pending_spans.clear();
-    }
-
-    void poll() {
-        if (!pending)
-            return;
-        const auto raw = pending->poll();
-        if (!raw)
-            return;
-        // A present sampled as heavy whose encode replayed few draws is not one: no line.
-        if (pending_sample.heavy && pending_sample.draws <= heavy_draws) {
-            discard_pending();
-            return;
-        }
-        std::vector<std::pair<std::string_view, double>> totals;
-        double total_ms = 0.0;
-        for (const Span& span : pending_spans) {
-            if (span.end >= raw->size() || (*raw)[span.end] < (*raw)[span.begin])
-                continue;
-            const double ms = static_cast<double>((*raw)[span.end] - (*raw)[span.begin]) / 1e6;
-            total_ms += ms;
-            const auto it = std::find_if(totals.begin(), totals.end(), [&](const auto& entry) {
-                return entry.first == span.name;
-            });
-            if (it != totals.end())
-                it->second += ms;
-            else
-                totals.emplace_back(span.name, ms);
-        }
-        std::stable_sort(totals.begin(), totals.end(),
-                         [](const auto& a, const auto& b) { return a.second > b.second; });
-        if (pending_sample.heavy) {
-            std::fprintf(stderr,
-                         "[gpu][window-passes-dirty] present=%llu draws=%u total_ms=%.3f |",
-                         static_cast<unsigned long long>(pending_sample.present_index),
-                         static_cast<unsigned>(pending_sample.draws), total_ms);
-        } else {
-            std::fprintf(stderr, "[gpu][window-passes] present=%zu total_ms=%.3f |",
-                         pending_sample.present_index, total_ms);
-        }
-        for (const auto& [name, ms] : totals)
-            std::fprintf(stderr, " %.*s=%.3f", static_cast<int>(name.size()), name.data(), ms);
-        std::fputc('\n', stderr);
-        pending.reset();
-        pending_spans.clear();
-    }
-};
-
 /**
  * Waits, on a thread of its own, for the fence that keeps the presenter from presenting, then
  * runs the wake callback: the presenter's host sleeps until that submission completes instead
@@ -460,43 +290,16 @@ public:
             const SdlOffscreenImage* image = find_external_image(find_external_frame(id));
             return image ? image->texture : nullptr;
         };
-        if (capture.empty())
-            gpu_pass_profiler_.begin_present(device_.get(), presented_,
-                                             ui_changed ? ui.draws.size() : 0u);
-        else
-            gpu_pass_profiler_.poll();
-        const SpriteUiSdlGpuProfileHooks profile_hooks = gpu_pass_profiler_.hooks();
-        const SpriteUiSdlGpuProfileHooks* active_profile_hooks =
-            gpu_pass_profiler_.active_frame ? &profile_hooks : nullptr;
         SpriteUiSdlCpuSample ui_sample;
-        render_sprite_ui_sdl_gpu_frame(device_.get(), command, destination, format, ui_, ui,
-                                       external_texture,
-                                       cpu_profile_ || gpu_pass_profiler_.active_frame ? &ui_sample
-                                                                                       : nullptr,
-                                       ui_samples_, destination_clear, ui_changed, true,
-                                       overlay_plan ? &*overlay_plan : nullptr,
-                                       sdl_offscreen_image_format, width, height,
-                                       active_profile_hooks);
-        gpu_pass_profiler_.record_draws(ui_sample.draws);
+        render_sprite_ui_sdl_gpu_frame(
+            device_.get(), command, destination, format, ui_, ui, external_texture,
+            cpu_profile_ ? &ui_sample : nullptr, ui_samples_, destination_clear, ui_changed, true,
+            overlay_plan ? &*overlay_plan : nullptr, sdl_offscreen_image_format, width, height);
         const double ui_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
-        if (destination != swapchain) {
-            const detail::ScopedUiGpuSpan blit_span(active_profile_hooks, command, "present_blit");
-            UiSdlReadableSurface::present(command, destination, swapchain, width, height);
-        }
+        UiSdlReadableSurface::present(command, destination, swapchain, width, height);
         const double blit_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
         if (!capture.empty()) {
             save_texture_png(device_.get(), command, destination, format, width, height, capture);
-        } else if (gpu_pass_profiler_.active_frame) {
-            auto shared_fence = std::make_shared<OwnedSdlFence>(
-                nullptr, OwnedSdlFence::deleter_type{device_.get()});
-            gpu_pass_profiler_.resolve_in_command(command, shared_fence);
-            SDL_GPUFence* submitted = command.submit_with_fence();
-            if (!submitted) {
-                gpu_pass_profiler_.discard_pending();
-                gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence Window");
-            }
-            shared_fence->reset(submitted);
-            in_flight_.push_back({std::move(shared_fence), {frames.begin(), frames.end()}});
         } else {
             in_flight_.push_back(
                 {submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window"),
@@ -576,7 +379,7 @@ private:
     }
 
     struct InFlight {
-        /** Shared with the fence waiter and with a GPU pass profile's readback. */
+        /** Shared with the fence waiter. */
         std::shared_ptr<OwnedSdlFence> fence;
         std::vector<WindowCanvasFrame> leases;
     };
@@ -590,7 +393,6 @@ private:
     std::deque<InFlight> in_flight_;
     /** Created with the first wake callback, where `SdlFenceWaiter::supported`. */
     std::unique_ptr<SdlFenceWaiter> fence_waiter_;
-    WindowGpuPassProfiler gpu_pass_profiler_;
     SDL_GPUPresentMode present_mode_ = SDL_GPU_PRESENTMODE_VSYNC;
     const bool cpu_profile_ = environment_variable("BBLITE_CPU_PROFILE") == "1";
     std::size_t presented_ = 0;

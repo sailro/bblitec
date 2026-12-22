@@ -1313,8 +1313,6 @@ bool UiRmlRuntime::sync_root_font_math() {
         if (!std::isfinite(font_size) || font_size <= 0)
             throw std::runtime_error("The UI root font size must be finite and positive.");
         root_font_size = font_size;
-        if (render_interface.cpu.enabled)
-            ++render_interface.cpu.phases.root_font_passes;
         sync_style_sheet(true);
         // The length math of the private styles reads the root's size as the sheet's does.
         private_style_rules_dirty = true;
@@ -1328,7 +1326,7 @@ bool UiRmlRuntime::sync_root_font_math() {
                 set_projected_property(static_cast<std::uint32_t>(index), *element, name,
                                        record.style_properties.at(name));
         }
-        update_context(metric_target.value == invalid_handle);
+        context->Update(metric_target.value == invalid_handle);
         changed = true;
     }
     throw std::runtime_error("Root font size and CSS length math did not converge.");
@@ -1461,30 +1459,8 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (!viewport_changed && !parameterized_keyframes_dirty && style_rev_matches &&
         document->GetStyleSheetContainer())
         return;
-    // The sheet's own time is this call without the document's relink.
-    auto& cpu = render_interface.cpu;
-    const UiCpuProfile::Timer sheet_timer(cpu, cpu.phases.sheet);
-    // `appends`: the container repeats the sheets of the document's and appends to them, which
-    // RmlUi extends in place rather than compiling the whole sheet again.
-    const auto relink = [&](Rml::SharedPtr<Rml::StyleSheetContainer> container, bool appends) {
-        const double started = cpu.now();
-        document->SetStyleSheetContainer(std::move(container));
-        if (cpu.enabled) {
-            const double elapsed = cpu.now() - started;
-            cpu.phases.relink += elapsed;
-            cpu.phases.sheet -= elapsed;
-            ++cpu.phases.relinks;
-            if (appends)
-                ++cpu.phases.relink_appends;
-        }
-    };
-    const auto project_sheet = [&](std::string raw) {
-        const UiCpuProfile::Timer timer(cpu, cpu.phases.sheet_project);
-        return project_css(std::move(raw));
-    };
     // RmlUi's parse of a sheet's projected text.
     const auto instance_sheet = [&](const std::string& projected, bool keyframes) {
-        const UiCpuProfile::Timer timer(cpu, cpu.phases.sheet_instance);
         auto sheet = Rml::Factory::InstanceStyleSheetString(projected);
         if (!sheet)
             throw std::runtime_error(
@@ -1508,7 +1484,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     // Variants following the cached ones: a sheet of their own, for the tail of the document's.
     const auto add_kf_variants = [&](std::string raw) {
         cached_param_kf_raw += raw;
-        const std::string projected = project_sheet(std::move(raw));
+        const std::string projected = project_css(std::move(raw));
         cached_param_kf_css += projected;
         cached_param_kf_added.push_back(instance_sheet(projected, true));
         return cached_param_kf_added.back();
@@ -1625,7 +1601,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         // The document alone holds a container of the sheets before this one, and the new
         // container repeats them: RmlUi extends it in place.
         cached_document_sheets.push_back(add_kf_variants(std::move(delta_css)));
-        relink(combine_sheets(cached_document_sheets), true);
+        document->SetStyleSheetContainer(combine_sheets(cached_document_sheets));
         return;
     }
 
@@ -1655,7 +1631,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (overlay)
         user_agent_raw += ui_overlay_pointer_css;
     if (!cached_ua_sheet || cached_ua_raw != user_agent_raw) {
-        std::string projected = project_sheet(user_agent_raw);
+        std::string projected = project_css(user_agent_raw);
         if (!cached_ua_sheet || projected != cached_ua_projected) {
             cached_ua_projected = std::move(projected);
             cached_ua_sheet = instance_sheet(cached_ua_projected, false);
@@ -1904,7 +1880,6 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             cached_it->second.overlay == overlay) {
             prep = std::move(cached_it->second);
         } else {
-            const UiCpuProfile::Timer prep_timer(cpu, cpu.phases.sheet_prep);
             prep = build_style_element_prep(record);
         }
         for (const std::string& attr : prep.selector_attrs)
@@ -2644,7 +2619,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             if (auto old_it = cached_style_chunks.find(raw); old_it != cached_style_chunks.end())
                 entry = std::move(old_it->second);
             if (!entry.sheet || entry.stale) {
-                std::string projected = project_sheet(raw);
+                std::string projected = project_css(raw);
                 if (!entry.sheet || projected != entry.projected) {
                     entry.projected = std::move(projected);
                     entry.sheet = instance_sheet(entry.projected, false);
@@ -2693,7 +2668,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     param_kf_stale = false;
     Sheets next_sheets;
     if (!retains) {
-        std::string projected = project_sheet(param_kf_raw);
+        std::string projected = project_css(param_kf_raw);
         // Changed metrics may leave the projection as it was.
         if (projected != cached_param_kf_css) {
             cached_param_kf_css = std::move(projected);
@@ -2738,19 +2713,14 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         projected_style_revision = engine.ui_style_revision;
         return;
     }
-    // The document alone holds a container of the last sheets. A container that repeats them,
-    // the user-agent sheet and a chunk at least, and appends sheets to them is the one RmlUi
-    // extends in place.
-    const bool appends = document->GetStyleSheetContainer() &&
-                         cached_document_sheets.size() >= 2 &&
-                         cached_document_sheets.size() <= next_sheets.size() &&
-                         std::equal(cached_document_sheets.begin(), cached_document_sheets.end(),
-                                    next_sheets.begin());
     sheet_has_text_gradient = next_has_text_gradient;
     sheet_has_interaction_text_gradient = next_has_interaction_text_gradient;
     invalidate_gradient_text();
     cached_document_sheets = std::move(next_sheets);
-    relink(combine_sheets(cached_document_sheets), appends);
+    // The document alone holds a container of the last sheets: RmlUi extends in place a
+    // container that repeats them, the user-agent sheet and a chunk at least, and appends
+    // sheets to them.
+    document->SetStyleSheetContainer(combine_sheets(cached_document_sheets));
     if (!svg_elements.empty())
         svg_style_sheet_dirty = true;
     projected_style_revision = engine.ui_style_revision;

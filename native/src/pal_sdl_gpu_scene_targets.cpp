@@ -138,7 +138,6 @@ void create_transmission_color(GpuState& state) {
 
 #if BBLITE_HAS_PBR_RENDERER
 OwnedSdlPipeline build_metal_depth_copy_pipeline(SDL_GPUDevice* device) {
-    const ScopedSdlLazyPsoBuild lazy_pso_track;
     constexpr const char* source = R"msl(
 #include <metal_stdlib>
 using namespace metal;
@@ -750,7 +749,6 @@ void encode_grab_pass(SDL_GPUCommandBuffer* command, SDL_GPUGraphicsPipeline* pi
 #if BBLITE_DEPTH_RESOLVE_TASK
 OwnedSdlPipeline build_depth_resolve_pipeline(SDL_GPUDevice* device,
                                               SDL_GPUTextureFormat depth_format) {
-    const ScopedSdlLazyPsoBuild lazy_pso_track;
     const PinnedStage vertex =
         load_pinned_stage(device, "depth-resolve.vert", SDL_GPU_SHADERSTAGE_VERTEX);
     const PinnedStage fragment =
@@ -806,7 +804,6 @@ namespace {
 /** A pinned utility module's single-sample pipeline, from its deployed stage pair. */
 SDL_GPUGraphicsPipeline* task_grab_pipeline(GpuState& state, const std::string& stem,
                                             SDL_GPUTextureFormat format, const char* label) {
-    const ScopedSdlLazyPsoBuild lazy_pso_track;
     return create_fullscreen_pipeline(
         state.device, load_pinned_stage(state.device, stem + ".vert", SDL_GPU_SHADERSTAGE_VERTEX),
         load_pinned_stage(state.device, stem + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT), format,

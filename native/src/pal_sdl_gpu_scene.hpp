@@ -999,9 +999,7 @@ struct ShaderTaskPipeline {
     SDL_GPUGraphicsPipeline* get(SDL_GPUDevice* device, const ShaderTaskTarget& target, bool cutout,
                                  bool clockwise, SDL_GPUGraphicsPipeline* ordinary,
                                  SDL_GPUGraphicsPipeline* alpha_to_coverage,
-                                 std::mutex* cache_mutex = nullptr, bool no_discard = false,
-                                 std::uint32_t* lazy_count = nullptr,
-                                 double* lazy_ms = nullptr) {
+                                 std::mutex* cache_mutex = nullptr, bool no_discard = false) {
         if (!vertex)
             return nullptr;
         const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -1050,16 +1048,10 @@ struct ShaderTaskPipeline {
         info.multisample_state.sample_count = target.samples;
         info.multisample_state.enable_alpha_to_coverage = has_color && coverage;
         info.rasterizer_state.front_face = gpu_front_face(clockwise);
-        const double lazy_start = lazy_count ? monotonic_milliseconds() : 0.0;
         OwnedSdlPipeline pipeline{create_sdl_gpu_graphics_pipeline(device, vertex, &info),
                                   {device}};
         if (!pipeline)
             gpu_error("SDL_CreateGPUGraphicsPipeline shader render task");
-        if (lazy_count) {
-            ++(*lazy_count);
-            if (lazy_ms)
-                *lazy_ms += monotonic_milliseconds() - lazy_start;
-        }
         std::unique_lock<std::mutex> lock;
         if (cache_mutex)
             lock = std::unique_lock<std::mutex>(*cache_mutex);
@@ -1237,135 +1229,6 @@ struct PinnedStageShadowRows {
 };
 #endif
 
-/**
- * A stopwatch over exclusive slots: each instant between `begin` and `finish` is billed to
- * the innermost open scope's slot, or to the first slot outside every scope, so the slots
- * sum to the interval. A scope of a stopwatch that is not running is one untaken branch.
- */
-template <typename Slot, std::size_t SlotCount> class SdlExclusiveStopwatch {
-public:
-    class Scope {
-    public:
-        Scope(SdlExclusiveStopwatch* owner, Slot slot) noexcept : owner_(owner) {
-            if (owner_)
-                previous_ = owner_->enter(slot);
-        }
-        ~Scope() { end(); }
-        Scope(const Scope&) = delete;
-        Scope& operator=(const Scope&) = delete;
-        /** Closes the slot ahead of the scope's end. */
-        void end() noexcept {
-            if (owner_)
-                owner_->enter(previous_);
-            owner_ = nullptr;
-        }
-
-    private:
-        SdlExclusiveStopwatch* owner_;
-        Slot previous_{};
-    };
-
-    /** Bills the time until the scope closes to `slot`. */
-    [[nodiscard]] Scope scope(Slot slot) noexcept {
-        return Scope{running_ ? this : nullptr, slot};
-    }
-
-    void begin(double now) noexcept {
-        ms_ = {};
-        current_ = Slot{};
-        mark_ = now;
-        running_ = true;
-    }
-
-    /** Closes the interval at `now`; false when it was not running. */
-    bool finish(double now) noexcept {
-        if (!running_)
-            return false;
-        running_ = false;
-        ms_[static_cast<std::size_t>(current_)] += now - mark_;
-        return true;
-    }
-
-    [[nodiscard]] double ms(Slot slot) const noexcept {
-        return ms_[static_cast<std::size_t>(slot)];
-    }
-
-    [[nodiscard]] bool running() const noexcept { return running_; }
-
-private:
-    Slot enter(Slot next) noexcept {
-        const double now = monotonic_milliseconds();
-        ms_[static_cast<std::size_t>(current_)] += now - mark_;
-        mark_ = now;
-        return std::exchange(current_, next);
-    }
-
-    bool running_ = false;
-    Slot current_{};
-    double mark_ = 0.0;
-    std::array<double, SlotCount> ms_{};
-};
-
-/**
- * The parts of `frame == 0`'s encode that `[cpu][frame0-enc]` reports beside its phases:
- * material binding synchronization, thin-instance culling and shader-material draw binding.
- */
-enum class Frame0EncodeDetail : std::uint8_t { none, thin_sync, thin_cull, mat_bind, count };
-
-/**
- * The stopwatch over those parts. While `thin_sync` is the open part, the thread's
- * storage-buffer creates and writes are billed to `thin_sync_writes()`, which
- * `[cpu][frame0-thin-sync]` reports.
- */
-class Frame0EncodeDetails {
-    using Stopwatch = SdlExclusiveStopwatch<Frame0EncodeDetail,
-                                            static_cast<std::size_t>(Frame0EncodeDetail::count)>;
-
-public:
-    class Scope {
-    public:
-        Scope(Frame0EncodeDetails& owner, Frame0EncodeDetail detail) noexcept
-            : time_(owner.time_.scope(detail)), billed_(owner.time_.running()) {
-            if (!billed_)
-                return;
-            const bool thin_sync = detail == Frame0EncodeDetail::thin_sync;
-            if (thin_sync)
-                ++owner.thin_sync_writes_.calls;
-            previous_ = std::exchange(active_sdl_storage_write_profile(),
-                                      thin_sync ? &owner.thin_sync_writes_ : nullptr);
-        }
-        ~Scope() {
-            if (billed_)
-                active_sdl_storage_write_profile() = previous_;
-        }
-        Scope(const Scope&) = delete;
-        Scope& operator=(const Scope&) = delete;
-
-    private:
-        Stopwatch::Scope time_;
-        bool billed_;
-        SdlStorageWriteProfile* previous_ = nullptr;
-    };
-
-    /** Bills the time until the scope closes to `detail`. */
-    [[nodiscard]] Scope scope(Frame0EncodeDetail detail) noexcept { return Scope{*this, detail}; }
-
-    void begin(double now) noexcept {
-        time_.begin(now);
-        thin_sync_writes_ = {};
-    }
-    bool finish(double now) noexcept { return time_.finish(now); }
-
-    [[nodiscard]] double ms(Frame0EncodeDetail detail) const noexcept { return time_.ms(detail); }
-    [[nodiscard]] const SdlStorageWriteProfile& thin_sync_writes() const noexcept {
-        return thin_sync_writes_;
-    }
-
-private:
-    Stopwatch time_;
-    SdlStorageWriteProfile thin_sync_writes_;
-};
-
 /** How one frame's shader draws that have a `.nodiscard.frag` variant were encoded. */
 struct NoDiscardDrawCounters {
     /** Draws encoded with the variant. */
@@ -1437,14 +1300,6 @@ struct GpuState : SdlGpuDevice {
     std::unique_ptr<std::mutex> shader_variant_mutex = std::make_unique<std::mutex>();
     /** Synchronizes concurrent startup pipeline cache lookups/insertions across workers. */
     std::unique_ptr<std::mutex> pipeline_cache_mutex = std::make_unique<std::mutex>();
-    /**
-     * Pipelines one `encode()` built lazily, counted under `BBLITE_CPU_PROFILE=1`: reported
-     * for `frame == 0` and for a frame whose encode stalls.
-     */
-    bool track_frame0_lazy_pso = false;
-    std::uint32_t frame0_lazy_pso_count = 0;
-    double frame0_lazy_pso_ms = 0.0;
-    Frame0EncodeDetails frame0_enc_details;
     NoDiscardDrawCounters no_discard_draws;
     // What the compaction pass assigned each shader-material stage, by the
     // caller's own block and sampler names. The stage's contents depend on
@@ -2095,22 +1950,12 @@ SDL_GPUGraphicsPipeline* ensure_shader_variant_shadow_pipeline(GpuState& state,
                                                                bool clockwise,
                                                                bool no_discard = false);
 
-/** Whether the current thread is a `NativeWorkers` thread (disambiguated before `sdl_scene::detail`). */
-inline bool on_native_worker_thread() noexcept { return bbl::pal::detail::on_native_worker; }
-
 /** A shader draw's pipeline on a task target, at its kind's front face. */
 inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint32_t variant,
                                                      upstream::RenderPipelineKind kind,
                                                      const ShaderTaskTarget& target,
                                                      bool no_discard = false) {
-    const bool track_lazy = state.track_frame0_lazy_pso && !on_native_worker_thread();
-    const bool variant_unloaded =
-        track_lazy && state.shader_materials_enabled && variant < state.shader_variant_count &&
-        state.shader_variant_loaded[variant].load(std::memory_order_acquire) < 2;
-    const double load_start = variant_unloaded ? monotonic_milliseconds() : 0.0;
     ensure_shader_variant(state, variant);
-    if (variant_unloaded)
-        state.frame0_lazy_pso_ms += monotonic_milliseconds() - load_start;
     if (!state.shader_materials_enabled || variant >= state.shader_task_pipelines.size())
         return nullptr;
     const auto& tp = state.shader_task_pipelines.at(variant);
@@ -2127,9 +1972,7 @@ inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint3
     }
     return state.shader_task_pipelines.at(variant).get(
         state.device, target, pipeline_kind_wants_a2c(kind), kind.clockwise_front_face, ordinary,
-        a2c, state.pipeline_cache_mutex.get(), effective_no_discard,
-        track_lazy ? &state.frame0_lazy_pso_count : nullptr,
-        track_lazy ? &state.frame0_lazy_pso_ms : nullptr);
+        a2c, state.pipeline_cache_mutex.get(), effective_no_discard);
 }
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \

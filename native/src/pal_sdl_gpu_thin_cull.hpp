@@ -553,7 +553,6 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
                            std::vector<GpuMesh>& draw_meshes, BindBuffers bind_thin_buffers,
                            bool allow_colors = true, [[maybe_unused]] StageOf stage_of = nullptr) {
     SdlThinCullPassOverrides result{};
-    const auto cull_detail = state.frame0_enc_details.scope(Frame0EncodeDetail::thin_cull);
     bool any_opted_in = false;
     for (const upstream::RenderDrawCommand& draw : opaque_list.commands) {
         if (draw.item.mesh.value < engine.meshes.size()) {
@@ -572,11 +571,8 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         return result;
 
     // Sync source thin-instance buffers to GPU before the compute pass reads them.
-    {
-        const auto sync_detail = state.frame0_enc_details.scope(Frame0EncodeDetail::thin_sync);
-        update_material_bindings(draw_context, engine, opaque_list, pass_matrices, draw_meshes,
-                                 bind_thin_buffers);
-    }
+    update_material_bindings(draw_context, engine, opaque_list, pass_matrices, draw_meshes,
+                             bind_thin_buffers);
     result.opaque_bindings_synced = true;
 
     if (!state.thin_cull) {

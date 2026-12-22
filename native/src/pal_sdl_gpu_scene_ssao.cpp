@@ -197,7 +197,6 @@ SdlSsaoProgram build_ssao_program(SDL_GPUDevice* device, std::uint32_t index) {
         program.compute = load_sdl_gpu_compute_pipeline(device, std::string(info.stem),
                                                         std::string(info.entry));
     } else {
-        const ScopedSdlLazyPsoBuild lazy_pso_track;
         program.vertex_slots = read_pinned_stage_slots(std::string(info.vertex_stem));
         program.fragment_slots = read_pinned_stage_slots(std::string(info.stem));
         auto vertex = load_shader(device, std::string(info.vertex_stem), SDL_GPU_SHADERSTAGE_VERTEX,

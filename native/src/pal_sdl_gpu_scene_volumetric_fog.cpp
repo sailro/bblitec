@@ -88,7 +88,6 @@ std::shared_ptr<SdlComputePipeline> load_sdl_fog_compute(SDL_GPUDevice* device,
 
 SdlFogCompositeProgram build_sdl_fog_composite(SDL_GPUDevice* device, const std::string& prefix,
                                                SDL_GPUSampleCount sample_count) {
-    const ScopedSdlLazyPsoBuild lazy_pso_track;
     SdlFogCompositeProgram prog{};
     const std::string vstem = prefix + "-composite.vert";
     const std::string fstem = prefix + "-composite.frag";
@@ -550,7 +549,6 @@ SdlVolumetricFogInstance& ensure_fog_instance(GpuState& state, VolumetricFogHand
 std::pair<PinnedStageSlots, OwnedSdlPipeline>
 build_sdl_fog_dust_draw(SDL_GPUDevice* device, const std::string& prefix,
                         SDL_GPUSampleCount sample_count, SDL_GPUTextureFormat depth_format) {
-    const ScopedSdlLazyPsoBuild lazy_pso_track;
     const std::string vstem = prefix + "-dust-draw.vert";
     const std::string fstem = prefix + "-dust-draw.frag";
     PinnedStageSlots draw_vertex_slots = read_pinned_stage_slots(vstem);

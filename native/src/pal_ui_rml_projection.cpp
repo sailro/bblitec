@@ -1801,7 +1801,6 @@ void UiRmlRuntime::record_projected_revisions() {
 
 bool UiRmlRuntime::sync_text_updates() {
     auto& cpu = render_interface.cpu;
-    const UiCpuProfile::Timer tree_timer(cpu, cpu.phases.tree);
     const auto fallback = [&](const char* reason, std::uint32_t node = invalid_handle) {
         if (cpu.enabled) {
             cpu.sample.text_path = reason;
@@ -1883,7 +1882,6 @@ bool UiRmlRuntime::sync_text_updates() {
 bool UiRmlRuntime::sync_inline_updates() {
     inline_touched_intrinsic = false;
     auto& cpu = render_interface.cpu;
-    const UiCpuProfile::Timer tree_timer(cpu, cpu.phases.tree);
     const auto fail = [&](const char* reason, const UiElementRecord* rec = nullptr,
                           std::uint32_t node = invalid_handle) {
         if (cpu.enabled) {
@@ -3018,7 +3016,6 @@ void UiRmlRuntime::ensure_connected_indices_clean() {
 }
 
 void UiRmlRuntime::sync_tree() {
-    const UiCpuProfile::Timer tree_timer(render_interface.cpu, render_interface.cpu.phases.tree);
     svg_ancestor_index.valid = false;
     ensure_projection_size();
     if (engine.ui_document_roots.active()) {

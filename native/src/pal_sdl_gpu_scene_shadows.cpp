@@ -16,7 +16,6 @@ inline namespace sdl_scene {
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_SHADOW_RECEIVERS && BBLITE_SHADOWS_ESM
 namespace {
 SDL_GPUGraphicsPipeline* build_esm_blur_pipeline(SDL_GPUDevice* device, std::uint32_t esm_index) {
-    const ScopedSdlLazyPsoBuild lazy_pso_track;
     const upstream::EsmShadowResources& resources = upstream::esm_shadow_resources[esm_index];
     const std::string stem = "shadow-blur-" + std::to_string(esm_index);
     // The `.slots` sidecars are the only authority on which register each

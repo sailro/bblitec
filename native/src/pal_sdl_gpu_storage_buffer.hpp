@@ -21,32 +21,6 @@ struct SdlUniformBuffer final : StorageBufferAllocation {
     }
 };
 
-/** Bills one staging into `uploads` to the thread's active storage write profile, if any. */
-class SdlProfiledStaging {
-public:
-    explicit SdlProfiledStaging(const GpuBufferUploadBatch& uploads) noexcept : uploads_(uploads) {
-        if (profile_)
-            start_ms_ = monotonic_milliseconds();
-    }
-    [[nodiscard]] SdlStorageWriteProfile* profile() const noexcept { return profile_; }
-    /** Bills the staging's bytes to the profile, which is not null, and returns its time. */
-    [[nodiscard]] double finish() const noexcept {
-        profile_->staged_bytes += uploads_.pending_bytes() - pending_bytes_;
-        profile_->folded_count +=
-            static_cast<std::uint32_t>(uploads_.folded_writes() - folded_writes_);
-        profile_->zeroed_bytes += uploads_.zeroed_bytes() - zeroed_bytes_;
-        return monotonic_milliseconds() - start_ms_;
-    }
-
-private:
-    SdlStorageWriteProfile* const profile_ = active_sdl_storage_write_profile();
-    const GpuBufferUploadBatch& uploads_;
-    const std::size_t pending_bytes_ = uploads_.pending_bytes();
-    const std::uint64_t folded_writes_ = uploads_.folded_writes();
-    const std::uint64_t zeroed_bytes_ = uploads_.zeroed_bytes();
-    double start_ms_ = 0.0;
-};
-
 struct SdlStorageBuffer final : StorageBufferAllocation {
     explicit SdlStorageBuffer(SDL_GPUDevice* owner) : device(owner) {}
     SDL_GPUDevice* device;
@@ -66,13 +40,7 @@ struct SdlStorageBuffer final : StorageBufferAllocation {
         if (!buffer)
             throw std::runtime_error("GPU buffer has been destroyed.");
         if (auto* staged = SdlStagedWrites::batch_for(device); staged && !bytes.empty()) {
-            const SdlProfiledStaging profiled{*staged};
             staged->update(buffer, offset, bytes.data(), bytes.size());
-            if (SdlStorageWriteProfile* const profile = profiled.profile()) {
-                ++profile->write_count;
-                profile->write_bytes += bytes.size();
-                profile->write_ms += profiled.finish();
-            }
         } else {
             write_sdl_gpu_buffer(device, buffer, offset, bytes);
         }
@@ -114,13 +82,7 @@ create_sdl_gpu_storage_buffer(SDL_GPUDevice* device, const StorageBufferDescript
     SDL_GPUBufferCreateInfo descriptor{};
     descriptor.usage = usage;
     descriptor.size = static_cast<Uint32>(options.byte_length);
-    SdlStorageWriteProfile* const profile = active_sdl_storage_write_profile();
-    const double create_start_ms = profile ? monotonic_milliseconds() : 0.0;
     allocation->buffer = SDL_CreateGPUBuffer(device, &descriptor);
-    if (profile) {
-        ++profile->create_count;
-        profile->create_ms += monotonic_milliseconds() - create_start_ms;
-    }
     if (!allocation->buffer)
         gpu_error("SDL_CreateGPUBuffer storage");
     if (!options.label.empty())
@@ -130,10 +92,7 @@ create_sdl_gpu_storage_buffer(SDL_GPUDevice* device, const StorageBufferDescript
         // bytes are copied once, and the bytes beyond them are cleared unless the write that
         // follows the creation replaces them.
         if (auto* staged = SdlStagedWrites::batch_for(device)) {
-            const SdlProfiledStaging profiled{*staged};
             staged->fill_new_buffer(allocation->buffer, options.byte_length, initial_bytes);
-            if (profile)
-                profile->fill_ms += profiled.finish();
         } else {
             GpuBufferUploadBatch uploads(device);
             uploads.fill_new_buffer(allocation->buffer, options.byte_length, initial_bytes);

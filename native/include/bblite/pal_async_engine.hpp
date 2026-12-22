@@ -102,26 +102,15 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
     };
     return run_native_job<AssetHandle>(
         [path = std::move(path)] {
-            auto& boot = boot_profile();
             try {
-                std::shared_ptr<GltfSource> file;
-                {
-                    const BootProfile::ScopeTimer io_timer(boot.enabled, boot.gltf_io_us,
-                                                           &boot.gltf_count);
-                    file = read_gltf(path);
-                }
-                {
-                    const BootProfile::ScopeTimer prep_timer(boot.enabled, boot.gltf_prepare_us);
-                    prepare_gltf(*file);
-                }
+                auto file = read_gltf(path);
+                prepare_gltf(*file);
                 return Read{std::move(file), nullptr};
             } catch (...) {
                 return Read{nullptr, std::current_exception()};
             }
         },
         [owner](Read read) {
-            auto& boot = boot_profile();
-            const BootProfile::ScopeTimer timer(boot.enabled, boot.gltf_realm_us);
             if (owner->device_disposed)
                 throw std::runtime_error("Cannot load an asset into a disposed engine.");
             if (read.error)
@@ -185,14 +174,9 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, Textur
     FileTexture texture = file_texture_record(engine, sampler, invert_y, srgb, premultiply_alpha);
     load->result = run_native_job<StoredTexture>(
         [source = std::move(source), texture = std::move(texture)]() mutable {
-            auto& boot = boot_profile();
-            const BootProfile::ScopeTimer timer(boot.enabled, boot.file_tex_us,
-                                                &boot.file_tex_count);
             return decode_file_texture(std::move(texture), texture_image_bytes(source));
         },
         [owner, key = std::move(key)](FileTexture texture) {
-            auto& boot = boot_profile();
-            const BootProfile::ScopeTimer timer(boot.enabled, boot.file_tex_us);
             return StoredTexture{cache_file_texture(*owner, key, std::move(texture))};
         },
         // Run file texture loads on their own ordered lane so textures and glTF

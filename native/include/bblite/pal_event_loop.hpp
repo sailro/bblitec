@@ -1,6 +1,5 @@
 #pragma once
 
-#include <bblite/pal.hpp>
 #include <bblite/teardown.hpp>
 
 #include <algorithm>
@@ -563,9 +562,6 @@ public:
      */
     void run_while_pending(Task initialize) { serve(std::move(initialize), {}, true); }
 
-    /** Opt this loop (the main window realm) into one-shot boot-turn profiling. */
-    void enable_boot_profiling() noexcept { profile_boot_ = boot_profile().enabled; }
-
     /** Embedding hosts can service this realm without blocking their own loop. */
     bool poll() {
         require_owner();
@@ -580,13 +576,8 @@ private:
         Activation active(*this);
         std::exception_ptr failure;
         try {
-            if (initialize) {
-                BootProfile* boot_ptr =
-                    profile_boot_ && boot_profile().profiling_boot() ? &boot_profile() : nullptr;
-                const BootProfile::RealmTurnTimer init_timer(boot_ptr,
-                                                             BootProfile::RealmTurnKind::init);
+            if (initialize)
                 turn(std::move(initialize));
-            }
             while (dispatch_one(!while_pending || has_pending_work())) {
             }
         } catch (const WorkerTerminated&) {
@@ -1011,31 +1002,7 @@ private:
         if (rendering_update_)
             turn([&] { rendering_update_(); });
     }
-    /**
-     * What ended a wait, for the boot profile: the kind of the task the loop
-     * runs next, a timer's deadline where none is queued. The inbox is locked.
-     */
-    [[nodiscard]] BootProfile::WaitCause wake_cause() const {
-        using Cause = BootProfile::WaitCause;
-        const Inbox::QueuedTask* next = nullptr;
-        if (!inbox_->priority_tasks_.empty())
-            next = &inbox_->priority_tasks_.front();
-        else if (!inbox_->tasks_.empty())
-            next = &inbox_->tasks_.front();
-        if (next == nullptr)
-            return inbox_->closed_ || inbox_->terminated() ? Cause::stop : Cause::timer;
-        if (std::holds_alternative<Task>(*next))
-            return Cause::task;
-        if (std::holds_alternative<Inbox::AnimationTick>(*next))
-            return Cause::raf;
-        const auto& event = std::get<std::unique_ptr<ExternalEvent>>(*next);
-        if (dynamic_cast<const CompletionEvent*>(event.get()) != nullptr)
-            return Cause::completion;
-        return Cause::event;
-    }
     bool dispatch_one(bool wait) {
-        BootProfile* boot_ptr =
-            profile_boot_ && boot_profile().profiling_boot() ? &boot_profile() : nullptr;
         checkpoint();
         queue_due_timers();
         Inbox::QueuedTask task;
@@ -1055,20 +1022,10 @@ private:
                 const auto ready = [&] {
                     return has_tasks() || inbox_->closed_ || inbox_->terminated();
                 };
-                const std::uint64_t wait_started_us = boot_ptr ? BootProfile::now_us() : 0;
-                {
-                    const BootProfile::RealmTurnTimer wait_timer(
-                        boot_ptr, BootProfile::RealmTurnKind::wait);
-                    if (deadlines_.empty())
-                        inbox_->wake_.wait(lock, ready);
-                    else
-                        inbox_->wake_.wait_until(lock, deadlines_.top().due, ready);
-                }
-                if (boot_ptr) {
-                    const std::uint64_t woke_us = BootProfile::now_us();
-                    boot_ptr->record_wait_cause(
-                        wake_cause(), woke_us > wait_started_us ? woke_us - wait_started_us : 0);
-                }
+                if (deadlines_.empty())
+                    inbox_->wake_.wait(lock, ready);
+                else
+                    inbox_->wake_.wait_until(lock, deadlines_.top().due, ready);
                 lock.unlock();
                 queue_due_timers();
                 lock.lock();
@@ -1085,20 +1042,14 @@ private:
             }
         }
         if (auto* callback = std::get_if<Task>(&task)) {
-            const BootProfile::RealmTurnTimer turn_timer(boot_ptr,
-                                                         BootProfile::RealmTurnKind::task);
             turn(std::move(*callback));
         } else if (std::holds_alternative<Inbox::AnimationTick>(task)) {
-            const BootProfile::RealmTurnTimer turn_timer(boot_ptr,
-                                                         BootProfile::RealmTurnKind::raf);
             fire_animation_frame();
         } else {
             // Keep the move-only packet on this stack; callbacks are invoked
             // synchronously by turn and cannot retain this native reference.
             auto& event = std::get<std::unique_ptr<ExternalEvent>>(task);
             if (const auto* completion = dynamic_cast<const CompletionEvent*>(event.get())) {
-                const BootProfile::RealmTurnTimer turn_timer(
-                    boot_ptr, BootProfile::RealmTurnKind::completion);
                 const auto found = completions_.find(completion->completion);
                 if (found == completions_.end())
                     return true;
@@ -1116,8 +1067,6 @@ private:
                 turn([&] { handler(std::move(event)); });
                 return true;
             }
-            const BootProfile::RealmTurnTimer turn_timer(boot_ptr,
-                                                         BootProfile::RealmTurnKind::event);
             turn([&] {
                 if (!event_handler_)
                     throw std::logic_error("No receiver for external event.");
@@ -1164,7 +1113,6 @@ private:
     bool discarding_ = false;
     bool closing_ = false;
     bool active_ = false;
-    bool profile_boot_ = false;
     ContinuationId next_continuation_ = 1;
     std::map<ContinuationId, Continuation> continuations_;
     std::vector<Task> cleanups_;

@@ -65,33 +65,15 @@ import { repositoryModuleClosure } from "./bake-cache.js";
  */
 
 /**
- * DXC's DXIL product: the one binary bblite-tint does not write. Default flags
- * compile at level 3 with row-major packing (`-O3 -Zpr`). Setting
- * `BBLITE_DXC_STRICT_FLAGS=1` selects Dawn's `GetDXCArguments`
- * (d3d/ShaderUtils.cpp) flags: disabling loop-exit structurization for unroll
- * and enforcing IEEE strictness (`-Gis`). The HLSL version stays the one
+ * DXC's DXIL product: the one binary bblite-tint does not write. The flags
+ * compile at level 3 with row-major packing. The HLSL version stays the one
  * bblite-tint writes.
  */
 const dxil = {
     extension: ".dxil",
     flags: ["-O3", "-Zpr"],
-    strictFlags: [
-        "-opt-disable",
-        "structurize-loop-exits-for-unroll",
-        "-Gis",
-        "-O3",
-        "-Zpr",
-    ],
     magic: [0x44, 0x58, 0x42, 0x43],
 } as const;
-
-function activeDxilFlags(
-    environment: NodeJS.ProcessEnv = process.env,
-): readonly string[] {
-    return environment.BBLITE_DXC_STRICT_FLAGS === "1"
-        ? dxil.strictFlags
-        : dxil.flags;
-}
 
 /** bblite-tint's option writing each of its products. */
 const tintProductOptions: ReadonlyMap<string, string> = new Map([
@@ -396,7 +378,6 @@ export async function compileOfflineShaders(
     const pinHash = existsSync(pinPath) ? contentDigest(pinPath) : "missing";
     // The checkout's tool sources too: a directory compiled before they
     // changed is not current, and recompiling it verifies the tool.
-    const dxcFlags = activeDxilFlags(environment);
     const sharedInput = hashEntries([
         target,
         compilerHash,
@@ -404,9 +385,6 @@ export async function compileOfflineShaders(
         implementationHash,
         pinHash,
         tintToolSourceDigest(compilerRepositoryRoot(), tools.cmake),
-        ...(needsDxc && dxcFlags !== dxil.flags
-            ? [`dxc-flags:${dxcFlags.join(",")}`]
-            : []),
     ]);
     const cacheRoot = join(root, "artifacts", "shader-cache");
     mkdirSync(cacheRoot, { recursive: true });
@@ -760,7 +738,7 @@ export async function compileOfflineShaders(
                             );
                         const dxcPath = tools.dxc;
                         const key = sha256(
-                            `${compilerHash}|dxil|${profile}|${entryPoint}|${dxcFlags.join(",")}|${digestUpper(source)}`,
+                            `${compilerHash}|dxil|${profile}|${entryPoint}|${dxil.flags.join(",")}|${digestUpper(source)}`,
                         );
                         const cachePath = join(
                             cacheRoot,
@@ -789,7 +767,7 @@ export async function compileOfflineShaders(
                                         profile,
                                         "-E",
                                         entryPoint,
-                                        ...dxcFlags,
+                                        ...dxil.flags,
                                         "-Fo",
                                         temporary,
                                         source,
