@@ -1171,6 +1171,9 @@ struct ProjectedGradientText {
     double scale = 1.0;
 };
 
+/** The CSS initial font size (medium), in CSS pixels, which the user-agent sheet gives the root. */
+inline constexpr int ui_initial_font_size = 16;
+
 struct UiCpuProfile {
     const bool enabled = environment_variable("BBLITE_CPU_PROFILE") == "1";
     std::uint64_t frame = 0;
@@ -1194,6 +1197,17 @@ struct UiCpuProfile {
         double compile_ms = 0, release_geometry_ms = 0, texture_ms = 0, release_texture_ms = 0;
         double mask_ms = 0, snapshot_ms = 0, gradient_ms = 0, draw_ms = 0;
     } sample;
+    /**
+     * The parts of a display update's projection, context and layout time, which the update
+     * prints as `[cpu][rml-proj]`. `font_load` and `container_queries` are spent inside the
+     * others: a face loads in a style or layout update, and a container-query reprojection
+     * runs the tree and the context again.
+     */
+    struct Phases {
+        double sheet = 0, relink = 0, tree = 0, font_load = 0;
+        double styles = 0, update = 0, layout_only = 0, container_queries = 0;
+        std::uint32_t root_font_passes = 0;
+    } phases;
 
     double now() const {
         if (!enabled)
@@ -1788,6 +1802,22 @@ struct UiRmlRuntime {
                                 const std::string& name, const std::string& stored) const;
 
     bool sync_root_font_math();
+    /** RmlUi's context updates of the display, timed for `[cpu][rml-proj]`. */
+    void update_context(bool update_hover = true, bool allow_continuous = true) {
+        const UiCpuProfile::Timer timer(render_interface.cpu, render_interface.cpu.phases.update);
+        context->Update(update_hover, allow_continuous);
+    }
+    void update_context_styles(bool update_hover = true, bool allow_continuous = true) {
+        const UiCpuProfile::Timer timer(render_interface.cpu, render_interface.cpu.phases.styles);
+        context->UpdateStyles(update_hover, allow_continuous);
+    }
+    void update_context_layout(bool check_container_queries = false) {
+        const UiCpuProfile::Timer timer(render_interface.cpu,
+                                        render_interface.cpu.phases.layout_only);
+        context->UpdateLayoutOnly(check_container_queries);
+    }
+    /** Prints and clears the phases of `phase`: over a millisecond of them, or `always`. */
+    void print_cpu_phases(const char* phase, bool always);
 
     /**
      * The RmlUi attribute a retained attribute projects to; none for one RmlUi does not see. A
@@ -1962,7 +1992,23 @@ struct UiRmlRuntime {
             by_tag.clear();
             universal.clear();
         }
-        void add(const UiStyleRule& rule, std::size_t index);
+        bool empty() const {
+            return by_id.empty() && by_class.empty() && by_tag.empty() && universal.empty();
+        }
+        /**
+         * Where a rule is filed: under the id, else the class, else the tag its subject
+         * compound names, which an element the rule matches has itself; else with the
+         * universal rules, which every element collects.
+         */
+        enum class BucketKind : std::uint8_t { Universal, Id, Class, Tag };
+        struct Bucket {
+            BucketKind kind = BucketKind::Universal;
+            std::string name;
+            bool operator==(const Bucket&) const = default;
+        };
+        static Bucket bucket_of(const UiStyleRule& rule);
+        void add(const Bucket& bucket, std::size_t index);
+        void add(const UiStyleRule& rule, std::size_t index) { add(bucket_of(rule), index); }
         void collect_fields(std::string_view id, std::string_view tag, std::string_view classes,
                             std::vector<std::size_t>& out) const;
         void collect(const Rml::Element& element, std::vector<std::size_t>& out) const;
@@ -2604,7 +2650,26 @@ struct UiRmlRuntime {
     ResolvedUiStyle uncached_style_attribute;
     std::vector<CachedPrivateStyleRule> cached_private_style_rules;
     std::vector<std::string> cached_private_rule_selectors;
+    std::vector<StyleRuleBucketIndex::Bucket> cached_private_rule_buckets;
     StyleRuleBucketIndex private_rule_index;
+    /**
+     * The buckets of the private rules a sheet change added, removed or changed, while none
+     * of them is universal: only the elements these buckets collect can resolve another
+     * private style. `private_style_rules_dirty` asks for every element instead.
+     */
+    StyleRuleBucketIndex private_rule_changes;
+    bool private_styles_pending() const {
+        return private_style_rules_dirty || !private_rule_changes.empty();
+    }
+    /** The rules of `index` an element collects, by its record or, for markup, its element. */
+    void collect_rule_candidates(const StyleRuleBucketIndex& index, const UiElementRecord& record,
+                                 const Rml::Element& origin,
+                                 std::vector<std::size_t>& out) const {
+        if (record.markup_owner.value == invalid_handle && record.markup_node_id == invalid_handle)
+            index.collect(record, out);
+        else
+            index.collect(origin, out);
+    }
     bool any_private_rule_uses_interaction_state = false;
     std::vector<CachedGeneratedRule> cached_generated_rules;
     StyleRuleBucketIndex generated_rule_index;
@@ -3091,7 +3156,8 @@ struct UiRmlRuntime {
     /** The safe area env() read, absent until a value of the page uses env(). */
     mutable std::optional<UiSafeAreaInsets> safe_area_insets;
     std::uint32_t viewport_width = 0;
-    double root_font_size = 0;
+    /** rem, in CSS pixels: the root's font size, the CSS initial one until a page sets its own. */
+    double root_font_size = ui_initial_font_size;
     std::uint32_t viewport_height = 0;
     /** The device state a host read for this frame (`supply_ui_rml_media_device`). */
     std::optional<bool> supplied_reduced_motion;
@@ -3134,6 +3200,8 @@ struct UiRmlRuntime {
     double canvas_render_ms = 0;
     bool canvas_layout_changed = false;
     UiElementHandle metric_target{};
+    /** The elements a targeted update measures with its target (`set_ui_rml_metric_target`). */
+    std::vector<UiElementHandle> metric_batch;
     bool metrics_partial = false;
     bool lazy_client_rects = false;
     bool force_all_client_rects = false;

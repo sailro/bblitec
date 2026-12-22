@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <locale.h>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <condition_variable>
 #include <iostream>
@@ -53,7 +54,8 @@ namespace bbl::pal {
 const std::vector<std::uint32_t>& ui_rml_connected_indices(UiRmlRuntime& runtime);
 const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime);
 void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target,
-                              bool force_all = false);
+                              bool force_all = false,
+                              std::span<const UiElementHandle> batch = {});
 void set_ui_rml_lazy_client_rects(UiRmlRuntime& runtime, bool enabled);
 void set_ui_rml_dirty_indices(UiRmlRuntime& runtime, const std::vector<std::uint32_t>* indices,
                               std::uint64_t previous_revision);
@@ -189,6 +191,8 @@ struct MessageBoxRequest {
 };
 struct DocumentSnapshot {
     UiElementHandle metric_target{};
+    /** Elements the realm reads next, which the targeted update measures with its target. */
+    std::vector<UiElementHandle> metric_batch;
     struct TextUpdate {
         UiElementHandle element;
         std::string text;
@@ -822,7 +826,8 @@ void flush_window_document(BootProfile::DocumentSync caller);
 /** Publish the document's changes as an update of their own, after the snapshot before them. */
 void follow_window_document();
 /** `window_element_size` for `caller`, which the boot profile charges the wait to. */
-UiClientRect measure_window_element(UiElementHandle element, BootProfile::DocumentSync caller);
+UiClientRect measure_window_element(UiElementHandle element, BootProfile::DocumentSync caller,
+                                    std::span<const UiElementHandle> batch = {});
 
 struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
     explicit WindowDocument(std::shared_ptr<WindowServices> host, EngineOptions options)
@@ -1876,6 +1881,9 @@ namespace {
  */
 enum class DocumentPublication { post, await_display, render, query, follow, frame };
 
+/** The distinct elements targeted reads measure on one revision before a full readback. */
+constexpr std::size_t max_narrow_metric_targets = 16;
+
 /** Adopt the display's layout: its boxes and styles, and the canvas boxes its update measured. */
 void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSnapshot>& layout) {
     if (doc.layout == layout || !layout)
@@ -1948,9 +1956,13 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
     }
 }
 
-/** Publish the document's changes, stamped with the realm's fixed capture time. */
+/**
+ * Publish the document's changes, stamped with the realm's fixed capture time. A targeted
+ * update of the display measures `metric_batch` with `metric_target`.
+ */
 void publish_window_document(DocumentPublication mode, BootProfile::DocumentSync caller,
-                             UiElementHandle metric_target = {}) {
+                             UiElementHandle metric_target = {},
+                             std::span<const UiElementHandle> metric_batch = {}) {
     auto& doc = current_document();
     auto& host = *doc.host;
     const bool ordered = mode != DocumentPublication::post;
@@ -1999,9 +2011,13 @@ void publish_window_document(DocumentPublication mode, BootProfile::DocumentSync
                     !host.layout->preseeded && !host.render_release &&
                     metric_target.value != invalid_handle &&
                     host.pending->metric_target.value == invalid_handle &&
-                    !host.pending->force_all_metrics)
+                    !host.pending->force_all_metrics) {
                     host.pending->metric_target =
                         changed ? doc.engine.ui_document_roots.html : metric_target;
+                    if (!changed)
+                        host.pending->metric_batch.assign(metric_batch.begin(),
+                                                          metric_batch.end());
+                }
                 await_display(lock, host.requested);
             } else {
                 publish = false;
@@ -2062,14 +2078,17 @@ void publish_window_document(DocumentPublication mode, BootProfile::DocumentSync
     const bool incomplete = host.layout && !target_covered;
     if (snapshot) {
         snapshot->metric_target = metric_target;
+        if (metric_target.value != invalid_handle)
+            snapshot->metric_batch.assign(metric_batch.begin(), metric_batch.end());
     } else if (publish && (incomplete || mode == DocumentPublication::query ||
                            (mode == DocumentPublication::render && !current))) {
         snapshot = std::make_unique<DocumentSnapshot>();
         snapshot->text_updates.emplace();
         if (incomplete && metric_target.value != invalid_handle &&
             mode != DocumentPublication::render && mode != DocumentPublication::query) {
-            if (host.layout->metric_targets.size() < 16) {
+            if (host.layout->metric_targets.size() < max_narrow_metric_targets) {
                 snapshot->metric_target = metric_target;
+                snapshot->metric_batch.assign(metric_batch.begin(), metric_batch.end());
                 snapshot->metric_read_only = true;
             } else {
                 snapshot->force_all_metrics = true;
@@ -2258,19 +2277,21 @@ std::optional<DomEventTarget> window_element_at(double x, double y) {
 }
 namespace {
 const LayoutSnapshot& window_measure_element_layout(UiElementHandle element,
-                                                    BootProfile::DocumentSync caller) {
+                                                    BootProfile::DocumentSync caller,
+                                                    std::span<const UiElementHandle> batch = {}) {
     sync_ui_packaged_responses();
     auto& doc = current_document();
     if (element.value < doc.engine.ui_elements.size())
         doc.engine.ui_elements[element.value].client_rect_requested = true;
-    publish_window_document(DocumentPublication::await_display, caller, element);
+    publish_window_document(DocumentPublication::await_display, caller, element, batch);
     const auto& layout = doc.layout;
     if (!layout || element.value >= layout->elements.size())
         throw std::out_of_range("Window element has no layout box.");
     return *layout;
 }
-UiClientRect measure_window_element(UiElementHandle element, BootProfile::DocumentSync caller) {
-    const auto& layout = window_measure_element_layout(element, caller);
+UiClientRect measure_window_element(UiElementHandle element, BootProfile::DocumentSync caller,
+                                    std::span<const UiElementHandle> batch) {
+    const auto& layout = window_measure_element_layout(element, caller, batch);
     return handle_at(layout.elements, element).rectangle.scaled(1.0 / layout.pixel_ratio);
 }
 } // namespace
@@ -2332,11 +2353,48 @@ void ResizeObserver::disconnect() {
                   [this](const auto& observer) { return observer.get() == this; });
 }
 void ResizeObserver::deliver() {
+    // Each element is read on its own, in order, as before. A read that publishes takes the
+    // elements read after it along, this observer's and then those of the observers delivered
+    // next, so the display measures them in the same update and their reads find them
+    // covered; a read the document changed before publishes again. The display handles an
+    // inline SVG and a canvas target on their own, so a run of elements ends before one.
+    auto& doc = current_document();
+    const std::size_t upcoming_limit = observed_.size() + max_narrow_metric_targets;
+    std::vector<UiElementHandle> upcoming;
+    upcoming.reserve(upcoming_limit);
+    for (const auto& entry : observed_)
+        upcoming.push_back({entry.first});
+    const auto self = std::find_if(doc.observers.begin(), doc.observers.end(),
+                                   [this](const auto& observer) { return observer.get() == this; });
+    for (auto later = self == doc.observers.end() ? self : std::next(self);
+         later != doc.observers.end() && upcoming.size() < upcoming_limit; ++later) {
+        for (const auto& entry : (*later)->observed_) {
+            if (upcoming.size() == upcoming_limit)
+                break;
+            upcoming.push_back({entry.first});
+        }
+    }
+    const auto batchable = [&](UiElementHandle element) {
+        if (element.value >= doc.engine.ui_elements.size())
+            return false;
+        const auto& record = doc.engine.ui_elements[element.value];
+        return !record.svg_namespace && record.tag != "canvas";
+    };
     bool changed = false;
+    std::size_t position = 0;
     for (auto& [index, prior] : observed_) {
-        const auto next = measure_window_element({index}, BootProfile::DocumentSync::observer);
+        std::size_t run = 0;
+        if (batchable(upcoming[position])) {
+            while (run + 1 < max_narrow_metric_targets && position + 1 + run < upcoming.size() &&
+                   batchable(upcoming[position + 1 + run]))
+                ++run;
+        }
+        const auto batch = std::span<const UiElementHandle>(upcoming).subspan(position + 1, run);
+        const auto next =
+            measure_window_element({index}, BootProfile::DocumentSync::observer, batch);
         changed |= prior.width != next.width || prior.height != next.height;
         prior = next;
+        ++position;
     }
     if (changed)
         EventLoop::current().dispatch_callback(callback_);
@@ -2901,6 +2959,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool metric_read_only = snapshot && snapshot->metric_read_only;
                 const bool force_all_metrics = snapshot && snapshot->force_all_metrics;
                 next_layout.metric_target = snapshot ? snapshot->metric_target : UiElementHandle{};
+                const auto metric_batch =
+                    snapshot ? std::move(snapshot->metric_batch) : std::vector<UiElementHandle>{};
                 // Under the fixed capture clock CSS animations run at the
                 // application realm's latest published or rendered time.
                 if (updated_time)
@@ -2946,7 +3006,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     set_ui_rml_time(*ui, input_time);
                 const auto focused_before_update = display.ui_focused_element;
                 const auto focus_rev_before_update = display.ui_focus_revision;
-                set_ui_rml_metric_target(*ui, next_layout.metric_target, force_all_metrics);
+                set_ui_rml_metric_target(*ui, next_layout.metric_target, force_all_metrics,
+                                         metric_batch);
                 update_ui_rml_runtime(*ui, width, height, true);
                 if (display.ui_focused_element != focused_before_update &&
                     display.ui_focus_revision != focus_rev_before_update)
@@ -3057,6 +3118,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         sparse_layout->elements.merge_sparse_from(prev_published_layout->elements);
                     } else {
                         sparse_layout->metric_targets = {next_layout.metric_target};
+                    }
+                    // The elements measured with the target are covered as it is; one the
+                    // update could not measure is left to its own read.
+                    const auto& measured = ui_rml_metric_indices(*ui);
+                    for (const UiElementHandle extra : metric_batch) {
+                        auto& targets = sparse_layout->metric_targets;
+                        if (std::find(measured.begin(), measured.end(), extra.value) !=
+                                measured.end() &&
+                            std::find(targets.begin(), targets.end(), extra) == targets.end())
+                            targets.push_back(extra);
                     }
                     bool canvas_rect_changed = false;
                     for (const auto& [index, laid] : sparse_layout->elements.sparse_entries) {

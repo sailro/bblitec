@@ -1304,7 +1304,11 @@ bool UiRmlRuntime::sync_root_font_math() {
         if (!std::isfinite(font_size) || font_size <= 0)
             throw std::runtime_error("The UI root font size must be finite and positive.");
         root_font_size = font_size;
+        if (render_interface.cpu.enabled)
+            ++render_interface.cpu.phases.root_font_passes;
         sync_style_sheet(true);
+        // The length math of the private styles reads the root's size as the sheet's does.
+        private_style_rules_dirty = true;
         sync_tree();
         for (std::size_t index = 0; index < projected_elements.size(); ++index) {
             auto* element = projected_elements[index].element;
@@ -1315,7 +1319,7 @@ bool UiRmlRuntime::sync_root_font_math() {
                 set_projected_property(static_cast<std::uint32_t>(index), *element, name,
                                        record.style_properties.at(name));
         }
-        context->Update(metric_target.value == invalid_handle);
+        update_context(metric_target.value == invalid_handle);
         changed = true;
     }
     throw std::runtime_error("Root font size and CSS length math did not converge.");
@@ -1448,6 +1452,18 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     if (!viewport_changed && !parameterized_keyframes_dirty && style_rev_matches &&
         document->GetStyleSheetContainer())
         return;
+    // The sheet's own time is this call without the document's relink.
+    auto& cpu = render_interface.cpu;
+    const UiCpuProfile::Timer sheet_timer(cpu, cpu.phases.sheet);
+    const auto relink = [&](Rml::SharedPtr<Rml::StyleSheetContainer> container) {
+        const double started = cpu.now();
+        document->SetStyleSheetContainer(std::move(container));
+        if (cpu.enabled) {
+            const double elapsed = cpu.now() - started;
+            cpu.phases.relink += elapsed;
+            cpu.phases.sheet -= elapsed;
+        }
+    };
 
     const auto substitute_kf_vars =
         [](const std::string& body, const std::unordered_map<std::string, std::string>& values) {
@@ -1565,8 +1581,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             cached_param_kf_sheet
                 ? cached_param_kf_sheet->CombineStyleSheetContainer(*delta_sheet)
                 : std::move(delta_sheet);
-        document->SetStyleSheetContainer(
-            cached_base_style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet));
+        relink(cached_base_style_sheet->CombineStyleSheetContainer(*cached_param_kf_sheet));
         return;
     }
 
@@ -1931,8 +1946,10 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     });
     std::vector<CachedPrivateStyleRule> next_private_rules;
     std::vector<std::string> next_private_selectors;
+    std::vector<StyleRuleBucketIndex::Bucket> next_private_buckets;
     next_private_rules.reserve(private_order.size());
     next_private_selectors.reserve(private_order.size());
+    next_private_buckets.reserve(private_order.size());
     private_rule_index.clear();
     bool any_private_has = false;
     bool any_private_sibling = false;
@@ -1949,30 +1966,79 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             any_private_sibling = true;
         next_private_rules.push_back(std::move(private_rules_cache[orig]));
         next_private_selectors.emplace_back(sel);
-        private_rule_index.add(*private_rule_sources[orig], sorted_idx);
+        next_private_buckets.push_back(
+            StyleRuleBucketIndex::bucket_of(*private_rule_sources[orig]));
+        private_rule_index.add(next_private_buckets.back(), sorted_idx);
     }
-    bool private_rules_changed = next_private_rules.size() != cached_private_style_rules.size() ||
-                                 next_private_selectors != cached_private_rule_selectors;
-    if (!private_rules_changed) {
-        for (std::size_t idx = 0; idx < next_private_rules.size(); ++idx) {
-            const auto& a = next_private_rules[idx];
-            const auto& b = cached_private_style_rules[idx];
-            if (a.specificity != b.specificity ||
-                a.private_declarations != b.private_declarations ||
-                a.declares_pointer_events != b.declares_pointer_events ||
-                a.uses_interaction_state != b.uses_interaction_state ||
-                a.orientation != b.orientation ||
-                a.viewport.max_width != b.viewport.max_width ||
-                a.viewport.min_width != b.viewport.min_width ||
-                a.viewport.max_height != b.viewport.max_height ||
-                a.viewport.min_height != b.viewport.min_height || a.media != b.media) {
-                private_rules_changed = true;
-                break;
+    // The private rules this sheet adds, removes or changes, against the last sheet's. Both
+    // lists are in cascade order. A rule kept is one of each list, equal in all that resolves a
+    // private style, and the kept rules are in the same order in both: an element that
+    // collects kept rules only resolves the style it had. Every other rule is a change, and
+    // only an element its bucket collects can match it.
+    const std::size_t previous_private_count = cached_private_style_rules.size();
+    const std::size_t next_private_count = next_private_rules.size();
+    const auto kept_private_rule = [&](std::size_t previous, std::size_t next) {
+        const auto& a = next_private_rules[next];
+        const auto& b = cached_private_style_rules[previous];
+        return next_private_selectors[next] == cached_private_rule_selectors[previous] &&
+               next_private_buckets[next] == cached_private_rule_buckets[previous] &&
+               a.specificity == b.specificity &&
+               a.private_declarations == b.private_declarations &&
+               a.declares_pointer_events == b.declares_pointer_events &&
+               a.uses_interaction_state == b.uses_interaction_state &&
+               a.orientation == b.orientation && a.viewport.max_width == b.viewport.max_width &&
+               a.viewport.min_width == b.viewport.min_width &&
+               a.viewport.max_height == b.viewport.max_height &&
+               a.viewport.min_height == b.viewport.min_height && a.media == b.media;
+    };
+    bool private_rules_changed = next_private_count != previous_private_count;
+    for (std::size_t idx = 0; !private_rules_changed && idx < next_private_count; ++idx)
+        private_rules_changed = !kept_private_rule(idx, idx);
+    if (private_rules_changed && !private_style_rules_dirty) {
+        // Only the choice between "added" and "removed" for a rule out of step reads these
+        // hashes; two rules pair as kept by the full comparison alone.
+        const auto rule_hash = [](const std::string& selector, const CachedPrivateStyleRule& rule) {
+            std::size_t hash = std::hash<std::string_view>{}(selector);
+            hash ^= std::hash<std::string_view>{}(rule.private_declarations) +
+                    0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+            return hash;
+        };
+        std::vector<std::size_t> next_hashes(next_private_count);
+        std::unordered_map<std::size_t, std::size_t> next_remaining;
+        for (std::size_t next = 0; next < next_private_count; ++next) {
+            next_hashes[next] = rule_hash(next_private_selectors[next], next_private_rules[next]);
+            ++next_remaining[next_hashes[next]];
+        }
+        std::size_t previous = 0;
+        std::size_t next = 0;
+        while (previous < previous_private_count && next < next_private_count) {
+            if (kept_private_rule(previous, next)) {
+                --next_remaining[next_hashes[next]];
+                ++previous;
+                ++next;
+                continue;
+            }
+            // A previous rule the new list still holds further on stays for it: the new
+            // rule here is an added one. Else the previous rule is a removed one.
+            const auto later = next_remaining.find(rule_hash(
+                cached_private_rule_selectors[previous], cached_private_style_rules[previous]));
+            if (later != next_remaining.end() && later->second > 0) {
+                private_rule_changes.add(next_private_buckets[next], 0);
+                --next_remaining[next_hashes[next]];
+                ++next;
+            } else {
+                private_rule_changes.add(cached_private_rule_buckets[previous], 0);
+                ++previous;
             }
         }
+        for (; previous < previous_private_count; ++previous)
+            private_rule_changes.add(cached_private_rule_buckets[previous], 0);
+        for (; next < next_private_count; ++next)
+            private_rule_changes.add(next_private_buckets[next], 0);
     }
     cached_private_style_rules = std::move(next_private_rules);
     cached_private_rule_selectors = std::move(next_private_selectors);
+    cached_private_rule_buckets = std::move(next_private_buckets);
     any_private_rule_uses_interaction_state = any_private_state_rule;
     any_private_rule_uses_has = any_private_has;
     any_private_rule_uses_sibling = any_private_sibling;
@@ -1983,8 +2049,12 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             break;
         }
     }
-    if (private_rules_changed)
+    // A universal rule can match any element, and so can a rule under a recheck of them all.
+    if (private_rules_changed &&
+        (private_style_rules_dirty || !private_rule_changes.universal.empty())) {
         private_style_rules_dirty = true;
+        private_rule_changes.clear();
+    }
     cached_generated_rules = std::move(generated_rules_cache);
     generated_rule_index.clear();
     for (std::size_t idx = 0; idx < cached_generated_rules.size(); ++idx)
@@ -2566,7 +2636,7 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     } else {
         cached_param_kf_sheet.reset();
     }
-    document->SetStyleSheetContainer(std::move(style_sheet));
+    relink(std::move(style_sheet));
     if (!svg_elements.empty())
         svg_style_sheet_dirty = true;
     projected_style_revision = engine.ui_style_revision;
@@ -2596,48 +2666,56 @@ void UiRmlRuntime::sync_parameterized_keyframe_attrs(Rml::Element& raw,
     }
 }
 
-void UiRmlRuntime::StyleRuleBucketIndex::add(const UiStyleRule& rule, std::size_t index) {
+UiRmlRuntime::StyleRuleBucketIndex::Bucket
+UiRmlRuntime::StyleRuleBucketIndex::bucket_of(const UiStyleRule& rule) {
     switch (rule.selector) {
     case UiStyleSelectorKind::Id:
-        by_id[rule.primary].push_back(index);
-        return;
+        return {BucketKind::Id, rule.primary};
     case UiStyleSelectorKind::Class:
     case UiStyleSelectorKind::CompoundClass:
     case UiStyleSelectorKind::TagClass:
     case UiStyleSelectorKind::TagChildClass:
-        by_class[rule.primary].push_back(index);
-        return;
+        return {BucketKind::Class, rule.primary};
     case UiStyleSelectorKind::IdDescendantClass:
-        by_class[rule.secondary].push_back(index);
-        return;
+        return {BucketKind::Class, rule.secondary};
     case UiStyleSelectorKind::ClassDescendantTag:
-        by_tag[js::string_lower(rule.tag)].push_back(index);
-        return;
+        return {BucketKind::Tag, js::string_lower(rule.tag)};
     case UiStyleSelectorKind::Sequence:
         break;
     }
     if (!rule.sequence.empty()) {
         const auto& tests = rule.sequence.back().tests;
         for (const auto& test : tests) {
-            if (test.kind == UiSelectorTestKind::Id && !test.name.empty()) {
-                by_id[test.name].push_back(index);
-                return;
-            }
+            if (test.kind == UiSelectorTestKind::Id && !test.name.empty())
+                return {BucketKind::Id, test.name};
         }
         for (const auto& test : tests) {
-            if (test.kind == UiSelectorTestKind::Class && !test.name.empty()) {
-                by_class[test.name].push_back(index);
-                return;
-            }
+            if (test.kind == UiSelectorTestKind::Class && !test.name.empty())
+                return {BucketKind::Class, test.name};
         }
         for (const auto& test : tests) {
-            if (test.kind == UiSelectorTestKind::Tag && !test.name.empty()) {
-                by_tag[js::string_lower(test.name)].push_back(index);
-                return;
-            }
+            if (test.kind == UiSelectorTestKind::Tag && !test.name.empty())
+                return {BucketKind::Tag, js::string_lower(test.name)};
         }
     }
-    universal.push_back(index);
+    return {};
+}
+
+void UiRmlRuntime::StyleRuleBucketIndex::add(const Bucket& bucket, std::size_t index) {
+    switch (bucket.kind) {
+    case BucketKind::Id:
+        by_id[bucket.name].push_back(index);
+        return;
+    case BucketKind::Class:
+        by_class[bucket.name].push_back(index);
+        return;
+    case BucketKind::Tag:
+        by_tag[bucket.name].push_back(index);
+        return;
+    case BucketKind::Universal:
+        universal.push_back(index);
+        return;
+    }
 }
 
 void UiRmlRuntime::StyleRuleBucketIndex::collect_fields(std::string_view id, std::string_view tag,
@@ -2730,10 +2808,7 @@ const ResolvedUiStyle& UiRmlRuntime::resolved_style_attribute(UiElementHandle ha
                                ? projected_elements[handle.value].element
                                : nullptr;
     if (origin && !cached_private_style_rules.empty()) {
-        if (record.markup_owner.value == invalid_handle && record.markup_node_id == invalid_handle)
-            private_rule_index.collect(record, rule_candidates_scratch);
-        else
-            private_rule_index.collect(*origin, rule_candidates_scratch);
+        collect_rule_candidates(private_rule_index, record, *origin, rule_candidates_scratch);
         for (const std::size_t idx : rule_candidates_scratch) {
             const CachedPrivateStyleRule& rule = cached_private_style_rules[idx];
             if (!style_media_matches(rule.orientation, rule.viewport, rule.media))

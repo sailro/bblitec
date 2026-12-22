@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -48,6 +49,35 @@ class SystemUiFontEngine final : public Rml::FontEngineInterface {
     std::set<std::string> reported_;
     std::function<void()> load_fallbacks_;
     std::set<std::string> deferred_fallback_families_;
+    bool time_loads_ = false;
+    int load_depth_ = 0;
+    double load_ms_ = 0;
+    /** Times a face resolution or load, the outermost of nested ones, once `time_loads` asks. */
+    class LoadScope {
+        SystemUiFontEngine& fonts_;
+        const bool timed_;
+        const bool outermost_;
+        std::chrono::steady_clock::time_point started_{};
+
+    public:
+        explicit LoadScope(SystemUiFontEngine& fonts)
+            : fonts_(fonts), timed_(fonts.time_loads_),
+              outermost_(timed_ && fonts.load_depth_++ == 0) {
+            if (outermost_)
+                started_ = std::chrono::steady_clock::now();
+        }
+        LoadScope(const LoadScope&) = delete;
+        LoadScope& operator=(const LoadScope&) = delete;
+        ~LoadScope() {
+            if (!timed_)
+                return;
+            --fonts_.load_depth_;
+            if (outermost_)
+                fonts_.load_ms_ += std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - started_)
+                                       .count();
+        }
+    };
 
 public:
     /** A loaded face's file, so SVG text can draw and measure the face this engine resolved. */
@@ -175,6 +205,7 @@ private:
         const FaceKey key{family, style, weight};
         if (const auto found = processed_.find(key); found != processed_.end())
             return found->second;
+        const LoadScope load(*this);
         if (load_fallbacks_ && deferred_fallback_families_.contains(family)) {
             ensure_fallbacks();
             if (const auto found = processed_.find(key); found != processed_.end())
@@ -224,6 +255,11 @@ public:
 
     UiFontCascade* cascade() const { return cascade_; }
 
+    /** Whether to time face resolution and loads for the CPU profile (`take_load_ms`). */
+    void time_loads(bool enabled) { time_loads_ = enabled; }
+    /** The milliseconds of face resolution and loads since the last call. */
+    double take_load_ms() { return std::exchange(load_ms_, 0.0); }
+
     void set_fallback_loader(std::function<void()> loader,
                              std::initializer_list<std::string_view> deferred_families = {}) {
         load_fallbacks_ = std::move(loader);
@@ -236,6 +272,7 @@ public:
     void ensure_fallbacks() {
         if (!load_fallbacks_)
             return;
+        const LoadScope load(*this);
         auto loader = std::exchange(load_fallbacks_, {});
         deferred_fallback_families_.clear();
         loader();
@@ -252,6 +289,7 @@ public:
     }
     bool LoadFontFace(const Rml::String& path, int index, bool fallback,
                       Rml::Style::FontWeight weight) override {
+        const LoadScope load(*this);
         const bool loaded = renderer_.LoadFontFace(path, index, fallback, weight);
         if (loaded)
             clear_handle_caches();
@@ -260,6 +298,7 @@ public:
     bool LoadFontFace(const Rml::String& path, int index, const Rml::String& family,
                       Rml::Style::FontStyle style, Rml::Style::FontWeight weight,
                       bool fallback) override {
+        const LoadScope load(*this);
         const bool loaded = renderer_.LoadFontFace(path, index, family, style, weight, fallback);
         if (loaded) {
             const FaceKey key{Rml::StringUtilities::ToLower(family), style, weight};
@@ -306,6 +345,7 @@ public:
     bool LoadFontFace(Rml::Span<const Rml::byte> bytes, int index, const Rml::String& family,
                       Rml::Style::FontStyle style, Rml::Style::FontWeight weight,
                       bool fallback) override {
+        const LoadScope load(*this);
         const bool loaded = renderer_.LoadFontFace(bytes, index, family, style, weight, fallback);
         if (loaded) {
             processed_.insert_or_assign(

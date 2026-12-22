@@ -1799,6 +1799,7 @@ void UiRmlRuntime::record_projected_revisions() {
 
 bool UiRmlRuntime::sync_text_updates() {
     auto& cpu = render_interface.cpu;
+    const UiCpuProfile::Timer tree_timer(cpu, cpu.phases.tree);
     const auto fallback = [&](const char* reason, std::uint32_t node = invalid_handle) {
         if (cpu.enabled) {
             cpu.sample.text_path = reason;
@@ -1880,6 +1881,7 @@ bool UiRmlRuntime::sync_text_updates() {
 bool UiRmlRuntime::sync_inline_updates() {
     inline_touched_intrinsic = false;
     auto& cpu = render_interface.cpu;
+    const UiCpuProfile::Timer tree_timer(cpu, cpu.phases.tree);
     const auto fail = [&](const char* reason, const UiElementRecord* rec = nullptr,
                           std::uint32_t node = invalid_handle) {
         if (cpu.enabled) {
@@ -1901,8 +1903,14 @@ bool UiRmlRuntime::sync_inline_updates() {
         projected_root_children != engine.ui_root_children) {
         return fail("size-or-roots");
     }
-    if (private_style_rules_dirty || svg_style_sheet_dirty) {
+    if (private_styles_pending())
         return fail("style-rules-dirty");
+    // A sheet swap restyles every inline SVG. A metric flush leaves that to the paint, as
+    // `sync_tree` does for it: the restyle stays pending, and this update needs no tree walk.
+    if (svg_style_sheet_dirty) {
+        if (!defer_non_target_svg())
+            return fail("style-rules-dirty");
+        deferred_paint_svg = true;
     }
     const std::size_t old_projected_size = projected_elements.size();
     std::vector<std::uint32_t> struct_parents;
@@ -2941,6 +2949,7 @@ void UiRmlRuntime::ensure_connected_indices_clean() {
 }
 
 void UiRmlRuntime::sync_tree() {
+    const UiCpuProfile::Timer tree_timer(render_interface.cpu, render_interface.cpu.phases.tree);
     ensure_projection_size();
     if (engine.ui_document_roots.active()) {
         const auto& roots = engine.ui_document_roots;
@@ -2953,7 +2962,7 @@ void UiRmlRuntime::sync_tree() {
     const bool records_only_changed =
         engine.ui_revision != projected_revision &&
         engine.ui_only_records_changed_since(projected_revision, projected_record_revision);
-    const bool sparse = !private_style_rules_dirty && records_only_changed;
+    const bool sparse = !private_styles_pending() && records_only_changed;
     const bool dom_input_unchanged = dom_input_revision() == projected_dom_input_revision;
 
     // Sparse fast path: handles both non-structural updates (attributes, classes, styles,
@@ -3802,18 +3811,28 @@ void UiRmlRuntime::sync_tree() {
                                      *projected_elements[root_index].element, false, true);
                 }
             }
-            if (private_style_rules_dirty) {
+            if (private_styles_pending()) {
+                // Without a recheck of every element, the changed private rules reach only the
+                // elements their buckets collect; an element not styled yet takes its first.
+                const bool every_element = private_style_rules_dirty;
                 ensure_connected_indices_clean();
                 for (const std::uint32_t idx : connected_indices) {
                     if (idx >= projected_elements.size() || idx >= engine.ui_elements.size())
                         continue;
                     const auto& rec = engine.ui_elements[idx];
-                    if (rec.retired || rec.tag == "#text" || rec.tag == "style" ||
-                        !projected_elements[idx].element)
+                    const auto& slot = projected_elements[idx];
+                    if (rec.retired || rec.tag == "#text" || rec.tag == "style" || !slot.element)
                         continue;
+                    if (!every_element && !slot.needs_initial_style_replay) {
+                        collect_rule_candidates(private_rule_changes, rec, *slot.element,
+                                                rule_candidates_scratch);
+                        if (rule_candidates_scratch.empty())
+                            continue;
+                    }
                     sync_private_style(UiElementHandle{idx, rec.generation});
                 }
                 private_style_rules_dirty = false;
+                private_rule_changes.clear();
             }
             if (svg_style_sheet_dirty) {
                 if (svg_elements_list_dirty)
@@ -3887,7 +3906,7 @@ void UiRmlRuntime::sync_tree() {
             pending_reparents.emplace(index, parent->RemoveChild(projected.element));
     }
 
-    const bool full_style_recheck = private_style_rules_dirty;
+    const bool full_style_recheck = private_styles_pending();
     sync_updated_count = 0;
     sync_resolved_count = 0;
     tree_structure_or_selector_changed = false;
@@ -3951,6 +3970,7 @@ void UiRmlRuntime::sync_tree() {
     last_sync_was_full = full_style_recheck;
     last_sync_pruned = pruned_any;
     private_style_rules_dirty = false;
+    private_rule_changes.clear();
     svg_style_sheet_dirty = false;
     if (full_style_recheck || svg_structure_changed)
         refresh_svg_elements();
@@ -4281,6 +4301,11 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
                 update_one(index, true);
             };
             add_target(metric_target.value);
+            for (const UiElementHandle extra : metric_batch) {
+                if (extra.value < engine.ui_elements.size())
+                    engine.ui_elements[extra.value].client_rect_requested = true;
+                add_target(extra.value);
+            }
         } else if (lazy_client_rects && !force_full) {
             last_metrics_full = false;
             ensure_connected_indices_clean();
