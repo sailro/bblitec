@@ -177,6 +177,9 @@ export function shaderUniformSlots(uniforms: string[]): Array<{
     });
 }
 
+/** The struct the prelude declares a vertex stage's attributes in. */
+export const shaderVertexInputStruct = "VertexInput";
+
 export interface ShaderWgslPreludeSpec {
     uniformBlocks: Array<{
         structName: string;
@@ -282,7 +285,7 @@ export function emitShaderWgslPrelude(spec: ShaderWgslPreludeSpec): string[] {
     if (spec.vertexAttributes) {
         sections.push(
             [
-                "struct VertexInput {",
+                `struct ${shaderVertexInputStruct} {`,
                 ...spec.vertexAttributes.map(
                     ({ name, location, type }) =>
                         `    @location(${location}) ${name}: ${type},`,

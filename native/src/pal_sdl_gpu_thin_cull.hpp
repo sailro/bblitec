@@ -18,7 +18,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -51,11 +53,22 @@ struct SdlThinCullEntry {
     OwnedSdlBuffer visible_matrices{};
     OwnedSdlBuffer visible_colors{};
     OwnedSdlBuffer indirect_args{};
+    /** A staged cull's payload records, `stage_record_capacity` `vec4<f32>`; none until one runs. */
+    OwnedSdlBuffer stage_records{};
     std::uint32_t capacity = 0;
+    std::size_t stage_record_capacity = 0;
 };
+
+/** A draw keeps its own vertex stage below these; an instance stage pays per instance. */
+inline constexpr std::uint32_t thin_cull_stage_min_indices = 16u;
+inline constexpr std::uint32_t thin_cull_stage_min_instances = 256u;
+/** The vertex buffer slot a staged pipeline reads its payload records from. */
+inline constexpr Uint32 thin_cull_stage_buffer_slot = static_cast<Uint32>(vertex_streams.size());
+inline constexpr std::uint32_t thin_cull_unstaged = (std::numeric_limits<std::uint32_t>::max)();
 
 struct SdlThinCullJob {
     std::uint32_t mesh_handle = invalid_handle;
+    SdlThinCullEntry* entry = nullptr;
     std::uint32_t first_item = (std::numeric_limits<std::uint32_t>::max)();
     SDL_GPUBuffer* src_matrices = nullptr;
     SDL_GPUBuffer* src_colors = nullptr;
@@ -68,6 +81,9 @@ struct SdlThinCullJob {
     double color_version = 0.0;
     bool has_color = false;
     ThinCullParams params{};
+    /** Index in `GpuThinCullState::stage_inputs`, or `thin_cull_unstaged`. */
+    std::uint32_t stage = thin_cull_unstaged;
+    SDL_GPUBuffer* dst_records = nullptr;
 };
 
 struct SdlThinCullCompleted {
@@ -82,6 +98,8 @@ struct SdlThinCullCompleted {
     SDL_GPUBuffer* visible_matrices = nullptr;
     SDL_GPUBuffer* visible_colors = nullptr;
     SDL_GPUBuffer* indirect_args = nullptr;
+    std::uint32_t stage = thin_cull_unstaged;
+    SDL_GPUBuffer* stage_records = nullptr;
 };
 
 /** Pre-resolved compute slot indices for one thin-cull pipeline variant. */
@@ -97,6 +115,88 @@ struct SdlThinCullPipelineLayout {
     bool resolved = false;
 };
 
+/**
+ * A staged variant's compute slots: the pin's own bindings, then the instance stage's in the
+ * bind group `ShaderInstanceStageInfo` names.
+ */
+struct SdlThinCullStageLayout {
+    struct Texture {
+        std::uint32_t declared = invalid_handle;
+        /** False for a texture the stage only loads: it binds the pipeline's fallback sampler. */
+        bool own_sampler = false;
+    };
+    struct Storage {
+        std::uint32_t slot = 0;
+        std::uint32_t declared = 0;
+    };
+    SdlThinCullPipelineLayout cull{};
+    /** `invalid_handle` when the instance stage reads no uniform. */
+    std::uint32_t uniform_slot = invalid_handle;
+    std::uint32_t records_slot = invalid_handle;
+    /** The declared sampler each compute sampler slot reads. */
+    std::vector<Texture> textures{};
+    std::vector<Storage> storage{};
+};
+
+/**
+ * A shader variant's instance stage: the cull entry that evaluates it (`<variant>.inst.comp`)
+ * and the vertex stage that reads its payload records (`<variant>.staged.vert`).
+ */
+struct SdlThinCullStageProgram {
+    std::uint8_t payload_count = 0;
+    bool colors = false;
+    std::shared_ptr<SdlComputePipeline> pipeline{};
+    SdlThinCullStageLayout layout{};
+    PinnedStageSlots vertex_slots{};
+    ShaderStageTextureSlots vertex_textures{};
+    ShaderTaskPipeline task{};
+
+    [[nodiscard]] StagedShaderVertex vertex() const noexcept {
+        return {&vertex_slots, &vertex_textures};
+    }
+};
+
+/** A variant's program, built once by whichever thread first asks for it. */
+struct SdlThinCullStageSlot {
+    std::once_flag loaded;
+    std::unique_ptr<SdlThinCullStageProgram> program{};
+};
+
+/** What one draw's instance stage reads beside the pin's own bindings. */
+struct SdlThinCullStageInputs {
+    SdlThinCullStageProgram* program = nullptr;
+    /** The variant's vertex uniform block, as the draw pushes it. */
+    std::vector<float> uniforms{};
+    /** In compute sampler-slot order. */
+    std::vector<SDL_GPUTextureSamplerBinding> textures{};
+    /** In `SdlThinCullStageLayout::storage` order. */
+    std::vector<SDL_GPUBuffer*> storage{};
+    /** False when a pass of this frame may rewrite a texture the stage samples. */
+    bool reusable = true;
+
+    void clear() noexcept {
+        program = nullptr;
+        uniforms.clear();
+        textures.clear();
+        storage.clear();
+        reusable = true;
+    }
+
+    /** Bit-identical inputs: the same stage over the same uniform bytes and resources. */
+    [[nodiscard]] bool same(const SdlThinCullStageInputs& other) const noexcept {
+        return program == other.program && uniforms.size() == other.uniforms.size() &&
+               (uniforms.empty() || std::memcmp(uniforms.data(), other.uniforms.data(),
+                                                uniforms.size() * sizeof(float)) == 0) &&
+               storage == other.storage &&
+               std::equal(textures.begin(), textures.end(), other.textures.begin(),
+                          other.textures.end(),
+                          [](const SDL_GPUTextureSamplerBinding& a,
+                             const SDL_GPUTextureSamplerBinding& b) {
+                              return a.texture == b.texture && a.sampler == b.sampler;
+                          });
+    }
+};
+
 struct GpuThinCullState {
     SDL_GPUDevice* device = nullptr;
     GpuBufferUploadBatch uploads;
@@ -104,8 +204,18 @@ struct GpuThinCullState {
     std::shared_ptr<SdlComputePipeline> pipeline_color{};
     SdlThinCullPipelineLayout layout_no_color{};
     SdlThinCullPipelineLayout layout_color{};
+    /** Keyed by shader variant, under `GpuState::shader_variant_mutex`. */
+    std::unordered_map<std::uint32_t, std::unique_ptr<SdlThinCullStageSlot>> stage_programs{};
+    /** This frame's stage inputs; jobs and completed culls index the first `stage_inputs_used`. */
+    std::vector<SdlThinCullStageInputs> stage_inputs{};
+    std::size_t stage_inputs_used = 0;
     /** Keyed by mesh handle. */
     std::unordered_map<std::uint32_t, SdlThinCullEntry> entries{};
+    /**
+     * Keyed by mesh handle: the outputs of the mesh's staged culls. They are apart from
+     * `entries` so that a frame's staged and unstaged culls of one mesh are both reusable.
+     */
+    std::unordered_map<std::uint32_t, SdlThinCullEntry> staged_entries{};
     std::vector<SDL_GPUBuffer*> scratch_ro{};
     std::vector<SDL_GPUStorageBufferReadWriteBinding> scratch_rw{};
     std::vector<SdlThinCullJob> scratch_jobs{};
@@ -124,6 +234,9 @@ struct SdlThinCullOverride {
     SDL_GPUBuffer* visible_colors = nullptr;
     SDL_GPUBuffer* indirect_args = nullptr;
     bool has_color = false;
+    /** Both set when the cull ran the draw's instance stage: it draws through `stage`. */
+    SDL_GPUBuffer* stage_records = nullptr;
+    SdlThinCullStageProgram* stage = nullptr;
 };
 
 struct SdlThinCullPassOverrides {
@@ -230,33 +343,33 @@ inline bool extract_thin_cull_frustum_planes(const std::array<float, 16>& m,
            write_thin_cull_plane(out[5], m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]);
 }
 
-inline SdlThinCullPipelineLayout
-resolve_thin_cull_pipeline_layout(const SdlComputePipeline& pipeline, bool has_color) {
-    if (pipeline.counts[0] != 0u || pipeline.counts[1] != 0u || pipeline.counts[3] != 0u) {
-        throw std::runtime_error("Unexpected texture/sampler slot in thin-instance cull shader.");
+/** Takes one of the pin's own group-0 bindings; false for any other slot. */
+inline bool assign_thin_cull_slot(SdlThinCullPipelineLayout& layout, const SdlComputeSlot& slot) {
+    if (slot.group != 0u)
+        return false;
+    if (slot.kind == 'b' && slot.binding == 3u) {
+        layout.uniform_slot = slot.index;
+    } else if (slot.kind == 'r' && slot.binding == 0u) {
+        layout.src_matrices_slot = slot.index;
+    } else if (slot.kind == 'r' && slot.binding == 4u) {
+        layout.src_colors_slot = slot.index;
+    } else if (slot.kind == 'w' && slot.binding == 1u) {
+        layout.dst_matrices_slot = slot.index;
+    } else if (slot.kind == 'w' && slot.binding == 2u) {
+        layout.dst_args_slot = slot.index;
+    } else if (slot.kind == 'w' && slot.binding == 5u) {
+        layout.dst_colors_slot = slot.index;
+    } else {
+        return false;
     }
-    SdlThinCullPipelineLayout layout{};
+    return true;
+}
+
+/** Refuses a cull stage that compiled without one of the pin's bindings. */
+inline void complete_thin_cull_layout(SdlThinCullPipelineLayout& layout,
+                                      const SdlComputePipeline& pipeline, bool has_color) {
     layout.ro_count = pipeline.counts[2];
     layout.rw_count = pipeline.counts[4];
-    for (const SdlComputeSlot& slot : pipeline.slots) {
-        if (slot.group != 0u)
-            throw std::runtime_error("Unexpected bind group in thin-instance cull shader.");
-        if (slot.kind == 'b' && slot.binding == 3u) {
-            layout.uniform_slot = slot.index;
-        } else if (slot.kind == 'r' && slot.binding == 0u) {
-            layout.src_matrices_slot = slot.index;
-        } else if (slot.kind == 'r' && slot.binding == 4u) {
-            layout.src_colors_slot = slot.index;
-        } else if (slot.kind == 'w' && slot.binding == 1u) {
-            layout.dst_matrices_slot = slot.index;
-        } else if (slot.kind == 'w' && slot.binding == 2u) {
-            layout.dst_args_slot = slot.index;
-        } else if (slot.kind == 'w' && slot.binding == 5u) {
-            layout.dst_colors_slot = slot.index;
-        } else {
-            throw std::runtime_error("Unexpected slot binding in thin-instance cull shader.");
-        }
-    }
     if (layout.uniform_slot == invalid_handle || layout.src_matrices_slot == invalid_handle ||
         layout.dst_matrices_slot == invalid_handle || layout.dst_args_slot == invalid_handle ||
         layout.src_matrices_slot >= layout.ro_count ||
@@ -269,6 +382,73 @@ resolve_thin_cull_pipeline_layout(const SdlComputePipeline& pipeline, bool has_c
         throw std::runtime_error("Incomplete color slot bindings in thin-instance cull shader.");
     }
     layout.resolved = true;
+}
+
+inline SdlThinCullPipelineLayout
+resolve_thin_cull_pipeline_layout(const SdlComputePipeline& pipeline, bool has_color) {
+    if (pipeline.counts[0] != 0u || pipeline.counts[1] != 0u || pipeline.counts[3] != 0u) {
+        throw std::runtime_error("Unexpected texture/sampler slot in thin-instance cull shader.");
+    }
+    SdlThinCullPipelineLayout layout{};
+    for (const SdlComputeSlot& slot : pipeline.slots) {
+        if (slot.group != 0u)
+            throw std::runtime_error("Unexpected bind group in thin-instance cull shader.");
+        if (!assign_thin_cull_slot(layout, slot))
+            throw std::runtime_error("Unexpected slot binding in thin-instance cull shader.");
+    }
+    complete_thin_cull_layout(layout, pipeline, has_color);
+    return layout;
+}
+
+/**
+ * A staged cull entry's slots. Its sidecar names no resource, so the instance stage's are
+ * known by the bindings the generated `ShaderInstanceStageInfo` states.
+ */
+inline SdlThinCullStageLayout
+resolve_thin_cull_stage_layout(const SdlComputePipeline& pipeline,
+                               const upstream::ShaderInstanceStageInfo& stage,
+                               std::size_t declared_samplers, std::size_t declared_storage) {
+    if (pipeline.counts[1] != 0u || pipeline.counts[3] != 0u)
+        throw std::runtime_error("Unexpected storage texture slot in an instance-stage cull.");
+    SdlThinCullStageLayout layout{};
+    layout.textures.resize(pipeline.counts[0]);
+    for (const SdlComputeSlot& slot : pipeline.slots) {
+        // A sampler row repeats its texture's pair.
+        if (slot.kind == 's' || assign_thin_cull_slot(layout.cull, slot))
+            continue;
+        if (slot.group != stage.resource_group)
+            throw std::runtime_error("Unexpected bind group in an instance-stage cull.");
+        if (slot.kind == 'b' && slot.binding == stage.uniform_binding) {
+            layout.uniform_slot = slot.index;
+        } else if (slot.kind == 'w' && slot.binding == stage.records_binding) {
+            layout.records_slot = slot.index;
+        } else if (slot.kind == 't' && slot.binding >= stage.first_sampler_binding &&
+                   slot.binding < stage.first_storage_binding &&
+                   (slot.binding - stage.first_sampler_binding) % 2u == 0u) {
+            layout.textures[slot.index] = {(slot.binding - stage.first_sampler_binding) / 2u,
+                                           slot.sampler_binding >= 0};
+        } else if (slot.kind == 'r' && slot.binding >= stage.first_storage_binding) {
+            layout.storage.push_back({slot.index, slot.binding - stage.first_storage_binding});
+        } else {
+            throw std::runtime_error("Unexpected slot binding in an instance-stage cull.");
+        }
+    }
+    complete_thin_cull_layout(layout.cull, pipeline, stage.colors);
+    const bool textures_declared =
+        std::all_of(layout.textures.begin(), layout.textures.end(),
+                    [&](const SdlThinCullStageLayout::Texture& texture) {
+                        return texture.declared < declared_samplers;
+                    });
+    const bool storage_declared =
+        std::all_of(layout.storage.begin(), layout.storage.end(),
+                    [&](const SdlThinCullStageLayout::Storage& storage) {
+                        return storage.declared < declared_storage &&
+                               storage.slot < layout.cull.ro_count;
+                    });
+    if (layout.records_slot == invalid_handle || layout.records_slot >= layout.cull.rw_count ||
+        !textures_declared || !storage_declared) {
+        throw std::runtime_error("Incomplete slot bindings in an instance-stage cull.");
+    }
     return layout;
 }
 
@@ -316,6 +496,19 @@ inline void ensure_thin_cull_entry_buffers(SDL_GPUDevice* device, SdlThinCullEnt
     }
 }
 
+/** Sizes a mesh's payload records for `payload_count` `vec4<f32>` per instance of its capacity. */
+inline void ensure_thin_cull_stage_records(SDL_GPUDevice* device, SdlThinCullEntry& entry,
+                                           std::uint8_t payload_count) {
+    const std::size_t records = static_cast<std::size_t>(entry.capacity) * payload_count;
+    if (entry.stage_records && entry.stage_record_capacity >= records)
+        return;
+    entry.stage_records = create_thin_cull_buffer(
+        device, SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
+        gpu_u32((std::max<std::size_t>)(records * 16u, 16u)),
+        "SDL_CreateGPUBuffer thin-cull stage records");
+    entry.stage_record_capacity = records;
+}
+
 inline const SdlComputePipeline& thin_cull_pipeline(GpuThinCullState& cull_state, bool has_color) {
     auto& slot = has_color ? cull_state.pipeline_color : cull_state.pipeline_no_color;
     auto& layout = has_color ? cull_state.layout_color : cull_state.layout_no_color;
@@ -336,8 +529,12 @@ inline const SdlComputePipeline& thin_cull_pipeline(GpuThinCullState& cull_state
 /**
  * Runs GPU frustum culling for all eligible opaque thin-instanced draws in one render pass.
  * Must be called BEFORE `SDL_BeginGPURenderPass`.
+ *
+ * `stage_of(draw, mesh, inputs)` fills a draw's instance-stage inputs and returns whether its
+ * cull runs that stage; a pass that gives none culls every draw for its own vertex stage. A
+ * mesh's items share one cull, so it is staged only while all of them give the same inputs.
  */
-template <class BindBuffers>
+template <class BindBuffers, class StageOf = std::nullptr_t>
 inline SdlThinCullPassOverrides
 run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
                            const Scene& draw_context, Engine& engine,
@@ -345,7 +542,7 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
                            const ShaderPassMatrices& pass_matrices,
                            const upstream::RenderDrawList& opaque_list,
                            std::vector<GpuMesh>& draw_meshes, BindBuffers bind_thin_buffers,
-                           bool allow_colors = true) {
+                           bool allow_colors = true, [[maybe_unused]] StageOf stage_of = nullptr) {
     SdlThinCullPassOverrides result{};
     const auto cull_detail = state.frame0_enc_details.scope(Frame0EncodeDetail::thin_cull);
     bool any_opted_in = false;
@@ -379,25 +576,33 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
     GpuThinCullState& cull_state = *state.thin_cull;
     if (cull_state.cached_frame_serial != state.encode_frame_serial) {
         cull_state.frame_completed.clear();
+        cull_state.stage_inputs_used = 0;
         cull_state.cached_frame_serial = state.encode_frame_serial;
     }
+    auto& stage_inputs = cull_state.stage_inputs;
     auto& jobs = cull_state.scratch_jobs;
     auto& job_items = cull_state.scratch_job_items;
     jobs.clear();
     job_items.clear();
 
     // Sizes a mesh's shared outputs; a buffer it replaces leaves this frame's reusable culls.
-    const auto ensure_entry = [&](SdlThinCullEntry& entry, std::uint32_t capacity, bool has_color) {
+    const auto ensure_entry = [&](SdlThinCullEntry& entry, std::uint32_t capacity, bool has_color,
+                                  std::uint8_t payload_count = 0u) {
         const SDL_GPUBuffer* const matrices = entry.visible_matrices.get();
         const SDL_GPUBuffer* const colors = entry.visible_colors.get();
+        const SDL_GPUBuffer* const records = entry.stage_records.get();
         detail::ensure_thin_cull_entry_buffers(state.device, entry, capacity, has_color);
+        if (payload_count != 0u)
+            detail::ensure_thin_cull_stage_records(state.device, entry, payload_count);
         const bool matrices_replaced = matrices && matrices != entry.visible_matrices.get();
         const bool colors_replaced = colors && colors != entry.visible_colors.get();
-        if (!matrices_replaced && !colors_replaced)
+        const bool records_replaced = records && records != entry.stage_records.get();
+        if (!matrices_replaced && !colors_replaced && !records_replaced)
             return;
         std::erase_if(cull_state.frame_completed, [&](const SdlThinCullCompleted& prev) {
             return (matrices_replaced && prev.visible_matrices == matrices) ||
-                   (colors_replaced && prev.visible_colors == colors);
+                   (colors_replaced && prev.visible_colors == colors) ||
+                   (records_replaced && prev.stage_records == records);
         });
     };
 
@@ -428,10 +633,28 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         if (!mesh.instances || instance_count == 0u || mesh.index_count == 0u)
             continue;
 
+        // The draw's instance stage, uncommitted until a job of this pass runs it.
+        std::uint32_t stage = thin_cull_unstaged;
+        if constexpr (!std::is_null_pointer_v<StageOf>) {
+            if (mesh.index_count >= thin_cull_stage_min_indices &&
+                instance_count >= thin_cull_stage_min_instances) {
+                if (cull_state.stage_inputs_used == stage_inputs.size())
+                    stage_inputs.emplace_back();
+                SdlThinCullStageInputs& candidate = stage_inputs[cull_state.stage_inputs_used];
+                candidate.clear();
+                if (stage_of(draw, mesh, candidate))
+                    stage = static_cast<std::uint32_t>(cull_state.stage_inputs_used);
+            }
+        }
+        // A stage that reads the instances' colours culls them with the matrices.
+        [[maybe_unused]] const bool stage_colors =
+            stage != thin_cull_unstaged && stage_inputs[stage].program->colors;
+
         SDL_GPUBuffer* src_colors = nullptr;
         bool has_color = false;
 #if BBLITE_GPU_INSTANCE_COLORS
-        if (allow_colors && draw.item.material_kind != upstream::RenderMaterialKind::node &&
+        if ((allow_colors || stage_colors) &&
+            draw.item.material_kind != upstream::RenderMaterialKind::node &&
             mesh.instance_colors != nullptr && mesh.thin_pool->colors &&
             mesh.instance_color_owner) {
             const auto* color_storage =
@@ -445,6 +668,8 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
 #else
         (void)allow_colors;
 #endif
+        if (stage != thin_cull_unstaged && stage_inputs[stage].program->colors != has_color)
+            stage = thin_cull_unstaged;
         const std::uint32_t mesh_handle = draw.item.mesh.value;
         auto existing = std::find_if(jobs.begin(), jobs.end(), [&](const SdlThinCullJob& queued) {
             return queued.mesh_handle == mesh_handle;
@@ -452,12 +677,18 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         if (existing != jobs.end()) {
             add_job_item(*existing, draw.item_index);
             if (has_color && !existing->has_color) {
-                SdlThinCullEntry& entry = cull_state.entries[mesh_handle];
+                SdlThinCullEntry& entry = *existing->entry;
                 ensure_entry(entry, existing->target_capacity, true);
                 existing->src_colors = src_colors;
                 existing->dst_colors = entry.visible_colors.get();
                 existing->color_version = mesh.thin_pool->color_version;
                 existing->has_color = true;
+            }
+            if (existing->stage != thin_cull_unstaged &&
+                (stage == thin_cull_unstaged ||
+                 !stage_inputs[existing->stage].same(stage_inputs[stage]) ||
+                 stage_inputs[existing->stage].program->colors != existing->has_color)) {
+                existing->stage = thin_cull_unstaged;
             }
             continue;
         }
@@ -493,16 +724,28 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
                     std::memcmp(&prev.color_version, &color_version, sizeof(color_version)) != 0) {
                     return false;
                 }
+                // A staged cull drops the instances its stage collapses and orders its
+                // records with the matrices: only a draw with identical stage inputs reads it.
+                if ((prev.stage == thin_cull_unstaged) != (stage == thin_cull_unstaged))
+                    return false;
+                if (stage != thin_cull_unstaged &&
+                    (!stage_inputs[prev.stage].reusable || !stage_inputs[stage].reusable ||
+                     !stage_inputs[prev.stage].same(stage_inputs[stage]))) {
+                    return false;
+                }
                 return std::memcmp(&prev.params, &params, sizeof(ThinCullParams)) == 0;
             });
         if (completed != cull_state.frame_completed.end()) {
             if (!result.find(draw.item_index)) {
+                const bool staged = completed->stage != thin_cull_unstaged;
                 result.items.push_back(SdlThinCullOverride{
                     draw.item_index,
                     completed->visible_matrices,
                     has_color ? completed->visible_colors : nullptr,
                     completed->indirect_args,
                     has_color,
+                    staged ? completed->stage_records : nullptr,
+                    staged ? stage_inputs[completed->stage].program : nullptr,
                 });
             }
             continue;
@@ -512,8 +755,26 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
             mesh.thin_pool->capacity > 0.0 ? gpu_u32(gpu_size(mesh.thin_pool->capacity)) : 0u;
         const std::uint32_t target_capacity = (std::max)(instance_count, pool_capacity);
 
-        SdlThinCullEntry& entry = cull_state.entries[mesh_handle];
-        ensure_entry(entry, target_capacity, has_color);
+        SdlThinCullEntry& entry = (stage != thin_cull_unstaged ? cull_state.staged_entries
+                                                               : cull_state.entries)[mesh_handle];
+        SdlThinCullJob job{};
+        job.mesh_handle = mesh_handle;
+        job.entry = &entry;
+        // This job rewrites the mesh's outputs, so the items of this pass that took an earlier
+        // pass's cull of them join it, and it then culls for every vertex stage.
+        const SDL_GPUBuffer* const shared_matrices = entry.visible_matrices.get();
+        const std::size_t rejoined =
+            std::erase_if(result.items, [&](const SdlThinCullOverride& item) {
+                if (!shared_matrices || item.visible_matrices != shared_matrices)
+                    return false;
+                add_job_item(job, item.item_index);
+                return true;
+            });
+        if (rejoined != 0u)
+            stage = thin_cull_unstaged;
+        ensure_entry(entry, target_capacity, has_color,
+                     stage != thin_cull_unstaged ? stage_inputs[stage].program->payload_count
+                                                 : std::uint8_t{0});
 
         // In place, like the dispatch's own writes: cycling would allocate a backing buffer
         // for every pass that culls the mesh in this command buffer.
@@ -521,8 +782,6 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         cull_state.uploads.update(entry.indirect_args.get(), 0u, reset_args.data(),
                                   sizeof(reset_args));
 
-        SdlThinCullJob job{};
-        job.mesh_handle = mesh_handle;
         add_job_item(job, draw.item_index);
         job.src_matrices = mesh.instances;
         job.src_colors = src_colors;
@@ -535,6 +794,11 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         job.color_version = color_version;
         job.has_color = has_color;
         job.params = params;
+        if (stage != thin_cull_unstaged) {
+            job.stage = stage;
+            job.dst_records = entry.stage_records.get();
+            ++cull_state.stage_inputs_used;
+        }
         jobs.push_back(job);
     }
 
@@ -557,10 +821,15 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
 
     result.items.reserve(result.items.size() + jobs.size());
     for (const SdlThinCullJob& job : jobs) {
+        const SdlThinCullStageInputs* const stage =
+            job.stage != thin_cull_unstaged ? &stage_inputs[job.stage] : nullptr;
         const SdlComputePipeline& pipeline =
-            detail::thin_cull_pipeline(cull_state, job.has_color);
+            stage ? *stage->program->pipeline
+                  : detail::thin_cull_pipeline(cull_state, job.has_color);
         const SdlThinCullPipelineLayout& layout =
-            job.has_color ? cull_state.layout_color : cull_state.layout_no_color;
+            stage            ? stage->program->layout.cull
+            : job.has_color ? cull_state.layout_color
+                            : cull_state.layout_no_color;
 
         cull_state.scratch_ro.assign(layout.ro_count, nullptr);
         cull_state.scratch_rw.assign(layout.rw_count, {});
@@ -577,6 +846,17 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
 
         SdlGpuWriteDevice{}.write_compute_uniform(
             command, layout.uniform_slot, &job.params, static_cast<Uint32>(sizeof(ThinCullParams)));
+        if (stage) {
+            const SdlThinCullStageLayout& stage_layout = stage->program->layout;
+            cull_state.scratch_rw[stage_layout.records_slot] = {job.dst_records, false, 0, 0, 0};
+            for (std::size_t index = 0; index < stage_layout.storage.size(); ++index)
+                cull_state.scratch_ro[stage_layout.storage[index].slot] = stage->storage[index];
+            if (stage_layout.uniform_slot != invalid_handle) {
+                SdlGpuWriteDevice{}.write_compute_uniform(
+                    command, stage_layout.uniform_slot, stage->uniforms.data(),
+                    static_cast<Uint32>(stage->uniforms.size() * sizeof(float)));
+            }
+        }
 
         SdlComputePass compute_pass{SDL_BeginGPUComputePass(
             command, nullptr, 0u, cull_state.scratch_rw.data(),
@@ -587,6 +867,10 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         if (!cull_state.scratch_ro.empty()) {
             SDL_BindGPUComputeStorageBuffers(compute_pass, 0u, cull_state.scratch_ro.data(),
                                              static_cast<Uint32>(cull_state.scratch_ro.size()));
+        }
+        if (stage && !stage->textures.empty()) {
+            SDL_BindGPUComputeSamplers(compute_pass, 0u, stage->textures.data(),
+                                       static_cast<Uint32>(stage->textures.size()));
         }
         const Uint32 workgroups_x = (job.params.count + 63u) / 64u;
         SDL_DispatchGPUCompute(compute_pass, workgroups_x, 1u, 1u);
@@ -610,6 +894,8 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
             job.dst_matrices,
             job.dst_colors,
             job.dst_args,
+            job.stage,
+            stage ? job.dst_records : nullptr,
         });
 
         for (std::uint32_t idx = job.first_item; idx != kNoNextItem; idx = job_items[idx].second) {
@@ -619,6 +905,8 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
                 job.dst_colors,
                 job.dst_args,
                 job.has_color,
+                stage ? job.dst_records : nullptr,
+                stage ? stage->program : nullptr,
             });
         }
     }

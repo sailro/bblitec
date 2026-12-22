@@ -3184,3 +3184,27 @@ const instanceColorAttribute: {
     location: number;
     type: ShaderType;
 } = { name: "instanceColor", location: 20, type: "vec4<f32>" };
+
+/**
+ * Every instance lane with the thin-instance record its value is one part
+ * of: a matrix column, or the colour.
+ */
+export const shaderInstanceLanes: ReadonlyArray<{
+    name: string;
+    location: number;
+    record: "matrix" | "color";
+    column: number;
+}> = [
+    ...instanceAttributes.map(({ name, location }, column) => ({
+        name,
+        location,
+        record: "matrix" as const,
+        column,
+    })),
+    {
+        name: instanceColorAttribute.name,
+        location: instanceColorAttribute.location,
+        record: "color",
+        column: 0,
+    },
+];

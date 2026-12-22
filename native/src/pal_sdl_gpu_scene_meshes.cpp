@@ -227,7 +227,14 @@ void sync_shader_storage_buffers(GpuState& state, const Engine& engine,
         engine.storage_buffers, state.storage_buffers, [&] { ++state.storage_cache_serial; },
         [&](SDL_GPUBuffer* buffer) { SDL_ReleaseGPUBuffer(state.device, buffer); },
         [&](const void* bytes, std::size_t size) {
-            return uploads.upload(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, bytes, size);
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+            // A variant's instance stage reads the material's buffers in the cull pass too.
+            constexpr SDL_GPUBufferUsageFlags usage =
+                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+#else
+            constexpr SDL_GPUBufferUsageFlags usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+#endif
+            return uploads.upload(usage, bytes, size);
         },
         [&](SDL_GPUBuffer* buffer, const void* bytes, std::size_t size) {
             uploads.update(buffer, bytes, size);
@@ -291,53 +298,69 @@ SDL_GPUSampler* sdl_render_texture_sampler(GpuState& state, const TextureSampler
                                   });
 }
 
+SDL_GPUTextureSamplerBinding
+shader_material_texture_binding(GpuState& state, const Engine& engine,
+                                const MaterialRecord& material,
+                                const upstream::ShaderVariantInfo& info,
+                                const std::vector<SDL_GPUTextureSamplerBinding>& uploaded,
+                                std::string_view name, std::size_t slot, bool* target_out) {
+    if (slot == std::numeric_limits<std::size_t>::max())
+        gpu_error(shader_sampler_unmapped(info, std::string(name)).c_str());
+    const auto owner = shader_slot_owner(engine, material, ShaderDeclarationList::samplers,
+                                         static_cast<std::uint32_t>(slot));
+#if BBLITE_SHADOWS_CSM
+    if (owner.slot < owner.material.shader_csm_textures.size() &&
+        owner.material.shader_csm_textures[owner.slot].value != invalid_handle) {
+#if BBLITE_SHADOW_RECEIVERS
+        if (target_out)
+            *target_out = true;
+        return csm_receiver_binding(state, owner.material.shader_csm_textures[owner.slot]);
+#else
+        gpu_error("Shader CSM texture in a build with no shadow receiver.");
+#endif
+    }
+#endif
+    // Resolve targets per draw so resize/rebuild replaces both stages' views.
+    if (owner.slot < owner.material.shader_render_textures.size() &&
+        owner.material.shader_render_textures[owner.slot]) {
+        const RenderTextureRef& reference = *owner.material.shader_render_textures[owner.slot];
+        if (target_out)
+            *target_out = true;
+#if BBLITE_RENDER_TASK_TRANSMISSION
+        if (reference.source == RenderTextureSource::transmission_color ||
+            reference.source == RenderTextureSource::transmission_depth)
+            return task_transmission_binding(state, engine, reference);
+#endif
+        SDL_GPUTexture* texture = sdl_shader_render_texture(state, engine, reference);
+        // The pin binds the texture's own sampler (`tex.sampler`).
+        const TextureSamplerState* written = render_texture_sampler(engine, reference);
+        return {texture,
+                written ? sdl_render_texture_sampler(state, *written) : state.ground_sampler};
+    }
+    if (slot >= uploaded.size())
+        gpu_error(shader_sampler_shortfall(info, uploaded.size()).c_str());
+    const auto binding = uploaded[slot];
+    if (!binding.texture || !binding.sampler) {
+        gpu_error(
+            (std::string("Shader material texture '") + std::string(name) + "' is not ready.")
+                .c_str());
+    }
+    return binding;
+}
+
 void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                                    [[maybe_unused]] const Scene& scene, const Engine& engine,
                                    MaterialHandle material_handle, std::uint32_t variant,
-                                   const GpuMesh& mesh, bool no_discard) {
+                                   const GpuMesh& mesh, bool no_discard,
+                                   const StagedShaderVertex* staged) {
     const MaterialRecord& material = handle_at(engine.materials, material_handle);
     const auto& uploaded = shader_draw_textures(state.shared_shader_material_textures,
                                                 mesh.shared_shader_textures, material_handle)
                                .bindings;
     const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
-    const auto resolve = [&](const std::string& name,
-                             std::size_t slot) -> SDL_GPUTextureSamplerBinding {
-        if (slot == std::numeric_limits<std::size_t>::max())
-            gpu_error(shader_sampler_unmapped(info, name).c_str());
-        const auto owner = shader_slot_owner(engine, material, ShaderDeclarationList::samplers,
-                                             static_cast<std::uint32_t>(slot));
-#if BBLITE_SHADOWS_CSM
-        if (owner.slot < owner.material.shader_csm_textures.size() &&
-            owner.material.shader_csm_textures[owner.slot].value != invalid_handle) {
-#if BBLITE_SHADOW_RECEIVERS
-            return csm_receiver_binding(state, owner.material.shader_csm_textures[owner.slot]);
-#else
-            gpu_error("Shader CSM texture in a build with no shadow receiver.");
-#endif
-        }
-#endif
-        // Resolve targets per draw so resize/rebuild replaces both stages' views.
-        if (owner.slot < owner.material.shader_render_textures.size() &&
-            owner.material.shader_render_textures[owner.slot]) {
-            const RenderTextureRef& reference = *owner.material.shader_render_textures[owner.slot];
-#if BBLITE_RENDER_TASK_TRANSMISSION
-            if (reference.source == RenderTextureSource::transmission_color ||
-                reference.source == RenderTextureSource::transmission_depth)
-                return task_transmission_binding(state, engine, reference);
-#endif
-            SDL_GPUTexture* texture = sdl_shader_render_texture(state, engine, reference);
-            // The pin binds the texture's own sampler (`tex.sampler`).
-            const TextureSamplerState* written = render_texture_sampler(engine, reference);
-            return {texture,
-                    written ? sdl_render_texture_sampler(state, *written) : state.ground_sampler};
-        }
-        if (slot >= uploaded.size())
-            gpu_error(shader_sampler_shortfall(info, uploaded.size()).c_str());
-        const auto binding = uploaded[slot];
-        if (!binding.texture || !binding.sampler)
-            gpu_error(
-                (std::string("Shader material texture '") + name + "' is not ready.").c_str());
-        return binding;
+    const auto resolve = [&](const std::string& name, std::size_t slot) {
+        return shader_material_texture_binding(state, engine, material, info, uploaded, name,
+                                               slot);
     };
     // Active sidecars also handle texture-free shadow casters and textureLoad slots.
     const auto bind = [&](const PinnedStageSlots& stage, const ShaderStageTextureSlots& declared,
@@ -353,7 +376,8 @@ void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
             &state.pass_uniforms);
     };
     ensure_shader_variant_slots(state, variant);
-    bind(state.shader_vertex_slots[variant], state.shader_vertex_texture_slots[variant], false,
+    bind(staged ? *staged->slots : state.shader_vertex_slots[variant],
+         staged ? *staged->textures : state.shader_vertex_texture_slots[variant], false,
          "shader vertex");
     bind(no_discard ? state.shader_fragment_no_discard_slots[variant]
                     : state.shader_fragment_slots[variant],

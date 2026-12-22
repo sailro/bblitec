@@ -706,6 +706,15 @@ struct ShaderStageTextureSlots {
     std::vector<std::size_t> storage_buffers;
 };
 
+/**
+ * The vertex stage a shader draw binds in place of its variant's own: the staged one
+ * (`<variant>.staged.vert`) of a draw whose instance stage ran in its cull.
+ */
+struct StagedShaderVertex {
+    const PinnedStageSlots* slots = nullptr;
+    const ShaderStageTextureSlots* textures = nullptr;
+};
+
 /** Cached `[min, max]` f32 summary for one read-only storage buffer slot/version. */
 struct StorageFloatRangeCache {
     std::uint64_t version = 0;
@@ -1811,6 +1820,8 @@ struct GpuState : SdlGpuDevice {
         std::uint32_t variant = invalid_handle;
         bool fragment = false;
         bool no_discard = false;
+        /** The buffers of the variant's staged vertex stage. */
+        bool staged = false;
         std::vector<SDL_GPUBuffer*> buffers;
     };
     using CachedShaderStorageSlot = AssociativeCacheSlot<CachedShaderStorageEntry, 4>;
@@ -2206,11 +2217,24 @@ SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
                                      const upstream::ShaderVariantInfo& info,
                                      const std::string& name);
 
+/**
+ * A declared sampler's live binding: a CSM receiver, a render or transmission target, or the
+ * material's upload. `target_out` is set when a pass of the frame renders the texture.
+ */
+SDL_GPUTextureSamplerBinding
+shader_material_texture_binding(GpuState& state, const Engine& engine,
+                                const MaterialRecord& material,
+                                const upstream::ShaderVariantInfo& info,
+                                const std::vector<SDL_GPUTextureSamplerBinding>& uploaded,
+                                std::string_view name, std::size_t slot,
+                                bool* target_out = nullptr);
+
 /** Bind ordinary shader textures and resolve CSM pseudo-textures live. */
 void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                                    [[maybe_unused]] const Scene& scene, const Engine& engine,
                                    MaterialHandle material, std::uint32_t variant,
-                                   const GpuMesh& mesh, bool no_discard = false);
+                                   const GpuMesh& mesh, bool no_discard = false,
+                                   const StagedShaderVertex* staged = nullptr);
 
 // Geometry-task helpers shared by the PBR and Standard variant
 // pipelines; the definitions sit with the transmission helpers below.

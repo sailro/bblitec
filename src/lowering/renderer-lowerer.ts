@@ -30,9 +30,11 @@ import type {
     GeometryOutputTaskManifest,
 } from "../compiler/types.js";
 import {
+    emitNativeInstanceStage,
     emitNativeWgslProgram,
     specializeNoDiscardFragment,
     stripDeadBlendFragment,
+    type NativeInstanceStage,
 } from "../shader-wgsl-emitter.js";
 import {
     pinnedShaderDefineText,
@@ -45,6 +47,7 @@ import {
     shaderSystemMatrixTable,
 } from "../shader-ir.js";
 import type {
+    ShaderIrProgram,
     ShaderProgramReflection,
     ShaderSystemMatrix,
 } from "../shader-ir.js";
@@ -238,11 +241,15 @@ const cameraViewportModule = "src/camera/viewport.ts";
 const rgbdDecodeModule = "src/loader-env/rgbd-decode.ts";
 const surfaceModule = "src/engine/surface.ts";
 const sceneUniformsSourceModule = "src/shader/scene-uniforms.ts";
+const thinInstanceCullModule = "src/mesh/thin-instance-gpu-culling.ts";
 
 interface LoweredShader {
     output: string;
     data: string;
     positionFirst?: boolean;
+    /** A compute module names its family and its entry point. */
+    family?: "compute";
+    entryPoint?: string;
 }
 
 /** The `mesh.renderOrder ?? …` opaque and transparent arms of one module. */
@@ -716,7 +723,68 @@ function lowerTransparentBucketPredicate(
 const compiledSceneUniformsWgslCache = new Map<string, string>();
 
 export class RendererLowerer {
+    /** Each program's instance-stage split, by name; undefined where it keeps its one vertex stage. */
+    private readonly instanceStages = new Map<
+        string,
+        NativeInstanceStage | undefined
+    >();
+
     public constructor(private readonly context: LoweringContext) {}
+
+    /** The text of one of the pinned cull module's WGSL constants, through the constants it splices. */
+    private pinnedCullWgsl(name: string): string {
+        const file = this.context.sourceFile(thinInstanceCullModule);
+        const initializer = this.context.moduleScopeConstant(file, name);
+        if (!initializer)
+            return this.context.contractError(
+                file,
+                `Expected ${thinInstanceCullModule} to declare ${name}.`,
+            );
+        const value = this.context.unwrapExpression(initializer);
+        if (!ts.isTemplateExpression(value))
+            return this.context.stringValue(value, file);
+        return (
+            value.head.text +
+            value.templateSpans
+                .map((span) => {
+                    const spliced = this.context.unwrapExpression(
+                        span.expression,
+                    );
+                    return (
+                        (ts.isIdentifier(spliced)
+                            ? this.pinnedCullWgsl(spliced.text)
+                            : this.context.stringValue(spliced, file)) +
+                        span.literal.text
+                    );
+                })
+                .join("")
+        );
+    }
+
+    /**
+     * A thin-instance program's vertex stage split for the instance cull
+     * pass (`shader-instance-stage.ts`), composed with the pinned cull
+     * module; undefined for a program that keeps its one vertex stage.
+     */
+    private instanceStage(
+        source: CompiledShaderProgram,
+        program: ShaderIrProgram,
+    ): NativeInstanceStage | undefined {
+        if (this.instanceStages.has(source.name))
+            return this.instanceStages.get(source.name);
+        const stage = emitNativeInstanceStage(
+            program,
+            pinnedShaderDefineText(this.context, source.defines ?? []),
+            source.topology === undefined,
+            (colors) =>
+                this.pinnedCullWgsl(
+                    colors ? "CULL_WGSL_COLOR" : "CULL_WGSL_NO_COLOR",
+                ),
+        );
+        const split = "refusal" in stage ? undefined : stage;
+        this.instanceStages.set(source.name, split);
+        return split;
+    }
 
     public lowerRenderPlan(
         options: {
@@ -1234,6 +1302,9 @@ export class RendererLowerer {
                 depthBiasSlopeScale: program.depthBiasSlopeScale,
                 depthOnlyFragment: program.depthOnlyFragment,
                 noDiscard,
+                instanceStage: lowered
+                    ? this.instanceStage(program, lowered)
+                    : undefined,
                 valueCount,
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
@@ -1283,6 +1354,14 @@ export class RendererLowerer {
                         `{${blockOffset}u, ${valueOffset}u, ${count}u}`,
                 )
                 .join(", ")}}}`;
+        const instanceStageLiteral = ({
+            plan,
+            colors,
+            attributeLocations,
+            bindings,
+            computeEntryPoint,
+        }: NativeInstanceStage): string =>
+            `ShaderInstanceStageInfo{${plan.payloadCount}, ${colors}, ${attributeLocations.length}, {{${attributeLocations.join(", ")}}}, ${bindings.group}u, ${bindings.uniformBlock}u, ${bindings.records}u, ${bindings.firstSampler}u, ${bindings.firstStorage}u, "${computeEntryPoint}"}`;
         const sourcePool = new Map<string, number>();
         const internSource = (text: string): number => {
             const existing = sourcePool.get(text);
@@ -1361,16 +1440,17 @@ ${
     info.depthBias === undefined &&
     info.depthBiasSlopeScale === undefined &&
     info.depthOnlyFragment === undefined &&
-    info.noDiscard === undefined
+    info.noDiscard === undefined &&
+    info.instanceStage === undefined
         ? ""
         : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},${
-              info.noDiscard === undefined
+              info.noDiscard === undefined && info.instanceStage === undefined
                   ? ""
                   : `
-        true,
-        static_cast<std::uint8_t>(${info.noDiscard.guards.length}u),
+        ${info.noDiscard !== undefined},
+        static_cast<std::uint8_t>(${info.noDiscard?.guards.length ?? 0}u),
         std::array<NoDiscardGuard, 8>{${
-            info.noDiscard.guards.length === 0
+            !info.noDiscard || info.noDiscard.guards.length === 0
                 ? ""
                 : `{${info.noDiscard.guards
                       .map(
@@ -1378,7 +1458,12 @@ ${
                               `NoDiscardGuard{static_cast<std::uint16_t>(${guard.byteOffset}u), static_cast<std::uint8_t>(NoDiscardGuardOp::${guard.op}), static_cast<std::uint8_t>(${guard.clause}u), ${floatLiteral(guard.value)}, static_cast<std::uint8_t>(NoDiscardGuardSource::${guard.source ?? "uniform"}), static_cast<std::uint8_t>(${guard.storageSlot ?? 0}u)}`,
                       )
                       .join(", ")}}`
-        }},`
+        }},${
+            info.instanceStage === undefined
+                ? ""
+                : `
+        ${instanceStageLiteral(info.instanceStage)},`
+        }`
           }\n`
 }\
     }`,
@@ -1763,6 +1848,33 @@ struct NoDiscardGuard {
     std::uint8_t storage_slot = 0;
 };
 
+// A thin-instance variant whose vertex stage splits (shader-instance-stage.ts):
+// the instance cull pass also evaluates, once per instance, what the vertex
+// stage derives from the instance alone, drops an instance that stage would
+// collapse to a point, and writes the values per-vertex work reads as payload
+// records; <name>.staged.vert reads them back as instance-rate attributes.
+struct ShaderInstanceStageInfo {
+    // How many vec4 records one instance carries; zero for a variant that
+    // keeps its one vertex stage.
+    std::uint8_t payload_count = 0;
+    // Whether <name>.inst.comp copies the instances' colour records.
+    bool colors = false;
+    // The locations <name>.staged.vert declares: the variant's own, then
+    // one per payload record.
+    std::uint8_t attribute_count = 0;
+    std::array<std::uint8_t, 16> attribute_locations{};
+    // Where the instance stage's own resources sit in <name>.inst.comp:
+    // the vertex stage's uniform block, the payload records, then declared
+    // sampler n's texture at first_sampler_binding + 2n with its sampler one
+    // after, and declared storage buffer m at first_storage_binding + m.
+    std::uint32_t resource_group = 0;
+    std::uint32_t uniform_binding = 0;
+    std::uint32_t records_binding = 0;
+    std::uint32_t first_sampler_binding = 0;
+    std::uint32_t first_storage_binding = 0;
+    const char* compute_entry = "";
+};
+
 struct ShaderVariantInfo {
     const char* name = "";
     bool draw_reachable = true;
@@ -1817,6 +1929,7 @@ ${
     bool has_no_discard_variant = false;
     std::uint8_t no_discard_guard_count = 0;
     std::array<NoDiscardGuard, 8> no_discard_guards{};
+    ShaderInstanceStageInfo instance_stage{};
 };
 
 constexpr std::uint32_t shader_variant_count() {
@@ -3266,6 +3379,7 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 this.context,
                 source.defines ?? [],
             );
+            const instanceStage = this.instanceStage(source, program);
             result.push(
                 {
                     output: `upstream/shaders/${name}.vert.wgsl`,
@@ -3313,6 +3427,21 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                                   "fragment",
                                   defineText,
                               ),
+                          },
+                      ]
+                    : []),
+                ...(instanceStage
+                    ? [
+                          {
+                              output: `upstream/shaders/${name}.staged.vert.native.wgsl`,
+                              positionFirst,
+                              data: instanceStage.vertex,
+                          },
+                          {
+                              output: `upstream/shaders/${name}.inst.comp.native.wgsl`,
+                              family: "compute" as const,
+                              entryPoint: instanceStage.computeEntryPoint,
+                              data: `// ${this.context.provenance(thinInstanceCullModule, "prepareTiCull")}\n${instanceStage.compute}`,
                           },
                       ]
                     : []),
