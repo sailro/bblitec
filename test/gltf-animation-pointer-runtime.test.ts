@@ -7,6 +7,7 @@ import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
 import { gltfAnimationPointerRuntimeCpp } from "../src/lowering/gltf/animation-pointer-runtime.js";
 import { lowerGltfAnimationPointerWriters } from "../src/lowering/gltf/animation-pointer-writers.js";
+import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { gltfAnimationPointerOwnersCpp } from "../src/lowering/gltf/animation-pointer-owners.js";
 import { gltfMaterialValueRuntime } from "../src/lowering/gltf/material-value-runtime.js";
 import { gltfMaterialProjection } from "../src/lowering/gltf/material-projection.js";
@@ -70,6 +71,26 @@ test("material initialization patches retain source clones and exact numeric val
     assert.throws(
         () => readAnimationMaterialState(state, 0),
         /Invalid packaged/,
+    );
+});
+
+test("the glTF loader takes the spot cone's setter without the factory's initializer", () => {
+    const context = new LoweringContext();
+    const count = (source: string, text: string) =>
+        source.split(text).length - 1;
+    // The loader's anonymous namespace defines only what its pointer runtime
+    // calls: an uncalled initializer there is an unused function.
+    const loader = new GltfLowerer(context).lowerLoaderAdapter({
+        animationPointer: true,
+    }).source;
+    assert.equal(count(loader, "void refresh_spot_light_cone("), 1);
+    assert.equal(count(loader, "initialize_spot_light_cone"), 0);
+    const factory = new LightLowerer(context).lowerSpotFactory().source;
+    assert.equal(count(factory, "void refresh_spot_light_cone("), 1);
+    assert.equal(count(factory, "void initialize_spot_light_cone("), 1);
+    assert.equal(
+        count(factory, "initialize_spot_light_cone(light, angle);"),
+        1,
     );
 });
 

@@ -493,7 +493,7 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer) {
                               .source +
                           gltfAnimationPointerOwnersCpp +
                           gltfAnimationPointerRuntimeCpp() +
-                          new LightLowerer(this.context).lowerSpotAngleSetter()
+                          new LightLowerer(this.context).lowerSpotCone().refresh
                         : "",
                     accessorNormalization,
                     accessorShape,
