@@ -1162,28 +1162,29 @@ std::uint32_t read_index(
 }
 
 /**
- * Prevalidate a tightly-packed float32 accessor over count elements so
+ * Prevalidate a tightly-packed accessor over count elements, each the given
+ * number of components in packed_stride bytes, so
  * decode_planned_primitive() and skin/animation readers can read elements
  * directly without per-component bounds checks or type switches. Returns
  * nullptr on any non-fast-path or out-of-range case so the caller falls back
  * to read_component() (which preserves exact error messages and
- * null-bufferView zero semantics).
+ * null-bufferView zero semantics). The wrappers below check the component
+ * type each one reads.
  */
-const std::uint8_t* fast_packed_float_stream(
+const std::uint8_t* fast_packed_stream(
     const ts::ArrayBuffer& buffer,
     const upstream::ParsedGlbContainer& container,
     const std::vector<BufferViewInfo>& views,
     const AccessorInfo& accessor,
-    std::size_t expected_components,
+    std::size_t components,
+    std::size_t packed_stride,
     std::size_t count) {
     if (count == 0) return nullptr;
-    if (accessor.component_type != 5126 || accessor.normalized) return nullptr;
     if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
     if (accessor.count < count) return nullptr;
-    if (component_count(accessor.type) != expected_components) return nullptr;
+    if (component_count(accessor.type) != components) return nullptr;
     if (accessor.buffer_view >= views.size()) return nullptr;
     const BufferViewInfo& view = views[accessor.buffer_view];
-    const std::size_t packed_stride = expected_components * sizeof(float);
     if (view.stride != 0 && view.stride != packed_stride) return nullptr;
     if (accessor.offset > view.length) return nullptr;
     const std::size_t available = view.length - accessor.offset;
@@ -1196,6 +1197,17 @@ const std::uint8_t* fast_packed_float_stream(
         return nullptr;
     }
     return buffer.data() + container.bin_offset + view.offset + accessor.offset;
+}
+
+const std::uint8_t* fast_packed_float_stream(
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const AccessorInfo& accessor,
+    std::size_t expected_components,
+    std::size_t count) {
+    if (accessor.component_type != 5126 || accessor.normalized) return nullptr;
+    return fast_packed_stream(buffer, container, views, accessor, expected_components, expected_components * sizeof(float), count);
 }
 
 struct GltfAccessorView {
@@ -1216,27 +1228,9 @@ const std::uint8_t* fast_packed_joints_stream(
     const AccessorInfo& accessor,
     std::size_t expected_component_bytes,
     std::size_t count) {
-    if (count == 0) return nullptr;
     const std::uint32_t expected_type = expected_component_bytes == 1 ? 5121u : 5123u;
     if (accessor.component_type != expected_type || accessor.normalized) return nullptr;
-    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
-    if (accessor.count < count) return nullptr;
-    if (component_count(accessor.type) != 4) return nullptr;
-    if (accessor.buffer_view >= views.size()) return nullptr;
-    const BufferViewInfo& view = views[accessor.buffer_view];
-    const std::size_t packed_stride = 4u * expected_component_bytes;
-    if (view.stride != 0 && view.stride != packed_stride) return nullptr;
-    if (accessor.offset > view.length) return nullptr;
-    const std::size_t available = view.length - accessor.offset;
-    if (count > std::numeric_limits<std::size_t>::max() / packed_stride) return nullptr;
-    if (count * packed_stride > available) return nullptr;
-    if (container.bin_offset > buffer.byte_length() ||
-        container.bin_length > buffer.byte_length() - container.bin_offset ||
-        view.offset > container.bin_length ||
-        view.length > container.bin_length - view.offset) {
-        return nullptr;
-    }
-    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
+    return fast_packed_stream(buffer, container, views, accessor, 4, 4u * expected_component_bytes, count);
 }
 
 const std::uint8_t* fast_packed_index_stream(
@@ -1245,23 +1239,7 @@ const std::uint8_t* fast_packed_index_stream(
     const std::vector<BufferViewInfo>& views,
     const AccessorInfo& accessor,
     std::size_t expected_component_bytes) {
-    if (accessor.count == 0) return nullptr;
-    if (accessor.buffer_view == std::numeric_limits<std::size_t>::max()) return nullptr;
-    if (component_count(accessor.type) != 1) return nullptr;
-    if (accessor.buffer_view >= views.size()) return nullptr;
-    const BufferViewInfo& view = views[accessor.buffer_view];
-    if (view.stride != 0 && view.stride != expected_component_bytes) return nullptr;
-    if (accessor.offset > view.length) return nullptr;
-    const std::size_t available = view.length - accessor.offset;
-    if (accessor.count > std::numeric_limits<std::size_t>::max() / expected_component_bytes) return nullptr;
-    if (accessor.count * expected_component_bytes > available) return nullptr;
-    if (container.bin_offset > buffer.byte_length() ||
-        container.bin_length > buffer.byte_length() - container.bin_offset ||
-        view.offset > container.bin_length ||
-        view.length > container.bin_length - view.offset) {
-        return nullptr;
-    }
-    return buffer.data() + container.bin_offset + view.offset + accessor.offset;
+    return fast_packed_stream(buffer, container, views, accessor, 1, expected_component_bytes, accessor.count);
 }
 
 inline Vec2 read_packed_vec2(const std::uint8_t* base, std::size_t index) noexcept {
@@ -2421,7 +2399,7 @@ PreparedGltfMeshMeta prepare_planned_mesh_meta(
                 const auto prim_idx = unsigned_value(required(planned, "primitive"));
                 if (const auto prims = optional(gltf_mesh, "primitives");
                     prims && prims->is_array() && prim_idx < prims->array_size()) {
-                    extras = optional(prims->array_at(prim_idx), "extras");
+                    extras = optional(prims->as_array()[prim_idx], "extras");
                 }
                 if (!extras) extras = optional(gltf_mesh, "extras");
             }
@@ -2459,14 +2437,14 @@ struct GltfPreparedHierarchy {
 };`
         : ""
 }${
-    gaussianSplats
-        ? `
+        gaussianSplats
+            ? `
 struct PreparedGltfSplat {
     std::string name;
     std::vector<std::uint8_t> rows;
 };`
-        : ""
-}
+            : ""
+    }
 /**
  * Build all planned and variant MaterialRecords off the realm thread.
  * All temporary js::Map / GltfTextureCache state stays strictly local to this
@@ -2888,8 +2866,8 @@ ${
 `
         : ""
 }${
-    gaussianSplats
-        ? `    if (const ts::JsonValue* gaussian_splat_value = optional(document, "${GAUSSIAN_SPLAT_DOCUMENT_KEY}")) {
+        gaussianSplats
+            ? `    if (const ts::JsonValue* gaussian_splat_value = optional(document, "${GAUSSIAN_SPLAT_DOCUMENT_KEY}")) {
         std::vector<PreparedGltfSplat> splats;
         for (const ts::JsonValue& entry_value : gaussian_splat_value->as_array()) {
             const JsonObject& entry = entry_value.as_object();
@@ -2901,8 +2879,8 @@ ${
         file.splats = std::move(splats);
     }
 `
-        : ""
-}    if (retained_pose) {
+            : ""
+    }    if (retained_pose) {
         file.animation.bindings = GltfLoadPromise<GltfAnimationBindingPlan>::settle([&] {
             return gltf_anim_raw::read_gltf_animation_bindings(required(mesh_plan, "animationBindings"),
                 planned_meshes.size(), node_json.size(), [&](std::size_t index, std::size_t count) {

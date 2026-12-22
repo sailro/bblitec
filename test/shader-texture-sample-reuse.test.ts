@@ -3,6 +3,7 @@ import test from "node:test";
 import { lowerWgslShaderProgram } from "../src/shader-ir.js";
 import { emitNativeWgslProgram } from "../src/shader-wgsl-emitter.js";
 import type { ShaderMaterialProgramSource } from "../src/shader-material-programs.js";
+import { entryPointOf, testShaderProgram } from "./shader-program-fixtures.js";
 
 const sample = "textureSampleLevel(dataTex, dataTexSampler, coord, 0.0)";
 
@@ -16,8 +17,7 @@ function vertexProgram(
     helpers: string,
     samplerDeclarations?: SamplerDeclarations,
 ): ShaderMaterialProgramSource {
-    return {
-        name: "test-shader",
+    return testShaderProgram({
         vertexSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -42,16 +42,11 @@ struct FragmentInput {
     return vec4<f32>(input.uv, 0.0, 1.0);
 }
 `,
-        attributes: ["position", "uv"],
         uniforms: ["uMap:vec4<f32>"],
         ...(samplerDeclarations
             ? { samplerDeclarations }
             : { samplers: ["dataTex"] }),
-        needAlphaBlending: false,
-        needAlphaTesting: false,
-        backFaceCulling: true,
-        depthWrite: true,
-    };
+    });
 }
 
 function emitVertex(
@@ -70,11 +65,6 @@ function emitVertex(
 /** How many times the text evaluates the sample. */
 function sampleCount(wgsl: string): number {
     return wgsl.split("textureSampleLevel(").length - 1;
-}
-
-/** The emitted entry point, without the helpers in front of it. */
-function entryPoint(wgsl: string): string {
-    return wgsl.slice(wgsl.indexOf("@vertex"));
 }
 
 /** Two helpers that read two channels of one texel, each through its own locals. */
@@ -228,7 +218,7 @@ test("inlines pure helpers that sample one texel and binds it once", () => {
     offset.y = maskAt(coord);`,
         channelHelpers,
     );
-    const entry = entryPoint(wgsl);
+    const entry = entryPointOf(wgsl, "@vertex");
     assert.equal(sampleCount(entry), 1);
     assert.doesNotMatch(entry, /heightAt\(|maskAt\(/);
     // A parameter and the result keep the types the call converts to.
@@ -254,8 +244,11 @@ fn shoreAt(p: vec2<f32>) -> f32 {
 }
 `,
     );
-    assert.equal(sampleCount(entryPoint(nested)), 1);
-    assert.doesNotMatch(entryPoint(nested), /heightAt\(|shoreAt\(/);
+    assert.equal(sampleCount(entryPointOf(nested, "@vertex")), 1);
+    assert.doesNotMatch(
+        entryPointOf(nested, "@vertex"),
+        /heightAt\(|shoreAt\(/,
+    );
 });
 
 test("keeps the call of a helper whose sample nothing shares", () => {
@@ -266,7 +259,7 @@ test("keeps the call of a helper whose sample nothing shares", () => {
         channelHelpers,
     );
     assert.doesNotMatch(apart, /_bbl_inl_|_bbl_cse_/);
-    assert.match(entryPoint(apart), /heightAt\(coord\)/);
+    assert.match(entryPointOf(apart, "@vertex"), /heightAt\(coord\)/);
 
     // Only the calls that share a sample are inlined.
     const mixed = emitVertex(
@@ -275,8 +268,8 @@ test("keeps the call of a helper whose sample nothing shares", () => {
     offset.z = maskAt(coord * 3.0);`,
         channelHelpers,
     );
-    assert.equal(sampleCount(entryPoint(mixed)), 1);
-    assert.match(entryPoint(mixed), /maskAt\(\(coord \* 3\.0\)\)/);
+    assert.equal(sampleCount(entryPointOf(mixed, "@vertex")), 1);
+    assert.match(entryPointOf(mixed, "@vertex"), /maskAt\(\(coord \* 3\.0\)\)/);
 
     // A call a short-circuit may skip is not evaluated in front of its statement.
     const skipped = emitVertex(
@@ -306,8 +299,8 @@ test("leaves helpers that are not pure as calls", () => {
             helpers,
         );
         assert.doesNotMatch(wgsl, /_bbl_inl_|_bbl_cse_/);
-        assert.match(entryPoint(wgsl), /firstAt\(coord\)/);
-        assert.match(entryPoint(wgsl), /secondAt\(coord\)/);
+        assert.match(entryPointOf(wgsl, "@vertex"), /firstAt\(coord\)/);
+        assert.match(entryPointOf(wgsl, "@vertex"), /secondAt\(coord\)/);
     };
     const secondAt = `
 fn secondAt(p: vec2<f32>) -> f32 {
@@ -400,7 +393,7 @@ test("shares a sample between the bodies of one condition", () => {
     }`,
         channelHelpers,
     );
-    const entry = entryPoint(helpers);
+    const entry = entryPointOf(helpers, "@vertex");
     assert.equal(sampleCount(entry), 1);
     assert.match(
         entry,

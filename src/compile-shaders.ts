@@ -65,8 +65,8 @@ import { repositoryModuleClosure } from "./bake-cache.js";
  */
 
 /**
- * DXC's DXIL product: the one binary bblite-tint does not write. The flags
- * compile at level 3 with row-major packing. The HLSL version stays the one
+ * DXC's DXIL product: the one binary bblite-tint does not write, compiled at
+ * level 3 with row-major packing (`-O3 -Zpr`). The HLSL version stays the one
  * bblite-tint writes.
  */
 const dxil = {

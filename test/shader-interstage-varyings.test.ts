@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { lowerWgslShaderProgram } from "../src/shader-ir.js";
 import {
+    emitNativeNoDiscardFragment,
     emitNativeWgslProgram,
     specializeNoDiscardFragment,
 } from "../src/shader-wgsl-emitter.js";
-import type { ShaderMaterialProgramSource } from "../src/shader-material-programs.js";
+import { testShaderProgram } from "./shader-program-fixtures.js";
 
 const vertexOutput = `
 struct VertexOutput {
@@ -35,24 +36,6 @@ ${body}
 `;
 }
 
-function makeProgram(options: {
-    vertexSource: string;
-    fragmentSource: string;
-    uniforms?: string[];
-}): ShaderMaterialProgramSource {
-    return {
-        name: "test-shader",
-        vertexSource: options.vertexSource,
-        fragmentSource: options.fragmentSource,
-        attributes: ["position", "uv"],
-        uniforms: options.uniforms ?? [],
-        needAlphaBlending: false,
-        needAlphaTesting: false,
-        backFaceCulling: true,
-        depthWrite: true,
-    };
-}
-
 /**
  * The interstage `@location` rows a stage declares, in declaration order: the
  * ones of the vertex stage's output struct, or of the fragment stage's inputs.
@@ -68,7 +51,7 @@ function locations(wgsl: string): string[] {
 
 test("drops a varying the fragment never reads from both stages", () => {
     const program = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: vertexSource(
                 "    out.tint = vec4<f32>(input.uv, 0.0, 1.0);",
             ),
@@ -93,7 +76,7 @@ test("drops a varying the fragment never reads from both stages", () => {
 
 test("keeps a varying a helper reads through the input struct", () => {
     const program = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: vertexSource(
                 "    out.tint = vec4<f32>(input.uv, 0.0, 1.0);",
             ),
@@ -119,7 +102,7 @@ fn shade(surface: FragmentInput) -> vec4<f32> {
 
 test("keeps a varying only the discarding fragment reads in all three stages", () => {
     const program = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uParams:vec4<f32>"],
             vertexSource: vertexSource(
                 "    out.tint = vec4<f32>(input.uv, 0.0, 1.0);",
@@ -138,10 +121,7 @@ test("keeps a varying only the discarding fragment reads in all three stages", (
     );
     const noDiscard = specializeNoDiscardFragment(program);
     assert.ok(noDiscard);
-    const noDiscardFragment = emitNativeWgslProgram(
-        noDiscard.program,
-        "fragment",
-    );
+    const noDiscardFragment = emitNativeNoDiscardFragment(noDiscard);
     // The discard-free fragment no longer reads `tint`, and still declares
     // the row the shared vertex stage emits for the discarding one.
     assert.doesNotMatch(noDiscardFragment, /\bdiscard\b/);
@@ -159,7 +139,7 @@ test("keeps a varying only the discarding fragment reads in all three stages", (
 
 test("reads a varying the vertex stage always writes one literal to as that literal", () => {
     const program = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource:
                 vertexSource(`    out.tint = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     if (input.uv.x > 0.5) {
@@ -186,7 +166,7 @@ test("reads a varying the vertex stage always writes one literal to as that lite
 
 test("types a constant varying by its declaration, not by the literal's spelling", () => {
     const program = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -241,7 +221,10 @@ test("keeps a varying a branch writes a different value to", () => {
     ];
     for (const body of bodies) {
         const program = lowerWgslShaderProgram(
-            makeProgram({ vertexSource: vertexSource(body), fragmentSource }),
+            testShaderProgram({
+                vertexSource: vertexSource(body),
+                fragmentSource,
+            }),
         );
         const vertex = emitNativeWgslProgram(program, "vertex");
         const fragment = emitNativeWgslProgram(program, "fragment");
@@ -253,7 +236,7 @@ test("keeps a varying a branch writes a different value to", () => {
 
 test("keeps a varying whose vertex stage returns before the literal is written", () => {
     const program = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: vertexSource(`    if (input.uv.x > 0.5) {
         return out;
     }

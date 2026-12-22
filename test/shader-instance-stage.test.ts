@@ -5,8 +5,12 @@ import {
     instanceStagePayloadLimit,
     type InstanceStagePlan,
 } from "../src/shader-instance-stage.js";
-import { lowerWgslShaderProgram, shaderInstanceLanes } from "../src/shader-ir.js";
+import {
+    lowerWgslShaderProgram,
+    shaderInstanceLanes,
+} from "../src/shader-ir.js";
 import type { ShaderMaterialProgramSource } from "../src/shader-material-programs.js";
+import { entryPointOf, testShaderProgram } from "./shader-program-fixtures.js";
 import {
     emitNativeInstanceStage,
     emitNativeWgslProgram,
@@ -74,7 +78,7 @@ interface Shape {
 }
 
 function source(shape: Shape): ShaderMaterialProgramSource {
-    return {
+    return testShaderProgram({
         name: "instance-stage-fixture",
         vertexSource:
             shape.vertexSource ??
@@ -90,7 +94,6 @@ ${shape.body}
     return vec4<f32>(input.uv, 0.0, 1.0);
 }
 `,
-        attributes: ["position", "uv"],
         uniforms: [
             "viewProjection",
             "uTime:f32",
@@ -104,11 +107,7 @@ ${shape.body}
             : {}),
         ...(shape.instances === false ? {} : { useThinInstances: true }),
         ...(shape.colors ? { useThinInstanceColors: true } : {}),
-        needAlphaBlending: false,
-        needAlphaTesting: false,
-        backFaceCulling: true,
-        depthWrite: true,
-    };
+    });
 }
 
 function split(
@@ -140,7 +139,7 @@ const cutSources = (plan: InstanceStagePlan): string[] =>
 
 /** The vertex entry point, without the declarations in front of it. */
 const entryPoint = (wgsl: string): string =>
-    wgsl.slice(wgsl.indexOf("fn mainVertex("));
+    entryPointOf(wgsl, "fn mainVertex(");
 
 /** One instance's height and sway: a fetch and trig over the instance alone. */
 const instanceWork = `
@@ -177,7 +176,10 @@ test("an instanced stage with instance-invariant fetches and trig is split", () 
 
     // The cull entry evaluates it once per surviving instance.
     assert.match(stage.compute, /fn visible\(world: mat4x4<f32>\) -> bool/);
-    assert.match(stage.compute, /textureSampleLevel\(heightTex, heightTexSampler/);
+    assert.match(
+        stage.compute,
+        /textureSampleLevel\(heightTex, heightTexSampler/,
+    );
     assert.match(stage.compute, /\bsin\(/);
     assert.match(
         stage.compute,
@@ -344,7 +346,7 @@ test("a local const stays a const-expression in both stages", () => {
     );
     assert.ok(
         cutSources(stage.plan).every((text) => !/lean|sin\(0\.5\)/.test(text)),
-        `the const is carried: ${cutSources(stage.plan)}`,
+        `the const is carried: ${cutSources(stage.plan).join(",")}`,
     );
     // The shader compiler evaluates it: neither stage is charged for it.
     assert.equal(stage.plan.hoisted.transcendentals, 0);
@@ -424,7 +426,7 @@ test("an integer dot product is not carried as a float", () => {
     // over the float it is built from.
     assert.ok(
         cuts.every((text) => text !== "cell" && !text.startsWith("dot(")),
-        `the product is carried: ${cuts}`,
+        `the product is carried: ${cuts.join(",")}`,
     );
     assert.match(
         entryPoint(stage.vertex),
@@ -569,7 +571,10 @@ test("a product that feeds a sum is cut at its operands", () => {
     out.uv = input.uv;`,
     });
     const cuts = cutSources(fused.plan);
-    assert.ok(!cuts.includes("sway"), `the product is carried: ${cuts}`);
+    assert.ok(
+        !cuts.includes("sway"),
+        `the product is carried: ${cuts.join(",")}`,
+    );
     assert.ok(cuts.some((text) => text.startsWith("sin(")));
     assert.ok(cuts.some((text) => text.startsWith("cos(")));
     assert.match(
@@ -594,7 +599,10 @@ test("a product that feeds a sum is cut at its operands", () => {
     out.uv = input.uv;`,
     });
     assert.ok(cutSources(repeated.plan).every((text) => !/uAmp/.test(text)));
-    assert.match(entryPoint(repeated.vertex), /let push = \(.* \* shaderUniforms\.uAmp\);/);
+    assert.match(
+        entryPoint(repeated.vertex),
+        /let push = \(.* \* shaderUniforms\.uAmp\);/,
+    );
 });
 
 test("the cull entry binds what the instance stage reads in the free group", () => {
@@ -635,7 +643,10 @@ test("the cull entry binds what the instance stage reads in the free group", () 
     );
     // A sampler's binding is its declaration index, read or not by the stage.
     assert.match(stage.compute, /@group\(1\) @binding\(4\) var heightTex:/);
-    assert.match(stage.compute, /@group\(1\) @binding\(5\) var heightTexSampler:/);
+    assert.match(
+        stage.compute,
+        /@group\(1\) @binding\(5\) var heightTexSampler:/,
+    );
     assert.match(
         stage.compute,
         /@group\(1\) @binding\(6\) var<storage, read> sceneData:/,

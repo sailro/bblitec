@@ -16,11 +16,15 @@
  * vertex stage.
  */
 import {
+    declaredLocalNames,
     expressionSome,
     forEachShaderStatement,
     mapShaderExpression,
     reflectWgslModule,
+    rootPathName,
     statementExpressions,
+    statementsSome,
+    writtenNames,
     wgslAttributeInteger,
     wgslEntryPoints,
     wgslWorkgroupSize,
@@ -280,23 +284,6 @@ const path = (...parts: string[]): ShaderExpression => ({
     parts,
 });
 
-/** The local a (possibly indexed or dereferenced) path or target starts at. */
-function rootName(expression: ShaderExpression): string | undefined {
-    switch (expression.kind) {
-        case "path":
-            return expression.parts[0];
-        case "member":
-        case "index":
-            return rootName(expression.expression);
-        case "unary":
-            return expression.operator === "*" || expression.operator === "&"
-                ? rootName(expression.operand)
-                : undefined;
-        default:
-            return undefined;
-    }
-}
-
 /** The names of a bare member chain (`a`, `a.b`, `(a).b.c`); undefined for anything else. */
 function memberPath(expression: ShaderExpression): string[] | undefined {
     if (expression.kind === "path") return expression.parts;
@@ -318,7 +305,7 @@ function nameLocalsOnce(
 ): ShaderStatement[] {
     type Names = Map<string, string>;
     const declared = new Set<string>();
-    const all = new Set(declaredNames(statements));
+    const all = new Set(declaredLocalNames(statements));
     const rename = (
         expression: ShaderExpression,
         names: Names,
@@ -504,65 +491,23 @@ function loopTripCount(
     const counter = initializer.name;
     const steps =
         update?.kind === "increment"
-            ? update.operator === "++" && rootName(update.target) === counter
+            ? update.operator === "++" &&
+              rootPathName(update.target) === counter
             : update?.kind === "assign" &&
-              rootName(update.target) === counter &&
+              rootPathName(update.target) === counter &&
               (update.operator === "+="
                   ? integerValue(update.value) === 1
                   : update.operator === undefined &&
                     update.value.kind === "binary" &&
                     update.value.operator === "+" &&
-                    rootName(update.value.left) === counter &&
+                    rootPathName(update.value.left) === counter &&
                     integerValue(update.value.right) === 1);
     if (first === undefined || last === undefined || !steps) return 1;
     return Math.max(0, last - first + (condition.operator === "<=" ? 1 : 0));
 }
 
-/** The names a statement list declares or assigns, nested bodies included. */
-function writtenNames(statements: Statements): Set<string> {
-    const names = new Set<string>();
-    forEachShaderStatement(statements, (statement) => {
-        if (
-            statement.kind === "let" ||
-            statement.kind === "const" ||
-            statement.kind === "var"
-        )
-            names.add(statement.name);
-        else if (
-            statement.kind === "assign" ||
-            statement.kind === "increment"
-        ) {
-            const root = rootName(statement.target);
-            if (root) names.add(root);
-        }
-    });
-    return names;
-}
-
-/** The names a statement list declares, nested bodies included. */
-function declaredNames(statements: Statements): string[] {
-    const names: string[] = [];
-    forEachShaderStatement(statements, (statement) => {
-        if (
-            statement.kind === "let" ||
-            statement.kind === "const" ||
-            statement.kind === "var"
-        )
-            names.push(statement.name);
-    });
-    return names;
-}
-
-function statementsContain(
-    statements: Statements,
-    kinds: readonly ShaderStatement["kind"][],
-): boolean {
-    let found = false;
-    forEachShaderStatement(statements, (statement) => {
-        found ||= kinds.includes(statement.kind);
-    });
-    return found;
-}
+const isDiscard = ({ kind }: ShaderStatement): boolean => kind === "discard";
+const isReturn = ({ kind }: ShaderStatement): boolean => kind === "return";
 
 /** Every expression a statement list states, nested bodies and `for` headers included. */
 function statementListExpressions(statements: Statements): ShaderExpression[] {
@@ -738,7 +683,7 @@ class InstanceStagePlanner {
             refuse("the entry does not return a struct with a position");
         this.resultStruct = result;
         this.positionMember = position.name;
-        if (statementsContain(module.entryPoint.statements, ["discard"]))
+        if (statementsSome(module.entryPoint.statements, isDiscard))
             refuse("the vertex stage discards");
         const taken = new Set([
             this.inputName,
@@ -752,7 +697,7 @@ class InstanceStagePlanner {
             ...module.entryPoint,
             statements: nameLocalsOnce(module.entryPoint.statements, taken),
         };
-        for (const name of declaredNames(this.entry.statements)) {
+        for (const name of declaredLocalNames(this.entry.statements)) {
             this.locals.add(name);
             taken.add(name);
         }
@@ -882,7 +827,7 @@ class InstanceStagePlanner {
             fn.parameters.every(
                 (parameter) => !parameter.type.startsWith("ptr"),
             ) &&
-            !statementsContain(fn.statements, ["discard"]) &&
+            !statementsSome(fn.statements, isDiscard) &&
             statementListExpressions(fn.statements).every(
                 (expression) =>
                     !expressionSome(
@@ -941,9 +886,13 @@ class InstanceStagePlanner {
     /** Whether a compound statement cannot run as a whole in the instance stage. */
     private touchesTaint(statement: ShaderStatement): boolean {
         if (
-            statementsContain(
+            statementsSome(
                 [statement],
-                ["return", "discard", "expression", "assert"],
+                ({ kind }) =>
+                    kind === "return" ||
+                    kind === "discard" ||
+                    kind === "expression" ||
+                    kind === "assert",
             )
         )
             return true;
@@ -965,7 +914,7 @@ class InstanceStagePlanner {
         ))
             expressionSome(expression, (node) => {
                 if (node.kind === "unary" && node.operator === "&") {
-                    const root = rootName(node.operand);
+                    const root = rootPathName(node.operand);
                     if (root !== undefined) this.tainted.add(root);
                 }
                 return false;
@@ -995,14 +944,14 @@ class InstanceStagePlanner {
                             this.isTainted(statement.value) ||
                             this.targetIndexIsTainted(statement.target)
                         )
-                            taint(rootName(statement.target));
+                            taint(rootPathName(statement.target));
                         break;
                     case "increment":
                         if (
                             control ||
                             this.targetIndexIsTainted(statement.target)
                         )
-                            taint(rootName(statement.target));
+                            taint(rootPathName(statement.target));
                         break;
                     case "if": {
                         const guarded =
@@ -1090,7 +1039,7 @@ class InstanceStagePlanner {
                     break;
                 case "assign":
                 case "increment": {
-                    const name = rootName(statement.target);
+                    const name = rootPathName(statement.target);
                     if (
                         name !== undefined &&
                         this.locals.has(name) &&
@@ -1118,7 +1067,7 @@ class InstanceStagePlanner {
                 case "block":
                     if (!this.touchesTaint(statement)) {
                         node.kind = "pure";
-                        const inner = new Set(declaredNames([statement]));
+                        const inner = new Set(declaredLocalNames([statement]));
                         for (const name of writtenNames([statement]))
                             if (!inner.has(name))
                                 this.define(name, node, undefined);
@@ -1159,7 +1108,7 @@ class InstanceStagePlanner {
         let vertexExit = false;
         for (const node of this.nodes) {
             if (node.kind === "vertex") {
-                vertexExit ||= statementsContain([node.statement], ["return"]);
+                vertexExit ||= statementsSome([node.statement], isReturn);
                 continue;
             }
             if (node.kind !== "return") continue;
@@ -1262,7 +1211,9 @@ class InstanceStagePlanner {
             node = node.parent
         )
             before.push(
-                ...node.siblings.slice(0, node.siblings.indexOf(node)).reverse(),
+                ...node.siblings
+                    .slice(0, node.siblings.indexOf(node))
+                    .reverse(),
             );
         // An alias holds the value its local had where the alias was declared.
         let local = root;
@@ -1304,7 +1255,7 @@ class InstanceStagePlanner {
             (node) =>
                 node.exit === "keep" ||
                 (node.kind === "vertex" &&
-                    statementsContain([node.statement], ["return"])) ||
+                    statementsSome([node.statement], isReturn)) ||
                 this.exitsDrawn(node.then) ||
                 (node.otherwise !== undefined &&
                     this.exitsDrawn(node.otherwise)),
@@ -1637,10 +1588,7 @@ class InstanceStagePlanner {
                 case "loop":
                     addCost(own, this.statementsCost(statement.statements));
                     if (statement.continuing)
-                        addCost(
-                            own,
-                            this.statementsCost(statement.continuing),
-                        );
+                        addCost(own, this.statementsCost(statement.continuing));
                     break;
                 case "switch":
                     for (const clause of statement.clauses)
@@ -1788,7 +1736,7 @@ class InstanceStagePlanner {
                     statement.value,
                 ]);
             else if (statement.kind === "assign") {
-                const root = rootName(statement.target);
+                const root = rootPathName(statement.target);
                 if (root !== undefined)
                     values.set(root, [
                         ...(values.get(root) ?? []),
@@ -1833,12 +1781,11 @@ class InstanceStagePlanner {
         const known = this.productLocals.get(name);
         if (known !== undefined) return known;
         this.productLocals.set(name, false);
-        const product = (this.definitions.get(name) ?? []).some(
-            ({ value }) =>
-                // A write that states no whole value may have multiplied.
-                value === undefined
-                    ? false
-                    : this.endsInProduct(value, this.localEndsInProduct),
+        const product = (this.definitions.get(name) ?? []).some(({ value }) =>
+            // A write that states no whole value may have multiplied.
+            value === undefined
+                ? false
+                : this.endsInProduct(value, this.localEndsInProduct),
         );
         const compound = (this.definitions.get(name) ?? []).some(
             ({ node, value }) =>
@@ -2000,7 +1947,8 @@ class InstanceStagePlanner {
             case "binary": {
                 const operand = this.operandUse(expression.operator);
                 const shortCircuit =
-                    expression.operator === "&&" || expression.operator === "||";
+                    expression.operator === "&&" ||
+                    expression.operator === "||";
                 return {
                     ...expression,
                     left: this.cut(expression.left, operand, at, guarded),
@@ -2038,8 +1986,9 @@ class InstanceStagePlanner {
                 case "index":
                     return (
                         integerValue(node.index) === undefined ||
-                        this.source.globals.get(rootName(node.expression) ?? "")
-                            ?.kind === "storage"
+                        this.source.globals.get(
+                            rootPathName(node.expression) ?? "",
+                        )?.kind === "storage"
                     );
                 case "binary":
                     // Either operand being a float makes the division one.
@@ -2326,10 +2275,16 @@ class InstanceStagePlanner {
                     this.replicate(name);
                 return statement;
             case "let":
-                return { ...statement, value: value(statement.value, "additive") };
+                return {
+                    ...statement,
+                    value: value(statement.value, "additive"),
+                };
             case "var":
                 return statement.value
-                    ? { ...statement, value: value(statement.value, "additive") }
+                    ? {
+                          ...statement,
+                          value: value(statement.value, "additive"),
+                      }
                     : statement;
             case "assign":
                 return {
@@ -2767,13 +2722,11 @@ class InstanceStagePlanner {
         this.markLive();
         const functions = this.source.module.functions ?? [];
         const body: ShaderStatement[] = [
-            ...this.captures.map(
-                (capture): ShaderStatement => ({
-                    kind: "var",
-                    name: capture.variable,
-                    type: payloadWidth(capture.type) === 1 ? "f32" : capture.type,
-                }),
-            ),
+            ...this.captures.map((capture): ShaderStatement => ({
+                kind: "var",
+                name: capture.variable,
+                type: payloadWidth(capture.type) === 1 ? "f32" : capture.type,
+            })),
             ...this.stageStatements(this.root),
             { kind: "return", value: this.resultExpression(true) },
         ];
@@ -2912,8 +2865,7 @@ export function planInstanceStage(
 
 /** Where one instance attribute's value lives in the instance records a cull pass reads. */
 export type InstanceRecordSource =
-    | { record: "matrix"; column: number }
-    | { record: "color" };
+    { record: "matrix"; column: number } | { record: "color" };
 
 /** A cull module's compute entry, extended to run the instance stage. */
 export interface InstanceCullEntry {
@@ -2991,7 +2943,9 @@ export function composeInstanceCull(
         if (declaration.addressSpace === "uniform") ++buffers.uniform;
         else if (declaration.addressSpace === "storage")
             ++buffers[
-                declaration.accessMode === "read_write" ? "writable" : "readOnly"
+                declaration.accessMode === "read_write"
+                    ? "writable"
+                    : "readOnly"
             ];
         const group = wgslAttributeInteger(declaration.attributes, "group");
         if (group !== undefined) freeGroup = Math.max(freeGroup, group + 1);
@@ -3052,7 +3006,11 @@ export function composeInstanceCull(
             copied.set(record, source);
             return true;
         });
-        if (!recognized || !copied.has("matrix") || copied.has("color") !== colors)
+        if (
+            !recognized ||
+            !copied.has("matrix") ||
+            copied.has("color") !== colors
+        )
             continue;
         const record = (kind: InstanceRecord): ShaderExpression => ({
             kind: "index",
@@ -3078,7 +3036,7 @@ export function composeInstanceCull(
         }
         const taken = new Set([
             ...names,
-            ...declaredNames(entry.statements),
+            ...declaredLocalNames(entry.statements),
             ...entry.parameters.map(({ name }) => name),
         ]);
         let stage = "instanceStage";
@@ -3097,7 +3055,10 @@ export function composeInstanceCull(
                 freeGroup,
                 buffers,
                 parameters: first
-                    ? cullSource.slice(first.start, entry.parameters.at(-1)!.end)
+                    ? cullSource.slice(
+                          first.start,
+                          entry.parameters.at(-1)!.end,
+                      )
                     : "",
                 workgroupSize,
                 statements: [

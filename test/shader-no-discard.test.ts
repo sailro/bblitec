@@ -2,53 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { lowerWgslShaderProgram } from "../src/shader-ir.js";
 import {
-    emitNativeWgslProgram,
+    emitNativeNoDiscardFragment,
     fragmentDiscards,
     specializeNoDiscardFragment,
     type NoDiscardGuard,
 } from "../src/shader-wgsl-emitter.js";
-import type { ShaderMaterialProgramSource } from "../src/shader-material-programs.js";
-
-const simpleVertexSource = `
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) worldPos: vec3<f32>,
-};
-@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
-    var out: VertexOutput;
-    out.position = vec4<f32>(input.position, 1.0);
-    out.uv = input.uv;
-    out.worldPos = input.position;
-    return out;
-}
-`;
-
-function makeProgram(options: {
-    vertexSource?: string;
-    fragmentSource: string;
-    uniforms?: string[];
-    samplers?: string[];
-    storageBuffers?: Array<{ name: string; type: string }>;
-    defines?: Array<{ name: string; value: boolean | number }>;
-}): ShaderMaterialProgramSource {
-    return {
-        name: "test-shader",
-        vertexSource: options.vertexSource ?? simpleVertexSource,
-        fragmentSource: options.fragmentSource,
-        attributes: ["position", "uv"],
-        uniforms: options.uniforms ?? [],
-        ...(options.samplers ? { samplers: options.samplers } : {}),
-        ...(options.storageBuffers
-            ? { storageBuffers: options.storageBuffers }
-            : {}),
-        ...(options.defines ? { defines: options.defines } : {}),
-        needAlphaBlending: false,
-        needAlphaTesting: false,
-        backFaceCulling: true,
-        depthWrite: true,
-    };
-}
+import { testShaderProgram } from "./shader-program-fixtures.js";
 
 /** Exact TypeScript mirror of C++ `can_use_no_discard_variant` for bounds/NaN/clause/storage verification. */
 function evaluateNoDiscardGuards(
@@ -112,7 +71,7 @@ function evaluateNoDiscardGuards(
         if ((deadMask & bit) !== 0) continue;
         const target = Math.fround(g.value);
         const source = g.source ?? "uniform";
-        let mayDiscard = true;
+        let mayDiscard: boolean;
         if (source === "uniform") {
             if (g.byteOffset + 4 > uniformBytes.byteLength) continue;
             const v = uniformView.getFloat32(g.byteOffset, true);
@@ -124,7 +83,11 @@ function evaluateNoDiscardGuards(
                     ? storageBuffers[g.storageSlot]
                     : undefined;
             if (!buf || g.byteOffset + 4 > buf.byteLength) continue;
-            const bufView = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+            const bufView = new DataView(
+                buf.buffer,
+                buf.byteOffset,
+                buf.byteLength,
+            );
             const v = bufView.getFloat32(g.byteOffset, true);
             if (Number.isNaN(v)) continue;
             mayDiscard = evalScalar(g.op, v, target);
@@ -135,7 +98,11 @@ function evaluateNoDiscardGuards(
                     : undefined;
             if (!buf || buf.byteLength < 4 || buf.byteLength % 4 !== 0)
                 continue;
-            const bufView = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+            const bufView = new DataView(
+                buf.buffer,
+                buf.byteOffset,
+                buf.byteLength,
+            );
             const count = buf.byteLength / 4;
             let minV = bufView.getFloat32(0, true);
             let maxV = minV;
@@ -166,7 +133,7 @@ function packFloats(values: readonly number[]): Uint8Array {
 
 test("specializes direct uniform-guarded discard and strips dead branch", () => {
     const lowered = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uTint:vec4<f32>", "uParams:vec4<f32>"],
             fragmentSource: `
 struct VertexOutput {
@@ -193,14 +160,14 @@ struct VertexOutput {
         { byteOffset: 20, op: "gt", clause: 0, value: 0.001 },
     ]);
 
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
     assert.match(wgsl, /shaderUniforms\.uTint/);
 });
 
 test("specializes early-out uniform-guarded bool helper and prunes dead helper & storage access", () => {
     const lowered = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uParams:vec4<f32>"],
             storageBuffers: [{ name: "uRecords", type: "array<vec4<f32>>" }],
             fragmentSource: `
@@ -233,7 +200,7 @@ fn shouldCutout(pos: vec3<f32>) -> bool {
         { byteOffset: 0, op: "gt", clause: 0, value: 0.001 },
     ]);
 
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
     assert.doesNotMatch(wgsl, /\bshouldCutout\b/);
     assert.doesNotMatch(wgsl, /uRecords\[/);
@@ -241,7 +208,7 @@ fn shouldCutout(pos: vec3<f32>) -> bool {
 
 test("specializes constant-false helper with zero runtime guards", () => {
     const lowered = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             fragmentSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -264,14 +231,14 @@ fn disabledCheck(pos: vec3<f32>) -> bool {
     const specialized = specializeNoDiscardFragment(lowered);
     assert.ok(specialized);
     assert.deepEqual(specialized.guards, []);
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
     assert.doesNotMatch(wgsl, /\bdisabledCheck\b/);
 });
 
 test("specializes void helper with early-out uniform guard and u32 zero check", () => {
     const lowered = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uMeta:vec4<f32>"],
             fragmentSource: `
 struct VertexOutput {
@@ -301,14 +268,14 @@ fn maybeDiscard(uv: vec2<f32>) {
     assert.deepEqual(specialized.guards, [
         { byteOffset: 12, op: "ne", clause: 0, value: 0 },
     ]);
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
     assert.doesNotMatch(wgsl, /\bmaybeDiscard\b/);
 });
 
 test("handles conjunctive guards in one clause and separate discard sites across clauses", () => {
     const lowered = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uControls:vec4<f32>"],
             defines: [{ name: "THRESHOLD", value: 0.001 }],
             fragmentSource: `
@@ -343,24 +310,33 @@ struct VertexOutput {
 
     // Clause 0 dead because c.y == 0 (even though c.x == 5.0!), clause 1 dead because c.z == 0.
     assert.equal(
-        evaluateNoDiscardGuards(specialized.guards, packFloats([5.0, 0.0, 0.0, 0.0])),
+        evaluateNoDiscardGuards(
+            specialized.guards,
+            packFloats([5.0, 0.0, 0.0, 0.0]),
+        ),
         true,
     );
     // Clause 0 active when BOTH c.x > 0 and c.y > 0.001 -> must NOT use no_discard.
     assert.equal(
-        evaluateNoDiscardGuards(specialized.guards, packFloats([5.0, 0.5, 0.0, 0.0])),
+        evaluateNoDiscardGuards(
+            specialized.guards,
+            packFloats([5.0, 0.5, 0.0, 0.0]),
+        ),
         false,
     );
     // Clause 1 active when c.z > 0.5 -> must NOT use no_discard.
     assert.equal(
-        evaluateNoDiscardGuards(specialized.guards, packFloats([0.0, 0.0, 1.0, 0.0])),
+        evaluateNoDiscardGuards(
+            specialized.guards,
+            packFloats([0.0, 0.0, 1.0, 0.0]),
+        ),
         false,
     );
 });
 
 test("refuses unguarded texture-alpha, varying, frag_depth, and mixed discards", () => {
     const textureCutout = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uCutoff:f32"],
             samplers: ["albedoTex"],
             fragmentSource: `
@@ -382,7 +358,7 @@ struct VertexOutput {
     assert.equal(specializeNoDiscardFragment(textureCutout), undefined);
 
     const varyingCutout = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             fragmentSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -401,7 +377,7 @@ struct VertexOutput {
     assert.equal(specializeNoDiscardFragment(varyingCutout), undefined);
 
     const fragDepthWriter = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uGate:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -428,7 +404,7 @@ struct FragOut {
     assert.equal(specializeNoDiscardFragment(fragDepthWriter), undefined);
 
     const mixedDiscard = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uGate:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -456,10 +432,16 @@ test("guard evaluation conservatively rejects NaN and out-of-bounds uniform slic
         { byteOffset: 12, op: "gt", clause: 0, value: 0.001 },
     ];
     // Out of bounds (only 8 bytes available, guard reads bytes 12..16).
-    assert.equal(evaluateNoDiscardGuards(guards, packFloats([0.0, 0.0])), false);
+    assert.equal(
+        evaluateNoDiscardGuards(guards, packFloats([0.0, 0.0])),
+        false,
+    );
     // NaN in guarded lane must conservatively fall back to regular shader.
     assert.equal(
-        evaluateNoDiscardGuards(guards, packFloats([0.0, 0.0, 0.0, Number.NaN])),
+        evaluateNoDiscardGuards(
+            guards,
+            packFloats([0.0, 0.0, 0.0, Number.NaN]),
+        ),
         false,
     );
     // Exact boundary: 0.001 is NOT > 0.001 -> discard is dead.
@@ -476,7 +458,7 @@ test("guard evaluation conservatively rejects NaN and out-of-bounds uniform slic
 
 test("topologically sorts fragment helpers so forward calls preserve discard and side effects", () => {
     const forwardUnguarded = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             fragmentSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -499,7 +481,7 @@ fn b() {
     assert.equal(specializeNoDiscardFragment(forwardUnguarded), undefined);
 
     const forwardGuarded = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uGate:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -527,11 +509,11 @@ fn b() {
     assert.deepEqual(specialized.guards, [
         { byteOffset: 0, op: "gt", clause: 0, value: 0.5 },
     ]);
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
 
     const forwardSideEffect = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             fragmentSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -555,12 +537,10 @@ fn b() {
 `,
         }),
     );
-    const specializedSideEffect = specializeNoDiscardFragment(forwardSideEffect);
+    const specializedSideEffect =
+        specializeNoDiscardFragment(forwardSideEffect);
     assert.ok(specializedSideEffect);
-    const sideEffectWgsl = emitNativeWgslProgram(
-        specializedSideEffect.program,
-        "fragment",
-    );
+    const sideEffectWgsl = emitNativeNoDiscardFragment(specializedSideEffect);
     assert.doesNotMatch(sideEffectWgsl, /\bdiscard\b/);
     assert.match(sideEffectWgsl, /\ba\(\)/);
     assert.match(sideEffectWgsl, /gScale = 1\.0/);
@@ -573,7 +553,7 @@ test("refuses integer division constant-folding so truncating WGSL division neve
         "(1u / 2u) == 0u",
     ]) {
         const lowered = lowerWgslShaderProgram(
-            makeProgram({
+            testShaderProgram({
                 fragmentSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -599,7 +579,7 @@ struct VertexOutput {
 
 test("specializes direct clamp/saturate uniform comparisons against fract() in [0, 1]", () => {
     const directClampLt = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uOpacity:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -638,12 +618,12 @@ struct VertexOutput {
         false,
     );
     assert.doesNotMatch(
-        emitNativeWgslProgram(specializedLt.program, "fragment"),
+        emitNativeNoDiscardFragment(specializedLt),
         /\bdiscard\b/,
     );
 
     const reversedSaturateGt = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uFade:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -667,7 +647,7 @@ struct VertexOutput {
     ]);
 
     const directClampGt = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uDissolve:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -705,7 +685,7 @@ struct VertexOutput {
 
 test("specializes indirect [0, 1]-range helper with scalar-uniform helper parameter substitution", () => {
     const indirectBoolChain = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uTint:vec4<f32>", "uOpacity:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -754,14 +734,14 @@ fn g(screenXY: vec2<f32>) -> bool {
         false,
     );
 
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
     assert.doesNotMatch(wgsl, /\bfn g\b/);
     assert.doesNotMatch(wgsl, /\bfn f\b/);
     assert.doesNotMatch(wgsl, /\bfn h\b/);
 
     const indirectVoidHelper = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uParams:vec4<f32>"],
             fragmentSource: `
 struct VertexOutput {
@@ -792,14 +772,17 @@ fn maybeDitherDiscard(screenXY: vec2<f32>, opacityIn: f32) {
     assert.deepEqual(specializedVoid.guards, [
         { byteOffset: 12, op: "lt", clause: 0, value: 1 },
     ]);
-    const voidWgsl = emitNativeWgslProgram(specializedVoid.program, "fragment");
+    const voidWgsl = emitNativeNoDiscardFragment(specializedVoid);
     assert.doesNotMatch(voidWgsl, /\bdiscard\b/);
     assert.doesNotMatch(voidWgsl, /\bmaybeDitherDiscard\b/);
     assert.doesNotMatch(voidWgsl, /\bhash01\b/);
 });
 
 test("refuses non-strict <= / >=, sub-unit clamp bounds, negated range tests, and unbounded RHS", () => {
-    const cases: Array<{ readonly label: string; readonly fragmentSource: string }> = [
+    const cases: Array<{
+        readonly label: string;
+        readonly fragmentSource: string;
+    }> = [
         {
             label: "non-strict <= against fract()",
             fragmentSource: `
@@ -941,7 +924,7 @@ fn f(p: vec2<f32>, opacityIn: f32) -> bool {
 
     for (const entry of cases) {
         const lowered = lowerWgslShaderProgram(
-            makeProgram({
+            testShaderProgram({
                 uniforms: ["uOpacity:f32"],
                 fragmentSource: entry.fragmentSource,
             }),
@@ -956,7 +939,7 @@ fn f(p: vec2<f32>, opacityIn: f32) -> bool {
 
 test("specializes storage-buffer loop-count guard, compound uniform clause, and redundant conjunct elimination", () => {
     const lowered = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uMaterialize:vec4<f32>", "uFade:f32"],
             storageBuffers: [
                 { name: "uClipData", type: "array<vec4<f32>>" },
@@ -1050,7 +1033,7 @@ fn fadeDiscard(hostId: f32, screenXY: vec2<f32>) -> bool {
         { byteOffset: 16, op: "gt", clause: 3, value: 0.001 },
     ]);
 
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
     assert.doesNotMatch(wgsl, /\bclipVolumeHit\b/);
     assert.doesNotMatch(wgsl, /\bfadeDiscard\b/);
@@ -1103,7 +1086,7 @@ fn fadeDiscard(hostId: f32, screenXY: vec2<f32>) -> bool {
 
 test("specializes for-loop entry bounds with biased u32/i32 casts and preserves non-local loop initializers", () => {
     const biasedLoop = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uCount:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1130,7 +1113,7 @@ struct VertexOutput {
     assert.deepEqual(specialized.guards, [
         { byteOffset: 0, op: "ne", clause: 0, value: 0 },
     ]);
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
     assert.doesNotMatch(wgsl, /\bfor\s*\(/);
     // Outer variable assignment `i = 0u;` must be preserved when the dead loop is stripped.
@@ -1160,7 +1143,7 @@ fn readPresence(index: u32) -> f32 {
 
     // Color shader with both uniform and flat-varying storage_all guards.
     const colorProgram = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: flatVertexSource,
             uniforms: ["uOpacity:f32"],
             storageBuffers: [{ name: "uPresence", type: "array<vec4<f32>>" }],
@@ -1206,7 +1189,7 @@ fn ditherDoor(screenXY: vec2<f32>, opacityIn: f32) -> bool {
         },
     ]);
     assert.doesNotMatch(
-        emitNativeWgslProgram(specializedColor.program, "fragment"),
+        emitNativeNoDiscardFragment(specializedColor),
         /\bdiscard\b/,
     );
 
@@ -1246,7 +1229,7 @@ fn ditherDoor(screenXY: vec2<f32>, opacityIn: f32) -> bool {
 
     // Depth-only shadow caster with NO fragment uniforms and ONLY the flat-varying storage_all guard.
     const casterProgram = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: flatVertexSource,
             storageBuffers: [{ name: "uPresence", type: "array<vec4<f32>>" }],
             fragmentSource: `
@@ -1281,7 +1264,7 @@ fn ditherHash(p: vec2<f32>) -> f32 {
         },
     ]);
     assert.doesNotMatch(
-        emitNativeWgslProgram(specializedCaster.program, "fragment"),
+        emitNativeNoDiscardFragment(specializedCaster),
         /\bdiscard\b/,
     );
 });
@@ -1289,7 +1272,7 @@ fn ditherHash(p: vec2<f32>) -> f32 {
 test("refuses unsound storage, int-cast, loop-bound, non-flat varying, and shadowed-param cases", () => {
     // 1. Non-flat varying must be refused (interpolation could drift below 1.0).
     const nonFlat = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1327,7 +1310,7 @@ struct VertexOutput {
 
     // 2. Flat varying modified on one vertex branch must be refused.
     const branchModified = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1368,7 +1351,7 @@ struct VertexOutput {
 
     // 3. Flat varying transformed by arithmetic in vertex shader must be refused.
     const scaledVarying = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1406,7 +1389,7 @@ struct VertexOutput {
 
     // 4. Non-float storage buffer (`array<u32>`) must be refused.
     const uintStorage = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             storageBuffers: [{ name: "uFlags", type: "array<u32>" }],
             fragmentSource: `
 struct VertexOutput {
@@ -1427,7 +1410,7 @@ struct VertexOutput {
 
     // 5. `0u <= u32(uCount)` always executes at least once -> must be refused.
     const inclusiveUintLoop = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uCount:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1449,7 +1432,7 @@ struct VertexOutput {
 
     // 6. `0 <= i32(uCount)` executes when uCount == 0.0 -> guard must be `gt -1`, NOT dead at 0.0.
     const inclusiveIntLoop = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uCount:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1478,13 +1461,16 @@ struct VertexOutput {
         false,
     );
     assert.equal(
-        evaluateNoDiscardGuards(specializedInclusive.guards, packFloats([-1.0])),
+        evaluateNoDiscardGuards(
+            specializedInclusive.guards,
+            packFloats([-1.0]),
+        ),
         true,
     );
 
     // 7. Bias >= 1.0 inside `i32(uCount + 1.0)` must be refused (`i32(0.0 + 1.0) == 1`).
     const unsafeBias = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uCount:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1506,7 +1492,7 @@ struct VertexOutput {
 
     // 8. `i32(uCount) != 0` is true for -1.0 -> guard must be `ne 0` (NOT `ge 1`).
     const signedNonZero = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uCount:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1539,7 +1525,7 @@ struct VertexOutput {
 
     // 9. Helper parameter named `input` must NOT alias fragment entry's flat varying.
     const shadowedHelperParam = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             vertexSource: `
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1594,7 +1580,7 @@ test("rejects out-of-range f32 and +/-Infinity for unbiased i32(f32) range guard
 
     // 1. `i32(u) <= 0`: mayBeTrue = (u < 1) || (u >= 2147483648).
     const leZero = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uVal:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1618,7 +1604,7 @@ struct VertexOutput {
         { byteOffset: 0, op: "ge", clause: 1, value: 2147483648 },
     ]);
     assert.doesNotMatch(
-        emitNativeWgslProgram(specializedLe.program, "fragment"),
+        emitNativeNoDiscardFragment(specializedLe),
         /\bdiscard\b/,
     );
     for (const v of [...outOfRangeValues, 2147483648, 0.0, 0.5, -1.0]) {
@@ -1638,7 +1624,7 @@ struct VertexOutput {
 
     // 2. `i32(u) > 0`: mayBeTrue = (u >= 1) || (u < -2147483648).
     const gtZero = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uVal:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1662,7 +1648,7 @@ struct VertexOutput {
         { byteOffset: 0, op: "lt", clause: 1, value: -2147483648 },
     ]);
     assert.doesNotMatch(
-        emitNativeWgslProgram(specializedGt.program, "fragment"),
+        emitNativeNoDiscardFragment(specializedGt),
         /\bdiscard\b/,
     );
     for (const v of [...outOfRangeValues, 1.0, 42.0]) {
@@ -1682,7 +1668,7 @@ struct VertexOutput {
 
     // 3. `i32(u) < 0`, `i32(u) >= 0`, and early-out `mayBeFalse` path.
     const ltZero = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uVal:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1721,7 +1707,7 @@ struct VertexOutput {
     }
 
     const geZero = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uVal:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1760,7 +1746,7 @@ struct VertexOutput {
     }
 
     const earlyOutLe = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uVal:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1785,14 +1771,20 @@ struct VertexOutput {
     ]);
     for (const v of [...outOfRangeValues, 1.0]) {
         assert.equal(
-            evaluateNoDiscardGuards(specializedEarlyOut.guards, packFloats([v])),
+            evaluateNoDiscardGuards(
+                specializedEarlyOut.guards,
+                packFloats([v]),
+            ),
             false,
             `expected early-out i32(u) <= 0 to reject u=${v}`,
         );
     }
     for (const v of [0.0, 0.5, -2147483648]) {
         assert.equal(
-            evaluateNoDiscardGuards(specializedEarlyOut.guards, packFloats([v])),
+            evaluateNoDiscardGuards(
+                specializedEarlyOut.guards,
+                packFloats([v]),
+            ),
             true,
             `expected early-out i32(u) <= 0 to accept in-range u=${v}`,
         );
@@ -1801,7 +1793,7 @@ struct VertexOutput {
 
 test("wraps retained side-effecting local decl initializers of folded for-loops in nested blocks", () => {
     const program = lowerWgslShaderProgram(
-        makeProgram({
+        testShaderProgram({
             uniforms: ["uGate:f32"],
             fragmentSource: `
 struct VertexOutput {
@@ -1848,7 +1840,7 @@ fn sideEffectFn() -> i32 {
         }
     }
 
-    const wgsl = emitNativeWgslProgram(specialized.program, "fragment");
+    const wgsl = emitNativeNoDiscardFragment(specialized);
     assert.doesNotMatch(wgsl, /\bdiscard\b/);
     assert.doesNotMatch(wgsl, /\bfor\s*\(/);
     const nestedVarBlocks = wgsl.match(/\{\s*var i = sideEffectFn\(\);\s*\}/g);

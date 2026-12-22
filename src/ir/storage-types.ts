@@ -326,6 +326,43 @@ export const isEntriesArraySite = (
 ): value is EntriesArraySite =>
     "kind" in value && value.kind === "entries-array-site";
 
+/**
+ * The array methods that call their callback with each element, with the
+ * analyses that follow each: `element`, the handle a callback's first
+ * parameter takes from the elements; `tracked`, the native receiver a call
+ * keeps tracked. The non-invoking pass follows them all.
+ */
+const ELEMENT_CALLBACK_METHODS = [
+    { method: "forEach", element: true, tracked: true },
+    { method: "map", element: true, tracked: true },
+    { method: "filter", element: true, tracked: true },
+    { method: "some", element: true, tracked: true },
+    { method: "every", element: true, tracked: true },
+    { method: "find", element: true, tracked: true },
+    { method: "findIndex", element: true, tracked: true },
+    { method: "flatMap", element: true, tracked: false },
+    { method: "findLast", element: false, tracked: false },
+    { method: "findLastIndex", element: false, tracked: false },
+] as const;
+
+const elementCallbacks = (
+    follows: (row: (typeof ELEMENT_CALLBACK_METHODS)[number]) => boolean,
+): ReadonlySet<string> =>
+    new Set(
+        ELEMENT_CALLBACK_METHODS.filter(follows).map(
+            ({ method }) => `Array.prototype.${method}`,
+        ),
+    );
+
+/** Every array method whose callback is called with each element. */
+export const CALLBACK_RECEIVER_INTRINSICS = elementCallbacks(() => true);
+/** The ones whose callback's first parameter takes the element's handle. */
+export const ELEMENT_CALLBACKS = elementCallbacks(({ element }) => element);
+/** The ones that keep a tracked native receiver tracked. */
+export const TRACKED_ELEMENT_CALLBACKS = elementCallbacks(
+    ({ tracked }) => tracked,
+);
+
 export const isElementSite = (value: Allocation): value is ElementSite =>
     isArraySite(value) ||
     isMapSite(value) ||
@@ -635,18 +672,29 @@ export function setMemberType(
         : undefined;
 }
 
+/** Each class by its declaration: the first the program holds for it. */
+export function classesByDeclaration(
+    program: IrProgram,
+): Map<ts.Node, IrClass> {
+    const classes = new Map<ts.Node, IrClass>();
+    for (const cls of program.classes)
+        if (!classes.has(cls.declaration)) classes.set(cls.declaration, cls);
+    return classes;
+}
+
 /**
  * The class whose instance an arrow function's lexical `this` refers to,
  * or undefined if the arrow is outside a class, inside a static member, or
- * nested inside a non-arrow function that rebinds `this`.
+ * nested inside a non-arrow function that rebinds `this`. `classes` is the
+ * program's `classesByDeclaration`.
  */
 export function enclosingClassOfArrow(
     fn: IrFunction,
-    program: IrProgram,
+    classes: ReadonlyMap<ts.Node, IrClass>,
 ): IrClass | undefined {
     if (fn.owner || !ts.isArrowFunction(fn.declaration)) return undefined;
     let prev: ts.Node = fn.declaration;
-    for (let at: ts.Node | undefined = prev.parent; at; ) {
+    for (let at: ts.Node | undefined = prev.parent; at;) {
         if (ts.isArrowFunction(at)) {
             prev = at;
             at = at.parent;
@@ -671,7 +719,9 @@ export function enclosingClassOfArrow(
                     ts.canHaveModifiers(at) &&
                     ts
                         .getModifiers(at)
-                        ?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword)
+                        ?.some(
+                            (mod) => mod.kind === ts.SyntaxKind.StaticKeyword,
+                        )
                 )
                     return undefined;
                 prev = at;
@@ -681,8 +731,7 @@ export function enclosingClassOfArrow(
             return undefined;
         }
         if (ts.isClassLike(at)) {
-            if (ts.isClassElement(prev))
-                return program.classes.find((each) => each.declaration === at);
+            if (ts.isClassElement(prev)) return classes.get(at);
             // Heritage clauses (`extends`) and decorators evaluate in the enclosing scope.
             prev = at;
             at = at.parent;

@@ -601,7 +601,7 @@ function resolveMaterialVariants(
                     addVariants(
                         resolveMaterialVariants(
                             state,
-                            ownerFn.parameters[paramIdx]!.initializer!,
+                            ownerFn.parameters[paramIdx].initializer,
                             depth - 1,
                             seen,
                         ),
@@ -1599,10 +1599,16 @@ function ownDescriptorValue(
     return { present: true, value: undefined };
 }
 
-/** Converts a derived view object's own properties over `base` into `SceneShaderProgramOptions`. */
+/**
+ * Converts a derived view object's own properties over `base` into
+ * `SceneShaderProgramOptions`; undefined where the view changes nothing or
+ * its stages do not lower. `lowers` holds that answer per serialized options,
+ * for the pass: the combinations of one view repeat the same options.
+ */
 function buildDerivedProgramOptions(
     base: CompiledShaderProgram,
     view: object,
+    lowers: Map<string, boolean>,
 ): { options: SceneShaderProgramOptions; transmissive: boolean } | undefined {
     const ownVertex = ownDescriptorValue(view, "vertexSource");
     const ownFragment = ownDescriptorValue(view, "fragmentSource");
@@ -1877,8 +1883,18 @@ function buildDerivedProgramOptions(
             ? { depthBiasSlopeScale: base.depthBiasSlopeScale }
             : {}),
     };
-    lowerWgslShaderProgram({ name: "derived", ...options });
-    return { options, transmissive };
+    const key = JSON.stringify(options);
+    let valid = lowers.get(key);
+    if (valid === undefined) {
+        try {
+            lowerWgslShaderProgram({ name: "derived", ...options });
+            valid = true;
+        } catch {
+            valid = false;
+        }
+        lowers.set(key, valid);
+    }
+    return valid ? { options, transmissive } : undefined;
 }
 
 /** Extracts any own uniform values added to `view._uniformValues` that vary with `runtimeParamLocal`. */
@@ -2002,6 +2018,7 @@ export function lowerShaderMaterialViews(state: ReachState): void {
 
     const basePrograms = state.sceneManifest.reachedShaderPrograms.slice();
     if (basePrograms.length === 0) return;
+    const derivedOptionsLower = new Map<string, boolean>();
 
     const variantIdByName = new Map<string, number>();
     for (let i = 0; i < basePrograms.length; i++) {
@@ -2226,7 +2243,11 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                   }
                 | undefined;
             try {
-                derived = buildDerivedProgramOptions(run1.base, run1.view);
+                derived = buildDerivedProgramOptions(
+                    run1.base,
+                    run1.view,
+                    derivedOptionsLower,
+                );
             } catch {
                 return { kind: "unmodified" };
             }

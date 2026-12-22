@@ -32,16 +32,22 @@ import {
     SCENE_NODE_HANDLES,
 } from "../compiler/data-types/handles.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
-import type { StorageFlowResult } from "./storage-flow.js";
+import {
+    reshapeAssignTargets,
+    type StorageFlowResult,
+} from "./storage-flow.js";
 import { checkNativeUses } from "./storage-native-uses.js";
 import {
     resolveNativeStructFields,
     type SpreadCopy,
 } from "./storage-native-fields.js";
 import {
+    CALLBACK_RECEIVER_INTRINSICS,
     DATA_VIEW,
+    TRACKED_ELEMENT_CALLBACKS,
     absentOf,
     calledFunction,
+    classesByDeclaration,
     constantIndex,
     describeAllocation,
     dictionaryValueType,
@@ -794,8 +800,7 @@ export function analyzeNativeAllocations(
         [];
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
-            if (value.kind === "object-members")
-                objectMembersExprs.push(value);
+            if (value.kind === "object-members") objectMembersExprs.push(value);
         });
     const leafSurelySets = (
         expr: IrExpression,
@@ -840,7 +845,9 @@ export function analyzeNativeAllocations(
                 ),
             );
             const spreadMembers = expr.members.filter(
-                (member): member is Extract<typeof member, { kind: "spread" }> =>
+                (
+                    member,
+                ): member is Extract<typeof member, { kind: "spread" }> =>
                     member.kind === "spread",
             );
             for (const each of expr.layout.fields) {
@@ -898,9 +905,20 @@ export function analyzeNativeAllocations(
     const openMethods = new Set<string>();
     const openLayouts = new Set<IrLayout>();
     const trackedExprs = new Set<IrExpression>();
+    /** The intrinsics that store arguments in their receiver: the container it must be, and the one argument stored where not all are. */
+    const containerStores = new Map<
+        string,
+        { site: (held: Allocation) => boolean; stored?: number }
+    >([
+        ["Array.prototype.push", { site: isArraySite }],
+        ["Array.prototype.unshift", { site: isArraySite }],
+        ["Map.prototype.set", { site: isMapSite, stored: 1 }],
+        ["WeakMap.prototype.set", { site: isMapSite, stored: 1 }],
+        ["Set.prototype.add", { site: isSetSite, stored: 0 }],
+    ]);
     const trackedIntrinsicReceivers = new Set([
-        "Array.prototype.push",
-        "Array.prototype.unshift",
+        ...containerStores.keys(),
+        ...TRACKED_ELEMENT_CALLBACKS,
         "Array.prototype.pop",
         "Array.prototype.shift",
         "Array.prototype.slice",
@@ -908,24 +926,14 @@ export function analyzeNativeAllocations(
         "Array.prototype.indexOf",
         "Array.prototype.lastIndexOf",
         "Array.prototype.at",
-        "Array.prototype.forEach",
-        "Array.prototype.map",
-        "Array.prototype.filter",
-        "Array.prototype.some",
-        "Array.prototype.every",
-        "Array.prototype.find",
-        "Array.prototype.findIndex",
-        "Map.prototype.set",
         "Map.prototype.get",
         "Map.prototype.has",
         "Map.prototype.delete",
         "Map.prototype.values",
         "Map.prototype.entries",
-        "WeakMap.prototype.set",
         "WeakMap.prototype.get",
         "WeakMap.prototype.has",
         "WeakMap.prototype.delete",
-        "Set.prototype.add",
         "Set.prototype.has",
         "Set.prototype.delete",
         "Set.prototype.forEach",
@@ -1040,8 +1048,12 @@ export function analyzeNativeAllocations(
                     case "assign":
                     case "update":
                         // Updating a field writes that key; it does not expose the receiver.
-                        if (value.target.kind === "local" || value.target.kind === "static") {
-                            if (value.kind === "assign") markTracked(value.value);
+                        if (
+                            value.target.kind === "local" ||
+                            value.target.kind === "static"
+                        ) {
+                            if (value.kind === "assign")
+                                markTracked(value.value);
                         } else if (value.target.kind === "property") {
                             markTracked(value.target.object);
                             markOpenMethod(
@@ -1152,38 +1164,21 @@ export function analyzeNativeAllocations(
                                 !untracked(recv) &&
                                 recvHeld.length > 0;
                             const name = callee.name;
-                            if (
-                                name === "Array.prototype.push" ||
-                                name === "Array.prototype.unshift"
-                            ) {
-                                if (recvTracked && recvHeld.every(isArraySite)) {
+                            const store = containerStores.get(name);
+                            if (store) {
+                                if (recvTracked && recvHeld.every(store.site)) {
                                     markTracked(recv);
-                                    for (const arg of value.arguments)
-                                        markTracked(arg.value);
+                                    if (store.stored === undefined)
+                                        for (const arg of value.arguments)
+                                            markTracked(arg.value);
+                                    else
+                                        markTracked(
+                                            value.arguments[store.stored]
+                                                ?.value,
+                                        );
                                 }
                             } else if (
-                                name === "Map.prototype.set" ||
-                                name === "WeakMap.prototype.set"
-                            ) {
-                                if (recvTracked && recvHeld.every(isMapSite)) {
-                                    markTracked(recv);
-                                    if (value.arguments.length >= 2)
-                                        markTracked(value.arguments[1]!.value);
-                                }
-                            } else if (name === "Set.prototype.add") {
-                                if (recvTracked && recvHeld.every(isSetSite)) {
-                                    markTracked(recv);
-                                    if (value.arguments.length >= 1)
-                                        markTracked(value.arguments[0]!.value);
-                                }
-                            } else if (
-                                name === "Array.prototype.forEach" ||
-                                name === "Array.prototype.map" ||
-                                name === "Array.prototype.filter" ||
-                                name === "Array.prototype.some" ||
-                                name === "Array.prototype.every" ||
-                                name === "Array.prototype.find" ||
-                                name === "Array.prototype.findIndex" ||
+                                TRACKED_ELEMENT_CALLBACKS.has(name) ||
                                 name === "Set.prototype.forEach"
                             ) {
                                 const cbArg = value.arguments[0]?.value;
@@ -1191,12 +1186,11 @@ export function analyzeNativeAllocations(
                                 if (
                                     value.arguments.length === 1 &&
                                     recvTracked &&
-                                    recvHeld.every(
-                                        (a) =>
-                                            (name === "Set.prototype.forEach"
-                                                ? isSetSite(a)
-                                                : isArraySite(a) ||
-                                                  isEntriesArraySite(a)),
+                                    recvHeld.every((a) =>
+                                        name === "Set.prototype.forEach"
+                                            ? isSetSite(a)
+                                            : isArraySite(a) ||
+                                              isEntriesArraySite(a),
                                     ) &&
                                     cbArg !== undefined &&
                                     !untracked(cbArg) &&
@@ -1204,7 +1198,9 @@ export function analyzeNativeAllocations(
                                     cbHeld.every(
                                         (cb) =>
                                             isFunction(cb) &&
-                                            !cb.parameters.some((p) => p.rest) &&
+                                            !cb.parameters.some(
+                                                (p) => p.rest,
+                                            ) &&
                                             cb.parameters.length <= 2,
                                     )
                                 ) {
@@ -1271,10 +1267,7 @@ export function analyzeNativeAllocations(
                             markTracked(clause.test);
                         break;
                     case "return":
-                        if (
-                            !fn.generator &&
-                            (!fn.async || nativeAsync.has(fn))
-                        )
+                        if (!fn.generator && (!fn.async || nativeAsync.has(fn)))
                             markTracked(statement.value);
                         break;
                 }
@@ -1623,18 +1616,6 @@ export function analyzeNativeAllocations(
         "Array.prototype.pop",
         "Array.prototype.shift",
     ]);
-    const CALLBACK_RECEIVER_INTRINSICS: ReadonlySet<string> = new Set([
-        "Array.prototype.filter",
-        "Array.prototype.map",
-        "Array.prototype.forEach",
-        "Array.prototype.some",
-        "Array.prototype.every",
-        "Array.prototype.find",
-        "Array.prototype.findIndex",
-        "Array.prototype.findLast",
-        "Array.prototype.findLastIndex",
-        "Array.prototype.flatMap",
-    ]);
     const isTrackedArrayLike = (expr: IrExpression | undefined): boolean => {
         if (!expr || untracked(expr)) return false;
         const held = holds(expr);
@@ -1643,7 +1624,9 @@ export function analyzeNativeAllocations(
             held.every((a) => isArraySite(a) || isEntriesArraySite(a))
         );
     };
-    const isTrackedEntriesTarget = (expr: IrExpression | undefined): boolean => {
+    const isTrackedEntriesTarget = (
+        expr: IrExpression | undefined,
+    ): boolean => {
         if (!expr || untracked(expr)) return false;
         const held = holds(expr);
         return (
@@ -1772,7 +1755,9 @@ export function analyzeNativeAllocations(
                                 )
                             ) {
                                 markInvTracked(value.target.object);
-                                if (!IMPLICIT_CALL_FIELDS.has(value.target.name))
+                                if (
+                                    !IMPLICIT_CALL_FIELDS.has(value.target.name)
+                                )
                                     markInvTracked(value.value);
                             }
                         } else if (value.target.kind === "element") {
@@ -1852,7 +1837,9 @@ export function analyzeNativeAllocations(
                                 (callee.name === "Object.entries" ||
                                     callee.name === "Object.values") &&
                                 value.arguments.length === 1 &&
-                                isTrackedEntriesTarget(value.arguments[0]!.value)
+                                isTrackedEntriesTarget(
+                                    value.arguments[0]!.value,
+                                )
                             ) {
                                 markInvTracked(value.arguments[0]!.value);
                             } else if (
@@ -1998,19 +1985,25 @@ export function analyzeNativeAllocations(
         }
     };
     for (const cls of unfit) markClassStaticsInvoked(cls);
+    // A static member that reads `this` reaches its class's statics.
+    const declaredClasses = classesByDeclaration(program);
+    const instanceMembers = new Map<IrClass, Set<IrFunction | undefined>>();
+    for (const cls of declaredClasses.values())
+        instanceMembers.set(
+            cls,
+            new Set([
+                cls.construct,
+                ...cls.methods.values(),
+                ...[...cls.accessors.values()].flatMap(({ get, set }) => [
+                    get,
+                    set,
+                ]),
+            ]),
+        );
     for (const fn of program.functions) {
         if (fn.owner) continue;
-        const owner = program.classes.find(
-            (cls) => cls.declaration === fn.declaration.parent,
-        );
-        if (!owner) continue;
-        const instance =
-            fn === owner.construct ||
-            [...owner.methods.values()].includes(fn) ||
-            [...owner.accessors.values()].some(
-                (accessor) => accessor.get === fn || accessor.set === fn,
-            );
-        if (instance) continue;
+        const owner = declaredClasses.get(fn.declaration.parent);
+        if (!owner || instanceMembers.get(owner)!.has(fn)) continue;
         if (readsThis(fn)) markClassStaticsInvoked(owner);
     }
     for (const fn of program.functions)
@@ -2403,105 +2396,91 @@ export function analyzeNativeAllocations(
                 (value) => {
                     switch (value.kind) {
                         case "assign": {
-                        if (!storesValue(value) || value.overwritten) return;
-                        const target = value.target;
-                        if (target.kind === "local" || target.kind === "static")
-                            stored(nodes.get(target.local), value.value);
-                        else if (target.kind === "property") {
-                            for (const held of holds(target.object))
-                                if (isLayout(held))
-                                    stored(
-                                        fields.get(`${held.id}.${target.name}`),
-                                        value.value,
-                                    );
-                                else if (isDictionarySite(held))
-                                    stored(held.element, value.value);
-                        } else if (target.kind === "element")
-                            for (const held of holds(target.object))
-                                if (isDictionarySite(held))
-                                    stored(held.element, value.value);
-                                else if (isArraySite(held)) {
-                                    stored(held.element, value.value);
-                                    const index = constantIndex(target.index);
-                                    if (index !== undefined) {
+                            if (!storesValue(value) || value.overwritten)
+                                return;
+                            const target = value.target;
+                            if (
+                                target.kind === "local" ||
+                                target.kind === "static"
+                            )
+                                stored(nodes.get(target.local), value.value);
+                            else if (target.kind === "property") {
+                                for (const held of holds(target.object))
+                                    if (isLayout(held))
                                         stored(
-                                            held.slots?.get(index),
-                                            value.value,
-                                        );
-                                        tupleWrites.push([
-                                            held,
-                                            index,
-                                            value.value,
-                                        ]);
-                                    }
-                                } else if (isLayout(held))
-                                    for (const name of keyedFields(
-                                        target.index,
-                                        held,
-                                    ) ?? [])
-                                        stored(
-                                            fields.get(`${held.id}.${name}`),
-                                            value.value,
-                                        );
-                        return;
-                    }
-                    case "new":
-                        value.class.construct?.parameters.forEach(
-                            (parameter, index) =>
-                                stored(
-                                    nodes.get(parameter.local),
-                                    value.arguments[index]?.value,
-                                ),
-                        );
-                        return;
-                    case "call": {
-                        if (
-                            value.callee.kind === "function" ||
-                            directLocal(value)
-                        )
-                            (value.callee.kind === "function"
-                                ? value.callee.function
-                                : calledFunction(
-                                      (
-                                          value.callee as IrCallee & {
-                                              kind: "value";
-                                          }
-                                      ).value,
-                                  )!
-                            ).parameters.forEach((parameter, index) =>
-                                stored(
-                                    nodes.get(parameter.local),
-                                    value.arguments[index]?.value,
-                                ),
-                            );
-                        else if (value.callee.kind === "value")
-                            for (const held of holds(value.callee.value))
-                                if (isFunction(held))
-                                    held.parameters.forEach(
-                                        (parameter, index) =>
-                                            stored(
-                                                nodes.get(parameter.local),
-                                                value.arguments[index]?.value,
+                                            fields.get(
+                                                `${held.id}.${target.name}`,
                                             ),
-                                    );
-                        const map = mapMethodCall(value);
-                        if (map?.name === "set")
-                            for (const held of holds(map.receiver))
-                                if (isMapSite(held))
+                                            value.value,
+                                        );
+                                    else if (isDictionarySite(held))
+                                        stored(held.element, value.value);
+                            } else if (target.kind === "element")
+                                for (const held of holds(target.object))
+                                    if (isDictionarySite(held))
+                                        stored(held.element, value.value);
+                                    else if (isArraySite(held)) {
+                                        stored(held.element, value.value);
+                                        const index = constantIndex(
+                                            target.index,
+                                        );
+                                        if (index !== undefined) {
+                                            stored(
+                                                held.slots?.get(index),
+                                                value.value,
+                                            );
+                                            tupleWrites.push([
+                                                held,
+                                                index,
+                                                value.value,
+                                            ]);
+                                        }
+                                    } else if (isLayout(held))
+                                        for (const name of keyedFields(
+                                            target.index,
+                                            held,
+                                        ) ?? [])
+                                            stored(
+                                                fields.get(
+                                                    `${held.id}.${name}`,
+                                                ),
+                                                value.value,
+                                            );
+                            return;
+                        }
+                        case "new":
+                            value.class.construct?.parameters.forEach(
+                                (parameter, index) =>
                                     stored(
-                                        held.element,
-                                        value.arguments[1]?.value,
-                                    );
-                        if (value.callee.kind === "method") {
-                            const name = value.callee.name;
-                            for (const held of holds(value.callee.receiver))
-                                if (isLayout(held)) {
-                                    const method = classMethod(
-                                        held.class,
-                                        name,
-                                    );
-                                    if (method) {
-                                        method.parameters.forEach(
+                                        nodes.get(parameter.local),
+                                        value.arguments[index]?.value,
+                                    ),
+                            );
+                            return;
+                        case "call": {
+                            if (
+                                value.callee.kind === "function" ||
+                                directLocal(value)
+                            )
+                                (value.callee.kind === "function"
+                                    ? value.callee.function
+                                    : calledFunction(
+                                          (
+                                              value.callee as IrCallee & {
+                                                  kind: "value";
+                                              }
+                                          ).value,
+                                      )!
+                                ).parameters.forEach((parameter, index) =>
+                                    stored(
+                                        nodes.get(parameter.local),
+                                        value.arguments[index]?.value,
+                                    ),
+                                );
+                            else if (value.callee.kind === "value")
+                                for (const held of holds(value.callee.value))
+                                    if (isFunction(held))
+                                        held.parameters.forEach(
                                             (parameter, index) =>
                                                 stored(
                                                     nodes.get(parameter.local),
@@ -2509,206 +2488,258 @@ export function analyzeNativeAllocations(
                                                         ?.value,
                                                 ),
                                         );
-                                    } else {
-                                        for (const calleeFn of fields.get(
-                                            `${held.id}.${name}`,
-                                        )?.values ?? [])
-                                            if (isFunction(calleeFn))
-                                                calleeFn.parameters.forEach(
-                                                    (parameter, index) =>
-                                                        stored(
-                                                            nodes.get(
-                                                                parameter.local,
-                                                            ),
-                                                            value.arguments[
-                                                                index
-                                                            ]?.value,
+                            const map = mapMethodCall(value);
+                            if (map?.name === "set")
+                                for (const held of holds(map.receiver))
+                                    if (isMapSite(held))
+                                        stored(
+                                            held.element,
+                                            value.arguments[1]?.value,
+                                        );
+                            if (value.callee.kind === "method") {
+                                const name = value.callee.name;
+                                for (const held of holds(value.callee.receiver))
+                                    if (isLayout(held)) {
+                                        const method = classMethod(
+                                            held.class,
+                                            name,
+                                        );
+                                        if (method) {
+                                            method.parameters.forEach(
+                                                (parameter, index) =>
+                                                    stored(
+                                                        nodes.get(
+                                                            parameter.local,
                                                         ),
-                                                );
+                                                        value.arguments[index]
+                                                            ?.value,
+                                                    ),
+                                            );
+                                        } else {
+                                            for (const calleeFn of fields.get(
+                                                `${held.id}.${name}`,
+                                            )?.values ?? [])
+                                                if (isFunction(calleeFn))
+                                                    calleeFn.parameters.forEach(
+                                                        (parameter, index) =>
+                                                            stored(
+                                                                nodes.get(
+                                                                    parameter.local,
+                                                                ),
+                                                                value.arguments[
+                                                                    index
+                                                                ]?.value,
+                                                            ),
+                                                    );
+                                        }
                                     }
-                                }
-                        } else if (value.callee.kind === "super-method") {
-                            const method = classMethod(
-                                value.callee.class,
-                                value.callee.name,
-                            );
-                            if (method)
-                                method.parameters.forEach((parameter, index) =>
-                                    stored(
-                                        nodes.get(parameter.local),
-                                        value.arguments[index]?.value,
-                                    ),
+                            } else if (value.callee.kind === "super-method") {
+                                const method = classMethod(
+                                    value.callee.class,
+                                    value.callee.name,
                                 );
-                        } else if (
-                            value.callee.kind === "intrinsic" &&
-                            value.callee.receiver
-                        ) {
-                            // The elements an array method stores.
-                            const given =
-                                value.callee.name === "Array.prototype.push" ||
-                                value.callee.name === "Array.prototype.unshift"
-                                    ? value.arguments
-                                    : value.callee.name ===
-                                        "Array.prototype.splice"
-                                      ? value.arguments.slice(2)
-                                      : value.callee.name ===
-                                          "Array.prototype.fill"
-                                        ? value.arguments.slice(0, 1)
-                                        : [];
-                            for (const held of holds(value.callee.receiver))
-                                if (isArraySite(held))
-                                    given.forEach((argument) => {
-                                        if (!argument.spread)
+                                if (method)
+                                    method.parameters.forEach(
+                                        (parameter, index) =>
                                             stored(
-                                                held.element,
-                                                argument.value,
-                                            );
-                                    });
-                                else if (
-                                    isSetSite(held) &&
-                                    value.callee.name === "Set.prototype.add" &&
-                                    value.arguments[0] &&
-                                    !value.arguments[0].spread
-                                )
-                                    stored(
-                                        held.element,
-                                        value.arguments[0].value,
+                                                nodes.get(parameter.local),
+                                                value.arguments[index]?.value,
+                                            ),
                                     );
-                            if (
-                                value.callee.name === "Array.prototype.concat"
+                            } else if (
+                                value.callee.kind === "intrinsic" &&
+                                value.callee.receiver
                             ) {
-                                const concatSite = sites.get(value.node);
-                                if (concatSite)
-                                    for (const argument of value.arguments) {
-                                        if (argument.spread) continue;
-                                        const argNonNull =
-                                            checker.getNonNullableType(
-                                                argument.value.type,
-                                            );
-                                        if (
-                                            !checker.isArrayType(argNonNull) &&
-                                            !checker.isTupleType(argNonNull)
-                                        )
-                                            stored(
-                                                concatSite.element,
-                                                argument.value,
-                                            );
-                                    }
+                                // The elements an array method stores.
+                                const given =
+                                    value.callee.name ===
+                                        "Array.prototype.push" ||
+                                    value.callee.name ===
+                                        "Array.prototype.unshift"
+                                        ? value.arguments
+                                        : value.callee.name ===
+                                            "Array.prototype.splice"
+                                          ? value.arguments.slice(2)
+                                          : value.callee.name ===
+                                              "Array.prototype.fill"
+                                            ? value.arguments.slice(0, 1)
+                                            : [];
+                                for (const held of holds(value.callee.receiver))
+                                    if (isArraySite(held))
+                                        given.forEach((argument) => {
+                                            if (!argument.spread)
+                                                stored(
+                                                    held.element,
+                                                    argument.value,
+                                                );
+                                        });
+                                    else if (
+                                        isSetSite(held) &&
+                                        value.callee.name ===
+                                            "Set.prototype.add" &&
+                                        value.arguments[0] &&
+                                        !value.arguments[0].spread
+                                    )
+                                        stored(
+                                            held.element,
+                                            value.arguments[0].value,
+                                        );
+                                if (
+                                    value.callee.name ===
+                                    "Array.prototype.concat"
+                                ) {
+                                    const concatSite = sites.get(value.node);
+                                    if (concatSite)
+                                        for (const argument of value.arguments) {
+                                            if (argument.spread) continue;
+                                            const argNonNull =
+                                                checker.getNonNullableType(
+                                                    argument.value.type,
+                                                );
+                                            if (
+                                                !checker.isArrayType(
+                                                    argNonNull,
+                                                ) &&
+                                                !checker.isTupleType(argNonNull)
+                                            )
+                                                stored(
+                                                    concatSite.element,
+                                                    argument.value,
+                                                );
+                                        }
+                                }
                             }
+                            return;
                         }
-                        return;
-                    }
-                    case "new-intrinsic":
-                        if (
-                            value.name === "Map" &&
-                            value.arguments.length === 1 &&
-                            !value.arguments[0]!.spread
-                        ) {
-                            const map = mapSites.get(value.node);
-                            const pairs = mapEntryPairs(
-                                value.arguments[0]!.value,
-                            );
-                            if (map && !map.weak && pairs)
-                                for (const [, valExpr] of pairs)
-                                    stored(map.element, valExpr);
-                        }
-                        return;
-                    // A literal's field is a place even where no flow
-                    // reads it.
-                    case "object": {
-                        const dict = dictionarySites.get(value.node);
-                        if (dict) {
-                            value.fields.forEach((fieldExpr) =>
-                                stored(dict.element, fieldExpr),
+                        case "new-intrinsic":
+                            if (
+                                value.name === "Map" &&
+                                value.arguments.length === 1 &&
+                                !value.arguments[0]!.spread
+                            ) {
+                                const map = mapSites.get(value.node);
+                                const pairs = mapEntryPairs(
+                                    value.arguments[0]!.value,
+                                );
+                                if (map && !map.weak && pairs)
+                                    for (const [, valExpr] of pairs)
+                                        stored(map.element, valExpr);
+                            }
+                            return;
+                        // A literal's field is a place even where no flow
+                        // reads it.
+                        case "object": {
+                            const dict = dictionarySites.get(value.node);
+                            if (dict) {
+                                value.fields.forEach((fieldExpr) =>
+                                    stored(dict.element, fieldExpr),
+                                );
+                                return;
+                            }
+                            value.layout.fields.forEach((each, index) =>
+                                stored(
+                                    field(value.layout, each.name),
+                                    value.fields[index],
+                                ),
                             );
                             return;
                         }
-                        value.layout.fields.forEach((each, index) =>
-                            stored(
-                                field(value.layout, each.name),
-                                value.fields[index],
-                            ),
-                        );
-                        return;
-                    }
-                    // A spread's fields are copies of its object's.
-                    case "object-members":
-                        for (const member of value.members)
-                            if (member.kind === "field")
-                                stored(
-                                    field(
-                                        value.layout,
-                                        value.layout.fields[member.field]!.name,
-                                    ),
-                                    member.value,
-                                );
-                            else if (member.kind === "spread") {
-                                const branches = spreadBranches(member.value);
-                                const explicitFields = new Set(
-                                    value.members
-                                        .filter((other) => other.kind === "field")
-                                        .map(
-                                            (other) =>
-                                                value.layout.fields[other.field]!
-                                                    .name,
+                        // A spread's fields are copies of its object's.
+                        case "object-members":
+                            for (const member of value.members)
+                                if (member.kind === "field")
+                                    stored(
+                                        field(
+                                            value.layout,
+                                            value.layout.fields[member.field]!
+                                                .name,
                                         ),
-                                );
-                                for (const branch of branches) {
-                                    const copyNames = new Set([
-                                        ...fieldsOf(value.layout),
-                                        ...holds(branch)
-                                            .filter(isLayout)
-                                            .flatMap(fieldsOf),
-                                    ]);
-                                    for (const name of copyNames) {
-                                        const slot = field(value.layout, name);
-                                        spreadCopies.set(slot, [
-                                            ...(spreadCopies.get(slot) ?? []),
-                                            {
-                                                object: branch,
-                                                name,
-                                                set: explicitFields.has(name),
-                                            },
+                                        member.value,
+                                    );
+                                else if (member.kind === "spread") {
+                                    const branches = spreadBranches(
+                                        member.value,
+                                    );
+                                    const explicitFields = new Set(
+                                        value.members
+                                            .filter(
+                                                (other) =>
+                                                    other.kind === "field",
+                                            )
+                                            .map(
+                                                (other) =>
+                                                    value.layout.fields[
+                                                        other.field
+                                                    ]!.name,
+                                            ),
+                                    );
+                                    for (const branch of branches) {
+                                        const copyNames = new Set([
+                                            ...fieldsOf(value.layout),
+                                            ...holds(branch)
+                                                .filter(isLayout)
+                                                .flatMap(fieldsOf),
                                         ]);
+                                        for (const name of copyNames) {
+                                            const slot = field(
+                                                value.layout,
+                                                name,
+                                            );
+                                            spreadCopies.set(slot, [
+                                                ...(spreadCopies.get(slot) ??
+                                                    []),
+                                                {
+                                                    object: branch,
+                                                    name,
+                                                    set: explicitFields.has(
+                                                        name,
+                                                    ),
+                                                },
+                                            ]);
+                                        }
                                     }
                                 }
-                            }
-                        return;
-                    case "array": {
-                        const arrayNode = sites.get(value.node);
-                        // A spread's elements are its array's group's.
-                        const hasSpread = value.elements.some(
-                            (each) => each.spread,
-                        );
-                        value.elements.forEach((element, index) => {
-                            if (!element.spread) {
-                                stored(arrayNode?.element, element.value);
-                                if (!hasSpread)
-                                    stored(
-                                        arrayNode?.slots?.get(index),
-                                        element.value,
+                            return;
+                        case "array": {
+                            const arrayNode = sites.get(value.node);
+                            // A spread's elements are its array's group's.
+                            const hasSpread = value.elements.some(
+                                (each) => each.spread,
+                            );
+                            value.elements.forEach((element, index) => {
+                                if (!element.spread) {
+                                    stored(arrayNode?.element, element.value);
+                                    if (!hasSpread)
+                                        stored(
+                                            arrayNode?.slots?.get(index),
+                                            element.value,
+                                        );
+                                }
+                            });
+                            // A tuple's elements, by index.
+                            if (arrayNode)
+                                if (hasSpread) notTuples.add(arrayNode);
+                                else
+                                    tupleStores.set(
+                                        arrayNode,
+                                        value.elements.map((each) => [
+                                            each.value,
+                                        ]),
                                     );
-                            }
-                        });
-                        // A tuple's elements, by index.
-                        if (arrayNode)
-                            if (hasSpread) notTuples.add(arrayNode);
-                            else
-                                tupleStores.set(
-                                    arrayNode,
-                                    value.elements.map((each) => [each.value]),
-                                );
-                        return;
+                            return;
+                        }
                     }
-                }
-            },
-            (statement) => {
-                if (statement.kind === "declare")
-                    stored(nodes.get(statement.local), statement.initializer);
-                else if (statement.kind === "return" && !tested.has(fn))
-                    stored(returns.get(fn), statement.value);
-            },
-        );
+                },
+                (statement) => {
+                    if (statement.kind === "declare")
+                        stored(
+                            nodes.get(statement.local),
+                            statement.initializer,
+                        );
+                    else if (statement.kind === "return" && !tested.has(fn))
+                        stored(returns.get(fn), statement.value);
+                },
+            );
     for (const fn of program.functions)
         if (reachableFunctions.has(fn))
             for (const parameter of fn.parameters)
@@ -3186,66 +3217,66 @@ export function analyzeNativeAllocations(
             walkFunction(fn, (value) => {
                 if (value.kind !== "new-intrinsic" || value.name === DATA_VIEW)
                     return;
-            const set = setSites.get(value.node);
-            const [setMembers] = value.arguments;
-            if (set && setMembers) {
-                if (setMembers.spread) {
-                    escape(set, "a set constructed from a spread argument");
+                const set = setSites.get(value.node);
+                const [setMembers] = value.arguments;
+                if (set && setMembers) {
+                    if (setMembers.spread) {
+                        escape(set, "a set constructed from a spread argument");
+                        return;
+                    }
+                    const iter = mapIteration(setMembers.value);
+                    if (iter) {
+                        if (holds(iter.receiver).length > 0)
+                            copiedFrom.push([set, iter.receiver]);
+                        else dynamicIterableSets.add(set);
+                    } else if (
+                        holds(setMembers.value).some(
+                            (each) =>
+                                isArraySite(each) ||
+                                isSetSite(each) ||
+                                (isTypedSite(each) && each.type !== DATA_VIEW),
+                        )
+                    )
+                        copiedFrom.push([set, setMembers.value]);
+                    else dynamicIterableSets.add(set);
                     return;
                 }
-                const iter = mapIteration(setMembers.value);
-                if (iter) {
-                    if (holds(iter.receiver).length > 0)
-                        copiedFrom.push([set, iter.receiver]);
-                    else dynamicIterableSets.add(set);
-                } else if (
-                    holds(setMembers.value).some(
-                        (each) =>
-                            isArraySite(each) ||
-                            isSetSite(each) ||
-                            (isTypedSite(each) && each.type !== DATA_VIEW),
-                    )
+                const typed = typedSites.get(value.node);
+                if (!typed) return;
+                const [source, ...rest] = value.arguments;
+                const view =
+                    source !== undefined &&
+                    !source.spread &&
+                    arrayBuffer(source.value) &&
+                    numberBounds(rest);
+                const numericSource =
+                    source !== undefined &&
+                    !source.spread &&
+                    representationOf(checker, source.value.type, bakedVideos)
+                        .kind === "number";
+                const supported =
+                    view ||
+                    (rest.length === 0 &&
+                        (!source ||
+                            numericSource ||
+                            (!source.spread &&
+                                holds(source.value).some(
+                                    (held) =>
+                                        isArraySite(held) || isTypedSite(held),
+                                ))));
+                if (!supported)
+                    escape(
+                        typed,
+                        "a typed array of a source native code does not copy",
+                    );
+                else if (
+                    !view &&
+                    !numericSource &&
+                    source &&
+                    holds(source.value).length > 0
                 )
-                    copiedFrom.push([set, setMembers.value]);
-                else dynamicIterableSets.add(set);
-                return;
-            }
-            const typed = typedSites.get(value.node);
-            if (!typed) return;
-            const [source, ...rest] = value.arguments;
-            const view =
-                source !== undefined &&
-                !source.spread &&
-                arrayBuffer(source.value) &&
-                numberBounds(rest);
-            const numericSource =
-                source !== undefined &&
-                !source.spread &&
-                representationOf(checker, source.value.type, bakedVideos)
-                    .kind === "number";
-            const supported =
-                view ||
-                (rest.length === 0 &&
-                    (!source ||
-                        numericSource ||
-                        (!source.spread &&
-                            holds(source.value).some(
-                                (held) =>
-                                    isArraySite(held) || isTypedSite(held),
-                            ))));
-            if (!supported)
-                escape(
-                    typed,
-                    "a typed array of a source native code does not copy",
-                );
-            else if (
-                !view &&
-                !numericSource &&
-                source &&
-                holds(source.value).length > 0
-            )
-                copiedFrom.push([typed, source.value]);
-        });
+                    copiedFrom.push([typed, source.value]);
+            });
     // The arrays library operations create: native only where native
     // code spells the operation, over a native receiver.
     const created: [ArraySite, IrExpression & { kind: "call" }][] = [];
@@ -3256,25 +3287,25 @@ export function analyzeNativeAllocations(
             walkFunction(fn, (value) => {
                 if (value.kind !== "call") return;
                 const createdSite = sites.get(value.node);
-            if (createdSite && isCandidate(createdSite))
-                created.push([createdSite, value]);
-            const callback = directCallback(value);
-            if (callback) callbackCalls.push([value, callback]);
-            // A `flatMap` callback returning tuple literals needs them as native arrays, not tuple structs.
-            if (
-                callback &&
-                value.callee.kind === "intrinsic" &&
-                value.callee.name === "Array.prototype.flatMap"
-            )
-                for (const returned of returns.get(callback)?.values ?? [])
-                    if (isArraySite(returned)) notTuples.add(returned);
-            if (
-                value.callee.kind === "intrinsic" &&
-                value.callee.name === "Array.prototype.join" &&
-                value.callee.receiver
-            )
-                joinCalls.push(value.callee.receiver);
-        });
+                if (createdSite && isCandidate(createdSite))
+                    created.push([createdSite, value]);
+                const callback = directCallback(value);
+                if (callback) callbackCalls.push([value, callback]);
+                // A `flatMap` callback returning tuple literals needs them as native arrays, not tuple structs.
+                if (
+                    callback &&
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Array.prototype.flatMap"
+                )
+                    for (const returned of returns.get(callback)?.values ?? [])
+                        if (isArraySite(returned)) notTuples.add(returned);
+                if (
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Array.prototype.join" &&
+                    value.callee.receiver
+                )
+                    joinCalls.push(value.callee.receiver);
+            });
     /** A native array still held natively, a tuple struct or a list as `tuple` asks. */
     const liveArray = (each: Allocation, tuple: boolean): boolean =>
         isArraySite(each) &&
@@ -3503,7 +3534,7 @@ export function analyzeNativeAllocations(
                 return undefined;
             }
             if (abs === "both") return undefined;
-            return { kind: "group", group: group! };
+            return { kind: "group", group };
         }
         if (
             primitiveKindOf(fallbackRep) !== undefined ||
@@ -3657,10 +3688,7 @@ export function analyzeNativeAllocations(
         const fns = members(root).filter(isFunction);
         if (fns.length <= 1) return undefined;
         for (const fn of fns) {
-            if (
-                closedOnlyOnEscaped(fn) ||
-                fn.parameters.some((p) => p.rest)
-            )
+            if (closedOnlyOnEscaped(fn) || fn.parameters.some((p) => p.rest))
                 return undefined;
         }
         const arity = Math.max(...fns.map((fn) => fn.parameters.length));
@@ -4306,10 +4334,7 @@ export function analyzeNativeAllocations(
                     (raw.operator === "&&" || raw.operator === "??"))
             );
         };
-        const escapeSpreadSubtree = (
-            expr: IrExpression,
-            why: string,
-        ): void => {
+        const escapeSpreadSubtree = (expr: IrExpression, why: string): void => {
             escapeAll(holds(expr), why);
             const raw = unview(expr);
             if (raw.kind === "conditional") {
@@ -4476,8 +4501,7 @@ export function analyzeNativeAllocations(
         for (const [target, sources] of assignCopies) {
             const targetHeld = holds(target);
             const allAlive =
-                assignOperandAlive(target) &&
-                sources.every(assignOperandAlive);
+                assignOperandAlive(target) && sources.every(assignOperandAlive);
             if (!allAlive) {
                 escapeAll(
                     targetHeld,
@@ -4721,10 +4745,7 @@ export function analyzeNativeAllocations(
             if (fulfilledEscaped) {
                 for (const each of holds(promiseExpr))
                     if (isPromiseSite(each) && each.element.values.length > 0)
-                        escape(
-                            each,
-                            "its .then handler is held dynamically",
-                        );
+                        escape(each, "its .then handler is held dynamically");
             }
             if (untracked(promiseExpr))
                 escapeAll(
@@ -5173,46 +5194,13 @@ export function analyzeNativeAllocations(
     // own properties at run time and reshape `target`, so `sealedMethodCalls`
     // and `IrStorage.field` must treat `target` as reshaped.
     const reshapedLayouts = new Map(reshaped);
-    let assignReshaped = true;
-    while (assignReshaped) {
-        assignReshaped = false;
-        for (const [
-            at,
-            targetNode,
-            sourceNodes,
-            sourceExprs,
-        ] of flow.objectAssigns) {
-            const why = `Object.assign at ${site(at.node)}`;
-            const fixedCall =
-                at.kind === "call" &&
-                at.arguments.length >= 2 &&
-                at.arguments.every((arg) => !arg.spread) &&
-                sourceExprs.length === sourceNodes.length;
-            for (const allocation of targetNode.values) {
-                if (!isLayout(allocation) || reshapedLayouts.has(allocation))
-                    continue;
-                const safe =
-                    fixedCall &&
-                    sourceExprs.every(
-                        (sourceExpr, index) =>
-                            !untracked(sourceExpr) &&
-                            sourceNodes[index]!.values.length > 0 &&
-                            sourceNodes[index]!.values.every(
-                                (s) =>
-                                    isLayout(s) &&
-                                    s.kind === "literal" &&
-                                    !reshapedLayouts.has(s) &&
-                                    isCandidate(s) &&
-                                    !escaped.has(find(s)),
-                            ),
-                    );
-                if (!safe) {
-                    reshapedLayouts.set(allocation, why);
-                    assignReshaped = true;
-                }
-            }
-        }
-    }
+    reshapeAssignTargets(
+        flow.objectAssigns,
+        reshapedLayouts,
+        (_target, source, literals) =>
+            !untracked(source) &&
+            literals.every((s) => isCandidate(s) && !escaped.has(find(s))),
+    );
     const sealedMethodCalls = new Set<IrExpression>();
     const sealedForOfLocals = new Set<IrLocal>();
     const sealedLayout = (alloc: Allocation): boolean =>
@@ -5447,7 +5435,10 @@ export function analyzeNativeAllocations(
             )
                 continue;
             const allIterablesSealed = stmts.every((stmt) => {
-                if (untracked(stmt.iterable) || !receiverIsSealed(stmt.iterable))
+                if (
+                    untracked(stmt.iterable) ||
+                    !receiverIsSealed(stmt.iterable)
+                )
                     return false;
                 const containers = holds(stmt.iterable);
                 return (

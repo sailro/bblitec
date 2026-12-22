@@ -2,26 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { lowerWgslShaderProgram } from "../src/shader-ir.js";
 import {
+    emitNativeNoDiscardFragment,
     emitNativeWgslProgram,
     fragmentDiscards,
     specializeNoDiscardFragment,
 } from "../src/shader-wgsl-emitter.js";
 import type { ShaderMaterialProgramSource } from "../src/shader-material-programs.js";
-
-const vertexSource = `
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) worldPos: vec3<f32>,
-};
-@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
-    var out: VertexOutput;
-    out.position = vec4<f32>(input.position, 1.0);
-    out.uv = input.uv;
-    out.worldPos = input.position;
-    return out;
-}
-`;
+import { entryPointOf, testShaderProgram } from "./shader-program-fixtures.js";
 
 const fragmentInput = `
 struct VertexOutput {
@@ -42,24 +29,17 @@ function program(
     result = "@location(0) vec4<f32>",
     samplerDeclarations?: SamplerDeclarations,
 ): ShaderMaterialProgramSource {
-    return {
-        name: "test-shader",
-        vertexSource,
+    return testShaderProgram({
         fragmentSource: `${fragmentInput}${declarations}
 @fragment fn mainFragment(input: VertexOutput) -> ${result} {
 ${body}
 }
 `,
-        attributes: ["position", "uv"],
         uniforms: ["uCut:f32", "uOffset:vec2<f32>"],
         ...(samplerDeclarations
             ? { samplerDeclarations }
             : { samplers: ["albedoTex"] }),
-        needAlphaBlending: false,
-        needAlphaTesting: false,
-        backFaceCulling: true,
-        depthWrite: true,
-    };
+    });
 }
 
 function emitFragment(
@@ -74,11 +54,6 @@ function emitFragment(
         ),
         "fragment",
     );
-}
-
-/** The emitted entry point, without the helpers in front of it. */
-function entryPoint(wgsl: string): string {
-    return wgsl.slice(wgsl.indexOf("@fragment"));
 }
 
 function count(wgsl: string, text: string): number {
@@ -154,7 +129,7 @@ test("a helper that returns nothing tells the entry point it discarded", () => {
         /fn fade\(pos: vec3<f32>\) -> bool \{\n\s*if \([^\n]*\) \{\n\s*return false;\n\s*\}\n\s*if \([^\n]*\) \{\n\s*discard;\n\s*return true;\n\s*\}\n\s*return false;\n\}/,
     );
     assert.match(
-        entryPoint(wgsl),
+        entryPointOf(wgsl, "@fragment"),
         /if \(fade\(input\.worldPos\)\) \{\n\s*return vec4<f32>\(\);\n\s*\}/,
     );
 
@@ -188,7 +163,7 @@ fn inner() {
 }`,
     );
     assert.match(blocked, /fn fade\(pos: vec3<f32>\) \{/);
-    assert.equal(count(entryPoint(blocked), "fade("), 2);
+    assert.equal(count(entryPointOf(blocked, "@fragment"), "fade("), 2);
     assert.doesNotMatch(blocked, /-> bool|return true|return vec4<f32>\(\)/);
 });
 
@@ -203,7 +178,7 @@ test("gives a later sample the gradient of coordinates fixed before the first di
     return texel;`);
     // The derivatives are taken where every invocation of the quad still runs.
     assert.match(
-        entryPoint(wgsl),
+        entryPointOf(wgsl, "@fragment"),
         /\{\n\s*let _bbl_grad_0: vec2<f32> = input\.uv;\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);\n\s*let _bbl_grad_0y = dpdy\(_bbl_grad_0\);\n\s*if \(/,
     );
     assert.match(
@@ -226,7 +201,7 @@ test("gives a later sample the gradient of coordinates fixed before the first di
     }
     return color;`);
     assert.match(
-        entryPoint(shared),
+        entryPointOf(shared, "@fragment"),
         /let shifted = [^\n]*\n\s*let _bbl_grad_0: vec2<f32> = \(shifted \* 2\.0\);\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);\n\s*let _bbl_grad_0y = dpdy\(_bbl_grad_0\);\n\s*if \(/,
     );
     assert.equal(
@@ -302,12 +277,18 @@ fn culled(p: vec2<f32>) -> bool {
     assert.equal(count(wgsl, "discard;"), 4);
     assert.equal(wgsl.match(exit)?.length, 1);
     assert.match(
-        entryPoint(wgsl),
+        entryPointOf(wgsl, "@fragment"),
         /if \(\(?texel\.a < 0\.5\)?\) \{\n\s*discard;\n\s*return vec4<f32>\(\);\n\s*\}/,
     );
-    assert.match(entryPoint(wgsl), /if \(false\) \{\n\s*discard;\n\s*\}/);
+    assert.match(
+        entryPointOf(wgsl, "@fragment"),
+        /if \(false\) \{\n\s*discard;\n\s*\}/,
+    );
     assert.match(wgsl, /fn fade\(pos: vec3<f32>\) \{/);
-    assert.match(entryPoint(wgsl), /\n\s*fade\(input\.worldPos\);/);
+    assert.match(
+        entryPointOf(wgsl, "@fragment"),
+        /\n\s*fade\(input\.worldPos\);/,
+    );
 
     // The gradient of a later sample is taken in front of that discard.
     const later = emitFragment(
@@ -322,7 +303,7 @@ fn culled(p: vec2<f32>) -> bool {
         stubs,
     );
     assert.match(
-        entryPoint(later),
+        entryPointOf(later, "@fragment"),
         /let texel = textureSample\(albedoTex, albedoTexSampler, input\.uv\);\n\s*let _bbl_grad_0: vec2<f32> = \(input\.uv \+ shaderUniforms\.uOffset\);\n\s*let _bbl_grad_0x = dpdx\(_bbl_grad_0\);\n\s*let _bbl_grad_0y = dpdy\(_bbl_grad_0\);\n\s*if \(/,
     );
     assert.equal(count(later, "textureSampleGrad("), 1);
@@ -550,11 +531,8 @@ test("leaves the discard-free specialization as it is", () => {
     assert.ok(after);
     assert.deepEqual(after.guards, guards);
 
-    const specialized = emitNativeWgslProgram(after.program, "fragment");
-    assert.equal(
-        specialized,
-        emitNativeWgslProgram(before.program, "fragment"),
-    );
+    const specialized = emitNativeNoDiscardFragment(after);
+    assert.equal(specialized, emitNativeNoDiscardFragment(before));
     assert.doesNotMatch(specialized, /\bdiscard\b|vec4<f32>\(\)/);
     assert.match(specialized, /return vec4<f32>\(input\.uv, 0\.0, 1\.0\);/);
 });

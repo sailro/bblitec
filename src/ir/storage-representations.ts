@@ -30,6 +30,7 @@ import {
     type ProvenOptionalPrimitiveContext,
 } from "./storage-native-fields.js";
 import {
+    ELEMENT_CALLBACKS,
     absentOf,
     calledFunction,
     constantIndex,
@@ -56,18 +57,6 @@ import {
     type NativeField,
     type NativeGroups,
 } from "./storage-types.js";
-
-/** The array methods whose callback's first parameter is called with each element. */
-const ELEMENT_CALLBACKS: readonly string[] = [
-    "Array.prototype.map",
-    "Array.prototype.forEach",
-    "Array.prototype.filter",
-    "Array.prototype.some",
-    "Array.prototype.every",
-    "Array.prototype.find",
-    "Array.prototype.findIndex",
-    "Array.prototype.flatMap",
-];
 
 /**
  * The native object an engine operation's value is, where its operation
@@ -274,7 +263,7 @@ export function createRepresentationResolver(
                 callee.kind === "intrinsic" && callee.receiver
                     ? callee.name === "Set.prototype.forEach"
                         ? setMemberType(checker, callee.receiver.type)
-                        : ELEMENT_CALLBACKS.includes(callee.name)
+                        : ELEMENT_CALLBACKS.has(callee.name)
                           ? arrayElementType(checker, callee.receiver.type)
                           : undefined
                     : undefined;
@@ -674,10 +663,7 @@ export function createRepresentationResolver(
                             ? !value.async &&
                               !value.generator &&
                               isSinglePrimitive(result) &&
-                              returnsProvenOptionalPrimitive(
-                                  value,
-                                  result.kind,
-                              )
+                              returnsProvenOptionalPrimitive(value, result.kind)
                                 ? {
                                       kind: "optional",
                                       absent: "undefined",
@@ -698,7 +684,9 @@ export function createRepresentationResolver(
             return { kind: "boolean" };
         // An allocation storage holds natively.
         const place =
-            nativeState && groupRepresentationFn ? storedNode(value) : undefined;
+            nativeState && groupRepresentationFn
+                ? storedNode(value)
+                : undefined;
         if (place && place.values.length > 0) {
             const valueLocal = !("kind" in value)
                 ? value
@@ -771,7 +759,7 @@ export function createRepresentationResolver(
             return unchecked.has(value)
                 ? { kind: "dynamic" }
                 : (promotedOptional.get(value) ??
-                  produced(value.type, producedLocals.get(value)));
+                      produced(value.type, producedLocals.get(value)));
         // A view (`!`, `as`) has no run-time effect: it holds its value as
         // the value is held. A primitive the program asserts present
         // (`buf[i]!`) is held unboxed, checked when it is read.
@@ -1616,7 +1604,8 @@ export function createRepresentationResolver(
                 return true;
             if (absentOf(expr.type) !== "none") return false;
             const raw = unview(expr);
-            if (raw.kind === "local") return absentOf(raw.local.type) !== "none";
+            if (raw.kind === "local")
+                return absentOf(raw.local.type) !== "none";
             if (raw.kind === "property") {
                 const ownerLayouts = storedNode(raw.object)?.values.filter(
                     isLayout,
@@ -1662,10 +1651,7 @@ export function createRepresentationResolver(
                 const valueRep = representation(value);
                 if (unboxed(held)) {
                     const primKind = held.kind as
-                        | "number"
-                        | "string"
-                        | "boolean"
-                        | "bigint";
+                        "number" | "string" | "boolean" | "bigint";
                     if (promotedOptional.has(local)) {
                         if (!isProvenUndefinedOrPrim(value, valueRep, primKind))
                             demote(local);
@@ -1751,10 +1737,7 @@ export function createRepresentationResolver(
                 const held = produced(local.type, producedLocals.get(local));
                 if (promotedOptional.has(local) && unboxed(held)) {
                     const primKind = held.kind as
-                        | "number"
-                        | "string"
-                        | "boolean"
-                        | "bigint";
+                        "number" | "string" | "boolean" | "bigint";
                     if (
                         !isProvenUndefinedOrPrim(
                             value,

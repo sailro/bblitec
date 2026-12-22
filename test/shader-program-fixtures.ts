@@ -1,6 +1,7 @@
-// Two shader-material programs the shader pipeline tests lower: the card
-// scene 274 draws (custom uniforms, no attributes beyond position) and the
-// cutout scene 163 draws (a system matrix, a discard, alpha blending).
+// The programs the shader tests lower. Two fixtures of the shader pipeline
+// tests: the card scene 274 draws (custom uniforms, no attributes beyond
+// position) and the cutout scene 163 draws (a system matrix, a discard, alpha
+// blending). And `testShaderProgram`, the record the stage tests fill in.
 import {
     shaderSamplerDeclarations,
     type ShaderMaterialProgramSource,
@@ -92,6 +93,49 @@ fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
         depthWrite: false,
     },
 ];
+
+/** A vertex stage that passes `position` and `uv` through, with the position again as `worldPos`. */
+const passThroughVertexSource = `
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) worldPos: vec3<f32>,
+};
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = vec4<f32>(input.position, 1.0);
+    out.uv = input.uv;
+    out.worldPos = input.position;
+    return out;
+}
+`;
+
+/**
+ * A program a shader test lowers: opaque, back-face culled, reading
+ * `position` and `uv` through `passThroughVertexSource`, with no uniform,
+ * except where `overrides` says otherwise.
+ */
+export function testShaderProgram(
+    overrides: Pick<ShaderMaterialProgramSource, "fragmentSource"> &
+        Partial<ShaderMaterialProgramSource>,
+): ShaderMaterialProgramSource {
+    return {
+        name: "test-shader",
+        vertexSource: passThroughVertexSource,
+        attributes: ["position", "uv"],
+        uniforms: [],
+        needAlphaBlending: false,
+        needAlphaTesting: false,
+        backFaceCulling: true,
+        depthWrite: true,
+        ...overrides,
+    };
+}
+
+/** The emitted module from `marker` on (`@vertex`, `@fragment`): the entry point, without the helpers in front of it. */
+export function entryPointOf(wgsl: string, marker: string): string {
+    return wgsl.slice(wgsl.indexOf(marker));
+}
 
 /** A fixture program by name. */
 export function fixtureShaderProgram(

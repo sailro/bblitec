@@ -28,10 +28,7 @@ import {
 import { walker, walkFunction } from "./walk.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import { typedArrayMethod } from "./intrinsics.js";
-import {
-    engineOperation,
-    typedArrayElementCpp,
-} from "../engine-operations.js";
+import { engineOperation, typedArrayElementCpp } from "../engine-operations.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import {
     DATA_VIEW,
@@ -39,6 +36,7 @@ import {
     classAccessor,
     constantIndex,
     dictionaryValueType,
+    classesByDeclaration,
     enclosingClassOfArrow,
     isArraySite,
     isDictionarySite,
@@ -550,6 +548,67 @@ export interface StorageFlowResult {
         layout: IrLayout,
     ) => readonly string[] | undefined;
     readonly storedNode: (value: IrStored) => FlowNode | undefined;
+}
+
+/**
+ * Marks reshaped each layout an `Object.assign` call targets, unless the call
+ * lists its sources (no spread), each holds un-reshaped literals alone, and
+ * `sourceIsSafe` holds for it. Runs to a fixed point: reshaping a source can
+ * reshape a downstream target.
+ */
+export function reshapeAssignTargets(
+    objectAssigns: StorageFlowResult["objectAssigns"],
+    reshaped: Map<IrLayout, string>,
+    sourceIsSafe: (
+        target: IrLayout,
+        source: IrExpression,
+        literals: readonly IrLayout[],
+    ) => boolean,
+): void {
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const [
+            at,
+            targetNode,
+            sourceNodes,
+            sourceExprs,
+        ] of objectAssigns) {
+            const fixedCall =
+                at.kind === "call" &&
+                at.arguments.length >= 2 &&
+                at.arguments.every((arg) => !arg.spread) &&
+                sourceExprs.length === sourceNodes.length;
+            for (const allocation of targetNode.values) {
+                if (!isLayout(allocation) || reshaped.has(allocation)) continue;
+                const safe =
+                    fixedCall &&
+                    sourceNodes.every(({ values }, index) => {
+                        const literals = values.filter(
+                            (value): value is IrLayout =>
+                                isLayout(value) &&
+                                value.kind === "literal" &&
+                                !reshaped.has(value),
+                        );
+                        return (
+                            values.length > 0 &&
+                            literals.length === values.length &&
+                            sourceIsSafe(
+                                allocation,
+                                sourceExprs[index]!,
+                                literals,
+                            )
+                        );
+                    });
+                if (!safe) {
+                    reshaped.set(
+                        allocation,
+                        `Object.assign at ${site(at.node)}`,
+                    );
+                    changed = true;
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -1127,9 +1186,13 @@ export function buildStorageFlow(
                                     typedArrayElementCpp(param.typedElement),
                                 ),
                             );
-                            rule(argNodes[index]!, (allocation) => {
+                            rule(argNodes[index], (allocation) => {
                                 if (isFunction(allocation))
-                                    call(allocation, [eventNode], new FlowNode());
+                                    call(
+                                        allocation,
+                                        [eventNode],
+                                        new FlowNode(),
+                                    );
                             });
                         }
                     });
@@ -2030,8 +2093,9 @@ export function buildStorageFlow(
     // A method, constructor, or arrow function lexically enclosed in an
     // instance member runs on the instances of its class and subclasses.
     const arrowFunctionsByClass = new Map<IrClass, IrFunction[]>();
+    const declaredClasses = classesByDeclaration(program);
     for (const fn of program.functions) {
-        const owner = enclosingClassOfArrow(fn, program);
+        const owner = enclosingClassOfArrow(fn, declaredClasses);
         if (!owner) continue;
         const list = arrowFunctionsByClass.get(owner);
         if (list) list.push(fn);
@@ -2113,52 +2177,22 @@ export function buildStorageFlow(
             );
         });
     };
-    let assignReshaped = true;
-    while (assignReshaped) {
-        assignReshaped = false;
-        for (const [at, targetNode, sourceNodes, sourceExprs] of objectAssigns) {
-            const why = `Object.assign at ${site(at.node)}`;
-            const fixedCall =
-                at.kind === "call" &&
-                at.arguments.length >= 2 &&
-                at.arguments.every((arg) => !arg.spread) &&
-                sourceExprs.length === sourceNodes.length;
-            for (const allocation of targetNode.values) {
-                if (!isLayout(allocation) || reshaped.has(allocation)) continue;
-                if (!fixedCall) {
-                    reshape(allocation, why);
-                    assignReshaped = true;
-                    continue;
-                }
-                const targetFieldNames = new Set(
-                    allocation.fields.map((f) => f.name),
-                );
-                const safe = sourceNodes.every((sourceNode, index) => {
-                    if (sourceNode.values.length === 0) return false;
-                    if (
-                        !sourceTypeFitsTarget(
-                            sourceExprs[index]!.type,
-                            targetFieldNames,
-                        )
-                    )
-                        return false;
-                    return sourceNode.values.every(
-                        (s) =>
-                            isLayout(s) &&
-                            s.kind === "literal" &&
-                            !reshaped.has(s) &&
-                            !spreadLayouts.has(s) &&
-                            lacking(s).length === 0 &&
-                            s.fields.every((f) => targetFieldNames.has(f.name)),
-                    );
-                });
-                if (!safe) {
-                    reshape(allocation, why);
-                    assignReshaped = true;
-                }
-            }
-        }
-    }
+    reshapeAssignTargets(
+        objectAssigns,
+        reshaped,
+        (target, source, literals) => {
+            const targetFieldNames = new Set(target.fields.map((f) => f.name));
+            return (
+                sourceTypeFitsTarget(source.type, targetFieldNames) &&
+                literals.every(
+                    (s) =>
+                        !spreadLayouts.has(s) &&
+                        lacking(s).length === 0 &&
+                        s.fields.every((f) => targetFieldNames.has(f.name)),
+                )
+            );
+        },
+    );
 
     // A function's layouts are those its calls return.
     const storedNode = (value: IrStored): FlowNode | undefined =>

@@ -31,10 +31,12 @@ import type {
 } from "../compiler/types.js";
 import {
     emitNativeInstanceStage,
+    emitNativeNoDiscardFragment,
     emitNativeWgslProgram,
     specializeNoDiscardFragment,
     stripDeadBlendFragment,
     type NativeInstanceStage,
+    type NoDiscardSpecialization,
 } from "../shader-wgsl-emitter.js";
 import {
     pinnedShaderDefineText,
@@ -182,7 +184,10 @@ ${sourceRefs.join("\n")}
     }};`);
     }
     const variantMethods = variants.map(
-        (row, index) => `        ${noinline}static const ShaderVariantInfo& get_${index}() {
+        (
+            row,
+            index,
+        ) => `        ${noinline}static const ShaderVariantInfo& get_${index}() {
             static const ShaderVariantInfo info = ${row};
             return info;
         }`,
@@ -722,12 +727,17 @@ function lowerTransparentBucketPredicate(
  */
 const compiledSceneUniformsWgslCache = new Map<string, string>();
 
+/** One draw-reachable shader program as a scene's tables and modules read it. */
+interface LoweredShaderProgram {
+    readonly program: ShaderIrProgram;
+    readonly noDiscard: NoDiscardSpecialization | undefined;
+    /** The instance-stage split, once asked for; `split` is undefined where the program keeps its one vertex stage. */
+    instanceStage?: { readonly split: NativeInstanceStage | undefined };
+}
+
 export class RendererLowerer {
-    /** Each program's instance-stage split, by name; undefined where it keeps its one vertex stage. */
-    private readonly instanceStages = new Map<
-        string,
-        NativeInstanceStage | undefined
-    >();
+    /** Each program's lowering, by name: the variant table, the shader modules and the reflection read one. */
+    private readonly loweredPrograms = new Map<string, LoweredShaderProgram>();
 
     public constructor(private readonly context: LoweringContext) {}
 
@@ -761,6 +771,28 @@ export class RendererLowerer {
         );
     }
 
+    /** A program's native stages and its discard-free specialization. */
+    private loweredProgram(
+        source: CompiledShaderProgram,
+    ): LoweredShaderProgram {
+        let lowered = this.loweredPrograms.get(source.name);
+        if (!lowered) {
+            const program = stripDeadBlendFragment(
+                lowerWgslShaderProgram(source),
+                source.blend,
+            );
+            lowered = {
+                program,
+                noDiscard: specializeNoDiscardFragment(
+                    program,
+                    source.defines ?? [],
+                ),
+            };
+            this.loweredPrograms.set(source.name, lowered);
+        }
+        return lowered;
+    }
+
     /**
      * A thin-instance program's vertex stage split for the instance cull
      * pass (`shader-instance-stage.ts`), composed with the pinned cull
@@ -768,22 +800,23 @@ export class RendererLowerer {
      */
     private instanceStage(
         source: CompiledShaderProgram,
-        program: ShaderIrProgram,
     ): NativeInstanceStage | undefined {
-        if (this.instanceStages.has(source.name))
-            return this.instanceStages.get(source.name);
-        const stage = emitNativeInstanceStage(
-            program,
-            pinnedShaderDefineText(this.context, source.defines ?? []),
-            source.topology === undefined,
-            (colors) =>
-                this.pinnedCullWgsl(
-                    colors ? "CULL_WGSL_COLOR" : "CULL_WGSL_NO_COLOR",
-                ),
-        );
-        const split = "refusal" in stage ? undefined : stage;
-        this.instanceStages.set(source.name, split);
-        return split;
+        const lowered = this.loweredProgram(source);
+        if (!lowered.instanceStage) {
+            const stage = emitNativeInstanceStage(
+                lowered.program,
+                pinnedShaderDefineText(this.context, source.defines ?? []),
+                source.topology === undefined,
+                (colors) =>
+                    this.pinnedCullWgsl(
+                        colors ? "CULL_WGSL_COLOR" : "CULL_WGSL_NO_COLOR",
+                    ),
+            );
+            lowered.instanceStage = {
+                split: "refusal" in stage ? undefined : stage,
+            };
+        }
+        return lowered.instanceStage.split;
     }
 
     public lowerRenderPlan(
@@ -1205,14 +1238,9 @@ export class RendererLowerer {
             const lowered =
                 program.drawReachable === false
                     ? undefined
-                    : stripDeadBlendFragment(
-                          lowerWgslShaderProgram(program),
-                          program.blend,
-                      );
-            const noDiscard = lowered
-                ? specializeNoDiscardFragment(lowered, program.defines ?? [])
-                : undefined;
-            const reflection = lowered?.reflection;
+                    : this.loweredProgram(program);
+            const noDiscard = lowered?.noDiscard;
+            const reflection = lowered?.program.reflection;
             const samplerDeclarations = shaderSamplerDeclarations(program);
             // Canonical custom-uniform value layout: declaration
             // order, sized by component count. The material record
@@ -1309,7 +1337,7 @@ export class RendererLowerer {
                 noDiscard,
                 instanceStage:
                     lowered && thinInstanceGpuCulling
-                        ? this.instanceStage(program, lowered)
+                        ? this.instanceStage(program)
                         : undefined,
                 valueCount,
                 defaults,
@@ -3357,14 +3385,7 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 throw new Error(
                     `Shader material '${name}' reads joints or weights, which only skinned geometry (GPU deformation) carries.`,
                 );
-            const program = stripDeadBlendFragment(
-                lowerWgslShaderProgram(source),
-                source.blend,
-            );
-            const noDiscard = specializeNoDiscardFragment(
-                program,
-                source.defines ?? [],
-            );
+            const { program, noDiscard } = this.loweredProgram(source);
             // D3D12 links separately compiled signatures by register. Both
             // stages must put position after locations when the fragment
             // does not declare it, including flat-only fragment inputs.
@@ -3388,7 +3409,7 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 source.defines ?? [],
             );
             const instanceStage = options.thinInstanceGpuCulling
-                ? this.instanceStage(source, program)
+                ? this.instanceStage(source)
                 : undefined;
             result.push(
                 {
@@ -3432,9 +3453,8 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                           {
                               output: `upstream/shaders/${name}.nodiscard.frag.native.wgsl`,
                               positionFirst,
-                              data: emitNativeWgslProgram(
-                                  noDiscard.program,
-                                  "fragment",
+                              data: emitNativeNoDiscardFragment(
+                                  noDiscard,
                                   defineText,
                               ),
                           },
@@ -3637,7 +3657,7 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
     ): ShaderProgramReflection[] {
         return programs
             .filter((program) => program.drawReachable !== false)
-            .map((program) => lowerWgslShaderProgram(program).reflection);
+            .map((program) => this.loweredProgram(program).program.reflection);
     }
 
     public fidelityManifest(): RendererFidelityManifest {

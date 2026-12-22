@@ -14,17 +14,21 @@ import {
     type InstanceStagePlan,
 } from "./shader-instance-stage.js";
 import {
+    declaredLocalNames,
     expressionSome,
     forEachShaderStatement,
     mapShaderExpression,
     mapShaderModule,
     mapShaderStatements,
     reflectWgslModule,
+    rootPathName,
     shaderInstanceLanes,
     shaderSystemUniformType,
     statementExpressions,
     statementSome,
+    statementsSome,
     statementUsesPath,
+    writtenNames,
 } from "./shader-ir.js";
 import type {
     ShaderConstant,
@@ -424,18 +428,6 @@ function specializeExternalTextureLoads(
 
 type ShaderAssignment = Extract<ShaderStatement, { kind: "assign" }>;
 
-/** Whether the statements, nested bodies included, hold one that satisfies `test`. */
-function statementsSome(
-    statements: readonly ShaderStatement[],
-    test: (statement: ShaderStatement) => boolean,
-): boolean {
-    let found = false;
-    forEachShaderStatement(statements, (statement) => {
-        found ||= test(statement);
-    });
-    return found;
-}
-
 /** Whether any expression the module states satisfies `test`. */
 function moduleExpressionSome(
     module: ShaderModule,
@@ -452,22 +444,6 @@ function moduleExpressionSome(
             fn.statements.some((statement) => statementSome(statement, test)),
         )
     );
-}
-
-/** Every name the statements declare, nested scopes and `for` initializers included. */
-function declaredLocalNames(
-    statements: readonly ShaderStatement[],
-): Set<string> {
-    const names = new Set<string>();
-    forEachShaderStatement(statements, (statement) => {
-        if (
-            statement.kind === "let" ||
-            statement.kind === "const" ||
-            statement.kind === "var"
-        )
-            names.add(statement.name);
-    });
-    return names;
 }
 
 /** Whether a WGSL type spells the named type, alone or as a template argument. */
@@ -956,13 +932,6 @@ function planInterstage(
 }
 
 /**
- * The discarding fragment each discard-free specialization was derived from.
- * The two pair with one vertex stage, so the discarding fragment's interstage
- * plan is the one a specialization is emitted with.
- */
-const noDiscardSourceFragments = new WeakMap<ShaderModule, ShaderModule>();
-
-/**
  * D3D12 links separately compiled vertex and fragment stages by signature
  * register, and DXC packs interstage rows across all declared outputs. Strip
  * the vertex `@location` outputs the paired fragment stage does not declare,
@@ -1193,182 +1162,44 @@ function statementsHaveDiscard(
     return false;
 }
 
+/** Whether the expression calls a builtin that writes: a texture store, a barrier or an atomic. */
 function expressionHasSideEffect(expression: ShaderExpression): boolean {
-    switch (expression.kind) {
-        case "call":
-            if (
-                expression.name === "textureStore" ||
-                expression.name === "storageBarrier" ||
-                expression.name === "workgroupBarrier" ||
-                expression.name === "textureBarrier" ||
-                expression.name.startsWith("atomic")
-            )
-                return true;
-            return expression.arguments.some(expressionHasSideEffect);
-        case "construct":
-            return expression.arguments.some(expressionHasSideEffect);
-        case "binary":
-            return (
-                expressionHasSideEffect(expression.left) ||
-                expressionHasSideEffect(expression.right)
-            );
-        case "unary":
-            return expressionHasSideEffect(expression.operand);
-        case "index":
-            return (
-                expressionHasSideEffect(expression.expression) ||
-                expressionHasSideEffect(expression.index)
-            );
-        case "member":
-            return expressionHasSideEffect(expression.expression);
-        default:
-            return false;
-    }
+    return expressionSome(
+        expression,
+        (node) =>
+            node.kind === "call" &&
+            (node.name === "textureStore" ||
+                node.name === "storageBarrier" ||
+                node.name === "workgroupBarrier" ||
+                node.name === "textureBarrier" ||
+                node.name.startsWith("atomic")),
+    );
 }
 
-function rootPathName(expression: ShaderExpression): string | undefined {
-    switch (expression.kind) {
-        case "path":
-            return expression.parts[0];
-        case "member":
-            return rootPathName(expression.expression);
-        case "index":
-            return rootPathName(expression.expression);
-        case "unary":
-            return rootPathName(expression.operand);
-        default:
-            return undefined;
-    }
+/** Whether the statements assign under one of `roots` or state an expression `test` holds for, at any depth. */
+function statementsWriteOrState(
+    statements: readonly ShaderStatement[],
+    roots: ReadonlySet<string>,
+    test: (expression: ShaderExpression) => boolean,
+): boolean {
+    return statementsSome(statements, (statement) => {
+        if (statement.kind === "assign" || statement.kind === "increment") {
+            const root = rootPathName(statement.target);
+            if (root !== undefined && roots.has(root)) return true;
+        }
+        return statementExpressions(statement).some(test);
+    });
 }
 
 function statementsHaveSideEffect(
     statements: readonly ShaderStatement[],
     storageBufferNames: ReadonlySet<string>,
 ): boolean {
-    for (const statement of statements) {
-        switch (statement.kind) {
-            case "assign": {
-                const targetRoot = rootPathName(statement.target);
-                if (
-                    (targetRoot !== undefined &&
-                        storageBufferNames.has(targetRoot)) ||
-                    expressionHasSideEffect(statement.target) ||
-                    expressionHasSideEffect(statement.value)
-                )
-                    return true;
-                break;
-            }
-            case "increment": {
-                const targetRoot = rootPathName(statement.target);
-                if (
-                    (targetRoot !== undefined &&
-                        storageBufferNames.has(targetRoot)) ||
-                    expressionHasSideEffect(statement.target)
-                )
-                    return true;
-                break;
-            }
-            case "expression":
-            case "assert":
-                if (expressionHasSideEffect(statement.value)) return true;
-                break;
-            case "let":
-            case "const":
-                if (expressionHasSideEffect(statement.value)) return true;
-                break;
-            case "var":
-            case "return":
-                if (statement.value && expressionHasSideEffect(statement.value))
-                    return true;
-                break;
-            case "block":
-                if (
-                    statementsHaveSideEffect(
-                        statement.statements,
-                        storageBufferNames,
-                    )
-                )
-                    return true;
-                break;
-            case "if":
-                if (
-                    expressionHasSideEffect(statement.condition) ||
-                    statementsHaveSideEffect(
-                        statement.statements,
-                        storageBufferNames,
-                    ) ||
-                    (statement.alternative &&
-                        statementsHaveSideEffect(
-                            statement.alternative,
-                            storageBufferNames,
-                        ))
-                )
-                    return true;
-                break;
-            case "for":
-                if (
-                    (statement.initializer &&
-                        statementsHaveSideEffect(
-                            [statement.initializer],
-                            storageBufferNames,
-                        )) ||
-                    (statement.condition &&
-                        expressionHasSideEffect(statement.condition)) ||
-                    (statement.update &&
-                        statementsHaveSideEffect(
-                            [statement.update],
-                            storageBufferNames,
-                        )) ||
-                    statementsHaveSideEffect(
-                        statement.statements,
-                        storageBufferNames,
-                    )
-                )
-                    return true;
-                break;
-            case "while":
-                if (
-                    expressionHasSideEffect(statement.condition) ||
-                    statementsHaveSideEffect(
-                        statement.statements,
-                        storageBufferNames,
-                    )
-                )
-                    return true;
-                break;
-            case "loop":
-                if (
-                    statementsHaveSideEffect(
-                        statement.statements,
-                        storageBufferNames,
-                    ) ||
-                    (statement.continuing &&
-                        statementsHaveSideEffect(
-                            statement.continuing,
-                            storageBufferNames,
-                        )) ||
-                    (statement.breakIf &&
-                        expressionHasSideEffect(statement.breakIf))
-                )
-                    return true;
-                break;
-            case "switch":
-                if (
-                    expressionHasSideEffect(statement.selector) ||
-                    statement.clauses.some((clause) =>
-                        statementsHaveSideEffect(
-                            clause.statements,
-                            storageBufferNames,
-                        ),
-                    )
-                )
-                    return true;
-                break;
-            default:
-                break;
-        }
-    }
-    return false;
+    return statementsWriteOrState(
+        statements,
+        storageBufferNames,
+        expressionHasSideEffect,
+    );
 }
 
 /** True when the fragment stage writes `@builtin(frag_depth)`. */
@@ -1422,8 +1253,14 @@ export interface NoDiscardGuard {
 }
 
 export interface NoDiscardSpecialization {
-    /** Specialized program whose fragment stage contains no `discard;`. */
+    /** Specialized program whose fragment stage contains no `discard;`; `emitNativeNoDiscardFragment` emits it. */
     readonly program: ShaderIrProgram;
+    /**
+     * The discarding fragment `program` was derived from. The two pair with
+     * one vertex stage, so its interstage plan is the one the specialization
+     * is emitted with.
+     */
+    readonly discardingFragment: ShaderModule;
     /** Compact DNF guard table (0..8 entries) proving `discard;` cannot execute. */
     readonly guards: readonly NoDiscardGuard[];
 }
@@ -1480,6 +1317,8 @@ type LocalBinding =
           readonly mayBeFalse: GuardCondition;
       };
 
+type ScalarSource = Extract<LocalBinding, { kind: "scalarSource" }>;
+
 type VertexFlatValue =
     | (ScalarSourceOrigin & {
           readonly kind: "scalarSource";
@@ -1511,7 +1350,9 @@ const MAX_NO_DISCARD_GUARDS = 8;
 const NEVER_GUARD: GuardCondition = { kind: "never" };
 const ANY_GUARD: GuardCondition = { kind: "any" };
 
-function parseFloatStorageArrayType(type: string):
+function parseFloatStorageArrayType(
+    type: string,
+):
     | { readonly elementType: ScalarVectorType; readonly stride: number }
     | undefined {
     const trimmed = type.replace(/\s+/g, "");
@@ -1599,6 +1440,8 @@ function predicateImplies(
         case "le":
             if (weaker.op === "le") return p <= q;
             return (weaker.op === "lt" || weaker.op === "ne") && p < q;
+        case "ne":
+            return weaker.op === "ne" && p === q;
         case "eq":
             switch (weaker.op) {
                 case "eq":
@@ -1614,8 +1457,6 @@ function predicateImplies(
                 case "le":
                     return p <= q;
             }
-        case "ne":
-            return weaker.op === "ne" && p === q;
     }
 }
 
@@ -1852,9 +1693,9 @@ function swizzleComponentIndex(ch: string): number {
 }
 
 function applyScalarSourceSwizzle(
-    ref: Extract<LocalBinding, { kind: "scalarSource" }>,
+    ref: ScalarSource,
     member: string,
-): Extract<LocalBinding, { kind: "scalarSource" }> | undefined {
+): ScalarSource | undefined {
     const maxWidth = vectorWidth(ref.type);
     if (member.length === 0 || member.length > 4) return undefined;
     const indices: number[] = [];
@@ -1904,140 +1745,182 @@ function parseWgslNumericLiteral(raw: string): number | undefined {
     return Number.isFinite(value) ? value : undefined;
 }
 
-function collectMutatedLocals(
-    statements: readonly ShaderStatement[],
-    mutated: Set<string>,
-): void {
-    const inspectExpression = (expression: ShaderExpression): void => {
-        switch (expression.kind) {
-            case "unary":
-                if (expression.operator === "&") {
-                    const root = rootPathName(expression.operand);
-                    if (root !== undefined) mutated.add(root);
-                }
-                inspectExpression(expression.operand);
-                break;
-            case "binary":
-                inspectExpression(expression.left);
-                inspectExpression(expression.right);
-                break;
-            case "call":
-            case "construct":
-                for (const arg of expression.arguments) inspectExpression(arg);
-                break;
-            case "index":
-                inspectExpression(expression.expression);
-                inspectExpression(expression.index);
-                break;
-            case "member":
-                inspectExpression(expression.expression);
-                break;
-            default:
-                break;
+/**
+ * The number a scalar expression always holds: a literal, or a negation, a
+ * scalar cast, `+`, `-` or `*` of such. `leaf` tells what a name the
+ * caller follows holds.
+ */
+function foldWgslNumber(
+    expression: ShaderExpression,
+    leaf: (
+        name: Extract<ShaderExpression, { kind: "path" | "member" }>,
+    ) => number | undefined,
+): number | undefined {
+    switch (expression.kind) {
+        case "number":
+            return parseWgslNumericLiteral(expression.value);
+        case "unary": {
+            if (expression.operator !== "-") return undefined;
+            const inner = foldWgslNumber(expression.operand, leaf);
+            return inner === undefined ? undefined : -inner;
         }
-    };
-    for (const statement of statements) {
-        switch (statement.kind) {
-            case "assign": {
-                const root = rootPathName(statement.target);
-                if (root !== undefined) mutated.add(root);
-                inspectExpression(statement.target);
-                inspectExpression(statement.value);
-                break;
-            }
-            case "increment": {
-                const root = rootPathName(statement.target);
-                if (root !== undefined) mutated.add(root);
-                inspectExpression(statement.target);
-                break;
-            }
-            case "let":
-            case "const":
-                inspectExpression(statement.value);
-                break;
-            case "var":
-            case "return":
-                if (statement.value) inspectExpression(statement.value);
-                break;
-            case "expression":
-            case "assert":
-                inspectExpression(statement.value);
-                break;
-            case "block":
-                collectMutatedLocals(statement.statements, mutated);
-                break;
-            case "if":
-                inspectExpression(statement.condition);
-                collectMutatedLocals(statement.statements, mutated);
-                if (statement.alternative)
-                    collectMutatedLocals(statement.alternative, mutated);
-                break;
-            case "for":
-                if (statement.initializer)
-                    collectMutatedLocals([statement.initializer], mutated);
-                if (statement.condition) inspectExpression(statement.condition);
-                if (statement.update)
-                    collectMutatedLocals([statement.update], mutated);
-                collectMutatedLocals(statement.statements, mutated);
-                break;
-            case "while":
-                inspectExpression(statement.condition);
-                collectMutatedLocals(statement.statements, mutated);
-                break;
-            case "loop":
-                collectMutatedLocals(statement.statements, mutated);
-                if (statement.continuing)
-                    collectMutatedLocals(statement.continuing, mutated);
-                if (statement.breakIf) inspectExpression(statement.breakIf);
-                break;
-            case "switch":
-                inspectExpression(statement.selector);
-                for (const clause of statement.clauses)
-                    collectMutatedLocals(clause.statements, mutated);
-                break;
-            default:
-                break;
+        case "call": {
+            if (expression.arguments.length !== 1) return undefined;
+            const inner = foldWgslNumber(expression.arguments[0]!, leaf);
+            if (inner === undefined) return undefined;
+            if (expression.name === "f32") return inner;
+            if (expression.name === "i32" && Number.isInteger(inner))
+                return inner;
+            if (
+                expression.name === "u32" &&
+                Number.isInteger(inner) &&
+                inner >= 0
+            )
+                return inner;
+            return undefined;
         }
+        case "path":
+        case "member":
+            return leaf(expression);
+        case "binary": {
+            const left = foldWgslNumber(expression.left, leaf);
+            const right = foldWgslNumber(expression.right, leaf);
+            if (left === undefined || right === undefined) return undefined;
+            let value: number;
+            switch (expression.operator) {
+                case "+":
+                    value = left + right;
+                    break;
+                case "-":
+                    value = left - right;
+                    break;
+                case "*":
+                    value = left * right;
+                    break;
+                // Never fold `/`: WGSL integer division (`1 / 2`, `1i / 2i`,
+                // `1u / 2u`) truncates toward zero while float division rounds
+                // in f32, so JS f64 division is unsound.
+                default:
+                    return undefined;
+            }
+            return Number.isFinite(value) ? value : undefined;
+        }
+        default:
+            return undefined;
     }
+}
+
+/** A float storage buffer one stage reads, with the declared slot a guard addresses it by. */
+interface FloatStorageBuffer {
+    readonly storageSlot: number;
+    readonly elementType: ScalarVectorType;
+    readonly stride: number;
+}
+
+function floatStorageBuffers(
+    program: ShaderIrProgram,
+    stage: ShaderStage,
+): Map<string, FloatStorageBuffer> {
+    const buffers = new Map<string, FloatStorageBuffer>();
+    program.reflection.storageBuffers.forEach((buffer, slotIndex) => {
+        if (!buffer[stage] || slotIndex > 0xff) return;
+        const parsed = parseFloatStorageArrayType(buffer.type);
+        if (parsed) {
+            buffers.set(buffer.name, {
+                storageSlot: slotIndex,
+                elementType: parsed.elementType,
+                stride: parsed.stride,
+            });
+        }
+    });
+    return buffers;
+}
+
+/** What `buffer[index]` reads: one element where the index folds to an addressable one, else any of them. */
+function storageIndexSource(
+    buffer: FloatStorageBuffer,
+    index: number | undefined,
+): ScalarSource {
+    if (
+        index !== undefined &&
+        Number.isInteger(index) &&
+        index >= 0 &&
+        index * buffer.stride <= 0xffff
+    ) {
+        return {
+            kind: "scalarSource",
+            source: "storage_scalar",
+            storageSlot: buffer.storageSlot,
+            byteOffset: index * buffer.stride,
+            type: buffer.elementType,
+        };
+    }
+    return {
+        kind: "scalarSource",
+        source: "storage_all",
+        storageSlot: buffer.storageSlot,
+        byteOffset: 0,
+        type: buffer.elementType,
+    };
+}
+
+/** `start` narrowed by each swizzle of `parts` in turn; undefined once one does not apply. */
+function swizzleScalarSource(
+    start: ScalarSource | undefined,
+    parts: readonly string[],
+): ScalarSource | undefined {
+    let current = start;
+    for (const part of parts) {
+        if (!current) return undefined;
+        current = applyScalarSourceSwizzle(current, part);
+    }
+    return current;
+}
+
+/** Visits every expression the statements state, sub-expressions and nested bodies included. */
+function forEachStatedExpression(
+    statements: readonly ShaderStatement[],
+    visit: (expression: ShaderExpression) => void,
+): void {
+    forEachShaderStatement(statements, (statement) => {
+        for (const stated of statementExpressions(statement))
+            expressionSome(stated, (node) => {
+                visit(node);
+                return false;
+            });
+    });
+}
+
+/** The locals the statements assign, increment or take the address of, at any depth. */
+function mutatedLocals(statements: readonly ShaderStatement[]): Set<string> {
+    const mutated = new Set<string>();
+    const add = (reference: ShaderExpression): void => {
+        const root = rootPathName(reference);
+        if (root !== undefined) mutated.add(root);
+    };
+    forEachShaderStatement(statements, (statement) => {
+        if (statement.kind === "assign" || statement.kind === "increment")
+            add(statement.target);
+    });
+    forEachStatedExpression(statements, (node) => {
+        if (node.kind === "unary" && node.operator === "&") add(node.operand);
+    });
+    return mutated;
 }
 
 function expressionCallsSideEffectHelper(
     expression: ShaderExpression,
     helpers: ReadonlyMap<string, HelperAnalysis>,
 ): boolean {
-    if (expressionHasSideEffect(expression)) return true;
-    switch (expression.kind) {
-        case "call":
-            if (helpers.get(expression.name)?.hasSideEffect) return true;
-            return expression.arguments.some((arg) =>
-                expressionCallsSideEffectHelper(arg, helpers),
-            );
-        case "construct":
-            return expression.arguments.some((arg) =>
-                expressionCallsSideEffectHelper(arg, helpers),
-            );
-        case "binary":
-            return (
-                expressionCallsSideEffectHelper(expression.left, helpers) ||
-                expressionCallsSideEffectHelper(expression.right, helpers)
-            );
-        case "unary":
-            return expressionCallsSideEffectHelper(expression.operand, helpers);
-        case "index":
-            return (
-                expressionCallsSideEffectHelper(
-                    expression.expression,
-                    helpers,
-                ) || expressionCallsSideEffectHelper(expression.index, helpers)
-            );
-        case "member":
-            return expressionCallsSideEffectHelper(
-                expression.expression,
-                helpers,
-            );
-        default:
-            return false;
-    }
+    return (
+        expressionHasSideEffect(expression) ||
+        expressionSome(
+            expression,
+            (node) =>
+                node.kind === "call" &&
+                helpers.get(node.name)?.hasSideEffect === true,
+        )
+    );
 }
 
 function statementsCallSideEffectHelperOrWritePrivate(
@@ -2045,158 +1928,9 @@ function statementsCallSideEffectHelperOrWritePrivate(
     privateNames: ReadonlySet<string>,
     helpers: ReadonlyMap<string, HelperAnalysis>,
 ): boolean {
-    for (const statement of statements) {
-        switch (statement.kind) {
-            case "assign": {
-                const root = rootPathName(statement.target);
-                if (
-                    (root !== undefined && privateNames.has(root)) ||
-                    expressionCallsSideEffectHelper(
-                        statement.target,
-                        helpers,
-                    ) ||
-                    expressionCallsSideEffectHelper(statement.value, helpers)
-                )
-                    return true;
-                break;
-            }
-            case "increment": {
-                const root = rootPathName(statement.target);
-                if (
-                    (root !== undefined && privateNames.has(root)) ||
-                    expressionCallsSideEffectHelper(statement.target, helpers)
-                )
-                    return true;
-                break;
-            }
-            case "let":
-            case "const":
-            case "expression":
-            case "assert":
-                if (expressionCallsSideEffectHelper(statement.value, helpers))
-                    return true;
-                break;
-            case "var":
-            case "return":
-                if (
-                    statement.value &&
-                    expressionCallsSideEffectHelper(statement.value, helpers)
-                )
-                    return true;
-                break;
-            case "block":
-                if (
-                    statementsCallSideEffectHelperOrWritePrivate(
-                        statement.statements,
-                        privateNames,
-                        helpers,
-                    )
-                )
-                    return true;
-                break;
-            case "if":
-                if (
-                    expressionCallsSideEffectHelper(
-                        statement.condition,
-                        helpers,
-                    ) ||
-                    statementsCallSideEffectHelperOrWritePrivate(
-                        statement.statements,
-                        privateNames,
-                        helpers,
-                    ) ||
-                    (statement.alternative &&
-                        statementsCallSideEffectHelperOrWritePrivate(
-                            statement.alternative,
-                            privateNames,
-                            helpers,
-                        ))
-                )
-                    return true;
-                break;
-            case "for":
-                if (
-                    (statement.initializer &&
-                        statementsCallSideEffectHelperOrWritePrivate(
-                            [statement.initializer],
-                            privateNames,
-                            helpers,
-                        )) ||
-                    (statement.condition &&
-                        expressionCallsSideEffectHelper(
-                            statement.condition,
-                            helpers,
-                        )) ||
-                    (statement.update &&
-                        statementsCallSideEffectHelperOrWritePrivate(
-                            [statement.update],
-                            privateNames,
-                            helpers,
-                        )) ||
-                    statementsCallSideEffectHelperOrWritePrivate(
-                        statement.statements,
-                        privateNames,
-                        helpers,
-                    )
-                )
-                    return true;
-                break;
-            case "while":
-                if (
-                    expressionCallsSideEffectHelper(
-                        statement.condition,
-                        helpers,
-                    ) ||
-                    statementsCallSideEffectHelperOrWritePrivate(
-                        statement.statements,
-                        privateNames,
-                        helpers,
-                    )
-                )
-                    return true;
-                break;
-            case "loop":
-                if (
-                    statementsCallSideEffectHelperOrWritePrivate(
-                        statement.statements,
-                        privateNames,
-                        helpers,
-                    ) ||
-                    (statement.continuing &&
-                        statementsCallSideEffectHelperOrWritePrivate(
-                            statement.continuing,
-                            privateNames,
-                            helpers,
-                        )) ||
-                    (statement.breakIf &&
-                        expressionCallsSideEffectHelper(
-                            statement.breakIf,
-                            helpers,
-                        ))
-                )
-                    return true;
-                break;
-            case "switch":
-                if (
-                    expressionCallsSideEffectHelper(
-                        statement.selector,
-                        helpers,
-                    ) ||
-                    statement.clauses.some((clause) =>
-                        statementsCallSideEffectHelperOrWritePrivate(
-                            clause.statements,
-                            privateNames,
-                            helpers,
-                        ),
-                    )
-                )
-                    return true;
-                break;
-            default:
-                break;
-        }
-    }
-    return false;
+    return statementsWriteOrState(statements, privateNames, (expression) =>
+        expressionCallsSideEffectHelper(expression, helpers),
+    );
 }
 
 /** True when executing `statements` is guaranteed to return from the enclosing function. */
@@ -2234,9 +1968,7 @@ function isProvablyFalseUnderClauses(
     );
 }
 
-function flattenClausesToGuards(
-    condition: GuardCondition,
-):
+function flattenClausesToGuards(condition: GuardCondition):
     | {
           readonly activeClauses: readonly (readonly GuardPredicate[])[];
           readonly guards: readonly NoDiscardGuard[];
@@ -2304,61 +2036,11 @@ function collectDirectHelperCallsInExpression(
     helperNames: ReadonlySet<string>,
     out: Set<string>,
 ): void {
-    switch (expression.kind) {
-        case "call":
-            if (helperNames.has(expression.name)) {
-                out.add(expression.name);
-            }
-            for (const arg of expression.arguments) {
-                collectDirectHelperCallsInExpression(arg, helperNames, out);
-            }
-            break;
-        case "construct":
-            for (const arg of expression.arguments) {
-                collectDirectHelperCallsInExpression(arg, helperNames, out);
-            }
-            break;
-        case "binary":
-            collectDirectHelperCallsInExpression(
-                expression.left,
-                helperNames,
-                out,
-            );
-            collectDirectHelperCallsInExpression(
-                expression.right,
-                helperNames,
-                out,
-            );
-            break;
-        case "unary":
-            collectDirectHelperCallsInExpression(
-                expression.operand,
-                helperNames,
-                out,
-            );
-            break;
-        case "index":
-            collectDirectHelperCallsInExpression(
-                expression.expression,
-                helperNames,
-                out,
-            );
-            collectDirectHelperCallsInExpression(
-                expression.index,
-                helperNames,
-                out,
-            );
-            break;
-        case "member":
-            collectDirectHelperCallsInExpression(
-                expression.expression,
-                helperNames,
-                out,
-            );
-            break;
-        default:
-            break;
-    }
+    expressionSome(expression, (node) => {
+        if (node.kind === "call" && helperNames.has(node.name))
+            out.add(node.name);
+        return false;
+    });
 }
 
 function collectDirectHelperCallsInStatements(
@@ -2366,161 +2048,10 @@ function collectDirectHelperCallsInStatements(
     helperNames: ReadonlySet<string>,
     out: Set<string>,
 ): void {
-    for (const statement of statements) {
-        switch (statement.kind) {
-            case "assign":
-                collectDirectHelperCallsInExpression(
-                    statement.target,
-                    helperNames,
-                    out,
-                );
-                collectDirectHelperCallsInExpression(
-                    statement.value,
-                    helperNames,
-                    out,
-                );
-                break;
-            case "increment":
-                collectDirectHelperCallsInExpression(
-                    statement.target,
-                    helperNames,
-                    out,
-                );
-                break;
-            case "let":
-            case "const":
-            case "expression":
-            case "assert":
-                collectDirectHelperCallsInExpression(
-                    statement.value,
-                    helperNames,
-                    out,
-                );
-                break;
-            case "var":
-            case "return":
-                if (statement.value) {
-                    collectDirectHelperCallsInExpression(
-                        statement.value,
-                        helperNames,
-                        out,
-                    );
-                }
-                break;
-            case "block":
-                collectDirectHelperCallsInStatements(
-                    statement.statements,
-                    helperNames,
-                    out,
-                );
-                break;
-            case "if":
-                collectDirectHelperCallsInExpression(
-                    statement.condition,
-                    helperNames,
-                    out,
-                );
-                collectDirectHelperCallsInStatements(
-                    statement.statements,
-                    helperNames,
-                    out,
-                );
-                if (statement.alternative) {
-                    collectDirectHelperCallsInStatements(
-                        statement.alternative,
-                        helperNames,
-                        out,
-                    );
-                }
-                break;
-            case "for":
-                if (statement.initializer) {
-                    collectDirectHelperCallsInStatements(
-                        [statement.initializer],
-                        helperNames,
-                        out,
-                    );
-                }
-                if (statement.condition) {
-                    collectDirectHelperCallsInExpression(
-                        statement.condition,
-                        helperNames,
-                        out,
-                    );
-                }
-                if (statement.update) {
-                    collectDirectHelperCallsInStatements(
-                        [statement.update],
-                        helperNames,
-                        out,
-                    );
-                }
-                collectDirectHelperCallsInStatements(
-                    statement.statements,
-                    helperNames,
-                    out,
-                );
-                break;
-            case "while":
-                collectDirectHelperCallsInExpression(
-                    statement.condition,
-                    helperNames,
-                    out,
-                );
-                collectDirectHelperCallsInStatements(
-                    statement.statements,
-                    helperNames,
-                    out,
-                );
-                break;
-            case "loop":
-                collectDirectHelperCallsInStatements(
-                    statement.statements,
-                    helperNames,
-                    out,
-                );
-                if (statement.continuing) {
-                    collectDirectHelperCallsInStatements(
-                        statement.continuing,
-                        helperNames,
-                        out,
-                    );
-                }
-                if (statement.breakIf) {
-                    collectDirectHelperCallsInExpression(
-                        statement.breakIf,
-                        helperNames,
-                        out,
-                    );
-                }
-                break;
-            case "switch":
-                collectDirectHelperCallsInExpression(
-                    statement.selector,
-                    helperNames,
-                    out,
-                );
-                for (const clause of statement.clauses) {
-                    for (const selector of clause.selectors) {
-                        if (selector !== "default") {
-                            collectDirectHelperCallsInExpression(
-                                selector,
-                                helperNames,
-                                out,
-                            );
-                        }
-                    }
-                    collectDirectHelperCallsInStatements(
-                        clause.statements,
-                        helperNames,
-                        out,
-                    );
-                }
-                break;
-            default:
-                break;
-        }
-    }
+    forEachStatedExpression(statements, (node) => {
+        if (node.kind === "call" && helperNames.has(node.name))
+            out.add(node.name);
+    });
 }
 
 function sortFunctionsByCallGraph(functions: readonly ShaderFunction[]): {
@@ -2762,25 +2293,7 @@ function analyzeFlatVertexVaryings(
         return { directParams, structFields };
     }
 
-    const vertexStorageBuffers = new Map<
-        string,
-        {
-            readonly storageSlot: number;
-            readonly elementType: ScalarVectorType;
-            readonly stride: number;
-        }
-    >();
-    program.reflection.storageBuffers.forEach((buffer, slotIndex) => {
-        if (!buffer.vertex || slotIndex > 0xff) return;
-        const parsed = parseFloatStorageArrayType(buffer.type);
-        if (parsed) {
-            vertexStorageBuffers.set(buffer.name, {
-                storageSlot: slotIndex,
-                elementType: parsed.elementType,
-                stride: parsed.stride,
-            });
-        }
-    });
+    const vertexStorageBuffers = floatStorageBuffers(program, "vertex");
 
     interface VertexFlowState {
         readonly vars: Map<string, VertexFlatValue>;
@@ -2821,59 +2334,13 @@ function analyzeFlatVertexVaryings(
     const evalVertexNumber = (
         expression: ShaderExpression,
         state: VertexFlowState,
-    ): number | undefined => {
-        switch (expression.kind) {
-            case "number":
-                return parseWgslNumericLiteral(expression.value);
-            case "unary": {
-                if (expression.operator !== "-") return undefined;
-                const inner = evalVertexNumber(expression.operand, state);
-                return inner === undefined ? undefined : -inner;
-            }
-            case "call": {
-                if (expression.arguments.length !== 1) return undefined;
-                const inner = evalVertexNumber(expression.arguments[0]!, state);
-                if (inner === undefined) return undefined;
-                if (expression.name === "f32") return inner;
-                if (expression.name === "i32" && Number.isInteger(inner))
-                    return inner;
-                if (
-                    expression.name === "u32" &&
-                    Number.isInteger(inner) &&
-                    inner >= 0
-                )
-                    return inner;
+    ): number | undefined =>
+        foldWgslNumber(expression, (name) => {
+            if (name.kind !== "path" || name.parts.length !== 1)
                 return undefined;
-            }
-            case "path": {
-                if (expression.parts.length !== 1) return undefined;
-                const bound = state.vars.get(expression.parts[0]!);
-                return bound?.kind === "number" ? bound.value : undefined;
-            }
-            case "binary": {
-                const left = evalVertexNumber(expression.left, state);
-                const right = evalVertexNumber(expression.right, state);
-                if (left === undefined || right === undefined) return undefined;
-                let value: number;
-                switch (expression.operator) {
-                    case "+":
-                        value = left + right;
-                        break;
-                    case "-":
-                        value = left - right;
-                        break;
-                    case "*":
-                        value = left * right;
-                        break;
-                    default:
-                        return undefined;
-                }
-                return Number.isFinite(value) ? value : undefined;
-            }
-            default:
-                return undefined;
-        }
-    };
+            const bound = state.vars.get(name.parts[0]!);
+            return bound?.kind === "number" ? bound.value : undefined;
+        });
 
     const evalVertexValue = (
         expression: ShaderExpression,
@@ -2890,26 +2357,12 @@ function analyzeFlatVertexVaryings(
                 if (fieldVal) {
                     if (rest.length === 1) return fieldVal;
                     if (fieldVal.kind !== "scalarSource") return undefined;
-                    let current:
-                        | Extract<LocalBinding, { kind: "scalarSource" }>
-                        | undefined = fieldVal;
-                    for (let i = 1; i < rest.length && current; ++i) {
-                        current = applyScalarSourceSwizzle(current, rest[i]!);
-                    }
-                    return current;
+                    return swizzleScalarSource(fieldVal, rest.slice(1));
                 }
                 const varVal = state.vars.get(head);
-                if (varVal?.kind === "scalarSource") {
-                    let current:
-                        | Extract<LocalBinding, { kind: "scalarSource" }>
-                        | undefined = varVal;
-                    for (const part of rest) {
-                        current = applyScalarSourceSwizzle(current, part);
-                        if (!current) return undefined;
-                    }
-                    return current;
-                }
-                return undefined;
+                return varVal?.kind === "scalarSource"
+                    ? swizzleScalarSource(varVal, rest)
+                    : undefined;
             }
             case "member": {
                 if (
@@ -2934,28 +2387,10 @@ function analyzeFlatVertexVaryings(
                         expression.expression.parts[0]!,
                     );
                     if (buf) {
-                        const idx = evalVertexNumber(expression.index, state);
-                        if (
-                            idx !== undefined &&
-                            Number.isInteger(idx) &&
-                            idx >= 0 &&
-                            idx * buf.stride <= 0xffff
-                        ) {
-                            return {
-                                kind: "scalarSource",
-                                source: "storage_scalar",
-                                storageSlot: buf.storageSlot,
-                                byteOffset: idx * buf.stride,
-                                type: buf.elementType,
-                            };
-                        }
-                        return {
-                            kind: "scalarSource",
-                            source: "storage_all",
-                            storageSlot: buf.storageSlot,
-                            byteOffset: 0,
-                            type: buf.elementType,
-                        };
+                        return storageIndexSource(
+                            buf,
+                            evalVertexNumber(expression.index, state),
+                        );
                     }
                 }
                 const base = evalVertexValue(expression.expression, state);
@@ -3012,7 +2447,10 @@ function analyzeFlatVertexVaryings(
                         expression.arguments[0]!,
                         state,
                     );
-                    if (inner?.kind === "scalarSource" && inner.type === "f32") {
+                    if (
+                        inner?.kind === "scalarSource" &&
+                        inner.type === "f32"
+                    ) {
                         return {
                             kind: "clampedSource",
                             source: inner.source,
@@ -3035,15 +2473,24 @@ function analyzeFlatVertexVaryings(
                     expression.name === "clamp" &&
                     expression.arguments.length === 3
                 ) {
-                    const lo = evalVertexNumber(expression.arguments[1]!, state);
-                    const hi = evalVertexNumber(expression.arguments[2]!, state);
+                    const lo = evalVertexNumber(
+                        expression.arguments[1]!,
+                        state,
+                    );
+                    const hi = evalVertexNumber(
+                        expression.arguments[2]!,
+                        state,
+                    );
                     if (lo === undefined || hi === undefined || lo > hi)
                         return undefined;
                     const inner = evalVertexValue(
                         expression.arguments[0]!,
                         state,
                     );
-                    if (inner?.kind === "scalarSource" && inner.type === "f32") {
+                    if (
+                        inner?.kind === "scalarSource" &&
+                        inner.type === "f32"
+                    ) {
                         return {
                             kind: "clampedSource",
                             source: inner.source,
@@ -3073,33 +2520,13 @@ function analyzeFlatVertexVaryings(
         expression: ShaderExpression,
         state: VertexFlowState,
     ): void => {
-        switch (expression.kind) {
-            case "unary":
-                if (expression.operator === "&") {
-                    const root = rootPathName(expression.operand);
-                    if (root !== undefined) clearRoot(state, root);
-                }
-                invalidatePointerArgs(expression.operand, state);
-                break;
-            case "binary":
-                invalidatePointerArgs(expression.left, state);
-                invalidatePointerArgs(expression.right, state);
-                break;
-            case "call":
-            case "construct":
-                for (const arg of expression.arguments)
-                    invalidatePointerArgs(arg, state);
-                break;
-            case "index":
-                invalidatePointerArgs(expression.expression, state);
-                invalidatePointerArgs(expression.index, state);
-                break;
-            case "member":
-                invalidatePointerArgs(expression.expression, state);
-                break;
-            default:
-                break;
-        }
+        expressionSome(expression, (node) => {
+            if (node.kind === "unary" && node.operator === "&") {
+                const root = rootPathName(node.operand);
+                if (root !== undefined) clearRoot(state, root);
+            }
+            return false;
+        });
     };
 
     const walkVertexStatements = (
@@ -3227,9 +2654,7 @@ function analyzeFlatVertexVaryings(
                 case "while":
                 case "loop":
                 case "switch": {
-                    const mutatedInControl = new Set<string>();
-                    collectMutatedLocals([statement], mutatedInControl);
-                    for (const name of mutatedInControl) {
+                    for (const name of mutatedLocals([statement])) {
                         clearRoot(state, name);
                     }
                     if (statement.kind === "for") {
@@ -3405,14 +2830,8 @@ export function specializeNoDiscardFragment(
     const block = program.reflection.uniformBlocks.find(
         (candidate) => candidate.stage === "fragment",
     );
-    const customFields = new Map<
-        string,
-        Extract<LocalBinding, { kind: "scalarSource" }>
-    >();
-    const systemFields = new Map<
-        string,
-        Extract<LocalBinding, { kind: "scalarSource" }>
-    >();
+    const customFields = new Map<string, ScalarSource>();
+    const systemFields = new Map<string, ScalarSource>();
     if (block) {
         for (const member of block.members) {
             if (isScalarVectorType(member.type)) {
@@ -3439,25 +2858,7 @@ export function specializeNoDiscardFragment(
         }
     }
 
-    const fragmentStorageBuffers = new Map<
-        string,
-        {
-            readonly storageSlot: number;
-            readonly elementType: ScalarVectorType;
-            readonly stride: number;
-        }
-    >();
-    program.reflection.storageBuffers.forEach((buffer, slotIndex) => {
-        if (!buffer.fragment || slotIndex > 0xff) return;
-        const parsed = parseFloatStorageArrayType(buffer.type);
-        if (parsed) {
-            fragmentStorageBuffers.set(buffer.name, {
-                storageSlot: slotIndex,
-                elementType: parsed.elementType,
-                stride: parsed.stride,
-            });
-        }
-    });
+    const fragmentStorageBuffers = floatStorageBuffers(program, "fragment");
 
     const flatVaryings = analyzeFlatVertexVaryings(program, defines);
 
@@ -3475,103 +2876,26 @@ export function specializeNoDiscardFragment(
         expression: ShaderExpression,
         env: ReadonlyMap<string, LocalBinding>,
         allowEntryVaryings: boolean,
-    ): number | undefined => {
-        switch (expression.kind) {
-            case "number":
-                return parseWgslNumericLiteral(expression.value);
-            case "unary": {
-                if (expression.operator !== "-") return undefined;
-                const inner = evalNumber(
-                    expression.operand,
-                    env,
-                    allowEntryVaryings,
-                );
-                return inner === undefined ? undefined : -inner;
-            }
-            case "call": {
-                if (expression.arguments.length !== 1) return undefined;
-                const inner = evalNumber(
-                    expression.arguments[0]!,
-                    env,
-                    allowEntryVaryings,
-                );
-                if (inner === undefined) return undefined;
-                if (expression.name === "f32") return inner;
-                if (expression.name === "i32" && Number.isInteger(inner))
-                    return inner;
-                if (
-                    expression.name === "u32" &&
-                    Number.isInteger(inner) &&
-                    inner >= 0
-                )
-                    return inner;
-                return undefined;
-            }
-            case "path": {
-                if (expression.parts.length === 1) {
-                    const bound = env.get(expression.parts[0]!);
-                    return bound?.kind === "number" ? bound.value : undefined;
-                }
-                if (allowEntryVaryings && expression.parts.length === 2) {
-                    const fieldVal = flatVaryings.structFields.get(
-                        `${expression.parts[0]!}.${expression.parts[1]!}`,
+    ): number | undefined =>
+        foldWgslNumber(expression, (name) => {
+            let bound: VertexFlatValue | LocalBinding | undefined;
+            if (name.kind === "path") {
+                if (name.parts.length === 1) bound = env.get(name.parts[0]!);
+                else if (allowEntryVaryings && name.parts.length === 2)
+                    bound = flatVaryings.structFields.get(
+                        `${name.parts[0]!}.${name.parts[1]!}`,
                     );
-                    return fieldVal?.kind === "number"
-                        ? fieldVal.value
-                        : undefined;
-                }
-                return undefined;
-            }
-            case "member": {
-                if (
-                    allowEntryVaryings &&
-                    expression.expression.kind === "path" &&
-                    expression.expression.parts.length === 1
-                ) {
-                    const fieldVal = flatVaryings.structFields.get(
-                        `${expression.expression.parts[0]!}.${expression.member}`,
-                    );
-                    return fieldVal?.kind === "number"
-                        ? fieldVal.value
-                        : undefined;
-                }
-                return undefined;
-            }
-            case "binary": {
-                const left = evalNumber(
-                    expression.left,
-                    env,
-                    allowEntryVaryings,
+            } else if (
+                allowEntryVaryings &&
+                name.expression.kind === "path" &&
+                name.expression.parts.length === 1
+            ) {
+                bound = flatVaryings.structFields.get(
+                    `${name.expression.parts[0]!}.${name.member}`,
                 );
-                const right = evalNumber(
-                    expression.right,
-                    env,
-                    allowEntryVaryings,
-                );
-                if (left === undefined || right === undefined) return undefined;
-                let value: number;
-                switch (expression.operator) {
-                    case "+":
-                        value = left + right;
-                        break;
-                    case "-":
-                        value = left - right;
-                        break;
-                    case "*":
-                        value = left * right;
-                        break;
-                    // Never fold `/`: WGSL integer division (`1 / 2`, `1i / 2i`,
-                    // `1u / 2u`) truncates toward zero while float division rounds
-                    // in f32, so JS f64 division is unsound.
-                    default:
-                        return undefined;
-                }
-                return Number.isFinite(value) ? value : undefined;
             }
-            default:
-                return undefined;
-        }
-    };
+            return bound?.kind === "number" ? bound.value : undefined;
+        });
 
     const resolveScalarSource = (
         expression: ShaderExpression,
@@ -3587,49 +2911,29 @@ export function specializeNoDiscardFragment(
                 if (head === "shaderUniforms" || head === "shaderSystem") {
                     const fieldName = rest[0];
                     if (!fieldName) return undefined;
-                    let current =
+                    return swizzleScalarSource(
                         head === "shaderUniforms"
                             ? (customFields.get(fieldName) ??
-                              systemFields.get(fieldName))
-                            : systemFields.get(fieldName);
-                    for (let i = 1; i < rest.length && current; ++i) {
-                        current = applyScalarSourceSwizzle(current, rest[i]!);
-                    }
-                    return current;
+                                  systemFields.get(fieldName))
+                            : systemFields.get(fieldName),
+                        rest.slice(1),
+                    );
                 }
                 if (allowEntryVaryings && rest.length >= 1) {
                     const varying = flatVaryings.structFields.get(
                         `${head}.${rest[0]!}`,
                     );
-                    if (varying?.kind === "scalarSource") {
-                        let current:
-                            | Extract<LocalBinding, { kind: "scalarSource" }>
-                            | undefined = varying;
-                        for (let i = 1; i < rest.length && current; ++i) {
-                            current = applyScalarSourceSwizzle(
-                                current,
-                                rest[i]!,
-                            );
-                        }
-                        return current;
-                    }
+                    if (varying?.kind === "scalarSource")
+                        return swizzleScalarSource(varying, rest.slice(1));
                 }
                 const bound = env.get(head);
                 if (!bound) return undefined;
                 if (bound.kind === "intCastSource") {
                     return rest.length === 0 ? bound : undefined;
                 }
-                if (bound.kind === "scalarSource") {
-                    let current:
-                        | Extract<LocalBinding, { kind: "scalarSource" }>
-                        | undefined = bound;
-                    for (const part of rest) {
-                        current = applyScalarSourceSwizzle(current, part);
-                        if (!current) return undefined;
-                    }
-                    return current;
-                }
-                return undefined;
+                return bound.kind === "scalarSource"
+                    ? swizzleScalarSource(bound, rest)
+                    : undefined;
             }
             case "member": {
                 if (
@@ -3659,32 +2963,14 @@ export function specializeNoDiscardFragment(
                         expression.expression.parts[0]!,
                     );
                     if (buf) {
-                        const idx = evalNumber(
-                            expression.index,
-                            env,
-                            allowEntryVaryings,
+                        return storageIndexSource(
+                            buf,
+                            evalNumber(
+                                expression.index,
+                                env,
+                                allowEntryVaryings,
+                            ),
                         );
-                        if (
-                            idx !== undefined &&
-                            Number.isInteger(idx) &&
-                            idx >= 0 &&
-                            idx * buf.stride <= 0xffff
-                        ) {
-                            return {
-                                kind: "scalarSource",
-                                source: "storage_scalar",
-                                storageSlot: buf.storageSlot,
-                                byteOffset: idx * buf.stride,
-                                type: buf.elementType,
-                            };
-                        }
-                        return {
-                            kind: "scalarSource",
-                            source: "storage_all",
-                            storageSlot: buf.storageSlot,
-                            byteOffset: 0,
-                            type: buf.elementType,
-                        };
                     }
                 }
                 const base = resolveScalarSource(
@@ -3753,7 +3039,10 @@ export function specializeNoDiscardFragment(
                     inner.type === "f32"
                 ) {
                     if (expression.name === "f32") return inner;
-                    if (expression.name === "u32" || expression.name === "i32") {
+                    if (
+                        expression.name === "u32" ||
+                        expression.name === "i32"
+                    ) {
                         return {
                             kind: "intCastSource",
                             castKind: expression.name,
@@ -3806,11 +3095,7 @@ export function specializeNoDiscardFragment(
                                 leftNum !== undefined
                               ? { sourceRef: rightSrc, bias: leftNum }
                               : undefined;
-                    if (
-                        src &&
-                        src.bias >= 0 &&
-                        Math.fround(src.bias) < 1
-                    ) {
+                    if (src && src.bias >= 0 && Math.fround(src.bias) < 1) {
                         return {
                             kind: "intCastSource",
                             castKind: expression.name,
@@ -4073,7 +3358,9 @@ export function specializeNoDiscardFragment(
                     expression.parts[1]!.length === 1 &&
                     swizzleComponentIndex(expression.parts[1]!) >= 0
                 ) {
-                    return env.get(expression.parts[0]!)?.kind === "unitInterval";
+                    return (
+                        env.get(expression.parts[0]!)?.kind === "unitInterval"
+                    );
                 }
                 return false;
             }
@@ -4129,7 +3416,9 @@ export function specializeNoDiscardFragment(
                         )
                     );
                 }
-                return helpers.get(expression.name)?.returnsUnitInterval === true;
+                return (
+                    helpers.get(expression.name)?.returnsUnitInterval === true
+                );
             }
             case "binary":
                 return (
@@ -4316,8 +3605,7 @@ export function specializeNoDiscardFragment(
                     argSource.kind === "scalarSource" &&
                     predicate.byteOffset >= 0 &&
                     predicate.byteOffset % 4 === 0 &&
-                    predicate.byteOffset + 4 <=
-                        vectorWidth(argSource.type) * 4
+                    predicate.byteOffset + 4 <= vectorWidth(argSource.type) * 4
                 ) {
                     const nextOrigin: ScalarSourceOrigin = {
                         source: argSource.source,
@@ -4618,7 +3906,10 @@ export function specializeNoDiscardFragment(
                     }
                     // Integer-cast comparisons over `i32(x)` / `u32(x)` (and biased `x + c`).
                     const neZero = makePredicateCondition(sourceRef, "ne", 0);
-                    if (!sourceRef.hasUnitBias && sourceRef.castKind === "i32") {
+                    if (
+                        !sourceRef.hasUnitBias &&
+                        sourceRef.castKind === "i32"
+                    ) {
                         // In WGSL, `i32(f32)` is only defined for finite inputs in
                         // `[-2147483648.0, 2147483648.0)` (`[-2^31, 2^31)`, both exact f32s);
                         // out-of-range values and `±Inf` produce an indeterminate `i32`, so
@@ -4739,11 +4030,7 @@ export function specializeNoDiscardFragment(
                 }
                 if (
                     rightScalar &&
-                    isUnitIntervalExpr(
-                        expression.left,
-                        env,
-                        allowEntryVaryings,
-                    )
+                    isUnitIntervalExpr(expression.left, env, allowEntryVaryings)
                 ) {
                     const bound = compareScalarSourceToUnitInterval(
                         rightScalar,
@@ -4971,8 +4258,7 @@ export function specializeNoDiscardFragment(
         readonly returnsUnitInterval: boolean;
     } => {
         const allowEntryVaryings = !bindSymbolicParams;
-        const mutated = new Set<string>();
-        collectMutatedLocals(statements, mutated);
+        const mutated = mutatedLocals(statements);
         let discardCond: GuardCondition = NEVER_GUARD;
         let returnTrue: GuardCondition = NEVER_GUARD;
         let returnFalse: GuardCondition = NEVER_GUARD;
@@ -5486,8 +4772,7 @@ export function specializeNoDiscardFragment(
         parameterNames: readonly string[],
         allowEntryVaryings: boolean,
     ): ShaderStatement[] => {
-        const mutated = new Set<string>();
-        collectMutatedLocals(statements, mutated);
+        const mutated = mutatedLocals(statements);
 
         const rewriteList = (
             list: readonly ShaderStatement[],
@@ -5658,7 +4943,10 @@ export function specializeNoDiscardFragment(
                                     env,
                                 );
                                 if (alt.length > 0) {
-                                    out.push({ kind: "block", statements: alt });
+                                    out.push({
+                                        kind: "block",
+                                        statements: alt,
+                                    });
                                 }
                                 if (alwaysReturns(alt)) return out;
                             }
@@ -5953,8 +5241,7 @@ export function specializeNoDiscardFragment(
     const rewrittenFunctions: ShaderFunction[] = (fragment.functions ?? []).map(
         (fn) => ({
             ...fn,
-            statements:
-                rewrittenStatementsByName.get(fn.name) ?? fn.statements,
+            statements: rewrittenStatementsByName.get(fn.name) ?? fn.statements,
         }),
     );
 
@@ -5989,13 +5276,13 @@ export function specializeNoDiscardFragment(
         )
     )
         return undefined;
-    noDiscardSourceFragments.set(specializedFragment, fragment);
 
     return {
         program: {
             ...program,
             fragment: specializedFragment,
         },
+        discardingFragment: fragment,
         guards,
     };
 }
@@ -6409,33 +5696,14 @@ function sharedMutableNames(
  * `returnAfterDiscards` returns after.
  */
 function statementsCanLeave(statements: readonly ShaderStatement[]): boolean {
-    let leaves = false;
-    forEachShaderStatement(statements, (statement) => {
-        leaves ||=
-            statement.kind === "return" ||
-            statement.kind === "break" ||
-            statement.kind === "continue" ||
-            statement.kind === "discard";
-    });
-    return leaves;
-}
-
-/** The names the statements can change the meaning of: assigned, incremented or declared, at any depth. */
-function changedNames(statements: readonly ShaderStatement[]): Set<string> {
-    const names = new Set<string>();
-    forEachShaderStatement(statements, (statement) => {
-        if (statement.kind === "assign" || statement.kind === "increment") {
-            const root = rootPathName(statement.target);
-            if (root !== undefined) names.add(root);
-        } else if (
-            statement.kind === "let" ||
-            statement.kind === "const" ||
-            statement.kind === "var"
-        ) {
-            names.add(statement.name);
-        }
-    });
-    return names;
+    return statementsSome(
+        statements,
+        ({ kind }) =>
+            kind === "return" ||
+            kind === "break" ||
+            kind === "continue" ||
+            kind === "discard",
+    );
 }
 
 /**
@@ -6915,7 +6183,7 @@ function reuseTextureSamples(
                 available: TextureSampleScope,
                 statement: ShaderStatement,
             ): void => {
-                const names = changedNames([statement]);
+                const names = writtenNames([statement]);
                 const changed = (roots: ReadonlySet<string>): boolean =>
                     [...roots].some((root) => names.has(root));
                 for (const [key, reuse] of available.samples) {
@@ -7956,17 +7224,20 @@ function returnAfterDiscards(
     };
 }
 
-/** One stage of a program as the native backends compile it: its module and the prelude that addresses it. */
+/**
+ * One stage of a program as the native backends compile it: its module and
+ * the prelude that addresses it. `interstageFragment` is the fragment whose
+ * interstage plan the stage takes.
+ */
 function nativeStage(
     program: ShaderIrProgram,
     stage: ShaderStage,
     defineText: string,
+    interstageFragment: ShaderModule = program.fragment,
 ): { module: ShaderModule; prelude: ShaderWgslPreludeSpec } {
     const block = program.reflection.uniformBlocks.find(
         (candidate) => candidate.stage === stage,
     );
-    const interstageFragment =
-        noDiscardSourceFragments.get(program.fragment) ?? program.fragment;
     const interstage = planInterstage(program.vertex, interstageFragment);
     const stageModule =
         stage === "vertex"
@@ -8098,6 +7369,20 @@ export function emitNativeWgslProgram(
     return emitNativeModule(prelude, module, stage);
 }
 
+/** A discard-free specialization's fragment stage, under its discarding fragment's interstage plan. */
+export function emitNativeNoDiscardFragment(
+    specialization: NoDiscardSpecialization,
+    defineText = "",
+): string {
+    const { module, prelude } = nativeStage(
+        specialization.program,
+        "fragment",
+        defineText,
+        specialization.discardingFragment,
+    );
+    return emitNativeModule(prelude, module, "fragment");
+}
+
 /**
  * Where the instance stage's own resources sit in the compute module, in the
  * bind group the cull module leaves free. A compute stage's compiled slots
@@ -8172,7 +7457,9 @@ export function emitNativeInstanceStage(
     for (const block of prelude.uniformBlocks)
         globals.set(block.varName, {
             kind: "uniform",
-            members: new Map(block.fields.map(({ name, type }) => [name, type])),
+            members: new Map(
+                block.fields.map(({ name, type }) => [name, type]),
+            ),
         });
     for (const declaration of prelude.samplers?.declarations ?? []) {
         globals.set(declaration.name, {
@@ -8225,13 +7512,12 @@ export function emitNativeInstanceStage(
         cullSource(colors),
         plan,
         new Map(
-            lanes.map(({ name, record, column }): [
-                string,
-                InstanceRecordSource,
-            ] => [
-                name,
-                record === "matrix" ? { record, column } : { record },
-            ]),
+            lanes.map(
+                ({ name, record, column }): [string, InstanceRecordSource] => [
+                    name,
+                    record === "matrix" ? { record, column } : { record },
+                ],
+            ),
         ),
         colors,
     );
