@@ -1,6 +1,7 @@
 #pragma once
 #include <bblite/pal_construction.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -132,10 +133,33 @@ struct BootProfile {
     std::atomic<std::uint64_t> realm_turns{0};
     std::atomic<std::uint64_t> realm_max_turn_us{0};
     // Time the realm thread spent blocked inside its turns, waiting on the
-    // display for a document publication or on the graphics device.
+    // display for a document publication or on the graphics device; a
+    // publication that waits counts once, however many snapshots it waits for.
     std::atomic<std::uint64_t> realm_blocked_document_us{0};
     std::atomic<std::uint64_t> realm_blocked_graphics_us{0};
     std::atomic<std::uint64_t> realm_document_syncs{0};
+    /** What made the realm wait on the display for a document publication. */
+    enum class DocumentSync : std::uint8_t {
+        flush,      // the program's own document update
+        measure,    // an element's box, computed style or scroll range
+        canvas_box, // an engine canvas's client box
+        observer,   // a ResizeObserver's delivery
+        screen,
+        viewport,
+        surfaces,
+        hit_test,
+        render, // an animation frame's rendering update
+    };
+    static constexpr std::array<const char*, 9> document_sync_names{
+        "flush",    "measure",  "canvas_box", "observer", "screen",
+        "viewport", "surfaces", "hit_test",   "render"};
+    // `realm_document_syncs` and `realm_blocked_document_us` by `DocumentSync`.
+    std::array<std::atomic<std::uint64_t>, document_sync_names.size()> realm_document_sync_counts{};
+    std::array<std::atomic<std::uint64_t>, document_sync_names.size()> realm_document_sync_us{};
+    // `realm_blocked_document_us` by what the display did meanwhile: other work
+    // (presenting, building its presenter), then its updates of the document.
+    std::atomic<std::uint64_t> realm_document_queued_us{0};
+    std::atomic<std::uint64_t> realm_document_update_us{0};
     // High 8 bits: RealmTurnKind; low 56 bits: steady_clock start timestamp in us.
     std::atomic<std::uint64_t> open_turn_packed{0};
 
@@ -166,6 +190,28 @@ struct BootProfile {
     /** Whether a wait on the calling thread counts as the booting realm's blocked time. */
     [[nodiscard]] bool profiling_realm_boot() const noexcept {
         return profiling_boot() && on_realm_thread();
+    }
+
+    /** One wait of the realm on the display; `first` in the publication that waits. */
+    void record_document_sync(DocumentSync caller, std::uint64_t elapsed_us, bool first) noexcept {
+        const auto kind = static_cast<std::size_t>(caller);
+        realm_blocked_document_us.fetch_add(elapsed_us, std::memory_order_relaxed);
+        realm_document_sync_us[kind].fetch_add(elapsed_us, std::memory_order_relaxed);
+        if (first) {
+            realm_document_syncs.fetch_add(1, std::memory_order_relaxed);
+            realm_document_sync_counts[kind].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    /** A display update that ended at `now_us` while the realm waited since `waited_from_us`. */
+    void record_document_update(std::uint64_t waited_from_us, std::uint64_t update_started_us,
+                                std::uint64_t now_us) noexcept {
+        const std::uint64_t served_from =
+            update_started_us > waited_from_us ? update_started_us : waited_from_us;
+        realm_document_queued_us.fetch_add(served_from - waited_from_us,
+                                           std::memory_order_relaxed);
+        if (now_us > served_from)
+            realm_document_update_us.fetch_add(now_us - served_from, std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::atomic<std::uint64_t>& realm_bucket(RealmTurnKind kind) noexcept {
@@ -349,17 +395,35 @@ struct BootProfile {
         const auto us_to_ms = [](std::uint64_t us) noexcept {
             return static_cast<double>(us) / 1000.0;
         };
+        // `doc_callers`: count/blocked milliseconds of each caller that waited.
+        char callers[320] = "none";
+        std::size_t used = 0;
+        for (std::size_t kind = 0; kind < document_sync_names.size(); ++kind) {
+            const std::uint64_t count =
+                realm_document_sync_counts[kind].load(std::memory_order_relaxed);
+            if (count == 0)
+                continue;
+            const int written = std::snprintf(
+                callers + used, sizeof callers - used, "%s%s:%llu/%.1f", used ? "," : "",
+                document_sync_names[kind], static_cast<unsigned long long>(count),
+                to_ms(realm_document_sync_us[kind]));
+            if (written < 0 || static_cast<std::size_t>(written) >= sizeof callers - used)
+                break;
+            used += static_cast<std::size_t>(written);
+        }
         std::fprintf(
             stderr,
             "[cpu][boot-realm] stage=%s init_ms=%.3f wait_ms=%.3f task_ms=%.3f "
             "raf_ms=%.3f comp_ms=%.3f evt_ms=%.3f turns=%llu max_turn_ms=%.3f "
-            "blocked_doc_ms=%.3f blocked_gfx_ms=%.3f doc_syncs=%llu\n",
+            "blocked_doc_ms=%.3f blocked_gfx_ms=%.3f doc_syncs=%llu "
+            "doc_queued_ms=%.3f doc_update_ms=%.3f doc_callers=%s\n",
             stage, us_to_ms(init_us), us_to_ms(wait_us), us_to_ms(task_us), us_to_ms(raf_us),
             us_to_ms(comp_us), us_to_ms(evt_us), static_cast<unsigned long long>(turns),
             us_to_ms(max_turn_us), to_ms(realm_blocked_document_us),
             to_ms(realm_blocked_graphics_us),
             static_cast<unsigned long long>(
-                realm_document_syncs.load(std::memory_order_relaxed)));
+                realm_document_syncs.load(std::memory_order_relaxed)),
+            to_ms(realm_document_queued_us), to_ms(realm_document_update_us), callers);
     }
 };
 

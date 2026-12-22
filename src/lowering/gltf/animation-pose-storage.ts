@@ -61,45 +61,50 @@ std::shared_ptr<GltfAnimationPoseState> read_gltf_animation_pose(const JsonObjec
     auto result=std::make_shared<GltfAnimationPoseState>();
     result->nodes=nodes;
     result->ROOT_TRANSFORM=root_flip;
-    for(const auto& value:required(clip,"samplers").as_array()) {
-        const auto& sampler=value.as_object();
+    // The clip's members are read in place: one read from a value comes back
+    // by value, so it is named before a second read, or visited where read.
+    required(clip,"samplers").for_each_element([&](const ts::JsonValue& sampler) {
         result->samplers.push_back({read_floats(unsigned_value(required(sampler,"input"))),
             read_floats(unsigned_value(required(sampler,"output"))),required(sampler,"interpolation").as_number()});
-    }
-    for(const auto& value:required(clip,"channels").as_array()) {
-        const auto& channel=value.as_object();
+    });
+    required(clip,"channels").for_each_element([&](const ts::JsonValue& channel) {
         GltfAnimationPoseChannel target;
         target.nodeIdx=required(channel,"nodeIdx").as_number();
         target.samplerIdx=required(channel,"samplerIdx").as_number();
         target.path=required(channel,"path").as_number();
         if(unsigned_value(required(channel,"samplerIdx"))>=result->samplers.size())
             throw std::runtime_error("Invalid source animation sampler identity.");
-        if(const auto* arity=optional(channel,"pointerArity"))target.pointerArity=arity->as_number();
-        if(const auto* quaternion=optional(channel,"pointerQuaternion"))target.pointerQuaternion=quaternion->as_boolean();
-        if(const auto* writer=optional(channel,"writer"))target.pointer_writer=bind_pointer(*writer);
+        if(const auto arity=optional(channel,"pointerArity"))target.pointerArity=arity->as_number();
+        if(const auto quaternion=optional(channel,"pointerQuaternion"))target.pointerQuaternion=quaternion->as_boolean();
+        // The binder may keep the writer's address, so only a channel that
+        // carries one is materialized into the document's own storage.
+        if(channel.has_member("writer"))target.pointer_writer=bind_pointer(*optional(channel.as_object(),"writer"));
         result->channels.push_back(std::move(target));
-    }
-    const auto& controller=required(clip,"controller").as_object();
+    });
+    const ts::JsonValue& controller=required(clip,"controller");
     result->requires_engine=required(controller,"requiresEngine").as_boolean();
-    for(const auto& index:required(controller,"clipSkeletons").as_array()) {
+    required(controller,"clipSkeletons").for_each_element([&](const ts::JsonValue& index) {
         const auto& skeleton=skeletons.entries.at(unsigned_value(index));
         result->skeletons.entries.push_back(skeleton);
         result->bone_scratch.entries.push_back(skeleton->boneMatrices);
-    }
-    for(const auto& value:required(controller,"nodeTrsBindings").as_array()) {
-        const auto& binding=value.as_object();
+    });
+    required(controller,"nodeTrsBindings").for_each_element([&](const ts::JsonValue& binding) {
         const auto target=unsigned_value(required(binding,"target"));
         if(target>=nodes.size())throw std::runtime_error("Invalid source animation node target.");
         result->node_trs_bindings.push_back({target,required(binding,"off").as_number(),required(binding,"mask").as_number()});
-    }
-    for(const auto& value:required(controller,"topoOrder").as_array())result->topo_order.push_back(value.as_number());
-    for(const auto& value:required(controller,"morphBindingsByNode").as_array()) {
-        if(value.is_null()){result->morphs_by_node.emplace_back();continue;}
+    });
+    required(controller,"topoOrder").for_each_element([&](const ts::JsonValue& value) {
+        result->topo_order.push_back(value.as_number());
+    });
+    required(controller,"morphBindingsByNode").for_each_element([&](const ts::JsonValue& value) {
+        if(value.is_null()){result->morphs_by_node.emplace_back();return;}
         GltfAnimationObjectRows<GltfAnimationPoseMorph> bindings;
-        for(const auto& index:value.as_array())bindings.entries.push_back(morphs.entries.at(unsigned_value(index)));
+        value.for_each_element([&](const ts::JsonValue& index) {
+            bindings.entries.push_back(morphs.entries.at(unsigned_value(index)));
+        });
         result->morphs_by_node.emplace_back(std::move(bindings));
-    }
-    const auto& scratch=required(controller,"scratch").as_object();
+    });
+    const ts::JsonValue scratch=required(controller,"scratch");
     result->currentTRS.resize(unsigned_value(required(scratch,"trs")));
     result->localMat.resize(unsigned_value(required(scratch,"localMat")));
     result->worldMat.resize(unsigned_value(required(scratch,"worldMat")));

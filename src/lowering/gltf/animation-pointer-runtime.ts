@@ -90,14 +90,15 @@ export function gltfAnimationPointerRuntimeCpp(): string {
     return value;
 }
 GltfPbrValue gltf_pointer_material_value(const ts::JsonValue& value) {
+    // A literal keeps its value's address, so the value stays materialized.
     const auto& fields = value.as_object();
-    const auto& kind = fields.at("kind").as_string();
+    const std::string_view kind = fields.at("kind").as_string_view();
     if (kind == "undefined") return {};
     if (kind == "literal") return GltfPbrValue{&fields.at("value")};
     if (kind == "number") {
         const auto& number = fields.at("value");
         if (number.is_number()) return GltfPbrValue{number.as_number()};
-        const auto& special = number.as_string();
+        const std::string_view special = number.as_string_view();
         if (special == "-0") return GltfPbrValue{-0.0};
         if (special == "NaN") return GltfPbrValue{std::numeric_limits<double>::quiet_NaN()};
         if (special == "Infinity") return GltfPbrValue{std::numeric_limits<double>::infinity()};
@@ -105,12 +106,14 @@ GltfPbrValue gltf_pointer_material_value(const ts::JsonValue& value) {
     }
     if (kind == "array") {
         auto result = GltfPbrValue::array({});
-        for (const auto& item : fields.at("values").as_array()) result.push(gltf_pointer_material_value(item));
+        fields.at("values").for_each_element([&](const ts::JsonValue& item) { result.push(gltf_pointer_material_value(item)); });
         return result;
     }
     if (kind == "object") {
         auto result = GltfPbrValue::object();
-        for (const auto& [key, item] : fields.at("fields").as_object()) result.set(key, gltf_pointer_material_value(item));
+        fields.at("fields").for_each_member([&](std::string_view key, const ts::JsonValue& item) {
+            result.set(key, gltf_pointer_material_value(item));
+        });
         return result;
     }
     throw std::runtime_error("Invalid source pointer material value.");
@@ -126,11 +129,16 @@ bool gltf_pointer_number_changed(const std::optional<double>& value, const std::
 }
 void gltf_pointer_material_patch(GltfPbrValue props, const ts::JsonValue& value) {
     const auto& patch = value.as_object();
-    const auto& path = patch.at("path").as_array();
-    if (path.empty()) throw std::runtime_error("Invalid source pointer material patch path.");
-    for (std::size_t index = 0; index + 1 < path.size(); ++index) props = props.get(path[index].as_string());
-    const auto& key = path.back().as_string();
-    const auto& operation = patch.at("operation").as_string();
+    const ts::JsonValue& path = patch.at("path");
+    const std::size_t depth = path.array_size();
+    if (depth == 0) throw std::runtime_error("Invalid source pointer material patch path.");
+    for (std::size_t index = 0; index + 1 < depth; ++index) {
+        const ts::JsonValue step = path.array_at(index);
+        props = props.get(step.as_string_view());
+    }
+    const ts::JsonValue leaf = path.array_at(depth - 1);
+    const std::string_view key = leaf.as_string_view();
+    const std::string_view operation = patch.at("operation").as_string_view();
     if (operation == "set") props.set(key, gltf_pointer_material_value(patch.at("value")));
     else if (operation == "clone") props.set(key, props.get(key).clone());
     else if (operation == "erase") props.erase(key);
@@ -253,7 +261,7 @@ struct GltfAnimationPointerLight {
         props.set("intensity", GltfPbrValue{&fields.at("intensity")});
         for (const auto* key : {"diffuse", "specular"}) {
             auto color = GltfPbrValue::array({});
-            for (const auto& value : fields.at(key).as_array()) color.push(GltfPbrValue{value.as_number()});
+            fields.at(key).for_each_element([&](const ts::JsonValue& value) { color.push(GltfPbrValue{value.as_number()}); });
             props.set(key, color);
         }
         if (const auto found = fields.find("range"); found != fields.end()) props.set("range", GltfPbrValue{&found->second});
@@ -353,13 +361,15 @@ struct GltfAnimationPointerRuntime {
         return binding;
     }
     void initialize(const ts::JsonValue& states) {
-        for (const auto& state : states.as_array()) {
+        states.for_each_element([&](const ts::JsonValue& state) {
             const auto& fields = state.as_object();
             const auto index = gltf_checked_index(fields.at("index").as_number());
             const auto binding = material(index);
-            for (const auto& patch : fields.at("patches").as_array()) gltf_pointer_material_patch(binding->props, patch);
+            fields.at("patches").for_each_element([&](const ts::JsonValue& patch) {
+                gltf_pointer_material_patch(binding->props, patch);
+            });
             binding->publish(*engine);
-        }
+        });
     }
 };
 struct GltfAnimationPointerProgram {

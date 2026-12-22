@@ -429,7 +429,7 @@ test("native IBL attachment preserves unwritten scene state, source uniform bits
 #include <fstream>
 namespace bbl {
 using JsonObject = ts::JsonValue::Object;
-${["const ts::JsonValue& required(", "std::size_t unsigned_value("].map((signature) => cppFunction(loader, signature)).join("\n")}
+${["const ts::JsonValue& required(", "std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,"].map((signature) => cppFunction(loader, signature)).join("\n")}
 namespace pal { std::vector<std::uint8_t> read_binary_file(const std::string& path) {
     assert(path == "gltf-ibl-brdf-lut.rgba16f"); return {17, 18};
 } }

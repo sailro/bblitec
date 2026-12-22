@@ -150,7 +150,7 @@ const GltfMaterialImage& GltfPbrValue::image() const {
 std::size_t GltfPbrValue::size() const {
     if (const auto* view = std::get_if<GltfPbrFloat32View>(&value_)) return view->size;
     if (const auto* source = std::get_if<const ts::JsonValue*>(&value_)) {
-        if ((*source)->is_array()) return (*source)->as_array().size();
+        if ((*source)->is_array()) return (*source)->array_size();
         return (*source)->as_object().size();
     }
     if (const auto* array = std::get_if<std::shared_ptr<GltfPbrArray>>(&value_)) return (*array)->size();

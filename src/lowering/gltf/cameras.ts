@@ -32,16 +32,15 @@ void write_gltf_camera_parent_world(CameraRecord& camera, ${flip ? "Matrix" : "c
                 throw std::runtime_error("Invalid glTF camera matrix storage.");
             return read_matrix(accessor, 0);
         };
-        for (const auto& value : required(mesh_plan, "cameras").as_array()) {
-            const auto& prepared = value.as_object();
+        required(mesh_plan, "cameras").for_each_element([&](const ts::JsonValue& prepared) {
             const auto vector = [&](const char* name) {
-                const auto& lanes = required(prepared, name).as_array();
-                if (lanes.size() != 3) throw std::runtime_error("Invalid glTF camera vector storage.");
-                return Vec3d{lanes[0].as_number(), lanes[1].as_number(), lanes[2].as_number()};
+                const ts::JsonValue lanes = required(prepared, name);
+                if (lanes.array_size() != 3) throw std::runtime_error("Invalid glTF camera vector storage.");
+                return Vec3d{lanes.array_at(0).as_number(), lanes.array_at(1).as_number(), lanes.array_at(2).as_number()};
             };
             const auto handle = create_free_camera(engine, vector("position"), vector("target"));
             auto& camera = ${recordAt("engine.cameras", "handle")};
-            camera.name = required(prepared, "name").as_string();
+            camera.name = std::string(required(prepared, "name").as_string_view());
             camera.fov = required(prepared, "fov").as_number();
             camera.near_plane = required(prepared, "nearPlane").as_number();
             camera.far_plane = required(prepared, "farPlane").as_number();
@@ -52,17 +51,17 @@ void write_gltf_camera_parent_world(CameraRecord& camera, ${flip ? "Matrix" : "c
             camera.free_pitch = required(prepared, "pitch").as_number();
             camera.parent_world = camera_matrix(required(prepared, "parentWorld"));
             camera.has_parent_world = true;
-            const auto& binding = required(prepared, "binding");
+            const ts::JsonValue binding = required(prepared, "binding");
             if (!binding.is_null()) {
-                const auto& record = binding.as_object();
-                const auto node = unsigned_value(required(record, "node"));
+                const auto node = unsigned_value(required(binding, "node"));
                 if (node >= node_json.size()) throw std::runtime_error("Invalid glTF camera node binding.");
-                camera_node_bindings.push_back(AnimatedCameraBinding{handle, node, camera_matrix(required(record, "local"))});
+                camera_node_bindings.push_back(AnimatedCameraBinding{handle, node, camera_matrix(required(binding, "local"))});
             }
             loaded_cameras.push_back(handle);
-        }
-        for (const auto& index : required(mesh_plan, "containerCameras").as_array())
+        });
+        required(mesh_plan, "containerCameras").for_each_element([&](const ts::JsonValue& index) {
             asset.cameras.push_back(loaded_cameras.at(unsigned_value(index)));
+        });
     }
 `,
         poseRefresh: `

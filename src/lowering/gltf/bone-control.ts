@@ -179,12 +179,12 @@ function loadingCpp(unnamedBonePrefix: string): string {
                 // takes the interpolated fallback.
                 const std::string fallback =
                     ${stringLiteral(unnamedBonePrefix)} + std::to_string(joint);
+                const auto authored_name = joint < node_json.size()
+                    ? optional(node_json[joint], "name")
+                    : std::nullopt;
                 BoneRecord bone;
-                bone.name = joint < node_json.size()
-                    ? string_or(
-                          node_json[joint].as_object(),
-                          "name",
-                          fallback)
+                bone.name = authored_name
+                    ? std::string(authored_name->as_string_view())
                     : fallback;
                 bone.node_index = static_cast<std::uint32_t>(joint);
                 engine.bones.push_back(std::move(bone));

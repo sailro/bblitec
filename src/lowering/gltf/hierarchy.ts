@@ -24,16 +24,12 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
                 cpp: "children",
                 type: "opaque",
                 absentCpp: "(!children || !children->truthy())",
-                // Each child is a node index in the JSON array.
+                // Each child is a node index in the JSON array, read in
+                // place into the numbers the loop visits.
                 elements: {
-                    range: "children->as_array()",
+                    range: "double_array(children ? &*children : nullptr)",
                     element: (name) =>
-                        new Map([
-                            [
-                                name,
-                                { cpp: `${name}.as_number()`, type: "scalar" },
-                            ],
-                        ]),
+                        new Map([[name, { cpp: name, type: "scalar" }]]),
                 },
             },
         ],
@@ -54,7 +50,7 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
                     "nodes",
                 )
             )
-                return `optional(nodes.at(static_cast<std::size_t>(${lowerer.expression(node.expression.argumentExpression)})).as_object(), "children")`;
+                return `optional(nodes.at(static_cast<std::size_t>(${lowerer.expression(node.expression.argumentExpression)})), "children")`;
             if (
                 ts.isCallExpression(node) &&
                 context.expressionMatchesShape(
@@ -92,7 +88,7 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
                 ];
             if (name === "children")
                 return [
-                    `${indent}const auto* children = ${lowerer.expression(variable.initializer)};`,
+                    `${indent}const auto children = ${lowerer.expression(variable.initializer)};`,
                 ];
             return undefined;
         },
