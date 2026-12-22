@@ -1350,24 +1350,66 @@ namespace {
     return "pass";
 }
 
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+/**
+ * Runs a pass's thin-instance cull and, on a frame `[gpu][passes]` times, gives it the span
+ * `<pass>/thin-cull`, cut out of the pass's own: `pass_span`, the pass's open span among the
+ * profiler's, ends where the cull starts, and a span of its name from the cull's end takes its
+ * place. The profiler sums spans by name, so the pass's time leaves the cull out. A cull that
+ * culls nothing takes no span.
+ */
+template <class Cull>
+[[nodiscard]] SdlThinCullPassOverrides profiled_sdl_thin_cull(SdlGpuPassProfiler& profiler,
+                                                              SDL_GPUCommandBuffer* command,
+                                                              std::size_t& pass_span, Cull&& cull) {
+    if (!profiler.active_frame || pass_span >= profiler.active_spans.size())
+        return cull();
+    const std::size_t cull_span = profiler.active_spans.size();
+    SdlThinCullPassOverrides culled;
+    {
+        const auto cull_scope = profiler.scope(command, [&]() -> std::string {
+            return profiler.active_spans[pass_span].name + "/thin-cull";
+        });
+        culled = cull();
+    }
+    // No span: the frame's timestamps ran out.
+    if (cull_span == profiler.active_spans.size())
+        return culled;
+    if (culled.empty()) {
+        profiler.active_spans.pop_back();
+        return culled;
+    }
+    const std::uint32_t cull_begin = profiler.active_spans[cull_span].begin;
+    const std::uint32_t cull_end = profiler.active_spans[cull_span].end;
+    SdlGpuPassProfiler::Span rest{profiler.active_spans[pass_span].name, cull_end,
+                                  profiler.active_spans[pass_span].end};
+    profiler.active_spans[pass_span].end = cull_begin;
+    pass_span = profiler.active_spans.size();
+    profiler.active_spans.push_back(std::move(rest));
+    return culled;
+}
+#endif
+
 /**
  * The one-shot `[gpu][scene-draws]` breakdown under `BBLITE_GPU_PASS_PROFILE=1`: what every
- * non-shadow render pass draws on frame `report_frame`, one of the frames `[gpu][passes]`
- * times, grouped by pass label, material family (`kind`, the `upstream::RenderMaterialKind`
- * enumerator), shader variant, discard-free fragment (`nd`) and blending. An instance count is
- * the thin-instance pool's, so a GPU-culled draw (`culled`) counts its instances before
- * culling.
+ * non-shadow render pass draws on the first collected frame that draws, grouped by pass label,
+ * material family (`kind`, the `upstream::RenderMaterialKind` enumerator), shader variant,
+ * discard-free fragment (`nd`) and blending. An instance count is the thin-instance pool's, so
+ * a GPU-culled draw (`culled`) counts its instances before culling.
  *
- * On the same frame a colour pass also times its draws for `[gpu][scene-groups]`
- * (`time_groups`): one interval per run of consecutive draws of one group, named
- * `<pass>/kind<k>.v<variant>[.nd][.blend]` and summed by name. `<pass>/other` is what the pass
- * draws before its meshes and between its opaque and transparent ones, and `<pass>/rest`
- * every draw after `timed_groups` intervals. A draw sorted among the meshes that is not one
- * counts with the group before it.
+ * A collected frame is `report_frame` and every `report_period`th frame after it, each one of
+ * the frames `[gpu][passes]` times. On each a colour pass also times its draws for
+ * `[gpu][scene-groups]` (`time_groups`): one interval per run of consecutive draws of one
+ * group, named `<pass>/kind<k>.v<variant>[.nd][.blend]` and summed by name. `<pass>/other` is
+ * what the pass draws before its meshes and between its opaque and transparent ones, and
+ * `<pass>/rest` every draw after `timed_groups` intervals. A draw sorted among the meshes that
+ * is not one counts with the group before it.
  */
 class SdlSceneDrawProfile {
 public:
     static constexpr long report_frame = 300;
+    /** Twice the `[gpu][passes]` period: every other frame it times keeps its passes unsplit. */
+    static constexpr long report_period = 600;
     /** The intervals one pass times, and so the times it splits. */
     static constexpr std::uint32_t timed_groups = 48;
 
@@ -1410,13 +1452,15 @@ public:
         SdlSceneDrawProfile* owner_;
     };
 
-    /** A collecting scope when `task` is a non-shadow render pass on the reported frame. */
+    /** A collecting scope when `task` is a non-shadow render pass on a collected frame. */
     template <class NameFn>
     [[nodiscard]] Scope scope(long frame, const FrameTaskRecord& task, NameFn&& pass_name) {
-        const bool collect = frame == report_frame && !reported_ &&
+        const bool collect = frame >= report_frame && (frame - report_frame) % report_period == 0 &&
                              task.kind == FrameTaskKind::render &&
                              task.render.shadow_generator.value == invalid_handle &&
                              SdlGpuPassProfiler::enabled();
+        if (collect)
+            frame_ = frame;
         return Scope{collect ? this : nullptr, collect ? pass_name() : std::string{}};
     }
 
@@ -1460,6 +1504,8 @@ public:
 
     void add(const GroupKey& key, bool gpu_culled, bool gpu_staged, std::uint32_t index_count,
              std::uint32_t instances) {
+        if (reported_)
+            return;
         auto group = std::find_if(groups_.begin(), groups_.end(), [&](const Group& candidate) {
             return candidate.pass == current_pass_ && candidate.key == key;
         });
@@ -1474,7 +1520,7 @@ public:
             ++group->staged;
     }
 
-    /** Prints the collected frame, once; nothing on any other frame. */
+    /** Prints the draws of the first collected frame that drew, once; nothing afterwards. */
     void report() {
         if (groups_.empty())
             return;
@@ -1496,8 +1542,7 @@ public:
         std::fprintf(stderr,
                      "[gpu][scene-draws] frame=%ld total_draws=%llu total_instances=%llu "
                      "total_indices=%llu groups=%zu\n",
-                     report_frame, count(draws), count(instances), count(indices),
-                     groups_.size());
+                     frame_, count(draws), count(instances), count(indices), groups_.size());
         constexpr std::size_t printed_groups = 15;
         for (std::size_t index = 0; index < std::min(groups_.size(), printed_groups); ++index) {
             const Group& group = groups_[index];
@@ -1528,6 +1573,8 @@ private:
     std::optional<Split> split_;
     std::optional<GroupKey> timed_group_;
     std::uint32_t splits_left_ = 0;
+    /** The collected frame. */
+    long frame_ = 0;
     bool collecting_ = false;
     bool reported_ = false;
 };
@@ -5840,6 +5887,10 @@ public:
                         }
 #endif
                         const auto task_phase = enc_profile.scope(frame0_task_phase(task));
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                        // The span the profiler opens for this task on a frame it times.
+                        std::size_t pass_profile_span = data_.gpu_pass_profiler.active_spans.size();
+#endif
                         const auto pass_profile_scope = data_.gpu_pass_profiler.scope(
                             command, [&]() -> std::string { return gpu_pass_profile_name(task); });
                         const auto scene_draws_scope = data_.scene_draw_profile.scope(
@@ -6007,11 +6058,15 @@ public:
                                 caster_pass_matrices.shadow_camera_facade = true;
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                                 const SdlThinCullPassOverrides shadow_thin_cull =
-                                    run_sdl_thin_instance_cull(
-                                        state, command, graph_scene, engine,
-                                        caster_view_projection, caster_pass_matrices,
-                                        handle_at(task_draw_lists, handle).opaque, graph_meshes,
-                                        bind_thin_buffers, /*allow_colors=*/false);
+                                    profiled_sdl_thin_cull(
+                                        data_.gpu_pass_profiler, command, pass_profile_span, [&] {
+                                            return run_sdl_thin_instance_cull(
+                                                state, command, graph_scene, engine,
+                                                caster_view_projection, caster_pass_matrices,
+                                                handle_at(task_draw_lists, handle).opaque,
+                                                graph_meshes, bind_thin_buffers,
+                                                /*allow_colors=*/false);
+                                        });
 #endif
                                 auto caster_timing =
                                     sdl_timed_pass(command, timing_sequence.pass());
@@ -6174,18 +6229,23 @@ public:
                                 }
                                 const SdlThinCullPassOverrides depth_thin_cull =
                                     task_camera
-                                        ? run_sdl_thin_instance_cull(
-                                              state, command, graph_scene, engine, task_matrix,
-                                              task_pass_matrices,
-                                              handle_at(task_draw_lists, handle).opaque,
-                                              graph_meshes, bind_thin_buffers,
-                                              /*allow_colors=*/reuse_colors_for_later_pass,
-                                              [&](const upstream::RenderDrawCommand& draw,
-                                                  const GpuMesh& mesh,
-                                                  SdlThinCullStageInputs& inputs) {
-                                                  return resolve_thin_cull_stage(
-                                                      state, graph_scene, engine,
-                                                      task_pass_matrices, draw, mesh, inputs);
+                                        ? profiled_sdl_thin_cull(
+                                              data_.gpu_pass_profiler, command, pass_profile_span,
+                                              [&] {
+                                                  return run_sdl_thin_instance_cull(
+                                                      state, command, graph_scene, engine,
+                                                      task_matrix, task_pass_matrices,
+                                                      handle_at(task_draw_lists, handle).opaque,
+                                                      graph_meshes, bind_thin_buffers,
+                                                      /*allow_colors=*/reuse_colors_for_later_pass,
+                                                      [&](const upstream::RenderDrawCommand& draw,
+                                                          const GpuMesh& mesh,
+                                                          SdlThinCullStageInputs& inputs) {
+                                                          return resolve_thin_cull_stage(
+                                                              state, graph_scene, engine,
+                                                              task_pass_matrices, draw, mesh,
+                                                              inputs);
+                                                      });
                                               })
                                         : SdlThinCullPassOverrides{};
 #endif
@@ -6466,16 +6526,21 @@ public:
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                             const SdlThinCullPassOverrides color_thin_cull =
                                 task_camera
-                                    ? run_sdl_thin_instance_cull(
-                                          state, command, graph_scene, engine, task_matrix,
-                                          task_pass_matrices, pass_draw_lists.opaque, graph_meshes,
-                                          bind_thin_buffers, /*allow_colors=*/true,
-                                          [&](const upstream::RenderDrawCommand& draw,
-                                              const GpuMesh& mesh,
-                                              SdlThinCullStageInputs& inputs) {
-                                              return resolve_thin_cull_stage(
-                                                  state, graph_scene, engine, task_pass_matrices,
-                                                  draw, mesh, inputs);
+                                    ? profiled_sdl_thin_cull(
+                                          data_.gpu_pass_profiler, command, pass_profile_span,
+                                          [&] {
+                                              return run_sdl_thin_instance_cull(
+                                                  state, command, graph_scene, engine, task_matrix,
+                                                  task_pass_matrices, pass_draw_lists.opaque,
+                                                  graph_meshes, bind_thin_buffers,
+                                                  /*allow_colors=*/true,
+                                                  [&](const upstream::RenderDrawCommand& draw,
+                                                      const GpuMesh& mesh,
+                                                      SdlThinCullStageInputs& inputs) {
+                                                      return resolve_thin_cull_stage(
+                                                          state, graph_scene, engine,
+                                                          task_pass_matrices, draw, mesh, inputs);
+                                                  });
                                           })
                                     : SdlThinCullPassOverrides{};
 #endif
@@ -6738,11 +6803,14 @@ public:
                                 task_geometry_pass.pass();
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                             const SdlThinCullPassOverrides geometry_thin_cull =
-                                run_sdl_thin_instance_cull(
-                                    state, command, graph_scene, engine, geometry_matrix,
-                                    geometry_pass_matrices,
-                                    handle_at(task_draw_lists, handle).opaque, graph_meshes,
-                                    bind_thin_buffers);
+                                profiled_sdl_thin_cull(
+                                    data_.gpu_pass_profiler, command, pass_profile_span, [&] {
+                                        return run_sdl_thin_instance_cull(
+                                            state, command, graph_scene, engine, geometry_matrix,
+                                            geometry_pass_matrices,
+                                            handle_at(task_draw_lists, handle).opaque, graph_meshes,
+                                            bind_thin_buffers);
+                                    });
 #endif
                             const auto geometry_timing =
                                 sdl_timed_pass(command, timing_sequence.pass());
