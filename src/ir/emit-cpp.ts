@@ -5767,15 +5767,18 @@ class ProgramEmitter {
         const {
             identifier: _identifier,
             borrowed: _borrowed,
+            local: _local,
             ...rest
         } = operand;
         void _identifier;
         void _borrowed;
+        void _local;
         return {
             ...rest,
             cpp: this.convert(operand.cpp, operand.held, inner, node),
             held: inner,
             effects: true,
+            constant: false,
         };
     }
 
@@ -10231,18 +10234,32 @@ class ProgramEmitter {
     /** An expression's spelling as an operand: its effects, the local it reads, the locals it assigns (`sequenced`). */
     private operandOf(expression: IrExpression, spelled: Spelled): Operand {
         const assigns = new Set<IrLocal>();
+        let readsCheckedGlobal = false;
         walker((value) => {
             if (
                 (value.kind === "assign" || value.kind === "update") &&
                 value.target.kind === "local"
             )
                 assigns.add(value.target.local);
+            if (
+                value.kind === "local" &&
+                this.globals.has(value.local) &&
+                !this.statics.has(value.local) &&
+                !this.settled.has(value.local) &&
+                !this.constants.has(value.local) &&
+                !this.isEngineLocal(value.local)
+            )
+                readsCheckedGlobal = true;
         }).expression(expression);
+        const effects =
+            readsCheckedGlobal || this.expressionHasEffects(expression);
         return {
             ...spelled,
             node: expression.node,
-            effects: this.expressionHasEffects(expression),
-            constant: isConstant(expression) || readsNoState(expression),
+            effects,
+            constant:
+                !effects &&
+                (isConstant(expression) || readsNoState(expression)),
             ...(expression.kind === "local" ? { local: expression.local } : {}),
             assigns,
         };
@@ -10277,7 +10294,7 @@ class ProgramEmitter {
         // that no later operand assigns keeps its value: it needs no copy (a
         // long string's would cost its length).
         const stable = (operand: Operand, index: number): boolean => {
-            if (bindOnce?.has(index)) return false;
+            if (bindOnce?.has(index) || operand.effects) return false;
             const local = operand.local;
             return (
                 operand.constant ||

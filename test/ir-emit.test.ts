@@ -433,24 +433,32 @@ console.log(add(store, "v"), seen.join());
 });
 
 test("a method call reads its receiver before the checked constant its argument reads", (t) => {
-    // The call on `null` fails before the read of `late` does.
+    // The call on `null` fails before the read of `late` or `lateScalar` does.
     const source = `
 function append(arr: number[] | null): number {
     (arr as number[]).push(late[0]!);
     return late[1]!;
 }
+function appendScalar(arr: number[] | null): number {
+    (arr as number[]).push(lateScalar);
+    return lateScalar;
+}
 let order = "";
 try { append(null); } catch (error) { order += (error as Error).name; }
+try { appendScalar(null); } catch (error) { order += "," + (error as Error).name; }
 const late = new Float64Array(2);
 late[1] = 3;
+const lateScalar = Math.floor(4.9);
 const list: number[] = [];
-console.log(order, append(list), list.join());
+console.log(order, append(list), appendScalar(list), list.join());
 `;
     const { cpp } = compileIrSource(source, {
         fileName: "settled-receiver.ts",
     });
     assert.match(cpp, /g\d+_late\.ref\("late"\)/);
+    assert.match(cpp, /g\d+_lateScalar\.ref\("lateScalar"\)/);
     assert.doesNotMatch(cpp, /auto& t\d+ = g\d+_late\.ref\("late"\)/);
+    assert.doesNotMatch(cpp, /auto& t\d+ = g\d+_lateScalar\.ref\("lateScalar"\)/);
     return expectNodeOutput(t, "settled-receiver", cpp, source);
 });
 
