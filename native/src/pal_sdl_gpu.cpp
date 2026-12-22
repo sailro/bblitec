@@ -1091,6 +1091,7 @@ SdlThinCullStageProgram* ensure_thin_cull_stage_program(GpuState& state, std::ui
             state, info, std::move(vertex), std::move(fragment), std::move(fragment_no_discard),
             &stage);
         slot->program = std::move(program);
+        slot->ready.store(true, std::memory_order_release);
     });
     return slot->program.get();
 }
@@ -1107,6 +1108,27 @@ SDL_GPUGraphicsPipeline* thin_cull_stage_pipeline(GpuState& state,
                             state.pipeline_cache_mutex.get(), no_discard,
                             track_lazy ? &state.frame0_lazy_pso_count : nullptr,
                             track_lazy ? &state.frame0_lazy_pso_ms : nullptr);
+}
+
+/** True when a staged shader draw's pipeline on a task target is already built. */
+[[nodiscard]] bool thin_cull_stage_pipeline_is_cached(const GpuState& state, std::uint32_t variant,
+                                                      upstream::RenderPipelineKind kind,
+                                                      const ShaderTaskTarget& target,
+                                                      bool no_discard) {
+    if (!state.thin_cull)
+        return false;
+    const SdlThinCullStageSlot* slot = nullptr;
+    {
+        std::lock_guard lock(*state.shader_variant_mutex);
+        const auto found = state.thin_cull->stage_programs.find(variant);
+        if (found != state.thin_cull->stage_programs.end())
+            slot = found->second.get();
+    }
+    if (!slot || !slot->ready.load(std::memory_order_acquire))
+        return false;
+    return slot->program->task.find_cached(target, pipeline_kind_wants_a2c(kind),
+                                           kind.clockwise_front_face, nullptr, nullptr, no_discard,
+                                           state.pipeline_cache_mutex.get()) != nullptr;
 }
 
 /**
@@ -2913,6 +2935,9 @@ class SdlSceneRun {
                                                       shader_info.has_no_discard_variant &&
                                                       uses_custom_fragment;
                             if (!claim_key(4, variant, wants_a2c, effective_nd ? 1u : 0u, 0))
+                                return;
+                            if (thin_cull_stage_pipeline_is_cached(state, v, ctx.kind, *target,
+                                                                   effective_nd))
                                 return;
                             prepare([&state, v, kind = ctx.kind, target, effective_nd] {
                                 if (SdlThinCullStageProgram* const program =

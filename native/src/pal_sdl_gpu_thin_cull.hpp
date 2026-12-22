@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -160,6 +161,8 @@ struct SdlThinCullStageProgram {
 struct SdlThinCullStageSlot {
     std::once_flag loaded;
     std::unique_ptr<SdlThinCullStageProgram> program{};
+    /** Set once `program` is written: another thread may read it from then on. */
+    std::atomic<bool> ready{false};
 };
 
 /** What one draw's instance stage reads beside the pin's own bindings. */
@@ -425,6 +428,12 @@ resolve_thin_cull_stage_layout(const SdlComputePipeline& pipeline,
         } else if (slot.kind == 't' && slot.binding >= stage.first_sampler_binding &&
                    slot.binding < stage.first_storage_binding &&
                    (slot.binding - stage.first_sampler_binding) % 2u == 0u) {
+            // A sampled texture's sampler is the binding after it, in the stage's group.
+            if (slot.sampler_binding >= 0 &&
+                (slot.sampler_group != static_cast<int>(stage.resource_group) ||
+                 slot.sampler_binding != static_cast<int>(slot.binding + 1u))) {
+                throw std::runtime_error("Unexpected sampler pairing in an instance-stage cull.");
+            }
             layout.textures[slot.index] = {(slot.binding - stage.first_sampler_binding) / 2u,
                                            slot.sampler_binding >= 0};
         } else if (slot.kind == 'r' && slot.binding >= stage.first_storage_binding) {
@@ -705,7 +714,7 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         params.count = instance_count;
         params.bounds_pad = static_cast<float>(mesh.thin_pool->cull_bounds_pad);
         const double pool_version = mesh.thin_pool->version;
-        const double color_version = has_color ? mesh.thin_pool->color_version : 0.0;
+        double color_version = has_color ? mesh.thin_pool->color_version : 0.0;
 
         // Cross-pass reuse within the same encode frame: if an earlier pass already ran
         // bit-identical frustum culling for this mesh/frustum/transform/bounds, bind its
@@ -763,15 +772,25 @@ run_sdl_thin_instance_cull(GpuState& state, SDL_GPUCommandBuffer* command,
         // This job rewrites the mesh's outputs, so the items of this pass that took an earlier
         // pass's cull of them join it, and it then culls for every vertex stage.
         const SDL_GPUBuffer* const shared_matrices = entry.visible_matrices.get();
+        const GpuMesh* rejoined_colors = nullptr;
         const std::size_t rejoined =
             std::erase_if(result.items, [&](const SdlThinCullOverride& item) {
                 if (!shared_matrices || item.visible_matrices != shared_matrices)
                     return false;
                 add_job_item(job, item.item_index);
+                if (item.has_color && !rejoined_colors)
+                    rejoined_colors = &draw_meshes[item.item_index];
                 return true;
             });
         if (rejoined != 0u)
             stage = thin_cull_unstaged;
+        // A rejoined item that draws the instances' colours reads them in the order of the
+        // matrices this job compacts, so the job culls the colours it validated with them.
+        if (!has_color && rejoined_colors) {
+            src_colors = rejoined_colors->instance_colors;
+            color_version = rejoined_colors->thin_pool->color_version;
+            has_color = true;
+        }
         ensure_entry(entry, target_capacity, has_color,
                      stage != thin_cull_unstaged ? stage_inputs[stage].program->payload_count
                                                  : std::uint8_t{0});

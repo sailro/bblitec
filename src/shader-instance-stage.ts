@@ -691,6 +691,11 @@ class InstanceStagePlanner {
     private readonly memberReads = new Set<string>();
     private root: StageNode[] = [];
     private culledReturns = 0;
+    /**
+     * The parameters and locals of the helper whose body is being typed, by
+     * their types; they hide the entry's own names. Unset in the entry.
+     */
+    private helperTypes: Map<string, string | undefined> | undefined;
 
     constructor(private readonly source: InstanceStageSource) {
         const { module } = source;
@@ -993,7 +998,11 @@ class InstanceStagePlanner {
                             taint(rootName(statement.target));
                         break;
                     case "increment":
-                        if (control) taint(rootName(statement.target));
+                        if (
+                            control ||
+                            this.targetIndexIsTainted(statement.target)
+                        )
+                            taint(rootName(statement.target));
                         break;
                     case "if": {
                         const guarded =
@@ -1281,11 +1290,34 @@ class InstanceStagePlanner {
     }
 
     /** Whether an arm's last statement, through the scopes that end it, drops the instance. */
-    private endsInCull(arm: StageNode[] | undefined): boolean {
-        const last = arm?.at(-1);
+    private endsInCull(arm: StageNode[]): boolean {
+        const last = arm.at(-1);
         return (
             last?.exit === "cull" ||
             (last?.kind === "scope" && this.endsInCull(last.then))
+        );
+    }
+
+    /** Whether an exit among `nodes`, nested arms included, leaves the instance drawn. */
+    private exitsDrawn(nodes: StageNode[]): boolean {
+        return nodes.some(
+            (node) =>
+                node.exit === "keep" ||
+                (node.kind === "vertex" &&
+                    statementsContain([node.statement], ["return"])) ||
+                this.exitsDrawn(node.then) ||
+                (node.otherwise !== undefined &&
+                    this.exitsDrawn(node.otherwise)),
+        );
+    }
+
+    /**
+     * Whether every instance that enters an arm is dropped: the arm ends by
+     * dropping the instance, and no exit before that leaves it drawn.
+     */
+    private alwaysCulls(arm: StageNode[] | undefined): boolean {
+        return (
+            arm !== undefined && this.endsInCull(arm) && !this.exitsDrawn(arm)
         );
     }
 
@@ -1354,10 +1386,14 @@ class InstanceStagePlanner {
             case "path": {
                 const [root, ...members] = expression.parts;
                 if (root === undefined) return undefined;
+                const helper = this.helperTypes;
                 let type: string | undefined;
                 if (root === "true" || root === "false") type = "bool";
-                else if (root === this.inputName) type = this.inputStruct.name;
-                else if (this.locals.has(root)) type = this.localType(root);
+                else if (helper?.has(root)) type = helper.get(root);
+                else if (!helper && root === this.inputName)
+                    type = this.inputStruct.name;
+                else if (!helper && this.locals.has(root))
+                    type = this.localType(root);
                 else if (this.constants.has(root)) {
                     const declared = this.constants.get(root);
                     type = declared ? normalizeType(declared) : undefined;
@@ -1411,7 +1447,7 @@ class InstanceStagePlanner {
             case "binary":
                 return this.binaryType(expression);
             case "construct":
-                return expression.type;
+                return normalizeType(expression.type);
             case "call":
                 return this.callType(expression);
         }
@@ -1475,9 +1511,14 @@ class InstanceStagePlanner {
         switch (name) {
             case "length":
             case "distance":
-            case "dot":
             case "determinant":
                 return "f32";
+            case "dot": {
+                const [vector] = expression.arguments;
+                return vector
+                    ? vectorType(this.typeOf(vector))?.element
+                    : undefined;
+            }
             case "all":
             case "any":
                 return "bool";
@@ -1557,6 +1598,8 @@ class InstanceStagePlanner {
     private statementsCost(statements: Statements): InstanceStageCost {
         const cost = zeroCost();
         for (const statement of statements) {
+            // A `const` is evaluated when the shader is compiled.
+            if (statement.kind === "const") continue;
             const own = zeroCost();
             for (const expression of statementExpressions(statement))
                 addCost(own, this.expressionCost(expression));
@@ -1642,11 +1685,12 @@ class InstanceStagePlanner {
             for (const local of this.localsRead(expressions)) reads.add(local);
         };
         for (const { node, value } of this.definitions.get(name) ?? []) {
+            // A `const` costs neither stage anything: see `statementsCost`.
+            if (node.statement.kind === "const") continue;
             if (value) read([value]);
             else if (
                 node.statement.kind !== "var" &&
-                node.statement.kind !== "let" &&
-                node.statement.kind !== "const"
+                node.statement.kind !== "let"
             ) {
                 addCost(cost, this.statementsCost([node.statement]));
                 for (const local of this.localsRead(
@@ -1815,14 +1859,15 @@ class InstanceStagePlanner {
             if (
                 branch.keptCondition ||
                 branch.statement.kind !== "if" ||
-                this.endsInCull(branch.then) ||
-                this.endsInCull(branch.otherwise)
+                this.alwaysCulls(branch.then) ||
+                this.alwaysCulls(branch.otherwise)
             )
                 continue;
             branch.keptCondition = this.cut(
                 branch.statement.condition,
                 "value",
                 branch,
+                false,
             );
         }
     }
@@ -1841,16 +1886,16 @@ class InstanceStagePlanner {
             if (
                 value &&
                 (statement.kind === "let" ||
-                    statement.kind === "const" ||
                     statement.kind === "var" ||
                     statement.kind === "assign")
             ) {
                 node.kept = {
                     ...statement,
-                    value: this.cut(value, "additive", node),
+                    value: this.cut(value, "additive", node, false),
                 };
             } else {
-                // A declaration without a value, a partial write or a loop:
+                // A `const`, whose value no payload record can state, a
+                // declaration without a value, a partial write or a loop:
                 // kept as written, with every local it reads kept beside it.
                 node.kept = statement;
                 for (const local of this.localsRead(
@@ -1866,13 +1911,16 @@ class InstanceStagePlanner {
      * An untainted operand of work the staged vertex stage keeps, as that
      * stage reads it: repeated when it costs next to nothing, otherwise
      * captured from the instance stage -- at the operand itself, or at its
-     * own operands where its type cannot ride the payload or its product
-     * would lose the addition that may fuse with it.
+     * own operands where its type cannot ride the payload, its product
+     * would lose the addition that may fuse with it, or it may fault ahead
+     * of the per-vertex control flow that guards it.
      */
     private cut(
         expression: ShaderExpression,
         use: Use,
         at: StageNode,
+        /** Per-vertex control flow decides whether the operand is evaluated. */
+        guarded: boolean,
     ): ShaderExpression {
         if (this.isFree(expression)) {
             for (const name of this.localsRead([expression]))
@@ -1887,7 +1935,7 @@ class InstanceStagePlanner {
             return {
                 ...expression,
                 arguments: expression.arguments.map((argument) =>
-                    this.cut(argument, use, at),
+                    this.cut(argument, use, at, guarded),
                 ),
             };
         const type = this.typeOf(expression);
@@ -1895,8 +1943,12 @@ class InstanceStagePlanner {
         const fuses =
             use === "additive" &&
             this.endsInProduct(expression, this.localEndsInProduct);
-        if (width > 0 && !fuses) return this.capture(expression, type!, at);
-        return this.descend(expression, use, at);
+        // The instance stage evaluates a capture for every instance that
+        // reaches `at`, whatever a vertex of it would have decided.
+        const speculative = guarded && this.mayFault(expression);
+        if (width > 0 && !fuses && !speculative)
+            return this.capture(expression, type!, at);
+        return this.descend(expression, use, at, guarded);
     }
 
     /** Keeps an operation in the vertex stage and cuts at its operands. */
@@ -1904,6 +1956,7 @@ class InstanceStagePlanner {
         expression: ShaderExpression,
         use: Use,
         at: StageNode,
+        guarded: boolean,
     ): ShaderExpression {
         switch (expression.kind) {
             case "number":
@@ -1916,13 +1969,23 @@ class InstanceStagePlanner {
             case "member":
                 return {
                     ...expression,
-                    expression: this.cut(expression.expression, use, at),
+                    expression: this.cut(
+                        expression.expression,
+                        use,
+                        at,
+                        guarded,
+                    ),
                 };
             case "index":
                 return {
                     ...expression,
-                    expression: this.cut(expression.expression, use, at),
-                    index: this.cut(expression.index, "value", at),
+                    expression: this.cut(
+                        expression.expression,
+                        use,
+                        at,
+                        guarded,
+                    ),
+                    index: this.cut(expression.index, "value", at, guarded),
                 };
             case "unary":
                 return {
@@ -1931,14 +1994,15 @@ class InstanceStagePlanner {
                         expression.operand,
                         expression.operator === "-" ? use : "value",
                         at,
+                        guarded,
                     ),
                 };
             case "binary": {
                 const operand = this.operandUse(expression.operator);
                 return {
                     ...expression,
-                    left: this.cut(expression.left, operand, at),
-                    right: this.cut(expression.right, operand, at),
+                    left: this.cut(expression.left, operand, at, guarded),
+                    right: this.cut(expression.right, operand, at, guarded),
                 };
             }
             case "construct":
@@ -1947,11 +2011,96 @@ class InstanceStagePlanner {
                 return {
                     ...expression,
                     arguments: expression.arguments.map((argument) =>
-                        this.cut(argument, operand, at),
+                        this.cut(argument, operand, at, guarded),
                     ),
                 };
             }
         }
+    }
+
+    /**
+     * Whether evaluating an expression can fault where the source did not
+     * reach it: an index the source may have bounded -- any into a storage
+     * buffer, any other that is not a literal -- or an integer division
+     * whose divisor it may have tested. Native stages run without the
+     * bounds checks WGSL otherwise implies.
+     */
+    private mayFault(expression: ShaderExpression): boolean {
+        return expressionSome(expression, (node) => {
+            switch (node.kind) {
+                case "index":
+                    return (
+                        integerValue(node.index) === undefined ||
+                        this.source.globals.get(rootName(node.expression) ?? "")
+                            ?.kind === "storage"
+                    );
+                case "binary":
+                    // Either operand being a float makes the division one.
+                    return (
+                        (node.operator === "/" || node.operator === "%") &&
+                        !this.isFloat(node.left) &&
+                        !this.isFloat(node.right) &&
+                        !((integerValue(node.right) ?? 0) > 0)
+                    );
+                case "call":
+                    return (
+                        this.functions.has(node.name) &&
+                        this.functionMayFault(node.name)
+                    );
+                default:
+                    return false;
+            }
+        });
+    }
+
+    private readonly faultingFunctions = new Map<string, boolean>();
+
+    private functionMayFault(name: string): boolean {
+        const known = this.faultingFunctions.get(name);
+        if (known !== undefined) return known;
+        // A recursive reach cannot be WGSL; read it as faulting rather than loop.
+        this.faultingFunctions.set(name, true);
+        const fn = this.functions.get(name)!;
+        const outer = this.helperTypes;
+        const types = new Map<string, string | undefined>(
+            fn.parameters.map((parameter) => [
+                parameter.name,
+                normalizeType(parameter.type),
+            ]),
+        );
+        this.helperTypes = types;
+        let faults = false;
+        forEachShaderStatement(fn.statements, (statement) => {
+            faults ||= statementExpressions(statement).some((expression) =>
+                this.mayFault(expression),
+            );
+            if (
+                statement.kind !== "let" &&
+                statement.kind !== "const" &&
+                statement.kind !== "var"
+            )
+                return;
+            const type = statement.type
+                ? normalizeType(statement.type)
+                : statement.value
+                  ? this.concrete(this.typeOf(statement.value))
+                  : undefined;
+            // A name the helper declares twice has no one type here.
+            types.set(
+                statement.name,
+                types.has(statement.name) ? undefined : type,
+            );
+        });
+        this.helperTypes = outer;
+        this.faultingFunctions.set(name, faults);
+        return faults;
+    }
+
+    private isFloat(expression: ShaderExpression): boolean {
+        const type = this.typeOf(expression);
+        const element =
+            vectorType(type)?.element ?? (matrixType(type) ? "f32" : type);
+        return element === "f32" || element === "abstract-float";
     }
 
     private operandUse(operator: string): Use {
@@ -2034,8 +2183,11 @@ class InstanceStagePlanner {
         expression: ShaderExpression,
         use: Use,
         at: StageNode,
+        /** Per-vertex control flow decides whether the expression is evaluated. */
+        guarded: boolean,
     ): ShaderExpression {
-        if (!this.isTainted(expression)) return this.cut(expression, use, at);
+        if (!this.isTainted(expression))
+            return this.cut(expression, use, at, guarded);
         switch (expression.kind) {
             case "number":
             case "path":
@@ -2047,6 +2199,7 @@ class InstanceStagePlanner {
                         expression.expression,
                         use,
                         at,
+                        guarded,
                     ),
                 };
             case "index":
@@ -2056,8 +2209,14 @@ class InstanceStagePlanner {
                         expression.expression,
                         use,
                         at,
+                        guarded,
                     ),
-                    index: this.keepExpression(expression.index, "value", at),
+                    index: this.keepExpression(
+                        expression.index,
+                        "value",
+                        at,
+                        guarded,
+                    ),
                 };
             case "unary":
                 return {
@@ -2066,14 +2225,30 @@ class InstanceStagePlanner {
                         expression.operand,
                         expression.operator === "-" ? use : "value",
                         at,
+                        guarded,
                     ),
                 };
             case "binary": {
                 const operand = this.operandUse(expression.operator);
+                // A short circuit evaluates its right operand only where its
+                // left one, read per vertex here, lets it.
+                const shortCircuit =
+                    expression.operator === "&&" ||
+                    expression.operator === "||";
                 return {
                     ...expression,
-                    left: this.keepExpression(expression.left, operand, at),
-                    right: this.keepExpression(expression.right, operand, at),
+                    left: this.keepExpression(
+                        expression.left,
+                        operand,
+                        at,
+                        guarded,
+                    ),
+                    right: this.keepExpression(
+                        expression.right,
+                        operand,
+                        at,
+                        guarded || shortCircuit,
+                    ),
                 };
             }
             case "construct":
@@ -2087,7 +2262,7 @@ class InstanceStagePlanner {
                 return {
                     ...expression,
                     arguments: expression.arguments.map((argument) =>
-                        this.keepExpression(argument, operand, at),
+                        this.keepExpression(argument, operand, at, guarded),
                     ),
                 };
             }
@@ -2118,19 +2293,32 @@ class InstanceStagePlanner {
     private keepStatements(
         statements: Statements,
         at: StageNode,
+        guarded: boolean,
     ): ShaderStatement[] {
-        return statements.map((statement) => this.keepStatement(statement, at));
+        return statements.map((statement) =>
+            this.keepStatement(statement, at, guarded),
+        );
     }
 
     private keepStatement(
         statement: ShaderStatement,
         at: StageNode,
+        /** Per-vertex control flow decides whether the statement runs. */
+        guarded: boolean,
     ): ShaderStatement {
         const value = (expression: ShaderExpression, use: Use = "value") =>
-            this.keepExpression(expression, use, at);
+            this.keepExpression(expression, use, at, guarded);
+        // The body of per-vertex control flow runs only where a vertex lets it.
+        const body = (statements: Statements) =>
+            this.keepStatements(statements, at, true);
         switch (statement.kind) {
-            case "let":
             case "const":
+                // A const-expression cannot read a payload record: it stays
+                // as written, beside the `const` locals it reads.
+                for (const name of this.localsRead([statement.value]))
+                    this.replicate(name);
+                return statement;
+            case "let":
                 return { ...statement, value: value(statement.value, "additive") };
             case "var":
                 return statement.value
@@ -2139,7 +2327,7 @@ class InstanceStagePlanner {
             case "assign":
                 return {
                     ...statement,
-                    target: this.keepTarget(statement.target, at),
+                    target: this.keepTarget(statement.target, at, guarded),
                     value: value(
                         statement.value,
                         this.targetUse(statement.target, statement.operator),
@@ -2148,7 +2336,7 @@ class InstanceStagePlanner {
             case "increment":
                 return {
                     ...statement,
-                    target: this.keepTarget(statement.target, at),
+                    target: this.keepTarget(statement.target, at, guarded),
                 };
             case "expression":
                 // A call statement stays a call: only its operands are values.
@@ -2177,23 +2365,23 @@ class InstanceStagePlanner {
             case "block":
                 return {
                     ...statement,
-                    statements: this.keepStatements(statement.statements, at),
+                    statements: this.keepStatements(
+                        statement.statements,
+                        at,
+                        guarded,
+                    ),
                 };
             case "if":
                 return {
                     ...statement,
                     condition: value(statement.condition),
-                    statements: this.keepStatements(statement.statements, at),
+                    statements: body(statement.statements),
                     ...(statement.alternative
-                        ? {
-                              alternative: this.keepStatements(
-                                  statement.alternative,
-                                  at,
-                              ),
-                          }
+                        ? { alternative: body(statement.alternative) }
                         : {}),
                 };
             case "for":
+                // The header's condition is evaluated once whatever it yields.
                 return {
                     ...statement,
                     ...(statement.initializer
@@ -2201,6 +2389,7 @@ class InstanceStagePlanner {
                               initializer: this.keepStatement(
                                   statement.initializer,
                                   at,
+                                  guarded,
                               ),
                           }
                         : {}),
@@ -2208,30 +2397,38 @@ class InstanceStagePlanner {
                         ? { condition: value(statement.condition) }
                         : {}),
                     ...(statement.update
-                        ? { update: this.keepStatement(statement.update, at) }
+                        ? {
+                              update: this.keepStatement(
+                                  statement.update,
+                                  at,
+                                  true,
+                              ),
+                          }
                         : {}),
-                    statements: this.keepStatements(statement.statements, at),
+                    statements: body(statement.statements),
                 };
             case "while":
                 return {
                     ...statement,
                     condition: value(statement.condition),
-                    statements: this.keepStatements(statement.statements, at),
+                    statements: body(statement.statements),
                 };
             case "loop":
                 return {
                     ...statement,
-                    statements: this.keepStatements(statement.statements, at),
+                    statements: body(statement.statements),
                     ...(statement.continuing
-                        ? {
-                              continuing: this.keepStatements(
-                                  statement.continuing,
-                                  at,
-                              ),
-                          }
+                        ? { continuing: body(statement.continuing) }
                         : {}),
                     ...(statement.breakIf
-                        ? { breakIf: value(statement.breakIf) }
+                        ? {
+                              breakIf: this.keepExpression(
+                                  statement.breakIf,
+                                  "value",
+                                  at,
+                                  true,
+                              ),
+                          }
                         : {}),
                 };
             case "switch":
@@ -2240,7 +2437,7 @@ class InstanceStagePlanner {
                     selector: value(statement.selector),
                     clauses: statement.clauses.map((clause) => ({
                         ...clause,
-                        statements: this.keepStatements(clause.statements, at),
+                        statements: body(clause.statements),
                     })),
                 };
         }
@@ -2250,18 +2447,24 @@ class InstanceStagePlanner {
     private keepTarget(
         target: ShaderExpression,
         at: StageNode,
+        guarded: boolean,
     ): ShaderExpression {
         switch (target.kind) {
             case "index":
                 return {
                     ...target,
-                    expression: this.keepTarget(target.expression, at),
-                    index: this.keepExpression(target.index, "value", at),
+                    expression: this.keepTarget(target.expression, at, guarded),
+                    index: this.keepExpression(
+                        target.index,
+                        "value",
+                        at,
+                        guarded,
+                    ),
                 };
             case "member":
                 return {
                     ...target,
-                    expression: this.keepTarget(target.expression, at),
+                    expression: this.keepTarget(target.expression, at, guarded),
                 };
             default:
                 return target;
@@ -2273,24 +2476,35 @@ class InstanceStagePlanner {
         for (const node of nodes) {
             switch (node.kind) {
                 case "vertex":
-                    node.kept = this.keepStatement(node.statement, node);
+                    node.kept = this.keepStatement(node.statement, node, false);
                     this.keepBranches(node);
                     break;
                 case "return":
                     if (node.exit !== "cull") {
-                        node.kept = this.keepStatement(node.statement, node);
+                        node.kept = this.keepStatement(
+                            node.statement,
+                            node,
+                            false,
+                        );
                         this.keepBranches(node);
-                    }
+                    } else if (this.root.at(-1)?.exit !== "final")
+                        // The drop shares its arm with an exit that draws the
+                        // instance. The arm is kept without the drop, which no
+                        // drawn instance reaches, so the staged vertex stage
+                        // falls through there to the entry's last return.
+                        refuse(
+                            "an arm both drops and draws the instance, and the entry does not end in a return",
+                        );
                     break;
                 case "scope":
                     this.keepVertexWork(node.then);
                     break;
                 case "branch":
-                    // An arm that ends by dropping the instance never runs
-                    // for one the staged vertex stage draws.
-                    if (!this.endsInCull(node.then))
+                    // An arm that drops every instance never runs for one
+                    // the staged vertex stage draws.
+                    if (!this.alwaysCulls(node.then))
                         this.keepVertexWork(node.then);
-                    if (node.otherwise && !this.endsInCull(node.otherwise))
+                    if (node.otherwise && !this.alwaysCulls(node.otherwise))
                         this.keepVertexWork(node.otherwise);
                     break;
                 case "pure":
@@ -2312,8 +2526,8 @@ class InstanceStagePlanner {
                 if (node.kept) statements.push(node.kept);
                 continue;
             }
-            const thenCulls = this.endsInCull(node.then);
-            const otherwiseCulls = this.endsInCull(node.otherwise);
+            const thenCulls = this.alwaysCulls(node.then);
+            const otherwiseCulls = this.alwaysCulls(node.otherwise);
             const then = thenCulls ? [] : this.vertexStatements(node.then);
             const otherwise =
                 node.otherwise && !otherwiseCulls

@@ -8241,6 +8241,8 @@ export function emitNativeInstanceStage(
     );
     const stageNames = new Set([
         ...globals.keys(),
+        // The cull entry declares every buffer, the fragment stage's included.
+        ...program.reflection.storageBuffers.map(({ name }) => name),
         ...prelude.uniformBlocks.map(({ structName }) => structName),
         ...stageStructs.map(({ name }) => name),
         ...(module.constants ?? []).map(({ name }) => name),

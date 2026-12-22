@@ -264,6 +264,174 @@ ${vertexWork}`,
     assert.equal(perVertexPosition.plan.culledReturns, 0);
 });
 
+test("an arm that draws the instance before it drops it stays in the vertex stage", () => {
+    const stage = staged({
+        body: `${instanceWork}
+    if (height < shaderUniforms.uCut) {
+        if (sway > 0.0) {
+            out.position = vec4<f32>(input.position, 1.0);
+            out.uv = input.uv;
+            return out;
+        }
+        out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.uv = vec2<f32>(0.0);
+        return out;
+    }
+${vertexWork}`,
+    });
+    const vertex = entryPoint(stage.vertex);
+
+    // The trailing return still drops the instance in the cull entry.
+    assert.equal(stage.plan.culledReturns, 1);
+    // An instance the inner return draws takes the arm's own position, not
+    // the work after the branch: both conditions and the return are kept.
+    assert.match(
+        vertex,
+        /if \(\(input\.\w+\.\w > 0\.5\)\) \{\s+if \(\(input\.\w+\.\w > 0\.5\)\) \{\s+out\.position = vec4<f32>\(input\.position, 1\.0\);/,
+    );
+    // The inner return and the entry's last one; the drop is not repeated.
+    assert.equal(vertex.match(/return out;/g)?.length, 2);
+    // The instance stage decides both exits, the drawn one first.
+    const evaluate = stage.compute.slice(
+        stage.compute.indexOf(`fn ${stage.plan.stageFunction.name}(`),
+    );
+    const drawn = evaluate.indexOf(`${stage.plan.stageResult.name}(true`);
+    const dropped = evaluate.indexOf(`${stage.plan.stageResult.name}(false`);
+    assert.ok(
+        drawn >= 0 && drawn < dropped,
+        "the drawn exit precedes the drop",
+    );
+
+    // Without a last return to fall through to, the stage is not split.
+    assert.match(
+        refusal({
+            body: "",
+            vertexSource: `${output}
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+${instanceWork}
+    if (height < shaderUniforms.uCut) {
+        if (sway > 0.0) {
+            out.position = vec4<f32>(input.position, 1.0);
+            return out;
+        }
+        out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return out;
+    } else {
+${vertexWork}
+        return out;
+    }
+}
+`,
+        }),
+        /both drops and draws the instance/,
+    );
+});
+
+test("a local const stays a const-expression in both stages", () => {
+    const stage = staged({
+        body: `${instanceWork}
+    const lean = sin(0.5) * 0.25;
+    out.position = shaderSystem.viewProjection * vec4<f32>(input.position.x + lean, height, input.position.z, 1.0);
+    out.uv = input.uv;`,
+    });
+
+    // The additive consumer reads the const as written: no payload record
+    // can stand in a const-expression.
+    assert.match(
+        entryPoint(stage.vertex),
+        /const lean = \(sin\(0\.5\) \* 0\.25\);/,
+    );
+    assert.ok(
+        cutSources(stage.plan).every((text) => !/lean|sin\(0\.5\)/.test(text)),
+        `the const is carried: ${cutSources(stage.plan)}`,
+    );
+    // The shader compiler evaluates it: neither stage is charged for it.
+    assert.equal(stage.plan.hoisted.transcendentals, 0);
+    assert.equal(stage.plan.residual.transcendentals, 0);
+});
+
+test("an increment addressed per vertex stays in the vertex stage", () => {
+    const stage = staged({
+        body: `${instanceWork}
+    var arr = array<i32, 2>(i32(height * 8.0), 0);
+    arr[i32(input.position.x)]++;
+    let bump = f32(arr[0]);
+    out.position = shaderSystem.viewProjection * vec4<f32>(origin + input.position * vec3<f32>(1.0, height, 1.0), 1.0);
+    out.uv = input.uv * bump;`,
+    });
+
+    assert.match(
+        entryPoint(stage.vertex),
+        /arr\[i32\(input\.position\.x\)\]\+\+;/,
+    );
+    // The instance stage has no vertex to address the array by.
+    assert.doesNotMatch(stage.compute, /\barr\b|input\.position/);
+});
+
+test("a read that may fault is not hoisted out of per-vertex control flow", () => {
+    const body = (lift: string): string => `${instanceWork}
+    let slot = u32(origin.y);
+${lift}
+    out.position = shaderSystem.viewProjection * vec4<f32>(origin + input.position * vec3<f32>(1.0, height + lift, 1.0), 1.0);
+    out.uv = input.uv;`;
+    const storageBuffers = [{ name: "sceneData", type: "array<vec4<f32>>" }];
+
+    // The source reads the buffer only where the per-vertex guard holds.
+    const guarded = staged({
+        body: body(`    var lift = 0.0;
+    if (input.uv.y > 0.5 && slot < 4u) {
+        lift = sin(sceneData[slot].x + shaderUniforms.uTime);
+    }`),
+        storageBuffers,
+    });
+    assert.ok(!guarded.plan.stageGlobals.includes("sceneData"));
+    assert.match(
+        entryPoint(guarded.vertex),
+        /lift = sin\(\(\(sceneData\[slot\]\)\.x \+ shaderUniforms\.uTime\)\);/,
+    );
+
+    // So does a short circuit whose left operand is read per vertex.
+    const shortCircuit = staged({
+        body: body(
+            "    let lift = select(0.0, 1.0, input.uv.y > 0.5 && sin(sceneData[slot].x + shaderUniforms.uTime) > 0.0);",
+        ),
+        storageBuffers,
+    });
+    assert.ok(!shortCircuit.plan.stageGlobals.includes("sceneData"));
+
+    // Read for every vertex, the same value is carried from the instance stage.
+    const unguarded = staged({
+        body: body(
+            "    let lift = sin(sceneData[slot].x + shaderUniforms.uTime);",
+        ),
+        storageBuffers,
+    });
+    assert.ok(unguarded.plan.stageGlobals.includes("sceneData"));
+    assert.doesNotMatch(entryPoint(unguarded.vertex), /sceneData/);
+});
+
+test("an integer dot product is not carried as a float", () => {
+    const stage = staged({
+        body: `${instanceWork}
+    let cell = dot(vec2<i32>(i32(height * 8.0), 2), vec2<i32>(3, 1));
+    out.position = shaderSystem.viewProjection * vec4<f32>(origin + input.position * vec3<f32>(1.0, height, 1.0), 1.0);
+    out.uv = input.uv * f32(cell + i32(input.position.x));`,
+    });
+    const cuts = cutSources(stage.plan);
+
+    // The payload carries floats: the product stays where its sum reads it,
+    // over the float it is built from.
+    assert.ok(
+        cuts.every((text) => text !== "cell" && !text.startsWith("dot(")),
+        `the product is carried: ${cuts}`,
+    );
+    assert.match(
+        entryPoint(stage.vertex),
+        /let cell = dot\(vec2<i32>\(i32\(input\.\w+\.\w\), 2\), vec2<i32>\(3, 1\)\);/,
+    );
+});
+
 test("a stage that draws lines keeps its one vertex stage", () => {
     // A collapsed instance rasterizes nothing only as triangles.
     assert.match(
@@ -438,6 +606,18 @@ test("the cull entry binds what the instance stage reads in the free group", () 
     // Instances with colours go through the pin's colour entry.
     assert.equal(stage.colors, true);
     assert.match(stage.compute, /dstColors\[outIndex\] = srcColors\[i\];/);
+});
+
+test("a buffer the vertex stage does not read cannot take a cull module name", () => {
+    // The cull entry declares every buffer of the program beside the cull
+    // module's own `params`.
+    assert.match(
+        refusal({
+            body: instanceWork + vertexWork,
+            storageBuffers: [{ name: "params", type: "array<vec4<f32>>" }],
+        }),
+        /both declare 'params'/,
+    );
 });
 
 test("a uniform the instance stage reads reaches the cull entry", () => {

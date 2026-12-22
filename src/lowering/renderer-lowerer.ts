@@ -821,6 +821,8 @@ export class RendererLowerer {
             shaderPrograms?: CompiledShaderProgram[];
             /** The scene reads a ShaderMaterial's declaration lists. */
             shaderDeclarationLists?: boolean;
+            /** The scene reaches `mesh:thin-instance-gpu-culling`: its cull runs the instance stages. */
+            thinInstanceGpuCulling?: boolean;
             /**
              * The engine's floating-origin mode.
              *
@@ -838,6 +840,7 @@ export class RendererLowerer {
             reachedShaderPrograms,
             options.shaderDeclarationLists === true,
             shaderDefaults,
+            options.thinInstanceGpuCulling === true,
         );
         // The camera matrix chain the source below emits comes from the
         // pinned writers themselves: the multiply and both projection
@@ -1194,6 +1197,8 @@ export class RendererLowerer {
         /** The table carries what a declaration-list read needs. */
         shaderDeclarationLists: boolean,
         shaderDefaults: PinnedShaderMaterialDefaults,
+        /** The scene's cull runs the instance stages. */
+        thinInstanceGpuCulling: boolean,
     ) {
         const systemLayout = shaderSystemLayouts(this.context);
         const shaderVariantTable = reachedShaderPrograms.map((program) => {
@@ -1302,9 +1307,10 @@ export class RendererLowerer {
                 depthBiasSlopeScale: program.depthBiasSlopeScale,
                 depthOnlyFragment: program.depthOnlyFragment,
                 noDiscard,
-                instanceStage: lowered
-                    ? this.instanceStage(program, lowered)
-                    : undefined,
+                instanceStage:
+                    lowered && thinInstanceGpuCulling
+                        ? this.instanceStage(program, lowered)
+                        : undefined,
                 valueCount,
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
@@ -3268,6 +3274,8 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
             gpuDeformation?: boolean;
             morphStorage?: boolean;
             gpuInstancing?: boolean;
+            /** The scene reaches `mesh:thin-instance-gpu-culling`: its cull runs the instance stages. */
+            thinInstanceGpuCulling?: boolean;
         } = {
             transmission: true,
             shaderPrograms: [],
@@ -3379,7 +3387,9 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 this.context,
                 source.defines ?? [],
             );
-            const instanceStage = this.instanceStage(source, program);
+            const instanceStage = options.thinInstanceGpuCulling
+                ? this.instanceStage(source, program)
+                : undefined;
             result.push(
                 {
                     output: `upstream/shaders/${name}.vert.wgsl`,
