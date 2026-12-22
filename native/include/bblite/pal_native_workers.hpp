@@ -199,8 +199,7 @@ public:
     void reserve_physics_threads(unsigned count) noexcept {
         const unsigned hardware = std::thread::hardware_concurrency();
         const unsigned reserved = std::min(count, hardware / 2);
-        const std::size_t updated =
-            std::max(2u, hardware > reserved ? hardware - reserved : 2u);
+        const std::size_t updated = std::max(2u, hardware > reserved ? hardware - reserved : 2u);
         std::lock_guard lock(mutex_);
         limit_.store(updated, std::memory_order_relaxed);
     }
@@ -213,7 +212,8 @@ public:
                 throw std::logic_error("Native workers are shutting down.");
             exited = take_exited();
             // Every idle thread already has queued work waiting for it.
-            if (queue_.size() >= idle_ && threads_.size() < limit_.load(std::memory_order_relaxed)) {
+            if (queue_.size() >= idle_ &&
+                threads_.size() < limit_.load(std::memory_order_relaxed)) {
                 threads_.emplace_back([this] { serve(); });
                 ++live_threads_;
                 live_threads_atomic_.store(live_threads_, std::memory_order_relaxed);

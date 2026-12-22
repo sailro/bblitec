@@ -112,8 +112,7 @@ void write_float_texture(WGPUQueue queue, WGPUTexture texture, const float* data
 WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipGenerator& mips,
                                     const TextureData& texture_data, bool srgb,
                                     const std::array<std::uint8_t, 4>& fallback,
-                                    std::uint32_t& out_mip_count,
-                                    const DecodedImage* predecoded) {
+                                    std::uint32_t& out_mip_count, const DecodedImage* predecoded) {
     if (const auto& texels = texture_data.float_texels) {
         out_mip_count = 1;
         WGPUTexture texture = create_float_texture(device, texels->width, texels->height,
@@ -175,8 +174,7 @@ WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipG
 
 WGPUTexture upload_material_texture(DawnState& state, const TextureData& texture_data, bool srgb,
                                     const std::array<std::uint8_t, 4>& fallback,
-                                    std::uint32_t& out_mip_count,
-                                    const DecodedImage* predecoded) {
+                                    std::uint32_t& out_mip_count, const DecodedImage* predecoded) {
     return upload_material_texture(state.device, state.queue, state.mips, texture_data, srgb,
                                    fallback, out_mip_count, predecoded);
 }

@@ -1048,11 +1048,10 @@ struct SdlWebGpuRenderPass final : WebGpuLentPass<SDL_GPURenderPass*> {
                                     sdl_webgpu_uniform(resolve(stage.uniform_points[slot]));
                                 return PinnedStageBlock{bytes.data(), bytes.size()};
                             });
-        bind_stage_storage(
-            pass, stage.slots, fragment, "WebGPU subset stage", storage_scratch,
-            [&](const std::string&, std::size_t slot) {
-                return sdl_webgpu_storage(resolve(stage.storage_points[slot]));
-            });
+        bind_stage_storage(pass, stage.slots, fragment, "WebGPU subset stage", storage_scratch,
+                           [&](const std::string&, std::size_t slot) {
+                               return sdl_webgpu_storage(resolve(stage.storage_points[slot]));
+                           });
     }
     void bind() {
         if (!pipeline)

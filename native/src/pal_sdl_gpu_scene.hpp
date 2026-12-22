@@ -176,11 +176,11 @@ inline void set_pass_camera_viewport(SDL_GPURenderPass* pass, const Scene& scene
 void set_task_camera_viewport(SDL_GPURenderPass* pass, const CameraRecord* camera,
                               std::uint32_t target_width, std::uint32_t target_height);
 
-[[nodiscard]] inline SDL_FColor
-resolved_render_task_clear_color(const FrameTaskRecord& task, const SceneState* source_scene) {
+[[nodiscard]] inline SDL_FColor resolved_render_task_clear_color(const FrameTaskRecord& task,
+                                                                 const SceneState* source_scene) {
     const Color4 c = task_pass_clear_color(task);
-    const bool linear_scene_color =
-        source_scene && (source_scene->transmission_enabled || source_scene->volumetric_fog.has_value());
+    const bool linear_scene_color = source_scene && (source_scene->transmission_enabled ||
+                                                     source_scene->volumetric_fog.has_value());
     if ((task.render.scene_stages || task.render.volumetric_fog_after_opaque) &&
         linear_scene_color) {
         return SDL_FColor{
@@ -729,38 +729,36 @@ struct ShaderStorageGuardView {
 
 [[nodiscard]] inline ShaderStorageGuardView
 resolve_shader_guard_storage(const Engine& engine, const MaterialRecord& material,
-                             const upstream::ShaderVariantInfo& info,
-                             std::uint32_t declared_slot) {
+                             const upstream::ShaderVariantInfo& info, std::uint32_t declared_slot) {
     if (declared_slot >= info.storage_buffers.size())
         return {};
     if (material.shader_view_slots &&
         declared_slot >= material.shader_view_slots->storage_buffers.size())
         return {};
-    const auto owner = shader_slot_owner(engine, material, ShaderDeclarationList::storage_buffers,
-                                         declared_slot);
+    const auto owner =
+        shader_slot_owner(engine, material, ShaderDeclarationList::storage_buffers, declared_slot);
     if (owner.slot >= owner.material.shader_storage_buffers.size())
         return {};
     const StorageBufferHandle handle = owner.material.shader_storage_buffers[owner.slot];
     const Engine::StorageBufferRecord* record = handle_find(engine.storage_buffers, handle);
-    if (!record || record->disposed || record->writable ||
-        (record->gpu && !record->has_shadow) || record->bytes.empty()) {
+    if (!record || record->disposed || record->writable || (record->gpu && !record->has_shadow) ||
+        record->bytes.empty()) {
         return {};
     }
     return {record, handle};
 }
 
-[[nodiscard]] inline bool
-read_storage_float_range(std::vector<StorageFloatRangeCache>& cache_vec,
-                         StorageBufferHandle handle, const Engine::StorageBufferRecord& record,
-                         float& min_out, float& max_out) {
+[[nodiscard]] inline bool read_storage_float_range(std::vector<StorageFloatRangeCache>& cache_vec,
+                                                   StorageBufferHandle handle,
+                                                   const Engine::StorageBufferRecord& record,
+                                                   float& min_out, float& max_out) {
     if (record.bytes.size() < sizeof(float) || (record.bytes.size() % sizeof(float)) != 0u)
         return false;
     if (handle.value >= cache_vec.size()) {
         cache_vec.resize(static_cast<std::size_t>(handle.value) + 1u);
     }
     StorageFloatRangeCache& cache = cache_vec[handle.value];
-    if (!cache.valid || cache.version != record.version ||
-        cache.generation != record.generation) {
+    if (!cache.valid || cache.version != record.version || cache.generation != record.generation) {
         const std::size_t count = record.bytes.size() / sizeof(float);
         const std::uint8_t* ptr = record.bytes.data();
         float first = 0.0f;
@@ -796,9 +794,8 @@ read_storage_float_range(std::vector<StorageFloatRangeCache>& cache_vec,
     return true;
 }
 
-[[nodiscard]] inline bool
-evaluate_scalar_guard_may_discard(upstream::NoDiscardGuardOp op, float v, float target,
-                                  bool& valid_op) noexcept {
+[[nodiscard]] inline bool evaluate_scalar_guard_may_discard(upstream::NoDiscardGuardOp op, float v,
+                                                            float target, bool& valid_op) noexcept {
     valid_op = true;
     switch (op) {
     case upstream::NoDiscardGuardOp::gt:
@@ -819,9 +816,9 @@ evaluate_scalar_guard_may_discard(upstream::NoDiscardGuardOp op, float v, float 
     }
 }
 
-[[nodiscard]] inline bool
-evaluate_range_guard_may_discard(upstream::NoDiscardGuardOp op, float min_v, float max_v,
-                                 float target, bool& valid_op) noexcept {
+[[nodiscard]] inline bool evaluate_range_guard_may_discard(upstream::NoDiscardGuardOp op,
+                                                           float min_v, float max_v, float target,
+                                                           bool& valid_op) noexcept {
     valid_op = true;
     switch (op) {
     case upstream::NoDiscardGuardOp::gt:
@@ -858,8 +855,8 @@ can_use_no_discard_variant(std::vector<StorageFloatRangeCache>& storage_range_ca
                            std::uint32_t& unreadable_guards) {
     if (!info.has_no_discard_variant)
         return false;
-    const std::size_t count = (std::min)(
-        static_cast<std::size_t>(info.no_discard_guard_count), info.no_discard_guards.size());
+    const std::size_t count = (std::min)(static_cast<std::size_t>(info.no_discard_guard_count),
+                                         info.no_discard_guards.size());
     if (count == 0u)
         return true;
     std::uint8_t clause_mask = 0u;
@@ -886,9 +883,8 @@ can_use_no_discard_variant(std::vector<StorageFloatRangeCache>& storage_range_ca
         } else if (source == upstream::NoDiscardGuardSource::storage_scalar) {
             const ShaderStorageGuardView view =
                 resolve_shader_guard_storage(engine, material, info, g.storage_slot);
-            if (!view.record ||
-                static_cast<std::size_t>(g.byte_offset) + sizeof(float) >
-                    view.record->bytes.size()) {
+            if (!view.record || static_cast<std::size_t>(g.byte_offset) + sizeof(float) >
+                                    view.record->bytes.size()) {
                 ++unreadable_guards;
                 continue;
             }
@@ -974,9 +970,8 @@ struct ShaderTaskPipeline {
                                 SDL_GPUGraphicsPipeline* alpha_to_coverage, std::mutex* cache_mutex,
                                 bool no_discard) const {
         const bool has_color = target.color != SDL_GPU_TEXTUREFORMAT_INVALID;
-        const bool effective_no_discard =
-            no_discard && static_cast<bool>(fragment_no_discard) &&
-            (has_color || depth_only_fragment);
+        const bool effective_no_discard = no_discard && static_cast<bool>(fragment_no_discard) &&
+                                          (has_color || depth_only_fragment);
         const bool coverage =
             alpha_to_coverage_enabled(cutout, gpu_sample_count_value(target.samples));
         const auto base_depth = base.target_info.has_depth_stencil_target
@@ -1640,8 +1635,7 @@ struct GpuState : SdlGpuDevice {
         std::array<Entry, Ways> entries{};
         std::uint8_t next_victim = 0;
 
-        template <typename Pred>
-        std::pair<Entry*, bool> find_or_victim(Pred&& pred) noexcept {
+        template <typename Pred> std::pair<Entry*, bool> find_or_victim(Pred&& pred) noexcept {
             for (Entry& candidate : entries) {
                 if (pred(candidate))
                     return {&candidate, true};
@@ -2064,13 +2058,11 @@ SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
  * A declared sampler's live binding: a CSM receiver, a render or transmission target, or the
  * material's upload. `target_out` is set when a pass of the frame renders the texture.
  */
-SDL_GPUTextureSamplerBinding
-shader_material_texture_binding(GpuState& state, const Engine& engine,
-                                const MaterialRecord& material,
-                                const upstream::ShaderVariantInfo& info,
-                                const std::vector<SDL_GPUTextureSamplerBinding>& uploaded,
-                                std::string_view name, std::size_t slot,
-                                bool* target_out = nullptr);
+SDL_GPUTextureSamplerBinding shader_material_texture_binding(
+    GpuState& state, const Engine& engine, const MaterialRecord& material,
+    const upstream::ShaderVariantInfo& info,
+    const std::vector<SDL_GPUTextureSamplerBinding>& uploaded, std::string_view name,
+    std::size_t slot, bool* target_out = nullptr);
 
 /** Bind ordinary shader textures and resolve CSM pseudo-textures live. */
 void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,

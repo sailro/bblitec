@@ -463,9 +463,8 @@ public:
             if (!root || ancestor_display_none(root->GetParentNode()))
                 continue;
             const bool parent_hidden =
-                root->GetParentNode() &&
-                root->GetParentNode()->GetComputedValues().visibility() ==
-                    Rml::Style::Visibility::Hidden;
+                root->GetParentNode() && root->GetParentNode()->GetComputedValues().visibility() ==
+                                             Rml::Style::Visibility::Hidden;
             visit_subtree(*root, ancestor_clipped(root->GetParentNode()), parent_hidden, changed,
                           defer_decorators);
         }
@@ -491,8 +490,7 @@ public:
     // Layout-only pass for targeted metric flushes: only `--bbl-absolute-inline`
     // (`display: inline-block` shrink-to-fit) affects element geometry; paint-only
     // decorators, masks, opacity, and transform tracking wait for the next paint pass.
-    bool sync_layout_only(Rml::Element& document,
-                          const std::vector<Rml::Element*>* roots = nullptr,
+    bool sync_layout_only(Rml::Element& document, const std::vector<Rml::Element*>* roots = nullptr,
                           const std::vector<Rml::Element*>* self_elements = nullptr) {
         changed_transforms.clear();
         last_layout_changed = false;
@@ -631,8 +629,8 @@ private:
             const auto it = states.find(element);
             if (it == states.end())
                 continue;
-            changed = it->second.image.set_string(*element, "decorator", entry.decorator) ||
-                      changed;
+            changed =
+                it->second.image.set_string(*element, "decorator", entry.decorator) || changed;
         }
     }
 
@@ -674,8 +672,8 @@ private:
         if (own_clipped)
             clipped = true;
         const bool own_vis_hidden = computed.visibility() == Rml::Style::Visibility::Hidden;
-        const bool dynamic = sync_one(element, clipped, changed, defer_decorators, own_clipped,
-                                      parent_vis_hidden);
+        const bool dynamic =
+            sync_one(element, clipped, changed, defer_decorators, own_clipped, parent_vis_hidden);
         // A delayed keyframe can introduce a transform without a base declaration.
         if (dynamic || element.HasActiveAnimations())
             track_dynamic_element(element);
@@ -692,8 +690,7 @@ private:
             return;
         const bool parent_clipped = ancestor_clipped(parent);
         const bool parent_vis_hidden =
-            parent &&
-            parent->GetComputedValues().visibility() == Rml::Style::Visibility::Hidden;
+            parent && parent->GetComputedValues().visibility() == Rml::Style::Visibility::Hidden;
         bool own_clipped = false;
         if (id_zero_clip != Rml::PropertyId::Invalid) {
             if (const Rml::Property* zc = element.GetLocalProperty(id_zero_clip);
@@ -704,8 +701,7 @@ private:
         const bool own_display_none = computed.display() == Rml::Style::Display::None;
         const bool own_vis_hidden = computed.visibility() == Rml::Style::Visibility::Hidden;
         const auto existing = states.find(&element);
-        const bool prev_own_clipped =
-            existing != states.end() && existing->second.was_zero_clipped;
+        const bool prev_own_clipped = existing != states.end() && existing->second.was_zero_clipped;
         const bool prev_display_none =
             existing != states.end() && existing->second.was_display_none;
         const bool prev_vis_hidden =
@@ -795,8 +791,8 @@ private:
         const bool vis_boundary = own_vis_hidden != parent_vis_hidden;
         const bool transformed = computed.has_local_transform();
         const bool shrink_to_fit = is_shrink_to_fit(element);
-        if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit ||
-              vis_boundary || states.contains(&element)))
+        if (!(clipped || has_bg_image || has_mask || transformed || shrink_to_fit || vis_boundary ||
+              states.contains(&element)))
             return false;
         auto& state = states[&element];
         if (state.element != &element) {
@@ -906,9 +902,8 @@ private:
                 if (!skip_decorator_update) {
                     if (pending_image_source && decorator &&
                         (!state.image.applied || state.image.spelling != *decorator)) {
-                        pending_image_decorators.push_back(
-                            {state.element, std::move(*decorator),
-                             std::move(*pending_image_source)});
+                        pending_image_decorators.push_back({state.element, std::move(*decorator),
+                                                            std::move(*pending_image_source)});
                     } else {
                         changed =
                             state.image.set_string(element, "decorator", decorator) || changed;

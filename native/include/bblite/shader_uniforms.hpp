@@ -136,9 +136,9 @@ struct ShaderUniformInput {
     static constexpr ShaderUniformInput from_f64(const double* values, std::size_t count) noexcept {
         return {Kind::f64, count, 0.0, values, nullptr};
     }
-    static constexpr ShaderUniformInput
-    from_callback(const void* context, std::size_t count,
-                  double (*read)(const void*, std::size_t)) noexcept {
+    static constexpr ShaderUniformInput from_callback(const void* context, std::size_t count,
+                                                      double (*read)(const void*,
+                                                                     std::size_t)) noexcept {
         return {Kind::callback, count, 0.0, context, read};
     }
 
@@ -265,7 +265,8 @@ void register_shader_slot_read(Engine& engine, MaterialHandle material, ShaderDe
 void install_shader_view_slots(Engine& engine, MaterialHandle view, ShaderDeclarationList list,
                                const std::vector<ShaderViewSlotEntry>& entries);
 
-ShaderUniformRead get_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name);
+ShaderUniformRead get_shader_uniform(Engine& engine, MaterialHandle material,
+                                     std::string_view name);
 void set_shader_uniform_input(Engine& engine, MaterialHandle material, std::string_view name,
                               const ShaderUniformInput& input);
 const std::vector<float>& shader_uniform_render_values(const MaterialRecord& material);
@@ -285,7 +286,10 @@ template <class Value>
     } else if constexpr (std::is_arithmetic_v<Value>) {
         return ShaderUniformInput::from_scalar(static_cast<double>(value));
     } else {
-        if constexpr (requires { value.data(); value.size(); }) {
+        if constexpr (requires {
+                          value.data();
+                          value.size();
+                      }) {
             using Elem = std::remove_cv_t<std::remove_pointer_t<decltype(value.data())>>;
             if constexpr (std::is_same_v<Elem, float> || std::is_same_v<Elem, double>) {
                 bool contiguous = true;

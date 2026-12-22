@@ -417,7 +417,7 @@ template <class T>
 #else
     const T& value
 #endif
-) noexcept {
+    ) noexcept {
     return value;
 }
 
@@ -658,32 +658,33 @@ template <auto Read, auto Write>
     const WeakEngine weak_engine{engine};
     Value lane = make_literal();
     for (std::size_t axis = 0; axis < count; ++axis)
-        define_accessor(lane, axes[axis],
-                        Value(Function(js::make_closure(
-                            Environment{weak_engine, node, axis},
-                            [](auto& environment, Value, Args) -> Value {
-                                const auto& [owner, at, index] = environment;
-                                return Value(lane_component(Read(*owner, at), index));
-                            }))),
-                        Value(Function(js::make_closure(
-                            Environment{weak_engine, node, axis},
-                            [](auto& environment, Value, Args arguments) -> Value {
-                                const auto& [owner, at, index] = environment;
-                                Write(*owner, at, index,
-                                      static_cast<Component>(to_number(argument(arguments, 0))));
-                                return Value();
-                            }))));
+        define_accessor(
+            lane, axes[axis],
+            Value(Function(js::make_closure(Environment{weak_engine, node, axis},
+                                            [](auto& environment, Value, Args) -> Value {
+                                                const auto& [owner, at, index] = environment;
+                                                return Value(
+                                                    lane_component(Read(*owner, at), index));
+                                            }))),
+            Value(Function(js::make_closure(Environment{weak_engine, node, axis},
+                                            [](auto& environment, Value, Args arguments) -> Value {
+                                                const auto& [owner, at, index] = environment;
+                                                Write(*owner, at, index,
+                                                      static_cast<Component>(
+                                                          to_number(argument(arguments, 0))));
+                                                return Value();
+                                            }))));
     detail::add_property(
         **lane.get_if<ObjectRef>(), "set",
-        Value(Function(js::make_closure(
-            std::tuple<WeakEngine, SceneNodeHandle>{weak_engine, node},
-            [](auto& environment, Value self, Args arguments) -> Value {
-                const auto& [owner, at] = environment;
-                for (std::size_t axis = 0; axis < count; ++axis)
-                    Write(*owner, at, axis,
-                          static_cast<Component>(to_number(argument(arguments, axis))));
-                return self;
-            }))),
+        Value(Function(js::make_closure(std::tuple<WeakEngine, SceneNodeHandle>{weak_engine, node},
+                                        [](auto& environment, Value self, Args arguments) -> Value {
+                                            const auto& [owner, at] = environment;
+                                            for (std::size_t axis = 0; axis < count; ++axis)
+                                                Write(*owner, at, axis,
+                                                      static_cast<Component>(
+                                                          to_number(argument(arguments, axis))));
+                                            return self;
+                                        }))),
         false, nullptr);
     return lane;
 }
@@ -1410,20 +1411,20 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
 #if BBLITE_HAS_AUDIO
     static const Shape& shape = Shape::literal({"setSinkId"});
     return make_object(
-        shape, {Value(Function(js::make_closure(
-                   std::tuple<>{}, [](auto&, Value self, Args args) -> Value {
-                       if (const auto* obj = self.get_if<EngineObject>()) {
-                           if (const auto* ctx = obj->get_if<pal::AudioContextHandle>()) {
-                               try {
-                                   pal::audio_set_sink_id(*ctx, to_string(argument(args, 0)));
-                                   return promise_resolve(Value());
-                               } catch (...) {
-                                   return promise_reject(caught(std::current_exception()));
-                               }
-                           }
-                       }
-                       return promise_resolve(Value());
-                   })))});
+        shape,
+        {Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value self, Args args) -> Value {
+            if (const auto* obj = self.get_if<EngineObject>()) {
+                if (const auto* ctx = obj->get_if<pal::AudioContextHandle>()) {
+                    try {
+                        pal::audio_set_sink_id(*ctx, to_string(argument(args, 0)));
+                        return promise_resolve(Value());
+                    } catch (...) {
+                        return promise_reject(caught(std::current_exception()));
+                    }
+                }
+            }
+            return promise_resolve(Value());
+        })))});
 #else
     return make_literal();
 #endif
@@ -1435,8 +1436,8 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
     static const Shape& device_shape = Shape::literal({"deviceId", "kind", "label", "groupId"});
     static const Shape& md_shape =
         Shape::literal({"enumerateDevices", "addEventListener", "removeEventListener"});
-    const auto noop = Value(Function(js::make_closure(
-        std::tuple<>{}, [](auto&, Value, Args) -> Value { return Value(); })));
+    const auto noop = Value(Function(
+        js::make_closure(std::tuple<>{}, [](auto&, Value, Args) -> Value { return Value(); })));
     const auto enumerate =
         Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Args) -> Value {
             Array<Value> list;

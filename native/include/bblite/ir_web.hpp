@@ -97,8 +97,7 @@ template <void (js::Url::*Member)(std::string_view) const>
 [[nodiscard]] inline Value abort_controller_abort_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value abort_signal_aborted(const Value& self, Args arguments);
 [[nodiscard]] inline Value abort_signal_reason(const Value& self, Args arguments);
-[[nodiscard]] inline Value abort_signal_throw_if_aborted_method(const Value& self,
-                                                                Args arguments);
+[[nodiscard]] inline Value abort_signal_throw_if_aborted_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value construct_abort_controller(Args arguments);
 } // namespace detail
 
@@ -507,8 +506,7 @@ inline Value text_encoder_encode_method(const Value& self, Args arguments) {
 template <double DomRectState::* Member> Value dom_rect_get(const Value& self, Args) {
     return Value(host_of<DomRectState>(self, "DOMRectReadOnly.prototype").*Member);
 }
-template <double DomRectState::* Member>
-Value dom_rect_set(const Value& self, Args arguments) {
+template <double DomRectState::* Member> Value dom_rect_set(const Value& self, Args arguments) {
     host_of<DomRectState>(self, "DOMRect.prototype").*Member = to_number(argument(arguments, 0));
     return Value();
 }

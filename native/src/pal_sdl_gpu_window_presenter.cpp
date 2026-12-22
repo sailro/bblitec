@@ -37,8 +37,7 @@ public:
                (std::strcmp(driver, "direct3d12") == 0 || std::strcmp(driver, "vulkan") == 0);
     }
 
-    explicit SdlFenceWaiter(SDL_GPUDevice* device)
-        : device_(device), thread_([this] { run(); }) {}
+    explicit SdlFenceWaiter(SDL_GPUDevice* device) : device_(device), thread_([this] { run(); }) {}
     SdlFenceWaiter(const SdlFenceWaiter&) = delete;
     SdlFenceWaiter& operator=(const SdlFenceWaiter&) = delete;
     /** Joins after the wait in progress, which ends when its submission completes. */
@@ -124,10 +123,9 @@ public:
     using Device = std::unique_ptr<SDL_GPUDevice, decltype(&SDL_DestroyGPUDevice)>;
 
     explicit SdlWindowPresenter(SDL_Window* window)
-        : SdlWindowPresenter(
-              window,
-              Device(create_compiled_shader_device(environment_variable("BBLITE_GPU_DEBUG") == "1"),
-                     &SDL_DestroyGPUDevice)) {}
+        : SdlWindowPresenter(window, Device(create_compiled_shader_device(
+                                                environment_variable("BBLITE_GPU_DEBUG") == "1"),
+                                            &SDL_DestroyGPUDevice)) {}
     SdlWindowPresenter(SDL_Window* window, Device device)
         : window_(window), device_(std::move(device)), shared_(device_.get()) {
         if (!device_)
@@ -146,10 +144,9 @@ public:
             if (display_paced || frame_device_options(frame_options).immediate_present) {
                 apply_display_paced(display_paced, false);
             }
-            const auto swapchain_format =
-                SDL_GetGPUSwapchainTextureFormat(device_.get(), window_);
-            ui_samples_ = sprite_ui_sdl_gpu_layer_samples(
-                device_.get(), swapchain_format, frame_options.page_ui_sample_count());
+            const auto swapchain_format = SDL_GetGPUSwapchainTextureFormat(device_.get(), window_);
+            ui_samples_ = sprite_ui_sdl_gpu_layer_samples(device_.get(), swapchain_format,
+                                                          frame_options.page_ui_sample_count());
 #if BBLITE_HAS_UI
             // Pre-warm UI shaders, PSOs, and samplers on the presenter thread while the
             // application realm boots in parallel so present=0 pays zero UI PSO latency.
@@ -266,7 +263,8 @@ public:
             return draw.texture_id &&
                    find_external_texture(draw.texture_id) != external_textures.end();
         };
-        const auto find_external_image = [&](const WindowCanvasFrame* found) -> const SdlOffscreenImage* {
+        const auto find_external_image =
+            [&](const WindowCanvasFrame* found) -> const SdlOffscreenImage* {
             if (!found || !found->frame.image)
                 return nullptr;
             const auto* image = dynamic_cast<const SdlOffscreenImage*>(found->frame.image.get());
@@ -360,8 +358,8 @@ private:
                     SDL_WindowSupportsGPUPresentMode(device_.get(), window_,
                                                      SDL_GPU_PRESENTMODE_IMMEDIATE)
                 ? SDL_GPU_PRESENTMODE_IMMEDIATE
-                : (display_paced && SDL_WindowSupportsGPUPresentMode(
-                                        device_.get(), window_, SDL_GPU_PRESENTMODE_MAILBOX)
+                : (display_paced && SDL_WindowSupportsGPUPresentMode(device_.get(), window_,
+                                                                     SDL_GPU_PRESENTMODE_MAILBOX)
                        ? SDL_GPU_PRESENTMODE_MAILBOX
                        : SDL_GPU_PRESENTMODE_VSYNC);
         if (mode != present_mode_) {
@@ -371,18 +369,18 @@ private:
             present_mode_ = mode;
         }
         if (log_profile) {
-            const char* mode_name = mode == SDL_GPU_PRESENTMODE_IMMEDIATE
-                                        ? "immediate"
-                                        : (mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox"
-                                                                               : "fifo");
+            const char* mode_name =
+                mode == SDL_GPU_PRESENTMODE_IMMEDIATE
+                    ? "immediate"
+                    : (mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "fifo");
             std::fprintf(stderr, "[window-present] backend=sdl_gpu display_paced=%d mode=%s\n",
                          display_paced, mode_name);
         }
     }
 
     std::shared_ptr<OwnedSdlFence> submit(SdlGpuCommand& command, const char* operation) {
-        auto fence = std::make_shared<OwnedSdlFence>(
-            command.submit_with_fence(), OwnedSdlFence::deleter_type{device_.get()});
+        auto fence = std::make_shared<OwnedSdlFence>(command.submit_with_fence(),
+                                                     OwnedSdlFence::deleter_type{device_.get()});
         if (!*fence)
             gpu_error(operation);
         return fence;

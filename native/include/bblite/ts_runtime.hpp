@@ -380,11 +380,10 @@ JsonValue::Object::find(std::string_view key) const noexcept {
         }
         return entries_.end();
     }
-    const auto it = std::lower_bound(
-        entries_.begin(), entries_.end(), key,
-        [](const value_type& entry, std::string_view target) noexcept {
-            return entry.first < target;
-        });
+    const auto it = std::lower_bound(entries_.begin(), entries_.end(), key,
+                                     [](const value_type& entry, std::string_view target) noexcept {
+                                         return entry.first < target;
+                                     });
     if (it != entries_.end() && it->first == key)
         return it;
     return entries_.end();
@@ -405,13 +404,12 @@ inline const JsonValue& JsonValue::Object::at(std::string_view key) const {
     return found->second;
 }
 
-inline std::pair<JsonValue::Object::iterator, bool>
-JsonValue::Object::emplace(std::string key, JsonValue value) {
-    const auto it = std::lower_bound(
-        entries_.begin(), entries_.end(), std::string_view(key),
-        [](const value_type& entry, std::string_view target) noexcept {
-            return entry.first < target;
-        });
+inline std::pair<JsonValue::Object::iterator, bool> JsonValue::Object::emplace(std::string key,
+                                                                               JsonValue value) {
+    const auto it = std::lower_bound(entries_.begin(), entries_.end(), std::string_view(key),
+                                     [](const value_type& entry, std::string_view target) noexcept {
+                                         return entry.first < target;
+                                     });
     if (it != entries_.end() && it->first == key)
         return {it, false};
     return {entries_.emplace(it, std::move(key), std::move(value)), true};
@@ -434,10 +432,9 @@ inline void JsonValue::Object::finalize() {
     }
     if (strictly_sorted)
         return;
-    std::stable_sort(entries_.begin(), entries_.end(),
-                     [](const value_type& a, const value_type& b) noexcept {
-                         return a.first < b.first;
-                     });
+    std::stable_sort(
+        entries_.begin(), entries_.end(),
+        [](const value_type& a, const value_type& b) noexcept { return a.first < b.first; });
     std::size_t write = 0;
     for (std::size_t read = 0; read < entries_.size(); ++read) {
         if (read + 1 < entries_.size() && entries_[read].first == entries_[read + 1].first)
@@ -980,9 +977,8 @@ inline JsonValue json_parse(std::string_view text) {
     if (text.empty())
         throw std::runtime_error("JSON parse error: unexpected end of input at position 0.");
     yyjson_read_err err{};
-    std::unique_ptr<yyjson_doc, js::detail::YyjsonDocDeleter> doc(
-        yyjson_read_opts(const_cast<char*>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr,
-                         &err));
+    std::unique_ptr<yyjson_doc, js::detail::YyjsonDocDeleter> doc(yyjson_read_opts(
+        const_cast<char*>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr, &err));
     if (!doc) {
         throw std::runtime_error(std::string("JSON parse error: ") +
                                  (err.msg ? err.msg : "invalid JSON") + " at position " +
@@ -1043,9 +1039,7 @@ public:
     bool number_float(number_float_t val, const string_t&) {
         return push_value(JsonValue(JsonValue::Storage{static_cast<double>(val)}));
     }
-    bool string(string_t& val) {
-        return push_value(JsonValue(JsonValue::Storage{std::move(val)}));
-    }
+    bool string(string_t& val) { return push_value(JsonValue(JsonValue::Storage{std::move(val)})); }
     bool binary(binary_t&) { throw std::runtime_error("Unsupported JSON value kind."); }
 
     bool start_object(std::size_t elements) {

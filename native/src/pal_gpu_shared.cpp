@@ -1216,12 +1216,11 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
         key.mesh_features |= mesh_feature_extra(draw.item);
         const std::size_t receive_shadows =
             static_cast<std::size_t>(upstream::pinned_msh_receive_shadows);
-        const bool scene_has_shadows =
-            cached_ctx ? cached_ctx->scene_has_shadows
-                       : upstream::pinned_scene_has_shadows(engine, scene);
-        if (upstream::pinned_material_receives_shadows(key.material_view != 0u,
-                                                       record.receives_shadows,
-                                                       scene_has_shadows)) {
+        const bool scene_has_shadows = cached_ctx
+                                           ? cached_ctx->scene_has_shadows
+                                           : upstream::pinned_scene_has_shadows(engine, scene);
+        if (upstream::pinned_material_receives_shadows(
+                key.material_view != 0u, record.receives_shadows, scene_has_shadows)) {
             key.mesh_features |= receive_shadows;
         } else {
             key.mesh_features &= ~receive_shadows;

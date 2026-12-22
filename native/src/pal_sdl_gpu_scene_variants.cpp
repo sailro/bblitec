@@ -572,7 +572,8 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
     const auto& resolved_stage =
         (fragment ? state.pinned_fragment_resolved : state.pinned_vertex_resolved)[variant];
     if (stage_slot >= resolved_stage.textures.size()) {
-        gpu_error(("pinned variant declares an out-of-range resource slot '" + name + "'.").c_str());
+        gpu_error(
+            ("pinned variant declares an out-of-range resource slot '" + name + "'.").c_str());
         return {};
     }
     const GpuState::PinnedResolvedTexture& resolved = resolved_stage.textures[stage_slot];
@@ -1239,8 +1240,8 @@ void draw_pinned_variant(
         mat_entry->variant = npos;
         mat_entry->bytes.assign(variant_entry.material_ubo_bytes, 0);
         if (material) {
-            upstream::write_pbr_variant_material(pinned_variant, *material,
-                                                 mat_entry->bytes.data(), mat_entry->bytes.size());
+            upstream::write_pbr_variant_material(pinned_variant, *material, mat_entry->bytes.data(),
+                                                 mat_entry->bytes.size());
         }
         mat_entry->generation = item.material.generation;
         mat_entry->variant = pinned_variant;
@@ -1304,8 +1305,7 @@ void draw_pinned_variant(
         case K::clustered_light_params:
             if (const ClusteredLightContainer* container =
                     upstream::clustered_container(engine, scene.clustered_lights)) {
-                return {container->params.data(),
-                        container->params.size() * sizeof(std::uint32_t)};
+                return {container->params.data(), container->params.size() * sizeof(std::uint32_t)};
             }
             return {};
 #endif
@@ -1336,12 +1336,14 @@ void draw_pinned_variant(
         state.pinned_vertex_shadow_rows[pinned_variant];
     const PinnedStageShadowRows& fragment_shadow_rows =
         state.pinned_fragment_shadow_rows[pinned_variant];
-    const auto vertex_uniforms = with_shadow_uniform_rows(
-        state, vertex_shadow_rows,
-        [&](std::size_t slot) { return resolve_kind(vertex_resolved.uniforms[slot]); });
-    const auto fragment_uniforms = with_shadow_uniform_rows(
-        state, fragment_shadow_rows,
-        [&](std::size_t slot) { return resolve_kind(fragment_resolved.uniforms[slot]); });
+    const auto vertex_uniforms =
+        with_shadow_uniform_rows(state, vertex_shadow_rows, [&](std::size_t slot) {
+            return resolve_kind(vertex_resolved.uniforms[slot]);
+        });
+    const auto fragment_uniforms =
+        with_shadow_uniform_rows(state, fragment_shadow_rows, [&](std::size_t slot) {
+            return resolve_kind(fragment_resolved.uniforms[slot]);
+        });
 #else
     const auto vertex_uniforms = [&](const std::string&, std::size_t slot) {
         return resolve_kind(vertex_resolved.uniforms[slot]);
@@ -1360,8 +1362,7 @@ void draw_pinned_variant(
             resource.sampler,
         };
     };
-    const auto fragment_storage = [&](const std::string&,
-                                      std::size_t slot) -> SDL_GPUBuffer* {
+    const auto fragment_storage = [&](const std::string&, std::size_t slot) -> SDL_GPUBuffer* {
         using K = GpuState::PinnedStorageKind;
         switch (fragment_resolved.storage[slot]) {
         case K::gp:
@@ -1409,8 +1410,7 @@ void draw_pinned_variant(
             return nullptr;
         }
     };
-    const auto vertex_storage = [&](const std::string& name,
-                                    std::size_t slot) -> SDL_GPUBuffer* {
+    const auto vertex_storage = [&](const std::string& name, std::size_t slot) -> SDL_GPUBuffer* {
         using K = GpuState::PinnedStorageKind;
         switch (vertex_resolved.storage[slot]) {
         case K::morph:
@@ -1664,19 +1664,23 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
             receipt.geometry_variant = geometry_view ? static_cast<int>(geometry_variant) : -1;
             receipt.color_target_count = info.target_info.num_color_targets;
             receipt.samples = 1u << static_cast<unsigned>(info.multisample_state.sample_count);
-            receipt.topology =
-                info.primitive_type == SDL_GPU_PRIMITIVETYPE_TRIANGLELIST ? "triangle-list" : "unknown";
-            receipt.cull_mode = info.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE   ? "none"
-                                : info.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_BACK ? "back"
-                                                                                           : "front";
+            receipt.topology = info.primitive_type == SDL_GPU_PRIMITIVETYPE_TRIANGLELIST
+                                   ? "triangle-list"
+                                   : "unknown";
+            receipt.cull_mode = info.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE ? "none"
+                                : info.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_BACK
+                                    ? "back"
+                                    : "front";
             receipt.front_face =
-                info.rasterizer_state.front_face == SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE ? "ccw" : "cw";
+                info.rasterizer_state.front_face == SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE ? "ccw"
+                                                                                        : "cw";
             for (std::size_t i = 0; i < attributes.size(); ++i) {
                 const auto& attribute = attributes[i];
                 const auto end = vertex_buffers.begin() + vertex_buffer_count;
-                const auto buffer = std::find_if(vertex_buffers.begin(), end, [&](const auto& entry) {
-                    return entry.slot == attribute.buffer_slot;
-                });
+                const auto buffer =
+                    std::find_if(vertex_buffers.begin(), end, [&](const auto& entry) {
+                        return entry.slot == attribute.buffer_slot;
+                    });
                 if (buffer == end)
                     throw std::runtime_error("Node attribute has no vertex-buffer layout.");
                 const char* format =
@@ -1948,18 +1952,20 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
         return nullptr;
 #endif
     };
-    bind_stage_storage(pass, state.node_vertex_slots[slot], false, "node variant vertex",
-                       state.storage_binding_scratch,
-                       [&](const std::string& name, std::size_t storage_slot) {
-                           return resolve_storage(name, false, storage_slot);
-                       },
-                       &state.pass_uniforms);
-    bind_stage_storage(pass, state.node_fragment_slots[slot], true, "node variant fragment",
-                       state.storage_binding_scratch,
-                       [&](const std::string& name, std::size_t storage_slot) {
-                           return resolve_storage(name, true, storage_slot);
-                       },
-                       &state.pass_uniforms);
+    bind_stage_storage(
+        pass, state.node_vertex_slots[slot], false, "node variant vertex",
+        state.storage_binding_scratch,
+        [&](const std::string& name, std::size_t storage_slot) {
+            return resolve_storage(name, false, storage_slot);
+        },
+        &state.pass_uniforms);
+    bind_stage_storage(
+        pass, state.node_fragment_slots[slot], true, "node variant fragment",
+        state.storage_binding_scratch,
+        [&](const std::string& name, std::size_t storage_slot) {
+            return resolve_storage(name, true, storage_slot);
+        },
+        &state.pass_uniforms);
     const bool instanced_draw = node_variant_instanced(view) &&
                                 pinned_record_instanced(handle_at(engine.meshes, draw.item.mesh));
     bind_composed_mesh_vertex_buffers(pass, mesh.vertices,

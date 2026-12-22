@@ -359,9 +359,9 @@ void stage_sdl_fog_demoted_uniforms(GpuVolumetricFogState& vfs, const SdlCompute
             continue;
         SdlFogDemotedBuffer& cached = vfs.demoted_uniform_buffers[{&pipeline, k}];
         if (!cached.buffer || cached.capacity < u.size) {
-            cached.buffer = create_sdl_storage_buffer(
-                vfs.device, u.size, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
-                "SDL_CreateGPUBuffer fog demoted uniform");
+            cached.buffer = create_sdl_storage_buffer(vfs.device, u.size,
+                                                      SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                                                      "SDL_CreateGPUBuffer fog demoted uniform");
             cached.capacity = u.size;
         }
         vfs.uploads.update(cached.buffer.get(), u.data, u.size);
@@ -471,8 +471,8 @@ GpuVolumetricFogState& ensure_volumetric_fog_state(GpuState& state) {
         owned->fallback_control_buffer =
             create_sdl_storage_buffer(state.device, 16, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
                                       "SDL_CreateGPUBuffer fog fallback control");
-        owned->uploads.update(owned->fallback_space_buffer.get(),
-                              owned->fallback_space_data.data(), 64);
+        owned->uploads.update(owned->fallback_space_buffer.get(), owned->fallback_space_data.data(),
+                              64);
         owned->uploads.update(owned->fallback_params_buffer.get(),
                               owned->fallback_params_data.data(), 272);
         owned->uploads.update(owned->fallback_control_buffer.get(),
@@ -652,9 +652,9 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
         if (scene->state->linear_scene_tasks &&
             scene->state->linear_scene_tasks->scene_texture.value < engine.render_targets.size() &&
             !engine.render_targets[scene->state->linear_scene_tasks->scene_texture.value].retired) {
-            const RenderTargetRecord& rt_rec = pal::resolve_render_target(
-                engine, scene->state->linear_scene_tasks->scene_texture,
-                pal::frame_pass_target_user);
+            const RenderTargetRecord& rt_rec =
+                pal::resolve_render_target(engine, scene->state->linear_scene_tasks->scene_texture,
+                                           pal::frame_pass_target_user);
             composite_samples = target_sample_count(state, rt_rec);
         } else {
             for (const TaskHandle pass_handle : scene->frame_passes()) {
@@ -747,8 +747,8 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
                 engine.render_targets[color_handle.value].retired ||
                 depth_handle.value >= state.render_targets.size())
                 continue;
-            const RenderTargetRecord& rt_rec = pal::resolve_render_target(
-                engine, color_handle, pal::frame_pass_target_user);
+            const RenderTargetRecord& rt_rec =
+                pal::resolve_render_target(engine, color_handle, pal::frame_pass_target_user);
             const SDL_GPUSampleCount dust_samples = target_sample_count(state, rt_rec);
             const SDL_GPUTextureFormat dust_depth_format =
                 handle_at(state.render_targets, depth_handle).depth_format;
@@ -772,16 +772,15 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
 
             SDL_GPUDevice* device = state.device;
             SdlFogDustInstance* dinst_ptr = &dinst;
-            const std::string dust_prefix =
-                "volumetric-fog-" + std::to_string(dust_fog.program_id);
+            const std::string dust_prefix = "volumetric-fog-" + std::to_string(dust_fog.program_id);
             jobs.emplace_back([device, dinst_ptr, dust_prefix] {
                 dinst_ptr->cull_pipeline = std::static_pointer_cast<SdlComputePipeline>(
                     load_sdl_gpu_compute_pipeline(device, dust_prefix + "-dust-cull.comp", "cull"));
             });
             jobs.emplace_back([device, dinst_ptr, dust_prefix] {
-                dinst_ptr->clamp_pipeline = std::static_pointer_cast<SdlComputePipeline>(
-                    load_sdl_gpu_compute_pipeline(device, dust_prefix + "-dust-clamp.comp",
-                                                  "clampCount"));
+                dinst_ptr->clamp_pipeline =
+                    std::static_pointer_cast<SdlComputePipeline>(load_sdl_gpu_compute_pipeline(
+                        device, dust_prefix + "-dust-clamp.comp", "clampCount"));
             });
             jobs.emplace_back([device, dinst_ptr, dust_prefix, dust_samples, dust_depth_format] {
                 auto [slots, pipe] =
@@ -834,8 +833,7 @@ void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
                 const FrameTaskRecord& task = handle_at(engine.frame_tasks, pass_handle);
                 if (task.kind == FrameTaskKind::render && task.render.volumetric_fog_after_opaque &&
                     task.render.target.value < state.render_targets.size()) {
-                    const GpuRenderTarget& rt =
-                        handle_at(state.render_targets, task.render.target);
+                    const GpuRenderTarget& rt = handle_at(state.render_targets, task.render.target);
                     if (rt.width > 0u && rt.height > 0u) {
                         target_w = rt.width;
                         target_h = rt.height;
@@ -1467,11 +1465,11 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
         dinst.depth_format = depth_format;
     }
     if (!dinst.draw_args) {
-        dinst.draw_args = create_sdl_storage_buffer(
-            state.device, 16u,
-            SDL_GPU_BUFFERUSAGE_INDIRECT | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE |
-                SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
-            "SDL_CreateGPUBuffer fog-dust-draw");
+        dinst.draw_args = create_sdl_storage_buffer(state.device, 16u,
+                                                    SDL_GPU_BUFFERUSAGE_INDIRECT |
+                                                        SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE |
+                                                        SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                                                    "SDL_CreateGPUBuffer fog-dust-draw");
     }
 
     ensure_sdl_fog_dust_visible(state, dinst, prep.count);

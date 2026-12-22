@@ -98,7 +98,7 @@ png_header_size(std::span<const std::uint8_t> bytes) {
     if (tiff.size() < header_bytes)
         return false;
     const bool little_endian = tiff[0] == 0x49 && tiff[1] == 0x49; // "II"
-    if (!little_endian && !(tiff[0] == 0x4D && tiff[1] == 0x4D)) // "MM"
+    if (!little_endian && !(tiff[0] == 0x4D && tiff[1] == 0x4D))   // "MM"
         return false;
     const auto read = [&](std::size_t at, std::size_t count) {
         return little_endian ? read_little_endian(tiff, at, count)
@@ -162,8 +162,7 @@ jpeg_header_size(std::span<const std::uint8_t> bytes) {
         }
         // Tables (DHT, DAC, DQT), DNL, DRI, EXP, APPn, JPGn and COM precede a
         // frame header; a scan, a restart, a hierarchy or a reserved code does not.
-        const bool segment =
-            marker == 0xC4 || marker == 0xCC || (marker >= 0xDB && marker != 0xDE);
+        const bool segment = marker == 0xC4 || marker == 0xCC || (marker >= 0xDB && marker != 0xDE);
         if (!segment)
             return std::nullopt;
         // An APP1 segment led by "Exif" and two zero bytes, then its TIFF data.

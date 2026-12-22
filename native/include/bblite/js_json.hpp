@@ -2020,16 +2020,14 @@ public:
 [[nodiscard]] inline JsonValue json_parse(const std::string& text) {
 #if BBLITE_HAS_YYJSON
     if (text.empty())
-        throw NamedError("SyntaxError",
-                         "JSON parse error: unexpected end of input at position 0.");
+        throw NamedError("SyntaxError", "JSON parse error: unexpected end of input at position 0.");
     yyjson_read_err err{};
-    std::unique_ptr<yyjson_doc, detail::YyjsonDocDeleter> doc(
-        yyjson_read_opts(const_cast<char*>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr,
-                         &err));
+    std::unique_ptr<yyjson_doc, detail::YyjsonDocDeleter> doc(yyjson_read_opts(
+        const_cast<char*>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr, &err));
     if (!doc) {
         throw NamedError("SyntaxError", std::string("JSON parse error: ") +
-                                            (err.msg ? err.msg : "invalid JSON") +
-                                            " at position " + std::to_string(err.pos) + ".");
+                                            (err.msg ? err.msg : "invalid JSON") + " at position " +
+                                            std::to_string(err.pos) + ".");
     }
     return detail::JsJsonYyjsonConverter::convert(yyjson_doc_get_root(doc.get()), 0);
 #elif BBLITE_HAS_NLOHMANN_JSON

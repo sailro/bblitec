@@ -125,8 +125,7 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
 
     ComPtr<IWICBitmapDecoder> decoder;
     if (FAILED(factory->CreateDecoderFromStream(stream.get(), nullptr,
-                                                WICDecodeMetadataCacheOnDemand,
-                                                decoder.put()))) {
+                                                WICDecodeMetadataCacheOnDemand, decoder.put()))) {
         return std::nullopt;
     }
 
@@ -150,9 +149,8 @@ std::optional<DecodedImage> decode_image_wic(std::span<const std::uint8_t> bytes
     }
 
     WICPixelFormatGUID pixel_format{};
-    const bool already_rgba32 =
-        SUCCEEDED(frame->GetPixelFormat(&pixel_format)) &&
-        IsEqualGUID(pixel_format, GUID_WICPixelFormat32bppRGBA);
+    const bool already_rgba32 = SUCCEEDED(frame->GetPixelFormat(&pixel_format)) &&
+                                IsEqualGUID(pixel_format, GUID_WICPixelFormat32bppRGBA);
 
     ComPtr<IWICFormatConverter> converter;
     IWICBitmapSource* source = frame.get();

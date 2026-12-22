@@ -6,6 +6,7 @@
 #include "pal_win32_text.hpp"
 #include "pal_ui_font_system.hpp"
 #include "pal_ui_font_effect.hpp"
+#include <bblite/byte_hash.hpp>
 #include <RmlUi/Core/CallbackTexture.h>
 #include <RmlUi/Core/FontEngineInterface.h>
 #include <RmlUi/Core/FontFaceCache.h>

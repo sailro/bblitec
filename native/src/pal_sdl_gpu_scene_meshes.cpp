@@ -231,8 +231,8 @@ void sync_shader_storage_buffers(GpuState& state, const Engine& engine,
         [&](const void* bytes, std::size_t size) {
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
             // A variant's instance stage reads the material's buffers in the cull pass too.
-            constexpr SDL_GPUBufferUsageFlags usage =
-                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+            constexpr SDL_GPUBufferUsageFlags usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                                                      SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
 #else
             constexpr SDL_GPUBufferUsageFlags usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
 #endif
@@ -343,9 +343,8 @@ shader_material_texture_binding(GpuState& state, const Engine& engine,
         gpu_error(shader_sampler_shortfall(info, uploaded.size()).c_str());
     const auto binding = uploaded[slot];
     if (!binding.texture || !binding.sampler) {
-        gpu_error(
-            (std::string("Shader material texture '") + std::string(name) + "' is not ready.")
-                .c_str());
+        gpu_error((std::string("Shader material texture '") + std::string(name) + "' is not ready.")
+                      .c_str());
     }
     return binding;
 }
@@ -361,8 +360,7 @@ void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                                .bindings;
     const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
     const auto resolve = [&](const std::string& name, std::size_t slot) {
-        return shader_material_texture_binding(state, engine, material, info, uploaded, name,
-                                               slot);
+        return shader_material_texture_binding(state, engine, material, info, uploaded, name, slot);
     };
     // Active sidecars also handle texture-free shadow casters and textureLoad slots.
     const auto bind = [&](const PinnedStageSlots& stage, const ShaderStageTextureSlots& declared,
@@ -770,9 +768,8 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
                                            {state.device}};
                 });
                 created->append_shared_texture(
-                    std::move(image),
-                    sdl_render_texture_sampler(state,
-                                               data ? data->sampler : TextureSamplerState{}));
+                    std::move(image), sdl_render_texture_sampler(
+                                          state, data ? data->sampler : TextureSamplerState{}));
 #if BBLITE_DEVICE_RECOVERY
                 if (engine.device_recovery && !engine.device_recovery->fallback.object &&
                     (!data || !data->has_image())) {

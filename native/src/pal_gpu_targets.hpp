@@ -126,12 +126,10 @@ inline auto direct_copy_render_target_textures(const Engine& engine, GpuTargets&
  * read it.
  */
 template <class IsMultisampled>
-inline bool msaa_resolve_overwritten_before_read(const Engine& engine,
-                                                 std::span<const TaskHandle> frame_passes,
-                                                 std::size_t pass_index,
-                                                 RenderTargetHandle resolve_target,
-                                                 TargetUser target_user,
-                                                 IsMultisampled is_multisampled) {
+inline bool
+msaa_resolve_overwritten_before_read(const Engine& engine, std::span<const TaskHandle> frame_passes,
+                                     std::size_t pass_index, RenderTargetHandle resolve_target,
+                                     TargetUser target_user, IsMultisampled is_multisampled) {
     if (resolve_target.value == invalid_handle ||
         resolve_render_target(engine, resolve_target, target_user).swapchain)
         return false;
@@ -237,8 +235,7 @@ inline bool msaa_color_needed_after(const Engine& engine, std::span<const TaskHa
                 return true;
             continue;
         }
-        if (next.kind == FrameTaskKind::post_process ||
-            next.kind == FrameTaskKind::screen_space) {
+        if (next.kind == FrameTaskKind::post_process || next.kind == FrameTaskKind::screen_space) {
             for (const auto& pass : next.post_process.passes) {
                 if (pass.output_target == target)
                     return (pass.has_viewport || pass.alpha_mode != 0) && !pass.clear;
@@ -308,8 +305,7 @@ inline bool depth_needed_after(const Engine& engine, std::span<const TaskHandle>
                 return true;
             break;
         case FrameTaskKind::msaa_resolve:
-            if (next.msaa_resolve.resolve_depth &&
-                next.msaa_resolve.source_texture == depth_target)
+            if (next.msaa_resolve.resolve_depth && next.msaa_resolve.source_texture == depth_target)
                 return true;
             break;
         case FrameTaskKind::depth_pyramid:
@@ -375,7 +371,7 @@ inline bool depth_needed_after(const Engine& engine, std::span<const TaskHandle>
             }
         }
 #endif
-            break;
+        break;
         case FrameTaskKind::linear_after_opaque:
         case FrameTaskKind::linear_transparent:
             if (linear_scene_depth_target == depth_target)

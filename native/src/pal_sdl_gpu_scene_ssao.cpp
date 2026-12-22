@@ -204,8 +204,8 @@ SdlSsaoProgram build_ssao_program(SDL_GPUDevice* device, std::uint32_t index) {
     const upstream::SsaoProgramInfo& info = upstream::ssao_program_infos[index];
     SdlSsaoProgram program;
     if (info.compute) {
-        program.compute = load_sdl_gpu_compute_pipeline(device, std::string(info.stem),
-                                                        std::string(info.entry));
+        program.compute =
+            load_sdl_gpu_compute_pipeline(device, std::string(info.stem), std::string(info.entry));
     } else {
         program.vertex_slots = read_pinned_stage_slots(std::string(info.vertex_stem));
         program.fragment_slots = read_pinned_stage_slots(std::string(info.stem));
@@ -361,9 +361,8 @@ private:
         if (!copy)
             copy = create_ssao_texture(ssao_.device, format, ssao_read_usage(format), extent.width,
                                        extent.height, 1u);
-        const bool dirty =
-            view.base_mip >= 64u ||
-            (task_.level_copy_dirty[view.texture] & (std::uint64_t{1} << view.base_mip)) != 0u;
+        const bool dirty = view.base_mip >= 64u || (task_.level_copy_dirty[view.texture] &
+                                                    (std::uint64_t{1} << view.base_mip)) != 0u;
         if (dirty) {
             if (view.base_mip < 64u)
                 task_.level_copy_dirty[view.texture] &= ~(std::uint64_t{1} << view.base_mip);

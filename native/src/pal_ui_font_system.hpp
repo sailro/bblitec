@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bblite/byte_hash.hpp>
 #include <bblite/pal_system_fonts.hpp>
 #include <RmlUi/Core/FontEngineInterface.h>
 #include <RmlUi/Core/Log.h>
@@ -226,8 +227,7 @@ public:
         load_fallbacks_ = std::move(loader);
         deferred_fallback_families_.clear();
         for (const std::string_view family : deferred_families)
-            deferred_fallback_families_.emplace(
-                Rml::StringUtilities::ToLower(Rml::String(family)));
+            deferred_fallback_families_.emplace(Rml::StringUtilities::ToLower(Rml::String(family)));
     }
 
     void ensure_fallbacks() {
@@ -375,9 +375,9 @@ public:
     float GetStringWidth(Rml::FontFaceHandle handle, Rml::StringView text,
                          const Rml::TextShapingContext& context, Rml::Character previous) override {
 #if !defined(_WIN32)
-        if (load_fallbacks_ &&
-            std::any_of(text.begin(), text.end(),
-                        [](char ch) { return (static_cast<unsigned char>(ch) & 0x80u) != 0; }))
+        if (load_fallbacks_ && std::any_of(text.begin(), text.end(), [](char ch) {
+                return (static_cast<unsigned char>(ch) & 0x80u) != 0;
+            }))
             ensure_fallbacks();
 #endif
         return renderer_.GetStringWidth(handle, text, context, previous);
@@ -388,9 +388,9 @@ public:
                          const Rml::TextShapingContext& context,
                          Rml::TexturedMeshList& meshes) override {
 #if !defined(_WIN32)
-        if (load_fallbacks_ &&
-            std::any_of(text.begin(), text.end(),
-                        [](char ch) { return (static_cast<unsigned char>(ch) & 0x80u) != 0; }))
+        if (load_fallbacks_ && std::any_of(text.begin(), text.end(), [](char ch) {
+                return (static_cast<unsigned char>(ch) & 0x80u) != 0;
+            }))
             ensure_fallbacks();
 #endif
         return renderer_.GenerateString(manager, handle, effects, text, position, color, opacity,

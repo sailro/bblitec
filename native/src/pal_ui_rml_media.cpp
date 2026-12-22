@@ -190,7 +190,7 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
                     mark_ui_changed(engine);
                 } else
 #endif
-                if (const auto size = cached_image_dimensions(engine, request->source)) {
+                    if (const auto size = cached_image_dimensions(engine, request->source)) {
                     request->width = size->first;
                     request->height = size->second;
                 } else {
@@ -198,13 +198,11 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
                     // A realm on a native worker decodes itself: native work never waits on
                     // other native work.
                     if (!pal::detail::on_native_worker) {
-                        start_image_decode(engine, element, request, notifies,
-                                           std::move(located));
+                        start_image_decode(engine, element, request, notifies, std::move(located));
                         return;
                     }
                     const auto image = pal::decode_image(located.read());
-                    remember_image_dimensions(engine, request->source, image.width,
-                                              image.height);
+                    remember_image_dimensions(engine, request->source, image.width, image.height);
                     request->width = image.width;
                     request->height = image.height;
                 }
@@ -1195,8 +1193,8 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
         auto& cache = projected->canvas_cache;
         const bool hit = cache.valid && cache.draw_revision == record.canvas->draw_revision &&
                          cache.canvas_width == record.canvas->width &&
-                         cache.canvas_height == record.canvas->height &&
-                         cache.scale_x == scale_x && cache.scale_y == scale_y;
+                         cache.canvas_height == record.canvas->height && cache.scale_x == scale_x &&
+                         cache.scale_y == scale_y;
         if (!hit) {
             release_projected_canvas_cache(*projected);
             cache.draws.reserve(record.canvas->draws.size());

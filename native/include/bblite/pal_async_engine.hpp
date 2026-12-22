@@ -126,8 +126,7 @@ js::Promise<AssetHandle> load_realm_gltf(Engine& engine, std::string path) {
             if (read.file) {
                 struct RetireGltfSource final : detail::NativeWorkItem {
                     std::shared_ptr<GltfSource> file;
-                    explicit RetireGltfSource(std::shared_ptr<GltfSource> f)
-                        : file(std::move(f)) {}
+                    explicit RetireGltfSource(std::shared_ptr<GltfSource> f) : file(std::move(f)) {}
                     void release() noexcept override { file.reset(); }
                     void execute() override { file.reset(); }
                 };

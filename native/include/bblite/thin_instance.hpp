@@ -52,9 +52,8 @@ void thin_instance_array_set(Target& target, const Source& source, double offset
                 return;
             }
         }
-        const auto converted = js::typed_array_from_values<Target>(source, [](double value) {
-            return js::numeric_store_value<Elem>(value);
-        });
+        const auto converted = js::typed_array_from_values<Target>(
+            source, [](double value) { return js::numeric_store_value<Elem>(value); });
         js::typed_array_set(target, converted, offset);
     }
 }

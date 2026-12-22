@@ -232,9 +232,9 @@ int main() try {
         // Axis-aligned linear gradients rasterize as 1D textures (1xH for vertical).
         {
             const auto& frame_1d = pal::record_ui_rml_frame(runtime, 640, 480);
-            const auto tex_1d = std::find_if(
-                frame_1d.textures.begin(), frame_1d.textures.end(),
-                [&](const auto& entry) { return entry.id == pair.front(); });
+            const auto tex_1d =
+                std::find_if(frame_1d.textures.begin(), frame_1d.textures.end(),
+                             [&](const auto& entry) { return entry.id == pair.front(); });
             check(tex_1d != frame_1d.textures.end() && tex_1d->width == 1 && tex_1d->height == 200,
                   "Vertical linear gradient must rasterize as 1xH");
         }

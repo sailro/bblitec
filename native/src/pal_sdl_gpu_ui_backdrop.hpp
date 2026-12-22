@@ -77,34 +77,28 @@ struct UiBackdropSdlResources {
     }
 };
 
-inline SDL_GPUTexture*
-prepare_ui_backdrop_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
-                            SDL_GPUTexture* source_texture, SDL_GPUBuffer* vertices,
-                            SDL_GPUBuffer* indices, SDL_GPUSampler* sampler,
-                            UiBackdropSdlResources& resources, const UiRenderFrame& frame,
-                            std::size_t backdrop_index,
-                            SDL_GPUGraphicsPipeline* filter_pipeline = nullptr) {
+inline SDL_GPUTexture* prepare_ui_backdrop_sdl_gpu(
+    SDL_GPUDevice* device, SDL_GPUCommandBuffer* command, SDL_GPUTexture* source_texture,
+    SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices, SDL_GPUSampler* sampler,
+    UiBackdropSdlResources& resources, const UiRenderFrame& frame, std::size_t backdrop_index,
+    SDL_GPUGraphicsPipeline* filter_pipeline = nullptr) {
     const auto& backdrop = frame.backdrops[backdrop_index];
     if (resources.pairs.size() <= backdrop_index)
         resources.pairs.resize(backdrop_index + 1);
     auto& pair = resources.pairs[backdrop_index];
-    sync_ui_backdrop_blur_targets(pair, backdrop, pair.first != nullptr,
-                                  [&](std::uint32_t width, std::uint32_t height) {
-                                      if (pair.first)
-                                          SDL_ReleaseGPUTexture(device, pair.first);
-                                      if (pair.second)
-                                          SDL_ReleaseGPUTexture(device, pair.second);
-                                      pair.first = create_frame_texture(
-                                          device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-                                          SDL_GPU_SAMPLECOUNT_1, width, height,
-                                          SDL_GPU_TEXTUREUSAGE_SAMPLER |
-                                              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
-                                      pair.second = create_frame_texture(
-                                          device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-                                          SDL_GPU_SAMPLECOUNT_1, width, height,
-                                          SDL_GPU_TEXTUREUSAGE_SAMPLER |
-                                              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
-                                  });
+    sync_ui_backdrop_blur_targets(
+        pair, backdrop, pair.first != nullptr, [&](std::uint32_t width, std::uint32_t height) {
+            if (pair.first)
+                SDL_ReleaseGPUTexture(device, pair.first);
+            if (pair.second)
+                SDL_ReleaseGPUTexture(device, pair.second);
+            pair.first = create_frame_texture(
+                device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, width,
+                height, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+            pair.second = create_frame_texture(
+                device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, width,
+                height, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+        });
 
     const std::array<float, 16> projection{
         2.0f / frame.width, 0, 0, 0, 0, -2.0f / frame.height, 0, 0, 0, 0, 0.0001f, 0, -1, 1, 0, 1};
@@ -116,8 +110,12 @@ prepare_ui_backdrop_sdl_gpu(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command
     const bool use_filter_blur =
         filter_pipeline != nullptr && backdrop.blur_radius > 0 &&
         backdrop.blur_radius < static_cast<std::int32_t>(backdrop.blur_weights.size());
-    const SDL_GPUViewport blur_viewport{0.0f, 0.0f, static_cast<float>(backdrop.blur_width),
-                                        static_cast<float>(backdrop.blur_height), 0.0f, 1.0f};
+    const SDL_GPUViewport blur_viewport{0.0f,
+                                        0.0f,
+                                        static_cast<float>(backdrop.blur_width),
+                                        static_cast<float>(backdrop.blur_height),
+                                        0.0f,
+                                        1.0f};
     for (const auto& step : ui_backdrop_draw_plan(backdrop)) {
         if (step.output == UiBackdropSurface::target || step.count == 0)
             continue;

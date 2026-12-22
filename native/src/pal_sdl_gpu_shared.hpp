@@ -533,9 +533,9 @@ struct SdlPassUniformCache {
             return a.texture == b.texture && a.sampler == b.sampler;
         };
         if (stage.samplers_valid && stage.sampler_count == bindings.size()) {
-            const SDL_GPUTextureSamplerBinding* cached_ptr =
-                bindings.size() <= inline_sampler_cap ? stage.inline_samplers.data()
-                                                      : stage.overflow_samplers.data();
+            const SDL_GPUTextureSamplerBinding* cached_ptr = bindings.size() <= inline_sampler_cap
+                                                                 ? stage.inline_samplers.data()
+                                                                 : stage.overflow_samplers.data();
             if (std::equal(bindings.begin(), bindings.end(), cached_ptr, equal_binding)) {
                 ++counters.sampler_skips;
                 return;
@@ -562,9 +562,9 @@ struct SdlPassUniformCache {
                       std::span<SDL_GPUBuffer* const> buffers) {
         Stage& stage = stages[fragment ? 1u : 0u];
         if (stage.storage_valid && stage.storage_count == buffers.size()) {
-            SDL_GPUBuffer* const* cached_ptr =
-                buffers.size() <= inline_storage_cap ? stage.inline_storage.data()
-                                                     : stage.overflow_storage.data();
+            SDL_GPUBuffer* const* cached_ptr = buffers.size() <= inline_storage_cap
+                                                   ? stage.inline_storage.data()
+                                                   : stage.overflow_storage.data();
             if (std::equal(buffers.begin(), buffers.end(), cached_ptr)) {
                 ++counters.storage_skips;
                 return;
@@ -1474,8 +1474,7 @@ private:
         // are: a first frame staging a scene's whole instance data would otherwise copy them
         // again at every growth. Blocks are allocated without the value-initialization a
         // container would run: every staged byte is overwritten in full.
-        const std::size_t offset =
-            (bytes_size_ + texture_alignment - 1) & ~(texture_alignment - 1);
+        const std::size_t offset = (bytes_size_ + texture_alignment - 1) & ~(texture_alignment - 1);
         const std::size_t required = gpu_u32(offset + size);
         add_chunk(std::max({size, bytes_capacity_, minimum_chunk}), offset);
         chunks_.back().used = size;

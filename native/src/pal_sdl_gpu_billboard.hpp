@@ -115,9 +115,9 @@ make_billboard_pipeline_key(const BillboardPassSource& system, SDL_GPUTextureFor
                                        target_format, depth_format, sample_count);
 }
 
-[[nodiscard]] inline std::shared_ptr<const BillboardPipelineEntry>
-find_cached_billboard_pipeline(const std::vector<std::shared_ptr<const BillboardPipelineEntry>>& cache,
-                               const BillboardPipelineKey& key) {
+[[nodiscard]] inline std::shared_ptr<const BillboardPipelineEntry> find_cached_billboard_pipeline(
+    const std::vector<std::shared_ptr<const BillboardPipelineEntry>>& cache,
+    const BillboardPipelineKey& key) {
     for (const auto& entry : cache) {
         if (entry && entry->key == key)
             return entry;

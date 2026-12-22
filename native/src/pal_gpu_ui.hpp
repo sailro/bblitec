@@ -257,9 +257,8 @@ ui_indexed_vertex_minmax(const UiRenderFrame& frame, std::uint32_t first_index,
         const UiRenderVertex& v = frame.vertices[vi];
         if (!std::isfinite(v.x) || !std::isfinite(v.y))
             return std::nullopt;
-        if (require_opaque_white &&
-            (v.red != 255 || v.green != 255 || v.blue != 255 || v.alpha != 255 ||
-             !std::isfinite(v.u) || !std::isfinite(v.v)))
+        if (require_opaque_white && (v.red != 255 || v.green != 255 || v.blue != 255 ||
+                                     v.alpha != 255 || !std::isfinite(v.u) || !std::isfinite(v.v)))
             return std::nullopt;
         min_x = std::min(min_x, v.x);
         min_y = std::min(min_y, v.y);
@@ -281,9 +280,9 @@ inline std::optional<UiVertexMinMax> snapped_pixel_rect(const UiVertexMinMax& bo
     return snapped;
 }
 
-inline std::optional<UiPixelBox>
-ui_indexed_vertex_box(const UiRenderFrame& frame, std::uint32_t first_index,
-                      std::uint32_t index_count) noexcept {
+inline std::optional<UiPixelBox> ui_indexed_vertex_box(const UiRenderFrame& frame,
+                                                       std::uint32_t first_index,
+                                                       std::uint32_t index_count) noexcept {
     const auto bounds = ui_indexed_vertex_minmax(frame, first_index, index_count);
     if (!bounds)
         return std::nullopt;
@@ -298,14 +297,14 @@ ui_indexed_vertex_box(const UiRenderFrame& frame, std::uint32_t first_index,
 
 inline std::optional<UiPixelBox> ui_draw_clipped_box(const UiRenderFrame& frame,
                                                      const UiRenderDraw& draw) noexcept {
-    const std::optional<UiScissorRect> scissor = clamped_ui_scissor(draw, frame.width, frame.height);
+    const std::optional<UiScissorRect> scissor =
+        clamped_ui_scissor(draw, frame.width, frame.height);
     if (!scissor)
         return UiPixelBox{};
     const auto bounds = ui_indexed_vertex_box(frame, draw.first_index, draw.index_count);
     if (!bounds)
         return std::nullopt;
-    return UiPixelBox{std::max(bounds->left, scissor->left),
-                      std::max(bounds->top, scissor->top),
+    return UiPixelBox{std::max(bounds->left, scissor->left), std::max(bounds->top, scissor->top),
                       std::min(bounds->right, scissor->left + scissor->width),
                       std::min(bounds->bottom, scissor->top + scissor->height)};
 }
@@ -362,7 +361,8 @@ classify_direct_canvas_draw(const UiRenderFrame& frame, const UiRenderDraw& draw
     return out;
 }
 
-inline bool is_axis_aligned_rect_draw(const UiRenderFrame& frame, const UiRenderDraw& draw) noexcept {
+inline bool is_axis_aligned_rect_draw(const UiRenderFrame& frame,
+                                      const UiRenderDraw& draw) noexcept {
     if (draw.index_count != 6)
         return false;
     const auto bounds = ui_indexed_vertex_minmax(frame, draw.first_index, draw.index_count);
@@ -434,8 +434,7 @@ std::optional<UiOverlayPlan> ui_overlay_plan(const UiRenderFrame& frame, IsExter
         return std::nullopt;
     const auto is_full_frame_opaque = [&](const detail::UiDirectCanvasQuad& quad) noexcept {
         return quad.valid_1to1 && quad.extent.opaque && quad.clipped.left == 0 &&
-               quad.clipped.top == 0 &&
-               quad.clipped.right == static_cast<int>(frame.width) &&
+               quad.clipped.top == 0 && quad.clipped.right == static_cast<int>(frame.width) &&
                quad.clipped.bottom == static_cast<int>(frame.height);
     };
     if (frame.backdrops.empty()) {
@@ -444,8 +443,8 @@ std::optional<UiOverlayPlan> ui_overlay_plan(const UiRenderFrame& frame, IsExter
             const UiRenderDraw& draw = frame.draws[i];
             if (!is_external(draw))
                 continue;
-            const detail::UiDirectCanvasQuad quad = detail::classify_direct_canvas_draw(
-                frame, draw, external_extent(draw.texture_id));
+            const detail::UiDirectCanvasQuad quad =
+                detail::classify_direct_canvas_draw(frame, draw, external_extent(draw.texture_id));
             if (is_full_frame_opaque(quad))
                 opaque_draw = i;
         }
@@ -513,8 +512,7 @@ std::optional<UiOverlayPlan> ui_overlay_plan(const UiRenderFrame& frame, IsExter
                 return std::nullopt;
         }
         // Any non-external layer-0 draw preceding this backdrop must not overlap `box`.
-        const std::size_t draw_limit =
-            std::min<std::size_t>(op.before_draw, frame.draws.size());
+        const std::size_t draw_limit = std::min<std::size_t>(op.before_draw, frame.draws.size());
         for (std::size_t d = prefix_end; d < draw_limit; ++d) {
             const UiRenderDraw& draw = frame.draws[d];
             if (draw.layer != 0)

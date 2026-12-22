@@ -169,9 +169,8 @@ try_map_file_copy_on_write(HANDLE file_handle, std::size_t byte_count) {
     // Closing both mapping and file handles after MapViewOfFile is explicitly
     // supported by Win32: the mapped view retains the kernel section object
     // until UnmapViewOfFile runs when the last owner drops.
-    std::shared_ptr<void> owner(view, [](void* mapped) noexcept {
-        static_cast<void>(UnmapViewOfFile(mapped));
-    });
+    std::shared_ptr<void> owner(
+        view, [](void* mapped) noexcept { static_cast<void>(UnmapViewOfFile(mapped)); });
     return RawBinaryBytes{std::move(owner), static_cast<std::uint8_t*>(view), byte_count};
 }
 #else
@@ -311,8 +310,7 @@ try_read_binary_file_bounded_with(const std::filesystem::path& path, std::uintma
     std::uint8_t* target = buffer_data_ptr(value);
     std::size_t offset = 0;
     while (offset < byte_count) {
-        const ssize_t received =
-            ::read(descriptor.get(), target + offset, byte_count - offset);
+        const ssize_t received = ::read(descriptor.get(), target + offset, byte_count - offset);
         if (received < 0 && errno == EINTR)
             continue;
         if (received <= 0) {
@@ -356,14 +354,13 @@ try_read_binary_file_bounded(const std::filesystem::path& path, std::uintmax_t m
 
 [[nodiscard]] inline RawFileReadResult
 try_read_binary_file_raw_bounded(const std::filesystem::path& path, std::uintmax_t maximum_bytes,
-                                 std::string_view description,
-                                 FileLinks links = FileLinks::reject, bool verify_eof = true) {
+                                 std::string_view description, FileLinks links = FileLinks::reject,
+                                 bool verify_eof = true) {
     return try_read_binary_file_bounded_with<RawBinaryBytes>(
         path, maximum_bytes, description, links, allocate_raw_binary_bytes, verify_eof);
 }
 
-[[nodiscard]] inline std::optional<RawBinaryBytes>
-raw_file_read_value(RawFileReadResult result) {
+[[nodiscard]] inline std::optional<RawBinaryBytes> raw_file_read_value(RawFileReadResult result) {
     if (const auto* error = std::get_if<FileReadError>(&result))
         throw std::runtime_error(error->message);
     if (auto* bytes = std::get_if<RawBinaryBytes>(&result))

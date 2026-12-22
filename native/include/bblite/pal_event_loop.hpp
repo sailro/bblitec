@@ -117,8 +117,9 @@ public:
         }
 
         void set_animation_frame_notifier(std::function<void()> notifier) {
-            auto holder = notifier ? std::make_shared<const std::function<void()>>(std::move(notifier))
-                                   : nullptr;
+            auto holder = notifier
+                              ? std::make_shared<const std::function<void()>>(std::move(notifier))
+                              : nullptr;
             std::lock_guard lock(mutex_);
             animation_frame_notifier_ = std::move(holder);
         }
@@ -195,9 +196,9 @@ public:
             {
                 std::lock_guard lock(mutex_);
                 animation_active_serial_ = 0;
-                animation_completed_serial_.store(
-                    closed_ || terminated() ? animation_serial_ : serial,
-                    std::memory_order_release);
+                animation_completed_serial_.store(closed_ || terminated() ? animation_serial_
+                                                                          : serial,
+                                                  std::memory_order_release);
                 notifier = animation_frame_notifier_;
             }
             if (notifier)
@@ -349,8 +350,8 @@ public:
         const auto id = next_completion_++;
         if (!id)
             throw std::overflow_error("Native completion identifiers exhausted.");
-        completions_.emplace(id, NativeCompletion{std::move(handler), std::move(cancel), false,
-                                                  keep_alive, {}});
+        completions_.emplace(
+            id, NativeCompletion{std::move(handler), std::move(cancel), false, keep_alive, {}});
         if (keep_alive)
             ++pending_async_completions_;
         return id;

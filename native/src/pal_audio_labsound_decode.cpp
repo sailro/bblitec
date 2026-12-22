@@ -93,8 +93,7 @@ std::unique_ptr<lab::AudioBus> resample_audio_bus(std::unique_ptr<lab::AudioBus>
     const double scaled_len =
         std::ceil((static_cast<double>(src_len) * static_cast<double>(target_rate)) /
                   static_cast<double>(source_rate));
-    if (!(scaled_len >= 1.0) ||
-        scaled_len > static_cast<double>((std::numeric_limits<int>::max)()))
+    if (!(scaled_len >= 1.0) || scaled_len > static_cast<double>((std::numeric_limits<int>::max)()))
         return nullptr;
     const int dst_len = static_cast<int>(scaled_len);
     auto out = std::make_unique<lab::AudioBus>(channels, dst_len);

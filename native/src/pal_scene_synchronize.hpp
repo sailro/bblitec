@@ -565,8 +565,7 @@ upload_scene_meshes(const Engine& engine, const std::vector<std::shared_ptr<Scen
                 const bool need_identity =
                     item.material_kind == upstream::RenderMaterialKind::shader &&
                     geometry.attribute_version == 0 && geometry.index_version == 0 &&
-                    !(geometry.owned_packed_geometry &&
-                      vcount >= shared_geometry_bytes_kept_below);
+                    !(geometry.owned_packed_geometry && vcount >= shared_geometry_bytes_kept_below);
                 const PrepackedSceneMeshKey key =
                     prepacked_scene_mesh_key(item.geometry, mesh_record);
                 const auto [it, inserted] = task_index.emplace(key, tasks.size());
@@ -634,8 +633,8 @@ upload_scene_meshes(const Engine& engine, const std::vector<std::shared_ptr<Scen
         for (const upstream::RenderItem& item : rows.items) {
             {
 #if BBLITE_WORKERS
-                PrepackedSceneMeshScope prepack_scope(
-                    prepacked_meshes.empty() ? nullptr : &prepacked_meshes);
+                PrepackedSceneMeshScope prepack_scope(prepacked_meshes.empty() ? nullptr
+                                                                               : &prepacked_meshes);
 #endif
                 uploaded.push_back(upload(item));
             }
@@ -696,14 +695,11 @@ Iteration<bool> prepare_scene_pipeline_draws(Engine& engine, const Scene& scene,
  * finish before the first frame.
  */
 template <typename TaskLists, typename Prepare>
-Iteration<bool> prepare_scene_pipelines(Engine& engine,
-                                        const std::vector<std::shared_ptr<Scene>>& layers,
-                                        const upstream::RenderPlan& plan,
-                                        const std::vector<upstream::RenderPlan>& overlay_plans,
-                                        TaskLists task_lists, Prepare prepare,
-                                        std::vector<std::function<void()>> background,
-                                        std::vector<std::function<void()>> extra, bool native,
-                                        bool parallel = false) {
+Iteration<bool> prepare_scene_pipelines(
+    Engine& engine, const std::vector<std::shared_ptr<Scene>>& layers,
+    const upstream::RenderPlan& plan, const std::vector<upstream::RenderPlan>& overlay_plans,
+    TaskLists task_lists, Prepare prepare, std::vector<std::function<void()>> background,
+    std::vector<std::function<void()>> extra, bool native, bool parallel = false) {
     auto backgrounds = run_native_preparation(std::move(background), native);
     {
 #if BBLITE_WORKERS
@@ -766,9 +762,8 @@ struct RenderMeshSourceKeyHash {
 [[nodiscard]] inline RenderMeshSourceKey
 render_mesh_source_key(const upstream::RenderItem& item) noexcept {
     return RenderMeshSourceKey{
-        item.mesh.value,          item.mesh.generation, item.geometry,
-        item.material.value,      item.material.generation, item.material_kind,
-        item.material_build,
+        item.mesh.value,          item.mesh.generation, item.geometry,       item.material.value,
+        item.material.generation, item.material_kind,   item.material_build,
     };
 }
 

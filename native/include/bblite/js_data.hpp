@@ -247,9 +247,8 @@ std::shared_ptr<std::vector<T>> make_recycled_buffer_storage(bool*& detached, Fi
         RecycleBufferOwner<T>{}(owner);
         throw;
     }
-    std::shared_ptr<Owner> retained(
-        owner, RecycleBufferOwner<T>{},
-        RecycledBlockAllocator<Owner, RecycledBufferOwners<T>>{});
+    std::shared_ptr<Owner> retained(owner, RecycleBufferOwner<T>{},
+                                    RecycledBlockAllocator<Owner, RecycledBufferOwners<T>>{});
     detached = &retained->detached;
     auto* storage = &retained->storage;
     return {std::move(retained), storage};
@@ -395,9 +394,9 @@ public:
         if (!detachable())
             throw std::logic_error("This ArrayBuffer cannot be detached.");
         const std::size_t length = byte_length();
-        std::vector<std::uint8_t> bytes =
-            length > 0 ? std::vector<std::uint8_t>(data(), data() + length)
-                       : std::vector<std::uint8_t>{};
+        std::vector<std::uint8_t> bytes = length > 0
+                                              ? std::vector<std::uint8_t>(data(), data() + length)
+                                              : std::vector<std::uint8_t>{};
         if (bytes_)
             bytes_->clear();
         else
@@ -422,14 +421,12 @@ private:
         bool detached = false;
     };
     void init_shared_bytes(std::shared_ptr<void> owner, std::uint8_t* data, std::size_t length) {
-        auto shared = std::make_shared<SharedBytesOwner>(
-            SharedBytesOwner{std::move(owner), length, false});
+        auto shared =
+            std::make_shared<SharedBytesOwner>(SharedBytesOwner{std::move(owner), length, false});
         detached_ = &shared->detached;
         external_data_ = data;
         external_length_ = length;
-        clear_owner_ = [](void* raw) {
-            static_cast<SharedBytesOwner*>(raw)->length = 0;
-        };
+        clear_owner_ = [](void* raw) { static_cast<SharedBytesOwner*>(raw)->length = 0; };
         owner_length_ = [](const void* raw) {
             return static_cast<const SharedBytesOwner*>(raw)->length;
         };
@@ -794,8 +791,7 @@ struct RefBase : Node {
 
     std::size_t owners() const noexcept override { return count; }
     std::weak_ptr<const void> weak_owner() const noexcept override {
-        return identity ? std::weak_ptr<const void>(identity->strong)
-                        : std::weak_ptr<const void>{};
+        return identity ? std::weak_ptr<const void>(identity->strong) : std::weak_ptr<const void>{};
     }
     void retain() noexcept {
         if (count == 0 || count == std::numeric_limits<std::uint32_t>::max()) [[unlikely]]
@@ -827,9 +823,7 @@ struct RefBase : Node {
         }
         return identity->strong;
     }
-    [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
-        return weak_identity_shared();
-    }
+    [[nodiscard]] std::weak_ptr<const void> weak_identity() const { return weak_identity_shared(); }
 };
 } // namespace gc
 
@@ -1008,9 +1002,7 @@ private:
                 std::destroy_at(std::addressof(value));
             }
         }
-        void destroy_self() noexcept override {
-            detail::destroy_recycled_node<Block, T>(this);
-        }
+        void destroy_self() noexcept override { detail::destroy_recycled_node<Block, T>(this); }
     };
 
     template <typename U, typename... Args> friend Ref<U> make_ref(Args&&... args);
@@ -1034,8 +1026,8 @@ template <typename T> struct Traceable<Ref<T>> : Traceable<std::remove_cv_t<T>> 
  */
 template <typename T, typename... Args> [[nodiscard]] Ref<T> make_ref(Args&&... args) {
     using Block = typename Ref<T>::Block;
-    Block* constructed = detail::create_recycled_node<Block, T, gc_traceable<T>>(
-        std::forward<Args>(args)...);
+    Block* constructed =
+        detail::create_recycled_node<Block, T, gc_traceable<T>>(std::forward<Args>(args)...);
     Ref<T> result(constructed);
     if constexpr (requires { result->bind_accessors(result); })
         result->bind_accessors(result);
@@ -1673,8 +1665,8 @@ private:
             const std::size_t needed = extra > max_size - size ? max_size : size + extra;
             const std::size_t cap = values_->capacity();
             if (needed > cap) {
-                const std::size_t grown = cap == 0 ? initial_push_capacity
-                                                   : (cap > max_size / 2u ? max_size : cap * 2u);
+                const std::size_t grown =
+                    cap == 0 ? initial_push_capacity : (cap > max_size / 2u ? max_size : cap * 2u);
                 values_->reserve(needed > grown ? needed : grown);
             }
         } else {
@@ -3280,7 +3272,9 @@ struct WeakKey {
         return key;
     }
     [[nodiscard]] bool is_value() const { return value.has_value(); }
-    [[nodiscard]] bool valid() const { return is_value() || (raw_ptr != nullptr && !weak.expired()); }
+    [[nodiscard]] bool valid() const {
+        return is_value() || (raw_ptr != nullptr && !weak.expired());
+    }
 };
 
 /** Weak object keys do not retain their payloads. Expired entries are reclaimed on writes and GC. */
@@ -3310,8 +3304,7 @@ template <typename V> class WeakMap {
             return !a.owner_before(b) && !b.owner_before(a);
         }
         [[nodiscard]] static std::uint64_t tag_of(const void* ptr) noexcept {
-            return Index::tag_of(
-                static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(ptr)));
+            return Index::tag_of(static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(ptr)));
         }
         [[nodiscard]] typename Index::Cell* find_cell(const WeakIdentity& key,
                                                       const void* ptr) const noexcept {
@@ -3330,10 +3323,8 @@ template <typename V> class WeakMap {
                 Entry moved = std::move(entries[last]);
                 entries.pop_back();
                 entries[idx] = std::move(moved);
-                if (auto* moved_cell =
-                        index.find(tag_of(entries[idx].ptr), [&](std::size_t pos) {
-                            return pos == last;
-                        })) {
+                if (auto* moved_cell = index.find(tag_of(entries[idx].ptr),
+                                                  [&](std::size_t pos) { return pos == last; })) {
                     moved_cell->position = idx;
                 }
             } else {

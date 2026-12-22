@@ -21,9 +21,7 @@ inline Value event_path(const Value& self, Args) {
 inline Value event_default_prevented(const Value& self, Args) {
     return Value(owned_event(self).is_default_prevented());
 }
-inline Value event_phase(const Value& self, Args) {
-    return Value(owned_event(self).dom->phase);
-}
+inline Value event_phase(const Value& self, Args) { return Value(owned_event(self).dom->phase); }
 template <bool Current> Value event_target(const Value& self, Args) {
     return event_target_value(owned_event(self).target(Current));
 }
@@ -105,8 +103,8 @@ template <class Fields>
         put("relatedTarget", std::move(related_target));
     if (kind == DomInputEventKind::Pointer)
         put("getCoalescedEvents",
-            Value(Function(js::make_closure(
-                std::move(samples), [](const Array<Value>& points, Value, Args) {
+            Value(Function(
+                js::make_closure(std::move(samples), [](const Array<Value>& points, Value, Args) {
                     return Value(Array<Value>(points.begin(), points.end()));
                 }))));
     fields(event, put);

@@ -212,10 +212,9 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
     ClipMaskCacheKey key;
     key.operation = operation;
     key.geometry_serial = geometry.serial;
-    key.input_mask_id =
-        (operation == Rml::ClipMaskOperation::Intersect && clip_mask_state)
-            ? clip_mask_state->mask_id
-            : 0;
+    key.input_mask_id = (operation == Rml::ClipMaskOperation::Intersect && clip_mask_state)
+                            ? clip_mask_state->mask_id
+                            : 0;
     key.tx_bits = std::bit_cast<std::uint32_t>(translation.x);
     key.ty_bits = std::bit_cast<std::uint32_t>(translation.y);
     std::memcpy(key.transform_bits.data(), transform.data(), sizeof(key.transform_bits));
@@ -245,7 +244,8 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
         state->triangles = std::move(tris);
         state->bounds = ui_clip_mask_boxes(state->triangles, state->boxes);
         state->info = ui_clip_mask_info(state->triangles, state->bounds);
-        if (inherited_info && inherited_info->inner_rects[0].area() > state->info.inner_rects[0].area())
+        if (inherited_info &&
+            inherited_info->inner_rects[0].area() > state->info.inner_rects[0].area())
             state->info.inner_rects = inherited_info->inner_rects;
         return state;
     };
@@ -275,8 +275,8 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
             } else if (lhs.info.is_exact_rect && rhs_info.is_exact_rect) {
                 next_state = make_state(ui_clip_rect_triangles(lhs.bounds.intersect(rhs_bounds)));
             } else if (!lhs.info.convex_hull.empty() && !rhs_info.convex_hull.empty()) {
-                auto inter_hull = intersect_convex_polygons(
-                    lhs.info.convex_hull, rhs_info.convex_hull, clip_scratch);
+                auto inter_hull = intersect_convex_polygons(lhs.info.convex_hull,
+                                                            rhs_info.convex_hull, clip_scratch);
                 if (inter_hull.empty()) {
                     next_state = make_state({});
                 } else {
@@ -1169,8 +1169,8 @@ void UiRenderRecorder::Texture::realize() {
         Rml::Log::Message(Rml::Log::LT_ERROR,
                           "The UI image %.*s declares %ux%u pixels and does not decode: it "
                           "paints nothing.",
-                          static_cast<int>(std::min(source_key.size(), shown)),
-                          source_key.c_str(), width, height);
+                          static_cast<int>(std::min(source_key.size(), shown)), source_key.c_str(),
+                          width, height);
         return;
     }
     // The document laid out from the header's size.
@@ -1272,9 +1272,8 @@ void UiRenderRecorder::predecode_textures(std::span<const Rml::String> sources,
         if (!job.ok || !job.rgba)
             continue;
         predecoded_textures.insert_or_assign(
-            std::move(job.translated),
-            PredecodedTexture{job.dimensions, std::move(job.rgba), job.nearest, true,
-                              job.transform_layer});
+            std::move(job.translated), PredecodedTexture{job.dimensions, std::move(job.rgba),
+                                                         job.nearest, true, job.transform_layer});
     }
 #else
     static_cast<void>(sources);
@@ -1487,8 +1486,9 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
     std::shared_ptr<const std::string> cache_source;
     constexpr std::size_t max_svg_cache_source_bytes = 64u * 1024u;
     const bool filters_cacheable =
-        !filters || std::none_of(filters->begin(), filters->end(),
-                                 [](const UiSvgFilterLayer& layer) { return static_cast<bool>(layer.image); });
+        !filters ||
+        std::none_of(filters->begin(), filters->end(),
+                     [](const UiSvgFilterLayer& layer) { return static_cast<bool>(layer.image); });
     if (filters_cacheable && !HasAttribute("src") && raster_source && !raster_source->empty() &&
         raster_source->size() <= max_svg_cache_source_bytes && active_ui_runtime &&
         active_ui_runtime->context == GetContext()) {
@@ -1803,8 +1803,7 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
         }
         for (std::size_t i = cp.composites; i < frame.composites.size() && cacheable; ++i) {
             const auto& c = frame.composites[i];
-            if (c.source < base_layer || c.destination < base_layer ||
-                c.first_index < cp.indices) {
+            if (c.source < base_layer || c.destination < base_layer || c.first_index < cp.indices) {
                 cacheable = false;
                 break;
             }
@@ -2043,8 +2042,8 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
                 // Each pixel depends on its own coordinate only, so bands of rows bake
                 // apart. A band is large enough to be worth handing to another thread.
                 constexpr std::size_t band_pixels = 32768;
-                const std::uint32_t band_rows = static_cast<std::uint32_t>(
-                    std::max<std::size_t>(1, band_pixels / width));
+                const std::uint32_t band_rows =
+                    static_cast<std::uint32_t>(std::max<std::size_t>(1, band_pixels / width));
                 const std::uint32_t band_count = (height + band_rows - 1) / band_rows;
                 Rml::byte* const texels = pixels.data();
                 run_ui_native_batch(band_count, [&](std::size_t band) {

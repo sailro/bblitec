@@ -172,7 +172,10 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
     template <typename F> struct Callable final : Body {
         Callable(std::size_t id, F body) : Body(id), function(std::move(body)) {
             this->payload_alive = true;
-            if constexpr (requires { function.tag; function.environment; }) {
+            if constexpr (requires {
+                              function.tag;
+                              function.environment;
+                          }) {
                 this->closure_tag_ = function.tag;
                 this->closure_env_ = &function.environment;
             }
@@ -180,7 +183,10 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
         Callable(std::size_t id, F body, std::weak_ptr<const void> override_owner)
             : Body(id, std::move(override_owner)), function(std::move(body)) {
             this->payload_alive = true;
-            if constexpr (requires { function.tag; function.environment; }) {
+            if constexpr (requires {
+                              function.tag;
+                              function.environment;
+                          }) {
                 this->closure_tag_ = function.tag;
                 this->closure_env_ = &function.environment;
             }
@@ -223,9 +229,7 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
                 std::destroy_at(std::addressof(function));
             }
         }
-        void destroy_self() noexcept override {
-            detail::destroy_recycled_node<Callable>(this);
-        }
+        void destroy_self() noexcept override { detail::destroy_recycled_node<Callable>(this); }
 
         template <typename... CtorArgs> [[nodiscard]] static Body* create(CtorArgs&&... args) {
             return detail::create_recycled_node<Callable, Callable, gc_traceable<F>>(
@@ -374,9 +378,8 @@ public:
     }
     template <typename Environment>
     [[nodiscard]] Environment* tagged_environment(const void* tag) const noexcept {
-        return body_ && body_->closure_tag_ == tag
-                   ? static_cast<Environment*>(body_->closure_env_)
-                   : nullptr;
+        return body_ && body_->closure_tag_ == tag ? static_cast<Environment*>(body_->closure_env_)
+                                                   : nullptr;
     }
     void gc_trace(const TraceVisitor& visitor) const {
         visitor.reference(body_);
@@ -438,9 +441,7 @@ template <typename Env> struct FunctionEnv final : FunctionEnvBase {
             std::destroy_at(std::addressof(env));
     }
     [[nodiscard]] void* raw() noexcept override { return &env; }
-    void destroy_self() noexcept override {
-        detail::destroy_recycled_node<FunctionEnv>(this);
-    }
+    void destroy_self() noexcept override { detail::destroy_recycled_node<FunctionEnv>(this); }
     [[nodiscard]] static FunctionEnvBase* create(Env&& value) {
         return detail::create_recycled_node<FunctionEnv, FunctionEnv, gc_traceable<Env>>(
             std::move(value));
@@ -481,7 +482,8 @@ public:
         return *this;
     }
     FunctionRef(FunctionRef&& other) noexcept
-        : env_(std::exchange(other.env_, nullptr)), raw_env_(std::exchange(other.raw_env_, nullptr)),
+        : env_(std::exchange(other.env_, nullptr)),
+          raw_env_(std::exchange(other.raw_env_, nullptr)),
           trampoline_(std::exchange(other.trampoline_, nullptr)),
           identity_(std::exchange(other.identity_, 0)) {}
     FunctionRef& operator=(FunctionRef&& other) noexcept {

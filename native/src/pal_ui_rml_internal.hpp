@@ -1678,9 +1678,7 @@ private:
  */
 class UiSvgRootElement final : public Rml::ElementSVG {
 public:
-    explicit UiSvgRootElement(const Rml::String& tag) : Rml::ElementSVG(tag) {
-        UseDemandUpdates();
-    }
+    explicit UiSvgRootElement(const Rml::String& tag) : Rml::ElementSVG(tag) { UseDemandUpdates(); }
     void SetInnerRML(const Rml::String& rml) override {
         raster_source = rml.empty() ? nullptr : std::make_shared<const std::string>(rml);
         Rml::ElementSVG::SetInnerRML(rml);
@@ -2705,8 +2703,7 @@ struct UiRmlRuntime {
     }
     /** The rules of `index` an element collects, by its record or, for markup, its element. */
     void collect_rule_candidates(const StyleRuleBucketIndex& index, const UiElementRecord& record,
-                                 const Rml::Element& origin,
-                                 std::vector<std::size_t>& out) const {
+                                 const Rml::Element& origin, std::vector<std::size_t>& out) const {
         if (record.markup_owner.value == invalid_handle && record.markup_node_id == invalid_handle)
             index.collect(record, out);
         else
@@ -2746,8 +2743,7 @@ struct UiRmlRuntime {
     std::vector<std::uint8_t> in_intrinsic_min_width;
 
     static void track_indexed_flag(std::vector<std::uint32_t>& indices,
-                                   std::vector<std::uint8_t>& present,
-                                   std::uint32_t index) {
+                                   std::vector<std::uint8_t>& present, std::uint32_t index) {
         if (index == invalid_handle)
             return;
         if (index >= present.size())
@@ -2856,8 +2852,7 @@ struct UiRmlRuntime {
     }
 
     void mark_child_order_dirty_from(UiElementHandle parent, std::size_t common_prefix,
-                                     bool old_empty,
-                                     const std::vector<UiElementHandle>& new_order);
+                                     bool old_empty, const std::vector<UiElementHandle>& new_order);
 
     void mark_child_order_dirty(UiElementHandle parent,
                                 const std::vector<UiElementHandle>& old_order,
@@ -2898,8 +2893,7 @@ struct UiRmlRuntime {
         return ok;
     }
 
-    template <typename Fn>
-    void for_each_following_sibling(UiElementHandle handle, Fn&& fn) const {
+    template <typename Fn> void for_each_following_sibling(UiElementHandle handle, Fn&& fn) const {
         if (handle.value >= engine.ui_elements.size())
             return;
         const UiElementHandle parent = engine.ui_elements[handle.value].parent;

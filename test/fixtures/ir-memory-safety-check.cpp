@@ -55,8 +55,8 @@ void check_cpp1_concurrent_realms_and_restarts() {
     static const Class widget_class{"Widget", nullptr, {}, {}, nullptr, {}};
     static const PrivateName static_secret{"#secret", &widget_class, true,
                                            PrivateName::Member::field};
-    static const Method widget_method{
-        "ping", [](const Value&, Args) -> Value { return Value(42.0); }};
+    static const Method widget_method{"ping",
+                                      [](const Value&, Args) -> Value { return Value(42.0); }};
 
     // Sequential realm restarts on one thread must release all realm scratch and GC nodes.
     for (int iteration = 0; iteration < 3; ++iteration) {
@@ -218,14 +218,13 @@ void check_cpp2_ir_weak_collections() {
         const auto entry =
             make_object(Shape::literal({"mesh", "thinInstanceRange"}), {mesh_key, range});
         const auto bytes = typed_value_from<std::uint8_t>(Array<double>{9.0, 7.0});
-        const Value data(
-            Function(js::make_closure(std::tuple{mesh_key, bytes},
-                                      [](auto& captures, Value self, Args args) -> Value {
-                                          assert(truthy(get(self, "vertex")));
-                                          if (!strict_equals(std::get<0>(captures), args[0]))
-                                              return Value(js::Null{});
-                                          return typed_subarray(std::get<1>(captures), 1.0, 2.0);
-                                      })));
+        const Value data(Function(js::make_closure(
+            std::tuple{mesh_key, bytes}, [](auto& captures, Value self, Args args) -> Value {
+                assert(truthy(get(self, "vertex")));
+                if (!strict_equals(std::get<0>(captures), args[0]))
+                    return Value(js::Null{});
+                return typed_subarray(std::get<1>(captures), 1.0, 2.0);
+            })));
         const auto storage = make_object(
             Shape::literal({"name", "type", "vertex", "data"}),
             {box(std::string("mask")), box(std::string("array<u32>")), box(true), data});
@@ -316,12 +315,12 @@ void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
                 dispatcher->cleanup = js::make_closure(std::tuple{canvas, listeners}, [](auto&) {});
                 PropertyCache cache;
                 set(canvas, "dispatcher_listener",
-                    Value(Function(js::make_closure(
-                        std::tuple{dispatcher},
-                        [](auto&, Value, Args) -> Value { return Value(); }))),
+                    Value(Function(
+                        js::make_closure(std::tuple{dispatcher},
+                                         [](auto&, Value, Args) -> Value { return Value(); }))),
                     cache);
-                proxy_pointer_dispatchers(*engine).set(
-                    canvas.get_if<ObjectRef>()->weak_identity(), dispatcher);
+                proxy_pointer_dispatchers(*engine).set(canvas.get_if<ObjectRef>()->weak_identity(),
+                                                       dispatcher);
                 assert(pointer_dispatcher(*engine, canvas) == dispatcher);
             }
             static_cast<void>(js::collect_cycles());
@@ -668,8 +667,7 @@ void check_cpp9_object_slots_and_tagged_closure_retention() {
         PropertyCache prop_cache;
         set(obj, "step",
             Value(Function(js::make_tagged_closure(
-                &tag_a, Env{counter},
-                [](auto&, Value, Args) -> Value { return Value(-1.0); }))),
+                &tag_a, Env{counter}, [](auto&, Value, Args) -> Value { return Value(-1.0); }))),
             prop_cache);
         MethodCache method_cache;
         const auto resolved = resolve_tagged_method(obj, "step", method_cache);

@@ -685,10 +685,9 @@ inline void transform_part(const std::shared_ptr<HttpBodyState>& state,
     // Offload non-trivial chunks (e.g. gzip/deflate blobs) onto NativeWorkers when a realm
     // event loop is active so decompression does not stall the main app thread.
     constexpr std::size_t worker_offload_threshold = 8u * 1024u;
-    const bool offload_chunk =
-        EventLoop::current_if_any() != nullptr &&
-        ((!part.done && part.value.size() >= worker_offload_threshold) ||
-         (part.done && transform.offloaded));
+    const bool offload_chunk = EventLoop::current_if_any() != nullptr &&
+                               ((!part.done && part.value.size() >= worker_offload_threshold) ||
+                                (part.done && transform.offloaded));
     if (offload_chunk) {
         transform.offloaded = true;
         struct TransformJobResult {

@@ -798,9 +798,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         active_focus.value != invalid_handle && active_focus == runtime.suppressed_hidden_focus &&
         runtime.engine.ui_focus_revision == runtime.suppressed_hidden_focus_revision &&
         runtime.projected_focused.value == invalid_handle;
-    const bool focus_pending =
-        !suppressed_focus && (runtime.projected_focus_revision != runtime.engine.ui_focus_revision ||
-                              runtime.projected_focused != active_focus);
+    const bool focus_pending = !suppressed_focus && (runtime.projected_focus_revision !=
+                                                         runtime.engine.ui_focus_revision ||
+                                                     runtime.projected_focused != active_focus);
     const auto* active_sheet = runtime.document ? runtime.document->GetStyleSheet() : nullptr;
     const bool sheet_has_container_queries =
         active_sheet && !active_sheet->GetContainerQueryWidths().empty();
@@ -845,8 +845,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     // when focus and form controls are untouched.
     const bool hover_unchanged_probe = !tree_changed && !media_changed && !viewport_changed &&
                                        targeted_metric && defer_initial_layout && !focus_changed &&
-                                       !focus_within_changed &&
-                                       !runtime.input_pseudo_states_dirty;
+                                       !focus_within_changed && !runtime.input_pseudo_states_dirty;
     const bool localize_hover = targeted_metric && !style_sheet_changed && !focus_changed &&
                                 !focus_within_changed && !runtime.last_sync_was_full &&
                                 !runtime.last_sync_had_form_state_dirty &&
@@ -896,10 +895,10 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
             root_font_changed = runtime.sync_root_font_math() || root_font_changed;
         }
     }
-    const bool localized_tree_sync =
-        tree_changed && !media_changed && !viewport_changed && !style_sheet_changed &&
-        !root_font_changed && !focus_changed && !containers_changed && !hover_changed &&
-        !runtime.last_sync_was_full;
+    const bool localized_tree_sync = tree_changed && !media_changed && !viewport_changed &&
+                                     !style_sheet_changed && !root_font_changed && !focus_changed &&
+                                     !containers_changed && !hover_changed &&
+                                     !runtime.last_sync_was_full;
     const bool localized_empty = localized_tree_sync && runtime.last_sync_dirty_roots.empty() &&
                                  runtime.last_sync_dirty_self.empty();
     const bool has_non_ancestor_interaction =
@@ -1100,9 +1099,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     }
     const bool background_layout_changed =
         background_changed && runtime.background_styles.last_sync_changed_layout();
-    const bool check_containers =
-        sheet_has_container_queries &&
-        (had_inline_size_containers || document_has_active_containers());
+    const bool check_containers = sheet_has_container_queries &&
+                                  (had_inline_size_containers || document_has_active_containers());
     const bool deferred_layout = single_pass_layout || pre_layout_styles_dirty;
     if (post_decorations_changed || background_layout_changed ||
         (background_changed && deferred_layout))
@@ -1153,9 +1151,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         else
             runtime.context->UpdateLayoutOnly(true);
     }
-    const bool need_post_layout_scrollbars =
-        runtime.sheet_has_scrollbar_style || runtime.inline_has_scrollbar_style ||
-        runtime.has_styled_scrollbars;
+    const bool need_post_layout_scrollbars = runtime.sheet_has_scrollbar_style ||
+                                             runtime.inline_has_scrollbar_style ||
+                                             runtime.has_styled_scrollbars;
     if ((deferred_layout || deferred_containers_changed) && need_post_layout_scrollbars &&
         (ui_dirty || pre_layout_styles_dirty || deferred_containers_changed) &&
         (!skip_subtree_decorations || deferred_containers_changed)) {
@@ -1194,8 +1192,7 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         (layout_changed || (inline_only && runtime.inline_touched_transform) ||
          runtime.deferred_paint_transform_origins)) {
         runtime.deferred_paint_transform_origins = true;
-        bool origins_resolved =
-            runtime.sync_transform_origins_for_ancestors(runtime.metric_target);
+        bool origins_resolved = runtime.sync_transform_origins_for_ancestors(runtime.metric_target);
         for (const UiElementHandle extra : runtime.metric_batch) {
             if (runtime.sync_transform_origins_for_ancestors(extra))
                 origins_resolved = true;
@@ -1206,9 +1203,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool has_scroll_events = !runtime.scrolled_elements.empty();
     if (!targeted_metric)
         runtime.ensure_connected_indices_clean();
-    const bool localized_metric_only =
-        !layout_changed && !scrolled && !has_scroll_events &&
-        (hover_changed || focus_changed || inline_non_layout);
+    const bool localized_metric_only = !layout_changed && !scrolled && !has_scroll_events &&
+                                       (hover_changed || focus_changed || inline_non_layout);
     std::vector<UiElementHandle> metric_roots_merged;
     const std::vector<UiElementHandle>* metric_dirty_roots = dirty_handles;
     if (localized_metric_only && inline_non_layout &&
@@ -1223,12 +1219,11 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
             metric_dirty_roots = &runtime.last_sync_dirty_metric_roots;
         }
     }
-    runtime.sync_client_rects(
-        layout_changed || scrolled || has_scroll_events ||
-            ((hover_changed || focus_changed || inline_non_layout) && !metric_dirty_roots &&
-             !dirty_self_handles),
-        localized_metric_only ? metric_dirty_roots : nullptr,
-        localized_metric_only ? dirty_self_handles : nullptr);
+    runtime.sync_client_rects(layout_changed || scrolled || has_scroll_events ||
+                                  ((hover_changed || focus_changed || inline_non_layout) &&
+                                   !metric_dirty_roots && !dirty_self_handles),
+                              localized_metric_only ? metric_dirty_roots : nullptr,
+                              localized_metric_only ? dirty_self_handles : nullptr);
     if (has_scroll_events && !defer_scroll_dispatch)
         runtime.dispatch_scrolled_elements();
     cpu.split(cpu.sample.rectangles, checkpoint);

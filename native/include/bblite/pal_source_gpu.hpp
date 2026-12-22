@@ -47,8 +47,8 @@ inline std::shared_ptr<OffscreenDevice> ensure_source_gpu_device(Engine& engine)
     if (engine.device_disposed)
         return {};
     if (!engine.source_gpu_device && engine.offscreen_run) {
-        engine.source_gpu_device = std::shared_ptr<OffscreenDevice>(
-            engine.offscreen_run, &engine.offscreen_run->device());
+        engine.source_gpu_device =
+            std::shared_ptr<OffscreenDevice>(engine.offscreen_run, &engine.offscreen_run->device());
     }
     return engine.source_gpu_device;
 }

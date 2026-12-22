@@ -223,7 +223,9 @@ inline bool ui_svg_hits(const UiSvgHitShape& shape, UiSvgPoint point) {
 /** Layout bounds in user units do not depend on stroke paint or pointer-events. */
 inline std::optional<UiSvgBounds> ui_svg_hit_bounds(const UiSvgHitShape& shape) {
     UiSvgBounds bounds;
-    const auto add = [&](UiSvgPoint point) { bounds.include({point.x, point.y, point.x, point.y}); };
+    const auto add = [&](UiSvgPoint point) {
+        bounds.include({point.x, point.y, point.x, point.y});
+    };
     for (const auto& line : shape.outline)
         for (const auto point : line)
             add(point);

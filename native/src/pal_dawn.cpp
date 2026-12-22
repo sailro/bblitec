@@ -1370,17 +1370,18 @@ public:
             rebuild_task_draw_lists();
         };
         {
-            const auto prepare_images = [&state](std::span<const PreparedSceneTextureSource> batch) {
-                std::vector<DawnTexture> results;
-                results.reserve(batch.size());
-                for (const PreparedSceneTextureSource& source : batch) {
-                    std::uint32_t mips = 1;
-                    results.emplace_back(upload_material_texture(state, source.data, source.srgb,
-                                                                 source.fallback, mips,
-                                                                 source.decoded.get()));
-                }
-                return results;
-            };
+            const auto prepare_images =
+                [&state](std::span<const PreparedSceneTextureSource> batch) {
+                    std::vector<DawnTexture> results;
+                    results.reserve(batch.size());
+                    for (const PreparedSceneTextureSource& source : batch) {
+                        std::uint32_t mips = 1;
+                        results.emplace_back(upload_material_texture(state, source.data,
+                                                                     source.srgb, source.fallback,
+                                                                     mips, source.decoded.get()));
+                    }
+                    return results;
+                };
             render_plan = upstream::build_render_plan(scene, engine);
             // Validate every item's kind and variant before uploading anything.
             validate_render_plan_items(render_plan);

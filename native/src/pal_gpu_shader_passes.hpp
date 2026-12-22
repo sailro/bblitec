@@ -187,8 +187,8 @@ inline GpuHandle synchronize_thin_binding(Engine& engine, ThinMaterialBinding& b
     if (!binding.draw_args || binding.draw_args != ti.draw_args_buffer)
         track_thin_instance_gpu_pool(engine, binding.pool);
 #endif
-    return sync_thin_instance_for_draw(engine, ti, has_color,
-                                       ThinInstanceGeometry{index_count, {}}, device);
+    return sync_thin_instance_for_draw(engine, ti, has_color, ThinInstanceGeometry{index_count, {}},
+                                       device);
 }
 
 template <class Row, class BindBuffers>

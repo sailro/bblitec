@@ -196,10 +196,9 @@ inline UiClipMaskInfo ui_clip_mask_info_from_bars(UiClipBox best_v, UiClipBox be
         if (best_v.non_degenerate() && !best_h.contains(best_v))
             info.inner_rects[1] = best_v;
     }
-    info.is_exact_rect = info.inner_rects[0].min_x == bounds.min_x &&
-                         info.inner_rects[0].min_y == bounds.min_y &&
-                         info.inner_rects[0].max_x == bounds.max_x &&
-                         info.inner_rects[0].max_y == bounds.max_y;
+    info.is_exact_rect =
+        info.inner_rects[0].min_x == bounds.min_x && info.inner_rects[0].min_y == bounds.min_y &&
+        info.inner_rects[0].max_x == bounds.max_x && info.inner_rects[0].max_y == bounds.max_y;
     return info;
 }
 
@@ -713,8 +712,8 @@ inline std::uint8_t round_u8_clamped(float value) noexcept {
     if (value >= 255.0f)
         return 255u;
     const int truncated = static_cast<int>(value);
-    return static_cast<std::uint8_t>(
-        truncated + (value - static_cast<float>(truncated) >= 0.5f ? 1 : 0));
+    return static_cast<std::uint8_t>(truncated +
+                                     (value - static_cast<float>(truncated) >= 0.5f ? 1 : 0));
 }
 
 inline std::uint8_t round_u8_clamped(double value) noexcept {
@@ -723,8 +722,8 @@ inline std::uint8_t round_u8_clamped(double value) noexcept {
     if (value >= 255.0)
         return 255u;
     const int truncated = static_cast<int>(value);
-    return static_cast<std::uint8_t>(
-        truncated + (value - static_cast<double>(truncated) >= 0.5 ? 1 : 0));
+    return static_cast<std::uint8_t>(truncated +
+                                     (value - static_cast<double>(truncated) >= 0.5 ? 1 : 0));
 }
 
 inline void append_interpolated_ui_pieces(std::vector<UiRenderVertex>& vertices,
@@ -773,16 +772,13 @@ inline std::array<UiRenderVertex, 3> recorded_ui_triangle(const UiRenderFrame& f
 }
 
 /** Preserve attributes when a recorded draw is clipped to the same mask as composites. */
-inline void clip_ui_geometry_indexed(UiRenderFrame& frame, std::uint32_t first_vertex,
-                                     std::uint32_t first_index,
-                                     std::span<const UiClipTriangle> mask,
-                                     std::span<const UiClipBox> mask_boxes,
-                                     const UiClipBox& mask_bounds, const UiClipBox& draw_box,
-                                     std::vector<UiRenderVertex>& vertices,
-                                     std::vector<UiClipTriangle>& pieces,
-                                     std::vector<std::size_t>& candidates,
-                                     UiClipScratch& scratch,
-                                     const UiClipMaskInfo* mask_info = nullptr) {
+inline void
+clip_ui_geometry_indexed(UiRenderFrame& frame, std::uint32_t first_vertex,
+                         std::uint32_t first_index, std::span<const UiClipTriangle> mask,
+                         std::span<const UiClipBox> mask_boxes, const UiClipBox& mask_bounds,
+                         const UiClipBox& draw_box, std::vector<UiRenderVertex>& vertices,
+                         std::vector<UiClipTriangle>& pieces, std::vector<std::size_t>& candidates,
+                         UiClipScratch& scratch, const UiClipMaskInfo* mask_info = nullptr) {
     candidates.clear();
     if (mask.empty() || mask_bounds.empty() || !draw_box.overlaps(mask_bounds)) {
         frame.vertices.resize(first_vertex);
@@ -797,8 +793,9 @@ inline void clip_ui_geometry_indexed(UiRenderFrame& frame, std::uint32_t first_v
         vertices.clear();
         for (std::size_t i = first_index; i + 2 < frame.indices.size(); i += 3) {
             const auto source = recorded_ui_triangle(frame, i);
-            const UiClipTriangle triangle{
-                {{source[0].x, source[0].y}, {source[1].x, source[1].y}, {source[2].x, source[2].y}}};
+            const UiClipTriangle triangle{{{source[0].x, source[0].y},
+                                           {source[1].x, source[1].y},
+                                           {source[2].x, source[2].y}}};
             const float area = ui_clip_side(triangle[0], triangle[1], triangle[2]);
             if (std::abs(area) < 1e-6f)
                 continue;
@@ -849,8 +846,9 @@ inline void clip_ui_geometry_indexed(UiRenderFrame& frame, std::uint32_t first_v
         vertices.clear();
         for (std::size_t i = first_index; i + 2 < frame.indices.size(); i += 3) {
             const auto source = recorded_ui_triangle(frame, i);
-            const UiClipTriangle triangle{
-                {{source[0].x, source[0].y}, {source[1].x, source[1].y}, {source[2].x, source[2].y}}};
+            const UiClipTriangle triangle{{{source[0].x, source[0].y},
+                                           {source[1].x, source[1].y},
+                                           {source[2].x, source[2].y}}};
             const float area = ui_clip_side(triangle[0], triangle[1], triangle[2]);
             if (std::abs(area) < 1e-6f)
                 continue;

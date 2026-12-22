@@ -170,8 +170,8 @@ int main() {
     // Convex-hull fan extraction, inner bars, O(K) SetInverse subtraction, and hull clipping.
     {
         // Rounded octagon in RmlUi FillBackground reverse fan order: (v0, v_{i+2}, v_{i+1}).
-        const std::vector<UiClipPoint> oct{{2, 0}, {8, 0}, {10, 2}, {10, 8},
-                                           {8, 10}, {2, 10}, {0, 8}, {0, 2}};
+        const std::vector<UiClipPoint> oct{{2, 0},  {8, 0},  {10, 2}, {10, 8},
+                                           {8, 10}, {2, 10}, {0, 8},  {0, 2}};
         std::vector<UiClipTriangle> rev_fan;
         for (std::size_t i = 0; i + 2 < oct.size(); ++i)
             rev_fan.push_back({oct[0], oct[i + 2], oct[i + 1]});
@@ -208,7 +208,8 @@ int main() {
 
         // Convex intersection & O(K) SetInverse subtraction match reference mask areas.
         UiClipScratch scratch;
-        const auto inter_hull = intersect_convex_polygons(oct_info.convex_hull, rh_info.convex_hull, scratch);
+        const auto inter_hull =
+            intersect_convex_polygons(oct_info.convex_hull, rh_info.convex_hull, scratch);
         std::vector<UiClipTriangle> inter_tris;
         triangulate_ui_polygon(inter_tris, inter_hull);
         assert(std::abs(area(inter_tris) - area(intersect_ui_masks(rev_fan, rhombus))) < 0.01);

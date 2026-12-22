@@ -462,8 +462,8 @@ public:
             save_texture_png(state.gpu.device, command, capture_texture, state.gpu.swapchain_format,
                              width, height, frame_options.screenshot_path);
             captures.screenshot_saved = true;
-        } else if (!presentation.resolve_timestamps_and_submit(
-                       engine, state.gpu.device, command, offscreen, timestamps_resolved)) {
+        } else if (!presentation.resolve_timestamps_and_submit(engine, state.gpu.device, command,
+                                                               offscreen, timestamps_resolved)) {
             gpu_error("SDL_SubmitGPUCommandBuffer frame graph");
         }
         if (!timestamps_resolved) {

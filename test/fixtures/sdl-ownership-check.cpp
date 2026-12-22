@@ -123,8 +123,7 @@ int main() {
         premultiplied.premultiply_alpha = !atlas.premultiply_alpha;
         assert(acquire(premultiplied) != fresh);
         bbl::TextureData blocks;
-        auto block_storage =
-            std::make_shared<const std::vector<std::uint8_t>>(16, std::uint8_t{0});
+        auto block_storage = std::make_shared<const std::vector<std::uint8_t>>(16, std::uint8_t{0});
         blocks.compressed.storage = block_storage;
         blocks.compressed.format = "bc1-rgba-unorm";
         blocks.compressed.width = blocks.compressed.height = 4;

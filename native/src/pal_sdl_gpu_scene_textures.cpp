@@ -54,18 +54,18 @@ SDL_GPUTextureCreateInfo float_texture_info(std::uint32_t width, std::uint32_t h
 
 SDL_GPUTextureCreateInfo compressed_texture_info(const CompressedTexture& compressed) {
     return material_texture_info(compressed_texture_format(compressed.format),
-                                 SDL_GPU_TEXTUREUSAGE_SAMPLER, compressed.width,
-                                 compressed.height, static_cast<Uint32>(compressed.mips.size()));
+                                 SDL_GPU_TEXTUREUSAGE_SAMPLER, compressed.width, compressed.height,
+                                 static_cast<Uint32>(compressed.mips.size()));
 }
 
 /** A decoded RGBA image's texture: a full mip chain, rendered into by its generation. */
 SDL_GPUTextureCreateInfo decoded_image_texture_info(const DecodedImage& image, bool srgb) {
     const auto width = static_cast<std::uint32_t>(image.width);
     const auto height = static_cast<std::uint32_t>(image.height);
-    return material_texture_info(
-        srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, width, height,
-        full_mip_chain(width, height));
+    return material_texture_info(srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
+                                      : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                 SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                                 width, height, full_mip_chain(width, height));
 }
 
 /** The packaged compressed variant `device` samples; it queries the device, so never a worker. */
@@ -375,11 +375,10 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
     const auto stage_texture = [&](const PreparedSceneTextureSource& source, TexturePlan& plan,
                                    SDL_GPUTexture* texture) {
         if (const auto& texels = source.data.float_texels) {
-            const SDL_GPUTextureRegion region{
-                texture, 0, 0, 0, 0, 0, texels->width, texels->height, 1};
-            stage_and_upload(texels->rgba.data(), std::nullopt,
-                             texels->rgba.size() * sizeof(float), region, texels->width,
-                             texels->height);
+            const SDL_GPUTextureRegion region{texture,        0, 0, 0, 0, 0, texels->width,
+                                              texels->height, 1};
+            stage_and_upload(texels->rgba.data(), std::nullopt, texels->rgba.size() * sizeof(float),
+                             region, texels->width, texels->height);
             return;
         }
         if (const CompressedTexture* compressed = plan.compressed) {
@@ -723,9 +722,9 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
 
     std::vector<DecodedRgbdFace> local_predecoded_faces;
     const std::size_t total_faces = static_cast<std::size_t>(mip_count) * layers;
-    std::span<const DecodedRgbdFace> ready_faces =
-        predecoded_faces.size() == total_faces ? predecoded_faces
-                                               : std::span<const DecodedRgbdFace>{};
+    std::span<const DecodedRgbdFace> ready_faces = predecoded_faces.size() == total_faces
+                                                       ? predecoded_faces
+                                                       : std::span<const DecodedRgbdFace>{};
     // Decode any remaining RGBD faces up front so all mip x face slices pack into one transfer buffer.
     if (ready_faces.empty() && has_environment && !environment.specular_rgba16f) {
         local_predecoded_faces.resize(total_faces);
@@ -807,7 +806,8 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
     OwnedSdlTransfer transfer{SDL_CreateGPUTransferBuffer(device, &transfer_info), {device}};
     if (!transfer)
         gpu_error("SDL_CreateGPUTransferBuffer environment");
-    auto* mapped = static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(device, transfer.get(), false));
+    auto* mapped =
+        static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(device, transfer.get(), false));
     if (!mapped)
         gpu_error("SDL_MapGPUTransferBuffer environment");
     for (const EnvFaceSlice& slice : slices) {
@@ -827,8 +827,8 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
             continue;
         const SDL_GPUTextureTransferInfo source{transfer.get(), gpu_u32(slice.offset), slice.width,
                                                 slice.height};
-        const SDL_GPUTextureRegion region{texture, slice.mip, slice.face, 0, 0, 0, slice.width,
-                                          slice.height, 1};
+        const SDL_GPUTextureRegion region{texture, slice.mip,   slice.face,   0, 0,
+                                          0,       slice.width, slice.height, 1};
         SDL_UploadToGPUTexture(copy, &source, &region, false);
     }
     copy.end();

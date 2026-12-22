@@ -73,9 +73,8 @@ struct SdlUiTexturePool {
         return create_frame_texture(device, f, samples, w, h, usage);
     }
 
-    void recycle(SDL_GPUTexture* texture, std::uint32_t w, std::uint32_t h,
-                 SDL_GPUTextureFormat f, SDL_GPUSampleCount samples,
-                 SDL_GPUTextureUsageFlags usage) noexcept {
+    void recycle(SDL_GPUTexture* texture, std::uint32_t w, std::uint32_t h, SDL_GPUTextureFormat f,
+                 SDL_GPUSampleCount samples, SDL_GPUTextureUsageFlags usage) noexcept {
         if (!texture)
             return;
         const std::size_t bytes = estimate_bytes(w, h, f, samples);
@@ -292,8 +291,8 @@ inline void render_ui_composite_sdl_gpu(
                 SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
                 SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
                 SDL_BindGPUFragmentSamplers(pass, 0, &texture, 1);
-                SDL_DrawGPUIndexedPrimitives(pass, composite.index_count, 1,
-                                             composite.first_index, 0, 0);
+                SDL_DrawGPUIndexedPrimitives(pass, composite.index_count, 1, composite.first_index,
+                                             0, 0);
             }
         };
         // Disjoint scissors: the quad lands once on each destination pixel they cover.
@@ -344,9 +343,9 @@ inline void render_ui_composite_sdl_gpu(
             UiFilterTargets<UiFilterSdlResources::Texture>& textures, const auto& plan) {
             for (const auto& draw : plan.draws) {
                 auto& output_tex = textures.output(draw);
-                auto* output = output_tex.ensure(
-                    device, draw.width, draw.height, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-                    &resources.pool);
+                auto* output =
+                    output_tex.ensure(device, draw.width, draw.height,
+                                      SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, &resources.pool);
                 const bool exact_backing = output_tex.backing_width == draw.width &&
                                            output_tex.backing_height == draw.height;
                 SDL_GPUColorTargetInfo attachment{};

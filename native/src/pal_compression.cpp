@@ -162,20 +162,18 @@ private:
     reserve_hint(std::span<const std::uint8_t> input,
                  std::size_t min_reserve = large_inflate_threshold,
                  std::size_t headroom = inflate_trailer_headroom) const noexcept {
-        const std::size_t doubled = input.size() >= max_inflate_reserve / 2u
-                                        ? max_inflate_reserve
-                                        : input.size() * 2u;
+        const std::size_t doubled =
+            input.size() >= max_inflate_reserve / 2u ? max_inflate_reserve : input.size() * 2u;
         const std::size_t fallback =
             std::clamp<std::size_t>(doubled, min_reserve, max_inflate_reserve);
         // RFC 1952 gzip header (ID1=0x1f, ID2=0x8b, CM=8) with trailing 4-byte LE ISIZE.
-        if (bits_ == window_bits + 16 && !started_ && input.size() >= 18u &&
-            input[0] == 0x1fu && input[1] == 0x8bu && input[2] == 0x08u) {
+        if (bits_ == window_bits + 16 && !started_ && input.size() >= 18u && input[0] == 0x1fu &&
+            input[1] == 0x8bu && input[2] == 0x08u) {
             const std::size_t n = input.size();
-            const std::size_t isize =
-                static_cast<std::size_t>(input[n - 4u]) |
-                (static_cast<std::size_t>(input[n - 3u]) << 8u) |
-                (static_cast<std::size_t>(input[n - 2u]) << 16u) |
-                (static_cast<std::size_t>(input[n - 1u]) << 24u);
+            const std::size_t isize = static_cast<std::size_t>(input[n - 4u]) |
+                                      (static_cast<std::size_t>(input[n - 3u]) << 8u) |
+                                      (static_cast<std::size_t>(input[n - 2u]) << 16u) |
+                                      (static_cast<std::size_t>(input[n - 1u]) << 24u);
             if (isize >= input.size() / 2u) {
                 const std::size_t target = isize <= max_inflate_reserve - headroom
                                                ? isize + headroom
@@ -215,13 +213,13 @@ private:
             std::size_t actual_out = 0;
             libdeflate_result result = LIBDEFLATE_BAD_DATA;
             if (bits_ == window_bits + 16) {
-                result = libdeflate_gzip_decompress_ex(decompressor, input.data(), input.size(),
-                                                       out.data(), out.size(), &actual_in,
-                                                       &actual_out);
+                result =
+                    libdeflate_gzip_decompress_ex(decompressor, input.data(), input.size(),
+                                                  out.data(), out.size(), &actual_in, &actual_out);
             } else if (bits_ == window_bits) {
-                result = libdeflate_zlib_decompress_ex(decompressor, input.data(), input.size(),
-                                                       out.data(), out.size(), &actual_in,
-                                                       &actual_out);
+                result =
+                    libdeflate_zlib_decompress_ex(decompressor, input.data(), input.size(),
+                                                  out.data(), out.size(), &actual_in, &actual_out);
             } else if (bits_ == -window_bits) {
                 result = libdeflate_deflate_decompress_ex(decompressor, input.data(), input.size(),
                                                           out.data(), out.size(), &actual_in,
@@ -240,8 +238,8 @@ private:
                 return true;
             }
             if (result == LIBDEFLATE_INSUFFICIENT_SPACE && capacity < max_libdeflate_buffer) {
-                capacity = capacity <= max_libdeflate_buffer / 2u ? capacity * 2u
-                                                                  : max_libdeflate_buffer;
+                capacity =
+                    capacity <= max_libdeflate_buffer / 2u ? capacity * 2u : max_libdeflate_buffer;
                 continue;
             }
             // Partial streaming chunk, multi-member gzip, trailing junk, invalid data, or output
@@ -271,10 +269,9 @@ private:
                         const std::size_t current = combined.capacity();
                         const std::size_t doubled =
                             current <= max_size / 2u ? current * 2u : max_size;
-                        const std::size_t min_grown =
-                            written <= max_size - large_inflate_chunk
-                                ? written + large_inflate_chunk
-                                : max_size;
+                        const std::size_t min_grown = written <= max_size - large_inflate_chunk
+                                                          ? written + large_inflate_chunk
+                                                          : max_size;
                         combined.reserve((std::max)(doubled, min_grown));
                     }
                     const std::size_t step =

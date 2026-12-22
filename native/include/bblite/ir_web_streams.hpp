@@ -270,10 +270,9 @@ inline const Class response_class{"Response",
             [pull, settled](pal::BodyStreamController controller) {
                 if (pull.is<Undefined>())
                     return js::Promise<js::PromiseVoid>::resolved(js::PromiseVoid{});
-                return settled(
-                    call(pull, Value(),
-                         Args{detail::make_builtin(readable_stream_controller_class,
-                                                   HostObject(std::move(controller)))}));
+                return settled(call(pull, Value(),
+                                    Args{detail::make_builtin(readable_stream_controller_class,
+                                                              HostObject(std::move(controller)))}));
             },
             [cancel, settled](js::Nullable<js::Error> reason) {
                 if (cancel.is<Undefined>())
@@ -345,8 +344,8 @@ inline const Class response_class{"Response",
  * packaged one.
  */
 [[nodiscard]] inline Value fetch_function_value() {
-    return Value(Function(
-        js::make_closure(std::tuple<>{}, [](auto&, Value, Args arguments) -> Value {
+    return Value(
+        Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Args arguments) -> Value {
             return fetch_response(web_platform::fetch_response(
                 request_url(argument(arguments, 0)), request_init(argument(arguments, 1))));
         })));
@@ -556,9 +555,7 @@ inline Value response_body(const Value& self, Args) {
     const auto& body = host_of<pal::HttpResponse>(self, "Response.prototype.body")->body;
     return body ? make_builtin(readable_stream_class, HostObject(*body)) : Value(Null{});
 }
-inline Value stream_get_reader_method(const Value& self, Args) {
-    return stream_get_reader(self);
-}
+inline Value stream_get_reader_method(const Value& self, Args) { return stream_get_reader(self); }
 inline Value stream_cancel_method(const Value& self, Args arguments) {
     return stream_cancel(self, argument(arguments, 0));
 }
@@ -572,9 +569,7 @@ inline Value reader_release_lock_method(const Value& self, Args) {
 inline Value controller_enqueue_method(const Value& self, Args arguments) {
     return controller_enqueue(self, argument(arguments, 0));
 }
-inline Value controller_close_method(const Value& self, Args) {
-    return controller_close(self);
-}
+inline Value controller_close_method(const Value& self, Args) { return controller_close(self); }
 inline Value controller_error_method(const Value& self, Args arguments) {
     return controller_error(self, argument(arguments, 0));
 }

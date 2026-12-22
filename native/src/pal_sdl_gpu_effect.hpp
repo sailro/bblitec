@@ -313,10 +313,10 @@ private:
                          [&](const PinnedStageBinding& binding) { return binding.name == name; });
         if (declared == fragment_slots.bindings.end())
             return false;
-        const bool found = std::any_of(
-            wrapper.textures.begin(), wrapper.textures.end(), [&](const EffectTextureSlot& slot) {
-                return slot.binding == declared->binding && slot.set;
-            });
+        const bool found = std::any_of(wrapper.textures.begin(), wrapper.textures.end(),
+                                       [&](const EffectTextureSlot& slot) {
+                                           return slot.binding == declared->binding && slot.set;
+                                       });
         if (!found)
             return false;
     }

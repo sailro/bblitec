@@ -2640,9 +2640,8 @@ public:
     SharedTextureBytes(Storage bytes) : storage_(std::make_shared<Storage>(std::move(bytes))) {}
 
     /** Zero-copy view slice retaining `owner` until overwritten or detached on mutation. */
-    [[nodiscard]] static SharedTextureBytes slice(std::shared_ptr<const void> owner,
-                                                  const std::uint8_t* ptr,
-                                                  std::size_t len) noexcept {
+    [[nodiscard]] static SharedTextureBytes
+    slice(std::shared_ptr<const void> owner, const std::uint8_t* ptr, std::size_t len) noexcept {
         return SharedTextureBytes(std::move(owner), ptr, len);
     }
 
@@ -2724,8 +2723,8 @@ public:
 private:
     SharedTextureBytes(std::shared_ptr<const void> owner, const std::uint8_t* ptr,
                        std::size_t len) noexcept
-        : slice_owner_(len > 0 ? std::move(owner) : nullptr),
-          slice_data_(len > 0 ? ptr : nullptr), slice_size_(len) {}
+        : slice_owner_(len > 0 ? std::move(owner) : nullptr), slice_data_(len > 0 ? ptr : nullptr),
+          slice_size_(len) {}
 
     void detach() {
         if (!storage_) {
@@ -5970,8 +5969,9 @@ struct UiElementRecord {
     /** `ui_pointer_hover`/`ui_pointer_active` as the UI projection's last update applied them. */
     std::uint8_t pointer_states = 0;
 };
-static_assert(std::is_nothrow_move_constructible_v<UiElementRecord>,
-              "UiElementRecord must remain nothrow-movable so vector growth moves without copying.");
+static_assert(
+    std::is_nothrow_move_constructible_v<UiElementRecord>,
+    "UiElementRecord must remain nothrow-movable so vector growth moves without copying.");
 inline constexpr std::uint8_t ui_pointer_hover = 1, ui_pointer_active = 2;
 
 /**

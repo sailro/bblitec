@@ -572,8 +572,8 @@ inline void write_texture_slot(JsonWriter& json, const char* slot, const Texture
         json.end_array();
     } else {
         std::size_t byte_length = texture.bytes.size();
-        std::string digest =
-            payload_digest(std::span<const std::uint8_t>{texture.bytes.data(), texture.bytes.size()});
+        std::string digest = payload_digest(
+            std::span<const std::uint8_t>{texture.bytes.data(), texture.bytes.size()});
         if (!texture.compressed.mips.empty()) {
             byte_length = 0;
             for (const CompressedMipLevel& mip : texture.compressed.mips) {

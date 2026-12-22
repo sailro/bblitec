@@ -421,8 +421,7 @@ UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
         const UiElementRecord& source = ui_element(engine, node);
         if (source.markup_owner.value != invalid_handle || !source.inner_rml.empty() ||
             !source.markup_children.empty())
-            throw std::runtime_error(
-                "Cloning innerHTML content requires an authored markup tree.");
+            throw std::runtime_error("Cloning innerHTML content requires an authored markup tree.");
         if (source.canvas || source.external_gpu_canvas || source.tag == "script" ||
             source.file_input || source.download_url.slot != invalid_handle ||
             static_cast<bool>(source.selected_file))

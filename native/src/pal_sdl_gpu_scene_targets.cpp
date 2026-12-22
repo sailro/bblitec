@@ -66,10 +66,10 @@ void create_msaa_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32
     // multisample texture carrying any read usage; libsdl-org/SDL#15838
     // relaxes that to COMPUTE_STORAGE_WRITE only and gives D3D12 a
     // TEXTURE2DMS shader-resource view.
-    state.msaa_color = create_frame_texture(
-        state.device, format, state.sample_count, width, height,
-        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ, 1, false, 1,
-        optimized_clear);
+    state.msaa_color = create_frame_texture(state.device, format, state.sample_count, width, height,
+                                            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                                                SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ,
+                                            1, false, 1, optimized_clear);
     state.msaa_color_width = width;
     state.msaa_color_height = height;
 }
@@ -79,10 +79,10 @@ void create_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t wi
     if (state.color && state.color_width == width && state.color_height == height)
         return;
     release_sized_texture(state, state.color, state.color_width, state.color_height);
-    state.color = create_frame_texture(
-        state.device, format, SDL_GPU_SAMPLECOUNT_1, width, height,
-        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, canvas, 1,
-        optimized_clear);
+    state.color =
+        create_frame_texture(state.device, format, SDL_GPU_SAMPLECOUNT_1, width, height,
+                             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1,
+                             canvas, 1, optimized_clear);
     state.color_width = width;
     state.color_height = height;
 }
@@ -424,19 +424,19 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
             target.sampled_color =
                 samples == SDL_GPU_SAMPLECOUNT_1
                     ? target.color
-                    : create_frame_texture(
-                          state.device, color_format, SDL_GPU_SAMPLECOUNT_1, target.width,
-                          target.height,
-                          SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1,
-                          false, 1, color_clear);
+                    : create_frame_texture(state.device, color_format, SDL_GPU_SAMPLECOUNT_1,
+                                           target.width, target.height,
+                                           SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                                               SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                           1, false, 1, color_clear);
         }
         if (record.has_depth) {
             // A shadow map states its own format: the pinned generator
             // creates `depth32float` where every other attachment takes the
             // device's own preferred sampled-depth format.
-            const SdlOptimizedClear depth_clear{
-                std::nullopt,
-                record.shadow_map ? pass_depth_clear(true) : upstream::pinned_depth_clear};
+            const SdlOptimizedClear depth_clear{std::nullopt, record.shadow_map
+                                                                  ? pass_depth_clear(true)
+                                                                  : upstream::pinned_depth_clear};
             target.depth = create_frame_texture(
                 state.device, target.depth_format, samples, target.width, target.height,
                 SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
