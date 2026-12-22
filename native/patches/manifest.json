@@ -107,6 +107,13 @@
       "variants": ["all"]
     },
     {
+      "library": "rmlui",
+      "file": "native/patches/rmlui/0010-appended-style-sheet-relink.patch",
+      "purpose": "Appended style sheets: a container that repeats the document's media blocks and appends to them extends the compiled style sheet in place, keeps the cached element definitions of unchanged node sets, and keeps the layout cache until an element already styled takes another definition",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["all"]
+    },
+    {
       "library": "dawn",
       "file": "native/patches/dawn/0001-android-surface-loss.patch",
       "purpose": "Report Android Vulkan surface loss at the next acquisition without losing the device",
