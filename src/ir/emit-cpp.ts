@@ -8356,9 +8356,11 @@ class ProgramEmitter {
                     const callee = value.callee;
                     if (value.optional) return undefined;
                     if (callee.kind === "intrinsic") {
+                        // A method reads its receiver, which may throw,
+                        // before its arguments.
                         if (callee.receiver !== undefined) {
                             const receiver = first(callee.receiver);
-                            if (receiver !== "none") return receiver;
+                            return receiver === "none" ? undefined : receiver;
                         }
                     } else if (
                         callee.kind !== "function" ||
@@ -8371,7 +8373,6 @@ class ProgramEmitter {
                         if (given !== "none") return given;
                     }
                     return callee.kind === "intrinsic" &&
-                        callee.receiver === undefined &&
                         callee.name.startsWith("Math.") &&
                         callee.name !== "Math.random" &&
                         value.arguments.every((argument) =>
@@ -8388,12 +8389,15 @@ class ProgramEmitter {
                         value.operator === "??"
                     )
                         return undefined;
+                    // An element store checks its object and key, and a
+                    // compound one reads the element, before the value.
                     if (target.kind === "element") {
                         const object = first(target.object);
                         if (object !== "none") return object;
                         const index = first(target.index);
-                        if (index !== "none") return index;
-                    } else if (target.kind !== "local" || !plain(target.local))
+                        return index === "none" ? undefined : index;
+                    }
+                    if (target.kind !== "local" || !plain(target.local))
                         return undefined;
                     const stored = first(value.value);
                     return stored === "none" ? undefined : stored;

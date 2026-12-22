@@ -405,6 +405,55 @@ console.log(sum(), order, early(), guard(1), bump(), mixed(), hooks[0]!(), calls
     return expectNodeOutput(t, "settled", cpp, source);
 });
 
+test("a compound element store reads its element before the checked constant its value reads", (t) => {
+    // The getter of `store.v` runs before the read of `late` fails.
+    const source = `
+const seen: string[] = [];
+const store: Record<string, number> = {};
+Object.defineProperty(store, "v", {
+    get() { seen.push("get"); return 1; },
+    set(n: number) { seen.push("set " + n); },
+});
+function add(obj: Record<string, number>, k: string): number {
+    obj[k] += late[0]!;
+    return late[1]!;
+}
+try { add(store, "v"); } catch { seen.push("unset"); }
+const late = new Float64Array(2);
+late[0] = 2;
+late[1] = 3;
+console.log(add(store, "v"), seen.join());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "settled-element-store.ts",
+    });
+    assert.match(cpp, /g\d+_late\.ref\("late"\)/);
+    assert.doesNotMatch(cpp, /auto& t\d+ = g\d+_late\.ref\("late"\)/);
+    return expectNodeOutput(t, "settled-element-store", cpp, source);
+});
+
+test("a method call reads its receiver before the checked constant its argument reads", (t) => {
+    // The call on `null` fails before the read of `late` does.
+    const source = `
+function append(arr: number[] | null): number {
+    (arr as number[]).push(late[0]!);
+    return late[1]!;
+}
+let order = "";
+try { append(null); } catch (error) { order += (error as Error).name; }
+const late = new Float64Array(2);
+late[1] = 3;
+const list: number[] = [];
+console.log(order, append(list), list.join());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "settled-receiver.ts",
+    });
+    assert.match(cpp, /g\d+_late\.ref\("late"\)/);
+    assert.doesNotMatch(cpp, /auto& t\d+ = g\d+_late\.ref\("late"\)/);
+    return expectNodeOutput(t, "settled-receiver", cpp, source);
+});
+
 test("the access sites of a unit share one block of inline caches their thread makes at its first access", (t) => {
     const source = `
 class Counter {
