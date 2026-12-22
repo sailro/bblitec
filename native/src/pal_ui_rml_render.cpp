@@ -56,11 +56,49 @@ template <typename Job> static void run_ui_native_batch(std::size_t count, const
         };
         Batch batch(job, count);
         {
-            // Leaving this scope withdraws the helpers no worker started and awaits the others.
-            std::vector<NativeWork<void>> helpers;
-            helpers.reserve(helper_count);
-            for (std::size_t helper = 0; helper < helper_count; ++helper)
-                helpers.push_back(start_native_work([&batch] { batch.drain(); }));
+            // Submit lightweight NativeWorkItem helpers directly instead of std::promise-backed
+            // NativeWork<void>: withdrawn helpers never synthesize a broken_promise future_error
+            // (avoiding both per-helper heap/exception churn and clang-cl's copyFn=0 ThrowInfo
+            // double-free on std::future_error).
+            class BatchHelper final : public detail::NativeWorkItem {
+            public:
+                explicit BatchHelper(Batch& target) noexcept : batch_(target) {}
+                void release() noexcept override {}
+                void finish() noexcept {
+                    if (withdraw())
+                        return;
+                    std::unique_lock lock(mutex_);
+                    ended_.wait(lock, [&] { return done_; });
+                }
+
+            private:
+                void execute() override {
+                    batch_.drain();
+                    {
+                        const std::lock_guard lock(mutex_);
+                        done_ = true;
+                    }
+                    ended_.notify_all();
+                }
+
+                Batch& batch_;
+                std::mutex mutex_;
+                std::condition_variable ended_;
+                bool done_ = false;
+            };
+            struct HelperGuard {
+                std::vector<std::shared_ptr<BatchHelper>> helpers;
+                ~HelperGuard() {
+                    for (const auto& helper : helpers)
+                        helper->finish();
+                }
+            } guard;
+            guard.helpers.reserve(helper_count);
+            for (std::size_t helper = 0; helper < helper_count; ++helper) {
+                auto item = std::make_shared<BatchHelper>(batch);
+                guard.helpers.push_back(item);
+                NativeWorkers::instance().submit(std::move(item));
+            }
             batch.drain();
         }
         if (batch.failure)
