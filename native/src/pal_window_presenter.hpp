@@ -60,6 +60,13 @@ public:
     /** Select presentation pacing before the first frame; the host owns the display clock. */
     virtual void set_display_paced(bool) {}
     virtual bool can_present() = 0;
+    /**
+     * Has `wake` run, on any thread, once a presentation `can_present` refused may be possible
+     * again. False when this presenter never runs it: its host polls `can_present`. Replacing
+     * the callback, also by an empty one, returns once the previous one neither runs nor will
+     * run, so the caller holds no lock that `wake` takes.
+     */
+    virtual bool set_wake_callback(std::function<void()> /*wake*/) { return false; }
     virtual bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                          const std::string& capture) = 0;
     virtual bool present_with_ui_change(std::span<const WindowCanvasFrame> frames,

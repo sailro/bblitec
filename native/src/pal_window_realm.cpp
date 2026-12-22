@@ -587,6 +587,11 @@ struct WindowServices final : CanvasProvider, std::enable_shared_from_this<Windo
     // A synchronous measurement can expose a layout that is not yet a paint.
     std::atomic<bool> layout_awaits_render = false;
     /**
+     * The presenter's wake callback ran (`WindowPresenter::set_wake_callback`): the
+     * presentation it refused may be possible. Cleared by the display before it asks again.
+     */
+    std::atomic<bool> presenter_wake = false;
+    /**
      * The revision a rendering update published its frame's document at without waiting
      * (`DocumentPublication::frame`): the display's update that completes it clears
      * `layout_awaits_render`. Guarded by `mutex`.
@@ -2536,6 +2541,28 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 }
                 services->wake.notify_all();
             };
+            // A presenter that can tell when the GPU work that kept it from presenting completed
+            // wakes this thread instead of being polled. Its callback owns `services`, whose
+            // graphics device owns the presenter: detached when this realm's services go.
+            bool presenter_wakes = false;
+            const auto attach_presenter_wake = [&] {
+                presenter_wakes = presenter->set_wake_callback([services] {
+                    services->presenter_wake.store(true);
+                    {
+                        std::lock_guard lock(services->mutex);
+                    }
+                    services->wake.notify_all();
+                });
+            };
+            struct DetachPresenterWake {
+                const std::shared_ptr<WindowPresenter>& presenter;
+                ~DetachPresenterWake() {
+                    if (presenter)
+                        presenter->set_wake_callback({});
+                }
+            } detach_presenter_wake{presenter};
+            if (presenter)
+                attach_presenter_wake();
             // Start off-thread GPU device creation (when supported by the backend) before
             // starting the application realm and RmlUi runtime. Declared before `application`
             // and `Stop` so teardown joins `application` first, then joins/destroys any
@@ -2807,6 +2834,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (!presenter)
                         throw std::runtime_error("Requested Window GPU backend is unavailable.");
                     presenter->set_display_paced(compositor_clock.available());
+                    attach_presenter_wake();
                 } catch (...) {
                     services->set_graphics_error(std::current_exception());
 #if BBLITE_HAS_AUDIO
@@ -3495,11 +3523,15 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
                         return finished || compositor_clock.has_latest() ||
                                display_request_pending() || services->hit_point.has_value() ||
+                               services->presenter_wake.load() ||
                                (repaint_batch && repaint_batch->ready());
                     });
                 };
                 // Release completed image leases before waking their producers, and latch any
                 // pending compositor heartbeat so a finished live frame can tick immediately.
+                // The presenter's wake is cleared before it is asked: one that follows a
+                // refusal ends the wait this turn sleeps in.
+                services->presenter_wake.store(false);
                 const bool presenter_ready = complete_presenter(false) && presenter->can_present();
                 latch_heartbeat();
                 const bool interactive_live_canvas =
@@ -3976,11 +4008,19 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
                             return finished || display_request_pending() ||
                                    services->hit_point.has_value() ||
+                                   services->presenter_wake.load() ||
                                    (presenter_ready && compositor_clock.has_latest());
                         });
                     } else if (!did_present || (!next_repaint && !overlapped_tick)) {
                         wait_for_compositor_or_request();
                     }
+                } else if (presenter_wakes && !presenter_ready) {
+                    // The presenter's frames in flight keep it from presenting: its wake ends
+                    // the delay.
+                    std::unique_lock lock(services->mutex);
+                    services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                        return finished || services->presenter_wake.load();
+                    });
                 } else {
                     SDL_Delay(1);
                 }

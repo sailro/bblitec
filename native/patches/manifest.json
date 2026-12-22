@@ -391,6 +391,13 @@
       "variants": ["vcpkg", "trimmed"]
     },
     {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-wait-fences-unlocked.patch",
+      "purpose": "D3D12 fence waits sleep on a pooled event of each wait without the submit lock, holding a reference on their fences, so a wait stalls no submission, concurrent waits on a fence all wake, a failed wait leaves no lock held, and a query agrees with a wait on a removed device",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
       "library": "sdl3-image",
       "file": "native/vcpkg-overlay-ports/sdl3-image/dependencies.diff",
       "purpose": "vcpkg's dependency discovery for SDL_image codecs",

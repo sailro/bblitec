@@ -8,7 +8,13 @@
 #include "pal_sdl_gpu_timestamp.hpp"
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
 #include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -186,6 +192,103 @@ struct WindowGpuPassProfiler {
     }
 };
 
+/**
+ * Waits, on a thread of its own, for the fence that keeps the presenter from presenting, then
+ * runs the wake callback: the presenter's host sleeps until that submission completes instead
+ * of polling `SDL_QueryGPUFence`. D3D12 and Vulkan only: their `SDL_WaitForGPUFences` sleeps
+ * without the device's submission lock (D3D12 by `d3d12-wait-fences-unlocked.patch`), while
+ * `METAL_ReleaseFence` clears the command buffer another holder of the fence waits on.
+ */
+class SdlFenceWaiter {
+public:
+    static bool supported(SDL_GPUDevice* device) {
+        const char* driver = SDL_GetGPUDeviceDriver(device);
+        return driver &&
+               (std::strcmp(driver, "direct3d12") == 0 || std::strcmp(driver, "vulkan") == 0);
+    }
+
+    explicit SdlFenceWaiter(SDL_GPUDevice* device)
+        : device_(device), thread_([this] { run(); }) {}
+    SdlFenceWaiter(const SdlFenceWaiter&) = delete;
+    SdlFenceWaiter& operator=(const SdlFenceWaiter&) = delete;
+    /** Joins after the wait in progress, which ends when its submission completes. */
+    ~SdlFenceWaiter() {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        armed_.notify_all();
+        thread_.join();
+    }
+
+    /** Returns once the previous callback neither runs nor will run. */
+    void set_wake(std::function<void()> wake) {
+        std::lock_guard lock(wake_mutex_);
+        wake_.swap(wake);
+    }
+
+    /**
+     * Runs the callback once `fence` completes, also when it already has. The fence being
+     * waited for is not armed twice: the callback its wait ends with covers both requests.
+     */
+    void arm(std::shared_ptr<OwnedSdlFence> fence) {
+        {
+            std::lock_guard lock(mutex_);
+            if (failed_ || fence == waiting_ || fence == pending_)
+                return;
+            // The fence this one replaces is released after the lock.
+            pending_.swap(fence);
+        }
+        armed_.notify_one();
+    }
+
+private:
+    void run() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            armed_.wait(lock, [&] { return stopping_ || pending_; });
+            if (stopping_)
+                return;
+            waiting_ = std::exchange(pending_, nullptr);
+            // Its own reference: the presenter may release the fence while it is waited for.
+            std::shared_ptr<OwnedSdlFence> fence = waiting_;
+            lock.unlock();
+            const bool completed = wait_sdl_gpu_fence(device_, fence->get());
+            if (!completed)
+                std::fprintf(stderr,
+                             "[window-present] SDL_WaitForGPUFences failed, the presenter is "
+                             "polled from now on: %s\n",
+                             SDL_GetError());
+            fence.reset();
+            lock.lock();
+            // A failed wait may fail at once every time: no later fence is waited for.
+            failed_ = failed_ || !completed;
+            waiting_.reset();
+            lock.unlock();
+            {
+                std::lock_guard wake_lock(wake_mutex_);
+                if (wake_)
+                    wake_();
+            }
+            lock.lock();
+        }
+    }
+
+    SDL_GPUDevice* device_;
+    std::mutex mutex_;
+    std::condition_variable armed_;
+    /** The next fence to wait for, and the one being waited for. Guarded by `mutex_`. */
+    std::shared_ptr<OwnedSdlFence> pending_;
+    std::shared_ptr<OwnedSdlFence> waiting_;
+    bool failed_ = false;
+    bool stopping_ = false;
+    /** Held while the callback runs, so that replacing it waits for the run to end. */
+    std::mutex wake_mutex_;
+    std::function<void()> wake_;
+    /** Last: the thread reads the members above. */
+    std::thread thread_;
+};
+
 class SdlWindowPresenter final : public WindowPresenter {
 public:
     using Device = std::unique_ptr<SDL_GPUDevice, decltype(&SDL_DestroyGPUDevice)>;
@@ -230,6 +333,8 @@ public:
         }
     }
     ~SdlWindowPresenter() override {
+        // The fence waiter uses the device: it is joined, and its fences released, first.
+        fence_waiter_.reset();
         // The fences and image owners below still belong to the submissions if the wait fails.
         if (!SDL_WaitForGPUIdle(device_.get()))
             terminate_after("Window SDL_WaitForGPUIdle", SDL_GetError());
@@ -246,9 +351,24 @@ public:
 
     bool can_present() override {
         while (!in_flight_.empty() &&
-               SDL_QueryGPUFence(device_.get(), in_flight_.front().raw_fence()))
+               SDL_QueryGPUFence(device_.get(), in_flight_.front().fence->get()))
             in_flight_.pop_front();
-        return in_flight_.size() < 3;
+        if (in_flight_.size() < 3)
+            return true;
+        // The oldest submission's completion makes room: a fence that completed since the
+        // query above still runs the wake callback.
+        if (fence_waiter_)
+            fence_waiter_->arm(in_flight_.front().fence);
+        return false;
+    }
+    bool set_wake_callback(std::function<void()> wake) override {
+        if (!SdlFenceWaiter::supported(device_.get()))
+            return false;
+        if (!fence_waiter_ && wake)
+            fence_waiter_ = std::make_unique<SdlFenceWaiter>(device_.get());
+        if (fence_waiter_)
+            fence_waiter_->set_wake(std::move(wake));
+        return true;
     }
     bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                  const std::string& capture) override {
@@ -280,10 +400,9 @@ public:
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass Window resize clear");
             pass.end();
-            Fence fence(command.submit_with_fence(), {device_.get()});
-            if (!fence)
-                gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence Window resize clear");
-            in_flight_.push_back({std::move(fence), nullptr, {}});
+            in_flight_.push_back(
+                {submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window resize clear"),
+                 {}});
             return false;
         }
         const double swapchain_acquired = cpu_profile_ ? monotonic_milliseconds() : 0;
@@ -377,14 +496,11 @@ public:
                 gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence Window");
             }
             shared_fence->reset(submitted);
-            in_flight_.push_back(
-                {Fence(nullptr, {device_.get()}), std::move(shared_fence),
-                 {frames.begin(), frames.end()}});
+            in_flight_.push_back({std::move(shared_fence), {frames.begin(), frames.end()}});
         } else {
-            Fence fence(command.submit_with_fence(), {device_.get()});
-            if (!fence)
-                gpu_error("SDL_SubmitGPUCommandBufferAndAcquireFence Window");
-            in_flight_.push_back({std::move(fence), nullptr, {frames.begin(), frames.end()}});
+            in_flight_.push_back(
+                {submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window"),
+                 {frames.begin(), frames.end()}});
         }
         if (cpu_profile_) {
             const double finished = monotonic_milliseconds();
@@ -451,15 +567,18 @@ private:
         }
     }
 
-    using Fence = std::unique_ptr<SDL_GPUFence, SdlGpuDeleter<SDL_GPUFence, SDL_ReleaseGPUFence>>;
-    struct InFlight {
-        Fence fence;
-        std::shared_ptr<OwnedSdlFence> shared_fence;
-        std::vector<WindowCanvasFrame> leases;
+    std::shared_ptr<OwnedSdlFence> submit(SdlGpuCommand& command, const char* operation) {
+        auto fence = std::make_shared<OwnedSdlFence>(
+            command.submit_with_fence(), OwnedSdlFence::deleter_type{device_.get()});
+        if (!*fence)
+            gpu_error(operation);
+        return fence;
+    }
 
-        SDL_GPUFence* raw_fence() const noexcept {
-            return shared_fence ? shared_fence->get() : fence.get();
-        }
+    struct InFlight {
+        /** Shared with the fence waiter and with a GPU pass profile's readback. */
+        std::shared_ptr<OwnedSdlFence> fence;
+        std::vector<WindowCanvasFrame> leases;
     };
     SDL_Window* window_;
     Device device_;
@@ -469,6 +588,8 @@ private:
     std::optional<SDL_GPUSampleCount> ui_samples_;
     UiSdlReadableSurface composite_;
     std::deque<InFlight> in_flight_;
+    /** Created with the first wake callback, where `SdlFenceWaiter::supported`. */
+    std::unique_ptr<SdlFenceWaiter> fence_waiter_;
     WindowGpuPassProfiler gpu_pass_profiler_;
     SDL_GPUPresentMode present_mode_ = SDL_GPU_PRESENTMODE_VSYNC;
     const bool cpu_profile_ = environment_variable("BBLITE_CPU_PROFILE") == "1";
