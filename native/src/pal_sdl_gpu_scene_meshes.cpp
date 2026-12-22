@@ -15,6 +15,8 @@
 #include <bblite/features/mesh_opacity.hpp>
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/shadows_csm.hpp>
+#include <bblite/features/thin_instance_gpu_culling.hpp>
+#include <bblite/features/thin_instances.hpp>
 
 #include "pal_sdl_gpu_scene.hpp"
 #include "pal_scene_synchronize.hpp"
