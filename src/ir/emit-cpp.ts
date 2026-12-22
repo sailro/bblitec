@@ -2158,11 +2158,15 @@ class ProgramEmitter {
         this.findReceivers();
         this.findPrivateNames();
         this.accessorNames = accessorNames(program);
+        const spelled = (fn: IrFunction): boolean =>
+            !engineProgram?.absorbed.has(fn);
         this.stackStructs = findStackStructs(program, storage, {
             defined: (fn) =>
                 fn !== program.entry &&
                 !this.constructors.has(fn) &&
-                !engineProgram?.absorbed.has(fn),
+                spelled(fn),
+            spelled,
+            exits: (fn) => this.blockDefinitelyExits(fn.body),
             variable: (local) =>
                 !this.globals.has(local) && !this.isEngineLocal(local),
             fieldOwner: (object) =>
@@ -10662,18 +10666,24 @@ class ProgramEmitter {
                         held: member.held,
                     };
                 }
-                // A field of a struct on the stack: its own, whatever an
-                // engine object's property of that name is.
+                // A field of a struct on the stack, read through the
+                // local's address: its own, whatever an engine object's
+                // property of that name is.
                 if (
                     owner.kind === "local" &&
                     this.stackStructs.locals.has(owner.local)
-                )
-                    return this.propertyRead(
-                        this.spell(expression.object, scope),
+                ) {
+                    const struct = this.readLocal(owner.local, scope, node);
+                    const member = this.nativeField(
+                        structOf(struct.held)!,
                         expression.name,
                         node,
-                        expression,
                     );
+                    return {
+                        cpp: `${struct.cpp}->${member.cpp}`,
+                        held: member.held,
+                    };
+                }
                 const field = this.staticField(
                     expression.object,
                     expression.name,

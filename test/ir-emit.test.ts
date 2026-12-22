@@ -5999,3 +5999,60 @@ console.log(mixed(), ordered());`;
     assert.match(cpp, /native_\d+ l\d+_p_struct = f\d+_thrower_struct\(/);
     return expectNodeOutput(t, "struct-call-sites", cpp, source);
 });
+
+test("keeps the reference of a function whose body may end without a return, as Node does", (t) => {
+    const source = `interface Hit { x: number; y: number }
+function maybeHit(ok: boolean): Hit | undefined {
+    if (ok) return { x: 1, y: 2 };
+}
+function sureHit(ok: boolean): Hit {
+    if (ok) return { x: 3, y: 4 };
+    else return { x: 5, y: 6 };
+}
+function read(): number {
+    const maybe = maybeHit(true)!;
+    const sure = sureHit(false);
+    return maybe.x + maybeHit(true)!.y + sure.x + sureHit(true).y;
+}
+console.log(read());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-fall-through.ts",
+    });
+    // The end of `maybeHit` gives undefined, which no struct by value
+    // holds: it has no such body, and its calls hold its reference.
+    assert.doesNotMatch(cpp, /f\d+_maybeHit_struct\(/);
+    assert.match(
+        cpp,
+        /bbl::js::Ref<native_\d+> l\d+_maybe = f\d+_maybeHit\(true\);/,
+    );
+    assert.match(cpp, /f\d+_maybeHit\(true\)->f1_y/);
+    // Every path of `sureHit` returns a literal.
+    assert.match(
+        cpp,
+        /native_\d+ l\d+_sure_struct = f\d+_sureHit_struct\(false\);/,
+    );
+    assert.match(cpp, /f\d+_sureHit_struct\(true\)\.f1_y/);
+    return expectNodeOutput(t, "struct-fall-through", cpp, source);
+});
+
+test("reads the fields of a struct on the stack as its own, whatever engine object its type names, as Node does", (t) => {
+    const source = `function area(): number {
+    const bitmap = { width: 10, height: 20 } as unknown as ImageBitmap;
+    return bitmap.width * bitmap.height;
+}
+console.log(area());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-on-stack-typed.ts",
+    });
+    assert.match(
+        cpp,
+        /native_(\d+) (l\d+_bitmap)_struct = native_\1\{\.f0_width = 10\.0, \.f1_height = 20\.0\};\s+\[\[maybe_unused\]\] native_\1\* const \2 = &\2_struct;/,
+    );
+    // No image bitmap is read off the struct, and none is boxed for it.
+    assert.match(
+        cpp,
+        /return \(l\d+_bitmap->f0_width \* l\d+_bitmap->f1_height\);/,
+    );
+    assert.doesNotMatch(cpp, /bbl::ir::image_bitmap\(/);
+    return expectNodeOutput(t, "struct-on-stack-typed", cpp, source);
+});

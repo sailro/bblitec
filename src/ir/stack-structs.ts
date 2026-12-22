@@ -7,10 +7,11 @@
  *   object of a field read or store: no value, argument, comparison,
  *   element, closure or other place holds the object.
  * - A function called by name whose every `return` gives an object
- *   literal: a call of it whose result only such a local or a field read
- *   takes calls its body, which returns the struct by value. Every other
- *   call, and the function as a value, keeps the reference its allocating
- *   wrapper returns.
+ *   literal, and whose body ends on no path without one or a `throw`: a
+ *   call of it whose result only such a local or a field read takes calls
+ *   its body, which returns the struct by value. Every other call, and the
+ *   function as a value, keeps the reference its allocating wrapper
+ *   returns.
  *
  * Both are decided per call site and per local: no caller changes what
  * another one gets.
@@ -43,6 +44,10 @@ export interface StackStructs {
 export interface StackStructEmission {
     /** Whether `fn` is defined as a function a call calls by name: no entry, constructor or function emission absorbs. */
     defined(fn: IrFunction): boolean;
+    /** Whether `fn`'s body is spelled: no function emission absorbs. */
+    spelled(fn: IrFunction): boolean;
+    /** Whether `fn`'s body leaves by `return` or `throw` on every path: its end, which returns undefined, is never reached. */
+    exits(fn: IrFunction): boolean;
     /** Whether `local` is a variable of its function's body: no global, no engine object. */
     variable(local: IrLocal): boolean;
     /** Whether a property of `object` is its struct's field: no engine spelling reads or stores it. */
@@ -104,7 +109,7 @@ export function findStackStructs(
     /**
      * Whether every `return` of `fn` gives an object literal its result's
      * struct holds, none through a `finally` block (whose pending return
-     * holds a reference).
+     * holds a reference), and its body's end gives no undefined.
      */
     const returnsLiteral = (fn: IrFunction): boolean => {
         const known = returning.get(fn);
@@ -115,6 +120,7 @@ export function findStackStructs(
             !fn.async &&
             !fn.generator &&
             emission.defined(fn) &&
+            emission.exits(fn) &&
             storage.reachable(fn);
         let returns = 0;
         if (struct !== undefined && answer)
@@ -169,6 +175,7 @@ export function findStackStructs(
             program.startup.includes(fn) ||
             fn.async ||
             fn.generator ||
+            !emission.spelled(fn) ||
             !storage.reachable(fn)
         )
             continue;
