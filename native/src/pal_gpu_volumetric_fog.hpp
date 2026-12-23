@@ -1006,6 +1006,33 @@ struct VolumetricFogFramePrep {
 };
 
 template <class UploadMask>
+inline bool sync_volumetric_fog_volume_masks(VolumetricFogCpuState& cpu,
+                                             const VolumetricFogRecord& fog, const Engine& engine,
+                                             UploadMask&& upload_mask) {
+    if (!fog.volumes_enabled || fog.volume_mask_count == 0)
+        return false;
+    if (cpu.uploaded_volume_mask_ids.size() < fog.volume_mask_count) {
+        cpu.uploaded_volume_mask_ids.resize(fog.volume_mask_count, 0);
+    }
+    bool uploaded_any = false;
+    for (const FogVolumeHandle vh : fog.volumes) {
+        if (vh.value >= engine.fog_volumes.size())
+            continue;
+        const FogVolumeRecord& vr = engine.fog_volumes[vh.value];
+        if (vr.mask_slot == 0 || vr.mask_slot > fog.volume_mask_count || !vr.density_mask_texture) {
+            continue;
+        }
+        const std::size_t idx = vr.mask_slot - 1u;
+        if (cpu.uploaded_volume_mask_ids[idx] != vr.density_mask_texture->identity) {
+            upload_mask(idx, *vr.density_mask_texture);
+            cpu.uploaded_volume_mask_ids[idx] = vr.density_mask_texture->identity;
+            uploaded_any = true;
+        }
+    }
+    return uploaded_any;
+}
+
+template <class UploadMask>
 [[nodiscard]] inline VolumetricFogFramePrep
 prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog,
                              const Engine& engine, const Scene& scene, const CameraRecord& camera,
@@ -1123,25 +1150,8 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
         pack_fog_volumes(cpu.volumes_data, fog, engine, camera, grid);
         prep.volumes_changed =
             commit_block(cpu.volumes_data, cpu.uploaded_volumes, cpu.volumes_initialized);
-        if (fog.volume_mask_count > 0) {
-            if (cpu.uploaded_volume_mask_ids.size() < fog.volume_mask_count) {
-                cpu.uploaded_volume_mask_ids.resize(fog.volume_mask_count, 0);
-            }
-            for (const FogVolumeHandle vh : fog.volumes) {
-                if (vh.value >= engine.fog_volumes.size())
-                    continue;
-                const FogVolumeRecord& vr = engine.fog_volumes[vh.value];
-                if (vr.mask_slot == 0 || vr.mask_slot > fog.volume_mask_count ||
-                    !vr.density_mask_texture) {
-                    continue;
-                }
-                const std::size_t idx = vr.mask_slot - 1u;
-                if (cpu.uploaded_volume_mask_ids[idx] != vr.density_mask_texture->identity) {
-                    upload_mask(idx, *vr.density_mask_texture);
-                    cpu.uploaded_volume_mask_ids[idx] = vr.density_mask_texture->identity;
-                    prep.volumes_changed = true;
-                }
-            }
+        if (sync_volumetric_fog_volume_masks(cpu, fog, engine, upload_mask)) {
+            prep.volumes_changed = true;
         }
     }
 
