@@ -2,7 +2,7 @@
 #include <cassert>
 
 namespace bbl {
-std::string asset_path(const std::string& path) { return "artifacts/ui-object-fit/" + path; }
+std::string asset_path(const std::string& path) { return "artifacts/ui-object-fit-layout/" + path; }
 } // namespace bbl
 namespace bbl::pal {
 std::string environment_variable(const char*) { return {}; }

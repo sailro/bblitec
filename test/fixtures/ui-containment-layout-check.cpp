@@ -1,14 +1,15 @@
 #include <SDL3/SDL.h>
-// Match the browser fixture's deviceScaleFactor=1 independently of the host display.
+// Measure at deviceScaleFactor=1 independently of the host display.
 static float fixture_display_scale(SDL_Window*) { return 1.f; }
 #define SDL_GetWindowDisplayScale fixture_display_scale
 #include "pal_ui_rml.cpp"
 #undef SDL_GetWindowDisplayScale
-#include "cases.hpp"
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 #include <vector>
 
 namespace bbl::pal {
@@ -18,6 +19,62 @@ std::string asset_path(std::string_view) {
 std::string environment_variable(const char*) { return {}; }
 double performance_milliseconds() { return 0; }
 } // namespace bbl::pal
+
+namespace {
+
+struct ContainCase {
+    std::string_view name;
+    std::string_view contain;
+    std::array<std::array<double, 4>, 4> rects;
+    int under_hit;
+    int wide_hit;
+};
+
+constexpr std::string_view contain_host_style =
+    "display:flow-root;position:relative;width:400px;height:120px;font-size:0;line-height:0;";
+constexpr std::string_view contain_box_style =
+    "margin:20px 0 0 30px;width:100px;height:50px;padding:5px;border:2px solid black;"
+    "background:white";
+constexpr std::array<std::string_view, 3> contain_child_styles{
+    "position:absolute;left:7px;top:9px;width:10px;height:10px",
+    "width:200px;height:10px",
+    "position:relative;z-index:-1;width:20px;height:20px",
+};
+
+// Box border-box is (30, 20, 114, 64), padding origin (32, 22), content origin (37, 27).
+// Layout/paint containment traps the absolute child at (32+7, 22+9) and establishes a
+// stacking context so the z-index:-1 child paints above the box background (under_hit=1).
+// Paint containment additionally clips the wide child past the box border edge (wide_hit=0).
+constexpr std::array<ContainCase, 6> contain_cases{{
+    {"none", "", {{{30, 20, 114, 64}, {7, 9, 10, 10}, {37, 27, 200, 10}, {37, 37, 20, 20}}}, 0, 1},
+    {"layout",
+     "layout",
+     {{{30, 20, 114, 64}, {39, 31, 10, 10}, {37, 27, 200, 10}, {37, 37, 20, 20}}},
+     1,
+     1},
+    {"paint",
+     "paint",
+     {{{30, 20, 114, 64}, {39, 31, 10, 10}, {37, 27, 200, 10}, {37, 37, 20, 20}}},
+     1,
+     0},
+    {"content",
+     "content",
+     {{{30, 20, 114, 64}, {39, 31, 10, 10}, {37, 27, 200, 10}, {37, 37, 20, 20}}},
+     1,
+     0},
+    {"style",
+     "style",
+     {{{30, 20, 114, 64}, {7, 9, 10, 10}, {37, 27, 200, 10}, {37, 37, 20, 20}}},
+     0,
+     1},
+    {"layout-paint-style",
+     "layout paint style",
+     {{{30, 20, 114, 64}, {39, 31, 10, 10}, {37, 27, 200, 10}, {37, 37, 20, 20}}},
+     1,
+     0},
+}};
+
+} // namespace
 
 int main() {
     using namespace bbl;
@@ -59,7 +116,7 @@ int main() {
                 equal = equal && std::abs(actual[lane] - test.rects[part][lane]) < 0.02;
             if (!equal) {
                 ++failures;
-                std::fprintf(stderr, "%s part %zu: native %g %g %g %g; browser %g %g %g %g\n",
+                std::fprintf(stderr, "%s part %zu: native %g %g %g %g; expected %g %g %g %g\n",
                              test.name.data(), part, actual[0], actual[1], actual[2], actual[3],
                              test.rects[part][0], test.rects[part][1], test.rects[part][2],
                              test.rects[part][3]);
@@ -86,7 +143,7 @@ int main() {
         const int wide_hit = hits(past, parts[2]);
         if (under_hit != test.under_hit || wide_hit != test.wide_hit) {
             ++failures;
-            std::fprintf(stderr, "%s: native under/wide hits %d %d; browser %d %d\n",
+            std::fprintf(stderr, "%s: native under/wide hits %d %d; expected %d %d\n",
                          test.name.data(), under_hit, wide_hit, test.under_hit, test.wide_hit);
         }
     }

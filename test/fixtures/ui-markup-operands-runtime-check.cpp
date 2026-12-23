@@ -1,16 +1,18 @@
 #define main generated_main
-#include "../../artifacts/ui-markup-operands/program.hpp"
+#include "../../artifacts/ui-markup-operands-runtime/program.hpp"
 #undef main
 #include "pal_ui_rml.cpp"
-#include "browser.hpp"
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <string>
+#include <string_view>
 
 namespace bbl {
 std::string asset_path(const std::string& path) {
-    return "artifacts/ui-markup-operands/public/" + path;
+    return "artifacts/ui-markup-operands-runtime/public/" + path;
 }
 } // namespace bbl
 namespace bbl::pal {
@@ -22,17 +24,11 @@ std::vector<std::uint8_t> read_binary_file(const std::string& path) {
 }
 std::string environment_variable(const char*) { return {}; }
 double performance_milliseconds() { return 0; }
-Engine& window_document_engine() {
-    static Engine document;
-    return document;
-}
+void update_window_document(bool) {}
 } // namespace bbl::pal
-#define FIXTURE_APPLICATION_TIMEOUT_MS 5000
-#include "realm-application-fixture.hpp"
 
 namespace {
 
-/** The element and text tree under `element`, spelled as the browser fixture spells the DOM's. */
 std::string serialize(Rml::Element& element) {
     std::string result;
     for (int index = 0; index < element.GetNumChildren(); ++index) {
@@ -54,6 +50,20 @@ std::string serialize(Rml::Element& element) {
     return result;
 }
 
+constexpr std::array<std::pair<std::string_view, std::string_view>, 3> expected_trees{{
+    {"a", "<div class=\"icon\"><img src=\"/assets/ui/green.png\"></img></div>"
+          "<div class=\"name\">green</div>"
+          "<div class=\"note\">1 < 2 & 3 true</div>"
+          "<div class=\"lock lock--loud\">Locked: 1 < 2 & 3 true</div>"},
+    {"b", "<div class=\"icon\"><img src=\"/assets/ui/red.png\"></img></div>"
+          "<div class=\"name\">red</div>"
+          "<div class=\"note\">plain</div>"
+          "<div class=\"lock\">Locked: plain</div>"},
+    {"c", "<div class=\"icon\"><img src=\"/assets/ui/red.png\"></img></div>"
+          "<div class=\"name\">red</div>"
+          "<div class=\"note\">open</div>"},
+}};
+
 } // namespace
 
 int main() try {
@@ -71,15 +81,15 @@ int main() try {
             throw std::runtime_error("program");
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
         pal::update_ui_rml_runtime(runtime, 640, 480);
-        for (const auto& [id, browser] : browser_trees) {
+        for (const auto& [id, expected] : expected_trees) {
             auto* card = runtime.document->GetElementById(std::string(id));
             if (!card)
                 throw std::runtime_error("missing card " + std::string(id));
             const auto native = serialize(*card);
-            if (native != browser) {
+            if (native != expected) {
                 ++failures;
-                std::fprintf(stderr, "%s: native %s\n   browser %s\n", std::string(id).c_str(),
-                             native.c_str(), std::string(browser).c_str());
+                std::fprintf(stderr, "%s: native %s\n   expected %s\n", std::string(id).c_str(),
+                             native.c_str(), std::string(expected).c_str());
             }
         }
     }
