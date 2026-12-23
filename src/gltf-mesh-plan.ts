@@ -658,6 +658,19 @@ async function recordingLoader(
     // the binary pre-parse phase already performed by asset packaging.
     const load = context.functionDeclaration(module, "loadGltf").declaration;
     const statements = load.body!.statements;
+    const fetchStart = statements.findIndex(
+        (statement) =>
+            ts.isVariableStatement(statement) &&
+            statement.declarationList.declarations.some(
+                (declaration) =>
+                    ts.isObjectBindingPattern(declaration.name) &&
+                    declaration.name.elements.some(
+                        (element) =>
+                            ts.isIdentifier(element.name) &&
+                            element.name.text === "json",
+                    ),
+            ),
+    );
     const binaryStart = statements.findIndex(
         (statement) =>
             ts.isVariableStatement(statement) &&
@@ -667,14 +680,14 @@ async function recordingLoader(
                     declaration.name.text === "activeBin",
             ),
     );
-    if (binaryStart < 2)
+    if (fetchStart < 0 || binaryStart <= fetchStart + 1)
         context.contractError(
             load,
-            "Expected the glTF feature-discovery boundary before activeBin.",
+            "Expected the glTF feature-discovery boundary between fetchGltfAsset and activeBin.",
         );
     const preparation = transpileForBrowser(
         `async function __prepareMeshes(json) {\n${statements
-            .slice(1, binaryStart)
+            .slice(fetchStart + 1, binaryStart)
             .map((statement) => statement.getText(file))
             .join("\n")}\nreturn {features, parentMap, worldMatrixCache};\n}`,
         module,
@@ -691,6 +704,7 @@ async function recordingLoader(
         );
     const pointerPreparation = transpileForBrowser(
         `async function __prepareAnimationPointers(json, binChunk, discovered) {
+        const options = undefined;
         const features = discovered.filter(feature => feature.id === ${JSON.stringify(pinnedGltfFeatureId(context, gltfFeatureModules.animationPointer))});
         if (!features.length) return;
         const pointer = await import(${JSON.stringify(pointers.feature)});
@@ -725,6 +739,10 @@ async function recordingLoader(
             [
                 "./mesh-scene-registry.js",
                 sourceModule("src/scene/mesh-scene-registry.ts"),
+            ],
+            [
+                "./scene-material-group.js",
+                sourceModule("src/scene/scene-material-group.ts"),
             ],
         ]),
     );

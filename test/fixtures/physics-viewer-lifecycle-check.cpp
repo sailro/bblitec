@@ -71,7 +71,7 @@ int main() {
     assert(mesh.rotation_quaternion.y == 0.6f && mesh.rotation_quaternion.w == 0.8f);
     assert(mesh.scaling.x == 1 && mesh.scaling.y == 1 && mesh.scaling.z == 1);
     assert(!mesh.pickable && mesh.has_render_order && mesh.render_order == 1000);
-    engine.meshes[0].position.x = 19;
+    set_physics_body_transform(world, body, {19, 3, 4}, {0, 0.6f, 0, 0.8f});
     viewer->update(0);
     assert(engine.meshes[shown->value].position.x == 19);
     assert(hide_physics_body(viewer, body));

@@ -1032,7 +1032,12 @@ function assertBillboardSceneBlock(
     if (
         !declared ||
         !mirrored ||
-        !sameWgslMembers(declared.members, mirrored.members)
+        declared.members.length === 0 ||
+        declared.members.length > mirrored.members.length ||
+        !sameWgslMembers(
+            declared.members,
+            mirrored.members.slice(0, declared.members.length),
+        )
     ) {
         refuseGeneration(
             stem,
