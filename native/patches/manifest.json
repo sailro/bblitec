@@ -398,6 +398,27 @@
       "variants": ["vcpkg", "trimmed"]
     },
     {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/metal-command-buffer-fence-ref.patch",
+      "purpose": "Submitted Metal command buffers hold their own fence reference and Metal fences retain their MTLCommandBuffer until their last release, so a fence released by the caller of SubmitAndAcquireFence is not cleared or reused before the command buffer is cleaned",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-create-device-error-order.patch",
+      "purpose": "D3D12_CreateDevice failure paths record their error before calling D3D12_INTERNAL_DestroyRenderer, avoiding use-after-free reads of renderer->debug_mode and renderer->device",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-submit-wait-error-cleanup.patch",
+      "purpose": "D3D12_INTERNAL_Submit and D3D12_Wait balance submitLock, reclaim unsubmitted command buffers or track submitted ones on failure, release tracked resources even when command list reset fails, and clean up on removed devices when fence acquisition fails",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
       "library": "sdl3-image",
       "file": "native/vcpkg-overlay-ports/sdl3-image/dependencies.diff",
       "purpose": "vcpkg's dependency discovery for SDL_image codecs",
