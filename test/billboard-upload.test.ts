@@ -426,16 +426,11 @@ test("billboard lowerer sources particle shader variants from particle-shader.ts
     assert.match(ordinaryFacing, /var<uniform>particle:R;/);
     assert.doesNotMatch(ordinaryFacing, /sourceAlpha/);
     assert.doesNotMatch(ordinaryFacing, /1\.0-q\.x/);
-    const multiplyFacing = billboards.particleMultiplyModule("facing");
+    const multiplyFacing = billboards.particleFacingModule(true);
     assert.equal(multiplyFacing, billboards.particleModule(7, true));
-    assert.equal(multiplyFacing, billboards.particleFacingModule(true));
     assert.match(multiplyFacing, /var<uniform>particle:R;/);
     assert.match(multiplyFacing, /sourceAlpha/);
     assert.doesNotMatch(multiplyFacing, /var<storage, read> dirs:/);
-    assert.throws(
-        () => billboards.particleMultiplyModule("axis-locked"),
-        /camera-facing/,
-    );
     const ordinaryY = billboards.particleModule(2, false);
     assert.match(ordinaryY, /axisBasis/);
     assert.doesNotMatch(ordinaryY, /var<storage, read> dirs:/);

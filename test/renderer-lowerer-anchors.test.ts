@@ -534,7 +534,7 @@ test("adopts the pinned transparent sort center: the draw world's translation", 
         sharedStore
             .getSource("src/frame-graph/render-task-base.ts")
             .includes(
-                "b._sortDistance = wc ? wc[0]! * v[2]! + wc[1]! * v[6]! + wc[2]! * v[10]! + v[14]! : 0;",
+                "b._sortDistance = wc ? wc[0]! * v[2]! + wc[1]! * v[6]! + wc[2]! * v[10]! + v[14]! : (renderable._sortDistance ?? 0);",
             ),
         "pinned sortTransparentBindings no longer sorts by view-space depth",
     );

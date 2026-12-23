@@ -681,19 +681,6 @@ inline double billboard_sort_compare(
         );
         return this.particleModule(modeAll, multiply);
     }
-
-    /**
-     * The particle family's Multiply shader variant for camera-facing
-     * particle billboards (`particle-shader.ts#makeParticleWgsl(BILLBOARD_MODE_ALL, true)`).
-     */
-    public particleMultiplyModule(orientation: BillboardOrientation): string {
-        if (orientation !== "facing") {
-            throw new Error(
-                `Particle multiply shader supports only camera-facing orientation; got '${orientation}'.`,
-            );
-        }
-        return this.particleFacingModule(true);
-    }
     /**
      * `packBillboardPickUbo`, translated from `billboard-pick-pipeline.ts`.
      *

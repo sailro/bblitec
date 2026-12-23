@@ -3552,7 +3552,7 @@ ${wgsl}`,
             if (particlePrograms.billboardMultiply) {
                 pushBillboardProgram(
                     "billboard_particle_multiply",
-                    billboards.particleMultiplyModule("facing"),
+                    billboards.particleFacingModule(true),
                     particleShader,
                 );
             }

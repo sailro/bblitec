@@ -2497,10 +2497,10 @@ function bakedSystemRowCpp(
         sheet && sheet.cellWidth > 0 ? sheet.cellWidth : bake.texture!.width;
     const cellHeight =
         sheet && sheet.cellHeight > 0 ? sheet.cellHeight : bake.texture!.height;
-    const group = bake.renderingGroupId ?? 0;
-    const creationOrder = bake.creationOrder ?? index;
-    const mask = bake.textureMask ?? [1, 1, 1, 1];
-    const pivot = bake.translationPivot ?? [0, 0];
+    const group = bake.renderingGroupId;
+    const creationOrder = bake.creationOrder;
+    const mask = bake.textureMask;
+    const pivot = bake.translationPivot;
     return (
         `    {${bake.set}, ${bake.system}, ${bake.capacity}, ` +
         `${bake.blendMode}, ${entry.exactBlend}, ` +

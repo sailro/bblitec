@@ -352,7 +352,7 @@ interface NodeParticleTexture {
  * per live particle, plus what `createParticleBillboard` reads off the
  * system to build its atlas and its blend.
  */
-export interface NodeParticleSystemBake extends Partial<NodeParticleRenderSettings> {
+export interface NodeParticleSystemBake extends NodeParticleRenderSettings {
     /** Which set, and which of its systems, as the scene indexed them. */
     set: number;
     system: number;

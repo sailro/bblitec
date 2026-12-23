@@ -266,7 +266,6 @@ struct ThinPhysicsState {
     pal::PhysicsTransform transform{};
     std::array<double, 4> rotation{0.0, 0.0, 0.0, 1.0};
     std::vector<double> scales, scratch, inverse;
-    bool carrier_float32 = true;
     bool carrier_identity = false;
 };
 ${numericHelpers}
@@ -281,7 +280,7 @@ int main(){
     auto bounds=bbl::empty_world_aabb(); bbl::expand_world_aabb_for_mesh(bounds,mesh); const std::array<double,6> expected_bounds${literal(Object.values(bounds))};
     assert(bounds==expected_bounds);
     auto view=bbl::thin_instance_matrix_values(*record.thin_instances);
-    bbl::ThinPhysicsState state; state.scales={1,1,1}; state.scratch.resize(16); state.inverse=${literal(identity)}; state.carrier_float32=true; state.carrier_identity=true;
+    bbl::ThinPhysicsState state; state.scales={1,1,1}; state.scratch.resize(16); state.inverse=${literal(identity)}; state.carrier_identity=true;
     bbl::thin_write_pose(view,0,state,&state.scales);
     assert((state.transform.position==std::array<double,3>${literal(transform[0])})); assert((state.transform.rotation==std::array<double,4>${literal(transform[1])}));
     bbl::thin_stage_instance_matrix(state,0,bbl::pal::PhysicsTransform{${literal(position)},${literal(rotation)}});
