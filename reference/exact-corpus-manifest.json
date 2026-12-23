@@ -816,9 +816,9 @@
             "id": "scene27",
             "sourceSha256": "f2ec0a76594f7b79790ed4d65e03b353e1d97deabf50c16d5b7360f7bd509559",
             "reference": "reference/scene27/babylon-lite-golden.png",
-            "referenceSha256": "211473e1c2e6ade01d2ab14d95eaa9ffa7b4ca026c5fd4b20de84b465d31753a",
+            "referenceSha256": "9ddfb2c923d89315ff15e0f1825ad2f9a250ee7a67fe7e577e3f194ab2f5e058",
             "moduleSha256": "277c43f6977b19dbb8f0e86a5f9ee585d64d6d5d02572e489b995317f8af4a5e",
-            "capturedAt": "2026-10-25T19:17:58.434Z"
+            "capturedAt": "2026-12-23T11:46:08.517Z"
         },
         {
             "id": "scene54",
@@ -1175,8 +1175,9 @@
             "id": "scene276",
             "sourceSha256": "156b84a498379c476f2592c23e3248ac4e34178c0c74e05c4060f7b5f6528815",
             "reference": "reference/scene276/babylon-lite-golden.png",
-            "referenceSha256": "9be7a6d52cb63369aa509cc3aff91376028c524c2c36fd34b337a8f70e976081",
-            "moduleSha256": "0c9d46c7f30eafe3982d54e46d23e6d39902f799c93dbe573ba5bf350b6728b1"
+            "referenceSha256": "a202483a7ad9df859c28eecf15ed7bd3fd180b880cfc498339f2445b434b6ecd",
+            "moduleSha256": "0c9d46c7f30eafe3982d54e46d23e6d39902f799c93dbe573ba5bf350b6728b1",
+            "capturedAt": "2026-12-23T11:46:35.453Z"
         },
         {
             "id": "scene277",
@@ -2186,9 +2187,9 @@
             "id": "scene359",
             "sourceSha256": "ca40f459f56ce51b799f2ed58616fa4c8cc07b7c84d5bb45cff11d7b9ffce5e0",
             "reference": "reference/scene359/babylon-lite-golden.png",
-            "referenceSha256": "070f1d53349d3b42174bdcdbcba15ef3394b2e545d2c6315683547537a0f3414",
+            "referenceSha256": "b1c38d005fcf90b33f4aa322a6643d2e8fb10c06060b75738d98dd7538bd1573",
             "moduleSha256": "4fb5d34cc145442bc2f1dd5d2daeae4d66098bb1e52ca79a3eb7604f5eb0562f",
-            "capturedAt": "2026-12-07T19:44:17.240Z"
+            "capturedAt": "2026-12-23T11:46:57.596Z"
         },
         {
             "id": "scene360",

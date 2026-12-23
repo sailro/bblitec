@@ -4415,10 +4415,10 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/ocean.ts",
       "reference": {
         "source": "reference/ocean/babylon-lite-golden.png",
-        "sha256": "21e59f054f44200d35d5da1573770a3fb57a07a6347cc7fa95b9b242836e7134",
+        "sha256": "04eb5f8b3e8affefe9f433a91fd822b6368d11f566cfeeeb59b42bd5a78bf804",
         "provenance": {
           "source": "reference/ocean/provenance.json",
-          "sha256": "65ed90d75df44af93b909d07330963e1f9d8bb377e61958f4becd9d2de60d38f"
+          "sha256": "a5c9e7124426a87f63fb09ebec3ab6b0157021afda984cd98d6aef70bf652e2b"
         }
       },
       "files": [
@@ -5319,7 +5319,7 @@
         "sha256": "564cc8c39f700508f953832f6f788d77b5233f0e7903f7fe4ef9dd6135cd851d",
         "provenance": {
           "source": "reference/playroom/provenance.json",
-          "sha256": "5ef365004db2ac194954b394ceeff104c40918d8a4cedd190a2717dbf955f058"
+          "sha256": "6d46194ed7448ced4ffbb745c685628e0439fb61553203d18a8fee7654e3b198"
         }
       },
       "files": [
