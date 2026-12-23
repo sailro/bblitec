@@ -11,8 +11,12 @@ import {
     writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { discoverDevelopmentTools } from "../src/development-tools.js";
+import { dirname, join, resolve } from "node:path";
+import {
+    discoverDevelopmentTools,
+    discoverWindowsBuildTools,
+} from "../src/development-tools.js";
+import { featureMacroHeaders } from "../src/feature-macros.js";
 import { runCaptured } from "../src/tooling/logged-process.js";
 import test from "node:test";
 import {
@@ -350,10 +354,16 @@ test("compiles only the host's offline shader format by default", () => {
 
 test("minimal mode has dedicated MSVC and clang-cl size flags", () => {
     const cmake = readFileSync("native/CMakeLists.txt", "utf8");
+    const headerCache = readFileSync(
+        "native/native-header-cache.cmake",
+        "utf8",
+    );
     const block = cmake.slice(cmake.indexOf("if(BBLITE_MINSIZE)"));
     assert.match(cmake, /option\(\s*BBLITE_MINSIZE_LTO\b[\s\S]*?\bON\s*\)/);
     assert.match(block, /CMAKE_CXX_COMPILER_ID MATCHES "Clang"/);
-    assert.match(block, /set\(BBLITE_LTO_COMPILE \/clang:-flto\)/);
+    assert.match(block, /set\(BBLITE_LTO_COMPILE \/clang:-flto=thin\)/);
+    assert.match(block, /set\(BBLITE_LTO_COMPILE -flto=thin\)/);
+    assert.match(block, /set\(BBLITE_LTO_LINK -flto=thin\)/);
     assert.match(block, /\/clang:-Oz \$\{BBLITE_LTO_COMPILE\} \/Gy \/Gw/);
     assert.match(block, /set\(BBLITE_LTO_COMPILE \/GL\)/);
     assert.match(block, /\/O1 \/Ob1 \$\{BBLITE_LTO_COMPILE\} \/Gw/);
@@ -362,6 +372,307 @@ test("minimal mode has dedicated MSVC and clang-cl size flags", () => {
     // no unreachable fallthrough for LTCG to report as C4702.
     assert.doesNotMatch(cmake, /\/wd4702/);
     assert.match(block, /INTERFACE -Os -ffunction-sections/);
+    // Shipping builds keep BBLITE_PCH on by default (with -DBBLITE_PCH=OFF
+    // still honored as an explicit override) and share the Clang PCH across
+    // clang-cl, GNU-driver Clang, and AppleClang.
+    assert.match(cmake, /option\(\s*BBLITE_PCH\b[\s\S]*?\bON\s*\)/);
+    assert.doesNotMatch(cmake, /BBLITE_PCH_DEFAULT/);
+    assert.match(
+        cmake,
+        /if\(BBLITE_PCH AND \(NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"\)\)/,
+    );
+    assert.doesNotMatch(
+        cmake,
+        /BBLITE_NATIVE_CACHE_ACTIVE AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"/,
+    );
+    assert.match(
+        headerCache,
+        /\$<\$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -include-pch -Xclang \$\{pch\}>/,
+    );
+    assert.match(headerCache, /\/FI\$\{exception_name\}/);
+    assert.match(headerCache, /SHELL:-include \$\{exception_name\}/);
+});
+
+test("MSVC BBLITE_MINSIZE compiles null Ref<T> dereference warning-clean and keeps one-byte type tags distinct under /OPT:ICF", (t) => {
+    const jsData = readFileSync("native/include/bblite/js_data.hpp", "utf8");
+    const irRuntime = readFileSync(
+        "native/include/bblite/ir_runtime.hpp",
+        "utf8",
+    );
+    assert.match(
+        jsData,
+        /#if defined\(_MSC_VER\) && !defined\(__clang__\)\s*#pragma warning\(push\)\s*#pragma warning\(disable : 4702\)\s*#endif\s*T& require_value\(\) const \{[\s\S]*?#if defined\(_MSC_VER\) && !defined\(__clang__\)\s*#pragma warning\(pop\)\s*#endif/,
+    );
+    assert.match(
+        irRuntime,
+        /template <typename T> inline char engine_object_tag = 0;/,
+    );
+    assert.match(
+        jsData,
+        /template <typename T> static inline char type_tag = 0;/,
+    );
+
+    if (process.platform !== "win32")
+        return t.skip("MSVC check runs on Windows.");
+    let msvc: ReturnType<typeof discoverWindowsBuildTools>;
+    try {
+        msvc = discoverWindowsBuildTools("msvc");
+    } catch {
+        return t.skip("MSVC compiler is unavailable.");
+    }
+    const root = mkdtempSync(join(tmpdir(), "bblite-msvc-minsize-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const featureIncludeRoot = join(root, "include");
+    for (const [relativePath, content] of featureMacroHeaders({
+        features: [],
+        imageCodecs: [],
+    })) {
+        const destination = join(featureIncludeRoot, relativePath);
+        mkdirSync(dirname(destination), { recursive: true });
+        writeFileSync(destination, content);
+    }
+    const source = join(root, "check.cpp");
+    writeFileSync(
+        source,
+        `#include <bblite/ir_runtime.hpp>
+#include <bblite/js_data.hpp>
+#include <cstdio>
+#include <stdexcept>
+
+struct Box {
+    int value = 7;
+};
+struct HandleA {
+    int id = 1;
+    friend bool operator==(HandleA, HandleA) = default;
+};
+struct HandleB {
+    int id = 2;
+    friend bool operator==(HandleB, HandleB) = default;
+};
+struct EventA : bbl::PlatformEventFlags {};
+struct EventB : bbl::PlatformEventFlags {};
+
+__declspec(noinline) int deref_null_ref() {
+    bbl::js::Ref<Box> empty;
+    return empty->value;
+}
+
+__declspec(noinline) bool same_address(const void* a, const void* b) {
+    return a == b;
+}
+
+int main() {
+    bool threw_null_ref = false;
+    try {
+        (void)deref_null_ref();
+    } catch (const bbl::js::NamedError&) {
+        threw_null_ref = true;
+    }
+    if (!threw_null_ref)
+        return 2;
+
+    if (same_address(&bbl::ir::detail::engine_object_tag<HandleA>,
+                     &bbl::ir::detail::engine_object_tag<HandleB>))
+        return 3;
+    bbl::ir::EngineObject object(HandleA{4});
+    if (object.get_if<HandleB>() != nullptr || object.get_if<HandleA>() == nullptr)
+        return 4;
+
+    bbl::js::BaseEventRef event(EventA{});
+    bool threw_event_mismatch = false;
+    try {
+        (void)event.payload<EventB>();
+    } catch (const std::runtime_error&) {
+        threw_event_mismatch = true;
+    }
+    if (!threw_event_mismatch)
+        return 5;
+    (void)event.payload<EventA>();
+
+    std::printf("ok");
+    return 0;
+}
+`,
+    );
+    const compileFlags = [
+        "/nologo",
+        "/std:c++20",
+        "/W4",
+        "/WX",
+        "/permissive-",
+        "/EHsc",
+        "/bigobj",
+        "/utf-8",
+        "/we4668",
+        "/external:env:INCLUDE",
+        "/external:W0",
+        "/DBBLITE_SEPARATE_RUNTIME_UNITS=1",
+        "/DBBLITE_HAS_YYJSON=0",
+        `/I${resolve("native/include")}`,
+        `/I${featureIncludeRoot}`,
+        "/O1",
+        "/Ob1",
+        "/GL",
+        "/Gw",
+        "/Zc:inline",
+    ];
+    const checkObj = join(root, "check.obj");
+    const gcObj = join(root, "js_gc.obj");
+    const exe = join(root, "check.exe");
+    const mapFile = join(root, "check.map");
+    runCaptured(
+        msvc.compiler,
+        [...compileFlags, "/c", source, `/Fo${checkObj}`],
+        "compile MSVC BBLITE_MINSIZE regression fixture",
+        { cwd: root, env: msvc.environment },
+    );
+    runCaptured(
+        msvc.compiler,
+        [...compileFlags, "/c", resolve("native/src/js_gc.cpp"), `/Fo${gcObj}`],
+        "compile js_gc.cpp for MSVC BBLITE_MINSIZE regression fixture",
+        { cwd: root, env: msvc.environment },
+    );
+    runCaptured(
+        join(dirname(msvc.compiler), "link.exe"),
+        [
+            "/NOLOGO",
+            "/LTCG",
+            "/OPT:REF",
+            "/OPT:ICF",
+            "/INCREMENTAL:NO",
+            `/MAP:${mapFile}`,
+            checkObj,
+            gcObj,
+            `/OUT:${exe}`,
+        ],
+        "link MSVC BBLITE_MINSIZE regression fixture",
+        { cwd: root, env: msvc.environment },
+    );
+    assert.equal(
+        runCaptured(exe, [], "run MSVC BBLITE_MINSIZE regression fixture", {
+            cwd: root,
+            env: msvc.environment,
+        }),
+        "ok",
+    );
+    const map = readFileSync(mapFile, "utf8");
+    const tagLines = map
+        .split(/\r?\n/)
+        .filter(
+            (line) =>
+                line.includes("engine_object_tag") || line.includes("type_tag"),
+        );
+    assert.ok(tagLines.length >= 4, "expected distinct tag entries in /MAP");
+    const addresses = tagLines.map((line) => line.trim().split(/\s+/)[2]);
+    assert.equal(
+        new Set(addresses).size,
+        addresses.length,
+        `type tags must not fold onto one address: ${tagLines.join("\n")}`,
+    );
+});
+
+test("GNU-driver Clang shares the precompiled header across build trees with ThinLTO", (t) => {
+    const tools = discoverDevelopmentTools();
+    if (process.platform !== "win32" || !tools.cmake || !tools.ccache) {
+        return t.skip("Windows, CMake and ccache are required.");
+    }
+    let clangcl: ReturnType<typeof discoverWindowsBuildTools>;
+    try {
+        clangcl = discoverWindowsBuildTools("clangcl");
+    } catch {
+        return t.skip("LLVM toolchain is unavailable.");
+    }
+    const clangpp = join(dirname(clangcl.compiler), "clang++.exe");
+    if (!existsSync(clangpp))
+        return t.skip("GNU-driver clang++ is unavailable.");
+    const root = mkdtempSync(join(tmpdir(), "bblite-gnu-pch-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const nativeDir = join(root, "native");
+    mkdirSync(join(nativeDir, "src"), { recursive: true });
+    mkdirSync(join(nativeDir, "include/bblite"), { recursive: true });
+    const generated = join(root, "generated");
+    mkdirSync(join(generated, "upstream/include/bblite/features"), {
+        recursive: true,
+    });
+    const repoNative = resolve("native").replaceAll("\\", "/");
+    writeFileSync(
+        join(nativeDir, "CMakeLists.txt"),
+        `cmake_minimum_required(VERSION 3.24)
+project(gnu_pch_fixture LANGUAGES CXX)
+set(BBLITE_NATIVE_ROOT "${nativeDir.replaceAll("\\", "/")}")
+include("${repoNative}/compiler-cache.cmake")
+include("${repoNative}/native-header-cache.cmake")
+add_library(bblite_features INTERFACE)
+add_library(bblite_core INTERFACE)
+target_link_libraries(bblite_features INTERFACE bblite_core)
+target_compile_features(bblite_core INTERFACE cxx_std_20)
+target_include_directories(bblite_core INTERFACE "\${BBLITE_NATIVE_ROOT}/include")
+target_compile_options(bblite_core INTERFACE -Oz -flto=thin "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+add_executable(check src/main.cpp)
+target_link_libraries(check PRIVATE bblite_features)
+target_link_options(check PRIVATE -flto=thin -fuse-ld=lld)
+bblite_cache_unit_headers(TARGETS check)
+bblite_shared_pch(NAME check_pch TARGETS check HEADERS <bblite/shared.hpp> <vector>)
+`,
+    );
+    writeFileSync(
+        join(nativeDir, "include/bblite/shared.hpp"),
+        "#pragma once\n#include <vector>\ninline int shared_val() { return 9; }\n",
+    );
+    writeFileSync(
+        join(nativeDir, "src/main.cpp"),
+        '#include <bblite/shared.hpp>\n#include <cstdio>\nint main() { std::vector<int> v{shared_val()}; std::printf("%d", v[0]); }\n',
+    );
+    const log = join(root, "ccache.log");
+    const env = { ...clangcl.environment, CCACHE_LOGFILE: log };
+    const compiles = (text: string): string[] =>
+        [
+            ...text.matchAll(
+                /Result: (direct_cache_hit|preprocessed_cache_hit|cache_miss|preprocessor_error)\b/g,
+            ),
+        ].map((match) => match[1]!);
+    const build = (name: string): string[] => {
+        writeFileSync(log, "");
+        const buildDir = join(nativeDir, `build-${name}`);
+        runCaptured(
+            tools.cmake!,
+            [
+                "-S",
+                nativeDir,
+                "-B",
+                buildDir,
+                "-G",
+                "Ninja",
+                `-DCMAKE_MAKE_PROGRAM=${clangcl.ninja}`,
+                `-DCMAKE_CXX_COMPILER=${clangpp}`,
+                `-DBBLITE_GENERATED_DIR=${generated}`,
+                `-DBBLITE_CCACHE=${tools.ccache}`,
+                `-DBBLITE_NATIVE_CACHE_DIR=${join(root, "cache")}`,
+                "-DCMAKE_BUILD_TYPE=Release",
+            ],
+            `configure GNU clang++ shared PCH fixture (${name})`,
+            { env },
+        );
+        runCaptured(
+            tools.cmake!,
+            ["--build", buildDir],
+            `build GNU clang++ shared PCH fixture (${name})`,
+            { env },
+        );
+        assert.equal(
+            runCaptured(
+                join(buildDir, "check.exe"),
+                [],
+                `run GNU clang++ shared PCH fixture (${name})`,
+                { env },
+            ),
+            "9",
+        );
+        return compiles(readFileSync(log, "utf8"));
+    };
+    assert.deepEqual(build("first"), ["cache_miss", "cache_miss"]);
+    assert.deepEqual(build("second"), ["direct_cache_hit", "direct_cache_hit"]);
 });
 
 test("speed builds drop what nothing reaches without folding, and round with SSE4.1 on x64 clang-cl alone", () => {
