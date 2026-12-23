@@ -1126,6 +1126,7 @@ BillboardSystemHandle create_billboard_system(
     system.visible = options.visible;
     system.sort_distance = options.sort_distance;
     system.depth_compare = options.depth_compare;
+    system.is_particle_shader = options.is_particle_shader;
     system.texture_mask = options.texture_mask;
     system.translation_pivot = options.translation_pivot;
     system.orientation = orientation;

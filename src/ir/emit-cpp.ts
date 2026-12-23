@@ -7917,31 +7917,53 @@ class ProgramEmitter {
     }
 
     /**
-     * The string locals a function indexes by number (`text[i]`), whether
-     * its own or captured by value, which nothing reassigns: each reads its
-     * UTF-16 code units through a `bbl::js::StringIndex` declared in that
-     * function, counted once.
+     * The string locals a function indexes by number (`text[i]`), which
+     * nothing reassigns: its own, and those captured by value that one of
+     * its loops indexes. Each reads its UTF-16 code units through a
+     * `bbl::js::StringIndex` declared in that function, counted once. A
+     * captured string read outside a loop has none: every call would count
+     * the whole string again for one read.
      */
     private findStringIndexes(fn: IrFunction): void {
         const captures = new Set(this.cellCaptures(fn));
-        let locals: Set<IrLocal> | undefined;
-        walkFunction(fn, (expression) => {
+        const locals = new Set<IrLocal>();
+        const read = (
+            expression: IrExpression,
+            admits: (local: IrLocal) => boolean,
+        ): void => {
             if (expression.kind !== "element" || expression.optional) return;
             const object = unview(expression.object);
             if (
                 object.kind === "local" &&
-                (object.local.function === fn || captures.has(object.local)) &&
+                admits(object.local) &&
                 !object.local.reassigned &&
                 !this.celled(object.local) &&
                 !this.globals.has(object.local) &&
                 this.localHeld(object.local) === "string" &&
                 this.heldOf(expression.index) === "number"
-            ) {
-                locals ??= new Set();
+            )
                 locals.add(object.local);
-            }
-        });
-        if (locals) this.stringIndexes.set(fn, locals);
+        };
+        const looped = walker((expression) =>
+            read(expression, (local) => captures.has(local)),
+        );
+        walkFunction(
+            fn,
+            (expression) => read(expression, (local) => local.function === fn),
+            (statement) => {
+                if (captures.size === 0) return;
+                if (statement.kind === "loop") {
+                    if (statement.test) looped.expression(statement.test);
+                    if (statement.update) looped.expression(statement.update);
+                    looped.block(statement.body);
+                } else if (
+                    statement.kind === "for-of" ||
+                    statement.kind === "for-in"
+                )
+                    looped.block(statement.body);
+            },
+        );
+        if (locals.size) this.stringIndexes.set(fn, locals);
     }
 
     /** The `bbl::js::StringIndex` over a string local's code units (`findStringIndexes`). */
@@ -8066,17 +8088,15 @@ class ProgramEmitter {
             ? ["co_return;"]
             : scope.result === "void"
               ? []
-              : scope.result === "value"
-                ? [`${exit} bbl::ir::Value();`]
-                : optionalOf(scope.result)?.absent === "undefined"
-                  ? [`${exit} std::nullopt;`]
-                  : !scope.stackResult && this.holdsUndefined(scope.result)
-                    ? [
-                          `${exit} ${this.undefinedAs(scope.result, fn.declaration)};`,
-                      ]
-                    : [
-                          'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
-                      ];
+              : optionalOf(scope.result)?.absent === "undefined"
+                ? [`${exit} std::nullopt;`]
+                : !scope.stackResult && this.holdsUndefined(scope.result)
+                  ? [
+                        `${exit} ${this.undefinedAs(scope.result, fn.declaration)};`,
+                    ]
+                  : [
+                        'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
+                    ];
         return [...lines, ...end];
     }
 

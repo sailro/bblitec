@@ -130,6 +130,7 @@ async function localFixture(provider = false) {
         billboardMode: system._billboardMode as number,
         isBillboardBased: system._isBillboardBased as boolean,
         renderingGroupId: system._renderingGroupId as number,
+        creationOrder: system._creationOrder as number,
         translationPivot: [pivot.x, pivot.y],
         textureMask: [mask.r, mask.g, mask.b, mask.a],
         updateSteps: system.updateSteps.length,

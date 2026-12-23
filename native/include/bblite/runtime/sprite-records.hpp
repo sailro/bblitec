@@ -147,7 +147,10 @@ struct BillboardSystemRecord {
     std::optional<double> sort_distance{};
     // billboard-sprite.ts `_depthCompare`: depth test override, absent on plain systems.
     std::optional<DepthCompare> depth_compare{};
+    // particle-billboard.ts `attachParticleShader`: draws the particle programs.
+    bool is_particle_shader = false;
     // particle-shader.ts: texture mask and translation pivot for the particle shader UBO.
+    // Set when the system is created and never written after.
     Color4 texture_mask{1.0f, 1.0f, 1.0f, 1.0f};
     Vec2 translation_pivot{0.0f, 0.0f};
     // Zero for a facing system: the facing basis reads the camera instead.

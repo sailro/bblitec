@@ -501,12 +501,12 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                             children_clipped = true;
                     }
                 }
-                const bool creates_stacking_context =
-                    is_root || ui_element_creates_stacking_context(*el);
-                std::vector<HitCandidate> local_negative;
-                auto& negative_sink = creates_stacking_context ? local_negative : escaped_negative;
                 const int count = el->GetNumChildren(false);
                 if (count > 0) {
+                    std::vector<HitCandidate> local_negative;
+                    auto& negative_sink = is_root || ui_element_creates_stacking_context(*el)
+                                              ? local_negative
+                                              : escaped_negative;
                     std::vector<HitCandidate> children;
                     children.reserve(static_cast<std::size_t>(count));
                     for (int i = 0; i < count; ++i) {
@@ -535,8 +535,6 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                                 self(self, candidate.element, effective_pe, false, negative_sink))
                             return hit;
                     }
-                }
-                if (creates_stacking_context && !local_negative.empty()) {
                     std::stable_sort(local_negative.begin(), local_negative.end(),
                                      [](const HitCandidate& a, const HitCandidate& b) {
                                          return a.z_index > b.z_index;
@@ -758,9 +756,8 @@ std::optional<UiRmlNextUpdate> ui_rml_next_update(const UiRmlRuntime& runtime) {
                            runtime.context->GetNextUpdateDelay()};
 }
 
-void update_ui_rml_runtime_deferred_paint(UiRmlRuntime& runtime, std::uint32_t width,
-                                          std::uint32_t height, bool defer_scroll_dispatch,
-                                          bool defer_paint_only) {
+void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height,
+                           bool defer_scroll_dispatch, bool defer_paint_only) {
     auto& cpu = runtime.render_interface.cpu;
     double checkpoint = cpu.now();
     if (cpu.enabled)
@@ -996,40 +993,38 @@ void update_ui_rml_runtime_deferred_paint(UiRmlRuntime& runtime, std::uint32_t w
         if (!localized_self.empty())
             dirty_self_handles = &localized_self;
     }
-    bool defer_svg = false;
-    if (targeted_metric) {
-        defer_svg = runtime.defer_non_target_svg();
-    } else if (defer_paint) {
-        // Keep inline SVG paint sync deferred across non-targeted synchronous layout/style
-        // queries unless an SVG root or descendant has an active box/style subscription.
-        if (runtime.svg_elements.empty() && !runtime.svg_elements_list_dirty) {
-            defer_svg = true;
+    // Whether inline SVG paint sync stays deferred: across a targeted metric query of another
+    // element, and across the other synchronous layout/style queries unless an SVG root or
+    // descendant has an active box/style subscription. Scanned once, when first asked.
+    const auto svg_subtree_queried = [&](const auto& self, std::uint32_t index) -> bool {
+        if (index >= runtime.engine.ui_elements.size())
+            return false;
+        const auto& rec = runtime.engine.ui_elements[index];
+        if (rec.retired)
+            return false;
+        if (rec.client_rect_requested || rec.computed_style_requested)
+            return true;
+        const auto queried = [&](const UiElementHandle child) { return self(self, child.value); };
+        return std::any_of(rec.children.begin(), rec.children.end(), queried) ||
+               std::any_of(rec.markup_children.begin(), rec.markup_children.end(), queried);
+    };
+    std::optional<bool> svg_deferred;
+    const auto defer_svg = [&]() -> bool {
+        if (svg_deferred)
+            return *svg_deferred;
+        if (targeted_metric || !defer_paint) {
+            svg_deferred = targeted_metric && runtime.defer_non_target_svg();
         } else {
             if (runtime.svg_elements_list_dirty)
                 runtime.refresh_svg_elements();
-            const auto svg_subtree_queried = [&](const auto& self, std::uint32_t index) -> bool {
-                if (index >= runtime.engine.ui_elements.size())
-                    return false;
-                const auto& rec = runtime.engine.ui_elements[index];
-                if (rec.retired)
-                    return false;
-                if (rec.client_rect_requested || rec.computed_style_requested)
-                    return true;
-                for (const UiElementHandle child : rec.children)
-                    if (self(self, child.value))
-                        return true;
-                for (const UiElementHandle child : rec.markup_children)
-                    if (self(self, child.value))
-                        return true;
-                return false;
-            };
-            defer_svg =
+            svg_deferred =
                 std::none_of(runtime.svg_elements.begin(), runtime.svg_elements.end(),
                              [&](const UiRmlRuntime::ProjectedSvgEntry& entry) {
                                  return svg_subtree_queried(svg_subtree_queried, entry.index);
                              });
         }
-    }
+        return *svg_deferred;
+    };
     const bool pure_text_localized = text_only && localized_tree_sync;
     const bool skip_subtree_decorations = pure_text_localized || localized_empty;
     // An inline update of style values that no selector, generated content, text wrapper or
@@ -1103,7 +1098,7 @@ void update_ui_rml_runtime_deferred_paint(UiRmlRuntime& runtime, std::uint32_t w
     }
     // Sync the SVG computed styles and the gradient text, or leave them to the deferred paint.
     const auto sync_deferred_paint = [&](bool& changed) {
-        if (defer_svg) {
+        if (defer_svg()) {
             runtime.check_percentage_svg_viewports();
             runtime.deferred_paint_svg = true;
         } else {
@@ -1134,7 +1129,7 @@ void update_ui_rml_runtime_deferred_paint(UiRmlRuntime& runtime, std::uint32_t w
             if (runtime.refresh_gradient_text())
                 post_decorations_changed = true;
         }
-    } else if (!defer_svg && runtime.deferred_paint_svg) {
+    } else if (runtime.deferred_paint_svg && !defer_svg()) {
         runtime.deferred_paint_svg = false;
         if (runtime.sync_svg_computed_styles())
             post_decorations_changed = true;
@@ -1368,11 +1363,6 @@ void update_ui_rml_runtime_deferred_paint(UiRmlRuntime& runtime, std::uint32_t w
                                    runtime.context->HasVisibleActiveAnimations()))
         refresh_dom_mouse_hover(runtime.engine);
 #endif
-}
-
-void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height,
-                           bool defer_scroll_dispatch) {
-    update_ui_rml_runtime_deferred_paint(runtime, width, height, defer_scroll_dispatch, false);
 }
 
 bool UiRmlRuntime::flush_deferred_control_scheme() {

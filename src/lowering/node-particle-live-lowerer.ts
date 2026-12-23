@@ -50,6 +50,7 @@ import { CPP_ELEMENT, cppVector } from "./cpp-types.js";
 import {
     lowerPinnedFunction,
     lowerPinnedFunctionParts,
+    MAT4_INPUT_ANNOTATION,
     type PinnedFunctionParameter,
 } from "./pinned-function-lowerer.js";
 import {
@@ -174,12 +175,23 @@ const OPTIONAL_RENDER_NAMES = ["_localRenderMatrix"] as const;
  */
 const OPTIONAL_STATE_NAMES = ["_disposed"] as const;
 
+/** The SystemBlock render settings the pin's build stores on every particle system. */
+export interface NodeParticleRenderSettings {
+    billboardMode: number;
+    isBillboardBased: boolean;
+    renderingGroupId: number;
+    /** The system's index among the systems the page created, which orders its rendering group. */
+    creationOrder: number;
+    translationPivot: readonly [number, number];
+    textureMask: readonly [number, number, number, number];
+}
+
 /**
  * What the executed pin reported about one live system, read off the
  * `ParticleSystem` its own build produced. Every field is a cross-check on
  * the evaluation this module performs, not an input to it.
  */
-export interface LiveSystemFacts {
+export interface LiveSystemFacts extends NodeParticleRenderSettings {
     set: number;
     system: number;
     systemBlockId: number;
@@ -188,11 +200,6 @@ export interface LiveSystemFacts {
     updateSpeed: number;
     blendMode: number;
     targetStopDuration: number;
-    billboardMode?: number;
-    isBillboardBased?: boolean;
-    renderingGroupId?: number;
-    translationPivot?: readonly [number, number];
-    textureMask?: readonly [number, number, number, number];
     updateSteps: number;
     slots: Record<SlotName, boolean>;
     hooks: Record<HookName, boolean>;
@@ -1364,13 +1371,7 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
             if (facts.hooks[hook] !== installed)
                 mismatch(`hook ${hook}`, facts.hooks[hook], installed);
         }
-        const scalar = (name: string, expected: number): void => {
-            const actual =
-                this.systemInit.get(name) ?? this.systemFields.get(name);
-            if (actual !== expected)
-                mismatch(`system.${name}`, expected, actual);
-        };
-        const flag = (name: string, expected: boolean): void => {
+        const field = (name: string, expected: number | boolean): void => {
             const actual =
                 this.systemInit.get(name) ?? this.systemFields.get(name);
             if (actual !== expected)
@@ -1388,25 +1389,15 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                 mismatch(`system.${name}`, expected, actual);
             }
         };
-        scalar("emitRate", facts.emitRate);
-        scalar("updateSpeed", facts.updateSpeed);
-        scalar("blendMode", facts.blendMode);
-        scalar("targetStopDuration", facts.targetStopDuration);
-        if (facts.billboardMode !== undefined) {
-            scalar("_billboardMode", facts.billboardMode);
-        }
-        if (facts.isBillboardBased !== undefined) {
-            flag("_isBillboardBased", facts.isBillboardBased);
-        }
-        if (facts.renderingGroupId !== undefined) {
-            scalar("_renderingGroupId", facts.renderingGroupId);
-        }
-        if (facts.translationPivot !== undefined) {
-            record("_translationPivot", facts.translationPivot);
-        }
-        if (facts.textureMask !== undefined) {
-            record("_textureMask", facts.textureMask);
-        }
+        field("emitRate", facts.emitRate);
+        field("updateSpeed", facts.updateSpeed);
+        field("blendMode", facts.blendMode);
+        field("targetStopDuration", facts.targetStopDuration);
+        field("_billboardMode", facts.billboardMode);
+        field("_isBillboardBased", facts.isBillboardBased);
+        field("_renderingGroupId", facts.renderingGroupId);
+        record("_translationPivot", facts.translationPivot);
+        record("_textureMask", facts.textureMask);
     }
 
     // ── Residual lowering ─────────────────────────────────────────────────
@@ -2787,7 +2778,7 @@ export class NodeParticleLiveLowerer {
                 }
                 if (
                     sameSource(annotation, "Mat4") ||
-                    sameSource(annotation, "Mat4 | Float32Array | Float64Array")
+                    sameSource(annotation, MAT4_INPUT_ANNOTATION)
                 ) {
                     return {
                         pinned,
@@ -2795,7 +2786,7 @@ export class NodeParticleLiveLowerer {
                         cpp: snakeCase(pinned),
                         annotation: sameSource(annotation, "Mat4")
                             ? "Mat4"
-                            : "Mat4 | Float32Array | Float64Array",
+                            : MAT4_INPUT_ANNOTATION,
                     };
                 }
                 const record = annotation && recordTypeOfAnnotation(annotation);

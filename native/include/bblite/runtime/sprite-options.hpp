@@ -125,6 +125,9 @@ struct BillboardSystemOptions {
     // billboard-sprite.ts `_depthCompare`: depth test override (e.g. `always`
     // for particle rendering groups above 0).
     std::optional<DepthCompare> depth_compare{};
+    // particle-billboard.ts `attachParticleShader`: the system draws the pin's
+    // particle programs (`billboard_draw_plan`) rather than the stock ones.
+    bool is_particle_shader = false;
     // particle-shader.ts: texture mask and translation pivot copied onto
     // particle billboards for the particle shader's `particle` UBO.
     Color4 texture_mask{1.0f, 1.0f, 1.0f, 1.0f};

@@ -6099,6 +6099,35 @@ console.log(codes("abab")(), innerOnly("xxa")());`;
     return expectNodeOutput(t, "string-index-closure", cpp, source);
 });
 
+test("reads a captured string outside a loop without a code-unit index per call, as Node does", (t) => {
+    const source = `function words(text: string): number {
+    const s = text + " ";
+    let pos = 0;
+    const peek = () => s[pos];
+    const skipSpaces = () => {
+        while (s[pos] === " ") pos++;
+    };
+    let found = 0;
+    while (pos < s.length) {
+        skipSpaces();
+        if (peek() === undefined) break;
+        found++;
+        while (peek() !== undefined && peek() !== " ") pos++;
+    }
+    return found;
+}
+console.log(words("  one two  é three"));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-index-peek.ts",
+    });
+    // `skipSpaces` loops over the string; `peek` reads one unit a call.
+    const indexDecls = cpp.match(
+        /bbl::js::StringIndex l\d+_s_units\(l\d+_s\);/g,
+    );
+    assert.equal(indexDecls?.length, 1);
+    return expectNodeOutput(t, "string-index-peek", cpp, source);
+});
+
 test("evaluates a native closure's callee once when its body takes several captures, as Node does", (t) => {
     const source = `let made = 0;
 function make(a: number[], s: string): () => number {

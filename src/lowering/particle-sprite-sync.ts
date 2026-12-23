@@ -1,7 +1,9 @@
 import ts from "typescript";
+import { numberPredicateCpp } from "../compiler/number-intrinsics.js";
 import { doubleLiteral } from "../cpp-literals.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import { nativeDepthCompare } from "./pinned-depth-state.js";
 import { lowerTupleComponents } from "./pinned-function-lowerer.js";
 import {
     PinnedNumericLowerer,
@@ -93,11 +95,8 @@ export function particleBillboardSync(context: LoweringContext): string {
                     "(billboard._customShader as ParticleShader | undefined)?._captureDirections?.()",
                 )
             ) {
-                return [
-                    `${indent}if constexpr (!std::is_same_v<std::decay_t<CaptureDirections>, std::nullptr_t>) {`,
-                    `${indent}    capture_directions();`,
-                    `${indent}}`,
-                ];
+                // Only a direction-aligned particle shader captures; none is lowered.
+                return [];
             }
             if (
                 !ts.isVariableStatement(statement) ||
@@ -163,24 +162,12 @@ export function particleBillboardSync(context: LoweringContext): string {
         },
     });
     return `// ${context.provenance(path, "syncParticleBillboard")}
-template<class Cells, class CaptureDirections = std::nullptr_t>
+template<class Cells>
 void sync_particle_billboard(Engine& engine, BillboardSystemHandle billboard,
-    double alive_count, const ParticleRenderColumns& columns, const Cells& cells, bool has_cells,
-    CaptureDirections&& capture_directions = nullptr) {
+    double alive_count, const ParticleRenderColumns& columns, const Cells& cells, bool has_cells) {
 ${body}
 }`;
 }
-
-const GPU_DEPTH_COMPARE: Readonly<Record<string, string>> = {
-    never: "never",
-    less: "less",
-    equal: "equal",
-    "less-equal": "less_equal",
-    greater: "greater",
-    "not-equal": "not_equal",
-    "greater-equal": "greater_equal",
-    always: "always",
-};
 
 /**
  * Lower `createParticleBillboard`'s rendering-group order, visibility,
@@ -221,20 +208,10 @@ export function particleBillboardPresentation(
         calls: new Map([
             [
                 "Number.isInteger",
-                ([value]) =>
-                    `([](double v) { return std::isfinite(v) && std::trunc(v) == v; }(${value}))`,
+                ([value]) => `${numberPredicateCpp("isInteger")!}(${value})`,
             ],
         ]),
         callShapes: new Map([["Number.isInteger", "bool"]]),
-        expression(expr, numeric) {
-            if (
-                ts.isBinaryExpression(expr) &&
-                expr.operatorToken.kind === ts.SyntaxKind.AsteriskAsteriskToken
-            ) {
-                return `std::pow(${numeric.expression(expr.left)}, ${numeric.expression(expr.right)})`;
-            }
-            return undefined;
-        },
     });
     const orderCpp = lowerer.expression(
         context.propertyInitializer(systemOptions, "order"),
@@ -294,17 +271,9 @@ export function particleBillboardPresentation(
             "Expected one _depthCompare assignment inside createParticleBillboard.",
         );
     }
-    const depthCompareName = context.stringValue(
-        depthAssignments[0]!.right,
-        file,
+    const depthCompareCpp = nativeDepthCompare(
+        context.stringValue(depthAssignments[0]!.right, file),
     );
-    const depthCompareEnum = GPU_DEPTH_COMPARE[depthCompareName];
-    if (!depthCompareEnum) {
-        context.contractError(
-            depthAssignments[0]!,
-            `Unsupported particle billboard _depthCompare '${depthCompareName}'.`,
-        );
-    }
     const depthCondCpp = lowerer.expression(depthIf.expression);
     context.expectShapeCount(
         declaration,
@@ -324,7 +293,7 @@ inline double particle_billboard_sort_distance(double group) {
 }
 inline std::optional<DepthCompare> particle_billboard_depth_compare(double group) {
     if (${depthCondCpp}) {
-        return DepthCompare::${depthCompareEnum};
+        return DepthCompare::${depthCompareCpp};
     }
     return std::nullopt;
 }`;

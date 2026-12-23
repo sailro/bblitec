@@ -55,9 +55,6 @@ const std::vector<std::uint32_t>& ui_rml_connected_indices(UiRmlRuntime& runtime
 const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime);
 void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target, bool force_all = false,
                               std::span<const UiElementHandle> batch = {});
-void update_ui_rml_runtime_deferred_paint(UiRmlRuntime& runtime, std::uint32_t width,
-                                          std::uint32_t height, bool defer_scroll_dispatch,
-                                          bool defer_paint);
 void set_ui_rml_lazy_client_rects(UiRmlRuntime& runtime, bool enabled);
 void set_ui_rml_dirty_indices(UiRmlRuntime& runtime, const std::vector<std::uint32_t>* indices,
                               std::uint64_t previous_revision);
@@ -3036,7 +3033,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const auto focus_rev_before_update = display.ui_focus_revision;
                 set_ui_rml_metric_target(*ui, next_layout.metric_target, force_all_metrics,
                                          metric_batch);
-                update_ui_rml_runtime_deferred_paint(*ui, width, height, true, defer_paint);
+                update_ui_rml_runtime(*ui, width, height, true, defer_paint);
                 if (defer_paint) {
                     if (had_snapshot || ui_rml_last_mutated(*ui))
                         ui_hover_update_deferred = true;

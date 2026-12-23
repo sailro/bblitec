@@ -322,7 +322,7 @@ AudioBufferHandle audio_create_buffer(AudioContextHandle context, std::uint32_t 
 AudioBufferHandle audio_decode_buffer(AudioContextHandle context,
                                       const bbl::js::ArrayBuffer& encoded);
 
-/** Planar PCM owned exclusively by one `decodeAudioData` result. */
+/** Planar PCM at `sample_rate`, owned exclusively by one decode. */
 struct DecodedAudioChannels {
     std::vector<std::vector<float>> channels;
     float sample_rate = 0.0f;

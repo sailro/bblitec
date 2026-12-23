@@ -22,6 +22,7 @@ import {
     HOOK_NAMES,
     type LiveGraph,
     type LiveSystemFacts,
+    type NodeParticleRenderSettings,
     type NodeParticleSnapshot,
     SLOT_NAMES,
 } from "./lowering/node-particle-live-lowerer.js";
@@ -270,7 +271,7 @@ export interface NodeParticleLiveBake {
     set: number;
     system: number;
     graph: LiveGraph;
-    facts: LiveSystemFacts & { creationOrder?: number };
+    facts: LiveSystemFacts;
     texture: NodeParticleTexture;
 }
 
@@ -351,20 +352,13 @@ interface NodeParticleTexture {
  * per live particle, plus what `createParticleBillboard` reads off the
  * system to build its atlas and its blend.
  */
-export interface NodeParticleSystemBake {
+export interface NodeParticleSystemBake extends Partial<NodeParticleRenderSettings> {
     /** Which set, and which of its systems, as the scene indexed them. */
     set: number;
     system: number;
     capacity: number;
     /** The pin's numeric `system.blendMode`; `blendForMode` maps it. */
     blendMode: number;
-    /** SystemBlock render settings copied onto the particle system. */
-    billboardMode?: number;
-    isBillboardBased?: boolean;
-    renderingGroupId?: number;
-    creationOrder?: number;
-    translationPivot?: readonly [number, number];
-    textureMask?: readonly [number, number, number, number];
     /**
      * `system.updateSpeed` after the scene's own steps, and whether one more
      * `animateParticleSystem(system, 1)` left every column it reads

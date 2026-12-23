@@ -267,12 +267,10 @@ ${variants.map((variant, index) => `    {${variant.skeleton}, ${variant.morph}, 
  * `rgba32uint` attachment and the primitive index the barycentric readback
  * needs, which no reached scene composes.
  */
-export async function composeCloudPickingShader(
-    fragments: readonly unknown[] = [],
-): Promise<string> {
+export async function composeCloudPickingShader(): Promise<string> {
     const pinned =
         await importPinnedModule<CloudPipelineExports>(cloudPipelineModule);
-    return pinned._buildPickingWgsl(false, fragments);
+    return pinned._buildPickingWgsl(false, []);
 }
 
 /**

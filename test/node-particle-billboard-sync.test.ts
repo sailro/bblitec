@@ -132,7 +132,6 @@ test("particle billboard synchronization executes pinned arithmetic and control 
                     hasCells ? cells : undefined,
                 );
                 checks.push(
-                    `recorded.assign(1, BillboardSpriteProps{}); capture_calls = 0; variant_${index}::sync_particle_billboard(engine, {}, ${alive}.0, columns, cells, ${hasCells}, [&]() { assert(recorded.size() == ${expected.length}); ++capture_calls; }); assert(recorded.size() == ${expected.length} && capture_calls == 1);`,
                     `recorded.assign(1, BillboardSpriteProps{}); variant_${index}::sync_particle_billboard(engine, {}, ${alive}.0, columns, cells, ${hasCells}); assert(recorded.size() == ${expected.length});`,
                 );
                 expected.forEach((props, row) => {
@@ -167,7 +166,6 @@ test("particle billboard synchronization executes pinned arithmetic and control 
 #include <span>
 namespace bbl {
 std::vector<BillboardSpriteProps> recorded;
-int capture_calls = 0;
 void clear_billboard_sprites(Engine&, BillboardSystemHandle) { recorded.clear(); }
 double add_billboard_sprite_index(Engine&, BillboardSystemHandle, BillboardSpriteProps props) { recorded.push_back(props); return static_cast<double>(recorded.size() - 1); }
 ${particleRenderColumnsDeclaration()}

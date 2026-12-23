@@ -48,9 +48,9 @@ namespace bbl::pal {
 /** Pipeline cache key for a billboard program and its fixed-function target state. */
 struct BillboardPipelineKey {
     std::string program_stem;
+    std::string add_program_stem;
     bool cutout_writes_depth = false;
     bool alpha_to_coverage = false;
-    std::uint32_t particle_passes = 0;
     SpriteBlendDescriptor blend{};
     SpriteBlendDescriptor add_pass_blend{};
     SDL_GPUTextureFormat target_format = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -68,10 +68,9 @@ struct BillboardPipelineKey {
     }
 
     bool operator==(const BillboardPipelineKey& other) const noexcept {
-        return program_stem == other.program_stem &&
+        return program_stem == other.program_stem && add_program_stem == other.add_program_stem &&
                cutout_writes_depth == other.cutout_writes_depth &&
-               alpha_to_coverage == other.alpha_to_coverage &&
-               particle_passes == other.particle_passes && same_blend(blend, other.blend) &&
+               alpha_to_coverage == other.alpha_to_coverage && same_blend(blend, other.blend) &&
                same_blend(add_pass_blend, other.add_pass_blend) &&
                target_format == other.target_format && depth_format == other.depth_format &&
                sample_count == other.sample_count && depth_compare == other.depth_compare;
@@ -100,9 +99,9 @@ make_billboard_pipeline_key(const BillboardDrawPlan& plan, const SpriteBlendDesc
                             std::optional<DepthCompare> depth_compare) {
     return BillboardPipelineKey{
         plan.program_stem,
+        plan.add_program_stem,
         plan.cutout_writes_depth,
         plan.alpha_to_coverage,
-        plan.particle_passes,
         blend,
         add_pass_blend,
         target_format,
@@ -271,7 +270,7 @@ create_billboard_pipeline_entry(SDL_GPUDevice* device, BillboardPipelineKey key)
     vertex_shader.reset();
     fragment_shader.reset();
 
-    if (key.particle_passes == 2) {
+    if (!key.add_program_stem.empty()) {
         // The mode-4 second pass: the ordinary particle program (`makeParticleWgsl(7, false)`),
         // the Add blend the generated builder resolved, and everything else identical -- the
         // pin builds it with `getParticleShaderVariants(system)[0]` over the same instance and
@@ -284,9 +283,9 @@ create_billboard_pipeline_entry(SDL_GPUDevice* device, BillboardPipelineKey key)
         add_target.blend_state.src_alpha_blendfactor = sprite_blend_factor(add.alpha.src);
         add_target.blend_state.dst_alpha_blendfactor = sprite_blend_factor(add.alpha.dst);
         PinnedStage add_vertex =
-            load_pinned_stage(device, "billboard_particle.vert", SDL_GPU_SHADERSTAGE_VERTEX);
+            load_pinned_stage(device, key.add_program_stem + ".vert", SDL_GPU_SHADERSTAGE_VERTEX);
         PinnedStage add_fragment =
-            load_pinned_stage(device, "billboard_particle.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
+            load_pinned_stage(device, key.add_program_stem + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
         compiled->add_vertex_slots = std::move(add_vertex.slots);
         compiled->add_fragment_slots = std::move(add_fragment.slots);
         SDL_GPUGraphicsPipelineCreateInfo add_info = info;
@@ -443,14 +442,7 @@ inline void record_billboard_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPa
         upstream::build_sprite_fx_ubo(static_cast<float>(pass.elapsed_ms / 1000.0),
                                       system.shader_params, fx);
     }
-    const std::array<float, 8> particle_ubo{system.texture_mask.r,
-                                            system.texture_mask.g,
-                                            system.texture_mask.b,
-                                            system.texture_mask.a,
-                                            system.translation_pivot.x,
-                                            -system.translation_pivot.y,
-                                            0.0f,
-                                            0.0f};
+    const std::array<float, 8> particle_ubo = billboard_particle_ubo(system);
     const auto blocks = [&](const std::string& name, std::size_t) -> PinnedStageBlock {
         if (name == "scene")
             return {&scene_block, sizeof(scene_block)};

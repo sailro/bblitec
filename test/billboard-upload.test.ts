@@ -291,7 +291,8 @@ test(
                 return bbl::create_billboard_system(engine, {0}, bbl::BillboardOrientation::facing, {}, options);
             };
             const auto drawn = create(cutout), late = create(cutout), blended = create(transparent),
-                       cancelled = create(transparent), disposed_late = create(transparent);
+                       cancelled = create(transparent), rebuilt = create(transparent),
+                       disposed_late = create(transparent);
             bbl::Scene scene;
             scene.engine = &engine;
             const bbl::Sprite2DLayerHandle layer{0};
@@ -362,6 +363,14 @@ test(
             scene.state->billboard_members->erase(cancelled.value);
             drain_continuations();
             assert(same(renderables, {drawn.value, late.value, blended.value}) && version == 4);
+            // A scene built before the continuation drains publishes the late member with that
+            // build, whose one version bump covers it; the continuation then publishes nothing.
+            bbl::unregister_scene(scene);
+            bbl::add_billboard_system(scene, rebuilt);
+            bbl::register_scene(scene);
+            assert(same(renderables, {drawn.value, late.value, blended.value, rebuilt.value}) && version == 5);
+            drain_continuations();
+            assert(same(renderables, {drawn.value, late.value, blended.value, rebuilt.value}) && version == 5);
             // A transparent system never resolves coverage, and neither does a
             // single-sample surface.
             assert(set(blended, true) && set(blended, false));
@@ -372,9 +381,9 @@ test(
             // refuses, leaving the scene untouched.
             bbl::add_billboard_system(scene, disposed_late);
             bbl::dispose_scene(scene);
-            assert(pick_sources.empty() && renderables.empty() && version == 5);
+            assert(pick_sources.empty() && renderables.empty() && version == 6);
             drain_continuations();
-            assert(renderables.empty() && version == 5);
+            assert(renderables.empty() && version == 6);
             bool refused = false;
             try {
                 bbl::add_billboard_system(scene, late);

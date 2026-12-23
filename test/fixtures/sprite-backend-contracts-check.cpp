@@ -647,11 +647,22 @@ void check_billboard_membership() {
     }
     engine.billboard_systems[2].atlas = {1};
     // Particle billboard in rendering group > 0: carries sort_distance and DepthCompare::always.
+    engine.billboard_systems[2].is_particle_shader = true;
     engine.billboard_systems[2].sort_distance = -std::numeric_limits<double>::infinity();
     engine.billboard_systems[2].depth_compare = DepthCompare::always;
     engine.billboard_systems[3].atlas = {1};
+    engine.billboard_systems[3].is_particle_shader = true;
     engine.billboard_systems[3].sort_distance = std::numeric_limits<double>::infinity();
     engine.billboard_systems[3].blend.particle_passes = 2;
+    engine.billboard_systems[3].texture_mask = {0.5f, 0.25f, 1.0f, 0.0f};
+    engine.billboard_systems[3].translation_pivot = {0.25f, -0.5f};
+    // Only the two-pass blend carries the second program; both programs read one block.
+    const BillboardPassSource two_pass = billboard_pass_source(engine, {3}, 1);
+    assert(std::string_view(two_pass.plan.program_stem) == "billboard_particle_multiply" &&
+           std::string_view(two_pass.plan.add_program_stem) == "billboard_particle");
+    assert((two_pass.particle_ubo ==
+            std::array<float, 8>{0.5f, 0.25f, 1.0f, 0.0f, 0.25f, 0.5f, 0.0f, 0.0f}));
+    assert(std::string_view(billboard_pass_source(engine, {2}, 1).plan.add_program_stem).empty());
     // A cutout system with alpha-to-coverage: the plan resolves it at four
     // samples only.
     engine.billboard_systems[1].depth_mode = BillboardDepthMode::cutout;

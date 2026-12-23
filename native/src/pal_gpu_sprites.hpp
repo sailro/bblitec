@@ -216,6 +216,8 @@ inline std::size_t sprite_pass_target_run_end(const Engine& engine, const Sprite
 struct BillboardDrawPlan {
     /** The program's stem: `<stem>.vert` and `<stem>.frag` compile from one module. */
     const char* program_stem;
+    /** The mode-4 wrapper's second pass, as a stem; empty for a system of one pass. */
+    const char* add_program_stem = "";
     bool axis_locked;
     /** The pinned depth table pairs `transparent` with writes off, which
      *  is what makes the sorted draw order the composite, and `cutout`
@@ -244,6 +246,7 @@ struct BillboardPassSource {
     SpriteBlendDescriptor blend{};
     SpriteBlendDescriptor add_pass_blend{};
     std::optional<DepthCompare> depth_compare{};
+    std::array<float, 8> particle_ubo{};
     std::uint32_t capacity = 0;
     bool custom_shader = false;
     std::vector<PixelsTexture> custom_textures;

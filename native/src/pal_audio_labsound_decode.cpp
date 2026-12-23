@@ -71,26 +71,21 @@ AudioBufferHandle make_audio_buffer(AudioContextHandle context, std::uint32_t ch
 
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
 /**
- * Resample `source` to `target_rate` using 4-point Catmull-Rom cubic interpolation,
+ * Resample `source` (`decode_audio_pcm`) to `target_rate` using 4-point Catmull-Rom cubic interpolation,
  * bypassing conversion when the rates already match. Targets the common 44.1 kHz -> 48 kHz
  * upsampling path (no anti-aliasing pre-filter for high-ratio downsampling) and avoids
  * libsamplerate's high-tap sinc converter (~85% of worker CPU during startup MP3 decoding).
  */
-std::unique_ptr<DecodedAudioChannels> resample_audio_channels(DecodedAudioPcm source,
-                                                              float target_rate) {
-    if (source.channels.empty() || source.channels[0].empty())
-        return nullptr;
-    const std::size_t channel_count = source.channels.size();
-    const std::size_t src_len = source.channels[0].size();
-    if (src_len > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
-        return nullptr;
-    const float source_rate = source.sample_rate;
-    auto out = std::make_unique<DecodedAudioChannels>();
+std::unique_ptr<DecodedAudioChannels>
+resample_audio_channels(std::unique_ptr<DecodedAudioChannels> source, float target_rate) {
+    const std::size_t channel_count = source->channels.size();
+    const std::size_t src_len = source->channels[0].size();
+    const float source_rate = source->sample_rate;
     if (!(source_rate > 0.0f) || !(target_rate > 0.0f) ||
         std::abs(source_rate - target_rate) < 0.5f) {
-        out->channels = std::move(source.channels);
-        out->sample_rate = target_rate > 0.0f ? target_rate : source_rate;
-        return out;
+        if (target_rate > 0.0f)
+            source->sample_rate = target_rate;
+        return source;
     }
     const double ratio = static_cast<double>(source_rate) / static_cast<double>(target_rate);
     const double scaled_len =
@@ -100,10 +95,11 @@ std::unique_ptr<DecodedAudioChannels> resample_audio_channels(DecodedAudioPcm so
         return nullptr;
     const int src_len_i = static_cast<int>(src_len);
     const int dst_len = static_cast<int>(scaled_len);
+    auto out = std::make_unique<DecodedAudioChannels>();
     out->sample_rate = target_rate;
     out->channels.resize(channel_count);
     for (std::size_t ch = 0; ch < channel_count; ++ch) {
-        const float* src = source.channels[ch].data();
+        const float* src = source->channels[ch].data();
         auto& dst_vec = out->channels[ch];
         dst_vec.resize(static_cast<std::size_t>(dst_len));
         float* dst = dst_vec.data();
@@ -181,7 +177,7 @@ audio_decode_channels([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
         auto source = decode_audio_pcm(bytes, extension);
         if (!source)
             return nullptr;
-        return resample_audio_channels(std::move(*source), static_cast<float>(sample_rate));
+        return resample_audio_channels(std::move(source), static_cast<float>(sample_rate));
     } catch (...) {
         return nullptr;
     }

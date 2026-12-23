@@ -458,10 +458,7 @@ BillboardDrawPlan billboard_draw_plan(const BillboardSystemRecord& system,
     // `billboard_particle_multiply` for Multiply/MultiplyAdd pass 1, and
     // `billboard_particle` for ordinary blends and MultiplyAdd pass 2. Both carry
     // the FACING basis and `particle` UBO without `makeBillboardWgsl`'s RH U flip.
-    // Every particle billboard sets `sort_distance` (plain billboards never do).
-    const bool particle_multiply = system.blend.particle_passes >= 1;
-    const bool particle_billboard = particle_multiply || system.sort_distance.has_value();
-    if (particle_billboard && (axis_locked || system.custom_shader)) {
+    if (system.is_particle_shader && (axis_locked || system.custom_shader)) {
         throw std::runtime_error("A node-particle billboard draws the pin's own facing "
                                  "program; it has no axis-locked or custom-shader arm.");
     }
@@ -480,12 +477,15 @@ BillboardDrawPlan billboard_draw_plan(const BillboardSystemRecord& system,
     // that permutation shares the transparent program.
     const bool discards = cutout && !plan.alpha_to_coverage;
     plan.program_stem =
-        particle_multiply      ? "billboard_particle_multiply"
-        : particle_billboard   ? "billboard_particle"
+        system.is_particle_shader
+            ? (system.blend.particle_passes >= 1 ? "billboard_particle_multiply"
+                                                 : "billboard_particle")
         : system.custom_shader ? (axis_locked ? "billboard_custom_axis_locked" : "billboard_custom")
         : discards             ? (axis_locked ? "billboard_axis_locked_cutout" : "billboard_cutout")
         : axis_locked          ? "billboard_axis_locked"
                                : "billboard";
+    if (system.blend.particle_passes == 2)
+        plan.add_program_stem = "billboard_particle";
     plan.axis_locked = axis_locked;
     plan.cutout_writes_depth = cutout;
     plan.particle_passes = system.blend.particle_passes;
@@ -502,6 +502,7 @@ BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemH
     source.blend = system.blend;
     source.add_pass_blend = system.add_pass_blend;
     source.depth_compare = system.depth_compare;
+    source.particle_ubo = billboard_particle_ubo(system);
     source.capacity = system.capacity;
     source.custom_shader = system.custom_shader != 0u;
     source.custom_textures = system.custom_textures;

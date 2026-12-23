@@ -238,9 +238,11 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     // under the same layout, so its stages are laid out with the pass's own.
     std::vector<DawnLayoutStage> stages{{vertex_stem, WGPUShaderStage_Vertex},
                                         {fragment_stem, WGPUShaderStage_Fragment}};
-    if (plan.particle_passes == 2) {
-        stages.push_back({"billboard_particle.vert", WGPUShaderStage_Vertex});
-        stages.push_back({"billboard_particle.frag", WGPUShaderStage_Fragment});
+    const std::string add_stem = plan.add_program_stem;
+    const std::string add_vertex_stem = add_stem + ".vert", add_fragment_stem = add_stem + ".frag";
+    if (!add_stem.empty()) {
+        stages.push_back({add_vertex_stem, WGPUShaderStage_Vertex});
+        stages.push_back({add_fragment_stem, WGPUShaderStage_Fragment});
     }
     if (dawn_reflected_group_count(stages) != pass.group_layouts.size())
         dawn_error("billboard program " + stem + " declares groups other than the pin's two.");
@@ -315,7 +317,7 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         dawn_error("wgpuDeviceCreateRenderPipeline billboard");
     }
 
-    if (plan.particle_passes == 2) {
+    if (!add_stem.empty()) {
         // The mode-4 second pass: the ordinary particle program (`makeParticleWgsl(7, false)`),
         // the Add blend the generated builder resolved, and the same layout -- the pin builds
         // it with `getParticleShaderVariants(system)[0]`.
@@ -329,7 +331,7 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         add_blend.alpha.dstFactor = dawn_sprite_blend_factor(add.alpha.dst);
         WGPUColorTargetState add_target = color_target;
         add_target.blend = add.enabled ? &add_blend : nullptr;
-        pass.add_module = load_wgsl_module(device, "billboard_particle.frag");
+        pass.add_module = load_wgsl_module(device, add_fragment_stem);
         WGPUFragmentState add_fragment = fragment_state;
         add_fragment.module = pass.add_module;
         add_fragment.targets = &add_target;
@@ -367,16 +369,14 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
             system_layout.begin(), system_layout.end(),
             [](const DawnReflectedLayoutEntry& entry) { return entry.name == "particle"; });
         if (uses_particle_ubo) {
-            constexpr std::array<float, 8> default_particle_ubo{1.0f, 1.0f, 1.0f, 1.0f,
-                                                                0.0f, 0.0f, 0.0f, 0.0f};
-            uniform_descriptor.size = default_particle_ubo.size() * sizeof(float);
+            uniform_descriptor.size = sizeof(system.particle_ubo);
             pass.particle_uniforms = wgpuDeviceCreateBuffer(device, &uniform_descriptor);
             if (!pass.particle_uniforms) {
                 dawn_error("wgpuDeviceCreateBuffer billboard particle");
             }
-            DawnGpuDevice{queue}.write_buffer(pass.particle_uniforms, 0,
-                                              default_particle_ubo.data(),
-                                              default_particle_ubo.size() * sizeof(float));
+            // The one write: the mask and pivot are fixed when the system is created.
+            DawnGpuDevice{queue}.write_buffer(pass.particle_uniforms, 0, system.particle_ubo.data(),
+                                              sizeof(system.particle_ubo));
         }
     }
 
@@ -404,7 +404,7 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
             entry.size = upstream::sprite_fx_ubo_bytes;
         } else if (name == "particle" && pass.particle_uniforms) {
             entry.buffer = pass.particle_uniforms;
-            entry.size = 8u * sizeof(float);
+            entry.size = sizeof(system.particle_ubo);
         } else if (name == "atlasTex") {
             entry.textureView = pass.atlas_view;
         } else if (name == "atlasSamp") {
@@ -456,19 +456,6 @@ inline void upload_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const
     upstream::build_billboard_system_ubo(system, system_ubo);
     DawnGpuDevice{queue}.write_buffer(pass.system_uniforms, 0, system_ubo.data(),
                                       system_ubo.size() * sizeof(float));
-
-    if (pass.particle_uniforms) {
-        const std::array<float, 8> particle_ubo{system.texture_mask.r,
-                                                system.texture_mask.g,
-                                                system.texture_mask.b,
-                                                system.texture_mask.a,
-                                                system.translation_pivot.x,
-                                                -system.translation_pivot.y,
-                                                0.0f,
-                                                0.0f};
-        DawnGpuDevice{queue}.write_buffer(pass.particle_uniforms, 0, particle_ubo.data(),
-                                          particle_ubo.size() * sizeof(float));
-    }
 
     // The pin advances the clock in `_update`, before and regardless of
     // whether the sorted instance data moved.

@@ -513,24 +513,12 @@ export function liveNodeParticleSystemBake(
         system: entry.system,
         capacity: entry.facts.capacity,
         blendMode: entry.facts.blendMode,
-        ...(entry.facts.billboardMode === undefined
-            ? {}
-            : { billboardMode: entry.facts.billboardMode }),
-        ...(entry.facts.isBillboardBased === undefined
-            ? {}
-            : { isBillboardBased: entry.facts.isBillboardBased }),
-        ...(entry.facts.renderingGroupId === undefined
-            ? {}
-            : { renderingGroupId: entry.facts.renderingGroupId }),
-        ...(entry.facts.creationOrder === undefined
-            ? {}
-            : { creationOrder: entry.facts.creationOrder }),
-        ...(entry.facts.translationPivot === undefined
-            ? {}
-            : { translationPivot: entry.facts.translationPivot }),
-        ...(entry.facts.textureMask === undefined
-            ? {}
-            : { textureMask: entry.facts.textureMask }),
+        billboardMode: entry.facts.billboardMode,
+        isBillboardBased: entry.facts.isBillboardBased,
+        renderingGroupId: entry.facts.renderingGroupId,
+        creationOrder: entry.facts.creationOrder,
+        translationPivot: entry.facts.translationPivot,
+        textureMask: entry.facts.textureMask,
         updateSpeed: entry.facts.updateSpeed,
         stepIsIdentity: false,
         texture,

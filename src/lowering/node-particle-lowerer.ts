@@ -997,7 +997,6 @@ ${
 #include <span>
 ${frozen ? "#include <string_view>\n" : ""}\
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1354,6 +1353,7 @@ ${
         }
         .sort_distance = particle_billboard_sort_distance(system.rendering_group_id),
         .depth_compare = particle_billboard_depth_compare(system.rendering_group_id),
+        .is_particle_shader = true,
         .texture_mask = system.texture_mask,
         .translation_pivot = system.translation_pivot};
     return create_billboard_system(

@@ -1063,6 +1063,13 @@ public:
         const CpuTimer timer(cpu_profile, cpu_sample.widths, cpu_sample.width_ms);
         const auto& choice = selection(handle);
         auto& face = *choice.primary;
+        const WidthKeyView key{choice.id,
+                               prior,
+                               context.text_direction,
+                               context.font_kerning,
+                               std::bit_cast<std::uint32_t>(context.letter_spacing),
+                               std::string_view(text.begin(), text.size()),
+                               std::string_view(context.language)};
         if (face.source && prior != Rml::Character::Null) {
             char prefix_buf[8];
             std::size_t prefix_len = 0;
@@ -1078,13 +1085,6 @@ public:
             const Rml::StringView prefix_view(prefix_buf, prefix_buf + prefix_len);
             char stack_joined[256];
             if (prefix_len + text.size() <= sizeof(stack_joined)) {
-                const WidthKeyView key{choice.id,
-                                       prior,
-                                       context.text_direction,
-                                       context.font_kerning,
-                                       std::bit_cast<std::uint32_t>(context.letter_spacing),
-                                       std::string_view(text.begin(), text.size()),
-                                       std::string_view(context.language)};
                 if (const auto found = prior_widths.find(key); found != prior_widths.end())
                     return found->second;
                 if (const auto found = fallback_widths.find(key); found != fallback_widths.end()) {
@@ -1118,14 +1118,7 @@ public:
             if (const auto* cached = find_shaped_run(face, text, context))
                 return std::max(cached->width, 0.f);
         }
-        const WidthKeyView fallback_key{choice.id,
-                                        prior,
-                                        context.text_direction,
-                                        context.font_kerning,
-                                        std::bit_cast<std::uint32_t>(context.letter_spacing),
-                                        std::string_view(text.begin(), text.size()),
-                                        std::string_view(context.language)};
-        if (const auto found = fallback_widths.find(fallback_key); found != fallback_widths.end()) {
+        if (const auto found = fallback_widths.find(key); found != fallback_widths.end()) {
             ++unshaped_widths;
             if (cpu_profile)
                 ++cpu_sample.cache_hits;
@@ -1157,7 +1150,7 @@ public:
                 }
             }
         }
-        cache_width(fallback_widths, fallback_key, width);
+        cache_width(fallback_widths, key, width);
         return width;
     }
     float GenerateString(Rml::RenderManager& manager, Rml::FontFaceHandle handle,
