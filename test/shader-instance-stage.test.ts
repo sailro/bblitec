@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 import test from "node:test";
+import { GeneratedTree } from "../src/generated-tree.js";
 import { GPU_VERTEX_ATTRIBUTES } from "../src/gpu-vertex-attributes.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
 import {
     instanceStagePayloadLimit,
     type InstanceStagePlan,
@@ -10,7 +14,15 @@ import {
     shaderInstanceLanes,
 } from "../src/shader-ir.js";
 import type { ShaderMaterialProgramSource } from "../src/shader-material-programs.js";
-import { entryPointOf, testShaderProgram } from "./shader-program-fixtures.js";
+import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
+    emitUpstreamGenerated,
+} from "../src/upstream-lower.js";
+import {
+    entryPointOf,
+    reachedFixtureProgram,
+    testShaderProgram,
+} from "./shader-program-fixtures.js";
 import {
     emitNativeInstanceStage,
     emitNativeWgslProgram,
@@ -704,4 +716,115 @@ test("a cull entry over SDL_GPU's compute sampler slots is refused", () => {
         }),
         /17 samplers; a compute stage binds at most 16/,
     );
+});
+
+class MemoryGeneratedTree extends GeneratedTree {
+    readonly files = new Map<string, string>();
+    constructor() {
+        super(resolve("artifacts/shader-instance-stage"));
+    }
+    override write(path: string, data: string | Uint8Array): boolean {
+        this.files.set(
+            path,
+            typeof data === "string"
+                ? data
+                : Buffer.from(data).toString("utf8"),
+        );
+        return true;
+    }
+}
+
+test("emits instance-stage shaders and table entries only when mesh:thin-instance-gpu-culling is reached", () => {
+    const program = reachedFixtureProgram(
+        source({ body: instanceWork + vertexWork }),
+    );
+    const shaderPrograms = [program];
+
+    const lowerer = new RendererLowerer(new LoweringContext());
+    const withoutCullingShaders = lowerer.lowerShaders({
+        shaderPrograms,
+        idDiagnostics: false,
+        geometryOutputTasks: [],
+    });
+    assert.equal(
+        withoutCullingShaders.some((s) => s.output.includes(".staged.vert")),
+        false,
+    );
+    assert.equal(
+        withoutCullingShaders.some((s) => s.output.includes(".inst.comp")),
+        false,
+    );
+    const withCullingShaders = lowerer.lowerShaders({
+        shaderPrograms,
+        idDiagnostics: false,
+        geometryOutputTasks: [],
+        thinInstanceGpuCulling: true,
+    });
+    assert.equal(
+        withCullingShaders.some(
+            (s) =>
+                s.output ===
+                "upstream/shaders/instance-stage-fixture.staged.vert.native.wgsl",
+        ),
+        true,
+    );
+    assert.equal(
+        withCullingShaders.some(
+            (s) =>
+                s.output ===
+                "upstream/shaders/instance-stage-fixture.inst.comp.native.wgsl",
+        ),
+        true,
+    );
+
+    const withoutCullingTree = new MemoryGeneratedTree();
+    emitUpstreamGenerated(
+        withoutCullingTree.root,
+        ["renderer:scene"],
+        { ...DEFAULT_UPSTREAM_EMIT_OPTIONS, shaderPrograms },
+        withoutCullingTree,
+    );
+    assert.equal(
+        withoutCullingTree.files.has(
+            "upstream/shaders/instance-stage-fixture.vert.native.wgsl",
+        ),
+        true,
+    );
+    assert.equal(
+        [...withoutCullingTree.files.keys()].some(
+            (path) =>
+                path.includes(".staged.vert") || path.includes(".inst.comp"),
+        ),
+        false,
+    );
+    const planWithoutCulling = withoutCullingTree.files.get(
+        "upstream/src/renderer_plan.cpp",
+    );
+    assert.ok(planWithoutCulling);
+    assert.doesNotMatch(planWithoutCulling, /ShaderInstanceStageInfo\{/);
+
+    const withCullingTree = new MemoryGeneratedTree();
+    emitUpstreamGenerated(
+        withCullingTree.root,
+        ["renderer:scene", "mesh:thin-instance-gpu-culling"],
+        { ...DEFAULT_UPSTREAM_EMIT_OPTIONS, shaderPrograms },
+        withCullingTree,
+    );
+    assert.equal(
+        withCullingTree.files.has(
+            "upstream/shaders/instance-stage-fixture.staged.vert.native.wgsl",
+        ),
+        true,
+    );
+    assert.equal(
+        withCullingTree.files.has(
+            "upstream/shaders/instance-stage-fixture.inst.comp.native.wgsl",
+        ),
+        true,
+    );
+    const planWithCulling = withCullingTree.files.get(
+        "upstream/src/renderer_plan.cpp",
+    );
+    assert.ok(planWithCulling);
+    assert.match(planWithCulling, /ShaderInstanceStageInfo\{/);
 });
