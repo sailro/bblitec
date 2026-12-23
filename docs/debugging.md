@@ -146,6 +146,7 @@ Artifact suffix `gpu` means SDL_GPU; CLI values are `sdl_gpu`/`dawn`.
 | `BBLITE_AUDIO_CAPTURE`, `BBLITE_AUDIO_CAPTURE_SECONDS`, `BBLITE_AUDIO_LOG`     | WAV capture; LabSound log level                                                                          |
 | `BBLITE_LOCAL_STORAGE_ROOT`                                                    | Isolated storage                                                                                         |
 | `BBLITE_SAFE_AREA_INSETS`                                                      | `top,right,bottom,left` window insets the window reports as unsafe (a notched display)                   |
+| `BBLITE_FULLSCREEN=1`                                                          | Desktop window borderless at the display's size; not in test passes or capture runs                      |
 | `BBLITE_FILE_DIALOG_SAVE_PATH`, `BBLITE_FILE_DIALOG_OPEN_PATH`                 | Noninteractive dialogs                                                                                   |
 | `BBLITE_ASSET_DIR`, `BBLITE_GPU_SHADER_DIR`, `BBLITE_NATIVE_EXE`               | Overrides; `BBLITE_NATIVE_EXE` reaches every measuring command                                           |
 | `BBLITE_GPU_DEBUG`                                                             | SDL_GPU validation (Dawn always validates); prefer `--gpu-debug`, which also stops SDL assertion prompts |

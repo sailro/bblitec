@@ -452,6 +452,7 @@ struct UiRenderDraw {
     std::uint32_t scissor_height = 0;
     bool nearest_sampling = false;
     std::uint32_t layer = 0;
+    bool operator==(const UiRenderDraw&) const = default;
 };
 
 enum class UiFilterKind { Color, Blur, DropShadow };
@@ -462,6 +463,7 @@ struct UiFilter {
     std::array<float, 4> color{};
     float sigma = 0;
     float offset_x = 0, offset_y = 0;
+    bool operator==(const UiFilter&) const = default;
 };
 
 enum class UiBlendMode { Normal, Multiply, Difference };
@@ -474,6 +476,7 @@ struct UiLayerComposite {
     std::uint32_t width = 0, height = 0;
     std::vector<UiFilter> filters;
     UiBlendMode blend = UiBlendMode::Normal;
+    bool operator==(const UiLayerComposite&) const = default;
 
     bool reads_layer(std::uint32_t layer) const {
         return source == layer || (destination == layer && blend == UiBlendMode::Difference);
@@ -484,6 +487,7 @@ struct UiRenderOperation {
     enum class Kind { ResetLayer, Backdrop, Composite };
     Kind kind = Kind::Backdrop;
     std::uint32_t before_draw = 0, index = 0;
+    bool operator==(const UiRenderOperation&) const = default;
 };
 
 /** A group with no spatial filters needs only the pixels its draws reach. */
@@ -491,6 +495,7 @@ struct UiBoundedLayer {
     std::uint32_t id = 0;
     PixelViewport rect{};
     std::uint32_t composite_first_index = 0;
+    bool operator==(const UiBoundedLayer&) const = default;
 };
 
 /** A backdrop snapshot and separable blur, ordered between ordinary UI draws. */
@@ -503,9 +508,12 @@ struct UiBackdrop {
     std::uint32_t height = 0;
     std::uint32_t blur_width = 0;
     std::uint32_t blur_height = 0;
+    std::int32_t blur_radius = 0;
+    std::array<float, 20> blur_weights{};
     std::uint32_t sample_index = 0;
     std::uint32_t kernel_index_count = 0;
     std::uint32_t composite_index_count = 0;
+    bool operator==(const UiBackdrop&) const = default;
 
     std::uint32_t horizontal_index() const { return sample_index + sample_index_count; }
     std::uint32_t vertical_index() const { return horizontal_index() + kernel_index_count; }

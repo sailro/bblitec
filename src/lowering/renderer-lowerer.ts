@@ -29,7 +29,15 @@ import type {
     CompiledShaderProgram,
     GeometryOutputTaskManifest,
 } from "../compiler/types.js";
-import { emitNativeWgslProgram } from "../shader-wgsl-emitter.js";
+import {
+    emitNativeInstanceStage,
+    emitNativeNoDiscardFragment,
+    emitNativeWgslProgram,
+    specializeNoDiscardFragment,
+    stripDeadBlendFragment,
+    type NativeInstanceStage,
+    type NoDiscardSpecialization,
+} from "../shader-wgsl-emitter.js";
 import {
     pinnedShaderDefineText,
     shaderPipelineModule,
@@ -41,6 +49,7 @@ import {
     shaderSystemMatrixTable,
 } from "../shader-ir.js";
 import type {
+    ShaderIrProgram,
     ShaderProgramReflection,
     ShaderSystemMatrix,
 } from "../shader-ir.js";
@@ -134,46 +143,69 @@ function assertPinnedFogInfosOrder(): void {
     }
 }
 
-// Keep allocating initializers out of one giant optimizer/exception-cleanup
-// graph. Construct the source pool in its final storage before any variant
-// takes string_views into it. Only first use pays for the calls.
-function shaderTablesCpp(sources: string[], variants: string[]): string {
+interface LoweredShaderSource {
+    readonly expr: string;
+    readonly isConstexprView: boolean;
+}
+
+// Construct each shader variant (and any multi-chunk WGSL source) lazily on
+// first lookup via function-local statics: C++20 guarantees thread-safe
+// initialization, unused variants never allocate at startup, and each variant
+// stays in its own tiny function so optimizer/exception-cleanup graphs stay
+// small.
+function shaderTablesCpp(
+    sources: readonly LoweredShaderSource[],
+    variants: readonly string[],
+): string {
+    if (variants.length === 0) {
+        return `    (void)variant;
+    throw std::runtime_error("Unknown shader variant id.");`;
+    }
     const batchSize = 16;
-    const sourceField = `std::array<std::string, ${sources.length}> shader_sources`;
-    const variantField = `std::array<ShaderVariantInfo, ${variants.length}> shader_variants`;
-    if (Math.max(sources.length, variants.length) <= batchSize) {
-        const pool = sources.length
-            ? `    static const ${sourceField}{{\n${sources.map((row) => `        ${row},`).join("\n")}\n    }};\n`
+    const noinline =
+        Math.max(sources.length, variants.length) > batchSize
+            ? "BBLITE_NOINLINE "
             : "";
-        return `${pool}    static const ${variantField}{{\n${variants.map((row) => `    ${row},`).join("\n")}\n}};`;
-    }
-    const methods: string[] = [];
-    const calls: string[] = [];
-    function initialize(name: string, rows: string[]): void {
-        for (let start = 0; start < rows.length; start += batchSize) {
-            const method = `init_${name}_${start}()`;
-            const assignments = rows
-                .slice(start, start + batchSize)
-                .map(
-                    (row, i) => `            ${name}[${start + i}u] = ${row};`,
-                );
-            methods.push(`        BBLITE_NOINLINE void ${method} {
-${assignments.join("\n")}
-        }`);
-            calls.push(`            ${method};`);
-        }
-    }
-    initialize("shader_sources", sources);
-    initialize("shader_variants", variants);
-    return `    struct ShaderTables {
-${sources.length ? `        ${sourceField};\n` : ""}        ${variantField};
-${methods.join("\n")}
-        ShaderTables() {
-${calls.join("\n")}
-        }
+    const parts: string[] = [];
+    if (sources.length > 0) {
+        const sourceMethods = sources.map((source, index) =>
+            source.isConstexprView
+                ? `        static std::string_view get_${index}() { static constexpr std::string_view value = ${source.expr}; return value; }`
+                : `        ${noinline}static std::string_view get_${index}() { static const std::string value = ${source.expr}; return value; }`,
+        );
+        const sourceRefs = sources.map(
+            (_, index) => `        &ShaderSources::get_${index},`,
+        );
+        parts.push(`    struct ShaderSources {
+${sourceMethods.join("\n")}
     };
-    static const ShaderTables tables;
-    const auto& shader_variants = tables.shader_variants;`;
+    static constexpr std::array<std::string_view (*)(), ${sources.length}> shader_sources{{
+${sourceRefs.join("\n")}
+    }};`);
+    }
+    const variantMethods = variants.map(
+        (
+            row,
+            index,
+        ) => `        ${noinline}static const ShaderVariantInfo& get_${index}() {
+            static const ShaderVariantInfo info = ${row};
+            return info;
+        }`,
+    );
+    const variantRefs = variants.map(
+        (_, index) => `        &ShaderVariants::get_${index},`,
+    );
+    parts.push(`    struct ShaderVariants {
+${variantMethods.join("\n")}
+    };
+    static constexpr std::array<const ShaderVariantInfo& (*)(), ${variants.length}> shader_variants{{
+${variantRefs.join("\n")}
+    }};
+    if (variant >= shader_variants.size()) {
+        throw std::runtime_error("Unknown shader variant id.");
+    }
+    return shader_variants[variant]();`);
+    return parts.join("\n");
 }
 
 const renderTaskModule = "src/frame-graph/render-task-base.ts";
@@ -214,11 +246,15 @@ const cameraViewportModule = "src/camera/viewport.ts";
 const rgbdDecodeModule = "src/loader-env/rgbd-decode.ts";
 const surfaceModule = "src/engine/surface.ts";
 const sceneUniformsSourceModule = "src/shader/scene-uniforms.ts";
+const thinInstanceCullModule = "src/mesh/thin-instance-gpu-culling.ts";
 
 interface LoweredShader {
     output: string;
     data: string;
     positionFirst?: boolean;
+    /** A compute module names its family and its entry point. */
+    family?: "compute";
+    entryPoint?: string;
 }
 
 /** The `mesh.renderOrder ?? …` opaque and transparent arms of one module. */
@@ -691,8 +727,100 @@ function lowerTransparentBucketPredicate(
  */
 const compiledSceneUniformsWgslCache = new Map<string, string>();
 
+/** One draw-reachable shader program as a scene's tables and modules read it. */
+interface LoweredShaderProgram {
+    readonly program: ShaderIrProgram;
+    readonly noDiscard: NoDiscardSpecialization | undefined;
+    /** The instance-stage split, once asked for; `split` is undefined where the program keeps its one vertex stage. */
+    instanceStage?: { readonly split: NativeInstanceStage | undefined };
+}
+
 export class RendererLowerer {
+    /** Each program's lowering, keyed by program object identity: the variant table, the shader modules and the reflection read one. */
+    private readonly loweredPrograms = new WeakMap<
+        CompiledShaderProgram,
+        LoweredShaderProgram
+    >();
+
     public constructor(private readonly context: LoweringContext) {}
+
+    /** The text of one of the pinned cull module's WGSL constants, through the constants it splices. */
+    private pinnedCullWgsl(name: string): string {
+        const file = this.context.sourceFile(thinInstanceCullModule);
+        const initializer = this.context.moduleScopeConstant(file, name);
+        if (!initializer)
+            return this.context.contractError(
+                file,
+                `Expected ${thinInstanceCullModule} to declare ${name}.`,
+            );
+        const value = this.context.unwrapExpression(initializer);
+        if (!ts.isTemplateExpression(value))
+            return this.context.stringValue(value, file);
+        return (
+            value.head.text +
+            value.templateSpans
+                .map((span) => {
+                    const spliced = this.context.unwrapExpression(
+                        span.expression,
+                    );
+                    return (
+                        (ts.isIdentifier(spliced)
+                            ? this.pinnedCullWgsl(spliced.text)
+                            : this.context.stringValue(spliced, file)) +
+                        span.literal.text
+                    );
+                })
+                .join("")
+        );
+    }
+
+    /** A program's native stages and its discard-free specialization. */
+    private loweredProgram(
+        source: CompiledShaderProgram,
+    ): LoweredShaderProgram {
+        let lowered = this.loweredPrograms.get(source);
+        if (!lowered) {
+            const program = stripDeadBlendFragment(
+                lowerWgslShaderProgram(source),
+                source.blend,
+            );
+            lowered = {
+                program,
+                noDiscard: specializeNoDiscardFragment(
+                    program,
+                    source.defines ?? [],
+                ),
+            };
+            this.loweredPrograms.set(source, lowered);
+        }
+        return lowered;
+    }
+
+    /**
+     * A thin-instance program's vertex stage split for the instance cull
+     * pass (`shader-instance-stage.ts`), composed with the pinned cull
+     * module; undefined for a program that keeps its one vertex stage.
+     */
+    private instanceStage(
+        source: CompiledShaderProgram,
+    ): NativeInstanceStage | undefined {
+        const lowered = this.loweredProgram(source);
+        if (!lowered.instanceStage) {
+            const stage = emitNativeInstanceStage(
+                lowered.program,
+                pinnedShaderDefineText(this.context, source.defines ?? []),
+                source.topology === undefined,
+                (colors) =>
+                    this.pinnedCullWgsl(
+                        colors ? "CULL_WGSL_COLOR" : "CULL_WGSL_NO_COLOR",
+                    ),
+            );
+            lowered.instanceStage = {
+                split: "refusal" in stage ? undefined : stage,
+            };
+        }
+        return lowered.instanceStage.split;
+    }
 
     public lowerRenderPlan(
         options: {
@@ -729,6 +857,8 @@ export class RendererLowerer {
             shaderPrograms?: CompiledShaderProgram[];
             /** The scene reads a ShaderMaterial's declaration lists. */
             shaderDeclarationLists?: boolean;
+            /** The scene reaches `mesh:thin-instance-gpu-culling`: its cull runs the instance stages. */
+            thinInstanceGpuCulling?: boolean;
             /**
              * The engine's floating-origin mode.
              *
@@ -746,6 +876,7 @@ export class RendererLowerer {
             reachedShaderPrograms,
             options.shaderDeclarationLists === true,
             shaderDefaults,
+            options.thinInstanceGpuCulling === true,
         );
         // The camera matrix chain the source below emits comes from the
         // pinned writers themselves: the multiply and both projection
@@ -1102,13 +1233,17 @@ export class RendererLowerer {
         /** The table carries what a declaration-list read needs. */
         shaderDeclarationLists: boolean,
         shaderDefaults: PinnedShaderMaterialDefaults,
+        /** The scene's cull runs the instance stages. */
+        thinInstanceGpuCulling: boolean,
     ) {
         const systemLayout = shaderSystemLayouts(this.context);
         const shaderVariantTable = reachedShaderPrograms.map((program) => {
-            const reflection =
+            const lowered =
                 program.drawReachable === false
                     ? undefined
-                    : lowerWgslShaderProgram(program).reflection;
+                    : this.loweredProgram(program);
+            const noDiscard = lowered?.noDiscard;
+            const reflection = lowered?.program.reflection;
             const samplerDeclarations = shaderSamplerDeclarations(program);
             // Canonical custom-uniform value layout: declaration
             // order, sized by component count. The material record
@@ -1202,6 +1337,11 @@ export class RendererLowerer {
                 depthBias: program.depthBias,
                 depthBiasSlopeScale: program.depthBiasSlopeScale,
                 depthOnlyFragment: program.depthOnlyFragment,
+                noDiscard,
+                instanceStage:
+                    lowered && thinInstanceGpuCulling
+                        ? this.instanceStage(program)
+                        : undefined,
                 valueCount,
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
@@ -1251,6 +1391,14 @@ export class RendererLowerer {
                         `{${blockOffset}u, ${valueOffset}u, ${count}u}`,
                 )
                 .join(", ")}}}`;
+        const instanceStageLiteral = ({
+            plan,
+            colors,
+            attributeLocations,
+            bindings,
+            computeEntryPoint,
+        }: NativeInstanceStage): string =>
+            `ShaderInstanceStageInfo{${plan.payloadCount}, ${colors}, ${attributeLocations.length}, {{${attributeLocations.join(", ")}}}, ${bindings.group}u, ${bindings.uniformBlock}u, ${bindings.records}u, ${bindings.firstSampler}u, ${bindings.firstStorage}u, "${computeEntryPoint}"}`;
         const sourcePool = new Map<string, number>();
         const internSource = (text: string): number => {
             const existing = sourcePool.get(text);
@@ -1259,18 +1407,26 @@ export class RendererLowerer {
             sourcePool.set(text, id);
             return id;
         };
-        const longStringExpr = (text: string): string => {
+        const loweredSource = (text: string): LoweredShaderSource => {
             const chunkSize = 12000;
-            if (text.length <= chunkSize) return stringLiteral(text);
+            if (text.length <= chunkSize) {
+                return {
+                    expr: stringLiteral(text),
+                    isConstexprView: !text.includes("\u0000"),
+                };
+            }
             const parts: string[] = [];
             for (let offset = 0; offset < text.length; offset += chunkSize)
                 parts.push(
                     stringLiteral(text.slice(offset, offset + chunkSize)),
                 );
-            return `(std::string(${parts[0]!})${parts
-                .slice(1)
-                .map((part) => ` + ${part}`)
-                .join("")})`;
+            return {
+                expr: `(std::string(${parts[0]!})${parts
+                    .slice(1)
+                    .map((part) => ` + ${part}`)
+                    .join("")})`,
+                isConstexprView: false,
+            };
         };
         const shaderVariantEntries = shaderVariantTable.map(
             (info) =>
@@ -1311,8 +1467,8 @@ ${
     shaderDeclarationLists
         ? `        ${info.liftedUniforms}u,
         {${info.attributes.map((name) => `"${name}"`).join(", ")}},
-        shader_sources[${internSource(info.vertexSource)}u],
-        shader_sources[${internSource(info.fragmentSource)}u],
+        shader_sources[${internSource(info.vertexSource)}u](),
+        shader_sources[${internSource(info.fragmentSource)}u](),
 `
         : ""
 }        ${info.thinInstanceColorOption === undefined ? "js::Nullable<double>{}" : `js::Nullable<double>{${info.thinInstanceColorOption ? "1.0" : "0.0"}}`},
@@ -1320,16 +1476,39 @@ ${
 ${
     info.depthBias === undefined &&
     info.depthBiasSlopeScale === undefined &&
-    info.depthOnlyFragment === undefined
+    info.depthOnlyFragment === undefined &&
+    info.noDiscard === undefined &&
+    info.instanceStage === undefined
         ? ""
-        : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},\n`
+        : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},${
+              info.noDiscard === undefined && info.instanceStage === undefined
+                  ? ""
+                  : `
+        ${info.noDiscard !== undefined},
+        static_cast<std::uint8_t>(${info.noDiscard?.guards.length ?? 0}u),
+        std::array<NoDiscardGuard, 8>{${
+            !info.noDiscard || info.noDiscard.guards.length === 0
+                ? ""
+                : `{${info.noDiscard.guards
+                      .map(
+                          (guard) =>
+                              `NoDiscardGuard{static_cast<std::uint16_t>(${guard.byteOffset}u), static_cast<std::uint8_t>(NoDiscardGuardOp::${guard.op}), static_cast<std::uint8_t>(${guard.clause}u), ${floatLiteral(guard.value)}, static_cast<std::uint8_t>(NoDiscardGuardSource::${guard.source ?? "uniform"}), static_cast<std::uint8_t>(${guard.storageSlot ?? 0}u)}`,
+                      )
+                      .join(", ")}}`
+        }},${
+            info.instanceStage === undefined
+                ? ""
+                : `
+        ${instanceStageLiteral(info.instanceStage)},`
+        }`
+          }\n`
 }\
     }`,
         );
         return {
             shaderVariantCount: shaderVariantEntries.length,
             shaderTables: shaderTablesCpp(
-                [...sourcePool.keys()].map(longStringExpr),
+                [...sourcePool.keys()].map(loweredSource),
                 shaderVariantEntries,
             ),
         };
@@ -1682,6 +1861,57 @@ struct ShaderUniformInfo {
     std::vector<float> defaults;
 };
 
+enum class NoDiscardGuardOp : std::uint8_t {
+    gt = 0,
+    ge = 1,
+    lt = 2,
+    le = 3,
+    ne = 4,
+    eq = 5,
+};
+
+enum class NoDiscardGuardSource : std::uint8_t {
+    uniform = 0,
+    storage_scalar = 1,
+    storage_all = 2,
+};
+
+struct NoDiscardGuard {
+    std::uint16_t byte_offset = 0;
+    std::uint8_t op = 0;
+    std::uint8_t clause = 0;
+    float value = 0.0f;
+    std::uint8_t source = 0;
+    std::uint8_t storage_slot = 0;
+};
+
+// A thin-instance variant whose vertex stage splits (shader-instance-stage.ts):
+// the instance cull pass also evaluates, once per instance, what the vertex
+// stage derives from the instance alone, drops an instance that stage would
+// collapse to a point, and writes the values per-vertex work reads as payload
+// records; <name>.staged.vert reads them back as instance-rate attributes.
+struct ShaderInstanceStageInfo {
+    // How many vec4 records one instance carries; zero for a variant that
+    // keeps its one vertex stage.
+    std::uint8_t payload_count = 0;
+    // Whether <name>.inst.comp copies the instances' colour records.
+    bool colors = false;
+    // The locations <name>.staged.vert declares: the variant's own, then
+    // one per payload record.
+    std::uint8_t attribute_count = 0;
+    std::array<std::uint8_t, 16> attribute_locations{};
+    // Where the instance stage's own resources sit in <name>.inst.comp:
+    // the vertex stage's uniform block, the payload records, then declared
+    // sampler n's texture at first_sampler_binding + 2n with its sampler one
+    // after, and declared storage buffer m at first_storage_binding + m.
+    std::uint32_t resource_group = 0;
+    std::uint32_t uniform_binding = 0;
+    std::uint32_t records_binding = 0;
+    std::uint32_t first_sampler_binding = 0;
+    std::uint32_t first_storage_binding = 0;
+    const char* compute_entry = "";
+};
+
 struct ShaderVariantInfo {
     const char* name = "";
     bool draw_reachable = true;
@@ -1733,6 +1963,10 @@ ${
     std::int32_t depth_bias = ${shaderDefaults.depthBias};
     float depth_bias_slope_scale = ${this.context.floatLiteral(shaderDefaults.depthBiasSlopeScale)};
     bool depth_only_fragment = ${shaderDefaults.depthOnlyFragment};
+    bool has_no_discard_variant = false;
+    std::uint8_t no_discard_guard_count = 0;
+    std::array<NoDiscardGuard, 8> no_discard_guards{};
+    ShaderInstanceStageInfo instance_stage{};
 };
 
 constexpr std::uint32_t shader_variant_count() {
@@ -1813,6 +2047,7 @@ RenderItem bind_render_item(
     RenderItem item,
     const Engine& engine,
     MaterialHandle material);
+RenderPipelineKind render_pipeline_kind(const RenderItem& item);
 // The aspect ratio is a JavaScript number in
 // src/camera/camera.ts getEffectiveAspectRatio, and the pinned
 // projection writer divides by it before its single float32 store.
@@ -2168,12 +2403,16 @@ RenderPipelineArm render_pipeline_arm(const RenderItem& item) {
     return RenderPipelineArm::pbr_opaque_back;
 }
 
+} // namespace
+
 RenderPipelineKind render_pipeline_kind(const RenderItem& item) {
     return RenderPipelineKind{
         render_pipeline_arm(item),
         render_pipeline_clockwise(item.material_kind, item.reverse_winding),
     };
 }
+
+namespace {
 
 void append_draw(
     RenderDrawLists& result,
@@ -2278,12 +2517,7 @@ RenderFeatures build_render_features(
 }
 
 const ShaderVariantInfo& shader_variant_info(std::uint32_t variant) {
-    // Built on first use: its names and layouts allocate.
 ${shaderTables}
-    if (variant >= shader_variants.size()) {
-        throw std::runtime_error("Unknown shader variant id.");
-    }
-    return shader_variants[variant];
 }
 
 RenderDrawLists build_render_draw_lists(
@@ -2374,6 +2608,13 @@ ${
                 return item.mesh == entry.mesh;
             });
         if (found == items.end()) {
+            // A queued explicit task mesh retired by removeFromScene before task
+            // recording has released its geometry, so build_render_plan omits its
+            // GPU row until onBeforeRender detaches it with removeMeshFromTask.
+            const auto* mesh = current_mesh_record(engine, entry.mesh);
+            if (mesh && mesh->retired) {
+                continue;
+            }
             throw std::runtime_error("Explicit render task mesh has no native GPU row.");
         }
         const std::uint32_t item_index =
@@ -3064,6 +3305,8 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
             gpuDeformation?: boolean;
             morphStorage?: boolean;
             gpuInstancing?: boolean;
+            /** The scene reaches `mesh:thin-instance-gpu-culling`: its cull runs the instance stages. */
+            thinInstanceGpuCulling?: boolean;
         } = {
             transmission: true,
             shaderPrograms: [],
@@ -3145,7 +3388,7 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 throw new Error(
                     `Shader material '${name}' reads joints or weights, which only skinned geometry (GPU deformation) carries.`,
                 );
-            const program = lowerWgslShaderProgram(source);
+            const { program, noDiscard } = this.loweredProgram(source);
             // D3D12 links separately compiled signatures by register. Both
             // stages must put position after locations when the fragment
             // does not declare it, including flat-only fragment inputs.
@@ -3168,6 +3411,9 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 this.context,
                 source.defines ?? [],
             );
+            const instanceStage = options.thinInstanceGpuCulling
+                ? this.instanceStage(source)
+                : undefined;
             result.push(
                 {
                     output: `upstream/shaders/${name}.vert.wgsl`,
@@ -3205,6 +3451,33 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                         defineText,
                     ),
                 },
+                ...(noDiscard
+                    ? [
+                          {
+                              output: `upstream/shaders/${name}.nodiscard.frag.native.wgsl`,
+                              positionFirst,
+                              data: emitNativeNoDiscardFragment(
+                                  noDiscard,
+                                  defineText,
+                              ),
+                          },
+                      ]
+                    : []),
+                ...(instanceStage
+                    ? [
+                          {
+                              output: `upstream/shaders/${name}.staged.vert.native.wgsl`,
+                              positionFirst,
+                              data: instanceStage.vertex,
+                          },
+                          {
+                              output: `upstream/shaders/${name}.inst.comp.native.wgsl`,
+                              family: "compute" as const,
+                              entryPoint: instanceStage.computeEntryPoint,
+                              data: `// ${this.context.provenance(thinInstanceCullModule, "prepareTiCull")}\n${instanceStage.compute}`,
+                          },
+                      ]
+                    : []),
             );
         }
         return result;
@@ -3387,7 +3660,7 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
     ): ShaderProgramReflection[] {
         return programs
             .filter((program) => program.drawReachable !== false)
-            .map((program) => lowerWgslShaderProgram(program).reflection);
+            .map((program) => this.loweredProgram(program).program.reflection);
     }
 
     public fidelityManifest(): RendererFidelityManifest {

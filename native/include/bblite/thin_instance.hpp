@@ -3,7 +3,9 @@
 #include <bblite/js_error.hpp>
 #include <bblite/thin_instance_data.hpp>
 
+#include <array>
 #include <cstddef>
+#include <cstring>
 #include <type_traits>
 
 namespace bbl {
@@ -30,9 +32,28 @@ void thin_instance_array_set(Target& target, const Source& source, double offset
     } else if constexpr (std::is_same_v<Target, Source>) {
         js::typed_array_set(target, source, offset);
     } else {
-        const auto converted = js::typed_array_from_values<Target>(source, [](double value) {
-            return js::numeric_store_value<typename Target::value_type>(value);
-        });
+        using Elem = typename Target::value_type;
+        if constexpr (requires { target.buffer().require_attached(); }) {
+            if (source.size() <= 16) {
+                if constexpr (requires { source.buffer().require_attached(); })
+                    source.buffer().require_attached();
+                auto target_bytes = target.buffer();
+                target_bytes.require_attached();
+                const std::size_t count = source.size();
+                const std::size_t start = js::typed_array_set_start(target.size(), count, offset);
+                if (count == 0)
+                    return;
+                std::array<Elem, 16> converted{};
+                for (std::size_t i = 0; i < count; ++i)
+                    converted[i] = js::numeric_store_value<Elem>(
+                        static_cast<double>(js::typed_array_load(source, i)));
+                std::memcpy(target_bytes.data() + target.byte_offset() + start * sizeof(Elem),
+                            converted.data(), count * sizeof(Elem));
+                return;
+            }
+        }
+        const auto converted = js::typed_array_from_values<Target>(
+            source, [](double value) { return js::numeric_store_value<Elem>(value); });
         js::typed_array_set(target, converted, offset);
     }
 }

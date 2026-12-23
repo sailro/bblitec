@@ -907,6 +907,8 @@ FileTexture load_ktx2_texture(Engine& engine, const std::string& path, bool srgb
                     "",
                     "<array>",
                     "<cstdint>",
+                    "<memory>",
+                    "<span>",
                     "<string_view>",
                     "<vector>",
                 ],
@@ -934,6 +936,10 @@ const CompressedFormatInfo* compressed_format_for_gl(
 
 /** Views of the mip list recorded by the pinned parser at generation. */
 CompressedTexture read_compressed_texture(std::vector<std::uint8_t> container);
+/** Views of the mip list over an externally owned byte slice (zero-copy). */
+CompressedTexture read_compressed_texture(
+    std::shared_ptr<const void> owner,
+    std::span<const std::uint8_t> bytes);
 `,
             ),
             source: `// ${this.context.provenance(
@@ -959,7 +965,7 @@ ${magic
 };
 
 std::uint32_t read_u32(
-    const std::vector<std::uint8_t>& bytes,
+    std::span<const std::uint8_t> bytes,
     std::size_t offset) {
     if (offset + 4 > bytes.size()) {
         throw std::runtime_error("KTX: read past end of file");
@@ -990,10 +996,13 @@ const CompressedFormatInfo* compressed_format_for_gl(
     return nullptr;
 }
 
-CompressedTexture read_compressed_texture(std::vector<std::uint8_t> container) {
+namespace {
+
+CompressedTexture parse_compressed_texture(
+    std::shared_ptr<const void> owner,
+    std::span<const std::uint8_t> bytes) {
     CompressedTexture texture;
-    texture.storage = std::make_shared<const std::vector<std::uint8_t>>(std::move(container));
-    const auto& bytes = *texture.storage;
+    texture.storage = std::move(owner);
     if (bytes.size() < ${layout.headerBytes} ||
         !std::equal(package_magic.begin(), package_magic.end(), bytes.begin())) {
         throw std::runtime_error("Compressed texture: invalid packaged header");
@@ -1019,11 +1028,25 @@ CompressedTexture read_compressed_texture(std::vector<std::uint8_t> container) {
         }
         texture.mips.push_back({read_u32(bytes, entry + ${layout.mipWidth}),
             read_u32(bytes, entry + ${layout.mipHeight}),
-            std::span<const std::uint8_t>(bytes).subspan(offset, length), {}});
+            bytes.subspan(offset, length), {}});
         auto& mip = texture.mips.back();
 ${this.lowerMipCopy()}
     }
     return texture;
+}
+
+} // namespace
+
+CompressedTexture read_compressed_texture(
+    std::shared_ptr<const void> owner,
+    std::span<const std::uint8_t> bytes) {
+    return parse_compressed_texture(std::move(owner), bytes);
+}
+
+CompressedTexture read_compressed_texture(std::vector<std::uint8_t> container) {
+    auto storage = std::make_shared<const std::vector<std::uint8_t>>(std::move(container));
+    const std::span<const std::uint8_t> bytes(*storage);
+    return parse_compressed_texture(std::move(storage), bytes);
 }
 
 } // namespace bbl::upstream

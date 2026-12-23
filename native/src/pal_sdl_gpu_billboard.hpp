@@ -25,8 +25,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // billboard_draw_plan / billboard_needs_upload: the program ladder and
@@ -42,16 +44,90 @@
 
 namespace bbl::pal {
 
-/** One billboard system, as GPU resources. */
-struct BillboardResources {
+/** Pipeline cache key for a billboard program and its fixed-function target state. */
+struct BillboardPipelineKey {
+    std::string program_stem;
+    bool cutout_writes_depth = false;
+    bool alpha_to_coverage = false;
+    std::uint32_t particle_passes = 0;
+    SpriteBlendDescriptor blend{};
+    SpriteBlendDescriptor add_pass_blend{};
+    SDL_GPUTextureFormat target_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+    static bool same_blend(const SpriteBlendDescriptor& a,
+                           const SpriteBlendDescriptor& b) noexcept {
+        return a.enabled == b.enabled && a.depth_mode == b.depth_mode &&
+               a.color.src == b.color.src && a.color.dst == b.color.dst &&
+               a.alpha.src == b.alpha.src && a.alpha.dst == b.alpha.dst &&
+               a.premultiplied_opacity == b.premultiplied_opacity &&
+               a.particle_passes == b.particle_passes;
+    }
+
+    bool operator==(const BillboardPipelineKey& other) const noexcept {
+        return program_stem == other.program_stem &&
+               cutout_writes_depth == other.cutout_writes_depth &&
+               alpha_to_coverage == other.alpha_to_coverage &&
+               particle_passes == other.particle_passes && same_blend(blend, other.blend) &&
+               same_blend(add_pass_blend, other.add_pass_blend) &&
+               target_format == other.target_format && depth_format == other.depth_format &&
+               sample_count == other.sample_count;
+    }
+};
+
+/**
+ * Compiled billboard pipeline(s) and sidecar reflection for one `BillboardPipelineKey`.
+ * Pure PSO state with no texture/buffer uploads, so it can compile in parallel on workers.
+ */
+struct BillboardPipelineEntry {
+    BillboardPipelineKey key;
     OwnedSdlPipeline pipeline;
-    // The mode-4 wrapper's second pipeline: a stock Add pass over the same
-    // instances, built only when the descriptor carries two passes. It is
-    // the stock program, so it binds the same textures and blocks at its
-    // own stages' slots.
+    PinnedStageSlots vertex_slots;
+    PinnedStageSlots fragment_slots;
     OwnedSdlPipeline add_pipeline;
     PinnedStageSlots add_vertex_slots;
     PinnedStageSlots add_fragment_slots;
+};
+
+[[nodiscard]] inline BillboardPipelineKey
+make_billboard_pipeline_key(const BillboardDrawPlan& plan, const SpriteBlendDescriptor& blend,
+                            const SpriteBlendDescriptor& add_pass_blend,
+                            SDL_GPUTextureFormat target_format, SDL_GPUTextureFormat depth_format,
+                            SDL_GPUSampleCount sample_count) {
+    return BillboardPipelineKey{
+        plan.program_stem,
+        plan.cutout_writes_depth,
+        plan.alpha_to_coverage,
+        plan.particle_passes,
+        blend,
+        add_pass_blend,
+        target_format,
+        depth_format,
+        sample_count,
+    };
+}
+
+[[nodiscard]] inline BillboardPipelineKey
+make_billboard_pipeline_key(const BillboardPassSource& system, SDL_GPUTextureFormat target_format,
+                            SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count) {
+    return make_billboard_pipeline_key(system.plan, system.blend, system.add_pass_blend,
+                                       target_format, depth_format, sample_count);
+}
+
+[[nodiscard]] inline std::shared_ptr<const BillboardPipelineEntry> find_cached_billboard_pipeline(
+    const std::vector<std::shared_ptr<const BillboardPipelineEntry>>& cache,
+    const BillboardPipelineKey& key) {
+    for (const auto& entry : cache) {
+        if (entry && entry->key == key)
+            return entry;
+    }
+    return {};
+}
+
+/** One billboard system, as GPU resources. */
+struct BillboardResources {
+    std::shared_ptr<const BillboardPipelineEntry> compiled;
     SDL_GPUBuffer* index_buffer = nullptr;
     SDL_GPUBuffer* instances = nullptr;
     // The system capacity `instances` holds; a grown system reallocates it.
@@ -68,11 +144,6 @@ struct BillboardResources {
     // What the buffer holds — its source instance version and the view it was
     // sorted for — so `billboard_needs_upload` can gate the re-upload.
     BillboardUploadStamp upload_stamp;
-    // The program's two stages' sidecars: which of the pin's blocks --
-    // the scene block, the system block, the fx block -- each stage kept,
-    // and at which slot.
-    PinnedStageSlots vertex_slots;
-    PinnedStageSlots fragment_slots;
     // The custom shader's own clock: seconds since this system's first
     // frame, which the pin accumulates inside its fx attachment.
     // Mirrors the JavaScript `number` accumulator until the f32 UBO write.
@@ -111,37 +182,26 @@ inline SDL_GPUBuffer* create_billboard_instances(SDL_GPUDevice* device, std::uin
     return buffer;
 }
 
-/** A system's pass from its snapshot (`billboard_pass_source`) and its atlas's texels. */
-inline BillboardPass create_billboard_pass(SDL_GPUDevice* device, const BillboardPassSource& system,
-                                           const std::vector<std::uint8_t>& texels,
-                                           SDL_GPUTextureFormat target_format,
-                                           SDL_GPUTextureFormat depth_format,
-                                           SDL_GPUSampleCount sample_count) {
-    BillboardPass pass{device};
-    pass.system = system.system;
-
-    pass.index_buffer =
-        upload_buffer(device, SDL_GPU_BUFFERUSAGE_INDEX, upstream::billboard_index_data.data(),
-                      upstream::billboard_index_data.size() * sizeof(std::uint16_t));
-
-    // The program ladder and the pass rules, decided once for both
-    // backends (`billboard_draw_plan`, pal_gpu_shared.cpp); this side
-    // keeps only its API mechanics.
-    const BillboardDrawPlan& plan = system.plan;
+/**
+ * Compile only the pipeline(s) and sidecar reflection for `key`.
+ * Thread-safe against `device` (no command-buffer submission or buffer/texture upload).
+ */
+inline std::shared_ptr<const BillboardPipelineEntry>
+create_billboard_pipeline_entry(SDL_GPUDevice* device, BillboardPipelineKey key) {
+    auto compiled = std::make_shared<BillboardPipelineEntry>();
     // The program's one module, both stages compiled from it and each
     // created from its own sidecar. Which blocks a stage kept is the
     // module's to say: the axis-locked basis reads the system block in the
     // vertex stage, and a custom body may read the scene block.
-    const std::string stem = plan.program_stem;
+    const std::string& stem = key.program_stem;
     PinnedStage vertex_stage =
         load_pinned_stage(device, stem + ".vert", SDL_GPU_SHADERSTAGE_VERTEX);
     PinnedStage fragment_stage =
         load_pinned_stage(device, stem + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
     auto& vertex_shader = vertex_stage.shader;
     auto& fragment_shader = fragment_stage.shader;
-    pass.vertex_slots = vertex_stage.slots;
-    pass.fragment_slots = fragment_stage.slots;
-    const PinnedStageSlots& slots = pass.fragment_slots;
+    compiled->vertex_slots = std::move(vertex_stage.slots);
+    compiled->fragment_slots = std::move(fragment_stage.slots);
 
     std::array<SDL_GPUVertexAttribute, upstream::billboard_instance_attributes.size()> attributes{};
     for (std::size_t index = 0; index < upstream::billboard_instance_attributes.size(); ++index) {
@@ -160,9 +220,9 @@ inline BillboardPass create_billboard_pass(SDL_GPUDevice* device, const Billboar
     // billboardBlend* the scene named, lowered as data. Every pinned mode is
     // an `add`, so only the factors vary.
     // A cutout mode carries no colour blend at all: it replaces.
-    const SpriteBlendDescriptor& blend = system.blend;
+    const SpriteBlendDescriptor& blend = key.blend;
     SDL_GPUColorTargetDescription target{};
-    target.format = target_format;
+    target.format = key.target_format;
     target.blend_state.enable_blend = blend.enabled;
     target.blend_state.src_color_blendfactor = sprite_blend_factor(blend.color.src);
     target.blend_state.dst_color_blendfactor = sprite_blend_factor(blend.color.dst);
@@ -188,29 +248,29 @@ inline BillboardPass create_billboard_pass(SDL_GPUDevice* device, const Billboar
     // The depth pairing comes with the plan: writes iff cutout.
     info.depth_stencil_state.compare_op = gpu_depth_compare(upstream::pinned_depth_compare);
     info.depth_stencil_state.enable_depth_test = true;
-    info.depth_stencil_state.enable_depth_write = plan.cutout_writes_depth;
+    info.depth_stencil_state.enable_depth_write = key.cutout_writes_depth;
     // The plan resolves a2c as the pin does, never at one sample: there the
     // Dawn twin's pipeline validation would reject it, and this API would
     // quantize coverage to a ~0.5 cutoff — different pixels per backend.
-    info.multisample_state.enable_alpha_to_coverage = plan.alpha_to_coverage;
-    info.multisample_state.sample_count = sample_count;
+    info.multisample_state.enable_alpha_to_coverage = key.alpha_to_coverage;
+    info.multisample_state.sample_count = key.sample_count;
     info.target_info.color_target_descriptions = &target;
     info.target_info.num_color_targets = 1;
-    info.target_info.depth_stencil_format = depth_format;
+    info.target_info.depth_stencil_format = key.depth_format;
     info.target_info.has_depth_stencil_target = true;
-    pass.pipeline =
+    compiled->pipeline =
         OwnedSdlPipeline{create_sdl_gpu_graphics_pipeline(device, vertex_shader, &info), {device}};
-    if (!pass.pipeline)
+    if (!compiled->pipeline)
         gpu_error("SDL_CreateGPUGraphicsPipeline");
     vertex_shader.reset();
     fragment_shader.reset();
 
-    if (plan.particle_passes == 2) {
+    if (key.particle_passes == 2) {
         // The mode-4 second pass: the STOCK program, the Add blend the
         // generated builder resolved, and everything else identical -- the
         // pin builds it as a copy of the system with its custom shader
         // cleared, over the same instance and index buffers.
-        const SpriteBlendDescriptor& add = system.add_pass_blend;
+        const SpriteBlendDescriptor& add = key.add_pass_blend;
         SDL_GPUColorTargetDescription add_target = target;
         add_target.blend_state.enable_blend = add.enabled;
         add_target.blend_state.src_color_blendfactor = sprite_blend_factor(add.color.src);
@@ -221,18 +281,49 @@ inline BillboardPass create_billboard_pass(SDL_GPUDevice* device, const Billboar
             load_pinned_stage(device, "billboard.vert", SDL_GPU_SHADERSTAGE_VERTEX);
         PinnedStage add_fragment =
             load_pinned_stage(device, "billboard.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
-        pass.add_vertex_slots = add_vertex.slots;
-        pass.add_fragment_slots = add_fragment.slots;
+        compiled->add_vertex_slots = std::move(add_vertex.slots);
+        compiled->add_fragment_slots = std::move(add_fragment.slots);
         SDL_GPUGraphicsPipelineCreateInfo add_info = info;
         add_info.vertex_shader = add_vertex.shader.get();
         add_info.fragment_shader = add_fragment.shader.get();
         add_info.target_info.color_target_descriptions = &add_target;
-        pass.add_pipeline = OwnedSdlPipeline{
+        compiled->add_pipeline = OwnedSdlPipeline{
             create_sdl_gpu_graphics_pipeline(device, add_vertex.shader, &add_info), {device}};
-        if (!pass.add_pipeline) {
+        if (!compiled->add_pipeline) {
             gpu_error("SDL_CreateGPUGraphicsPipeline");
         }
     }
+    compiled->key = std::move(key);
+    return compiled;
+}
+
+/** A system's pass from its snapshot (`billboard_pass_source`) and its atlas's texels. */
+inline BillboardPass create_billboard_pass(
+    SDL_GPUDevice* device, const BillboardPassSource& system,
+    const std::vector<std::uint8_t>& texels, SDL_GPUTextureFormat target_format,
+    SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count,
+    std::vector<std::shared_ptr<const BillboardPipelineEntry>>* pipeline_cache = nullptr) {
+    BillboardPass pass{device};
+    pass.system = system.system;
+
+    pass.index_buffer =
+        upload_buffer(device, SDL_GPU_BUFFERUSAGE_INDEX, upstream::billboard_index_data.data(),
+                      upstream::billboard_index_data.size() * sizeof(std::uint16_t));
+
+    // The program ladder and the pass rules, decided once for both
+    // backends (`billboard_draw_plan`, pal_gpu_shared.cpp); this side
+    // keeps only its API mechanics.
+    BillboardPipelineKey key =
+        make_billboard_pipeline_key(system, target_format, depth_format, sample_count);
+    std::shared_ptr<const BillboardPipelineEntry> compiled =
+        pipeline_cache ? find_cached_billboard_pipeline(*pipeline_cache, key) : nullptr;
+    if (!compiled) {
+        compiled = create_billboard_pipeline_entry(device, std::move(key));
+        if (pipeline_cache)
+            pipeline_cache->push_back(compiled);
+    }
+    const PinnedStageSlots& slots = compiled->fragment_slots;
+    pass.compiled = std::move(compiled);
 
     pass.instances = create_billboard_instances(device, system.capacity);
     pass.instance_capacity = system.capacity;
@@ -259,19 +350,19 @@ inline BillboardPass create_billboard_pass(SDL_GPUDevice* device, const Billboar
  * the scene's order, and the `renderable_version` they follow. Setup calls it,
  * and so does any frame whose scene has built since.
  */
-inline void sync_billboard_passes(SDL_GPUDevice* device, const Engine& engine, const Scene& scene,
-                                  std::vector<BillboardPass>& passes,
-                                  std::uint64_t& renderable_version,
-                                  SDL_GPUTextureFormat target_format,
-                                  SDL_GPUTextureFormat depth_format,
-                                  SDL_GPUSampleCount sample_count) {
+inline void sync_billboard_passes(
+    SDL_GPUDevice* device, const Engine& engine, const Scene& scene,
+    std::vector<BillboardPass>& passes, std::uint64_t& renderable_version,
+    SDL_GPUTextureFormat target_format, SDL_GPUTextureFormat depth_format,
+    SDL_GPUSampleCount sample_count,
+    std::vector<std::shared_ptr<const BillboardPipelineEntry>>* pipeline_cache = nullptr) {
     follow_billboard_renderables(
         passes, scene.state->billboard_renderables, [&](BillboardSystemHandle handle) {
             const BillboardPassSource source =
                 billboard_pass_source(engine, handle, gpu_sample_count_value(sample_count));
             return create_billboard_pass(device, source,
                                          *handle_at(engine.sprite_atlases, source.atlas).rgba,
-                                         target_format, depth_format, sample_count);
+                                         target_format, depth_format, sample_count, pipeline_cache);
         });
     renderable_version = scene.state->renderable_version;
 }
@@ -284,7 +375,7 @@ inline void sync_billboard_passes(SDL_GPUDevice* device, const Engine& engine, c
  */
 inline void upload_billboard_pass(SDL_GPUDevice* device, const Scene& scene, Engine& engine,
                                   BillboardPass& pass, const std::array<float, 16>& view,
-                                  double delta_ms) {
+                                  double delta_ms, GpuBufferUploadBatch& uploads) {
     const BillboardSystemRecord& system = handle_at(engine.billboard_systems, pass.system);
     // The pin advances the clock in `_update`, before and regardless of
     // whether the sorted instance data moved.
@@ -293,6 +384,7 @@ inline void upload_billboard_pass(SDL_GPUDevice* device, const Scene& scene, Eng
     }
     ensure_billboard_instance_capacity(system, pass, [&](std::uint32_t capacity) {
         SDL_GPUBuffer* grown = create_billboard_instances(device, capacity);
+        uploads.discard(pass.instances);
         SDL_ReleaseGPUBuffer(device, pass.instances);
         pass.instances = grown;
     });
@@ -302,17 +394,13 @@ inline void upload_billboard_pass(SDL_GPUDevice* device, const Scene& scene, Eng
         const PixelsTexture& extra = system.custom_textures[index];
         if (pass.extra_versions.at(index) == extra.rgba.version())
             continue;
-        upload_2d_texture_into(device, pass.textures.at(index + 1u).texture, extra.rgba.data(),
-                               extra.rgba.size(), extra.width, extra.height,
-                               "billboard custom texture update");
+        uploads.update_texture_2d(pass.textures.at(index + 1u).texture, extra.rgba.data(),
+                                  extra.rgba.size(), extra.width, extra.height, true);
         pass.extra_versions[index] = extra.rgba.version();
     }
 #endif
     // One gating rule for both backends (`billboard_needs_upload`):
-    // `update_buffer` creates a transfer buffer and submits a command
-    // buffer of its own, so re-uploading an identical buffer every frame
-    // is the one real per-frame cost here -- every other upload in this
-    // renderer is version-gated the same way.
+    // every upload in this renderer is version-gated and staged into the frame batch.
     const Vec3d fo_offset = frame_floating_origin_offset(scene, engine);
     if (!billboard_needs_upload(system, pass.upload_stamp, view, fo_offset)) {
         return;
@@ -321,7 +409,7 @@ inline void upload_billboard_pass(SDL_GPUDevice* device, const Scene& scene, Eng
     // scene's camera.
     upstream::billboard_upload_instances(system, scene_camera(engine, scene) != nullptr, view,
                                          pass.sorted, fo_offset);
-    update_buffer(device, pass.instances, pass.sorted.data(), pass.sorted.size() * sizeof(float));
+    uploads.update(pass.instances, pass.sorted.data(), pass.sorted.size() * sizeof(float));
     stamp_billboard_upload(pass.upload_stamp, system, view, fo_offset);
 }
 
@@ -340,7 +428,7 @@ inline void record_billboard_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPa
     if (!system.visible || system.count == 0) {
         return;
     }
-    SDL_BindGPUGraphicsPipeline(render_pass, pass.pipeline.get());
+    SDL_BindGPUGraphicsPipeline(render_pass, pass.compiled->pipeline.get());
 
     std::array<float, upstream::billboard_system_ubo_bytes / 4> system_ubo{};
     upstream::build_billboard_system_ubo(system, system_ubo);
@@ -358,8 +446,10 @@ inline void record_billboard_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPa
             return {fx.data(), fx.size() * sizeof(float)};
         return {};
     };
-    push_stage_uniforms(command, pass.vertex_slots, false, "billboard vertex stage", blocks);
-    push_stage_uniforms(command, pass.fragment_slots, true, "billboard fragment stage", blocks);
+    push_stage_uniforms(command, pass.compiled->vertex_slots, false, "billboard vertex stage",
+                        blocks);
+    push_stage_uniforms(command, pass.compiled->fragment_slots, true, "billboard fragment stage",
+                        blocks);
 
     SDL_GPUBufferBinding instance_binding{};
     instance_binding.buffer = pass.instances;
@@ -380,24 +470,24 @@ inline void record_billboard_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPa
                                  static_cast<Uint32>(upstream::billboard_index_data.size()),
                                  system.count, 0, 0, 0);
 
-    if (pass.add_pipeline) {
+    if (pass.compiled->add_pipeline) {
         // The pin's own mode-4 wrapper: the primary draw leaves the instance
         // and index buffers bound, so the second pass binds only its
         // pipeline and its own system block before drawing the same
         // instances again. It restores the primary pipeline afterwards, so a
         // caller caching the bound pipeline stays correct.
-        SDL_BindGPUGraphicsPipeline(render_pass, pass.add_pipeline.get());
+        SDL_BindGPUGraphicsPipeline(render_pass, pass.compiled->add_pipeline.get());
         SDL_BindGPUFragmentSamplers(render_pass, 0, pass.textures.data(), 1);
         // The stock program's own stages, each at the slots its sidecar
         // kept rather than the Multiply program's.
-        push_stage_uniforms(command, pass.add_vertex_slots, false,
+        push_stage_uniforms(command, pass.compiled->add_vertex_slots, false,
                             "billboard add-pass vertex stage", blocks);
-        push_stage_uniforms(command, pass.add_fragment_slots, true,
+        push_stage_uniforms(command, pass.compiled->add_fragment_slots, true,
                             "billboard add-pass fragment stage", blocks);
         SDL_DrawGPUIndexedPrimitives(render_pass,
                                      static_cast<Uint32>(upstream::billboard_index_data.size()),
                                      system.count, 0, 0, 0);
-        SDL_BindGPUGraphicsPipeline(render_pass, pass.pipeline.get());
+        SDL_BindGPUGraphicsPipeline(render_pass, pass.compiled->pipeline.get());
     }
 }
 
@@ -409,6 +499,7 @@ inline void release_billboard_resources([[maybe_unused]] SDL_GPUDevice* device,
     if (pass.index_buffer) {
         SDL_ReleaseGPUBuffer(device, pass.index_buffer);
     }
+    pass.compiled.reset();
     pass = BillboardResources{};
 }
 

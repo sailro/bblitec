@@ -5,6 +5,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <system_error>
 
 namespace bbl::pal {
@@ -468,35 +469,39 @@ BBLITE_CANVAS_INLINE CanvasImageData compose_canvas_image_data(
         return std::pair{static_cast<long long>(std::max(start, static_cast<double>(low))),
                          static_cast<long long>(std::min(end, static_cast<double>(high)))};
     };
-    // Premultiplied RGBA in [0, 1], stored as 8-bit after every draw as a canvas bitmap is.
-    std::vector<float> pixels(columns * rows * 4, 0.0f);
-    const auto at = [&](long long px, long long py) -> float* {
+    // Premultiplied 8-bit RGBA, matching canvas bitmap quantization after every draw.
+    std::vector<std::uint8_t> pixels(columns * rows * 4, 0);
+    const auto at = [&](long long px, long long py) -> std::uint8_t* {
         return &pixels[(static_cast<std::size_t>(py - y) * columns +
                         static_cast<std::size_t>(px - x)) *
                        4];
     };
     const auto blend = [&](long long px, long long py, const std::array<float, 4>& source) {
-        float* pixel = at(px, py);
+        std::uint8_t* pixel = at(px, py);
         const float keep = 1.0f - source[3];
         for (std::size_t channel = 0; channel < 4; ++channel)
-            pixel[channel] =
-                std::round(std::clamp(source[channel] + pixel[channel] * keep, 0.0f, 1.0f) *
-                           255.0f) /
-                255.0f;
+            pixel[channel] = static_cast<std::uint8_t>(std::round(
+                std::clamp(source[channel] + (pixel[channel] / 255.0f) * keep, 0.0f, 1.0f) *
+                255.0f));
     };
-    if (!canvas.pixels.empty())
-        for (long long py = top; py < bottom; ++py)
-            for (long long px = left; px < right; ++px) {
-                const std::size_t offset =
-                    (static_cast<std::size_t>(py) * static_cast<std::size_t>(backing_width) +
-                     static_cast<std::size_t>(px)) *
-                    4;
-                if (offset + 3 >= canvas.pixels.size())
-                    continue;
-                float* pixel = at(px, py);
-                for (std::size_t channel = 0; channel < 4; ++channel)
-                    pixel[channel] = canvas.pixels[offset + channel] / 255.0f;
+    bool canvas_empty = true;
+    if (!canvas.pixels.empty() && left < right && top < bottom && backing_width > 0) {
+        for (long long py = top; py < bottom; ++py) {
+            const std::size_t row_offset =
+                (static_cast<std::size_t>(py) * static_cast<std::size_t>(backing_width) +
+                 static_cast<std::size_t>(left)) *
+                4;
+            if (row_offset >= canvas.pixels.size())
+                continue;
+            const std::size_t available_pixels = (canvas.pixels.size() - row_offset) / 4;
+            const std::size_t copy_pixels =
+                std::min(static_cast<std::size_t>(right - left), available_pixels);
+            if (copy_pixels > 0) {
+                std::memcpy(at(left, py), canvas.pixels.data() + row_offset, copy_pixels * 4);
+                canvas_empty = false;
             }
+        }
+    }
     using Kind = UiElementRecord::CanvasDrawCommand::Kind;
     for (const auto& draw : canvas.draws) {
         if (draw.kind == Kind::FillRect) {
@@ -522,6 +527,8 @@ BBLITE_CANVAS_INLINE CanvasImageData compose_canvas_image_data(
                     for (auto py = first_row; py < end_row; ++py)
                         for (auto px = first_column; px < end_column; ++px)
                             blend(px, py, source);
+                    if (first_row < end_row && first_column < end_column)
+                        canvas_empty = false;
                 }
             continue;
         }
@@ -548,15 +555,6 @@ BBLITE_CANVAS_INLINE CanvasImageData compose_canvas_image_data(
         if (source_width <= 0 || source_height <= 0 ||
             texels->size() < static_cast<std::size_t>(source_width) * source_height * 4)
             continue;
-        const auto texel = [&](int tx, int ty) {
-            tx = std::clamp(tx, 0, source_width - 1);
-            ty = std::clamp(ty, 0, source_height - 1);
-            const std::size_t offset =
-                (static_cast<std::size_t>(ty) * source_width + static_cast<std::size_t>(tx)) * 4;
-            return std::array<float, 4>{(*texels)[offset] / 255.0f, (*texels)[offset + 1] / 255.0f,
-                                        (*texels)[offset + 2] / 255.0f,
-                                        (*texels)[offset + 3] / 255.0f};
-        };
         // The destination quad maps the unit square: origin, u edge, v edge.
         const auto origin = draw.points[0];
         const double ux = draw.points[1].x - origin.x;
@@ -566,6 +564,76 @@ BBLITE_CANVAS_INLINE CanvasImageData compose_canvas_image_data(
         const double determinant = ux * vy - uy * vx;
         if (std::abs(determinant) < 1e-12)
             continue;
+        // Fast path for axis-aligned 1:1 unscaled integer blits within source bounds:
+        // direct row pointers with integer premultiplied source-over (or memcpy onto blank dst).
+        const bool fast_blit =
+            uy == 0.0 && vx == 0.0 && ux > 0.0 && vy > 0.0 && ux == draw.source_width &&
+            vy == draw.source_height && draw.points[2].x == origin.x + ux &&
+            draw.points[2].y == origin.y + vy && std::isfinite(origin.x) &&
+            std::isfinite(origin.y) && std::isfinite(draw.source_x) &&
+            std::isfinite(draw.source_y) && std::floor(origin.x) == origin.x &&
+            std::floor(origin.y) == origin.y && std::floor(draw.source_x) == draw.source_x &&
+            std::floor(draw.source_y) == draw.source_y && std::floor(ux) == ux &&
+            std::floor(vy) == vy && origin.x >= -1e9 && origin.x <= 1e9 && origin.y >= -1e9 &&
+            origin.y <= 1e9 && draw.source_x >= 0.0 && draw.source_y >= 0.0 &&
+            draw.source_x + ux <= static_cast<double>(source_width) &&
+            draw.source_y + vy <= static_cast<double>(source_height);
+        if (fast_blit) {
+            const auto ox = static_cast<long long>(origin.x);
+            const auto oy = static_cast<long long>(origin.y);
+            const auto sx0 = static_cast<long long>(draw.source_x);
+            const auto sy0 = static_cast<long long>(draw.source_y);
+            const auto blit_w = static_cast<long long>(ux);
+            const auto blit_h = static_cast<long long>(vy);
+            const long long first_col = std::max(ox, left);
+            const long long end_col = std::min(ox + blit_w, right);
+            const long long first_row = std::max(oy, top);
+            const long long end_row = std::min(oy + blit_h, bottom);
+            if (first_col < end_col && first_row < end_row) {
+                const std::size_t count = static_cast<std::size_t>(end_col - first_col);
+                for (long long py = first_row; py < end_row; ++py) {
+                    const std::uint8_t* src_row =
+                        texels->data() +
+                        (static_cast<std::size_t>(sy0 + (py - oy)) *
+                             static_cast<std::size_t>(source_width) +
+                         static_cast<std::size_t>(sx0 + (first_col - ox))) *
+                            4;
+                    std::uint8_t* dst_row = at(first_col, py);
+                    if (canvas_empty) {
+                        std::memcpy(dst_row, src_row, count * 4);
+                    } else {
+                        for (std::size_t i = 0; i < count; ++i) {
+                            const std::uint8_t* s = src_row + i * 4;
+                            std::uint8_t* d = dst_row + i * 4;
+                            const std::uint8_t sa = s[3];
+                            if (sa == 255) {
+                                std::memcpy(d, s, 4);
+                            } else if (sa != 0 || s[0] != 0 || s[1] != 0 || s[2] != 0) {
+                                const std::uint32_t inv_a = 255u - sa;
+                                for (std::size_t c = 0; c < 4; ++c) {
+                                    const std::uint32_t blended =
+                                        static_cast<std::uint32_t>(s[c]) +
+                                        (static_cast<std::uint32_t>(d[c]) * inv_a + 127u) / 255u;
+                                    d[c] = static_cast<std::uint8_t>(blended > 255u ? 255u
+                                                                                    : blended);
+                                }
+                            }
+                        }
+                    }
+                }
+                canvas_empty = false;
+            }
+            continue;
+        }
+        const auto texel = [&](int tx, int ty) {
+            tx = std::clamp(tx, 0, source_width - 1);
+            ty = std::clamp(ty, 0, source_height - 1);
+            const std::size_t offset =
+                (static_cast<std::size_t>(ty) * source_width + static_cast<std::size_t>(tx)) * 4;
+            return std::array<float, 4>{(*texels)[offset] / 255.0f, (*texels)[offset + 1] / 255.0f,
+                                        (*texels)[offset + 2] / 255.0f,
+                                        (*texels)[offset + 3] / 255.0f};
+        };
         const auto bounds = canvas_draw_bounds(draw);
         if (!bounds)
             continue;
@@ -587,6 +655,7 @@ BBLITE_CANVAS_INLINE CanvasImageData compose_canvas_image_data(
                 if (draw.nearest_sampling) {
                     blend(px, py,
                           texel(static_cast<int>(std::floor(s)), static_cast<int>(std::floor(t))));
+                    canvas_empty = false;
                     continue;
                 }
                 // Bilinear between texel centres, clamped at the texture edge.
@@ -605,20 +674,27 @@ BBLITE_CANVAS_INLINE CanvasImageData compose_canvas_image_data(
                     sample[channel] = (a[channel] * (1 - ws) + b[channel] * ws) * (1 - wt) +
                                       (c[channel] * (1 - ws) + d[channel] * ws) * wt;
                 blend(px, py, sample);
+                canvas_empty = false;
             }
     }
-    // ImageData holds unpremultiplied bytes.
-    std::vector<std::uint8_t> bytes(pixels.size(), 0);
+    // ImageData holds unpremultiplied bytes; convert in-place.
     for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
-        const float alpha = pixels[offset + 3];
-        if (alpha <= 0.0f)
+        const std::uint8_t alpha = pixels[offset + 3];
+        if (alpha == 0) {
+            pixels[offset] = 0;
+            pixels[offset + 1] = 0;
+            pixels[offset + 2] = 0;
             continue;
+        }
+        if (alpha == 255)
+            continue;
+        const float alpha_f = alpha / 255.0f;
         for (std::size_t channel = 0; channel < 3; ++channel)
-            bytes[offset + channel] = straight_channel(pixels[offset + channel], alpha);
-        bytes[offset + 3] = static_cast<std::uint8_t>(std::lround(alpha * 255.0f));
+            pixels[offset + channel] =
+                straight_channel(pixels[offset + channel] / 255.0f, alpha_f);
     }
     return {static_cast<double>(width), static_cast<double>(height),
-            js::U8Array(js::ArrayBuffer(std::move(bytes)))};
+            js::U8Array(js::ArrayBuffer(std::move(pixels)))};
 }
 
 } // namespace bbl::pal

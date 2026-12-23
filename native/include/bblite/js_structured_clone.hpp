@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -405,7 +404,9 @@ template <> struct CloneCodec<Date> {
 };
 
 template <> struct CloneCodec<ArrayBuffer> {
-    static pal::CloneId write(pal::CloneWriter& writer, const ArrayBuffer& value) {
+    template <typename View = ArrayBuffer>
+    static pal::CloneId write(pal::CloneWriter& writer, const ArrayBuffer& value,
+                              const View* view = nullptr) {
         if (value.detached())
             throw pal::DataCloneError("A detached ArrayBuffer cannot be cloned.");
         // No other agent can share this realm's memory, as without cross-origin isolation.
@@ -415,7 +416,16 @@ template <> struct CloneCodec<ArrayBuffer> {
         // one received buffer. Borrowed native bytes are keyed by address; an
         // empty borrowed buffer has neither, and its identity is unobservable.
         const void* identity = value.retains_storage() ? value.identity() : value.data();
-        const auto copy = [&value] {
+        const auto copy = [&] {
+            // Only owned elements span the original allocation by construction.
+            // A partial view must snapshot bytes outside its own window, too.
+            if constexpr (requires {
+                              view->owns_elements();
+                              requires pal::CloneBuffer::holds<typename View::value_type>;
+                          }) {
+                if (view->owns_elements())
+                    return pal::CloneBuffer{std::vector(view->begin(), view->end())};
+            }
             return pal::CloneBuffer{
                 std::vector<std::uint8_t>(value.data(), value.data() + value.byte_length())};
         };
@@ -469,7 +479,7 @@ template <typename View>
 pal::CloneId clone_write_view(pal::CloneWriter& writer, const View& view, pal::CloneViewKind kind) {
     const auto [id, fresh] = writer.remember(view.identity(), pal::CloneIdentitySpace::view);
     if (fresh) {
-        const auto buffer = clone_write(writer, view.buffer());
+        const auto buffer = CloneCodec<ArrayBuffer>::write(writer, view.buffer(), &view);
         writer.replace(id, pal::CloneView{kind, buffer, view.byte_offset(), view.byte_length()});
     }
     return id;
@@ -481,7 +491,7 @@ inline pal::CloneView clone_view_node(const pal::CloneReader& reader, pal::Clone
         throw pal::DataCloneError("Message value does not match the receiving type.");
     if (view.byte_offset % element_size != 0 || view.byte_length % element_size != 0)
         throw pal::DataCloneError("Message view is not aligned to its elements.");
-    const auto& bytes = reader.get<pal::CloneBuffer>(view.buffer).bytes;
+    const auto bytes = reader.get<pal::CloneBuffer>(view.buffer).bytes();
     const auto* decoded = reader.recalled<ArrayBuffer>(view.buffer);
     const auto available = decoded ? decoded->byte_length() : bytes.size();
     if (view.byte_offset > available || view.byte_length > available - view.byte_offset)
@@ -502,11 +512,8 @@ template <typename T> struct CloneCodec<TypedArray<T>> {
             // elements, which every typed-array operation supports; later views
             // of that buffer alias the same storage.
             if (!reader.recalled<ArrayBuffer>(view.buffer) && view.byte_offset == 0 &&
-                view.byte_length == reader.get<pal::CloneBuffer>(view.buffer).bytes.size()) {
-                const auto bytes = reader.take_buffer(view.buffer);
-                TypedArray<T> owned(bytes.size() / sizeof(T));
-                if (!bytes.empty())
-                    std::memcpy(owned.data(), bytes.data(), bytes.size());
+                view.byte_length == reader.get<pal::CloneBuffer>(view.buffer).bytes().size()) {
+                TypedArray<T> owned(reader.take_buffer<T>(view.buffer));
                 reader.remember(view.buffer, owned.buffer());
                 return owned;
             }

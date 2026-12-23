@@ -40,6 +40,7 @@ import {
     composeDepthPyramidShaders,
     composePrefilterCubeShader,
     composeSsrShaders,
+    composeThinInstanceCullShaders,
 } from "./pinned-ssr.js";
 import {
     composeLightCookieBlitShader,
@@ -1543,6 +1544,12 @@ export async function generate(
             : {}),
         ...(result.manifest.features.includes("texture:prefilter-cube")
             ? { prefilterCubeShader: await composePrefilterCubeShader() }
+            : {}),
+        ...(result.manifest.features.includes("mesh:thin-instance-gpu-culling")
+            ? {
+                  thinInstanceCullShaders:
+                      await composeThinInstanceCullShaders(),
+              }
             : {}),
         ...(result.manifest.features.includes("renderer:ssr")
             ? { ssrShaders: await composeSsrShaders() }

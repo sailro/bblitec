@@ -120,9 +120,12 @@ struct UiFilterDawnResources {
         if (id == 0)
             return root;
         auto& layer = resolve_ui_filter_layer(
-            layers, profile, frame, id, 4u,
-            [](const Layer& candidate) { return candidate.texture.value.texture != nullptr; },
+            layers, frame, id,
             [&](Layer& candidate, std::uint32_t width, std::uint32_t height) {
+                if (!candidate.texture.value.texture || candidate.texture.width != width ||
+                    candidate.texture.height != height) {
+                    profile.allocated("filter-layer", width, height, 1, 4u);
+                }
                 candidate.texture.ensure(device, layout, sampler, width, height, format);
             },
             [&](Layer& candidate) {

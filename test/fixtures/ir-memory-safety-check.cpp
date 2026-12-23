@@ -26,7 +26,7 @@ void check_view_properties() {
     js::WeakIdentity weak;
     {
         const Value view = typed_value_from<std::uint8_t>(Array<double>{2.0});
-        weak = *view.get_if<ObjectRef>();
+        weak = view.get_if<ObjectRef>()->weak_identity();
         const Value peer = typed_value_from<std::uint8_t>(Array<double>{3.0});
         PropertyCache cache;
         set(view, "01", Value(4.0), cache);
@@ -55,8 +55,8 @@ void check_cpp1_concurrent_realms_and_restarts() {
     static const Class widget_class{"Widget", nullptr, {}, {}, nullptr, {}};
     static const PrivateName static_secret{"#secret", &widget_class, true,
                                            PrivateName::Member::field};
-    static const Method widget_method{
-        "ping", [](const Value&, Array<Value>) -> Value { return Value(42.0); }};
+    static const Method widget_method{"ping",
+                                      [](const Value&, Args) -> Value { return Value(42.0); }};
 
     // Sequential realm restarts on one thread must release all realm scratch and GC nodes.
     for (int iteration = 0; iteration < 3; ++iteration) {
@@ -91,8 +91,8 @@ void check_cpp1_concurrent_realms_and_restarts() {
             assert(to_number(call(fn, Value(), {})) == 42.0);
 
             auto refs = library::texture_references();
-            refs.set(js::WeakIdentity(*cycle_a.get_if<ObjectRef>()), 1.0);
-            assert(refs.has(js::WeakIdentity(*cycle_a.get_if<ObjectRef>())));
+            refs.set(cycle_a.get_if<ObjectRef>()->weak_identity(), 1.0);
+            assert(refs.has(cycle_a.get_if<ObjectRef>()->weak_identity()));
 
             StoredEngine engine(std::make_shared<Engine>());
             const auto reads = install_engine_object_reads(*engine);
@@ -133,8 +133,8 @@ void check_cpp1_concurrent_realms_and_restarts() {
                            static_cast<double>(19 + id));
 
                     auto refs = library::texture_references();
-                    refs.set(js::WeakIdentity(*obj.get_if<ObjectRef>()), expected);
-                    const auto found = refs.get(js::WeakIdentity(*obj.get_if<ObjectRef>()));
+                    refs.set(obj.get_if<ObjectRef>()->weak_identity(), expected);
+                    const auto found = refs.get(obj.get_if<ObjectRef>()->weak_identity());
                     assert(found.has_value() && *found == expected);
 
                     StoredEngine engine(std::make_shared<Engine>());
@@ -218,14 +218,13 @@ void check_cpp2_ir_weak_collections() {
         const auto entry =
             make_object(Shape::literal({"mesh", "thinInstanceRange"}), {mesh_key, range});
         const auto bytes = typed_value_from<std::uint8_t>(Array<double>{9.0, 7.0});
-        const Value data(
-            Function(js::make_closure(std::tuple{mesh_key, bytes},
-                                      [](auto& captures, Value self, Array<Value> args) -> Value {
-                                          assert(truthy(get(self, "vertex")));
-                                          if (!strict_equals(std::get<0>(captures), args[0]))
-                                              return Value(js::Null{});
-                                          return typed_subarray(std::get<1>(captures), 1.0, 2.0);
-                                      })));
+        const Value data(Function(js::make_closure(
+            std::tuple{mesh_key, bytes}, [](auto& captures, Value self, Args args) -> Value {
+                assert(truthy(get(self, "vertex")));
+                if (!strict_equals(std::get<0>(captures), args[0]))
+                    return Value(js::Null{});
+                return typed_subarray(std::get<1>(captures), 1.0, 2.0);
+            })));
         const auto storage = make_object(
             Shape::literal({"name", "type", "vertex", "data"}),
             {box(std::string("mask")), box(std::string("array<u32>")), box(true), data});
@@ -316,12 +315,12 @@ void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
                 dispatcher->cleanup = js::make_closure(std::tuple{canvas, listeners}, [](auto&) {});
                 PropertyCache cache;
                 set(canvas, "dispatcher_listener",
-                    Value(Function(js::make_closure(
-                        std::tuple{dispatcher},
-                        [](auto&, Value, Array<Value>) -> Value { return Value(); }))),
+                    Value(Function(
+                        js::make_closure(std::tuple{dispatcher},
+                                         [](auto&, Value, Args) -> Value { return Value(); }))),
                     cache);
-                proxy_pointer_dispatchers(*engine).set(
-                    js::WeakIdentity(*canvas.get_if<ObjectRef>()), dispatcher);
+                proxy_pointer_dispatchers(*engine).set(canvas.get_if<ObjectRef>()->weak_identity(),
+                                                       dispatcher);
                 assert(pointer_dispatcher(*engine, canvas) == dispatcher);
             }
             static_cast<void>(js::collect_cycles());
@@ -606,7 +605,7 @@ void check_cpp8_value_variant_lifecycle() {
         values.emplace_back(make_literal());
         values.emplace_back(make_array({Value(1.0), Value(2.0)}));
         values.emplace_back(Value(Function(js::make_closure(
-            std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(7.0); }))));
+            std::tuple<>{}, [](auto&, Value, Args) -> Value { return Value(7.0); }))));
         values.emplace_back(box_engine(MeshHandle{1, 0}));
 
         // Copy-assign and move-assign across all pairs of alternatives.
@@ -621,6 +620,165 @@ void check_cpp8_value_variant_lifecycle() {
     assert(js::gc::registry.nodes.empty());
 }
 
+void check_cpp9_object_slots_and_tagged_closure_retention() {
+    // 1. ObjectSlots inline (<=6), self-aliasing push across heap spill, move, erase, and GC trace.
+    {
+        const js::RealmScope realm;
+        ObjectSlots inline_slots;
+        for (int i = 0; i < 6; ++i)
+            inline_slots.emplace_back(static_cast<double>(i));
+        assert(inline_slots.size() == 6);
+        ObjectSlots moved_inline(std::move(inline_slots));
+        assert(inline_slots.empty());
+        assert(moved_inline.size() == 6);
+        // Self-aliasing push that forces inline -> heap grow.
+        moved_inline.push_back(moved_inline[0]);
+        assert(moved_inline.size() == 7);
+        assert(*moved_inline[6].get_if<double>() == 0.0);
+        for (int i = 7; i < 16; ++i)
+            moved_inline.push_back(Value(std::string("slot-") + std::to_string(i)));
+        ObjectSlots moved_heap(std::move(moved_inline));
+        assert(moved_inline.empty());
+        assert(moved_heap.size() == 16);
+        moved_heap.erase(moved_heap.begin() + 2);
+        assert(moved_heap.size() == 15);
+        assert(*moved_heap[2].get_if<double>() == 3.0);
+
+        // Self-cycle stored inside inline slots must be collected cleanly by GC.
+        Value a = make_literal();
+        Value b = make_literal();
+        PropertyCache cache;
+        set(a, "peer", b, cache);
+        set(b, "peer", a, cache);
+    }
+    assert(js::gc::registry.nodes.empty());
+
+    // 2. TaggedClosureEnv retains the Callable across property overwrite mid-call.
+    {
+        const js::RealmScope realm;
+        static constexpr char tag_a = 0;
+        struct Env {
+            js::Ref<Binding<double>> counter;
+            void gc_trace(const js::TraceVisitor& visitor) const { visitor(counter); }
+        };
+        auto counter = js::make_ref<Binding<double>>();
+        counter->init(10.0);
+        Value obj = make_literal();
+        PropertyCache prop_cache;
+        set(obj, "step",
+            Value(Function(js::make_tagged_closure(
+                &tag_a, Env{counter}, [](auto&, Value, Args) -> Value { return Value(-1.0); }))),
+            prop_cache);
+        MethodCache method_cache;
+        const auto resolved = resolve_tagged_method(obj, "step", method_cache);
+        auto env = calls_tagged_closure<Env>(resolved, &tag_a);
+        assert(env);
+        // Overwrite the property while `env` is active; `env->counter` must remain valid.
+        set(obj, "step", Value(42.0), prop_cache);
+        env->counter->ref("counter") += 5.0;
+        assert(env->counter->ref("counter") == 15.0);
+    }
+    assert(js::gc::registry.nodes.empty());
+}
+
+void check_cpp10_boxed_mesh_lease_and_weak_identity() {
+    {
+        const js::RealmScope realm;
+        Engine engine;
+        const auto reads = install_engine_object_reads(engine);
+        engine.materials.emplace_back();
+
+        const auto make_mesh = [&](std::size_t matrix_floats) {
+            MeshRecord record;
+            record.material = MaterialHandle{0, 0};
+            if (matrix_floats > 0) {
+                auto pool = std::make_shared<ThinInstancePoolData>();
+                pool->matrices = js::F32Array(matrix_floats);
+                pool->capacity = static_cast<double>(matrix_floats / 16);
+                record.thin_instances = std::move(pool);
+            }
+            return store_mesh_record(engine, std::move(record));
+        };
+
+        const MeshHandle m0 = make_mesh(32);
+        const Value registered = make_map();
+        js::WeakMap<double> ranges;
+        const Value seen = make_weak_set();
+        {
+            const Value boxed = box_engine(m0);
+            static_cast<void>(map_set(registered, boxed, box_engine(MaterialHandle{0, 0})));
+            ranges.set(weak_key_identity(boxed), 42.0);
+            static_cast<void>(weak_set_add(seen, weak_key_identity(boxed)));
+        }
+
+        // Retiring m0 while registered holds a boxed key keeps its slot and thinInstances readable.
+        retire_mesh_record(engine, m0);
+        assert(engine.free_mesh_slots.empty());
+        const MeshHandle m1 = make_mesh(0);
+        assert(m1.value != m0.value);
+
+        {
+            Iteration it(collection_iterator(registered, IteratorState::Kind::keys));
+            const auto next = it.next();
+            assert(next.has_value());
+            PropertyCache ti_cache, mat_cache, matrices_cache, len_cache;
+            const Value ti = get(*next, "thinInstances", ti_cache);
+            assert(!is_nullish(ti));
+            const Value matrices = get(ti, "matrices", matrices_cache);
+            assert(to_number(get(matrices, "length", len_cache)) == 32.0);
+            const Value mat = get(*next, "material", mat_cache);
+            const MaterialHandle expected_mat{0, 0};
+            assert(unbox_engine<MaterialHandle>(mat, "material") == expected_mat);
+            const auto found = ranges.get(weak_key_identity(*next));
+            assert(found.has_value() && *found == 42.0);
+            assert(weak_collection_has(seen, weak_key_identity(*next)));
+            assert(collection_delete(registered, *next));
+        }
+
+        // Once the last strong box is dropped, store_mesh_record reclaims m0's slot and expires weak entries.
+        const MeshHandle m2 = make_mesh(0);
+        assert(m2.value == m0.value && m2.generation == m0.generation + 1);
+        assert(!ranges.get(weak_key_identity(box_engine(m0))).has_value());
+        assert(!weak_collection_has(seen, weak_key_identity(box_engine(m0))));
+        assert(!ranges.get(weak_key_identity(box_engine(m2))).has_value());
+
+        // Boxing the stale handle does not throw or pin, and reading through it still refuses.
+        const Value stale = box_engine(m0);
+        bool refused = false;
+        try {
+            PropertyCache cache;
+            static_cast<void>(get(stale, "thinInstances", cache));
+        } catch (const std::out_of_range&) {
+            refused = true;
+        }
+        assert(refused);
+
+        // A mesh held only by weak collections (native WeakMap + dynamic WeakSet) frees its slot on retire.
+        const MeshHandle m_weak = make_mesh(16);
+        {
+            const Value boxed = box_engine(m_weak);
+            ranges.set(weak_key_identity(boxed), 99.0);
+            static_cast<void>(weak_set_add(seen, weak_key_identity(boxed)));
+        }
+        retire_mesh_record(engine, m_weak);
+        assert(engine.free_mesh_slots.size() == 1 && engine.free_mesh_slots[0] == m_weak.value);
+        // Weak lookup before slot reuse still resolves while the retired record sits in its slot,
+        // and drops its temporary pin once the boxed lookup key dies.
+        {
+            const Value lookup = box_engine(m_weak);
+            const auto found_before = ranges.get(weak_key_identity(lookup));
+            assert(found_before.has_value() && *found_before == 99.0);
+            assert(weak_collection_has(seen, weak_key_identity(lookup)));
+        }
+        const MeshHandle m_reused = make_mesh(0);
+        assert(m_reused.value == m_weak.value && m_reused.generation == m_weak.generation + 1);
+        assert(!ranges.get(weak_key_identity(box_engine(m_weak))).has_value());
+        assert(!weak_collection_has(seen, weak_key_identity(box_engine(m_weak))));
+    }
+    assert(js::gc::registry.nodes.empty());
+    assert(js::gc::registry.weak_maps == 0);
+}
+
 } // namespace
 
 int main() {
@@ -632,6 +790,8 @@ int main() {
     check_cpp6_engine_slot_recycling_and_eviction();
     check_cpp7_generators_and_coroutine_teardown();
     check_cpp8_value_variant_lifecycle();
+    check_cpp9_object_slots_and_tagged_closure_retention();
+    check_cpp10_boxed_mesh_lease_and_weak_identity();
     std::cout << "ok\n";
     return 0;
 }

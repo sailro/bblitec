@@ -39,10 +39,11 @@ struct SdlStorageBuffer final : StorageBufferAllocation {
     void write_buffer_bytes(std::size_t offset, std::span<const std::uint8_t> bytes) override {
         if (!buffer)
             throw std::runtime_error("GPU buffer has been destroyed.");
-        if (auto* staged = SdlStagedWrites::batch_for(device); staged && !bytes.empty())
+        if (auto* staged = SdlStagedWrites::batch_for(device); staged && !bytes.empty()) {
             staged->update(buffer, offset, bytes.data(), bytes.size());
-        else
+        } else {
             write_sdl_gpu_buffer(device, buffer, offset, bytes);
+        }
     }
 };
 
@@ -64,17 +65,16 @@ create_sdl_gpu_storage_buffer(SDL_GPUDevice* device, const StorageBufferDescript
         usage |= SDL_GPU_BUFFERUSAGE_INDEX;
     if (role(StorageBufferRole::indirect))
         usage |= SDL_GPU_BUFFERUSAGE_INDIRECT;
+    const std::span<const std::uint8_t> initial_bytes =
+        initial ? *initial : std::span<const std::uint8_t>{};
+    if (initial_bytes.size() > options.byte_length)
+        throw std::runtime_error("Storage buffer initial bytes exceed allocation.");
     // WebGPU clears newly allocated bytes, including padding beyond an initial view.
-    std::vector<std::uint8_t> bytes(options.byte_length, 0);
-    if (initial) {
-        if (initial->size() > bytes.size())
-            throw std::runtime_error("Storage buffer initial bytes exceed allocation.");
-        std::copy(initial->begin(), initial->end(), bytes.begin());
-    }
     if (role(StorageBufferRole::uniform)) {
         auto allocation = std::make_shared<SdlUniformBuffer>();
         allocation->device = device;
-        allocation->bytes = std::move(bytes);
+        allocation->bytes.assign(initial_bytes.begin(), initial_bytes.end());
+        allocation->bytes.resize(options.byte_length, 0);
         return allocation;
     }
     auto allocation = std::make_shared<SdlStorageBuffer>(device);
@@ -85,11 +85,20 @@ create_sdl_gpu_storage_buffer(SDL_GPUDevice* device, const StorageBufferDescript
     allocation->buffer = SDL_CreateGPUBuffer(device, &descriptor);
     if (!allocation->buffer)
         gpu_error("SDL_CreateGPUBuffer storage");
-    GpuBufferUploadBatch uploads(device);
-    uploads.update(allocation->buffer, 0, bytes.data(), bytes.size());
     if (!options.label.empty())
         SDL_SetGPUBufferName(device, allocation->buffer, options.label.c_str());
-    uploads.submit();
+    if (options.byte_length != 0) {
+        // The one upload is filled in the batch's own staging (`fill_new_buffer`): the initial
+        // bytes are copied once, and the bytes beyond them are cleared unless the write that
+        // follows the creation replaces them.
+        if (auto* staged = SdlStagedWrites::batch_for(device)) {
+            staged->fill_new_buffer(allocation->buffer, options.byte_length, initial_bytes);
+        } else {
+            GpuBufferUploadBatch uploads(device);
+            uploads.fill_new_buffer(allocation->buffer, options.byte_length, initial_bytes);
+            uploads.submit();
+        }
+    }
     return allocation;
 }
 

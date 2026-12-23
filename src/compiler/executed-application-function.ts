@@ -1258,6 +1258,18 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
             );
         }
         const siblingPart = this.part(sibling);
+        if (soleBinding(statement, declaration)) {
+            const standIn = this.context.declarationStandIn?.(declaration);
+            if (standIn !== undefined) {
+                siblingPart.standIns.set(name.text, standIn);
+                part.imports.set(identifier.text, {
+                    kind: "sibling",
+                    file: sibling,
+                    name: name.text,
+                });
+                return;
+            }
+        }
         if (
             this.opaqueBinding(identifier) &&
             soleBinding(statement, declaration)

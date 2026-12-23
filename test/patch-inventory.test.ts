@@ -83,6 +83,13 @@ test(
             "metal-storage-array.patch",
             "gpu-adapter-info.patch",
             "metal-threadgroup-memory.patch",
+            "d3d12-barrier-hygiene.patch",
+            "d3d12-discard-resource.patch",
+            "d3d12-lazy-barriers.patch",
+            "d3d12-command-buffer-fence-ref.patch",
+            "vulkan-command-buffer-fence-ref.patch",
+            "d3d12-placed-resource-heaps.patch",
+            "d3d12-wait-fences-unlocked.patch",
         ];
         assert.equal(trimmed.includes("fix-freebsd.patch"), false);
         assert.deepEqual(trimmed.slice(-(2 + gpu.length)), [
@@ -90,7 +97,7 @@ test(
             "0002-no-joystick-device-names.patch",
             ...gpu,
         ]);
-        assert.equal(trimmed.length, 12);
+        assert.equal(trimmed.length, 25);
         const port = names("sdl3", ["vcpkg"]);
         assert.equal(port[0], "fix-freebsd.patch");
         assert.deepEqual(port.slice(-gpu.length), gpu);

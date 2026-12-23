@@ -210,10 +210,13 @@ inline void begin_scene_frame_systems(Engine& engine, [[maybe_unused]] Frame& fr
  * post-submit scope right after command submission.
  */
 template <class Frame>
-inline void finish_scene_frame_submit(Engine& engine, [[maybe_unused]] Frame& frame) {
+inline void finish_scene_frame_submit(Engine& engine, [[maybe_unused]] Frame& frame,
+                                      bool timestamps_resolved = false) {
     flush_frame_gpu_retirements(engine);
-    finish_gpu_task_timing_frame(engine);
-    resolve_gpu_frame_timer(engine);
+    if (!timestamps_resolved) {
+        finish_gpu_task_timing_frame(engine);
+        resolve_gpu_frame_timer(engine);
+    }
 #if BBLITE_COMPUTE_FRAME_GRAPH
     finish_compute_frame_prefix(engine);
 #endif

@@ -260,7 +260,7 @@ void report_benchmark(std::vector<double> samples, const char* backend, const st
 void print_cpu_frame_profile(long frame, double total_ms, double acquire_ms, double update_ms,
                              double upload_ms, const std::optional<double>& write_ms,
                              double encode_submit_ms, std::size_t render_items,
-                             std::size_t draw_commands) {
+                             std::size_t draw_commands, std::string_view extra) {
     std::ostringstream line;
     line << std::fixed << std::setprecision(3) << "[cpu][frame] frame=" << frame
          << " total_ms=" << total_ms << " acquire_ms=" << acquire_ms << " update_ms=" << update_ms
@@ -268,7 +268,10 @@ void print_cpu_frame_profile(long frame, double total_ms, double acquire_ms, dou
     if (write_ms.has_value())
         line << " write_ms=" << *write_ms;
     line << " encode_submit_ms=" << encode_submit_ms << " render_items=" << render_items
-         << " draw_commands=" << draw_commands << '\n';
+         << " draw_commands=" << draw_commands;
+    if (!extra.empty())
+        line << ' ' << extra;
+    line << '\n';
     std::fputs(line.str().c_str(), stderr);
 }
 

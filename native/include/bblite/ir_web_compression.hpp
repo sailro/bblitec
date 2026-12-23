@@ -11,7 +11,7 @@
 namespace bbl::ir {
 
 namespace detail {
-template <bool Decompress> [[nodiscard]] Value construct_byte_transform(Array<Value> arguments);
+template <bool Decompress> [[nodiscard]] Value construct_byte_transform(Args arguments);
 } // namespace detail
 
 inline const Class compression_stream_class{
@@ -28,7 +28,7 @@ inline const Class decompression_stream_class{
 }
 
 namespace detail {
-template <bool Decompress> Value construct_byte_transform(Array<Value> arguments) {
+template <bool Decompress> Value construct_byte_transform(Args arguments) {
     return make_byte_transform(Decompress, argument(arguments, 0));
 }
 } // namespace detail

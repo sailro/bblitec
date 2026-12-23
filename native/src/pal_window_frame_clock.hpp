@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -52,20 +53,36 @@ public:
 
     bool publish(Clock::time_point timestamp) {
         bool wake;
+        std::function<void()> notifier;
         {
             std::lock_guard lock(mutex_);
             wake = !latest_;
             latest_ = timestamp;
+            notifier = notifier_;
         }
         changed_.notify_all();
+        if (notifier)
+            notifier();
         return wake;
     }
     void fail(std::exception_ptr error) {
+        std::function<void()> notifier;
         {
             std::lock_guard lock(mutex_);
             error_ = error;
+            notifier = notifier_;
         }
         changed_.notify_all();
+        if (notifier)
+            notifier();
+    }
+    void set_notifier(std::function<void()> notifier) {
+        std::lock_guard lock(mutex_);
+        notifier_ = std::move(notifier);
+    }
+    bool has_latest() const {
+        std::lock_guard lock(mutex_);
+        return latest_.has_value() || error_ != nullptr;
     }
     std::optional<Clock::time_point> take_latest() {
         std::lock_guard lock(mutex_);
@@ -79,10 +96,11 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::optional<Clock::time_point> latest_;
     std::exception_ptr error_;
+    std::function<void()> notifier_;
 };
 
 } // namespace detail
@@ -126,6 +144,8 @@ public:
         return false;
 #endif
     }
+    void set_notifier(std::function<void()> notifier) { ticks_.set_notifier(std::move(notifier)); }
+    bool has_latest() const { return available() && ticks_.has_latest(); }
     std::optional<Clock::time_point> take_latest() { return ticks_.take_latest(); }
     bool wait_for(std::chrono::milliseconds timeout) {
         return available() && ticks_.wait_for(timeout);

@@ -8,7 +8,9 @@
 namespace bbl::pal {
 
 inline ts::Promise<ts::ArrayBuffer> fetch_array_buffer(const std::string& path) {
-    return ts::Promise<ts::ArrayBuffer>(ts::ArrayBuffer(read_binary_file(path)));
+    auto owned = read_binary_file_owned(path);
+    return ts::Promise<ts::ArrayBuffer>(
+        ts::ArrayBuffer(std::move(owned.owner), owned.data, owned.size));
 }
 
 } // namespace bbl::pal

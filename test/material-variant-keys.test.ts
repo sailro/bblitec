@@ -125,12 +125,13 @@ unsigned pinned_pbr_light_mode(unsigned, bool) { return 0; }
 }
 namespace bbl::pal {
 constexpr auto npos = std::size_t(-1);
-${["PinnedVariantKey", "StandardVariantKey", "PinnedPbrMaterialRow"].map((name) => cppRecord(source, `struct ${name} {`)).join("\n")}
+${["PinnedVariantKey", "PinnedSceneVariantContext", "StandardVariantKey", "PinnedPbrMaterialRow"].map((name) => cppRecord(source, `struct ${name} {`)).join("\n")}
 ${[
     "inline bool pinned_record_instanced(",
     "inline bool pinned_record_instance_colored(",
     "std::size_t mesh_feature_extra(",
     "PinnedPbrMaterialRow pinned_pbr_material_row(",
+    "PinnedVariantKey pinned_variant_key_impl(",
     "PinnedVariantKey pinned_variant_key(",
     "StandardVariantKey standard_variant_key(",
 ]

@@ -31,7 +31,7 @@ export function helperDataValue(
     // A scene node's `worldMatrix`, whichever node it is: a fresh
     // Float32Array of its lanes, as a mesh's is (`pinnedTypedArray`).
     if (type.kind === "numberindex")
-        return `[](const bbl::js::NumericArrayView& lanes) { std::vector<float> copy(lanes.size()); for (std::size_t index = 0; index < copy.size(); ++index) copy[index] = static_cast<float>(lanes.load(index)); return bbl::ir::typed_copy(copy); }(${data.cpp})`;
+        return `[](const bbl::js::NumericArrayView& lanes) { const std::size_t count = lanes.size(); bbl::js::F32Array values(count); float* dst = values.data(); for (std::size_t index = 0; index < count; ++index) dst[index] = static_cast<float>(lanes.load(index)); return bbl::ir::typed_value(std::move(values)); }(${data.cpp})`;
     // A native callback (a compute task's `dispose`), as it is when read.
     if (type.kind === "function" && type.parameters.length === 0)
         return `bbl::ir::callback_value(${data.cpp})`;

@@ -393,7 +393,8 @@ void asset_tasks_preserve_owners_and_errors() {
 }
 
 // A realm glTF load reads and decodes its file on a native thread while the
-// realm runs its timers, then applies it on the realm in start order.
+// realm runs its timers, then applies it on the realm in start order without
+// head-of-line blocking behind unrelated file texture loads.
 void gltf_loads_read_off_the_realm_and_settle_in_start_order() {
     const js::RealmScope realm;
     pal::EventLoop loop;
@@ -403,7 +404,9 @@ void gltf_loads_read_off_the_realm_and_settle_in_start_order() {
     disposed->realm_owner = disposed;
     disposed->device_disposed = true;
     asset_loads = 0;
-    std::vector<std::string> settled;
+    std::vector<std::string> gltf_settled;
+    bool texture_settled = false;
+    int completed = 0;
     bool timer_ran = false;
     const auto rethrow = [](std::exception_ptr error) { std::rethrow_exception(error); };
     const auto message = [](std::exception_ptr error) {
@@ -414,6 +417,10 @@ void gltf_loads_read_off_the_realm_and_settle_in_start_order() {
             text = failure.what();
         }
         return text;
+    };
+    const auto finish = [&] {
+        if (++completed == 4)
+            loop.close();
     };
     loop.run([&] {
         const auto texture = pal::load_realm_file_texture(
@@ -427,30 +434,38 @@ void gltf_loads_read_off_the_realm_and_settle_in_start_order() {
                 realm_timer_ran = true;
             },
             0);
-        texture.observe([&](const StoredTexture&) { settled.emplace_back("texture"); }, rethrow);
+        texture.observe(
+            [&](const StoredTexture&) {
+                texture_settled = true;
+                finish();
+            },
+            rethrow);
         large.observe(
             [&](const AssetHandle& asset) {
                 require(asset.value == 23, "The large glTF lost its asset");
                 require(timer_ran, "glTF reading blocked the realm's timer");
-                settled.emplace_back("large");
+                gltf_settled.emplace_back("large");
+                finish();
             },
             rethrow);
         invalid.observe([](const AssetHandle&) { require(false, "An invalid glTF loaded"); },
                         [&](std::exception_ptr error) {
                             require(message(error) == "Not a valid GLB file",
                                     "A glTF parse failure changed its error");
-                            settled.emplace_back("invalid");
+                            gltf_settled.emplace_back("invalid");
+                            finish();
                         });
         unloadable.observe(
             [](const AssetHandle&) { require(false, "A disposed engine loaded a glTF"); },
             [&](std::exception_ptr error) {
                 require(message(error) == "Cannot load an asset into a disposed engine.",
                         "A disposed engine reported the file's failure first");
-                settled.emplace_back("disposed");
-                loop.close();
+                gltf_settled.emplace_back("disposed");
+                finish();
             });
     });
-    require((settled == std::vector<std::string>{"texture", "large", "invalid", "disposed"}),
+    require(texture_settled, "Pending texture load did not settle");
+    require((gltf_settled == std::vector<std::string>{"large", "invalid", "disposed"}),
             "Realm glTF loads settled out of start order");
     require(asset_loads == 1, "A failed glTF read was applied");
 }

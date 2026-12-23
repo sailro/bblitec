@@ -4,6 +4,7 @@
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_canvas_targets.hpp"
 #include "pal_gpu_images.hpp"
+#include "pal_gpu_shadows.hpp"
 #include "pal_gpu_surface.hpp"
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
@@ -60,6 +61,12 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
     // texture that exists: each generator's next frame must render.
     state.shadow_refresh.invalidate_rendered_maps();
 #endif
+#if BBLITE_CSM_STATIC_CACHE
+    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
+        if (generator.csm_cache)
+            upstream::csm_static_cache_invalidate_layers(*generator.csm_cache);
+    }
+#endif
     state.render_targets.resize(engine.render_targets.size());
     const auto canvas_resolves = canvas_resolve_targets(engine);
     for (std::size_t index = 0; index < target_plans.size(); ++index) {
@@ -109,10 +116,9 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
             target.color = create_frame_texture(
                 state, color_format, samples, target.width, target.height,
                 samples == 1
-                    // A single-sample frame turns the graph's resolve
-                    // step into a copy, and the target of one is a
-                    // colour target of another, so both ends of that
-                    // copy are the same kind of texture.
+                    // A single-sample frame turns the graph's resolve step and
+                    // `direct_copy_render_target_textures` into texture copies,
+                    // so single-sample colour targets carry CopySrc | CopyDst.
                     ? WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
                           WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst | canvas_storage
                     // A task's grab loads a multisampled target's samples.

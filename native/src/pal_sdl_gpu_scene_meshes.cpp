@@ -11,13 +11,15 @@
 #include <bblite/features/has_material_plugin_textures.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
-#include <bblite/features/mesh_attribute_update.hpp>
 #include <bblite/features/mesh_geometry_update.hpp>
 #include <bblite/features/mesh_opacity.hpp>
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/shadows_csm.hpp>
+#include <bblite/features/thin_instance_gpu_culling.hpp>
+#include <bblite/features/thin_instances.hpp>
 
 #include "pal_sdl_gpu_scene.hpp"
+#include "pal_scene_synchronize.hpp"
 #include "pal_texture_sampler_cache.hpp"
 #include <unordered_set>
 #if BBLITE_GPU_MORPH_STORAGE
@@ -41,10 +43,14 @@ void push_mesh_stage_blocks(SDL_GPUCommandBuffer* command, const Scene& scene, c
 
 SDL_GPUBuffer* morph_storage_buffer_for(const GpuMesh& mesh, const std::string& name) {
 #if BBLITE_GPU_MORPH_STORAGE
-    if (name == "morphDeltas")
+    switch (morph_storage_slot_for(name)) {
+    case MorphStorageSlot::deltas:
         return mesh.morph_deltas;
-    if (name == "morph")
+    case MorphStorageSlot::weights:
         return mesh.morph_weights;
+    case MorphStorageSlot::none:
+        return nullptr;
+    }
 #else
     (void)mesh;
     (void)name;
@@ -53,7 +59,8 @@ SDL_GPUBuffer* morph_storage_buffer_for(const GpuMesh& mesh, const std::string& 
 }
 
 void bind_composed_mesh_vertex_buffers(SDL_GPURenderPass* pass, SDL_GPUBuffer* vertices,
-                                       SDL_GPUBuffer* instances, SDL_GPUBuffer* colors) {
+                                       SDL_GPUBuffer* instances, SDL_GPUBuffer* colors,
+                                       SdlPassUniformCache* pass_cache) {
     std::array<SDL_GPUBufferBinding, vertex_streams.size()> bindings{};
     bindings[0] = SDL_GPUBufferBinding{vertices, 0};
     Uint32 count = 1;
@@ -64,6 +71,10 @@ void bind_composed_mesh_vertex_buffers(SDL_GPURenderPass* pass, SDL_GPUBuffer* v
             bindings[2] = SDL_GPUBufferBinding{colors, 0};
             count = 3;
         }
+    }
+    if (pass_cache) {
+        pass_cache->bind_vertex_buffers(pass, {bindings.data(), count});
+        return;
     }
     SDL_BindGPUVertexBuffers(pass, 0, bindings.data(), count);
 }
@@ -190,29 +201,42 @@ GpuMeshSlotMembers mesh_slot_members(upstream::MaterialTextureSource source) {
     }
 }
 
-void bind_mesh_vertex_buffers(SDL_GPURenderPass* pass, const GpuMesh& mesh) {
+void bind_mesh_vertex_buffers(SDL_GPURenderPass* pass, const GpuMesh& mesh,
+                              SdlPassUniformCache* pass_cache) {
 #if BBLITE_GPU_INSTANCE_COLORS
     SDL_GPUBuffer* colors = mesh.instance_colors;
 #else
     SDL_GPUBuffer* colors = nullptr;
 #endif
-    bind_composed_mesh_vertex_buffers(pass, mesh.vertices, mesh.instances, colors);
+    bind_composed_mesh_vertex_buffers(pass, mesh.vertices, mesh.instances, colors, pass_cache);
 #if BBLITE_GPU_MORPH_STORAGE
     const std::array<SDL_GPUBuffer*, 2> storage{
         mesh.morph_deltas,
         mesh.morph_weights,
     };
-    SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(), static_cast<Uint32>(storage.size()));
+    if (pass_cache) {
+        pass_cache->bind_storage(pass, false, storage);
+    } else {
+        SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(),
+                                        static_cast<Uint32>(storage.size()));
+    }
 #endif
 }
 
 void sync_shader_storage_buffers(GpuState& state, const Engine& engine,
                                  GpuBufferUploadBatch& uploads) {
     sync_storage_records(
-        engine.storage_buffers, state.storage_buffers, [] {},
+        engine.storage_buffers, state.storage_buffers, [&] { ++state.storage_cache_serial; },
         [&](SDL_GPUBuffer* buffer) { SDL_ReleaseGPUBuffer(state.device, buffer); },
         [&](const void* bytes, std::size_t size) {
-            return uploads.upload(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, bytes, size);
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+            // A variant's instance stage reads the material's buffers in the cull pass too.
+            constexpr SDL_GPUBufferUsageFlags usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                                                      SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+#else
+            constexpr SDL_GPUBufferUsageFlags usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+#endif
+            return uploads.upload(usage, bytes, size);
         },
         [&](SDL_GPUBuffer* buffer, const void* bytes, std::size_t size) {
             uploads.update(buffer, bytes, size);
@@ -268,7 +292,7 @@ SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
         state, engine, material, static_cast<std::size_t>(declared - info.storage_buffers.begin()));
 }
 
-/** The device's one sampler for a state a render target's `texture.sampler` names. */
+/** The device's one cached sampler for a `TextureSamplerState` (material or render target). */
 SDL_GPUSampler* sdl_render_texture_sampler(GpuState& state, const TextureSamplerState& sampler) {
     return cached_texture_sampler(state.render_texture_samplers, sampler,
                                   [&](const TextureSamplerState& made) {
@@ -276,53 +300,67 @@ SDL_GPUSampler* sdl_render_texture_sampler(GpuState& state, const TextureSampler
                                   });
 }
 
+SDL_GPUTextureSamplerBinding
+shader_material_texture_binding(GpuState& state, const Engine& engine,
+                                const MaterialRecord& material,
+                                const upstream::ShaderVariantInfo& info,
+                                const std::vector<SDL_GPUTextureSamplerBinding>& uploaded,
+                                std::string_view name, std::size_t slot, bool* target_out) {
+    if (slot == std::numeric_limits<std::size_t>::max())
+        gpu_error(shader_sampler_unmapped(info, std::string(name)).c_str());
+    const auto owner = shader_slot_owner(engine, material, ShaderDeclarationList::samplers,
+                                         static_cast<std::uint32_t>(slot));
+#if BBLITE_SHADOWS_CSM
+    if (owner.slot < owner.material.shader_csm_textures.size() &&
+        owner.material.shader_csm_textures[owner.slot].value != invalid_handle) {
+#if BBLITE_SHADOW_RECEIVERS
+        if (target_out)
+            *target_out = true;
+        return csm_receiver_binding(state, owner.material.shader_csm_textures[owner.slot]);
+#else
+        gpu_error("Shader CSM texture in a build with no shadow receiver.");
+#endif
+    }
+#endif
+    // Resolve targets per draw so resize/rebuild replaces both stages' views.
+    if (owner.slot < owner.material.shader_render_textures.size() &&
+        owner.material.shader_render_textures[owner.slot]) {
+        const RenderTextureRef& reference = *owner.material.shader_render_textures[owner.slot];
+        if (target_out)
+            *target_out = true;
+#if BBLITE_RENDER_TASK_TRANSMISSION
+        if (reference.source == RenderTextureSource::transmission_color ||
+            reference.source == RenderTextureSource::transmission_depth)
+            return task_transmission_binding(state, engine, reference);
+#endif
+        SDL_GPUTexture* texture = sdl_shader_render_texture(state, engine, reference);
+        // The pin binds the texture's own sampler (`tex.sampler`).
+        const TextureSamplerState* written = render_texture_sampler(engine, reference);
+        return {texture,
+                written ? sdl_render_texture_sampler(state, *written) : state.ground_sampler};
+    }
+    if (slot >= uploaded.size())
+        gpu_error(shader_sampler_shortfall(info, uploaded.size()).c_str());
+    const auto binding = uploaded[slot];
+    if (!binding.texture || !binding.sampler) {
+        gpu_error((std::string("Shader material texture '") + std::string(name) + "' is not ready.")
+                      .c_str());
+    }
+    return binding;
+}
+
 void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
                                    [[maybe_unused]] const Scene& scene, const Engine& engine,
                                    MaterialHandle material_handle, std::uint32_t variant,
-                                   const GpuMesh& mesh) {
+                                   const GpuMesh& mesh, bool no_discard,
+                                   const StagedShaderVertex* staged) {
     const MaterialRecord& material = handle_at(engine.materials, material_handle);
     const auto& uploaded = shader_draw_textures(state.shared_shader_material_textures,
                                                 mesh.shared_shader_textures, material_handle)
                                .bindings;
     const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
-    const auto resolve = [&](const std::string& name,
-                             std::size_t slot) -> SDL_GPUTextureSamplerBinding {
-        if (slot == std::numeric_limits<std::size_t>::max())
-            gpu_error(shader_sampler_unmapped(info, name).c_str());
-        const auto owner = shader_slot_owner(engine, material, ShaderDeclarationList::samplers,
-                                             static_cast<std::uint32_t>(slot));
-#if BBLITE_SHADOWS_CSM
-        if (owner.slot < owner.material.shader_csm_textures.size() &&
-            owner.material.shader_csm_textures[owner.slot].value != invalid_handle) {
-#if BBLITE_SHADOW_RECEIVERS
-            return csm_receiver_binding(state, owner.material.shader_csm_textures[owner.slot]);
-#else
-            gpu_error("Shader CSM texture in a build with no shadow receiver.");
-#endif
-        }
-#endif
-        // Resolve targets per draw so resize/rebuild replaces both stages' views.
-        if (owner.slot < owner.material.shader_render_textures.size() &&
-            owner.material.shader_render_textures[owner.slot]) {
-            const RenderTextureRef& reference = *owner.material.shader_render_textures[owner.slot];
-#if BBLITE_RENDER_TASK_TRANSMISSION
-            if (reference.source == RenderTextureSource::transmission_color ||
-                reference.source == RenderTextureSource::transmission_depth)
-                return task_transmission_binding(state, engine, reference);
-#endif
-            SDL_GPUTexture* texture = sdl_shader_render_texture(state, engine, reference);
-            // The pin binds the texture's own sampler (`tex.sampler`).
-            const TextureSamplerState* written = render_texture_sampler(engine, reference);
-            return {texture,
-                    written ? sdl_render_texture_sampler(state, *written) : state.ground_sampler};
-        }
-        if (slot >= uploaded.size())
-            gpu_error(shader_sampler_shortfall(info, uploaded.size()).c_str());
-        const auto binding = uploaded[slot];
-        if (!binding.texture || !binding.sampler)
-            gpu_error(
-                (std::string("Shader material texture '") + name + "' is not ready.").c_str());
-        return binding;
+    const auto resolve = [&](const std::string& name, std::size_t slot) {
+        return shader_material_texture_binding(state, engine, material, info, uploaded, name, slot);
     };
     // Active sidecars also handle texture-free shadow casters and textureLoad slots.
     const auto bind = [&](const PinnedStageSlots& stage, const ShaderStageTextureSlots& declared,
@@ -334,19 +372,28 @@ void bind_shader_material_textures(GpuState& state, SDL_GPURenderPass* pass,
             },
             [&](const std::string& name, std::size_t packed) {
                 return resolve(name, declared.storage[packed]);
-            });
+            },
+            &state.pass_uniforms);
     };
-    ensure_shader_variant(state, variant);
-    bind(state.shader_vertex_slots[variant], state.shader_vertex_texture_slots[variant], false,
+    ensure_shader_variant_slots(state, variant);
+    bind(staged ? *staged->slots : state.shader_vertex_slots[variant],
+         staged ? *staged->textures : state.shader_vertex_texture_slots[variant], false,
          "shader vertex");
-    bind(state.shader_fragment_slots[variant], state.shader_fragment_texture_slots[variant], true,
-         "shader fragment");
+    bind(no_discard ? state.shader_fragment_no_discard_slots[variant]
+                    : state.shader_fragment_slots[variant],
+         no_discard ? state.shader_fragment_no_discard_texture_slots[variant]
+                    : state.shader_fragment_texture_slots[variant],
+         true, no_discard ? "shader fragment no_discard" : "shader fragment");
 }
 
 void release_gpu_mesh_resources([[maybe_unused]] GpuState* state, GpuMeshResources& mesh) noexcept {
-    if (mesh.owns_geometry_buffers) {
+    if (mesh.owns_vertex_buffer) {
         state->kept_buffers.release(state->device, mesh.vertices);
-    } else if (mesh.shared_geometry) {
+    }
+    if (mesh.owns_index_buffer) {
+        state->kept_buffers.release(state->device, mesh.indices);
+    }
+    if (mesh.shared_geometry) {
         release_shared_user(mesh.shared_geometry, "Shader geometry reference count underflow.");
     }
 #if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON
@@ -374,11 +421,6 @@ void release_gpu_mesh_resources([[maybe_unused]] GpuState* state, GpuMeshResourc
 #endif
 #endif
 #endif
-    if (mesh.owns_geometry_buffers) {
-        state->kept_buffers.release(state->device, mesh.indices);
-    }
-    if (!mesh.instance_owner)
-        state->kept_buffers.release(state->device, mesh.instances);
 #if BBLITE_GPU_INSTANCE_COLORS
     if (!mesh.instance_color_owner)
         state->kept_buffers.release(state->device, mesh.instance_colors);
@@ -400,18 +442,6 @@ void release_gpu_mesh_resources([[maybe_unused]] GpuState* state, GpuMeshResourc
     if (mesh.shared_composed_textures) {
         release_shared_user(mesh.shared_composed_textures,
                             "Composed material texture reference count underflow.");
-    } else {
-        // Non-shared fallback for families that own generated slots without
-        // entering the composed-material cache.
-        for (const upstream::MaterialTextureSlot& slot_row : upstream::material_texture_slots) {
-            if (slot_row.slot == upstream::material_texture_no_slot)
-                continue;
-            const GpuMeshSlotMembers members = mesh_slot_members(slot_row.source);
-            if (members.texture == nullptr)
-                continue;
-            SDL_ReleaseGPUTexture(state->device, mesh.*members.texture);
-            SDL_ReleaseGPUSampler(state->device, mesh.*members.sampler);
-        }
     }
     // The shader material's own pairs, which the upload loop created
     // outside the slot table.
@@ -454,21 +484,23 @@ void upload_material_slot_texture(GpuState& state, SharedMaterialTextures& textu
         return OwnedSdlTexture{upload_texture(state.device, data, data.srgb, {255, 255, 255, 255}),
                                {state.device}};
     });
-    auto& binding = textures.append_shared_texture(std::move(image));
-    binding.sampler = create_texture_sampler(state.device, data.sampler);
+    textures.append_shared_texture(std::move(image),
+                                   sdl_render_texture_sampler(state, data.sampler));
 }
 
 void upload_shader_material_textures(GpuState& state, const Engine& engine,
                                      const MaterialRecord& material,
                                      SharedShaderMaterialTextures& textures) {
     if (material.node_material) {
+        textures.reserve(material.shader_textures.size());
         for (const FileTexture& texture : material.shader_textures) {
             upload_material_slot_texture(state, textures, texture.data);
         }
     } else {
-        ensure_shader_variant(state, material.shader_variant);
+        ensure_shader_variant_slots(state, material.shader_variant);
         const upstream::ShaderVariantInfo& shader_info =
             upstream::shader_variant_info(material.shader_variant);
+        textures.reserve(shader_info.samplers.size());
         std::unordered_set<std::string> reached;
         for (const PinnedStageSlots* stage :
              {&state.shader_vertex_slots[material.shader_variant],
@@ -553,64 +585,102 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
     const ModelGeometry& geometry = engine.geometries[item.geometry];
     const MeshRecord& mesh_record = handle_at(engine.meshes, item.mesh);
     const auto& upload_indices = mesh_gpu_indices(geometry);
+    const std::size_t vertex_count = mesh_gpu_vertex_count(geometry);
+    const std::size_t vertex_bytes = vertex_count * sizeof(GpuVertex);
+    const PrepackedSceneMeshEntry* const prepacked =
+        find_prepacked_scene_mesh(item.geometry, mesh_record, vertex_count);
     const bool shader_material = item.material_kind == upstream::RenderMaterialKind::shader;
-    const std::vector<GpuVertex> vertices = mesh_gpu_vertices(geometry, mesh_record);
     const auto upload_mesh_buffer = [&, buffer_uploads](SDL_GPUBufferUsageFlags usage,
                                                         const void* data, std::size_t size) {
-        // Empty source streams still need a bindable native allocation.
-        static constexpr std::uint32_t empty = 0;
-        if (size == 0) {
-            data = &empty;
-            size = sizeof(empty);
+        return upload_nonempty_sdl_buffer(state, buffer_uploads, usage, data, size);
+    };
+    // The indices in the narrowest element size that holds them, which the owner records.
+    const auto upload_index_buffer = [&](SDL_GPUIndexElementSize& element_size) {
+        const PackedMeshIndices packed =
+            pack_mesh_indices(upload_indices, mesh_index_element_size(upload_indices));
+        element_size = packed.element_size;
+        return upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, packed.data(), packed.bytes());
+    };
+    const auto upload_direct_vertices = [&](bool capture_node) -> SDL_GPUBuffer* {
+        if (buffer_uploads && vertex_bytes > 0) {
+            void* staging = nullptr;
+            SDL_GPUBuffer* buffer = state.kept_buffers.upload_uninitialized(
+                *buffer_uploads, SDL_GPU_BUFFERUSAGE_VERTEX, vertex_bytes, staging);
+            if (prepacked)
+                std::memcpy(staging, prepacked->vertices.data(), vertex_bytes);
+            else
+                pack_mesh_gpu_vertices(geometry, mesh_record, staging);
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+            if (capture_node)
+                state.node_capture.upload(buffer, "node-vertices", staging, vertex_bytes);
+#else
+            static_cast<void>(capture_node);
+#endif
+            return buffer;
         }
-        return buffer_uploads ? state.kept_buffers.upload(*buffer_uploads, usage, data, size)
-                              : upload_buffer(state.device, usage, data, size);
+        const std::vector<GpuVertex> local_packed =
+            prepacked ? std::vector<GpuVertex>{} : mesh_gpu_vertices(geometry, mesh_record);
+        const std::vector<GpuVertex>& packed = prepacked ? prepacked->vertices : local_packed;
+        SDL_GPUBuffer* buffer = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, packed.data(),
+                                                   packed.size() * sizeof(GpuVertex));
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+        if (capture_node)
+            state.node_capture.upload(buffer, "node-vertices", packed.data(),
+                                      packed.size() * sizeof(GpuVertex));
+#endif
+        return buffer;
     };
     GpuMesh gpu_mesh{&state};
     if (shader_material) {
-#if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
-        // Mutable vertex or index streams own their upload instead of
-        // borrowing the immutable shader-geometry cache.
-        gpu_mesh.vertices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
-                                               vertices.size() * sizeof(GpuVertex));
-        gpu_mesh.indices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, upload_indices.data(),
-                                              upload_indices.size() * sizeof(std::uint32_t));
-#else
-        const SharedGeometryIdentity identity = shared_geometry_identity(vertices, upload_indices);
-        gpu_mesh.shared_geometry = find_shared_shader_geometry(state.shared_shader_geometries,
-                                                               identity, vertices, upload_indices);
-        if (!gpu_mesh.shared_geometry) {
-            const bool keep_bytes = shared_geometry_keeps_bytes(vertices);
-            auto created = std::make_unique<SharedShaderGeometry>(SharedShaderGeometry{
-                .identity = identity,
-                .vertices = keep_bytes ? vertices : std::vector<GpuVertex>{},
-                .indices = keep_bytes ? upload_indices : std::vector<std::uint32_t>{},
-            });
-            created->vertex_buffer =
-                OwnedSdlBuffer{upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
-                                                  vertices.size() * sizeof(GpuVertex)),
-                               {state.device}};
-            created->index_buffer =
-                OwnedSdlBuffer{upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, upload_indices.data(),
-                                                  upload_indices.size() * sizeof(std::uint32_t)),
-                               {state.device}};
-            state.shared_shader_geometries.push_back(std::move(created));
-            gpu_mesh.shared_geometry = state.shared_shader_geometries.back().get();
+        // Large procedural/owned geometries rarely deduplicate and would otherwise pay a
+        // multi-megabyte content hash plus a non-owned buffer reallocation on first mutation.
+        const bool share_geometry =
+            geometry.attribute_version == 0 && geometry.index_version == 0 &&
+            !(geometry.owned_packed_geometry && vertex_count >= shared_geometry_bytes_kept_below);
+        if (share_geometry) {
+            const std::vector<GpuVertex> local_vertices =
+                prepacked ? std::vector<GpuVertex>{} : mesh_gpu_vertices(geometry, mesh_record);
+            const std::vector<GpuVertex>& vertices =
+                prepacked ? prepacked->vertices : local_vertices;
+            const SharedGeometryIdentity identity =
+                prepacked && prepacked->identity
+                    ? *prepacked->identity
+                    : shared_geometry_identity(vertices, upload_indices);
+            gpu_mesh.shared_geometry = find_shared_shader_geometry(
+                state.shared_shader_geometries, identity, vertices, upload_indices);
+            if (!gpu_mesh.shared_geometry) {
+                const bool keep_bytes = shared_geometry_keeps_bytes(vertices);
+                auto created = std::make_unique<SharedShaderGeometry>(SharedShaderGeometry{
+                    .identity = identity,
+                    .vertices = keep_bytes ? vertices : std::vector<GpuVertex>{},
+                    .indices = keep_bytes ? upload_indices : std::vector<std::uint32_t>{},
+                });
+                created->vertex_buffer =
+                    OwnedSdlBuffer{upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
+                                                      vertices.size() * sizeof(GpuVertex)),
+                                   {state.device}};
+                created->index_buffer = OwnedSdlBuffer{
+                    upload_index_buffer(created->index_element_size), {state.device}};
+                state.shared_shader_geometries.push_back(std::move(created));
+                gpu_mesh.shared_geometry = state.shared_shader_geometries.back().get();
+            }
+            ++gpu_mesh.shared_geometry->users;
+            gpu_mesh.vertices = gpu_mesh.shared_geometry->vertex_buffer.get();
+            gpu_mesh.indices = gpu_mesh.shared_geometry->index_buffer.get();
+            gpu_mesh.index_element_size = gpu_mesh.shared_geometry->index_element_size;
+            gpu_mesh.owns_vertex_buffer = false;
+            gpu_mesh.owns_index_buffer = false;
+        } else {
+            gpu_mesh.vertices = upload_direct_vertices(false);
+            gpu_mesh.indices = upload_index_buffer(gpu_mesh.index_element_size);
         }
-        ++gpu_mesh.shared_geometry->users;
-        gpu_mesh.vertices = gpu_mesh.shared_geometry->vertex_buffer.get();
-        gpu_mesh.indices = gpu_mesh.shared_geometry->index_buffer.get();
-        gpu_mesh.owns_geometry_buffers = false;
-#endif
     } else {
-        gpu_mesh.vertices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
-                                               vertices.size() * sizeof(GpuVertex));
-        gpu_mesh.indices = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_INDEX, upload_indices.data(),
-                                              upload_indices.size() * sizeof(std::uint32_t));
+        const bool capture_node = item.material_kind == upstream::RenderMaterialKind::node;
+        gpu_mesh.vertices = upload_direct_vertices(capture_node);
+        gpu_mesh.indices = upload_index_buffer(gpu_mesh.index_element_size);
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-        if (item.material_kind == upstream::RenderMaterialKind::node) {
-            state.node_capture.upload(gpu_mesh.vertices, "node-vertices", vertices.data(),
-                                      vertices.size() * sizeof(GpuVertex));
+        // The capture identifies the index list itself, whatever element size the buffer packs.
+        if (capture_node) {
             state.node_capture.upload(gpu_mesh.indices, "node-indices", upload_indices.data(),
                                       upload_indices.size() * sizeof(std::uint32_t));
         }
@@ -635,13 +705,12 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
 #if BBLITE_GPU_INSTANCING
     gpu_mesh.thin_pool = mesh_record.thin_instances;
     if (!gpu_mesh.thin_pool) {
-        const std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-        gpu_mesh.instances = upload_mesh_buffer(SDL_GPU_BUFFERUSAGE_VERTEX |
-                                                    SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                                                identity.data(), sizeof(identity));
+        gpu_mesh.instances = state.identity_instance_buffer;
     }
 #endif
     gpu_mesh.index_count = static_cast<std::uint32_t>(upload_indices.size());
+    gpu_mesh.uploaded_vertex_count = vertex_count;
+    gpu_mesh.uploaded_index_count = upload_indices.size();
     gpu_mesh.attribute_version = geometry.attribute_version;
 #if BBLITE_MESH_GEOMETRY_UPDATE
     gpu_mesh.index_version = geometry.index_version;
@@ -677,6 +746,7 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
             gpu_mesh.shared_composed_textures = found->get();
         } else {
             auto created = std::make_unique<SharedComposedMaterialTextures>(state.device);
+            created->reserve(upstream::material_texture_slots.size());
             created->material = item.material;
             created->material_build = item.material_build;
             created->standard_material = standard_material;
@@ -697,9 +767,9 @@ GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstrea
                     return OwnedSdlTexture{upload_texture(state.device, image_data, srgb, fallback),
                                            {state.device}};
                 });
-                auto& binding = created->append_shared_texture(std::move(image));
-                binding.sampler = create_texture_sampler(
-                    state.device, data ? data->sampler : TextureSamplerState{});
+                created->append_shared_texture(
+                    std::move(image), sdl_render_texture_sampler(
+                                          state, data ? data->sampler : TextureSamplerState{}));
 #if BBLITE_DEVICE_RECOVERY
                 if (engine.device_recovery && !engine.device_recovery->fallback.object &&
                     (!data || !data->has_image())) {

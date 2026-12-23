@@ -1,10 +1,23 @@
 #pragma once
 
 #include <bblite/runtime.hpp>
+#include <cstdint>
+#include <cstring>
 #include <span>
 #include <variant>
 
 namespace bbl {
+
+/** Raw byte pointer for a contiguous TypedArray or live BufferView, or null if empty. */
+template <class T>
+[[nodiscard]] inline const std::uint8_t*
+typed_array_raw_bytes(const js::TypedArray<T>& values) noexcept {
+    if (values.empty())
+        return nullptr;
+    if (values.owns_elements())
+        return reinterpret_cast<const std::uint8_t*>(values.owned_data());
+    return values.view_bytes();
+}
 
 /** Borrow retained arrays or typed interleaved lanes; copying is an explicit API boundary. */
 template <class Vector> class MeshCpuFloatView {
@@ -43,6 +56,11 @@ public:
         return 0;
     }
     bool empty() const { return size() == 0; }
+    [[nodiscard]] const std::uint8_t* dense_bytes() const noexcept {
+        if (const auto* dense = std::get_if<Dense>(&source_))
+            return typed_array_raw_bytes(*dense);
+        return nullptr;
+    }
     float operator[](std::size_t index) const {
         if (index >= size())
             throw std::out_of_range("Mesh CPU stream index is out of range.");
@@ -66,10 +84,12 @@ public:
     // Raw CPU accessors still expose packed lanes whose optional source stream is absent.
     std::vector<float> copy() const {
         if (const auto* dense = std::get_if<Dense>(&source_)) {
-            std::vector<float> result;
-            result.reserve(dense->size());
-            for (std::size_t index = 0; index < dense->size(); ++index)
-                result.push_back(dense->load(index));
+            const std::size_t count = dense->size();
+            std::vector<float> result(count);
+            if (count > 0) {
+                const std::uint8_t* src = typed_array_raw_bytes(*dense);
+                std::memcpy(result.data(), src, count * sizeof(float));
+            }
             return result;
         }
         std::vector<float> result;
@@ -115,10 +135,12 @@ public:
     }
     std::vector<std::uint32_t> copy() const {
         if (retained_) {
-            std::vector<std::uint32_t> result;
-            result.reserve(retained_->size());
-            for (std::size_t index = 0; index < retained_->size(); ++index)
-                result.push_back(retained_->load(index));
+            const std::size_t count = retained_->size();
+            std::vector<std::uint32_t> result(count);
+            if (count > 0) {
+                const std::uint8_t* src = typed_array_raw_bytes(*retained_);
+                std::memcpy(result.data(), src, count * sizeof(std::uint32_t));
+            }
             return result;
         }
         const auto values = source_.value_or(std::span<const std::uint32_t>{});

@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
+    cppDeclaration,
     cppFunction,
     cppRecord,
     cppSection,
@@ -37,6 +38,10 @@ struct SDL_GPURenderPass {};
 struct SDL_GPUTexture {};
 SDL_GPUTexture* texture(unsigned id) { static std::array<SDL_GPUTexture, 80> values; return &values.at(id); }
 struct SDL_GPUTextureSamplerBinding { SDL_GPUTexture* texture = nullptr; unsigned sampler = 0; };
+struct SDL_GPUBuffer {};
+struct SDL_GPUBufferBinding { SDL_GPUBuffer* buffer = nullptr; Uint32 offset = 0; };
+struct SDL_GPUCommandBuffer {};
+enum SDL_GPUIndexElementSize { SDL_GPU_INDEXELEMENTSIZE_16BIT, SDL_GPU_INDEXELEMENTSIZE_32BIT };
 static unsigned bindings = 0;
 static std::vector<SDL_GPUTextureSamplerBinding> submitted;
 void SDL_BindGPUFragmentSamplers(SDL_GPURenderPass*, Uint32 first, const SDL_GPUTextureSamplerBinding* values, Uint32 count) {
@@ -45,6 +50,11 @@ void SDL_BindGPUFragmentSamplers(SDL_GPURenderPass*, Uint32 first, const SDL_GPU
 void SDL_BindGPUVertexSamplers(SDL_GPURenderPass*, Uint32, const SDL_GPUTextureSamplerBinding*, Uint32) { assert(false); }
 void SDL_BindGPUVertexStorageTextures(SDL_GPURenderPass*, Uint32, SDL_GPUTexture* const*, Uint32) { assert(false); }
 void SDL_BindGPUFragmentStorageTextures(SDL_GPURenderPass*, Uint32, SDL_GPUTexture* const*, Uint32) { assert(false); }
+// The pass bind cache's other binds, which a texture bind never makes.
+void SDL_BindGPUVertexStorageBuffers(SDL_GPURenderPass*, Uint32, SDL_GPUBuffer* const*, Uint32) { assert(false); }
+void SDL_BindGPUFragmentStorageBuffers(SDL_GPURenderPass*, Uint32, SDL_GPUBuffer* const*, Uint32) { assert(false); }
+void SDL_BindGPUVertexBuffers(SDL_GPURenderPass*, Uint32, const SDL_GPUBufferBinding*, Uint32) { assert(false); }
+void SDL_BindGPUIndexBuffer(SDL_GPURenderPass*, const SDL_GPUBufferBinding*, SDL_GPUIndexElementSize) { assert(false); }
 namespace bbl::upstream {
 ${upstream}
 }
@@ -52,13 +62,22 @@ namespace bbl::pal {
 ${cppRecord(shared, "struct PinnedStageBinding")}
 ${cppRecord(shared, "struct PinnedStageSlots")}
 [[noreturn]] void gpu_error(const char* message) { throw std::runtime_error(message); }
+// The pass bind cache's stage uniform pushes, which a texture bind never makes.
+struct SdlGpuWriteDevice {
+    static void write_vertex_uniform(SDL_GPUCommandBuffer*, Uint32, const void*, std::size_t) { assert(false); }
+    static void write_fragment_uniform(SDL_GPUCommandBuffer*, Uint32, const void*, std::size_t) { assert(false); }
+};
 ${cppSection(shared, "template <typename Resolve>\ninline void resolve_stage_textures(", "/**\n * The storage sibling")}
 ${cppRecord(source, "struct ShaderStageTextureSlots")}
+${cppRecord(source, "struct StagedShaderVertex")}
 ${state}
 // A render target's current colour texture, and the sampler a written texture.sampler names.
 SDL_GPUTexture* sdl_shader_render_texture(const GpuState&, const Engine&, const RenderTextureRef&) { return texture(77); }
 unsigned sdl_render_texture_sampler(GpuState&, const TextureSamplerState&) { return 55; }
-void ensure_shader_variant(GpuState&, std::uint32_t) {}
+void ensure_shader_variant_slots(GpuState&, std::uint32_t) {}
+// The scene header declares their default arguments.
+${cppDeclaration(source, "SDL_GPUTextureSamplerBinding shader_material_texture_binding(")}
+${cppDeclaration(source, "void bind_shader_material_textures(")}
 template <typename SharedTextures>
 ${cppFunction(vertex, "inline SharedTextures*\nfind_shared_shader_material_textures(")}
 template <typename SharedTextures>
@@ -66,7 +85,7 @@ ${cppFunction(vertex, "inline const SharedTextures&\nshader_draw_textures(")}
 ${cppFunction(materials, "inline std::string shader_sampler_unmapped(")}
 ${cppFunction(materials, "inline bool shader_slot_binds_per_draw(")}
 ${cppFunction(gpuShared, "std::string shader_sampler_shortfall(")}
-${lifted.map((signature) => cppFunction(source, signature)).join("\n")}
+${["SDL_GPUTextureSamplerBinding shader_material_texture_binding(", ...lifted].map((signature) => cppFunction(source, signature)).join("\n")}
 }
 `;
 }
@@ -99,10 +118,12 @@ const ShaderVariantInfo& shader_variant_info(std::uint32_t variant) { static con
 struct GpuMesh { SharedShaderMaterialTextures* shared_shader_textures = nullptr; };
 struct GpuState {
     std::vector<std::unique_ptr<SharedShaderMaterialTextures>> shared_shader_material_textures;
-    std::array<PinnedStageSlots, 3> shader_vertex_slots, shader_fragment_slots;
+    std::array<PinnedStageSlots, 3> shader_vertex_slots, shader_fragment_slots, shader_fragment_no_discard_slots;
     // Each packed texture's declared slot, per program.
-    std::array<ShaderStageTextureSlots, 3> shader_vertex_texture_slots, shader_fragment_texture_slots;
+    std::array<ShaderStageTextureSlots, 3> shader_vertex_texture_slots, shader_fragment_texture_slots,
+        shader_fragment_no_discard_texture_slots;
     StageTextureBindingScratch shader_texture_binding_scratch;
+    SdlPassUniformCache pass_uniforms;
     unsigned ground_sampler = 33;
 };`,
                 ["void bind_shader_material_textures("],
@@ -193,22 +214,24 @@ test(
             "material-texture-bindings/views",
             `${sdlShaderTextureFixture(
                 viewVariants,
-                `struct SDL_GPUBuffer {};
-SDL_GPUBuffer* buffer(unsigned id) { static std::array<SDL_GPUBuffer, 4> values; return &values.at(id); }
+                `SDL_GPUBuffer* buffer(unsigned id) { static std::array<SDL_GPUBuffer, 4> values; return &values.at(id); }
 struct SharedShaderMaterialTextures {
     explicit SharedShaderMaterialTextures(int) {}
     MaterialHandle material{};
     std::vector<SDL_GPUTextureSamplerBinding> bindings;
     std::uint64_t texture_version = 0;
+    void reserve(std::size_t count) { bindings.reserve(count); }
     void swap(SharedShaderMaterialTextures& other) noexcept { bindings.swap(other.bindings); }
 };
 struct GpuMesh { SharedShaderMaterialTextures* shared_shader_textures = nullptr; };
 struct GpuState {
     int device = 0;
     std::vector<std::unique_ptr<SharedShaderMaterialTextures>> shared_shader_material_textures;
-    std::array<PinnedStageSlots, 2> shader_vertex_slots, shader_fragment_slots;
-    std::array<ShaderStageTextureSlots, 2> shader_vertex_texture_slots, shader_fragment_texture_slots;
+    std::array<PinnedStageSlots, 2> shader_vertex_slots, shader_fragment_slots, shader_fragment_no_discard_slots;
+    std::array<ShaderStageTextureSlots, 2> shader_vertex_texture_slots, shader_fragment_texture_slots,
+        shader_fragment_no_discard_texture_slots;
     StageTextureBindingScratch shader_texture_binding_scratch;
+    SdlPassUniformCache pass_uniforms;
     unsigned ground_sampler = 33;
     struct StorageBuffer { SDL_GPUBuffer* buffer = nullptr; bool lost = false; };
     std::vector<StorageBuffer> storage_buffers;

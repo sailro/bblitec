@@ -79,14 +79,22 @@ extern "C" void wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder, uint32_t
 
 namespace bbl::upstream {
 enum class RenderStage { skybox, opaque, transparent, ground };
+// A list's one command: its bucket, and the material a pass break is asked about.
+struct RenderDrawCommand {
+    int bucket = 0;
+    struct {
+        MaterialHandle material{};
+    } item{};
+    operator int() const { return bucket; }
+};
 struct StageDrawList {
-    std::array<int, 1> commands{};
+    std::array<RenderDrawCommand, 1> commands{};
     operator int() const { return commands[0]; }
 };
 struct RenderDrawLists {
     StageDrawList opaque, transparent;
 };
-inline constexpr RenderDrawLists scene_lists{{{1}}, {{2}}};
+inline constexpr RenderDrawLists scene_lists{StageDrawList{{{{1}}}}, StageDrawList{{{{2}}}}};
 enum class PinnedBackgroundArmKind { ground, hdr_skybox };
 // Image processing belongs to the generated shader contract, outside this attachment test.
 double inverse_image_processed_channel(double value, double, double, bool) { return value; }
@@ -187,7 +195,18 @@ void record_dawn_billboard_pass(WGPURenderPassEncoder, const auto&, const Fixtur
 }
 int dawn_billboard_task_scene(const FixtureBillboardPass&, std::uint32_t) { return 0; }
 // A task's colour-pass plan (pal_gpu_targets.hpp): these passes never split.
-struct FixturePassBreaks {};
+struct FixturePassBreaks {
+    static bool enabled() { return false; }
+    static bool before(const MaterialRecord*) {
+        assert(false);
+        return false;
+    }
+};
+// The pass's bind cache (pal_sdl_gpu_shared.hpp), which a stage resets and none here reads.
+struct FixturePassUniforms {
+    static void reset() {}
+    static void reset_after_external_draw() {}
+};
 template <class List, class Draw, class Split>
 void draw_split_list(const auto&, FixturePassBreaks&, const List& list, Draw&& draw, Split&&) {
     draw(list);
@@ -205,6 +224,8 @@ struct Stages {
     static void draw_render_list(int list) {
         draws.push_back(list == 1 ? "opaque" : "transparent");
     }
+    // The opaque bucket's depth-sorted draw, whose order within the list is outside the stages.
+    static void draw_render_opaque_list(int list) { draw_render_list(list); }
     static void draw_background(BackgroundKind kind) { record_background(kind); }
     static void draw_billboards(BillboardDepthMode mode) {
         draws.push_back(mode == BillboardDepthMode::cutout ? "billboard-cutout"
@@ -221,6 +242,7 @@ struct SdlStages : Stages {
         SDL_GPUTexture* color;
         BackgroundDraws background_draws;
         std::vector<FixtureBillboardPass> billboard_passes{1};
+        FixturePassUniforms pass_uniforms;
     } state;
     struct {
         static int scene(const Scene&) { return 0; }
@@ -235,6 +257,8 @@ struct SdlStages : Stages {
     }
     SDL_GPUTexture* swapchain = nullptr;
     SDL_GPUTexture* visible_color = nullptr;
+    // Whether the frame's swapchain image is opaque, which a translucent sprite clear ends.
+    bool swapchain_opaque = true;
     bool capture_frame = false, transmission_enabled = false, linear_scene_enabled = false,
          has_scene_sprite_pass = true;
     int scene_sprite_pass = 0;
@@ -290,6 +314,8 @@ struct Graph {
             draws.push_back(list == 1 ? "opaque" : "transparent");
     }
     static void draw_task_billboards(BillboardDepthMode mode) { Stages::draw_billboards(mode); }
+    // The opaque bucket's depth-sorted draw, whose order within the list is outside the stages.
+    static void draw_opaque_list(int list) { draw_list(list); }
 };
 struct SdlGraph : Graph {
     SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
@@ -309,6 +335,7 @@ struct SdlGraph : Graph {
         SDL_GPUTextureFormat frame_color_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1;
         std::vector<FixtureBillboardPass> billboard_passes{1};
+        FixturePassUniforms pass_uniforms;
     } state;
     struct {
         SDL_GPUTextureFormat color_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -335,17 +362,28 @@ struct SdlGraph : Graph {
         static int pass(int, std::optional<TaskHandle>) { return 0; }
         static int task(MeshHandle) { return 0; }
     } pass_blocks;
-    int draw_context = 0, draw_camera = 0, engine = 0;
+    int draw_context = 0, draw_camera = 0, draw_meshes = 0;
+    // The engine as a split pass reads it: the materials its breaks are asked about.
+    struct {
+        std::vector<MaterialRecord> materials;
+    } engine;
     std::optional<TaskHandle> pass_task;
     // The retained block, as `write_billboard_scene_block` returns it.
-    static const int& write_billboard_scene_block(int, int, int, const int*, int, int) {
+    static const int& write_billboard_scene_block(int, int, const auto&, const int*, int, int) {
         static const int block = 0;
         return block;
     }
-    static const int& write_billboard_scene_block(int, int, int, int, int, int) {
+    static const int& write_billboard_scene_block(int, int, const auto&, int, int, int) {
         static const int block = 0;
         return block;
     }
+    // A split pass's own draws, which a plan that never splits makes none of.
+    static bool sdl_command_draws_now(const upstream::RenderDrawCommand&, const auto&, int) {
+        return true;
+    }
+    static void draw_one(const upstream::RenderDrawCommand&, std::nullptr_t) { assert(false); }
+    // No pass here splits, so none synchronizes its transparent bindings ahead of its draws.
+    bool transparent_bindings_synced = false;
     static void draw_task_billboards(SDL_GPURenderPass*, BillboardDepthMode mode, int) {
         Graph::draw_task_billboards(mode);
     }
@@ -356,14 +394,15 @@ struct SdlGraph : Graph {
     template <class... Args> void draw_scene(Args... args) {
         const auto parameters = std::tuple{args...};
         constexpr std::size_t last = sizeof...(Args) - 1;
-        const auto profile = std::get<last - 4>(parameters);
+        const auto profile = std::get<last - 5>(parameters);
         assert(profile.color == target.color_format);
         assert(profile.depth ==
                (task_depth_pointer ? state.depth_format : SDL_GPU_TEXTUREFORMAT_INVALID));
         assert(profile.samples == target_record.samples);
+        assert(!std::get<last>(parameters));
         graph_mesh_stages(std::get<upstream::RenderDrawLists>(parameters),
-                          std::get<last - 5>(parameters), std::get<last - 3>(parameters),
-                          std::get<last - 2>(parameters), std::get<last - 1>(parameters));
+                          std::get<last - 6>(parameters), std::get<last - 4>(parameters),
+                          std::get<last - 3>(parameters), std::get<last - 2>(parameters));
     }
 #include "SdlGraphStages.hpp"
     // The pipelines the pass draws through, which `encode` reads off the

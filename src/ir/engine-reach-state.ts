@@ -413,6 +413,16 @@ export interface PreparedCallEntry {
     readonly textureStorage?: PreparedTextureStorage;
     readonly engineless?: true;
     readonly spell: PreparedCall;
+    /** Optional factored form for multi-arm case-split chains: `create` produces the handle per arm, `postCreate` runs identical post-creation writes once per group. */
+    readonly factored?: {
+        readonly key: string;
+        readonly create: (engine: string) => string;
+        readonly postCreate: (
+            engine: string,
+            target: string,
+            args: readonly import("../engine-operations.js").SpelledField[],
+        ) => string;
+    };
 }
 
 /** Constructs a described prepared call. */
@@ -1248,6 +1258,27 @@ export function spelledOperand(
         refuse(call.node, `${name} takes at least ${index + 1} argument(s).`);
 }
 
+/**
+ * A prepared spelling's operand as the handle of `kind`, which the reach
+ * knows it is (`spellArgument`'s `handle` rule): as held where emission holds
+ * a handle, else unboxed checked, a value the program holds dynamic (a local
+ * read off a record at a run-time key).
+ */
+export function spelledHandle(
+    call: IrExpression,
+    name: string,
+    operand: SpelledField | undefined,
+    kind: EngineObjectKind,
+): string {
+    if (!operand) return refuse(call.node, `${name} takes its ${kind}.`);
+    return operand.handle !== undefined
+        ? operand.cpp
+        : (operand.asHandle?.(kind) ??
+              operand.fail(
+                  `its ${kind} is held as a dynamic value here, not as its handle.`,
+              ));
+}
+
 /** Why a children push onto a node whose kind only the run knows refuses. */
 export const RUNTIME_KIND_CHILD_PUSH_REFUSAL =
     "A push onto the children of a scene node whose kind, a mesh's or a transform node's list, only the run knows is not reached yet.";
@@ -1771,6 +1802,7 @@ export class ReachState {
     urlAlternatives: ReturnType<typeof stringAlternatives> | undefined;
     /** The calls an await takes whole, found once. */
     awaited: Set<IrExpression> | undefined;
+    promised: Set<IrExpression> | undefined;
     /** Whether the program calls an engine operation making a mesh of its own. */
     ownMeshes: boolean | undefined;
     /**
@@ -2229,6 +2261,7 @@ export class ReachState {
         this.alternatives = undefined;
         this.urlAlternatives = undefined;
         this.awaited = undefined;
+        this.promised = undefined;
         this.ownMeshes = undefined;
         this.depth = undefined;
         this.pools = undefined;

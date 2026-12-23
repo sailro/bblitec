@@ -4,6 +4,7 @@
 #pragma once
 #include "pal_gpu_surface.hpp"
 #include "pal_gpu_target_lifetimes.hpp"
+#include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_post_process.hpp>
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/effect_wrapper_disposal.hpp>
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -65,6 +67,328 @@ bool geometry_depth_is_sampled(const Engine& engine, std::size_t task);
  */
 inline bool render_target_samples_depth(const RenderTargetRecord& record) {
     return !record.has_color;
+}
+
+template <class Texture> struct DirectRenderTargetCopy {
+    Texture source;
+    Texture destination;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+/**
+ * Mirrors pinned `CopyToTextureTask::tryBuildFastPath`: full-extent color
+ * copy between two distinct, single-sample, non-swapchain render targets
+ * with matching format and dimensions, avoiding a blit render pass.
+ */
+template <class GpuTargets, class IsSingleSample, class TextureOf, class Format>
+inline auto direct_copy_render_target_textures(const Engine& engine, GpuTargets& render_targets,
+                                               const CopyTaskOptions& copy,
+                                               bool force_full_viewport, TargetUser target_user,
+                                               IsSingleSample is_single_sample,
+                                               TextureOf texture_of, Format invalid_format)
+    -> std::optional<DirectRenderTargetCopy<decltype(texture_of(render_targets.front()))>> {
+    if (copy.resolve_target.value != invalid_handle ||
+        (copy.has_viewport && !force_full_viewport) ||
+        copy.source.source != RenderTextureSource::render_target || copy.source.depth_only) {
+        return std::nullopt;
+    }
+    const RenderTargetRecord& target_record =
+        resolve_render_target(engine, copy.target, target_user);
+    if (target_record.swapchain || render_target_samples_depth(target_record))
+        return std::nullopt;
+    const RenderTargetRecord& source_record =
+        resolve_render_target(engine, copy.source.target, target_user);
+    if (source_record.swapchain || render_target_samples_depth(source_record))
+        return std::nullopt;
+    if (!is_single_sample(source_record) || !is_single_sample(target_record))
+        return std::nullopt;
+    auto& source_gpu = resolve_gpu_target(engine, render_targets, copy.source.target, target_user);
+    auto& target_gpu = resolve_gpu_target(engine, render_targets, copy.target, target_user);
+    const auto src_tex = texture_of(source_gpu);
+    const auto dst_tex = texture_of(target_gpu);
+    if (!src_tex || !dst_tex || src_tex == dst_tex)
+        return std::nullopt;
+    if (source_gpu.color_format == invalid_format ||
+        source_gpu.color_format != target_gpu.color_format || source_gpu.width == 0 ||
+        source_gpu.height == 0 || source_gpu.width != target_gpu.width ||
+        source_gpu.height != target_gpu.height) {
+        return std::nullopt;
+    }
+    return DirectRenderTargetCopy<std::remove_cv_t<decltype(src_tex)>>{
+        src_tex, dst_tex, source_gpu.width, source_gpu.height};
+}
+
+/**
+ * Whether a multisampled render pass's resolve into `resolve_target` is
+ * unconditionally overwritten by a subsequent active multisampled colour
+ * resolve into the same non-swapchain target before any intervening task can
+ * read it.
+ */
+template <class IsMultisampled>
+inline bool
+msaa_resolve_overwritten_before_read(const Engine& engine, std::span<const TaskHandle> frame_passes,
+                                     std::size_t pass_index, RenderTargetHandle resolve_target,
+                                     TargetUser target_user, IsMultisampled is_multisampled) {
+    if (resolve_target.value == invalid_handle ||
+        resolve_render_target(engine, resolve_target, target_user).swapchain)
+        return false;
+    for (std::size_t later = pass_index + 1; later < frame_passes.size(); ++later) {
+        const FrameTaskRecord& next = handle_at(engine.frame_tasks, frame_passes[later]);
+        if (!frame_task_executes(next))
+            continue;
+        if (next.kind == FrameTaskKind::render) {
+            if (next.render.resolve_target == resolve_target &&
+                next.render.shadow_generator.value == invalid_handle) {
+                const RenderTargetRecord& next_target =
+                    resolve_render_target(engine, next.render.target, task_target_user(next));
+                if (next_target.has_color && is_multisampled(next_target))
+                    return true;
+            }
+            return false;
+        }
+        if (next.kind == FrameTaskKind::copy) {
+            if (next.copy.source.source == RenderTextureSource::render_target &&
+                next.copy.source.target == resolve_target)
+                return false;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::msaa_resolve) {
+            if (next.msaa_resolve.source_texture == resolve_target)
+                return false;
+            continue;
+        }
+#if BBLITE_HAS_EFFECT_TASK
+        if (next.kind == FrameTaskKind::effect) {
+            if (next.effect.target == resolve_target && !next.effect.clear)
+                return false;
+            const EffectWrapperRecord& wrapper =
+                handle_at(engine.effect_wrappers, next.effect.effect);
+            for (const EffectTextureSlot& slot : wrapper.textures) {
+                if (slot.render_texture &&
+                    slot.render_texture->source == RenderTextureSource::render_target &&
+                    slot.render_texture->target == resolve_target) {
+                    return false;
+                }
+            }
+            continue;
+        }
+#endif
+        return false;
+    }
+    return false;
+}
+
+/**
+ * Whether any active pass in `frame_passes` reads the unresolved MSAA
+ * attachment of `target` before the next pass that clears it (scanning forward
+ * from `pass_index + 1` and wrapping around `0..pass_index` for next-frame
+ * liveness).
+ */
+inline bool msaa_color_needed_after(const Engine& engine, std::span<const TaskHandle> frame_passes,
+                                    std::size_t pass_index, RenderTargetHandle target,
+                                    RenderTargetHandle linear_scene_target = {},
+                                    RenderTargetHandle dust_color_target = {},
+                                    RenderTargetHandle linear_present_target = {}) {
+    if (frame_passes.empty() || target.value == invalid_handle)
+        return false;
+    const std::size_t count = frame_passes.size();
+    for (std::size_t offset = 1; offset <= count; ++offset) {
+        const std::size_t idx = (pass_index + offset) % count;
+        const FrameTaskRecord& next = handle_at(engine.frame_tasks, frame_passes[idx]);
+        if (!frame_task_executes(next))
+            continue;
+        if (next.kind == FrameTaskKind::render) {
+            if (next.render.target == target)
+                return !next.render.clear;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::copy) {
+            if (next.copy.source.source == RenderTextureSource::render_target &&
+                next.copy.source.target == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::msaa_resolve) {
+            if (idx != pass_index && next.msaa_resolve.source_texture == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::geometry) {
+            if (next.geometry.target == target)
+                return !next.geometry.clear_target;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::linear_after_opaque ||
+            next.kind == FrameTaskKind::linear_transparent) {
+            if (linear_scene_target == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::volumetric_fog_dust) {
+            if (dust_color_target == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::linear_image_processing) {
+            if (linear_present_target == target)
+                return true;
+            continue;
+        }
+        if (next.kind == FrameTaskKind::post_process || next.kind == FrameTaskKind::screen_space) {
+            for (const auto& pass : next.post_process.passes) {
+                if (pass.output_target == target)
+                    return (pass.has_viewport || pass.alpha_mode != 0) && !pass.clear;
+            }
+            continue;
+        }
+#if BBLITE_HAS_EFFECT_TASK
+        if (next.kind == FrameTaskKind::effect) {
+            if (next.effect.target == target)
+                return !next.effect.clear;
+            continue;
+        }
+#endif
+    }
+    return false;
+}
+
+/**
+ * Whether any active pass in `frame_passes` reads `depth_target` (on
+ * `depth_layer`) before the next pass that clears it (scanning forward from
+ * `pass_index + 1` and wrapping around `0..pass_index` for next-frame
+ * liveness).
+ */
+inline bool depth_needed_after(const Engine& engine, std::span<const TaskHandle> frame_passes,
+                               std::size_t pass_index, RenderTargetHandle depth_target,
+                               std::uint32_t depth_layer = 0,
+                               RenderTargetHandle linear_scene_depth_target = {},
+                               RenderTargetHandle dust_depth_target = {}) {
+    if (frame_passes.empty() || depth_target.value == invalid_handle)
+        return false;
+    const RenderTargetRecord& depth_rec = handle_at(engine.render_targets, depth_target);
+    if (depth_rec.copy_source || (depth_rec.shadow_map && !depth_rec.has_color))
+        return true;
+
+    const auto ref_reads_target = [&](const RenderTextureRef& ref) {
+        return ref.source == RenderTextureSource::render_target && ref.target == depth_target;
+    };
+
+    const std::size_t count = frame_passes.size();
+    for (std::size_t offset = 1; offset <= count; ++offset) {
+        const std::size_t idx = (pass_index + offset) % count;
+        const FrameTaskRecord& next = handle_at(engine.frame_tasks, frame_passes[idx]);
+        if (!frame_task_executes(next))
+            continue;
+        switch (next.kind) {
+        case FrameTaskKind::render:
+            if (next.render.shadow_generator.value != invalid_handle) {
+                if (render_task_depth_target(next.render) == depth_target &&
+                    next.render.depth_layer == depth_layer)
+                    return true;
+                break;
+            }
+            if (next.render.depth.source != RenderTextureSource::geometry_depth &&
+                render_task_depth_target(next.render) == depth_target &&
+                next.render.depth_layer == depth_layer) {
+                return !next.render.depth_clear;
+            }
+            if (depth_rec.sampled_depth)
+                return true;
+            break;
+        case FrameTaskKind::geometry:
+            if (depth_rec.sampled_depth)
+                return true;
+            break;
+        case FrameTaskKind::depth_resolve:
+            if (next.depth_resolve.source == depth_target)
+                return true;
+            break;
+        case FrameTaskKind::msaa_resolve:
+            if (next.msaa_resolve.resolve_depth && next.msaa_resolve.source_texture == depth_target)
+                return true;
+            break;
+        case FrameTaskKind::depth_pyramid:
+            if (ref_reads_target(next.depth_pyramid.source))
+                return true;
+            break;
+        case FrameTaskKind::ssr:
+            if (ref_reads_target(next.ssr.source_texture) ||
+                ref_reads_target(next.ssr.normal_texture) ||
+                ref_reads_target(next.ssr.reflectivity_texture))
+                return true;
+            for (const TaskHandle pyramid_handle : frame_passes) {
+                const FrameTaskRecord& candidate = handle_at(engine.frame_tasks, pyramid_handle);
+                if (candidate.kind == FrameTaskKind::depth_pyramid &&
+                    candidate.depth_pyramid.pyramid == next.ssr.depth_pyramid &&
+                    ref_reads_target(candidate.depth_pyramid.source))
+                    return true;
+            }
+            break;
+        case FrameTaskKind::ssr_composite:
+            if (ref_reads_target(next.ssr_composite.color_texture) ||
+                ref_reads_target(next.ssr_composite.specular_texture))
+                return true;
+            break;
+        case FrameTaskKind::ssao:
+            if (ref_reads_target(next.ssao.depth) ||
+                (next.ssao.normal && ref_reads_target(*next.ssao.normal)) ||
+                (next.ssao.velocity && ref_reads_target(*next.ssao.velocity)))
+                return true;
+            break;
+        case FrameTaskKind::screen_space:
+            if (next.screen_space.depth == depth_target)
+                return true;
+            for (const PostProcessPassOptions& pass : next.post_process.passes) {
+                if (ref_reads_target(pass.source))
+                    return true;
+                for (const RenderTextureRef& extra : pass.extra_textures)
+                    if (ref_reads_target(extra))
+                        return true;
+            }
+            break;
+        case FrameTaskKind::post_process:
+            for (const PostProcessPassOptions& pass : next.post_process.passes) {
+                if (ref_reads_target(pass.source))
+                    return true;
+                for (const RenderTextureRef& extra : pass.extra_textures)
+                    if (ref_reads_target(extra))
+                        return true;
+            }
+            break;
+        case FrameTaskKind::copy:
+            if (ref_reads_target(next.copy.source))
+                return true;
+            break;
+        case FrameTaskKind::effect:
+#if BBLITE_HAS_EFFECT_TASK
+        {
+            const EffectWrapperRecord& wrapper =
+                handle_at(engine.effect_wrappers, next.effect.effect);
+            for (const EffectTextureSlot& slot : wrapper.textures) {
+                if (slot.render_texture && ref_reads_target(*slot.render_texture))
+                    return true;
+            }
+        }
+#endif
+        break;
+        case FrameTaskKind::linear_after_opaque:
+        case FrameTaskKind::linear_transparent:
+            if (linear_scene_depth_target == depth_target)
+                return true;
+            break;
+        case FrameTaskKind::volumetric_fog_dust:
+            if (dust_depth_target == depth_target)
+                return true;
+            break;
+        case FrameTaskKind::compute:
+            return true;
+        case FrameTaskKind::generate_mipmaps:
+        case FrameTaskKind::linear_image_processing:
+            break;
+        }
+    }
+    return false;
 }
 
 /**
@@ -195,6 +519,21 @@ public:
 #endif
     }
     [[nodiscard]] bool enabled() const { return enabled_; }
+    /** How many pass breaks `transparent` will trigger without mutating latch state. */
+    template <class DrawList>
+    [[nodiscard]] std::size_t count(const DrawList& transparent, const Engine& engine) const {
+        if (!enabled_)
+            return 0;
+        std::size_t total = 0;
+        for (const auto& draw : transparent.commands) {
+            if (transmissive_draw_material(handle_find(engine.materials, draw.item.material))) {
+                ++total;
+                if (limit_ != 0 && total >= limit_)
+                    break;
+            }
+        }
+        return total;
+    }
     /** Whether the pass breaks before this draw; a break counts as one copy. */
     bool before(const MaterialRecord* material) {
         if (!enabled_ || !transmissive_draw_material(material) ||

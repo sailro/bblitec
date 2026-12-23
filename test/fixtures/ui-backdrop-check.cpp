@@ -1,6 +1,7 @@
 #include "pal_ui_backdrop.hpp"
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 using namespace bbl::pal;
@@ -90,6 +91,11 @@ static void check_clip_replay() {
         assert(intersect_ui_masks(a, b) == reference_intersect(a, b));
         assert(subtract_ui_masks(a, b) == reference_subtract(a, b));
     }
+    for (int i = 0; i < 2000; ++i) {
+        const std::vector<UiClipTriangle> a{triangle()};
+        const std::vector<UiClipTriangle> successive{triangle(), triangle(), triangle()};
+        assert(subtract_ui_masks(a, successive) == reference_subtract(a, successive));
+    }
 
     std::vector<UiClipTriangle> round_mask;
     for (int i = 0; i < 32; ++i) {
@@ -160,6 +166,90 @@ int main() {
     const std::vector<UiClipTriangle> reversed{{{{8, 8}, {8, 2}, {2, 2}}},
                                                {{{8, 8}, {2, 2}, {2, 8}}}};
     assert(std::abs(area(subtract_ui_masks(a, reversed)) - 64) < 0.001);
+
+    // Convex-hull fan extraction, inner bars, O(K) SetInverse subtraction, and hull clipping.
+    {
+        // Rounded octagon in RmlUi FillBackground reverse fan order: (v0, v_{i+2}, v_{i+1}).
+        const std::vector<UiClipPoint> oct{{2, 0},  {8, 0},  {10, 2}, {10, 8},
+                                           {8, 10}, {2, 10}, {0, 8},  {0, 2}};
+        std::vector<UiClipTriangle> rev_fan;
+        for (std::size_t i = 0; i + 2 < oct.size(); ++i)
+            rev_fan.push_back({oct[0], oct[i + 2], oct[i + 1]});
+        const auto hull = ui_extract_convex_fan_hull(rev_fan);
+        assert(hull.size() == oct.size());
+        std::vector<UiClipBox> oct_boxes;
+        const UiClipBox oct_bounds = ui_clip_mask_boxes(rev_fan, oct_boxes);
+        const UiClipMaskInfo oct_info = ui_clip_mask_info(rev_fan, oct_bounds);
+        assert(!oct_info.convex_hull.empty() && !oct_info.is_exact_rect);
+        assert(oct_info.contains({2, 0, 8, 10}) && oct_info.contains({0, 2, 10, 8}));
+        assert(!oct_info.contains({0, 0, 10, 10}));
+
+        // Reject interior-hub fan, reflex polygon, star polygon, and non-finite coordinates.
+        std::vector<UiClipTriangle> hub_fan;
+        for (std::size_t i = 0; i < oct.size(); ++i)
+            hub_fan.push_back({{{5, 5}, oct[i], oct[(i + 1) % oct.size()]}});
+        assert(ui_extract_convex_fan_hull(hub_fan).empty());
+        const std::vector<UiClipTriangle> reflex{{{{0, 0}, {10, 0}, {5, 5}}},
+                                                 {{{0, 0}, {5, 5}, {10, 10}}},
+                                                 {{{0, 0}, {10, 10}, {0, 10}}}};
+        assert(ui_extract_convex_fan_hull(reflex).empty());
+        const std::vector<UiClipTriangle> non_finite{
+            {{{0, 0}, {std::numeric_limits<float>::quiet_NaN(), 0}, {0, 10}}}};
+        assert(ui_extract_convex_fan_hull(non_finite).empty());
+
+        // Rotated rhombus: convex hull valid, but no axis-aligned inner bars and not exact rect.
+        const std::vector<UiClipTriangle> rhombus{{{{5, 0}, {10, 5}, {5, 10}}},
+                                                  {{{5, 0}, {5, 10}, {0, 5}}}};
+        std::vector<UiClipBox> rh_boxes;
+        const UiClipBox rh_bounds = ui_clip_mask_boxes(rhombus, rh_boxes);
+        const UiClipMaskInfo rh_info = ui_clip_mask_info(rhombus, rh_bounds);
+        assert(rh_info.convex_hull.size() == 4 && !rh_info.is_exact_rect);
+        assert(!rh_info.inner_rects[0].non_degenerate());
+
+        // Convex intersection & O(K) SetInverse subtraction match reference mask areas.
+        UiClipScratch scratch;
+        const auto inter_hull =
+            intersect_convex_polygons(oct_info.convex_hull, rh_info.convex_hull, scratch);
+        std::vector<UiClipTriangle> inter_tris;
+        triangulate_ui_polygon(inter_tris, inter_hull);
+        assert(std::abs(area(inter_tris) - area(intersect_ui_masks(rev_fan, rhombus))) < 0.01);
+
+        const UiClipBox outer{-5, -5, 15, 15};
+        const auto sub_fast =
+            subtract_convex_polygon_from_rect(outer, oct_info.convex_hull, oct_bounds, scratch);
+        const auto sub_ref = subtract_ui_masks(ui_clip_rect_triangles(outer), rev_fan);
+        assert(std::abs(area(sub_fast) - area(sub_ref)) < 0.01);
+
+        // clip_ui_geometry_indexed convex-hull path preserves clipped area and attributes.
+        UiRenderFrame f_hull, f_ref;
+        f_hull.vertices = {{0, 0, 0, 0, 20, 255, 0, 0},
+                           {10, 0, 100, 0, 20, 255, 1, 0},
+                           {10, 10, 100, 100, 20, 255, 1, 1},
+                           {0, 10, 0, 100, 20, 255, 0, 1}};
+        f_hull.indices = {0, 1, 2, 0, 2, 3};
+        f_ref = f_hull;
+        std::vector<UiRenderVertex> v_scratch;
+        std::vector<UiClipTriangle> p_scratch;
+        std::vector<std::size_t> c_scratch;
+        clip_ui_geometry_indexed(f_hull, 0, 0, rev_fan, oct_boxes, oct_bounds, {0, 0, 10, 10},
+                                 v_scratch, p_scratch, c_scratch, scratch, &oct_info);
+        clip_ui_geometry(f_ref, 0, 0, rev_fan);
+        const auto frame_area = [](const UiRenderFrame& f) {
+            std::vector<UiClipTriangle> tris;
+            for (std::size_t i = 0; i + 2 < f.indices.size(); i += 3) {
+                const auto& p0 = f.vertices[f.indices[i]];
+                const auto& p1 = f.vertices[f.indices[i + 1]];
+                const auto& p2 = f.vertices[f.indices[i + 2]];
+                tris.push_back({{{p0.x, p0.y}, {p1.x, p1.y}, {p2.x, p2.y}}});
+            }
+            return area(tris);
+        };
+        assert(std::abs(frame_area(f_hull) - frame_area(f_ref)) < 0.01);
+        for (const auto& v : f_hull.vertices) {
+            assert(v.red == std::lround(v.x * 10));
+            assert(v.green == std::lround(v.y * 10));
+        }
+    }
     for (const float sigma : {0.1f, 1.0f, 3.0f, 8.0f, 18.0f, 40.0f}) {
         UiRenderFrame frame;
         frame.width = 1280;

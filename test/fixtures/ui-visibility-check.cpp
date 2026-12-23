@@ -2,7 +2,17 @@
 
 namespace {
 double fixture_time = 1000;
-}
+
+class UpdateProbe final : public Rml::Element {
+public:
+    explicit UpdateProbe(const Rml::String& tag) : Element(tag) {
+        if (tag == "passive")
+            UseDemandUpdates();
+    }
+    void OnUpdate() override { ++updates; }
+    int updates = 0;
+};
+} // namespace
 namespace bbl::pal {
 std::string asset_path(std::string_view) {
     throw std::runtime_error("Unexpected fixture asset read");
@@ -150,6 +160,67 @@ int main() try {
         const auto revealed = raw_btn->GetBox().GetSize(Rml::BoxArea::Border);
         check(revealed.x >= 90.0f && revealed.y >= 90.0f,
               "revealed display:none button inside absolute container gets laid out");
+    }
+    {
+        Engine engine;
+        Rml::ElementInstancerGeneric<UpdateProbe> probe;
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        Rml::Factory::RegisterElementInstancer("passive", &probe);
+        Rml::Factory::RegisterElementInstancer("polling", &probe);
+        auto* document = runtime.context->CreateDocument();
+        document->SetInnerRML("<div id='outer'><div id='branch'><passive id='leaf'/></div>"
+                              "<div><polling id='control'/></div></div><div id='other'/>");
+        document->Show();
+        auto* outer = document->GetElementById("outer");
+        auto* branch = document->GetElementById("branch");
+        auto* other = document->GetElementById("other");
+        auto* leaf = static_cast<UpdateProbe*>(document->GetElementById("leaf"));
+        auto* control = static_cast<UpdateProbe*>(document->GetElementById("control"));
+        const auto update = [&] { runtime.context->Update(); };
+        check(leaf && control && branch && outer && other, "update probe tree");
+        leaf->SetProperty("display", "block");
+        leaf->SetProperty("width", "var(--size, 10px)");
+        update();
+        update();
+        const int quiet = leaf->updates, polls = control->updates;
+        update();
+        check(quiet > 0 && leaf->updates == quiet, "skip a clean passive branch");
+        check(control->updates == polls + 1, "custom controls still poll under a clean parent");
+        outer->SetProperty("display", "none");
+        update();
+        check(!leaf->IsDisplayed(), "ancestor hides a clean branch");
+        outer->SetProperty("display", "block");
+        outer->SetProperty("--size", "24px");
+        update();
+        check(leaf->IsDisplayed() && leaf->GetClientWidth() == 24,
+              "ancestor display and custom properties reach the leaf");
+        outer->RemoveProperty("--size");
+        update();
+        check(leaf->GetClientWidth() == 10, "variable removal restores the fallback");
+        document->SetStyleSheetContainer(Rml::Factory::InstanceStyleSheetString(
+            "details > summary:not(:first-of-type), .row:nth-child(2), .marker + .item,"
+            ".warn:empty, .list:has(> .chosen) { background-color:red; }"));
+        update();
+        update();
+        const int before_insert = leaf->updates;
+        auto* sibling = outer->InsertBefore(document->CreateElement("div"), branch);
+        update();
+        check(leaf->updates == before_insert,
+              "inserting an unrelated sibling leaves the branch clean");
+        sibling->SetClass("marker", true);
+        update();
+        check(leaf->updates == before_insert, "a sibling selector cannot target this branch");
+        outer->RemoveChild(sibling);
+        update();
+        check(leaf->updates == before_insert,
+              "removing an unrelated sibling leaves the branch clean");
+        auto detached = outer->RemoveChild(branch);
+        update();
+        leaf->SetProperty("width", "37px");
+        other->AppendChild(std::move(detached));
+        update();
+        check(leaf->GetClientWidth() == 37, "a pending branch wakes its new ancestors");
+        document->Close();
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

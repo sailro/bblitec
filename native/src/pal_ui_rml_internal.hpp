@@ -19,6 +19,10 @@
 #include <bblite/pal_image.hpp>
 #include <bblite/pal_system_fonts.hpp>
 
+#include <bit>
+#include <cstring>
+#include <deque>
+#include <list>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Event.h>
 #include <RmlUi/Core/EventListener.h>
@@ -137,6 +141,11 @@ inline bool ascii_iequals(std::string_view left, std::string_view right) {
     return left.size() == right.size() &&
            std::equal(left.begin(), left.end(), right.begin(),
                       [](char lhs, char rhs) { return ascii_lower(lhs) == ascii_lower(rhs); });
+}
+
+inline bool ascii_icontains(std::string_view haystack, std::string_view lower_needle) {
+    return std::search(haystack.begin(), haystack.end(), lower_needle.begin(), lower_needle.end(),
+                       [](char a, char b) { return ascii_lower(a) == b; }) != haystack.end();
 }
 
 inline std::optional<std::int32_t> html_integer(std::string_view text) {
@@ -258,6 +267,87 @@ void for_each_css_declaration(std::string_view source, Callback&& callback,
     }
 }
 
+inline bool is_inherited_decoration_property(std::string_view name) {
+    return name.starts_with("--") || name == "color" || name == "color-scheme" ||
+           name == "accent-color" || name == "scrollbar-color" || name == "image-rendering" ||
+           name == "bbl-zero-clip" || name == "clip-path" || name == "visibility";
+}
+
+inline bool is_inline_transform_property(std::string_view name) {
+    return name == "transform" || name == "transform-origin" || name == "scale" ||
+           name == "translate" || name == "rotate";
+}
+
+inline bool is_inherited_paint_only_property(std::string_view name) {
+    return name == "color" || name == "cursor" || name == "text-shadow" || name == "fill" ||
+           name == "stroke" || name == "fill-opacity" || name == "stroke-opacity" ||
+           name == "caret-color" || name == "accent-color";
+}
+
+inline bool is_inline_paint_only_property(std::string_view name) {
+    return is_inherited_paint_only_property(name) || name == "opacity" ||
+           name == "background-color" || name == "background-clip" || name == "background-origin" ||
+           name == "border-color" || name == "border-top-color" || name == "border-right-color" ||
+           name == "border-bottom-color" || name == "border-left-color" || name == "box-shadow" ||
+           name == "filter" || name == "backdrop-filter" || name == "mix-blend-mode" ||
+           name == "clip-path" || name == "z-index" || name == "bbl-background-color" ||
+           name == "bbl-background-image" || name == "bbl-background-position" ||
+           name == "bbl-background-size" || name == "bbl-background-repeat" ||
+           name == "bbl-mask-image" || name == "bbl-mask-position" || name == "bbl-mask-size" ||
+           name == "bbl-mask-repeat";
+}
+
+template <typename Map, typename Pred>
+inline bool any_changed_style_property(const Map& old_props, const Map& new_props, Pred&& pred) {
+    for (const auto& [name, old_val] : old_props) {
+        const auto it = new_props.find(name);
+        if ((it == new_props.end() || it->second != old_val) && pred(std::string_view{name}))
+            return true;
+    }
+    for (const auto& [name, new_val] : new_props) {
+        static_cast<void>(new_val);
+        if (!old_props.contains(name) && pred(std::string_view{name}))
+            return true;
+    }
+    return false;
+}
+
+struct InlineStyleChangeFlags {
+    bool inherited_decoration = false;
+    bool inherited_paint = false;
+    bool layout = false;
+    bool transform = false;
+    bool outline = false;
+};
+
+template <typename Map>
+inline InlineStyleChangeFlags classify_inline_style_changes(const Map& old_props,
+                                                            const Map& new_props) {
+    InlineStyleChangeFlags flags{};
+    any_changed_style_property(old_props, new_props, [&](std::string_view name) {
+        if (is_inherited_decoration_property(name))
+            flags.inherited_decoration = true;
+        if (is_inherited_paint_only_property(name))
+            flags.inherited_paint = true;
+        if (name == "color")
+            flags.outline = true;
+        if (is_inline_transform_property(name))
+            flags.transform = true;
+        else if (!is_inline_paint_only_property(name))
+            flags.layout = true;
+        return false;
+    });
+    return flags;
+}
+
+template <typename Map>
+inline bool style_properties_touch_inherited_decoration(const Map& old_props,
+                                                        const Map& new_props) {
+    return any_changed_style_property(old_props, new_props, [](std::string_view name) {
+        return is_inherited_decoration_property(name);
+    });
+}
+
 /**
  * The projection rewrites custom property values for RmlUi (units, math, fonts, colours). A
  * CSSOM read wants the specified text, so each authored custom property also declares this
@@ -302,23 +392,65 @@ inline void replace_all(std::string& text, std::string_view needle, std::string_
 std::string inline_svg_images(std::string markup);
 
 #if BBLITE_HAS_IMAGE_DECODER
-inline void retire_expired_bitmaps(decltype(Engine::ui_canvas_bitmaps)& images) {
-    std::erase_if(images, [](const auto& entry) { return entry.second.expired(); });
+constexpr std::size_t ui_image_dimension_max_entries = 2048;
+constexpr std::size_t ui_image_dimension_max_key_bytes = 4096;
+
+inline void retire_expired_image_entries(Engine& engine) {
+    std::erase_if(engine.ui_image_cache, [](const auto& entry) {
+        return entry.second.bitmap.expired() && !entry.second.has_dimensions;
+    });
+}
+
+inline bool can_cache_image_dimensions(const Engine& engine, const std::string& source) noexcept {
+    return source.size() <= ui_image_dimension_max_key_bytes &&
+           engine.ui_image_dimension_entries < ui_image_dimension_max_entries;
+}
+
+inline void cache_image_dimensions(Engine& engine, const std::string& source,
+                                   Engine::UiImageCacheEntry& entry, int width, int height) {
+    if (entry.has_dimensions || !can_cache_image_dimensions(engine, source))
+        return;
+    entry.width = width;
+    entry.height = height;
+    entry.has_dimensions = true;
+    ++engine.ui_image_dimension_entries;
 }
 
 /** Packaged images share premultiplied pixels only while a draw retains them. */
 template <class Read>
 std::shared_ptr<const UiElementRecord::CanvasBitmap>
 ui_image_bitmap(Engine& engine, const std::string& source, Read read) {
-    auto& images = engine.ui_canvas_bitmaps;
+    auto& images = engine.ui_image_cache;
     if (const auto found = images.find(source); found != images.end())
-        if (auto bitmap = found->second.lock())
+        if (auto bitmap = found->second.bitmap.lock())
             return bitmap;
     auto bitmap = pal::canvas_bitmap(pal::decode_image(read()));
     // A data URL can carry an entire image in its key. Retire expired keys on a miss.
-    retire_expired_bitmaps(images);
-    images.insert_or_assign(source, bitmap);
+    retire_expired_image_entries(engine);
+    auto& entry = images[source];
+    entry.bitmap = bitmap;
+    cache_image_dimensions(engine, source, entry, bitmap->width, bitmap->height);
     return bitmap;
+}
+
+/** A source's decoded size the engine holds: a live bitmap's, else a bounded cached one. */
+inline std::optional<std::pair<int, int>> cached_image_dimensions(const Engine& engine,
+                                                                  const std::string& source) {
+    const auto& images = engine.ui_image_cache;
+    if (const auto found = images.find(source); found != images.end()) {
+        if (const auto bitmap = found->second.bitmap.lock())
+            return std::pair<int, int>{bitmap->width, bitmap->height};
+        if (found->second.has_dimensions)
+            return std::pair<int, int>{found->second.width, found->second.height};
+    }
+    return std::nullopt;
+}
+
+/** Keeps a source's decoded size, within the cache's bounds. */
+inline void remember_image_dimensions(Engine& engine, const std::string& source, int width,
+                                      int height) {
+    if (can_cache_image_dimensions(engine, source))
+        cache_image_dimensions(engine, source, engine.ui_image_cache[source], width, height);
 }
 #endif
 std::string normalize_html_entities_for_rml(std::string_view markup);
@@ -363,27 +495,31 @@ inline void release_browser_file_subtree(Engine& engine, UiElementHandle element
 }
 #endif
 
+/** Invoke `callback(token)` for each ASCII whitespace-delimited token in `text`. */
+template <typename Callback>
+inline void for_each_whitespace_token(std::string_view text, Callback&& callback) {
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])))
+            ++pos;
+        const std::size_t begin = pos;
+        while (pos < text.size() && !std::isspace(static_cast<unsigned char>(text[pos])))
+            ++pos;
+        if (begin < pos)
+            callback(text.substr(begin, pos - begin));
+    }
+}
+
 inline bool ui_record_has_class(const UiElementRecord& record, std::string_view class_name) {
     const auto attribute = record.attributes.find("class");
     if (attribute == record.attributes.end())
         return false;
-    const std::string_view classes = attribute->second;
-    std::size_t position = 0;
-    while (position < classes.size()) {
-        while (position < classes.size() &&
-               std::isspace(static_cast<unsigned char>(classes[position]))) {
-            ++position;
-        }
-        const std::size_t begin = position;
-        while (position < classes.size() &&
-               !std::isspace(static_cast<unsigned char>(classes[position]))) {
-            ++position;
-        }
-        if (begin < position && classes.substr(begin, position - begin) == class_name) {
-            return true;
-        }
-    }
-    return false;
+    bool matched = false;
+    for_each_whitespace_token(attribute->second, [&](std::string_view token) {
+        if (!matched && token == class_name)
+            matched = true;
+    });
+    return matched;
 }
 
 inline bool ui_activation_disabled(const UiElementRecord& record) {
@@ -908,8 +1044,10 @@ struct ProjectedUiStyleSource {
 };
 
 ProjectedUiStyleSource project_ui_style_source(std::string_view style);
-std::string take_intrinsic_min_width(std::string& style);
-void take_projected_outlines(std::string& style);
+
+struct ResolvedUiStyle {
+    std::string declarations, intrinsic_min_width, outline, outline_offset;
+};
 
 inline bool is_inline_level(Rml::Style::Display display) {
     return display == Rml::Style::Display::Inline || display == Rml::Style::Display::InlineBlock ||
@@ -932,8 +1070,7 @@ struct UiOutlineRing {
     std::array<Rml::Vector2f, 4> radii{};
 };
 
-/** Inputs outside the projected shape records that determine a drawing.
- * Match the rules on each pass: an ancestor or sibling can change the cascade. */
+/** Inputs outside the projected shape records that determine a drawing. */
 struct UiSvgDrawingInputs {
     Rml::Colourb color;
     bool parent_ignores_pointer = false;
@@ -945,6 +1082,9 @@ struct UiSvgDrawingInputs {
 /** Retain resolved values, never font callbacks or pointers into the cascade. */
 struct UiSvgDrawing {
     UiSvgDrawingInputs inputs;
+    bool external_inputs = false;
+    // The local extent of each shape and its immediate group, before viewport mapping.
+    std::unordered_map<std::uint32_t, pal::UiSvgBounds> bounds;
     bool current_color = false;
     std::vector<std::tuple<UiElementHandle, std::size_t, std::uint32_t, std::string>> rules;
     struct Face {
@@ -955,25 +1095,59 @@ struct UiSvgDrawing {
     std::vector<Face> faces;
 };
 
+struct UiCachedCanvasDraw {
+    Rml::CompiledGeometryHandle geometry{};
+    Rml::Geometry text_geometry;
+    Rml::Texture text_texture;
+    std::size_t source_draw_index = 0;
+    bool is_text = false;
+    bool is_blit = false;
+    bool nearest_sampling = false;
+};
+
+struct UiCachedCanvasState {
+    bool valid = false;
+    std::uint64_t draw_revision = 0;
+    double canvas_width = 0.0;
+    double canvas_height = 0.0;
+    double scale_x = 0.0;
+    double scale_y = 0.0;
+    std::vector<UiCachedCanvasDraw> draws;
+};
+
 struct ProjectedUiElement {
     Rml::Element* element = nullptr;
     std::string text;
     std::string inner_rml;
     std::string svg_markup;
     std::unique_ptr<UiSvgDrawing> svg_drawing;
+    std::uint64_t svg_drawing_revision = 0;
+    std::uint64_t svg_rect_drawing_revision = 0;
+    Rml::Vector2f svg_rect_origin{};
+    Rml::Vector2f svg_rect_size{};
+    float svg_rect_dpi = 0.0f;
+    bool svg_shapes_rects_valid = false;
+    bool svg_markup_deferred = false;
+    bool needs_initial_style_replay = false;
     // A created SVG root's drawn geometry and viewBox, and its pointer-events while only children
     // take it.
     std::vector<UiSvgHitShape> svg_hits;
     std::optional<std::array<double, 4>> svg_view_box;
     UiScopedStyleProperty svg_pointer_events;
-    std::unordered_map<std::string, std::string> attributes;
-    std::unordered_map<std::string, std::string> style_properties;
+    FlatStringMap<std::string> attributes;
+    FlatStringMap<std::string> style_properties;
     std::vector<std::string> style_property_order;
     std::string resolved_style;
     std::string outline;
     std::string outline_offset;
     std::unique_ptr<UiOutlineRing> outline_ring;
     std::string resolved_transform_origin;
+    std::string cached_transform_origin_raw;
+    double cached_transform_origin_w = -1.0;
+    double cached_transform_origin_h = -1.0;
+    double cached_transform_origin_vp_w = -1.0;
+    double cached_transform_origin_vp_h = -1.0;
+    double cached_transform_origin_font = -1.0;
     UiElementHandle parent{};
     std::vector<UiElementHandle> child_order;
     std::string intrinsic_min_width;
@@ -985,12 +1159,13 @@ struct ProjectedUiElement {
     std::uint8_t interaction_states = 0;
     bool click_listener_attached = false;
     bool had_pointer_listeners = false;
-    bool branch_changed = true;
-    std::unordered_map<std::string, bool> event_listeners_attached;
+    bool branch_changed = false;
+    FlatStringMap<bool> event_listeners_attached;
+    UiCachedCanvasState canvas_cache;
 };
 
 struct ProjectedGradientText {
-    Rml::Element* element = nullptr;
+    Rml::ObserverPtr<Rml::Element> element;
     std::vector<Rml::Element*> gradient_text_elements;
     std::vector<GradientTextColor> gradient_text_colors;
     std::vector<std::uint32_t> rendered_colors;
@@ -999,6 +1174,9 @@ struct ProjectedGradientText {
     double rendered_phase = 0.0;
     double scale = 1.0;
 };
+
+/** The CSS initial font size (medium), in CSS pixels, which the user-agent sheet gives the root. */
+inline constexpr int ui_initial_font_size = 16;
 
 struct UiCpuProfile {
     const bool enabled = environment_variable("BBLITE_CPU_PROFILE") == "1";
@@ -1014,10 +1192,11 @@ struct UiCpuProfile {
         std::uint32_t fallback_node = invalid_handle;
         double projection = 0, context = 0, decorations = 0, intrinsic = 0;
         double rectangles = 0, outlines = 0, clipping = 0;
+        std::uint32_t svg_hits = 0, svg_misses = 0;
+        double svg_raster_ms = 0;
         double compile_ms = 0, release_geometry_ms = 0, texture_ms = 0, release_texture_ms = 0;
         double mask_ms = 0, snapshot_ms = 0, gradient_ms = 0, draw_ms = 0;
     } sample;
-
     double now() const {
         if (!enabled)
             return 0;
@@ -1052,6 +1231,104 @@ struct UiSvgRasterPhase {
     Rml::Vector2f offset{0, 0};
     bool operator==(const UiSvgRasterPhase&) const = default;
 };
+
+struct UiSvgRasterCacheKey {
+    std::string source;
+    int width = 0;
+    int height = 0;
+    std::uint32_t density_bits = 0;
+    std::uint32_t viewport_x_bits = 0;
+    std::uint32_t viewport_y_bits = 0;
+    std::uint32_t phase_scale_bits = 0;
+    std::uint32_t phase_ox_bits = 0;
+    std::uint32_t phase_oy_bits = 0;
+    bool operator==(const UiSvgRasterCacheKey&) const = default;
+};
+
+struct UiSvgRasterCacheKeyHash {
+    std::size_t operator()(const UiSvgRasterCacheKey& k) const noexcept {
+        std::size_t h = std::hash<std::string>{}(k.source);
+        const auto mix = [&](std::uint64_t v) noexcept {
+            hash_combine(h, std::hash<std::uint64_t>{}(v));
+        };
+        mix((static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.width)) << 32) |
+            static_cast<std::uint32_t>(k.height));
+        mix((static_cast<std::uint64_t>(k.density_bits) << 32) | k.viewport_x_bits);
+        mix((static_cast<std::uint64_t>(k.viewport_y_bits) << 32) | k.phase_scale_bits);
+        mix((static_cast<std::uint64_t>(k.phase_ox_bits) << 32) | k.phase_oy_bits);
+        return h;
+    }
+};
+
+struct UiCachedSvgBitmap {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint8_t> bgra;
+};
+#endif
+
+/** Byte-bounded O(1) LRU cache shared by retained UI raster caches. */
+template <typename Key, typename Value, typename Hash = std::hash<Key>> class ByteLruCache {
+    struct Entry {
+        Value value;
+        std::size_t bytes = 0;
+        typename std::list<const Key*>::iterator lru;
+    };
+
+    std::size_t max_bytes_ = 0;
+    std::size_t total_bytes_ = 0;
+    std::unordered_map<Key, Entry, Hash> entries_;
+    std::list<const Key*> order_;
+
+public:
+    explicit ByteLruCache(std::size_t max_bytes) : max_bytes_(max_bytes) {}
+
+    const Value* find(const Key& key) {
+        const auto found = entries_.find(key);
+        if (found == entries_.end())
+            return nullptr;
+        order_.splice(order_.end(), order_, found->second.lru);
+        return &found->second.value;
+    }
+
+    void put(Key key, Value value, std::size_t entry_bytes) {
+        if (entry_bytes > max_bytes_)
+            return;
+        if (const auto existing = entries_.find(key); existing != entries_.end()) {
+            total_bytes_ -= existing->second.bytes;
+            order_.erase(existing->second.lru);
+            entries_.erase(existing);
+        }
+        while (total_bytes_ + entry_bytes > max_bytes_ && !order_.empty()) {
+            const auto victim = entries_.find(*order_.front());
+            order_.pop_front();
+            if (victim != entries_.end()) {
+                total_bytes_ -= victim->second.bytes;
+                entries_.erase(victim);
+            }
+        }
+        const auto [inserted, added] =
+            entries_.emplace(std::move(key), Entry{std::move(value), entry_bytes, {}});
+        if (added) {
+            inserted->second.lru = order_.insert(order_.end(), &inserted->first);
+            total_bytes_ += entry_bytes;
+        }
+    }
+
+    void clear() {
+        order_.clear();
+        entries_.clear();
+        total_bytes_ = 0;
+    }
+};
+
+#if BBLITE_UI_INLINE_SVG
+using UiSvgRasterCache =
+    ByteLruCache<UiSvgRasterCacheKey, UiCachedSvgBitmap, UiSvgRasterCacheKeyHash>;
+#endif
+
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+class UiTextureDecode;
 #endif
 
 /**
@@ -1145,12 +1422,22 @@ public:
     Rml::TextureHandle LoadTexture(Rml::Vector2i& texture_dimensions,
                                    const Rml::String& source) override;
 
+    void predecode_textures(std::span<const Rml::String> sources,
+                            UiSystemInterface& system_interface);
+    void clear_predecoded_textures() noexcept { predecoded_textures.clear(); }
+    bool has_live_texture(const std::string& source) const noexcept {
+        return live_texture_sources.contains(source);
+    }
+
 #if BBLITE_UI_INLINE_SVG
     /** The density SVG images rasterize at: the UI context's density-independent pixel ratio. */
     float raster_density = 1.0f;
     enum class SvgLayer { None, Sampled, Enlarged };
     SvgLayer svg_layer = SvgLayer::None;
     UiSvgRasterPhase svg_raster_phase(Rml::Element& element) const;
+    /** Realm-scoped byte-bounded LRU cache of inline SVG rasters (shared by weak_ptr). */
+    std::shared_ptr<UiSvgRasterCache> svg_raster_cache =
+        std::make_shared<UiSvgRasterCache>(32u * 1024u * 1024u);
 
     /**
      * An SVG image LunaSVG rasterizes at `raster_density`. RmlUi scales a texture's dimensions
@@ -1163,6 +1450,9 @@ public:
 
     Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source,
                                        Rml::Vector2i source_dimensions) override;
+
+    Rml::TextureHandle make_texture_handle(std::shared_ptr<const std::vector<std::uint8_t>> rgba,
+                                           Rml::Vector2i dimensions);
 
     Rml::TextureHandle SaveLayerAsTexture() override;
 
@@ -1191,9 +1481,23 @@ public:
     void SetTransform(const Rml::Matrix4f* new_transform) override;
 
     UiRenderFrame frame;
+    UiRenderFrame previous_frame;
+    struct TextureKey {
+        std::uint64_t id = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t external_canvas = invalid_handle;
+        bool operator==(const TextureKey&) const = default;
+    };
+    std::vector<TextureKey> previous_texture_keys;
+    std::vector<TextureKey> current_texture_keys;
+    bool has_recorded_frame = false;
+    bool last_frame_unchanged = false;
+    void finish_frame();
 
 private:
     struct Geometry {
+        std::uint64_t serial = 0;
         std::vector<Rml::Vertex> vertices;
         std::vector<int> indices;
     };
@@ -1202,7 +1506,18 @@ private:
         bool nearest = false;
         bool raster_image = false;
         bool transform_layer = false;
+        std::string source_key;
         std::vector<UiRenderTexture> filtered_sizes;
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+        /** The decode of an image loaded at its header's size, until `realize` takes its pixels. */
+        std::shared_ptr<UiTextureDecode> decode;
+        /** The image's header declared a size, and its file did not decode: it paints nothing. */
+        bool undecodable = false;
+        /** No decode outlives its texture: an unstarted one is withdrawn, a started one awaited. */
+        ~Texture();
+        /** Before a draw: takes the pixels of `decode`. */
+        void realize();
+#endif
 #if BBLITE_UI_INLINE_SVG
         const UiRenderTexture& svg_layer(std::uint64_t& next_id);
 #endif
@@ -1210,6 +1525,16 @@ private:
         const UiRenderTexture& for_quad(const Geometry& geometry, Rml::Vector2f painted_size,
                                         std::uint64_t& next_id);
     };
+
+    struct PredecodedTexture {
+        Rml::Vector2i dimensions{};
+        std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+        bool nearest = false;
+        bool raster_image = false;
+        bool transform_layer = false;
+    };
+    std::unordered_map<std::string, PredecodedTexture> predecoded_textures;
+    std::unordered_map<std::string, std::size_t> live_texture_sources;
 
     struct RetainedCanvasTexture {
         Rml::TextureHandle handle{};
@@ -1248,8 +1573,14 @@ private:
     struct CachedGradientTexture {
         Rml::TextureHandle texture{};
         std::size_t ref_count = 0;
+        std::size_t bytes = 0;
+        std::list<std::string>::iterator lru_it{};
     };
+    static constexpr std::size_t max_cached_gradient_entries = 32;
+    static constexpr std::size_t max_cached_gradient_bytes = 32u * 1024u * 1024u;
     std::unordered_map<std::string, CachedGradientTexture> cached_gradient_textures;
+    std::list<std::string> gradient_texture_lru;
+    std::size_t cached_gradient_lru_bytes = 0;
     void release_gradient_texture(GradientShader& shader);
 
     static Rml::ColourbPremultiplied sample_gradient(const GradientShader& shader,
@@ -1272,8 +1603,54 @@ private:
         std::optional<BackdropLayer> backdrop;
         UiFrameCheckpoint checkpoint{};
     };
+    struct ClipMaskCacheKey {
+        Rml::ClipMaskOperation operation = Rml::ClipMaskOperation::Set;
+        std::uint64_t geometry_serial = 0;
+        std::uint64_t input_mask_id = 0;
+        std::uint32_t tx_bits = 0, ty_bits = 0;
+        std::array<std::uint32_t, 16> transform_bits{};
+        bool operator==(const ClipMaskCacheKey&) const = default;
+    };
+    struct ClipMaskCacheKeyHash {
+        std::size_t operator()(const ClipMaskCacheKey& k) const noexcept {
+            std::size_t h = static_cast<std::size_t>(k.operation) * 0x9e3779b97f4a7c15ULL;
+            const auto mix = [&h](std::uint64_t v) {
+                hash_combine(h, static_cast<std::size_t>(v));
+            };
+            mix(k.geometry_serial);
+            mix(k.input_mask_id);
+            mix(k.tx_bits);
+            mix(k.ty_bits);
+            for (const std::uint32_t bits : k.transform_bits)
+                mix(bits);
+            return h;
+        }
+    };
+    struct ClipMaskData {
+        std::uint64_t mask_id = 0;
+        std::vector<UiClipTriangle> triangles;
+        std::vector<UiClipBox> boxes;
+        UiClipBox bounds;
+        UiClipMaskInfo info;
+        // When SetInverse subtracted a convex fan from page_bounds, store that hull so
+        // CompositeLayers can subtract it directly from the composite rect without re-clipping.
+        std::vector<UiClipPoint> inverted_hull;
+        UiClipBox inverted_hull_bounds;
+    };
     std::vector<Layer> layers;
-    std::vector<UiClipTriangle> clip_mask;
+    std::shared_ptr<const ClipMaskData> clip_mask_state;
+    std::uint64_t next_geometry_serial = 0;
+    std::uint64_t next_mask_id = 0;
+    std::unordered_map<ClipMaskCacheKey, std::shared_ptr<const ClipMaskData>, ClipMaskCacheKeyHash>
+        clip_mask_cache;
+    // Bit-exact LRU cache for untextured SaveLayerAsTexture snapshots (primarily RmlUi box shadows).
+    ByteLruCache<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> saved_layer_cache{
+        16u * 1024u * 1024u};
+    UiSnapshotScratch snapshot_scratch;
+    std::vector<UiRenderVertex> clip_vertices_scratch;
+    std::vector<UiClipTriangle> clip_pieces_scratch;
+    std::vector<std::size_t> clip_candidates_scratch;
+    UiClipScratch clip_scratch;
     std::vector<UiBlurKernel> blur_kernels;
     bool clip_mask_enabled = false;
     std::unordered_map<std::uint32_t, RetainedCanvasTexture> retained_canvas_textures;
@@ -1301,10 +1678,15 @@ private:
  */
 class UiSvgRootElement final : public Rml::ElementSVG {
 public:
-    using Rml::ElementSVG::ElementSVG;
+    explicit UiSvgRootElement(const Rml::String& tag) : Rml::ElementSVG(tag) { UseDemandUpdates(); }
+    void SetInnerRML(const Rml::String& rml) override {
+        raster_source = rml.empty() ? nullptr : std::make_shared<const std::string>(rml);
+        Rml::ElementSVG::SetInnerRML(rml);
+    }
     Rasterizer GetRasterizer(Rml::Vector2f viewport) const override;
     void OnRender() override;
     UiSvgRasterPhase raster_phase;
+    std::shared_ptr<const std::string> raster_source;
     std::shared_ptr<const UiSvgFilters> filters;
     std::function<std::optional<UiElementHandle>(Rml::Vector2f)> hit;
     bool own_events = true;
@@ -1340,7 +1722,7 @@ public:
 
 template <typename Base> class UiTextHost final : public Base {
 public:
-    using Base::Base;
+    explicit UiTextHost(const Rml::String& tag) : Base(tag) { this->UseDemandUpdates(); }
 
 private:
     void OnPropertyChange(const Rml::PropertyIdSet& changed) override;
@@ -1364,7 +1746,9 @@ struct UiRmlRuntime {
      * One walk per update syncs the cascaded state the user-agent sheet reads:
      * scrollbar styles on scroll owners, scheme and accent on every element.
      */
-    bool sync_control_states(const std::vector<Rml::Element*>* roots = nullptr);
+    bool sync_control_states(const std::vector<Rml::Element*>* roots = nullptr,
+                             const std::vector<Rml::Element*>* self_elements = nullptr,
+                             bool include_scheme = true);
 
     bool update_density_ratio();
 
@@ -1400,11 +1784,10 @@ struct UiRmlRuntime {
      */
     void require_parsed_motion(std::string_view style) const;
 
-    void set_projected_property(Rml::Element& element, const std::string& name,
-                                const std::string& stored) const;
+    void set_projected_property(std::uint32_t element_index, Rml::Element& element,
+                                const std::string& name, const std::string& stored) const;
 
     bool sync_root_font_math();
-
     /**
      * The RmlUi attribute a retained attribute projects to; none for one RmlUi does not see. A
      * video renders its poster as an img renders its src; its media source is not rendered.
@@ -1447,12 +1830,95 @@ struct UiRmlRuntime {
                              const UiMediaCondition& media) const;
     bool style_rule_media_matches(const UiStyleRule& rule) const;
 
+    struct SimpleSelectorMatch {
+        bool active = false;
+        std::string tag;
+        std::string id;
+        std::vector<std::string> classes;
+
+        bool matches(const Rml::Element& element) const {
+            if (!element.GetContext() || element.GetTagName() == "#text" ||
+                element.GetPseudoElement() != Rml::Element::PseudoElement::None)
+                return false;
+            if (!id.empty() && element.GetId() != id)
+                return false;
+            if (!tag.empty() && !ascii_iequals(element.GetTagName(), tag))
+                return false;
+            for (const std::string& cls : classes) {
+                if (!element.IsClassSet(cls))
+                    return false;
+            }
+            return true;
+        }
+
+        static SimpleSelectorMatch from_rule(const UiStyleRule& rule) {
+            SimpleSelectorMatch out;
+            if (rule.container_max_width >= 0.0 || rule.hover || rule.active || rule.focus_visible)
+                return out;
+            switch (rule.selector) {
+            case UiStyleSelectorKind::Id:
+                if (!rule.primary.empty()) {
+                    out.active = true;
+                    out.id = rule.primary;
+                }
+                return out;
+            case UiStyleSelectorKind::Class:
+                if (!rule.primary.empty()) {
+                    out.active = true;
+                    out.classes.push_back(rule.primary);
+                }
+                return out;
+            case UiStyleSelectorKind::TagClass:
+                if (!rule.tag.empty() && !rule.primary.empty()) {
+                    out.active = true;
+                    out.tag = rule.tag;
+                    out.classes.push_back(rule.primary);
+                }
+                return out;
+            case UiStyleSelectorKind::CompoundClass:
+                if (!rule.primary.empty() && !rule.secondary.empty()) {
+                    out.active = true;
+                    out.classes.push_back(rule.primary);
+                    out.classes.push_back(rule.secondary);
+                }
+                return out;
+            case UiStyleSelectorKind::Sequence: {
+                if (rule.sequence.size() != 1 || rule.sequence[0].tests.empty())
+                    return out;
+                for (const UiSelectorTest& test : rule.sequence[0].tests) {
+                    if (test.kind == UiSelectorTestKind::Tag && !test.name.empty()) {
+                        if (!out.tag.empty() && !ascii_iequals(out.tag, test.name))
+                            return {};
+                        out.tag = test.name;
+                    } else if (test.kind == UiSelectorTestKind::Id && !test.name.empty()) {
+                        if (!out.id.empty() && out.id != test.name)
+                            return {};
+                        out.id = test.name;
+                    } else if (test.kind == UiSelectorTestKind::Class && !test.name.empty()) {
+                        out.classes.push_back(test.name);
+                    } else {
+                        return {};
+                    }
+                }
+                out.active = true;
+                return out;
+            }
+            case UiStyleSelectorKind::ClassDescendantTag:
+            case UiStyleSelectorKind::TagChildClass:
+            case UiStyleSelectorKind::IdDescendantClass:
+                return out;
+            }
+            return out;
+        }
+    };
+
     struct CachedPrivateStyleRule {
         std::size_t rule_order = 0;
         std::uint32_t specificity = 0;
         std::string private_declarations;
         bool declares_pointer_events = false;
         bool uses_interaction_state = false;
+        SimpleSelectorMatch simple_match{};
         UiOrientation orientation = UiOrientation::Any;
         UiViewportBounds viewport{};
         UiMediaCondition media{};
@@ -1465,6 +1931,7 @@ struct UiRmlRuntime {
         std::optional<UiGeneratedContent> content{};
         bool absolute_inline = false;
         bool uses_interaction_state = false;
+        SimpleSelectorMatch simple_match{};
         UiOrientation orientation = UiOrientation::Any;
         UiViewportBounds viewport{};
         UiMediaCondition media{};
@@ -1494,7 +1961,23 @@ struct UiRmlRuntime {
             by_tag.clear();
             universal.clear();
         }
-        void add(const UiStyleRule& rule, std::size_t index);
+        bool empty() const {
+            return by_id.empty() && by_class.empty() && by_tag.empty() && universal.empty();
+        }
+        /**
+         * Where a rule is filed: under the id, else the class, else the tag its subject
+         * compound names, which an element the rule matches has itself; else with the
+         * universal rules, which every element collects.
+         */
+        enum class BucketKind : std::uint8_t { Universal, Id, Class, Tag };
+        struct Bucket {
+            BucketKind kind = BucketKind::Universal;
+            std::string name;
+            bool operator==(const Bucket&) const = default;
+        };
+        static Bucket bucket_of(const UiStyleRule& rule);
+        void add(const Bucket& bucket, std::size_t index);
+        void add(const UiStyleRule& rule, std::size_t index) { add(bucket_of(rule), index); }
         void collect_fields(std::string_view id, std::string_view tag, std::string_view classes,
                             std::vector<std::size_t>& out) const;
         void collect(const Rml::Element& element, std::vector<std::size_t>& out) const;
@@ -1505,6 +1988,7 @@ struct UiRmlRuntime {
         std::uint32_t style_element_index = 0;
         std::size_t rule_index = 0;
         std::size_t rule_order = 0;
+        bool svg_external_inputs = false;
     };
 
     /**
@@ -1531,7 +2015,7 @@ struct UiRmlRuntime {
     bool sync_media_themes();
 
     template <typename Visitor>
-    void for_each_candidate_rule(const std::vector<std::size_t>& candidates,
+    void for_each_candidate_rule(const std::vector<std::size_t>& candidates, bool* external_inputs,
                                  Visitor&& visitor) const {
         for (const std::size_t idx : candidates) {
             const ActiveStyleRuleRef& ref = cached_element_rules[idx];
@@ -1540,24 +2024,35 @@ struct UiRmlRuntime {
             const auto& rules = engine.ui_elements[ref.style_element_index].style_rules;
             if (ref.rule_index >= rules.size())
                 continue;
-            visitor(rules[ref.rule_index], ref.rule_order);
+            const auto& rule = rules[ref.rule_index];
+            // Even a currently unmatched selector may become applicable elsewhere in the tree.
+            if (external_inputs)
+                *external_inputs |= ref.svg_external_inputs;
+            visitor(rule, ref.rule_order);
         }
     }
 
+    /** RmlUi's live match of the active rule at `rule_order`. */
+    bool style_rule_matches(Rml::Element* element, std::size_t rule_order) const {
+        return style_rule_selectors.at(rule_order)->matches(element, 0);
+    }
+
     template <typename Callback>
-    std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback) const {
+    std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback,
+                                             bool* external_inputs = nullptr) const {
         auto* origin = handle.value < projected_elements.size()
                            ? projected_elements[handle.value].element
                            : nullptr;
         if (!origin || cached_element_rules.empty())
             return active_style_rule_count;
         element_rule_index.collect(*origin, element_candidates_scratch);
-        for_each_candidate_rule(
-            element_candidates_scratch, [&](const UiStyleRule& rule, std::size_t rule_order) {
-                if (!style_rule_media_matches(rule) || !style_selectors.matches(origin, rule_order))
-                    return;
-                callback(rule, rule_order);
-            });
+        for_each_candidate_rule(element_candidates_scratch, external_inputs,
+                                [&](const UiStyleRule& rule, std::size_t rule_order) {
+                                    if (!style_rule_media_matches(rule) ||
+                                        !style_rule_matches(origin, rule_order))
+                                        return;
+                                    callback(rule, rule_order);
+                                });
         return active_style_rule_count;
     }
 
@@ -1582,12 +2077,13 @@ struct UiRmlRuntime {
      */
     template <typename Matcher, typename Callback>
     std::size_t for_each_matching_svg_rule(UiElementHandle handle, const Matcher& matcher,
-                                           Callback&& callback) const {
+                                           Callback&& callback, bool& external_inputs) const {
         if (cached_element_rules.empty() || handle.value >= engine.ui_elements.size())
             return active_style_rule_count;
         element_rule_index.collect(engine.ui_elements[handle.value], element_candidates_scratch);
         for_each_candidate_rule(
-            element_candidates_scratch, [&](const UiStyleRule& rule, std::size_t rule_order) {
+            element_candidates_scratch, &external_inputs,
+            [&](const UiStyleRule& rule, std::size_t rule_order) {
                 if (rule.hover || rule.active ||
                     (rule.focus_visible &&
                      !(handle == engine.ui_focused_element && engine.ui_focus_visible)) ||
@@ -1627,7 +2123,9 @@ struct UiRmlRuntime {
         return cascaded.value;
     }
 
-    std::string resolved_style_attribute(UiElementHandle handle, const UiElementRecord& record);
+    // Borrowed until the next resolution. Only the projected fields outlive the lookup.
+    const ResolvedUiStyle& resolved_style_attribute(UiElementHandle handle,
+                                                    const UiElementRecord& record);
 
     /** Text in a box RmlUi computes as flex or grid is an anonymous wrapper item. */
     static bool text_needs_flex_wrapper(const Rml::Element& element) {
@@ -1639,13 +2137,15 @@ struct UiRmlRuntime {
     void sync_host_text(Rml::Element& parent);
 
     /** Also check specialized elements and content added without a display change. */
-    bool sync_text_wrappers(const std::vector<UiElementHandle>* dirty_roots = nullptr);
+    bool sync_text_wrappers(const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                            const std::vector<UiElementHandle>* dirty_self = nullptr);
 
     Rml::ElementPtr create_text_content(const std::string& text, bool wrapped);
 
     void append_text_content(Rml::Element& parent, const std::string& text, bool wrapped);
 
-    bool sync_generated_content(const std::vector<UiElementHandle>* dirty_roots = nullptr);
+    bool sync_generated_content(const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                                const std::vector<UiElementHandle>* dirty_self = nullptr);
 
     bool text_node_wrapped(const UiElementRecord& record) const;
 
@@ -1669,7 +2169,8 @@ struct UiRmlRuntime {
 
     void project_select_selection(Rml::Element& raw, UiElementHandle handle);
 
-    bool mark_reachable(UiElementHandle handle, std::vector<bool>& reachable, bool sparse);
+    bool mark_reachable(UiElementHandle handle, std::vector<std::uint8_t>& reachable, bool sparse,
+                        bool ancestor_changed = false, bool dom_input_unchanged = false);
 
     bool sync_element(Rml::Element& parent, UiElementHandle handle,
                       bool force_style_recheck = true);
@@ -1681,7 +2182,71 @@ struct UiRmlRuntime {
     void sync_projected_root_order();
 
     bool has_pointer_listeners(UiElementHandle handle, const UiElementRecord& record) const;
-    bool update_element(UiElementHandle handle, bool force_style_recheck = true);
+
+    void set_projected_element(std::uint32_t index, Rml::Element* raw, std::string_view tag) {
+        auto& projected = projected_elements[index];
+        if (projected.element && projected.element != raw)
+            event_targets.erase(projected.element);
+        projected.element = raw;
+        if (raw && tag != "#text")
+            event_targets[raw] = DomEventTarget::node(index);
+    }
+
+    void release_projected_canvas_cache(ProjectedUiElement& projected) {
+        for (auto& entry : projected.canvas_cache.draws) {
+            if (entry.geometry)
+                render_interface.ReleaseGeometry(entry.geometry);
+        }
+        projected.canvas_cache = {};
+    }
+
+    void raise_branch_changed(std::uint32_t index) {
+        if (index < projected_elements.size() && !projected_elements[index].branch_changed) {
+            projected_elements[index].branch_changed = true;
+            changed_branches.push_back(index);
+        }
+    }
+
+    void clear_changed_branches() {
+        for (const std::uint32_t index : changed_branches) {
+            if (index < projected_elements.size())
+                projected_elements[index].branch_changed = false;
+        }
+        changed_branches.clear();
+    }
+
+    void mark_branch_changed_with_ancestors(std::uint32_t index);
+    void mark_sparse_branch_changes();
+
+    void reset_projected_slot(std::uint32_t index) {
+        auto& projected = projected_elements[index];
+        release_projected_canvas_cache(projected);
+        if (projected.element)
+            event_targets.erase(projected.element);
+        projected = {};
+    }
+
+    /** Raise the inline-content flags for the markers `inner_rml` carries. */
+    void note_inner_rml_markers(std::string_view inner_rml);
+    /** Raise the inline-content flags for the style properties `record` sets. */
+    void note_style_property_markers(const UiElementRecord& record);
+    /**
+     * Forget the projection of a detached element and of its projected children. A structural
+     * update also prunes the markup children, records a change of SVG structure and invalidates
+     * gradient text whether or not the document has any.
+     */
+    void prune_projected_subtree(std::uint32_t index, bool structural);
+
+    void run_pass2_private_style_recheck();
+    /**
+     * Returns whether anything was applied. `inherited_decoration_changed`, when given, is set
+     * if the resolved style text changed and its old or new text declares an inherited
+     * decoration property; it is left as it is otherwise.
+     */
+    bool sync_private_style(UiElementHandle handle, bool properties_changed = false,
+                            bool* inherited_decoration_changed = nullptr);
+    bool update_element(UiElementHandle handle, bool force_style_recheck = true,
+                        bool sync_children = true);
 
     /**
      * A face for SVG text: the file of the face the UI font engine resolves the family list to,
@@ -1703,7 +2268,10 @@ struct UiRmlRuntime {
 
     bool sync_container_queries();
 
-    bool sync_hover_states(std::vector<std::uint32_t>* changed_indices = nullptr);
+    bool sync_hover_state_element(std::uint32_t index, std::vector<std::uint32_t>* changed_indices);
+    bool sync_hover_states(std::vector<std::uint32_t>* changed_indices = nullptr,
+                           const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                           const std::vector<UiElementHandle>* dirty_self = nullptr);
     bool sync_hover_private_styles(const std::vector<std::uint32_t>& changed_indices);
 
     bool sync_text_form_metrics();
@@ -1758,8 +2326,13 @@ struct UiRmlRuntime {
 
     bool sync_focus_within();
 
-    bool sync_outlines(bool styles_changed = true);
+    bool sync_outlines(bool styles_changed = true,
+                       const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                       const std::vector<UiElementHandle>* dirty_self = nullptr);
+    bool sync_transform_origin_element(std::uint32_t index, bool& any_remaining);
     bool sync_transform_origins();
+    bool sync_transform_origins_for_ancestors(UiElementHandle target);
+    bool flush_deferred_paint();
 
     void update_intrinsic_widths();
 
@@ -1782,9 +2355,25 @@ struct UiRmlRuntime {
     void render_canvas(UiElementHandle handle, Rml::Element& element);
 
     bool render_canvas_text(const UiElementRecord::CanvasDrawCommand& draw,
-                            Rml::Vector2f canvas_offset, double scale_x, double scale_y);
+                            Rml::Vector2f canvas_offset, double scale_x, double scale_y,
+                            std::vector<UiCachedCanvasDraw>* cache_out = nullptr,
+                            std::size_t source_draw_index = 0);
 
-    void invalidate_gradient_text() { gradient_text_dirty = true; }
+    void invalidate_gradient_text() {
+        gradient_text_full_dirty = true;
+        gradient_text_dirty_subtrees.clear();
+        gradient_text_dirty_self.clear();
+    }
+
+    void invalidate_gradient_text_subtree(UiElementHandle handle) {
+        if (!gradient_text_full_dirty)
+            gradient_text_dirty_subtrees.push_back(handle);
+    }
+
+    void invalidate_gradient_text_self(UiElementHandle handle) {
+        if (!gradient_text_full_dirty)
+            gradient_text_dirty_self.push_back(handle);
+    }
 
     bool refresh_gradient_text();
 
@@ -1792,7 +2381,8 @@ struct UiRmlRuntime {
     bool update_gradient_text();
 
     void sync_client_rects(bool all_elements,
-                           const std::vector<UiElementHandle>* dirty_roots = nullptr);
+                           const std::vector<UiElementHandle>* dirty_roots = nullptr,
+                           const std::vector<UiElementHandle>* dirty_self = nullptr);
 
     /** The root a created SVG child draws in, when it is projected. */
     std::optional<UiElementHandle> svg_root_of(UiElementHandle handle) const;
@@ -1803,20 +2393,13 @@ struct UiRmlRuntime {
     /** The topmost drawn child of an SVG root under a window point that takes the pointer. */
     std::optional<UiElementHandle> svg_hit(UiElementHandle root, Rml::Vector2f point) const;
 
-    /**
-     * An SVG child's bounding box: its drawn geometry's bounds (a text's, its textPath's glyphs)
-     * in its root's content box. SVG graphics have no client box.
-     */
-    void svg_client_rect(UiElementHandle handle, UiElementRecord& record,
-                         Rml::UnorderedSet<Rml::Element*>& resolved) const;
-
     void refresh_svg_elements();
 
     /**
      * A percentage viewport is the root's size only where no author style sets one, which
      * RmlUi has no presentation-hint level for: an author size is required.
      */
-    void check_percentage_svg_viewports() const;
+    void check_percentage_svg_viewports();
 
     bool sync_svg_computed_styles();
 
@@ -1849,21 +2432,108 @@ struct UiRmlRuntime {
     Rml::Element* document_body = nullptr;
     std::unordered_map<std::uint32_t, Rml::ElementPtr> pending_reparents;
     std::vector<std::unique_ptr<UiEventListener>> listeners;
+    std::unordered_map<std::string, std::unique_ptr<UiEventListener>> shared_event_listeners;
     std::unique_ptr<UiColorPopup> color_popup;
-    std::vector<ProjectedUiElement> projected_elements;
+    // Fixed-chunk stable array for projected UI elements: avoids vector reallocations as
+    // detached probe handles grow while keeping 256 contiguous slots per allocation
+    // (avoiding MSVC std::deque's 1-element-per-block overhead for large types).
+    template <typename T, std::size_t ChunkSize = 256> class ChunkedArray {
+        static_assert((ChunkSize & (ChunkSize - 1)) == 0);
+
+    public:
+        [[nodiscard]] std::size_t size() const noexcept { return count_; }
+        [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+        void resize(std::size_t next) {
+            const std::size_t needed = (next + ChunkSize - 1) / ChunkSize;
+            while (chunks_.size() < needed)
+                chunks_.push_back(std::make_unique<std::array<T, ChunkSize>>());
+            count_ = next;
+        }
+        T& operator[](std::size_t index) noexcept {
+            return (*chunks_[index / ChunkSize])[index % ChunkSize];
+        }
+        const T& operator[](std::size_t index) const noexcept {
+            return (*chunks_[index / ChunkSize])[index % ChunkSize];
+        }
+        T& at(std::size_t index) {
+            if (index >= count_)
+                throw std::out_of_range("Projected UI element index out of range.");
+            return (*this)[index];
+        }
+        const T& at(std::size_t index) const {
+            if (index >= count_)
+                throw std::out_of_range("Projected UI element index out of range.");
+            return (*this)[index];
+        }
+        template <typename Owner, typename Value> struct Iter {
+            using iterator_category = std::forward_iterator_tag;
+            using value_type = T;
+            using difference_type = std::ptrdiff_t;
+            using pointer = Value*;
+            using reference = Value&;
+            Owner* owner = nullptr;
+            std::size_t index = 0;
+            reference operator*() const noexcept { return (*owner)[index]; }
+            Iter& operator++() noexcept {
+                ++index;
+                return *this;
+            }
+            bool operator==(const Iter& other) const noexcept { return index == other.index; }
+            difference_type operator-(const Iter& other) const noexcept {
+                return static_cast<difference_type>(index) -
+                       static_cast<difference_type>(other.index);
+            }
+        };
+        auto begin() noexcept { return Iter<ChunkedArray, T>{this, 0}; }
+        auto end() noexcept { return Iter<ChunkedArray, T>{this, count_}; }
+        auto begin() const noexcept { return Iter<const ChunkedArray, const T>{this, 0}; }
+        auto end() const noexcept { return Iter<const ChunkedArray, const T>{this, count_}; }
+
+    private:
+        std::vector<std::unique_ptr<std::array<T, ChunkSize>>> chunks_;
+        std::size_t count_ = 0;
+    };
+    ChunkedArray<ProjectedUiElement> projected_elements;
     // Document reach in slot order, including markup and SVG children without their own Rml box.
     std::vector<std::uint32_t> connected_indices;
     std::unordered_map<Rml::Element*, DomEventTarget> event_targets;
     std::vector<ProjectedGradientText> gradient_text;
-    bool gradient_text_dirty = true;
+    std::unordered_map<Rml::Element*, Rml::ObserverPtr<Rml::Element>> gradient_text_hosts;
+    bool gradient_text_full_dirty = true;
+    std::vector<UiElementHandle> gradient_text_dirty_subtrees;
+    std::vector<UiElementHandle> gradient_text_dirty_self;
     bool sheet_has_text_gradient = false;
     bool sheet_has_interaction_text_gradient = false;
     mutable bool inline_has_text_gradient = false;
     bool style_trace_written = false;
-    Rml::ElementList svg_elements;
+    struct ProjectedSvgEntry {
+        Rml::Element* element = nullptr;
+        std::uint32_t index = invalid_handle;
+    };
+    std::vector<ProjectedSvgEntry> svg_elements;
+    /**
+     * `svg_elements` and their ancestors as a tree of element indices, so an inline update
+     * reaches the roots below its dirty elements without walking the ancestors of every root.
+     * Built on demand from the records' parents; a new root list and every sync that changes
+     * the structure invalidate it.
+     */
+    struct SvgAncestorIndex {
+        bool valid = false;
+        /** By element index: the first linked child and the next linked sibling. */
+        std::vector<std::uint32_t> first_child;
+        std::vector<std::uint32_t> next_sibling;
+        /** By element index: the root's first position in `svg_elements`. */
+        std::vector<std::uint32_t> position;
+        std::vector<std::uint8_t> linked;
+        std::vector<std::uint32_t> linked_indices;
+    } svg_ancestor_index;
+    void build_svg_ancestor_index();
+    /** The roots whose drawing has external inputs; `sync_svg_element` adds, the reader drops. */
+    std::vector<std::uint32_t> svg_external_input_indices;
+    std::vector<std::uint8_t> in_svg_external_inputs;
     /** An inline SVG root and which of its axes the markup gave a percentage viewport. */
     struct PercentageSvgViewport {
-        Rml::Element* element = nullptr;
+        Rml::ObserverPtr<Rml::Element> element;
         bool width = false;
         bool height = false;
     };
@@ -1871,11 +2541,63 @@ struct UiRmlRuntime {
     std::vector<std::uint32_t> projected_root_order;
     std::vector<UiElementHandle> projected_root_children;
     bool inline_touched_intrinsic = false;
+    bool inline_touched_layout = false;
+    bool inline_touched_transform = false;
+    bool inline_touched_outline = false;
+    /**
+     * Whether the last inline update touched an input of a pseudo-class state: an attribute
+     * other than class, id and style, a checked state, replaced content, an SVG root or the
+     * structure.
+     */
+    bool inline_touched_interaction_state = false;
+    /**
+     * Whether the last inline update touched what generated content, text wrappers or the
+     * shrink-to-fit display read: anything but style values that are neither a custom
+     * property nor `display`, `position`, `all` or `content`.
+     */
+    bool inline_touched_decoration_inputs = false;
+    std::uint64_t dom_input_revision() const {
+        return engine.dom_input ? engine.dom_input->revision : 0u;
+    }
     std::uint64_t projected_revision = ~std::uint64_t{0};
     std::uint64_t projected_text_revision = 0;
     std::uint64_t projected_record_revision = 0;
+    std::uint64_t projected_dom_input_revision = ~std::uint64_t{0};
+    std::vector<std::uint32_t> projected_pointer_elements;
+    template <class Fn> bool for_each_changed_pointer_listener(Fn&& fn) const {
+        const auto visit = [&](std::uint32_t index) -> bool {
+            if (index >= projected_elements.size() || index >= engine.ui_elements.size() ||
+                index >= reachable_scratch.size() || !reachable_scratch[index])
+                return true;
+            const auto& record = engine.ui_elements[index];
+            if (record.record_revision > projected_record_revision)
+                return true;
+            const auto& projected = projected_elements[index];
+            if ((projected.element || ui_svg_shape(record)) &&
+                projected.had_pointer_listeners !=
+                    has_pointer_listeners(UiElementHandle{index, record.generation}, record)) {
+                return fn(index);
+            }
+            return true;
+        };
+        for (const std::uint32_t idx : projected_pointer_elements) {
+            if (!visit(idx))
+                return false;
+        }
+        if (engine.dom_input) {
+            for (const std::uint32_t idx : engine.dom_input->pointer_elements) {
+                if (!visit(idx))
+                    return false;
+            }
+        }
+        return true;
+    }
+    Rml::PropertyId gradient_property_id = Rml::PropertyId::Invalid;
+    Rml::PropertyId gradient_scale_property_id = Rml::PropertyId::Invalid;
     std::uint64_t projected_focus_revision = ~std::uint64_t{0};
     UiElementHandle projected_focused{};
+    UiElementHandle suppressed_hidden_focus{};
+    std::uint64_t suppressed_hidden_focus_revision = ~std::uint64_t{0};
     std::uint64_t projected_text_selection_revision = 0;
     std::vector<std::pair<DomEventTarget, std::string>> ended_transitions;
     std::unique_ptr<UiTransitionListener> transition_listener;
@@ -1883,6 +2605,15 @@ struct UiRmlRuntime {
     std::unique_ptr<UiScrollListener> scroll_listener;
     /** Elements whose inline animation declarations the last projection changed. */
     std::vector<UiElementHandle> animation_changed_elements;
+    /** Morphed elements whose CSS transitions are suppressed for the current style update. */
+    std::vector<Rml::ObserverPtr<Rml::Element>> transition_suppressed_elements;
+    void clear_morphed_transition_suppressions() {
+        for (const auto& obs : transition_suppressed_elements) {
+            if (Rml::Element* el = obs.get())
+                el->SetSuppressTransitions(false);
+        }
+        transition_suppressed_elements.clear();
+    }
     std::string css_font_family;
     std::unique_ptr<SystemUiFontEngine> system_fonts;
     std::string css_sans_family;
@@ -1893,19 +2624,109 @@ struct UiRmlRuntime {
 #elif defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
     std::unique_ptr<ColorUiFontEngine> platform_fonts;
 #endif
-    std::string projected_style_sheet_source;
+    /**
+     * The parameterized keyframe variants: their raw text and its projection, stale once the
+     * metrics it was computed with changed; RmlUi's parse of the ones a full sheet sync placed,
+     * then the parses of the ones added since, in order.
+     */
+    std::string cached_param_kf_raw;
+    std::string cached_param_kf_css;
+    bool param_kf_stale = false;
+    Rml::SharedPtr<Rml::StyleSheetContainer> cached_param_kf_sheet;
+    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> cached_param_kf_added;
+    /**
+     * No chunk after the place of `cached_param_kf_sheet` declares an animation: variants added
+     * at the tail of the sheets cascade as they would there.
+     */
+    bool param_kf_tail_plain = false;
+    /**
+     * The sheets the document's container combines, in cascade order: the user-agent sheet and
+     * the chunks, `cached_param_kf_sheet` after the last chunk naming a parameterized keyframes,
+     * and each of `cached_param_kf_added` where the tail was when it was added. The document
+     * takes a container of its own of them at each relink, so none of these is ever compiled.
+     */
+    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> cached_document_sheets;
+    struct CachedStyleChunk {
+        std::string projected;
+        /** RmlUi's parse of `projected`. */
+        Rml::SharedPtr<Rml::StyleSheetContainer> sheet;
+        /** The metrics `projected` was computed with changed. */
+        bool stale = false;
+        /** `projected` declares gradient text, and under an interaction selector. */
+        bool text_gradient = false;
+        bool interaction_text_gradient = false;
+        /** The chunk's text names an animation property. */
+        bool declares_animation = false;
+    };
+    std::unordered_map<std::string, CachedStyleChunk> cached_style_chunks;
+    struct CachedStyleRulePrep {
+        std::string origin_selector;
+        std::string full_selector;
+        std::string public_style;
+        std::string private_declarations;
+        std::uint32_t specificity = 0;
+        bool declares_pointer_events = false;
+        bool uses_interaction_state = false;
+        bool generated_abs_inline = false;
+        bool has_absolute_inline = false;
+        bool has_scrollbar_style = false;
+        bool svg_external_inputs = false;
+        bool observes_focus_within = false;
+        bool declares_decoration = false;
+        bool declares_inherited_or_clip = false;
+        SimpleSelectorMatch simple_match{};
+        std::vector<std::string> animation_declarations;
+    };
+    struct CachedStyleElementPrep {
+        std::uint32_t generation = 0;
+        std::uint64_t record_revision = 0;
+        std::size_t rule_count = 0;
+        bool overlay = false;
+        bool has_media_conditions = false;
+        std::vector<CachedStyleRulePrep> rules;
+        std::string static_raw_chunk;
+        std::vector<std::string> selector_attrs;
+    };
+    std::unordered_map<std::uint32_t, CachedStyleElementPrep> cached_style_elements;
+    std::string cached_ua_raw;
+    std::string cached_ua_projected;
+    Rml::SharedPtr<Rml::StyleSheetContainer> cached_ua_sheet;
+    bool sheet_has_absolute_inline = false;
+    bool inline_has_absolute_inline = false;
     std::uint64_t projected_style_revision = 0;
     struct ParameterizedKeyframeSpec {
         std::string name;
+        std::string body;
+        std::string matching_anim;
         std::vector<std::string> vars;
         std::unordered_map<std::string, std::size_t> variants;
     };
 
     void sync_parameterized_keyframe_attrs(Rml::Element& raw, const UiElementRecord& record);
 
-    std::unordered_map<std::string, std::string> projected_style_attributes;
+    std::unordered_map<std::string, ResolvedUiStyle> projected_style_attributes;
+    ResolvedUiStyle uncached_style_attribute;
     std::vector<CachedPrivateStyleRule> cached_private_style_rules;
+    std::vector<std::string> cached_private_rule_selectors;
+    std::vector<StyleRuleBucketIndex::Bucket> cached_private_rule_buckets;
     StyleRuleBucketIndex private_rule_index;
+    /**
+     * The buckets of the private rules a sheet change added, removed or changed, while none
+     * of them is universal: only the elements these buckets collect can resolve another
+     * private style. `private_style_rules_dirty` asks for every element instead.
+     */
+    StyleRuleBucketIndex private_rule_changes;
+    bool private_styles_pending() const {
+        return private_style_rules_dirty || !private_rule_changes.empty();
+    }
+    /** The rules of `index` an element collects, by its record or, for markup, its element. */
+    void collect_rule_candidates(const StyleRuleBucketIndex& index, const UiElementRecord& record,
+                                 const Rml::Element& origin, std::vector<std::size_t>& out) const {
+        if (record.markup_owner.value == invalid_handle && record.markup_node_id == invalid_handle)
+            index.collect(record, out);
+        else
+            index.collect(origin, out);
+    }
     bool any_private_rule_uses_interaction_state = false;
     std::vector<CachedGeneratedRule> cached_generated_rules;
     StyleRuleBucketIndex generated_rule_index;
@@ -1922,8 +2743,9 @@ struct UiRmlRuntime {
                                 bool selected_changed) const;
     static bool gradient_style_property_changed(const ProjectedUiElement& projected,
                                                 const UiElementRecord& record);
-    void replay_style_properties(const ProjectedUiElement& projected, const UiElementRecord& record,
-                                 Rml::Element& raw, bool resolved_style_changed) const;
+    void replay_style_properties(std::uint32_t element_index, const ProjectedUiElement& projected,
+                                 const UiElementRecord& record, Rml::Element& raw,
+                                 bool resolved_style_changed) const;
     void record_animation_property_change(UiElementHandle handle,
                                           const ProjectedUiElement& projected,
                                           const UiElementRecord& record);
@@ -1933,7 +2755,22 @@ struct UiRmlRuntime {
 
     mutable std::vector<std::size_t> rule_candidates_scratch;
     mutable std::vector<std::size_t> element_candidates_scratch;
-    mutable bool has_custom_transform_origin = false;
+    mutable std::vector<std::uint32_t> custom_transform_origin_indices;
+    mutable std::vector<std::uint8_t> in_custom_transform_origin;
+    std::vector<std::uint32_t> intrinsic_min_width_indices;
+    std::vector<std::uint8_t> in_intrinsic_min_width;
+
+    static void track_indexed_flag(std::vector<std::uint32_t>& indices,
+                                   std::vector<std::uint8_t>& present, std::uint32_t index) {
+        if (index == invalid_handle)
+            return;
+        if (index >= present.size())
+            present.resize(index + 1, 0);
+        if (!present[index]) {
+            present[index] = 1;
+            indices.push_back(index);
+        }
+    }
     std::unordered_set<std::string> selector_attribute_names;
     std::vector<ParameterizedKeyframeSpec> parameterized_keyframes;
     bool parameterized_keyframes_dirty = false;
@@ -1952,22 +2789,433 @@ struct UiRmlRuntime {
         }
     }
 
+    struct UiSelectorInvalidationSet {
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> classes;
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> ids;
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> tags;
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> attributes;
+        bool match_all = false;
+        bool match_checked = false;
+        bool match_disabled = false;
+        bool match_lang = false;
+
+        void clear() {
+            classes.clear();
+            ids.clear();
+            tags.clear();
+            attributes.clear();
+            match_all = false;
+            match_checked = false;
+            match_disabled = false;
+            match_lang = false;
+        }
+        bool empty() const {
+            return !match_all && !match_checked && !match_disabled && !match_lang &&
+                   classes.empty() && ids.empty() && tags.empty() && attributes.empty();
+        }
+        bool matches_class(std::string_view name) const {
+            return match_all || (!classes.empty() && classes.contains(name));
+        }
+        bool matches_id(std::string_view name) const {
+            return match_all || (!ids.empty() && ids.contains(name));
+        }
+        bool matches_attribute(std::string_view lower_name) const {
+            if (match_all)
+                return true;
+            if (lower_name == "disabled" && match_disabled)
+                return true;
+            if (lower_name == "lang" && match_lang)
+                return true;
+            return !attributes.empty() && attributes.contains(lower_name);
+        }
+        bool matches_record(const UiElementRecord& record) const {
+            if (match_all)
+                return true;
+            if (!tags.empty() && tags.contains(js::string_lower(record.tag)))
+                return true;
+            if (!ids.empty()) {
+                if (const auto it = record.attributes.find("id");
+                    it != record.attributes.end() && ids.contains(it->second))
+                    return true;
+            }
+            if (!classes.empty()) {
+                if (const auto it = record.attributes.find("class");
+                    it != record.attributes.end()) {
+                    bool matched = false;
+                    for_each_whitespace_token(it->second, [&](std::string_view token) {
+                        if (!matched && classes.contains(token))
+                            matched = true;
+                    });
+                    if (matched)
+                        return true;
+                }
+            }
+            if (!attributes.empty()) {
+                for (const auto& [name, val] : record.attributes) {
+                    static_cast<void>(val);
+                    if (attributes.contains(js::string_lower(name)))
+                        return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    void mark_structural_dirty(UiElementHandle handle) {
+        dirty_selector_handles.push_back(handle);
+        dirty_pass2_sibling_handles.push_back(handle);
+        dirty_has_trigger_handles.push_back(handle);
+        dirty_decoration_subtree_handles.push_back(handle);
+        dirty_decoration_sibling_handles.push_back(handle);
+    }
+
+    void mark_child_order_dirty_from(UiElementHandle parent, std::size_t common_prefix,
+                                     bool old_empty, const std::vector<UiElementHandle>& new_order);
+
+    void mark_child_order_dirty(UiElementHandle parent,
+                                const std::vector<UiElementHandle>& old_order,
+                                const std::vector<UiElementHandle>& new_order);
+
+    void clear_dirty_handles() {
+        dirty_selector_handles.clear();
+        dirty_pass2_sibling_handles.clear();
+        dirty_has_trigger_handles.clear();
+        dirty_has_self_handles.clear();
+        dirty_decoration_subtree_handles.clear();
+        dirty_decoration_sibling_handles.clear();
+        dirty_decoration_self_handles.clear();
+    }
+
+    bool defer_non_target_svg() const noexcept {
+        return metric_target.value != invalid_handle &&
+               (metric_target.value >= engine.ui_elements.size() ||
+                !engine.ui_elements[metric_target.value].svg_namespace);
+    }
+
+    template <typename Fn> bool for_each_pending_dirty_index(Fn&& fn) {
+        grow_geometric(dirty_mark_scratch, engine.ui_elements.size(), std::uint8_t{0});
+        bool ok = true;
+        for (const std::uint32_t index : pending_dirty_indices) {
+            if (index >= dirty_mark_scratch.size() || dirty_mark_scratch[index])
+                continue;
+            dirty_mark_scratch[index] = 1;
+            if (!fn(index)) {
+                ok = false;
+                break;
+            }
+        }
+        for (const std::uint32_t index : pending_dirty_indices) {
+            if (index < dirty_mark_scratch.size())
+                dirty_mark_scratch[index] = 0;
+        }
+        return ok;
+    }
+
+    template <typename Fn> void for_each_following_sibling(UiElementHandle handle, Fn&& fn) const {
+        if (handle.value >= engine.ui_elements.size())
+            return;
+        const UiElementHandle parent = engine.ui_elements[handle.value].parent;
+        if (parent.value == invalid_handle || parent.value >= engine.ui_elements.size())
+            return;
+        const auto& siblings = engine.ui_elements[parent.value].children;
+        bool seen = false;
+        for (const UiElementHandle sib : siblings) {
+            if (seen)
+                fn(sib);
+            else if (sib.value == handle.value)
+                seen = true;
+        }
+    }
+
+    template <typename SubtreeFn, typename SelfFn>
+    void for_each_has_ancestor(UiElementHandle handle, bool include_hover, bool include_focus,
+                               SubtreeFn&& on_subtree, SelfFn&& on_self) const {
+        const bool check_hover =
+            include_hover && (any_hover_has_non_ancestor || !hover_has_ancestor_inv.empty() ||
+                              !hover_has_self_inv.empty());
+        const bool check_focus =
+            include_focus && (any_focus_has_non_ancestor || !focus_has_ancestor_inv.empty() ||
+                              !focus_has_self_inv.empty());
+        if (!check_hover && !check_focus)
+            return;
+        if (handle.value >= engine.ui_elements.size())
+            return;
+        for (UiElementHandle cur = engine.ui_elements[handle.value].parent;
+             cur.value != invalid_handle && cur.value < engine.ui_elements.size();
+             cur = engine.ui_elements[cur.value].parent) {
+            const auto& anc = engine.ui_elements[cur.value];
+            const bool subtree_hit =
+                (check_hover &&
+                 (any_hover_has_non_ancestor || hover_has_ancestor_inv.matches_record(anc))) ||
+                (check_focus &&
+                 (any_focus_has_non_ancestor || focus_has_ancestor_inv.matches_record(anc)));
+            if (subtree_hit) {
+                on_subtree(cur);
+            } else if ((check_hover && hover_has_self_inv.matches_record(anc)) ||
+                       (check_focus && focus_has_self_inv.matches_record(anc))) {
+                on_self(cur);
+            }
+        }
+    }
+
+    UiSelectorInvalidationSet private_descendant_inv;
+    UiSelectorInvalidationSet private_sibling_inv;
+    UiSelectorInvalidationSet private_has_subject_inv;
+    UiSelectorInvalidationSet decoration_descendant_inv;
+    UiSelectorInvalidationSet decoration_sibling_inv;
+    UiSelectorInvalidationSet interaction_descendant_inv;
+    UiSelectorInvalidationSet hover_has_ancestor_inv;
+    UiSelectorInvalidationSet hover_has_self_inv;
+    UiSelectorInvalidationSet focus_has_ancestor_inv;
+    UiSelectorInvalidationSet focus_has_self_inv;
+    UiSelectorInvalidationSet tail_sibling_inv;
+
     bool any_intrinsic_dirty = false;
+    bool has_intrinsic_min_width = false;
     bool tree_structure_or_selector_changed = false;
+    bool svg_structure_changed = false;
+    bool svg_elements_list_dirty = false;
+    bool svg_style_sheet_dirty = false;
+    bool percentage_viewport_svg_dirty = false;
+    bool sheet_has_scrollbar_style = false;
+    bool inline_has_scrollbar_style = false;
+    bool has_styled_scrollbars = false;
+    bool last_sync_had_form_state_dirty = false;
+    bool input_pseudo_states_dirty = false;
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;
+    bool any_hover_has_non_ancestor = false;
+    bool any_focus_has_non_ancestor = false;
     bool any_private_rule_uses_sibling = false;
+    bool any_rule_uses_sibling = false;
+    bool any_tail_sibling_needs_all_preceding = false;
     bool last_sync_was_full = true;
+    bool last_sync_pruned = false;
+    bool last_hover_changed = false;
+    struct DeferredPaintDirtySet {
+        bool active = false;
+        bool full = false;
+        std::vector<UiElementHandle> roots;
+        std::vector<UiElementHandle> self;
+        std::unordered_set<std::uint64_t> seen_roots;
+        std::unordered_set<std::uint64_t> seen_self;
+
+        static std::uint64_t handle_key(UiElementHandle h) noexcept {
+            return (static_cast<std::uint64_t>(h.generation) << 32) | h.value;
+        }
+
+        void promote_full() noexcept {
+            full = true;
+            roots.clear();
+            self.clear();
+            seen_roots.clear();
+            seen_self.clear();
+        }
+
+        static void append_unique(std::vector<UiElementHandle>& dst,
+                                  std::unordered_set<std::uint64_t>& seen,
+                                  const std::vector<UiElementHandle>& src) {
+            for (const UiElementHandle h : src) {
+                if (seen.insert(handle_key(h)).second)
+                    dst.push_back(h);
+            }
+        }
+
+        void mark(const std::vector<UiElementHandle>* dirty_roots,
+                  const std::vector<UiElementHandle>* dirty_self) {
+            active = true;
+            if (full)
+                return;
+            if (!dirty_roots && !dirty_self) {
+                promote_full();
+                return;
+            }
+            if (dirty_roots)
+                append_unique(roots, seen_roots, *dirty_roots);
+            if (dirty_self)
+                append_unique(self, seen_self, *dirty_self);
+            if (roots.size() + self.size() > 2048)
+                promote_full();
+        }
+
+        void replace_handle(UiElementHandle old_h, UiElementHandle new_h) {
+            if (!active || full || old_h == new_h)
+                return;
+            const std::uint64_t old_k = handle_key(old_h);
+            const std::uint64_t new_k = handle_key(new_h);
+            const auto remap = [&](std::vector<UiElementHandle>& list,
+                                   std::unordered_set<std::uint64_t>& seen) {
+                if (seen.erase(old_k) == 0)
+                    return;
+                if (seen.insert(new_k).second) {
+                    for (UiElementHandle& h : list) {
+                        if (h == old_h) {
+                            h = new_h;
+                            break;
+                        }
+                    }
+                } else {
+                    std::erase(list, old_h);
+                }
+            };
+            remap(roots, seen_roots);
+            remap(self, seen_self);
+        }
+
+        void clear() noexcept {
+            active = false;
+            full = false;
+            roots.clear();
+            self.clear();
+            seen_roots.clear();
+            seen_self.clear();
+        }
+    };
+
+    bool is_live(UiElementHandle h) const noexcept {
+        return h.value < engine.ui_elements.size() && !engine.ui_elements[h.value].retired &&
+               engine.ui_elements[h.value].generation == h.generation;
+    }
+
+    void resolve_rml_elements(const std::vector<UiElementHandle>* handles,
+                              std::vector<Rml::Element*>& out) const {
+        out.clear();
+        if (!handles)
+            return;
+        out.reserve(handles->size());
+        for (const UiElementHandle h : *handles) {
+            if (is_live(h) && h.value < projected_elements.size()) {
+                if (Rml::Element* el = projected_elements[h.value].element)
+                    out.push_back(el);
+            }
+        }
+    }
+
+    /** Resolves roots and self handles while dropping roots/self already covered by a marked ancestor. */
+    void resolve_disjoint_rml_targets(const std::vector<UiElementHandle>* root_handles,
+                                      const std::vector<UiElementHandle>* self_handles,
+                                      std::vector<Rml::Element*>& out_roots,
+                                      std::vector<Rml::Element*>& out_self) const {
+        resolve_rml_elements(root_handles, out_roots);
+        resolve_rml_elements(self_handles, out_self);
+        if (out_roots.empty() || (out_roots.size() == 1 && out_self.empty()))
+            return;
+        if (out_roots.size() <= 8) {
+            std::array<Rml::Element*, 8> snapshot{};
+            const std::size_t count = out_roots.size();
+            for (std::size_t i = 0; i < count; ++i)
+                snapshot[i] = out_roots[i];
+            const auto contains_root = [&](Rml::Element* candidate) noexcept {
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (snapshot[i] == candidate)
+                        return true;
+                }
+                return false;
+            };
+            const auto has_marked_ancestor = [&](Rml::Element* el) noexcept {
+                for (Rml::Element* p = el->GetParentNode(); p; p = p->GetParentNode()) {
+                    if (contains_root(p))
+                        return true;
+                }
+                return false;
+            };
+            if (count > 1) {
+                std::size_t write = 0;
+                for (std::size_t i = 0; i < count; ++i) {
+                    Rml::Element* el = snapshot[i];
+                    bool duplicate = false;
+                    for (std::size_t j = 0; j < write; ++j) {
+                        if (out_roots[j] == el) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate && !has_marked_ancestor(el))
+                        out_roots[write++] = el;
+                }
+                out_roots.resize(write);
+            }
+            if (!out_self.empty()) {
+                std::erase_if(out_self, [&](Rml::Element* el) {
+                    return contains_root(el) || has_marked_ancestor(el);
+                });
+            }
+            return;
+        }
+        std::unordered_set<Rml::Element*> root_set(out_roots.begin(), out_roots.end());
+        const auto has_marked_ancestor = [&](Rml::Element* el) noexcept {
+            for (Rml::Element* p = el->GetParentNode(); p; p = p->GetParentNode()) {
+                if (root_set.contains(p))
+                    return true;
+            }
+            return false;
+        };
+        if (out_roots.size() > 1) {
+            std::unordered_set<Rml::Element*> seen_kept;
+            seen_kept.reserve(out_roots.size());
+            std::erase_if(out_roots, [&](Rml::Element* el) {
+                return has_marked_ancestor(el) || !seen_kept.insert(el).second;
+            });
+        }
+        if (!out_self.empty()) {
+            std::erase_if(out_self, [&](Rml::Element* el) {
+                return root_set.contains(el) || has_marked_ancestor(el);
+            });
+        }
+    }
+
+    bool flush_deferred_control_scheme();
+    bool flush_deferred_backgrounds();
+    bool flush_deferred_outlines(bool styles_changed);
+
+    bool deferred_paint_svg = false;
+    bool deferred_paint_gradient_refresh = false;
+    bool deferred_paint_gradient_update = false;
+    DeferredPaintDirtySet deferred_paint_backgrounds;
+    DeferredPaintDirtySet deferred_paint_control_scheme;
+    DeferredPaintDirtySet deferred_paint_outlines;
+    bool deferred_paint_outlines_styles_changed = false;
+    bool deferred_paint_transform_origins = false;
+    bool connected_indices_dirty = false;
+    std::vector<std::uint8_t> newly_added_scratch;
+    void ensure_connected_indices_clean();
+    std::vector<std::uint8_t> in_connected_list;
     std::uint32_t sync_updated_count = 0;
     std::uint32_t sync_resolved_count = 0;
+    std::vector<std::uint8_t> reachable_scratch;
+    /** Every element whose `branch_changed` is raised; lowered before the next projection. */
+    std::vector<std::uint32_t> changed_branches;
+    std::vector<std::uint32_t> pending_dirty_indices;
+    std::uint64_t pending_dirty_revision = ~std::uint64_t{0};
+    bool pending_dirty_indices_valid = false;
+    std::vector<std::uint8_t> dirty_mark_scratch;
+    /** Marks of the elements an inline update collected as dirty; all zero between updates. */
+    std::vector<std::uint8_t> inline_dirty_marks_scratch;
+    std::vector<std::uint8_t> pass2_recheck_marks;
+    std::vector<std::uint8_t> pass2_has_marks;
+    std::vector<UiElementHandle> pass2_roots_scratch;
+    std::vector<UiElementHandle> pass2_has_ancestors_scratch;
+    std::vector<std::uint32_t> connected_canvas_indices;
+    std::vector<std::uint32_t> outline_ring_indices;
+    std::vector<std::uint8_t> outline_visit_scratch;
+    std::vector<std::uint32_t> outline_visited_indices;
     std::vector<UiElementHandle> dirty_selector_handles;
+    std::vector<UiElementHandle> dirty_pass2_sibling_handles;
+    std::vector<UiElementHandle> dirty_has_trigger_handles;
+    std::vector<UiElementHandle> dirty_has_self_handles;
+    std::vector<UiElementHandle> dirty_decoration_subtree_handles;
+    std::vector<UiElementHandle> dirty_decoration_sibling_handles;
+    std::vector<UiElementHandle> dirty_decoration_self_handles;
     std::vector<UiElementHandle> last_sync_dirty_roots;
+    std::vector<UiElementHandle> last_sync_dirty_self;
+    std::vector<UiElementHandle> last_sync_dirty_metric_roots;
     std::size_t projected_container_query_revision = 0;
     float density_ratio = 0.0f;
     /** The safe area env() read, absent until a value of the page uses env(). */
     mutable std::optional<UiSafeAreaInsets> safe_area_insets;
     std::uint32_t viewport_width = 0;
-    double root_font_size = 0;
+    /** rem, in CSS pixels: the root's font size, the CSS initial one until a page sets its own. */
+    double root_font_size = ui_initial_font_size;
     std::uint32_t viewport_height = 0;
     /** The device state a host read for this frame (`supply_ui_rml_media_device`). */
     std::optional<bool> supplied_reduced_motion;
@@ -1977,15 +3225,18 @@ struct UiRmlRuntime {
     bool has_generated_content = false;
     std::uint64_t focus_within_revision = std::numeric_limits<std::uint64_t>::max();
     Rml::Element* focus_within_target = nullptr;
+    std::vector<Rml::ObserverPtr<Rml::Element>> focus_within_chain;
     std::vector<MediaTheme> media_themes;
     bool media_themes_changed = false;
     UiMediaDevice media_device{};
     bool default_prevented = false;
     bool projecting = false;
     bool native_focus_pending = false;
-    // Focus only signals a pending chain change, independent of the target.
+    // Focus only signals a pending chain change; click resolves its target dynamically via event_targets.
     UiEventListener focus_listener{
         engine, {}, "focus", default_prevented, projecting, native_focus_pending, event_targets};
+    UiEventListener click_listener{
+        engine, {}, "click", default_prevented, projecting, native_focus_pending, event_targets};
     /** The Tab direction (1, -1) or press RmlUi handles now, which focuses an SVG root's stop. */
     int tab_direction = 0;
     bool pressing = false;
@@ -1995,13 +3246,28 @@ struct UiRmlRuntime {
     std::map<Rml::TouchId, Rml::Touch> native_touches;
     bool initialized = false;
     UiScrollbarProperties scrollbar_properties{};
-    UiStyleSelectors style_selectors;
+    /**
+     * The parsed selector of each distinct origin selector text an active style rule
+     * names: a stylesheet change parses only the selectors it adds.
+     */
+    std::unordered_map<Rml::String, UiStyleSelectors> style_selector_pool;
+    /** The pooled selector of each active rule, by rule order. */
+    std::vector<const UiStyleSelectors*> style_rule_selectors;
     UiBackgroundStyles background_styles;
     UiSelectTopLayer select_top_layer;
     double canvas_render_ms = 0;
     bool canvas_layout_changed = false;
+    UiElementHandle metric_target{};
+    /** The elements a targeted update measures with its target (`set_ui_rml_metric_target`). */
+    std::vector<UiElementHandle> metric_batch;
+    bool metrics_partial = false;
+    bool lazy_client_rects = false;
+    bool force_all_client_rects = false;
+    bool last_metrics_full = false;
     std::vector<std::uint32_t> tracked_metric_indices;
+    std::vector<std::uint8_t> in_tracked_metric;
     std::vector<std::uint8_t> metric_visit_scratch;
+    Rml::UnorderedSet<Rml::Element*> resolved_transform_scratch;
     bool last_metrics_changed = true;
     bool last_update_mutated = true;
 };

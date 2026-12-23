@@ -198,7 +198,7 @@ test("keeps RmlUi recording backend-neutral and realizes it in scene and sprite 
         assert.match(renderer, /prune_ui_texture_cache\(\s*ui\.textures,/);
         assert.match(
             renderer,
-            /UiCachedTexture<[^>]+>\{texture, source(?:_texture)?\.rgba\}/,
+            /UiCachedTexture<[^>]+>\{(?:texture|entry), source(?:_texture)?\.rgba\}/,
         );
         assert.doesNotMatch(renderer, /ui_frame_uses_texture/);
     }
@@ -362,6 +362,29 @@ test("minimal mode has dedicated MSVC and clang-cl size flags", () => {
     // no unreachable fallthrough for LTCG to report as C4702.
     assert.doesNotMatch(cmake, /\/wd4702/);
     assert.match(block, /INTERFACE -Os -ffunction-sections/);
+});
+
+test("speed builds drop what nothing reaches without folding, and round with SSE4.1 on x64 clang-cl alone", () => {
+    const cmake = readFileSync("native/CMakeLists.txt", "utf8");
+    const start = cmake.indexOf(
+        "\nelseif(MSVC)",
+        cmake.indexOf("if(BBLITE_MINSIZE)"),
+    );
+    assert.ok(start > 0);
+    const block = cmake.slice(start, cmake.indexOf("\nendif()", start));
+    assert.match(block, /bblite_core INTERFACE \/Gy \/Gw\)/);
+    assert.match(
+        block,
+        /\$<\$<CONFIG:Release,RelWithDebInfo>:\/OPT:REF;\/OPT:NOICF;\/INCREMENTAL:NO>/,
+    );
+    // Folding would give identical one-byte type tags one address.
+    assert.doesNotMatch(block, /\/OPT:ICF/);
+    assert.match(
+        block,
+        /CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND\s+CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"\)[\s\S]*\/clang:-msse4\.1>/,
+    );
+    assert.equal(cmake.match(/-msse4\.1/g)?.length, 1);
+    assert.doesNotMatch(cmake, /-mfma|-mavx|-ffast-math|\/fp:fast/);
 });
 
 test("the trimmed SDL build has a separate audio-capable variant", () => {

@@ -70,7 +70,11 @@ template <> struct CloneCodec<ir::Value> {
         }
 #endif
         if (const auto* reference = value.get_if<ir::ObjectRef>()) {
-            writer.retain(*reference);
+            if (auto* node = reference->gc_node()) {
+                writer.retain_pin(node,
+                                  [](void* p) noexcept { static_cast<js::gc::Node*>(p)->unpin(); });
+                node->pin();
+            }
             const ir::Object& object = **reference;
 #if BBLITE_WEB_OBJECTS
             if (const auto* host = std::get_if<ir::HostObject>(&object.internal)) {

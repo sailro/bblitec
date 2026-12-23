@@ -716,6 +716,86 @@ void native_work_never_waits_on_native_work() {
             "Native work failed after idle workers exited");
 }
 
+/** A result that only moves and has no default state. */
+struct MoveOnlyResult {
+    explicit MoveOnlyResult(std::unique_ptr<int> held) : value(std::move(held)) {}
+    std::unique_ptr<int> value;
+};
+
+void native_work_results_and_withdrawal() {
+    using bbl::pal::NativeWork;
+    using bbl::pal::start_native_work;
+    const auto holds_no_work = [](const auto& use) {
+        try {
+            use();
+        } catch (const std::logic_error& error) {
+            return std::string_view(error.what()) == "This owner holds no native work.";
+        }
+        return false;
+    };
+    auto moved = start_native_work([] { return MoveOnlyResult(std::make_unique<int>(7)); });
+    require(*moved.get().value == 7, "Native work lost a move-only result");
+    require(holds_no_work([&] { static_cast<void>(moved.ready()); }) &&
+                holds_no_work([&] { static_cast<void>(moved.get()); }),
+            "Native work kept its result after its owner took it");
+    NativeWork<void> empty;
+    require(holds_no_work([&] { static_cast<void>(empty.ready()); }) &&
+                holds_no_work([&] { empty.get(); }),
+            "An owner without native work reported a result");
+    auto failed = start_native_work([]() -> int { throw std::runtime_error("work failed"); });
+    bool rethrown = false;
+    try {
+        static_cast<void>(failed.get());
+    } catch (const std::runtime_error& error) {
+        rethrown = std::string_view(error.what()) == "work failed";
+    }
+    require(rethrown, "Native work lost its failure");
+    // `finished` runs once the result is ready.
+    std::binary_semaphore finished{0};
+    auto signalled = start_native_work([] {}, [&] { finished.release(); });
+    finished.acquire();
+    require(signalled.ready(), "Native work finished before its result was ready");
+    signalled.get();
+
+    // Occupy every worker, so later work stays queued until its owner withdraws it.
+    auto& workers = bbl::pal::NativeWorkers::instance();
+    const auto capacity = static_cast<std::ptrdiff_t>(workers.capacity());
+    std::counting_semaphore<> started{0}, proceed{0};
+    std::vector<NativeWork<void>> blockers;
+    for (std::ptrdiff_t index = 0; index < capacity; ++index)
+        blockers.push_back(start_native_work([&] {
+            started.release();
+            proceed.acquire();
+        }));
+    for (std::ptrdiff_t index = 0; index < capacity; ++index)
+        started.acquire();
+    require(!blockers.front().ready(), "Running native work reported a result");
+    const auto owner = std::this_thread::get_id();
+    std::atomic<int> ran = 0;
+    std::vector<std::thread::id> released(256);
+    {
+        std::vector<NativeWork<std::string>> withdrawn;
+        for (auto& target : released)
+            withdrawn.push_back(
+                start_native_work([&ran, probe = std::make_shared<ReleaseProbe>(target)] {
+                    static_cast<void>(probe);
+                    ++ran;
+                    return std::string("ran");
+                }));
+        // An owner given other work withdraws its own; the rest go with their owners.
+        withdrawn.front() = std::move(withdrawn.back());
+        require(released.front() == owner, "Replaced native work kept its captures");
+    }
+    for (const auto& thread : released)
+        require(thread == owner, "Withdrawn native work's captures were released off its owner");
+    proceed.release(capacity);
+    for (auto& blocker : blockers)
+        blocker.get();
+    // The workers pass over the withdrawn work before they reach this one.
+    start_native_work([] {}).get();
+    require(ran == 0, "Withdrawn native work ran");
+}
+
 /** A worker destroying native work it would wait for ends the process. */
 int owner_on_worker() {
     std::binary_semaphore started{0}, proceed{0};
@@ -759,6 +839,7 @@ int main(int argc, char** argv) {
         native_jobs_settle_in_start_order();
         native_jobs_at_realm_close();
         native_work_never_waits_on_native_work();
+        native_work_results_and_withdrawal();
         std::cout << "Worker event loop: ordering, computation, timers, errors, termination and "
                      "native jobs passed.\n";
     } catch (const std::exception& error) {

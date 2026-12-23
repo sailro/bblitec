@@ -539,12 +539,13 @@ test(
             "const ts::JsonValue& required(",
             "const ts::JsonValue* optional(",
             "std::size_t unsigned_value(",
-            "std::size_t unsigned_or(",
             "std::string string_or(",
             "std::vector<double> double_array(",
             "const ts::JsonValue* texture_transform_value(",
             "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
             "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
+            "template <typename Prepared, typename Compute> auto read_prepared(const Prepared* prepared,",
+            "template <typename Prepared, typename Compute> auto read_prepared(const std::vector<Prepared>* prepared,",
         ]
             .map((signature) => cppFunction(loader, signature))
             .join("\n");
@@ -589,7 +590,9 @@ test(
                 ]
                     .map((signature) => cppFunction(loader, signature))
                     .join("\n")}
+                ${cppRecord(loader, "struct GltfPreparedMaterial {")}
                 ${cppRecord(loader, "struct GltfPreparedMaterials {")}
+                ${cppFunction(loader, "MaterialRecord build_gltf_material(")}
                 ${cppFunction(loader, "MaterialHandle load_material(")}
             }`,
                 )

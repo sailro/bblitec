@@ -368,22 +368,12 @@ const CLUSTERED_LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
         keys: ["position", "diffuse", "direction"],
         getBody: [
-            'const int field = key == "position" ? 0 : (key == "diffuse" ? 1 : 2);',
-            "return live_vec3_value(",
-            "    std::tuple<WeakEngine, ClusteredLightHandle, int>{WeakEngine{engine}, handle, field},",
-            "    [](const auto& env, std::size_t ax) -> double {",
-            "        const auto& [w, h, fld] = env;",
-            "        const auto& cl = clustered_light_at(*w, h);",
-            "        const auto& v =",
-            "            fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);",
-            "        return v[ax];",
-            "    },",
-            "    [](const auto& env, std::size_t ax, double value) {",
-            "        const auto& [w, h, fld] = env;",
-            "        auto& cl = clustered_light_at(*w, h);",
-            "        auto& v = fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);",
-            "        v[ax] = value;",
-            "    });",
+            "const LiveVec3::Kind kind =",
+            '    key == "position"',
+            "        ? LiveVec3::Kind::clustered_position",
+            '        : (key == "diffuse" ? LiveVec3::Kind::clustered_diffuse',
+            "                            : LiveVec3::Kind::clustered_direction);",
+            "return box_engine(LiveVec3{WeakEngine{engine}, LightHandle{}, handle, kind});",
         ],
         set: [
             "const auto lanes = tuple_numbers(value, 3);",
@@ -452,12 +442,12 @@ const RENDER_TARGET_PROPERTIES: readonly DynamicPropertyEntry[] = [
     },
     {
         keys: ["_width"],
-        get: "Value(static_cast<double>(rec.swapchain || !rec.width ? engine.options.width : rec.width))",
+        get: "Value(rec.swapchain || !rec.width ? canvas_backing_width(engine) : static_cast<double>(rec.width))",
         has: "always",
     },
     {
         keys: ["_height"],
-        get: "Value(static_cast<double>(rec.swapchain || !rec.height ? engine.options.height : rec.height))",
+        get: "Value(rec.swapchain || !rec.height ? canvas_backing_height(engine) : static_cast<double>(rec.height))",
         has: "always",
     },
 ];
@@ -479,12 +469,12 @@ const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
     { keys: ["canvas"], get: "box_engine(engine_canvas(e))", has: "always" },
     {
         keys: ["width"],
-        get: "Value(static_cast<double>(e.options.width))",
+        get: "Value(canvas_backing_width(e))",
         has: "always",
     },
     {
         keys: ["height"],
-        get: "Value(static_cast<double>(e.options.height))",
+        get: "Value(canvas_backing_height(e))",
         has: "always",
     },
     {
@@ -500,7 +490,7 @@ const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
             "    return Value(Null{});",
             "return Value(Function(js::make_closure(",
             "    std::tuple<js::Callback<void(double)>>{std::move(fn)},",
-            "    [](auto& env, Value, js::Array<Value> args) -> Value {",
+            "    [](auto& env, Value, Args args) -> Value {",
             "        std::get<0>(env)(to_number(argument(args, 0)));",
             "        return Value();",
             "    })));",
@@ -540,23 +530,8 @@ const LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
         keys: ["position"],
         getBody: [
-            "return live_vec3_value(",
-            "    std::pair<WeakEngine, LightHandle>{WeakEngine{engine}, handle},",
-            "    [](const auto& env, std::size_t ax) -> double {",
-            "        const auto& p = handle_at(env.first->lights, env.second).position;",
-            "        return static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z);",
-            "    },",
-            "    [](const auto& env, std::size_t ax, double value) {",
-            "        auto& lr = handle_at(env.first->lights, env.second);",
-            "        const float v = static_cast<float>(value);",
-            "        if (ax == 0)",
-            "            lr.position.x = v;",
-            "        else if (ax == 1)",
-            "            lr.position.y = v;",
-            "        else",
-            "            lr.position.z = v;",
-            "        lr.parameter_version += 1.0;",
-            "    });",
+            "return box_engine(LiveVec3{WeakEngine{engine}, handle, ClusteredLightHandle{},",
+            "                           LiveVec3::Kind::light_position});",
         ],
         set: [
             "const auto lanes = tuple_numbers(value, 3);",
@@ -816,7 +791,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         guard: "BBLITE_HAS_DOM_INPUT",
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    dom_set_pointer_capture(dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
             "                            to_number(argument(args, 0)));",
             "    return Value();",
@@ -829,7 +804,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         guard: "BBLITE_HAS_DOM_INPUT",
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    dom_release_pointer_capture(",
             "        dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
             "        to_number(argument(args, 0)));",
@@ -843,7 +818,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         guard: "BBLITE_HAS_DOM_INPUT",
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    return Value(dom_has_pointer_capture(",
             "        dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
             "        to_number(argument(args, 0))));",
@@ -855,7 +830,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["focus"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value>) -> Value {",
+            "return ir::native_function([target_engine, ui](Args) -> Value {",
             "    ui_focus(*target_engine, ui);",
             "    return Value();",
             "});",
@@ -866,7 +841,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["blur"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value>) -> Value {",
+            "return ir::native_function([target_engine, ui](Args) -> Value {",
             "    ui_blur(*target_engine, ui);",
             "    return Value();",
             "});",
@@ -877,7 +852,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["getAttribute"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    const std::string name = to_string(argument(args, 0));",
             "    return ui_has_attribute(*target_engine, ui, name)",
             "               ? Value(ui_get_attribute(*target_engine, ui, name))",
@@ -890,7 +865,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["setAttribute"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    ui_set_attribute(*target_engine, ui, to_string(argument(args, 0)),",
             "                     to_string(argument(args, 1)));",
             "    return Value();",
@@ -902,7 +877,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["removeAttribute"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    ui_remove_attribute(*target_engine, ui, to_string(argument(args, 0)));",
             "    return Value();",
             "});",
@@ -913,7 +888,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["hasAttribute"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    return Value(ui_has_attribute(*target_engine, ui, to_string(argument(args, 0))));",
             "});",
         ],
@@ -923,7 +898,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["contains"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value> args) -> Value {",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
             "    const Value other = argument(args, 0);",
             "    const auto* obj = other.get_if<EngineObject>();",
             "    const auto child = obj ? ui_handle_of(*obj) : std::nullopt;",
@@ -936,8 +911,8 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["width", "height"],
         getBody: [
             "if (engine.ir_realm_canvas && engine.ir_realm_canvas->value == ui.value)",
-            '    return Value(static_cast<double>(key == "width" ? engine.options.width',
-            "                                                    : engine.options.height));",
+            '    return Value(key == "width" ? canvas_backing_width(engine)',
+            "                                : canvas_backing_height(engine));",
             "const auto* rec = handle_find(ui_engine.ui_elements, ui);",
             "if (!rec)",
             "    return std::nullopt;",
@@ -967,7 +942,7 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["getBoundingClientRect"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Array<Value>) -> Value {",
+            "return ir::native_function([target_engine, ui](Args) -> Value {",
             "    const auto r = ui_get_client_rect(*target_engine, ui);",
             "    static const Shape& rect_shape =",
             '        Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});',

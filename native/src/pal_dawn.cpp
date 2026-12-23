@@ -999,7 +999,7 @@ class DawnSceneRun {
             samples = target_sample_count(state, record);
             has_depth = borrowed || depth.depth;
             target = DawnTaskTarget{
-                gpu.color_format,
+                record.has_color ? gpu.color_format : WGPUTextureFormat_Undefined,
                 borrowed ? handle_at(state.geometry_tasks, task->render.depth.task).depth_format
                          : depth.depth_format,
                 record.depth_compare};
@@ -1370,11 +1370,18 @@ public:
             rebuild_task_draw_lists();
         };
         {
-            const auto prepare_image = [&state](const TextureData& data, bool srgb,
-                                                std::array<std::uint8_t, 4> fallback) {
-                std::uint32_t mips = 1;
-                return DawnTexture{upload_material_texture(state, data, srgb, fallback, mips)};
-            };
+            const auto prepare_images =
+                [&state](std::span<const PreparedSceneTextureSource> batch) {
+                    std::vector<DawnTexture> results;
+                    results.reserve(batch.size());
+                    for (const PreparedSceneTextureSource& source : batch) {
+                        std::uint32_t mips = 1;
+                        results.emplace_back(upload_material_texture(state, source.data,
+                                                                     source.srgb, source.fallback,
+                                                                     mips, source.decoded.get()));
+                    }
+                    return results;
+                };
             render_plan = upstream::build_render_plan(scene, engine);
             // Validate every item's kind and variant before uploading anything.
             validate_render_plan_items(render_plan);
@@ -1382,7 +1389,7 @@ public:
             auto uploads = upload_scene_meshes(
                 engine, active_registered_scenes, render_plan, state.meshes, overlay_plans,
                 state.overlay_meshes, overlay_topology_versions, state.shared_material_images,
-                prepare_image,
+                prepare_images,
                 [&](const upstream::RenderItem& item) {
                     return upload_dawn_scene_mesh(state, engine, item);
                 },
@@ -1681,7 +1688,8 @@ public:
         }
 
 #if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
-        void upload_vertices(DawnMesh& gpu, const std::vector<GpuVertex>& vertices) {
+        void upload_vertices(DawnMesh& gpu, const ModelGeometry& geometry, const MeshRecord& mesh) {
+            const std::vector<GpuVertex> vertices = mesh_gpu_vertices(geometry, mesh);
             DawnGpuDevice{state.queue}.write_buffer(gpu.vertices, 0, vertices.data(),
                                                     vertices.size() * sizeof(GpuVertex));
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
@@ -1692,7 +1700,8 @@ public:
 #endif
 
 #if BBLITE_MESH_GEOMETRY_UPDATE
-        void upload_indices(DawnMesh& gpu, const std::vector<std::uint32_t>& indices) {
+        void upload_indices(DawnMesh& gpu, const ModelGeometry&,
+                            const std::vector<std::uint32_t>& indices) {
             DawnGpuDevice{state.queue}.write_buffer(gpu.indices, 0, indices.data(),
                                                     indices.size() * sizeof(std::uint32_t));
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
@@ -1806,9 +1815,6 @@ public:
                 });
         }
 #endif
-
-        // Queue writes land with the next submit; there is no batch to close.
-        void submit_uploads() {}
 
         void mark_uploaded() {
             run.current_frame().uploaded = run.data_.cpu_profile ? monotonic_milliseconds() : 0.0;
@@ -4119,6 +4125,22 @@ public:
                             continue;
                         }
 #endif
+                        const auto encode_timed_texture_copy =
+                            [&](const std::optional<GpuTaskPassTimestamps>& copy_timing,
+                                WGPUTexture src, WGPUTexture dst, std::uint32_t copy_width,
+                                std::uint32_t copy_height) {
+                                if (copy_timing && copy_timing->begin)
+                                    encode_dawn_gpu_timestamp(encoder, *copy_timing->begin);
+                                WGPUTexelCopyTextureInfo copy_source{};
+                                copy_source.texture = src;
+                                WGPUTexelCopyTextureInfo copy_destination{};
+                                copy_destination.texture = dst;
+                                const WGPUExtent3D extent{copy_width, copy_height, 1};
+                                wgpuCommandEncoderCopyTextureToTexture(encoder, &copy_source,
+                                                                       &copy_destination, &extent);
+                                if (copy_timing)
+                                    encode_dawn_gpu_timestamp(encoder, copy_timing->end);
+                            };
                         if (task.kind == FrameTaskKind::msaa_resolve) {
                             const MsaaResolveTaskOptions& resolve = task.msaa_resolve;
                             const RenderTargetRecord& src_rec = pal::resolve_render_target(
@@ -4129,17 +4151,9 @@ public:
                                 engine, state.render_targets, resolve.output_target, target_user);
                             const auto resolve_timing = timing_sequence.pass();
                             if (target_sample_count(state, src_rec) <= 1) {
-                                if (resolve_timing && resolve_timing->begin)
-                                    encode_dawn_gpu_timestamp(encoder, *resolve_timing->begin);
-                                WGPUTexelCopyTextureInfo copy_src{};
-                                copy_src.texture = src_gpu.color;
-                                WGPUTexelCopyTextureInfo copy_dst{};
-                                copy_dst.texture = dst_gpu.color;
-                                const WGPUExtent3D extent{src_gpu.width, src_gpu.height, 1};
-                                wgpuCommandEncoderCopyTextureToTexture(encoder, &copy_src,
-                                                                       &copy_dst, &extent);
-                                if (resolve_timing)
-                                    encode_dawn_gpu_timestamp(encoder, resolve_timing->end);
+                                encode_timed_texture_copy(resolve_timing, src_gpu.color,
+                                                          dst_gpu.color, src_gpu.width,
+                                                          src_gpu.height);
                             } else {
                                 WGPURenderPassColorAttachment attach =
                                     WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -4163,13 +4177,9 @@ public:
                                     DawnRenderTarget& depth_dst =
                                         pal::resolve_gpu_target(engine, state.render_targets,
                                                                 resolve.depth_target, target_user);
-                                    WGPUTexelCopyTextureInfo copy_src{};
-                                    copy_src.texture = src_gpu.depth;
-                                    WGPUTexelCopyTextureInfo copy_dst{};
-                                    copy_dst.texture = depth_dst.depth;
-                                    const WGPUExtent3D extent{src_gpu.width, src_gpu.height, 1};
-                                    wgpuCommandEncoderCopyTextureToTexture(encoder, &copy_src,
-                                                                           &copy_dst, &extent);
+                                    encode_timed_texture_copy(std::nullopt, src_gpu.depth,
+                                                              depth_dst.depth, src_gpu.width,
+                                                              src_gpu.height);
                                 }
 #if BBLITE_DEPTH_RESOLVE_TASK
                                 else {
@@ -4384,18 +4394,9 @@ public:
                                 // single-sample source is the source, so the frame
                                 // graph's resolve step is a texture copy, whose
                                 // timestamps have marker passes of their own.
-                                if (resolve_timing && resolve_timing->begin)
-                                    encode_dawn_gpu_timestamp(encoder, *resolve_timing->begin);
-                                WGPUTexelCopyTextureInfo copy_source{};
-                                copy_source.texture = resolve_source.color;
-                                WGPUTexelCopyTextureInfo copy_destination{};
-                                copy_destination.texture = resolve_target.color;
-                                const WGPUExtent3D extent{resolve_source.width,
-                                                          resolve_source.height, 1};
-                                wgpuCommandEncoderCopyTextureToTexture(encoder, &copy_source,
-                                                                       &copy_destination, &extent);
-                                if (resolve_timing)
-                                    encode_dawn_gpu_timestamp(encoder, resolve_timing->end);
+                                encode_timed_texture_copy(
+                                    resolve_timing, resolve_source.color, resolve_target.color,
+                                    resolve_source.width, resolve_source.height);
                                 continue;
                             }
                             WGPURenderPassColorAttachment resolve_attachment =
@@ -4417,6 +4418,19 @@ public:
                                 wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
                             wgpuRenderPassEncoderEnd(resolve_pass);
                             resolve_pass.reset();
+                            continue;
+                        }
+                        if (const auto direct_copy = pal::direct_copy_render_target_textures(
+                                engine, state.render_targets, copy, force_full_viewport,
+                                target_user,
+                                [&](const RenderTargetRecord& record) {
+                                    return target_sample_count(state, record) == 1;
+                                },
+                                [](const DawnRenderTarget& rt) -> WGPUTexture { return rt.color; },
+                                WGPUTextureFormat_Undefined)) {
+                            encode_timed_texture_copy(timing_sequence.pass(), direct_copy->source,
+                                                      direct_copy->destination, direct_copy->width,
+                                                      direct_copy->height);
                             continue;
                         }
                         const RenderTargetRecord& target_record =

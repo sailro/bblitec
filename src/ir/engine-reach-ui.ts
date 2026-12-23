@@ -1116,11 +1116,11 @@ export function objectUrlHandleCpp(
 }
 
 /**
- * A texture load in the window application (`bbl::pal::load_realm_*`) as a
- * promise of the texture, rejected as the load is, its throw at the call
+ * An asset load in the window application (`bbl::pal::load_realm_*`) as a
+ * promise of the loaded handle, rejected as the load is, its throw at the call
  * included (`rejecting_load`), boxed.
  */
-export function realmTextureLoadCpp(load: string): string {
+export function realmLoadCpp(load: string): string {
     return `bbl::ir::promise_boxed(bbl::pal::rejecting_load([&] { return ${load}; }))`;
 }
 
@@ -1394,6 +1394,40 @@ export function awaitedCalls(state: ReachState): Set<IrExpression> {
                 found.add(unview(expression.value));
         });
     return (state.awaited = found);
+}
+
+const PROMISE_CONTINUATION_METHODS = new Set(["then", "catch", "finally"]);
+const PROMISE_CONTINUATION_INTRINSICS = new Set([
+    "Promise.prototype.then",
+    "Promise.prototype.catch",
+    "Promise.prototype.finally",
+]);
+
+/**
+ * Calls whose returned promise is consumed via `await` or `.then`/`.catch`/`.finally`,
+ * so an application realm can run the load off the realm thread on `NativeWorkers`.
+ */
+export function promisedCalls(state: ReachState): Set<IrExpression> {
+    if (state.promised) return state.promised;
+    const found = new Set<IrExpression>(awaitedCalls(state));
+    for (const fn of state.program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind !== "call") return;
+            const { callee } = expression;
+            if (
+                callee.kind === "method" &&
+                PROMISE_CONTINUATION_METHODS.has(callee.name)
+            ) {
+                found.add(unview(callee.receiver));
+            } else if (
+                callee.kind === "intrinsic" &&
+                callee.receiver !== undefined &&
+                PROMISE_CONTINUATION_INTRINSICS.has(callee.name)
+            ) {
+                found.add(unview(callee.receiver));
+            }
+        });
+    return (state.promised = found);
 }
 
 /**

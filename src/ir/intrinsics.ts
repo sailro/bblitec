@@ -239,7 +239,12 @@ export interface NativeCallbackSpec {
         readonly type: string;
         readonly name: string;
     }[];
-    readonly args: readonly { readonly cpp: string; readonly held: Held }[];
+    readonly args: readonly {
+        readonly cpp: string;
+        readonly held: Held;
+        /** Explicit `Value` conversion when a natively-typed C++ callback parameter flows to a boxed JS parameter. */
+        readonly boxed?: string;
+    }[];
     readonly result?: "void" | "boolean" | "value";
 }
 
@@ -674,6 +679,8 @@ export interface IntrinsicSpelling {
      */
     runtimeLocation():
         { readonly search: string; readonly href: string } | undefined;
+    /** Whether `held` is a native struct whose group never holds null/undefined (`absent === "none"`). */
+    nonNullStruct?(held: Held): boolean;
 }
 
 /** An intrinsic's C++ and how its result is held. */
@@ -912,11 +919,15 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             // Held as a primitive that may be absent: none when empty.
             const result = call.result;
             const optional = result ? optionalOf(result) : undefined;
-            if (optional && heldEquals(optional.value, element))
+            if (optional && heldEquals(optional.value, element)) {
+                const nullHole = spelling.nonNullStruct?.(element)
+                    ? "<true>"
+                    : "";
                 return {
-                    cpp: `bbl::ir::native_pop_optional(${call.receiver!.cpp})`,
+                    cpp: `bbl::ir::native_pop_optional${nullHole}(${call.receiver!.cpp})`,
                     held: result!,
                 };
+            }
             return {
                 cpp: `bbl::ir::native_pop(${call.receiver!.cpp})`,
                 held: element,
@@ -930,11 +941,15 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const element = nativeElements(call, spelling);
             const result = call.result;
             const optional = result ? optionalOf(result) : undefined;
-            if (optional && heldEquals(optional.value, element))
+            if (optional && heldEquals(optional.value, element)) {
+                const nullHole = spelling.nonNullStruct?.(element)
+                    ? "<true>"
+                    : "";
                 return {
-                    cpp: `bbl::ir::native_shift_optional(${call.receiver!.cpp})`,
+                    cpp: `bbl::ir::native_shift_optional${nullHole}(${call.receiver!.cpp})`,
                     held: result!,
                 };
+            }
             return {
                 cpp: `bbl::ir::native_shift(${call.receiver!.cpp})`,
                 held: element,
@@ -1096,12 +1111,19 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 method === "find" &&
                 call.result &&
                 typeof call.result === "object" &&
-                call.result.kind === "optional"
-            )
+                call.result.kind === "optional" &&
+                heldEquals(call.result.value, nativeElements(call, spelling))
+            ) {
+                const nullHole = spelling.nonNullStruct?.(
+                    nativeElements(call, spelling),
+                )
+                    ? "<true>"
+                    : "";
                 return {
-                    cpp: `bbl::ir::native_find_optional(${call.receiver!.cpp}, ${callback!.cpp})`,
+                    cpp: `bbl::ir::native_find_optional${nullHole}(${call.receiver!.cpp}, ${callback!.cpp})`,
                     held: call.result,
                 };
+            }
             if (
                 method === "find" &&
                 structOf(nativeElements(call, spelling)) === undefined
@@ -1142,15 +1164,22 @@ function nativeEntries(
     );
 }
 
-/** A WeakMap key spelled as a `js::WeakKey`: native refs/arrays skip Value boxing. */
+/** Whether a held value maps directly to `bbl::ir::weak_key_identity` without boxing to `Value`. */
+function isWeakNativeKey(held: Held): boolean {
+    const inner = optionalOf(held)?.value ?? held;
+    return (
+        structOf(inner) !== undefined ||
+        elementsOf(inner) !== undefined ||
+        typedOf(inner) !== undefined
+    );
+}
+
+/** A WeakMap key spelled as a `js::WeakKey`: native refs/arrays/typed arrays skip Value boxing. */
 function nativeWeakKeyCpp(
     given: IntrinsicOperand,
     spelling: IntrinsicSpelling,
 ): string {
-    const inner = optionalOf(given.held)?.value ?? given.held;
-    const direct =
-        structOf(inner) !== undefined || elementsOf(inner) !== undefined;
-    return `bbl::ir::weak_key_identity(${direct ? given.cpp : spelling.convert(given, "value")})`;
+    return `bbl::ir::weak_key_identity(${isWeakNativeKey(given.held) ? given.cpp : spelling.convert(given, "value")})`;
 }
 
 /**
@@ -1325,6 +1354,39 @@ export function typedArrayMethod(
         : undefined;
 }
 
+/** TypedArray.set can read a native source independently of the destination's storage. */
+const typedSet: Speller = (call, spelling) => {
+    const args = plainArguments(call, spelling, 1, 2);
+    const source = args[0]!;
+    const offset = args[1] ? spelling.number(args[1]) : "0.0";
+    const lane = typedOf(call.receiver?.held ?? "value");
+    const target =
+        lane === undefined
+            ? receiver(call, spelling, "value")
+            : call.receiver!.cpp;
+    const sourceLane = typedOf(source.held);
+    if (lane !== undefined && lane === sourceLane)
+        return {
+            cpp: jsTypedArraySet(target, source.cpp, offset),
+            held: "void",
+        };
+    const elements = elementsOf(source.held);
+    const variant = variantOf(source.held);
+    const input =
+        sourceLane !== undefined ||
+        (variant?.absent === "none" &&
+            variant.members.every((member) => typedOf(member) !== undefined)) ||
+        elements === "number" ||
+        elements === "value"
+            ? source.cpp
+            : spelling.convert(source, "value");
+    const helper = lane === undefined ? "typed_set" : "native_typed_set";
+    return {
+        cpp: `bbl::ir::${helper}(${target}, ${input}, ${offset})`,
+        held: "void",
+    };
+};
+
 /**
  * The methods of a native typed array (storage's typed array), by method
  * (`typedArrayMethod`): its fill (each element stored), a range of it (a
@@ -1367,34 +1429,14 @@ export const NATIVE_TYPED_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             held: call.receiver!.held,
         }),
     ]),
+    ["set", typedSet],
     [
-        "set",
+        "reverse",
         (call, spelling) => {
-            const source = call.arguments[0]!;
-            const offset = call.arguments[1]
-                ? spelling.convert(call.arguments[1], "number")
-                : "0.0";
-            if (
-                typedOf(source.held) !== undefined &&
-                typedOf(source.held) === typedOf(call.receiver!.held)
-            )
-                return {
-                    cpp: jsTypedArraySet(
-                        call.receiver!.cpp,
-                        source.cpp,
-                        offset,
-                    ),
-                    held: "void",
-                };
-            const sourceCpp =
-                typedOf(source.held) !== undefined ||
-                elementsOf(source.held) === "number" ||
-                elementsOf(source.held) === "value"
-                    ? source.cpp
-                    : spelling.convert(source, "value");
+            plainArguments(call, spelling, 0, 0);
             return {
-                cpp: `bbl::ir::native_typed_set(${call.receiver!.cpp}, ${sourceCpp}, ${offset})`,
-                held: "void",
+                cpp: `bbl::js::typed_array_reverse(${call.receiver!.cpp})`,
+                held: call.receiver!.held,
             };
         },
     ],
@@ -1498,13 +1540,14 @@ export function nativeArrayConstruction(
     name: string,
     result: Held,
     type: string,
+    sourceIsNumber = false,
 ): Speller | undefined {
     if (name === "Array.from")
         // `Array.from({ length }, f)`: f's results (`directCallback`).
         return (call, spelling) => {
             const [length, callback] = plainArguments(call, spelling, 2, 2);
             return {
-                cpp: `bbl::ir::native_from_length(${length!.cpp}, ${callback!.cpp})`,
+                cpp: `bbl::ir::native_from_length(${spelling.number(length!)}, ${callback!.cpp})`,
                 held: result,
             };
         };
@@ -1519,15 +1562,26 @@ export function nativeArrayConstruction(
                 0,
                 3,
             );
+            const optSource = source ? optionalOf(source.held) : undefined;
+            const numericLength =
+                source !== undefined &&
+                !offset &&
+                !length &&
+                (sourceIsNumber ||
+                    source.held === "number" ||
+                    (optSource?.absent === "undefined" &&
+                        optSource.value === "number"));
             return {
                 cpp: !source
                     ? `${type}()`
                     : elementsOf(source.held) === "number" ||
                         typedOf(source.held) !== undefined
                       ? `bbl::ir::native_typed_from<${typed}>(${source.cpp})`
-                      : source.held === "value"
-                        ? `bbl::ir::native_typed_view<${typed}>(${source.cpp}, ${offset ? spelling.convert(offset, "number") : "0.0"}${length ? `, ${spelling.convert(length, "number")}` : ""})`
-                        : `bbl::ir::native_typed_of_length<${typed}>(${spelling.convert(source, "number")})`,
+                      : numericLength
+                        ? `bbl::ir::native_typed_of_length<${typed}>(${spelling.number(source)})`
+                        : source.held === "value"
+                          ? `bbl::ir::native_typed_view<${typed}>(${source.cpp}, ${offset ? spelling.convert(offset, "number") : "0.0"}${length ? `, ${spelling.convert(length, "number")}` : ""})`
+                          : `bbl::ir::native_typed_of_length<${typed}>(${spelling.number(source)})`,
                 held: result,
             };
         };
@@ -1754,9 +1808,12 @@ function element(
     what: string,
     refusal = `${what} is not a DOM element the IR holds.`,
 ): string {
-    return (operand && handleOf(operand.held) === "ui-element") ||
+    const inner = operand
+        ? (optionalOf(operand.held)?.value ?? operand.held)
+        : undefined;
+    return (inner && handleOf(inner) === "ui-element") ||
         operand?.held === "value"
-        ? spelling.convert(operand, heldHandle("ui-element"))
+        ? spelling.convert(operand!, heldHandle("ui-element"))
         : spelling.refuse(refusal);
 }
 
@@ -1988,11 +2045,11 @@ function uiRows(): [string, Speller][] {
                       held: "boolean",
                   };
         };
-    // The element of an id, or null: held as a value, boxed.
+    // The element of an id, or null: held as an optional UI element handle.
     const getElementById: Speller = (call, spelling) => {
         const [id] = plainArguments(call, spelling, 1, 1);
         return {
-            cpp: `bbl::ir::nullable_engine(${uiFindElementByIdCpp(
+            cpp: `bbl::ir::optional_engine(${uiFindElementByIdCpp(
                 domEngine(spelling),
                 id?.held === "string"
                     ? id.cpp
@@ -2000,7 +2057,7 @@ function uiRows(): [string, Speller][] {
                           "An element id not held as a string is not spelled yet.",
                       ),
             )})`,
-            held: "value",
+            held: heldOptional("null", heldHandle("ui-element")),
         };
     };
     // A query's literal selector list, as retained queries parse it.
@@ -2067,15 +2124,15 @@ function uiRows(): [string, Speller][] {
             all,
             cppStringLiteral,
         );
-    /** The first element a query matches under `root` (the document's `{}`), or null, held boxed; in the receiver's known markup, its element. */
+    /** The first element a query matches under `root` (the document's `{}`), or null; in the receiver's known markup, its element. */
     const query =
         (root: "document" | "receiver", closest = false): Speller =>
         (call, spelling) => {
             const markup = spelling.markupQuery();
             if (markup?.query)
                 return {
-                    cpp: `bbl::ir::nullable_engine(${markupAmong(call, spelling, markup.nodes, markup.query, false)})`,
-                    held: "value",
+                    cpp: `bbl::ir::optional_engine(${markupAmong(call, spelling, markup.nodes, markup.query, false)})`,
+                    held: heldOptional("null", heldHandle("ui-element")),
                 };
             const [found] = markup?.nodes ?? [];
             return found
@@ -2088,7 +2145,7 @@ function uiRows(): [string, Speller][] {
     const unmarkedQuery =
         (root: "document" | "receiver", closest: boolean): Speller =>
         (call, spelling) => ({
-            cpp: `bbl::ir::nullable_engine(${uiQueryElementCpp(
+            cpp: `bbl::ir::optional_engine(${uiQueryElementCpp(
                 domEngine(spelling),
                 root === "document"
                     ? "{}"
@@ -2096,7 +2153,7 @@ function uiRows(): [string, Speller][] {
                 selectors(call, spelling),
                 closest,
             )})`,
-            held: "value",
+            held: heldOptional("null", heldHandle("ui-element")),
         });
     /** Every element a query matches under `root`, as an array of them boxed; in the receiver's known markup, its elements. */
     const queryAll =
@@ -2174,8 +2231,8 @@ function uiRows(): [string, Speller][] {
             (call, spelling) => {
                 const [name] = plainArguments(call, spelling, 1, 1);
                 return {
-                    cpp: `bbl::ir::nullable_engine(bbl::ui_form_named_item(${domEngine(spelling)}, ${element(call.receiver, spelling, "A form")}, ${spelling.string(name!)}))`,
-                    held: "value",
+                    cpp: `bbl::ir::optional_engine(bbl::ui_form_named_item(${domEngine(spelling)}, ${element(call.receiver, spelling, "A form")}, ${spelling.string(name!)}))`,
+                    held: heldOptional("null", heldHandle("ui-element")),
                 };
             },
         ],
@@ -2231,6 +2288,14 @@ function uiRows(): [string, Speller][] {
                         cpp: `bbl::ui_contains(${eng}, ${parent}, ${other!.cpp})`,
                         held: "boolean",
                     };
+                if (
+                    optionalOf(other!.held) &&
+                    handleOf(optionalOf(other!.held)!.value) === "ui-element"
+                )
+                    return {
+                        cpp: `[&](const bbl::UiElementHandle anc, const std::optional<bbl::UiElementHandle>& node) -> bool { return node.has_value() && bbl::ui_contains(${eng}, anc, *node); }(${parent}, ${other!.cpp})`,
+                        held: "boolean",
+                    };
                 return {
                     cpp: `[&](const bbl::UiElementHandle anc, const bbl::ir::Value& node) -> bool { if (bbl::ir::is_nullish(node)) return false; if (const auto handle = bbl::ir::engine_handle_if<bbl::UiElementHandle>(node)) return bbl::ui_contains(${eng}, anc, *handle); if (bbl::ir::is_engine<bbl::DomEventTargetValue>(node)) return false; return bbl::ui_contains(${eng}, anc, bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")); }(${parent}, ${spelling.convert(other!, "value")})`,
                     held: "boolean",
@@ -2275,8 +2340,8 @@ function uiRows(): [string, Speller][] {
                     "insertAdjacentElement's element",
                 );
                 return {
-                    cpp: `bbl::ir::nullable_engine(bbl::ui_insert_adjacent_element(${domEngine(spelling)}, ${target}, ${spelling.string(position!)}, ${child}))`,
-                    held: "value",
+                    cpp: `bbl::ir::optional_engine(bbl::ui_insert_adjacent_element(${domEngine(spelling)}, ${target}, ${spelling.string(position!)}, ${child}))`,
+                    held: heldOptional("null", heldHandle("ui-element")),
                 };
             },
         ],
@@ -2294,7 +2359,11 @@ function uiRows(): [string, Speller][] {
                 const refCpp =
                     ref!.held === heldHandle("ui-element")
                         ? ref!.cpp
-                        : `[&](const bbl::ir::Value& r) -> bbl::UiElementHandle { return bbl::ir::is_nullish(r) ? bbl::UiElementHandle{} : bbl::ir::unbox_engine<bbl::UiElementHandle>(r, "a DOM node"); }(${spelling.convert(ref!, "value")})`;
+                        : optionalOf(ref!.held) &&
+                            handleOf(optionalOf(ref!.held)!.value) ===
+                                "ui-element"
+                          ? `(${ref!.cpp}).value_or(bbl::UiElementHandle{})`
+                          : `[&](const bbl::ir::Value& r) -> bbl::UiElementHandle { return bbl::ir::is_nullish(r) ? bbl::UiElementHandle{} : bbl::ir::unbox_engine<bbl::UiElementHandle>(r, "a DOM node"); }(${spelling.convert(ref!, "value")})`;
                 return {
                     cpp: `bbl::ui_insert_child(${eng}, ${parentCpp}, ${childCpp}, ${refCpp})`,
                     held: heldHandle("ui-element"),
@@ -2963,7 +3032,7 @@ function uiRows(): [string, Speller][] {
                         "const auto reader = [&](std::string_view key) {",
                         "return bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(",
                         "std::tuple<bbl::Engine*, bbl::UiElementHandle, std::string_view>{&eng, el, key},",
-                        "[](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> args) {",
+                        "[](auto& env, bbl::ir::Value, bbl::ir::Args args) {",
                         "auto [engine, element, name] = env;",
                         "if (!name.empty()) return bbl::ir::Value(bbl::ui_computed_style(*engine, element, name));",
                         "const auto prop = args.size() ? bbl::ir::to_string(args[0]) : std::string{};",
@@ -3001,6 +3070,14 @@ export const IR_DOCUMENT_ROOTS: ReadonlyMap<string, "Html" | "Head" | "Body"> =
         ["document.head", "Head"],
         ["document.body", "Body"],
     ]);
+
+const typedArrayElementTypes = [...TYPED_ARRAY_KINDS.keys()].map(
+    (name) => [name, typedArrayClassElementCpp(name)!] as const,
+);
+const typedArrayClasses = typedArrayElementTypes.map(
+    ([name, element]) =>
+        [name, `bbl::ir::detail::TypedClass<${element}>::table`] as const,
+);
 
 /**
  * The library globals read as values: the program's engine's document
@@ -3050,7 +3127,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                     "A ResizeObserver outside an application realm is not spelled yet.",
                 );
             return {
-                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Class cls{"ResizeObserver", nullptr, {}, {}, [](bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { return bbl::ir::box_engine(bbl::pal::create_resize_observer(bbl::ir::void_callback(args.size() > 0 ? args[0] : bbl::ir::Value()))); }, {}}; return bbl::ir::class_value(cls); }())`,
+                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Class cls{"ResizeObserver", nullptr, {}, {}, [](bbl::ir::Args args) -> bbl::ir::Value { return bbl::ir::box_engine(bbl::pal::create_resize_observer(bbl::ir::void_callback(args.size() > 0 ? args[0] : bbl::ir::Value()))); }, {}}; return bbl::ir::class_value(cls); }())`,
                 held: "value",
             };
         },
@@ -3159,7 +3236,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             () => {
                 const areaCpp = WEB_STORAGE_AREAS[area].cpp;
                 return {
-                    cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"getItem", "setItem", "removeItem", "clear", "key", "length"}); const auto store = ${areaCpp}; return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { const auto found = std::get<0>(env)->get_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}); return found.has_value() ? bbl::ir::Value(found.value()) : bbl::ir::Value(bbl::js::Null{}); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { std::get<0>(env)->set_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}, args.size() > 1 ? bbl::ir::to_string(args[1]) : std::string{}); return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { std::get<0>(env)->remove_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}); return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(bbl::js::Null{}); }))), bbl::ir::Value(0.0)}); }())`,
+                    cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"getItem", "setItem", "removeItem", "clear", "key", "length"}); const auto store = ${areaCpp}; return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::ir::Args args) -> bbl::ir::Value { const auto found = std::get<0>(env)->get_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}); return found.has_value() ? bbl::ir::Value(found.value()) : bbl::ir::Value(bbl::js::Null{}); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::ir::Args args) -> bbl::ir::Value { std::get<0>(env)->set_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}, args.size() > 1 ? bbl::ir::to_string(args[1]) : std::string{}); return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::ir::Args args) -> bbl::ir::Value { std::get<0>(env)->remove_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}); return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(bbl::js::Null{}); }))), bbl::ir::Value(0.0)}); }())`,
                     held: "value",
                 };
             },
@@ -3256,7 +3333,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     [
         "navigator.gpu",
         () => ({
-            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& info_shape = bbl::ir::Shape::literal({"vendor", "architecture", "device", "description"}); static const bbl::ir::Shape& adapter_shape = bbl::ir::Shape::literal({"info"}); static const bbl::ir::Shape& gpu_shape = bbl::ir::Shape::literal({"requestAdapter"}); return bbl::ir::make_object(gpu_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { const auto info = bbl::ir::make_object(info_shape, {bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("Native GPU"))}); return bbl::ir::promise_resolve(bbl::ir::make_object(adapter_shape, {info})); })))}); }())`,
+            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& info_shape = bbl::ir::Shape::literal({"vendor", "architecture", "device", "description"}); static const bbl::ir::Shape& adapter_shape = bbl::ir::Shape::literal({"info"}); static const bbl::ir::Shape& gpu_shape = bbl::ir::Shape::literal({"requestAdapter"}); return bbl::ir::make_object(gpu_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { const auto info = bbl::ir::make_object(info_shape, {bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("Native GPU"))}); return bbl::ir::promise_resolve(bbl::ir::make_object(adapter_shape, {info})); })))}); }())`,
             held: "value",
         }),
     ],
@@ -3268,7 +3345,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                     ? `bbl::ir::promise_void(bbl::pal::window_clipboard_write(bbl::ir::to_string(bbl::ir::argument(args, 0))))`
                     : `bbl::ir::promise_resolve(bbl::ir::Value())`;
             return {
-                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"writeText", "readText"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); }())`,
+                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"writeText", "readText"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); }())`,
                 held: "value",
             };
         },
@@ -3290,7 +3367,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                     ? `bbl::ir::promise_void(bbl::pal::window_clipboard_write(bbl::ir::to_string(bbl::ir::argument(args, 0))))`
                     : `bbl::ir::promise_resolve(bbl::ir::Value())`;
             return {
-                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& info_shape = bbl::ir::Shape::literal({"vendor", "architecture", "device", "description"}); static const bbl::ir::Shape& adapter_shape = bbl::ir::Shape::literal({"info"}); static const bbl::ir::Shape& gpu_shape = bbl::ir::Shape::literal({"requestAdapter"}); static const bbl::ir::Shape& clip_shape = bbl::ir::Shape::literal({"writeText", "readText"}); static const bbl::ir::Shape& nav_shape = bbl::ir::Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency", "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"}); const std::string lang = ${lang}; const auto gpu = bbl::ir::make_object(gpu_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { const auto info = bbl::ir::make_object(info_shape, {bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("Native GPU"))}); return bbl::ir::promise_resolve(bbl::ir::make_object(adapter_shape, {info})); })))}); const auto clip = bbl::ir::make_object(clip_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); return bbl::ir::make_object(nav_shape, {bbl::ir::Value(${platform}), bbl::ir::Value(std::string("Mozilla/5.0 (Native) BabylonLite")), bbl::ir::Value(lang), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(lang)}), bbl::ir::Value(${cores}), bbl::ir::Value(${touch}), bbl::ir::Value(true), bbl::ir::Value(), gpu, clip}); }())`,
+                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& info_shape = bbl::ir::Shape::literal({"vendor", "architecture", "device", "description"}); static const bbl::ir::Shape& adapter_shape = bbl::ir::Shape::literal({"info"}); static const bbl::ir::Shape& gpu_shape = bbl::ir::Shape::literal({"requestAdapter"}); static const bbl::ir::Shape& clip_shape = bbl::ir::Shape::literal({"writeText", "readText"}); static const bbl::ir::Shape& nav_shape = bbl::ir::Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency", "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"}); const std::string lang = ${lang}; const auto gpu = bbl::ir::make_object(gpu_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { const auto info = bbl::ir::make_object(info_shape, {bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("Native GPU"))}); return bbl::ir::promise_resolve(bbl::ir::make_object(adapter_shape, {info})); })))}); const auto clip = bbl::ir::make_object(clip_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); return bbl::ir::make_object(nav_shape, {bbl::ir::Value(${platform}), bbl::ir::Value(std::string("Mozilla/5.0 (Native) BabylonLite")), bbl::ir::Value(lang), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(lang)}), bbl::ir::Value(${cores}), bbl::ir::Value(${touch}), bbl::ir::Value(true), bbl::ir::Value(), gpu, clip}); }())`,
                 held: "value",
             };
         },
@@ -3306,7 +3383,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                     ? "bbl::pal::window_location_reload(); return bbl::ir::Value();"
                     : "return bbl::ir::Value();";
             return {
-                cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"href", "search", "hash", "pathname", "origin", "protocol", "host", "hostname", "port", "toString", "reload"}); const std::string href = ${hrefCpp}; const std::string search = ${searchCpp}; return bbl::ir::make_object(shape, {bbl::ir::Value(href), bbl::ir::Value(search), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("/")), bbl::ir::Value(std::string("http://localhost")), bbl::ir::Value(std::string("http:")), bbl::ir::Value(std::string("localhost")), bbl::ir::Value(std::string("localhost")), bbl::ir::Value(std::string("")), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{href}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(std::get<0>(env)); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { ${reloadBody} })))}); }()`,
+                cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"href", "search", "hash", "pathname", "origin", "protocol", "host", "hostname", "port", "toString", "reload"}); const std::string href = ${hrefCpp}; const std::string search = ${searchCpp}; return bbl::ir::make_object(shape, {bbl::ir::Value(href), bbl::ir::Value(search), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("/")), bbl::ir::Value(std::string("http://localhost")), bbl::ir::Value(std::string("http:")), bbl::ir::Value(std::string("localhost")), bbl::ir::Value(std::string("localhost")), bbl::ir::Value(std::string("")), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{href}, [](auto& env, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(std::get<0>(env)); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { ${reloadBody} })))}); }()`,
                 held: "value",
             };
         },
@@ -3338,7 +3415,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     [
         "performance",
         () => ({
-            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"now", "timeOrigin"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(${PERFORMANCE_MILLISECONDS_CPP}); }))), bbl::ir::Value(${PERFORMANCE_TIME_ORIGIN_CPP})}); }())`,
+            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"now", "timeOrigin"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(${PERFORMANCE_MILLISECONDS_CPP}); }))), bbl::ir::Value(${PERFORMANCE_TIME_ORIGIN_CPP})}); }())`,
             held: "value",
         }),
     ],
@@ -3349,6 +3426,12 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             held: "value",
         }),
     ],
+    ...typedArrayClasses.map(
+        ([name, table]): [string, () => SpelledIntrinsic] => [
+            name,
+            () => ({ cpp: `bbl::ir::class_value(${table})`, held: "value" }),
+        ],
+    ),
     ["isSecureContext", () => ({ cpp: "true", held: "boolean" })],
     ["crossOriginIsolated", () => ({ cpp: "false", held: "boolean" })],
     [
@@ -3361,7 +3444,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     [
         "Object.prototype",
         () => ({
-            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"hasOwnProperty", "toString", "valueOf", "propertyIsEnumerable"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::has_own(self, bbl::ir::to_string(args.size() > 0 ? args[0] : bbl::ir::Value()))); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::object_to_string(self)); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return self; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::js::Array<bbl::ir::Value> args) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::has_own(self, bbl::ir::to_string(args.size() > 0 ? args[0] : bbl::ir::Value()))); })))}); }())`,
+            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"hasOwnProperty", "toString", "valueOf", "propertyIsEnumerable"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::ir::Args args) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::has_own(self, bbl::ir::to_string(args.size() > 0 ? args[0] : bbl::ir::Value()))); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::object_to_string(self)); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::ir::Args) -> bbl::ir::Value { return self; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::ir::Args args) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::has_own(self, bbl::ir::to_string(args.size() > 0 ? args[0] : bbl::ir::Value()))); })))}); }())`,
             held: "value",
         }),
     ],
@@ -3373,7 +3456,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     [
         "AudioContext",
         () => ({
-            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Class cls{"AudioContext", nullptr, {}, {}, [](bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::box_engine<bbl::pal::AudioContextHandle>(bbl::pal::audio_create_context()); }, {}}; return bbl::ir::class_value(cls); }())`,
+            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Class cls{"AudioContext", nullptr, {}, {}, [](bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::box_engine<bbl::pal::AudioContextHandle>(bbl::pal::audio_create_context()); }, {}}; return bbl::ir::class_value(cls); }())`,
             held: "value",
         }),
     ],
@@ -3624,7 +3707,14 @@ function domListenerRows(): [string, Speller][] {
                 arg: "",
                 dynamic: false,
             };
-        if (call.receiver && handleOf(call.receiver.held) === "ui-element")
+        const receiverInner = call.receiver
+            ? (optionalOf(call.receiver.held)?.value ?? call.receiver.held)
+            : undefined;
+        if (
+            call.receiver &&
+            receiverInner &&
+            handleOf(receiverInner) === "ui-element"
+        )
             return {
                 targetCpp: "bbl::DomEventTarget::node(element.value)",
                 param: "const bbl::UiElementHandle element, ",
@@ -5797,6 +5887,19 @@ function promiseRows(): [string, Speller][] {
         "value",
         "value",
     );
+    const isBoxablePromiseElement = (elem: Held): boolean =>
+        elem === "number" ||
+        elem === "string" ||
+        elem === "boolean" ||
+        elem === "bigint" ||
+        handleOf(elem) !== undefined;
+    const promiseElementBoxer = (
+        elem: Held,
+        spelling: IntrinsicSpelling,
+    ): string =>
+        isBoxablePromiseElement(elem)
+            ? `[](const ${spelling.cppType(elem)}& arg0) -> bbl::ir::Value { return ${spelling.convert({ cpp: "arg0", held: elem, spread: false, constant: undefined }, "value")}; }`
+            : "nullptr";
     return [
         [
             "Promise",
@@ -5822,6 +5925,32 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.then",
             (call, spelling) => {
                 const handlers = plainArguments(call, spelling, 0, 2);
+                const promiseElem = call.receiver
+                    ? promiseOf(call.receiver.held)
+                    : undefined;
+                if (promiseElem !== undefined) {
+                    const elemType = spelling.cppType(promiseElem);
+                    const typedSpec: NativeCallbackSpec = {
+                        params: [{ type: `const ${elemType}&`, name: "arg0" }],
+                        args: [{ cpp: "arg0", held: promiseElem }],
+                        result: "value",
+                    };
+                    const onFulfilled = handlers[0]
+                        ? (handlers[0].nativeCallback?.(typedSpec) ??
+                          spelling.convert(handlers[0], "value"))
+                        : "nullptr";
+                    const onRejected = handlers[1]
+                        ? (handlers[1].nativeCallback?.(REACTION_SPEC) ??
+                          spelling.convert(handlers[1], "value"))
+                        : "nullptr";
+                    const box = handlers[0]?.nativeCallback
+                        ? "nullptr"
+                        : promiseElementBoxer(promiseElem, spelling);
+                    return {
+                        cpp: `bbl::ir::native_typed_promise_then(${call.receiver!.cpp}, ${onFulfilled}, ${onRejected}, ${box})`,
+                        held: "value",
+                    };
+                }
                 if (!handlers.some((handler) => handler.nativeCallback))
                     return dynamicThen(call, spelling);
                 const [onFulfilled = "nullptr", onRejected = "nullptr"] =
@@ -5840,6 +5969,20 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.catch",
             (call, spelling) => {
                 const [rejected] = plainArguments(call, spelling, 0, 1);
+                const promiseElem = call.receiver
+                    ? promiseOf(call.receiver.held)
+                    : undefined;
+                if (promiseElem !== undefined) {
+                    const onRejected = rejected
+                        ? (rejected.nativeCallback?.(REACTION_SPEC) ??
+                          spelling.convert(rejected, "value"))
+                        : "nullptr";
+                    const box = promiseElementBoxer(promiseElem, spelling);
+                    return {
+                        cpp: `bbl::ir::native_typed_promise_catch(${call.receiver!.cpp}, ${onRejected}, ${box})`,
+                        held: "value",
+                    };
+                }
                 return rejected?.nativeCallback
                     ? {
                           cpp: `bbl::ir::native_promise_catch(${receiver(call, spelling, "value")}, ${rejected.nativeCallback(REACTION_SPEC)})`,
@@ -5852,6 +5995,23 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.finally",
             (call, spelling) => {
                 const [callback] = plainArguments(call, spelling, 0, 1);
+                const promiseElem = call.receiver
+                    ? promiseOf(call.receiver.held)
+                    : undefined;
+                if (promiseElem !== undefined) {
+                    const onFinally = callback
+                        ? (callback.nativeCallback?.({
+                              params: [],
+                              args: [],
+                              result: "value",
+                          }) ?? spelling.convert(callback, "value"))
+                        : "bbl::ir::Value()";
+                    const box = promiseElementBoxer(promiseElem, spelling);
+                    return {
+                        cpp: `bbl::ir::native_typed_promise_finally(${call.receiver!.cpp}, ${onFinally}, ${box})`,
+                        held: "value",
+                    };
+                }
                 return callback?.nativeCallback
                     ? {
                           cpp: `bbl::ir::native_promise_finally(${receiver(call, spelling, "value")}, ${callback.nativeCallback({ params: [], args: [], result: "value" })})`,
@@ -6242,10 +6402,6 @@ function collectionRows(): [string, Speller][] {
                 held: "value",
             };
         };
-    const isWeakNativeKey = (held: Held): boolean => {
-        const inner = optionalOf(held)?.value ?? held;
-        return structOf(inner) !== undefined || elementsOf(inner) !== undefined;
-    };
     const weakKeyMethod =
         (
             nativeHelper: string,
@@ -6362,9 +6518,8 @@ function collectionRows(): [string, Speller][] {
 
 /** Each typed array class: its construction, `from`, `of` and its methods. */
 function typedArrayRows(): [string, Speller][] {
-    return [...TYPED_ARRAY_KINDS.keys()]
-        .map((name) => [name, typedArrayClassElementCpp(name)!] as const)
-        .flatMap(([name, element]): [string, Speller][] => [
+    return typedArrayElementTypes.flatMap(
+        ([name, element]): [string, Speller][] => [
             [
                 name,
                 (call, spelling) => {
@@ -6429,9 +6584,10 @@ function typedArrayRows(): [string, Speller][] {
                 `${name}.prototype.join`,
                 arrayMethod("typed_join", ["string"], 0, "string"),
             ],
+            [`${name}.prototype.set`, typedSet],
             [
-                `${name}.prototype.set`,
-                arrayMethod("typed_set", ["value", "number"], 1, "void"),
+                `${name}.prototype.reverse`,
+                arrayMethod("typed_reverse", [], 0, "value"),
             ],
             [
                 `${name}.prototype.indexOf`,
@@ -6612,7 +6768,8 @@ function typedArrayRows(): [string, Speller][] {
                     };
                 },
             ],
-        ]);
+        ],
+    );
 }
 
 /** `Error`, `TypeError` and `RangeError` called as constructors. */
@@ -7134,7 +7291,9 @@ function webAudioRows(): NativeIntrinsicRow[] {
         // `connect(node)` returns the node; `connect(param)` undefined.
         row("AudioNode.prototype.connect", (call, spelling) => {
             const [destination] = plainArguments(call, spelling, 1, 1);
-            const param = handleOf(destination!.held) === "audio-param";
+            const destInner =
+                optionalOf(destination!.held)?.value ?? destination!.held;
+            const param = handleOf(destInner) === "audio-param";
             const cpp = webAudioMemberCall("AudioNode", "connect")(
                 node(call, spelling),
                 [
@@ -8792,16 +8951,9 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ["ArrayBuffer", "bbl::ir::array_buffer_class"],
             ["DataView", "bbl::ir::data_view_class"],
             ["Blob", "bbl::ir::blob_class"],
-            ...[...TYPED_ARRAY_KINDS.keys()]
-                .map(
-                    (name) => [name, typedArrayClassElementCpp(name)!] as const,
-                )
-                .map(([name, element]) => [
-                    name,
-                    `bbl::ir::detail::TypedClass<${element}>::table`,
-                ]),
+            ...typedArrayClasses,
         ].map(([name, table]): [string, (value: string) => string] => [
-            name!,
-            (value) => `bbl::ir::instance_of(${value}, ${table!})`,
+            name,
+            (value) => `bbl::ir::instance_of(${value}, ${table})`,
         ]),
     ]);

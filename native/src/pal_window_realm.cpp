@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <locale.h>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <condition_variable>
 #include <iostream>
@@ -50,12 +51,21 @@
 #endif
 
 namespace bbl::pal {
-const std::vector<std::uint32_t>& ui_rml_connected_indices(const UiRmlRuntime& runtime);
+const std::vector<std::uint32_t>& ui_rml_connected_indices(UiRmlRuntime& runtime);
+const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime);
+void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target, bool force_all = false,
+                              std::span<const UiElementHandle> batch = {});
+void set_ui_rml_lazy_client_rects(UiRmlRuntime& runtime, bool enabled);
+void set_ui_rml_dirty_indices(UiRmlRuntime& runtime, const std::vector<std::uint32_t>* indices,
+                              std::uint64_t previous_revision);
 bool ui_rml_last_metrics_changed(const UiRmlRuntime& runtime);
 bool ui_rml_last_mutated(const UiRmlRuntime& runtime);
+bool ui_rml_last_hover_changed(const UiRmlRuntime& runtime);
+bool ui_rml_last_sync_pruned(const UiRmlRuntime& runtime);
 double ui_rml_next_update_delay(const UiRmlRuntime& runtime);
 bool ui_rml_has_visible_animation(const UiRmlRuntime& runtime);
 const UiRenderFrame& cached_ui_rml_frame(const UiRmlRuntime& runtime);
+bool ui_rml_last_frame_unchanged(const UiRmlRuntime& runtime);
 namespace {
 struct WindowScreenshotCheckpoint {
     long frame;
@@ -130,6 +140,7 @@ struct WindowDomEvent final : ExternalEvent {
  */
 struct WindowFocusEvent final : ExternalEvent {
     UiElementHandle element;
+    std::optional<UiElementHandle> expected_element;
     bool visible = false;
     bool keyboard = false;
 };
@@ -178,6 +189,9 @@ struct MessageBoxRequest {
     std::string error;
 };
 struct DocumentSnapshot {
+    UiElementHandle metric_target{};
+    /** Elements the realm reads next, which the targeted update measures with its target. */
+    std::vector<UiElementHandle> metric_batch;
     struct TextUpdate {
         UiElementHandle element;
         std::string text;
@@ -201,10 +215,13 @@ struct DocumentSnapshot {
     bool focus_visible = true;
     bool keyboard_focus = true;
     bool viewport_fit_cover = false;
+    bool metric_read_only = false;
+    bool force_all_metrics = false;
     UiElementHandle text_selection{};
     std::uint64_t text_selection_revision = 0;
     /** The realm's scroll requests since the last published snapshot. */
     std::vector<std::pair<UiElementHandle, UiScrollRequest>> scroll_requests;
+    bool has_dom_input = false;
     std::set<std::string> dom_event_types;
     std::set<std::uint32_t> dom_pointer_elements;
     /** The realm's pointer capture state, which the display targets input by. */
@@ -227,12 +244,37 @@ struct LayoutElements {
     // Most measured boxes have no computed-style subscription. Share the empty
     // style at index zero; published snapshots still own all requested values.
     std::vector<UiComputedStyle> styles;
-    [[nodiscard]] std::size_t size() const { return slots.size(); }
+    bool is_sparse = false;
+    std::size_t element_count = 0;
+    std::vector<std::pair<std::uint32_t, LayoutElement>> sparse_entries;
+    [[nodiscard]] std::size_t size() const { return is_sparse ? element_count : slots.size(); }
+    [[nodiscard]] bool has_entry(std::size_t index) const {
+        if (is_sparse) {
+            for (const auto& [entry_index, value] : sparse_entries) {
+                if (entry_index == index) {
+                    const auto& empty = values.front();
+                    return value.style != 0 || value.rectangle != empty.rectangle ||
+                           value.content_box != empty.content_box;
+                }
+            }
+            return false;
+        }
+        return index < slots.size() && slots[index] != 0;
+    }
     [[nodiscard]] const LayoutElement& operator[](std::size_t index) const {
+        if (is_sparse) {
+            for (const auto& [entry_index, value] : sparse_entries)
+                if (entry_index == index)
+                    return value;
+            return values.front();
+        }
         return values[slots[index]];
     }
     void capture(const std::vector<UiElementRecord>& records,
                  const std::vector<std::uint32_t>* connected = nullptr) {
+        is_sparse = false;
+        element_count = 0;
+        sparse_entries.clear();
         slots.assign(records.size(), 0);
         values.clear();
         values.emplace_back();
@@ -243,9 +285,9 @@ struct LayoutElements {
             const auto index = connected ? (*connected)[i] : i;
             const auto& record = records[index];
             std::uint32_t style = 0;
-            if (record.computed_style != styles.front()) {
+            if (record.computed_style && *record.computed_style != styles.front()) {
                 style = static_cast<std::uint32_t>(styles.size());
-                styles.push_back(record.computed_style);
+                styles.push_back(*record.computed_style);
             }
             const auto& empty = values.front();
             if (!style && record.client_rect == empty.rectangle &&
@@ -255,18 +297,81 @@ struct LayoutElements {
             values.push_back({record.client_rect, record.content_box, style});
         }
     }
+    void capture_sparse(const std::vector<UiElementRecord>& records,
+                        const std::vector<std::uint32_t>& indices) {
+        is_sparse = true;
+        element_count = records.size();
+        slots.clear();
+        values.resize(1);
+        values[0] = {};
+        styles.clear();
+        styles.emplace_back();
+        sparse_entries.clear();
+        sparse_entries.reserve(indices.size());
+        for (const std::uint32_t index : indices) {
+            if (index >= records.size())
+                continue;
+            const auto& record = records[index];
+            std::uint32_t style = 0;
+            if (record.computed_style && *record.computed_style != styles.front()) {
+                style = static_cast<std::uint32_t>(styles.size());
+                styles.push_back(*record.computed_style);
+            }
+            sparse_entries.push_back({index, {record.client_rect, record.content_box, style}});
+        }
+    }
+    void merge_sparse_from(const LayoutElements& previous) {
+        if (!is_sparse || !previous.is_sparse)
+            return;
+        for (const auto& [prev_index, prev_elem] : previous.sparse_entries) {
+            const bool already_present =
+                std::any_of(sparse_entries.begin(), sparse_entries.end(),
+                            [prev_index](const auto& entry) { return entry.first == prev_index; });
+            if (already_present)
+                continue;
+            LayoutElement copy = prev_elem;
+            if (copy.style != 0 && copy.style < previous.styles.size()) {
+                copy.style = static_cast<std::uint32_t>(styles.size());
+                styles.push_back(previous.styles[prev_elem.style]);
+            } else {
+                copy.style = 0;
+            }
+            sparse_entries.push_back({prev_index, copy});
+        }
+    }
     [[nodiscard]] bool operator==(const LayoutElements&) const = default;
 };
 
 struct LayoutSnapshot {
     LayoutElements elements;
+    /** The element a targeted update measured, alone; else the update reached every canvas. */
+    UiElementHandle metric_target{};
+    std::vector<UiElementHandle> metric_targets;
+    bool lazy_rects = false;
+    bool preseeded = false;
+    std::vector<std::uint32_t> measured_indices;
+    /** Whether the update behind this layout measured the canvas at `index`. */
+    [[nodiscard]] bool measured_canvas(std::uint32_t index) const {
+        if (preseeded)
+            return false;
+        if (elements.is_sparse)
+            return std::any_of(elements.sparse_entries.begin(), elements.sparse_entries.end(),
+                               [index](const auto& entry) { return entry.first == index; });
+        return metric_target.value == invalid_handle || metric_target.value == index;
+    }
     std::uint32_t width = 0, height = 0;
     double pixel_ratio = 1;
+    /** Read from the display once the realm asks for them (`WindowServices::screen_requested`). */
     ScreenMetrics screen;
+    bool screen_known = false;
     InputCapabilities input;
     bool equals(const LayoutSnapshot& other) const {
         return width == other.width && height == other.height && pixel_ratio == other.pixel_ratio &&
-               screen == other.screen && input == other.input && elements == other.elements;
+               screen == other.screen && screen_known == other.screen_known &&
+               input == other.input && metric_target == other.metric_target &&
+               metric_targets == other.metric_targets && lazy_rects == other.lazy_rects &&
+               preseeded == other.preseeded && measured_indices == other.measured_indices &&
+               elements == other.elements;
     }
 };
 
@@ -350,27 +455,70 @@ const std::optional<CaptureSettle>& capture_settle() {
 
 /** Only native records cross this mailbox. Source callbacks are removed on
  * their owning thread before a snapshot becomes visible to the window. */
-struct WindowServices final : CanvasProvider {
-    explicit WindowServices(std::shared_ptr<OffscreenDevice> graphics,
+struct WindowServices final : CanvasProvider, std::enable_shared_from_this<WindowServices> {
+    explicit WindowServices(std::shared_ptr<OffscreenDevice> initial_graphics,
                             std::uint64_t capture_frame_count)
-        : graphics(std::move(graphics)), capture_frame_count(capture_frame_count) {}
+        : graphics(std::move(initial_graphics)), graphics_ready(graphics != nullptr),
+          capture_frame_count(capture_frame_count) {}
+    void set_graphics(std::shared_ptr<OffscreenDevice> device) {
+        {
+            std::lock_guard lock(graphics_mutex);
+            graphics = std::move(device);
+            graphics_ready = true;
+        }
+        graphics_wake.notify_all();
+    }
+    void set_graphics_error(const std::exception_ptr& error) {
+        {
+            std::lock_guard lock(graphics_mutex);
+            graphics_error = error;
+            graphics_ready = true;
+        }
+        graphics_wake.notify_all();
+    }
+    std::shared_ptr<OffscreenDevice> wait_graphics() const {
+        std::unique_lock lock(graphics_mutex);
+        graphics_wake.wait(lock, [&] { return graphics_ready || graphics_stopping; });
+        if (graphics_error)
+            std::rethrow_exception(graphics_error);
+        if (!graphics_ready)
+            throw WorkerTerminated{};
+        return graphics;
+    }
     std::shared_ptr<AnimationFrameSource> animation_frame_source() const override {
         return animation_frames;
     }
-    const void* graphics_identity() const override { return graphics.get(); }
+    const void* graphics_identity() const override { return wait_graphics().get(); }
     std::optional<GpuAdapterInfo> graphics_adapter_info() const override {
-        return graphics ? graphics->adapter_info() : std::nullopt;
+        const auto device = wait_graphics();
+        return device ? device->adapter_info() : std::nullopt;
     }
     std::shared_ptr<CanvasEndpoint> create_endpoint(std::uint64_t width,
                                                     std::uint64_t height) override {
         if (width > maximum_native_extent || height > maximum_native_extent)
             throw InvalidCanvasState("Native canvas allocation exceeds 16384 pixels.");
+        std::shared_ptr<OffscreenDevice> device;
+        {
+            std::lock_guard lock(graphics_mutex);
+            if (graphics_ready && !graphics_error)
+                device = graphics;
+        }
+        std::function<std::shared_ptr<OffscreenDevice>()> resolve_device;
+        if (!device) {
+            std::weak_ptr<const WindowServices> weak = shared_from_this();
+            resolve_device = [weak = std::move(weak)]() -> std::shared_ptr<OffscreenDevice> {
+                const auto self = weak.lock();
+                if (!self)
+                    throw WorkerTerminated{};
+                return self->wait_graphics();
+            };
+        }
         auto endpoint = std::make_shared<CanvasEndpoint>(
             std::make_shared<OffscreenSurface>(
                 static_cast<std::uint32_t>(std::max<std::uint64_t>(1, width)),
                 static_cast<std::uint32_t>(std::max<std::uint64_t>(1, height)), animation_frames,
                 capture_frame_count, capture_ready),
-            graphics);
+            std::move(device), std::move(resolve_device));
         std::lock_guard lock(mutex);
         if (stopping)
             throw WorkerTerminated{};
@@ -379,6 +527,11 @@ struct WindowServices final : CanvasProvider {
         return endpoint;
     }
     void post_input(std::unique_ptr<ExternalEvent> event) {
+        if (const auto* window_event = dynamic_cast<const WindowEvent*>(event.get());
+            window_event && (window_event->form_value || window_event->checked ||
+                             window_event->selected_option || window_event->toggle_open)) {
+            display_edit_epoch.fetch_add(1, std::memory_order_release);
+        }
         {
             std::lock_guard lock(mutex);
             ++input_posted;
@@ -386,6 +539,11 @@ struct WindowServices final : CanvasProvider {
         inbox->post(std::move(event));
     }
     void stop() {
+        {
+            std::lock_guard lock(graphics_mutex);
+            graphics_stopping = true;
+        }
+        graphics_wake.notify_all();
         {
             std::lock_guard lock(mutex);
             stopping = true;
@@ -396,7 +554,16 @@ struct WindowServices final : CanvasProvider {
         inbox->terminate();
         wake.notify_all();
     }
+    mutable std::mutex graphics_mutex;
+    mutable std::condition_variable graphics_wake;
     std::shared_ptr<OffscreenDevice> graphics;
+    std::exception_ptr graphics_error;
+    bool graphics_ready = false;
+    bool graphics_stopping = false;
+    /**
+     * Frames a screenshot run captures, else 0. Such a run keeps every wait of the realm
+     * that decides which changes the display applies together, so its frames stay as captured.
+     */
     const std::uint64_t capture_frame_count;
     std::shared_ptr<std::atomic<bool>> capture_ready =
         std::make_shared<std::atomic<bool>>(!capture_settle());
@@ -413,6 +580,17 @@ struct WindowServices final : CanvasProvider {
     std::unique_ptr<DocumentSnapshot> pending;
     // A synchronous measurement can expose a layout that is not yet a paint.
     std::atomic<bool> layout_awaits_render = false;
+    /**
+     * The presenter's wake callback ran (`WindowPresenter::set_wake_callback`): the
+     * presentation it refused may be possible. Cleared by the display before it asks again.
+     */
+    std::atomic<bool> presenter_wake = false;
+    /**
+     * The revision a rendering update published its frame's document at without waiting
+     * (`DocumentPublication::frame`): the display's update that completes it clears
+     * `layout_awaits_render`. Guarded by `mutex`.
+     */
+    std::optional<std::uint64_t> render_release;
     /** The realm's fixed capture time at its latest publication or rendering update. */
     std::optional<double> time;
     /** When the display's time-driven work next changes the document after its latest update. */
@@ -434,6 +612,8 @@ struct WindowServices final : CanvasProvider {
      */
     std::shared_ptr<const std::vector<std::uint8_t>> pointer_states;
     std::atomic<bool> screen_requested = false;
+    /** Bumped whenever display-side input may have edited a native form or disclosure record. */
+    std::atomic<std::uint64_t> display_edit_epoch{1};
     /**
      * `document.elementFromPoint`: the realm's viewport point and what the display's next
      * update finds there (`DomInput::element_at`), both guarded by `mutex`.
@@ -637,8 +817,13 @@ bool end_page_fullscreen(WindowServices& services, SDL_Window* window, PageFulls
 
 /** The display's latest pointer states on the current realm's document. */
 void adopt_window_pointer_states();
+std::pair<double, double> window_gpu_canvas_size(UiElementHandle element);
+/** Publish the document's changes and adopt the layout the display computes for them. */
+void flush_window_document();
+/** Publish the document's changes as an update of their own, after the snapshot before them. */
+void follow_window_document();
 
-struct WindowDocument {
+struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
     explicit WindowDocument(std::shared_ptr<WindowServices> host, EngineOptions options)
         : host(std::move(host)) {
         // An engine-less Window application never creates an engine.
@@ -670,9 +855,7 @@ struct WindowDocument {
         engine.ui_gpu_canvas_size = [](Engine& owner, UiElementHandle element) {
             if (&owner != &window_document_engine())
                 throw std::logic_error("A Window canvas read requires its owning realm.");
-            const auto canvas = window_canvas(element);
-            return std::pair{static_cast<double>(canvas->width()),
-                             static_cast<double>(canvas->height())};
+            return window_gpu_canvas_size(element);
         };
         engine.ui_element_at = [](Engine& owner, double x, double y) {
             if (&owner != &window_document_engine())
@@ -739,6 +922,8 @@ struct WindowDocument {
     std::uint64_t published_focus_revision = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t published_text_selection_revision = 0;
     std::uint64_t published_input_revision = 0;
+    std::uint64_t published_display_edit_epoch = 0;
+    std::vector<std::uint8_t> published_retired;
     std::shared_ptr<const LayoutSnapshot> layout;
     std::unordered_map<std::uint32_t, std::shared_ptr<CanvasElement>> canvases;
     struct InputTarget {
@@ -751,6 +936,8 @@ struct WindowDocument {
          * (`update_window_surfaces`).
          */
         bool engine_canvas;
+        /** Initial CSS box was seeded from the pre-seeded viewport while presenter/UI boot. */
+        bool canvas_box_pending = false;
 #if BBLITE_HAS_PBR_RENDERER
         /** The camera controls' gesture state, as a standalone driver keeps it per surface. */
         CameraPointerState camera;
@@ -779,77 +966,151 @@ WindowDocument& current_document() {
     return *document;
 }
 
-std::unique_ptr<DocumentSnapshot>
-snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since = std::nullopt,
-                  std::uint64_t canvas_since = 0,
-                  std::optional<std::uint64_t> records_since = std::nullopt) {
+inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source,
+                                                   ListenerNames& names) {
+    UiElementRecord native;
+    native.retired = source.retired;
+    native.generation = source.generation;
+    native.record_revision = source.record_revision;
+    if (source.retired)
+        return native;
+    native.media = source.media;
+    native.tag = source.tag;
+    native.svg_namespace = source.svg_namespace;
+    native.script_started = source.script_started;
+    native.script_force_async = source.script_force_async;
+    native.text = source.text;
+    native.inner_rml = source.inner_rml;
+    native.attributes = source.attributes;
+    native.attribute_order = source.attribute_order;
+    native.checked = source.checked;
+    native.selected = source.selected;
+    native.style_properties = source.style_properties;
+    native.style_property_order = source.style_property_order;
+    native.style_rules = source.style_rules;
+    native.style_keyframes = source.style_keyframes;
+    native.parent = source.parent;
+    native.children = source.children;
+    native.markup_owner = source.markup_owner;
+    native.markup_node_id = source.markup_node_id;
+    native.markup_begin = source.markup_begin;
+    native.markup_end = source.markup_end;
+    native.markup_content_overridden = source.markup_content_overridden;
+    native.markup_children = source.markup_children;
+    native.client_rect = source.client_rect;
+    native.content_box = source.content_box;
+    native.client_rect_requested = source.client_rect_requested;
+    if (source.computed_style_requested)
+        native.computed_style = source.computed_style;
+    native.computed_style_requested = source.computed_style_requested;
+    native.computed_transform_requested = source.computed_transform_requested;
+    native.computed_custom_properties = source.computed_custom_properties;
+    native.canvas = source.canvas;
+    native.external_gpu_canvas = source.external_gpu_canvas;
+    native.attached_to_root = source.attached_to_root;
+    native.pointer_states = source.pointer_states;
+#if BBLITE_HAS_BROWSER_FILE
+    // Only immutable pixels cross to the display, never the realm's mutable
+    // request or URL registry. Pending and revoked URLs have nothing to paint.
+    if (const auto& image = source.image_request; image && js::is_object_url(image->source)) {
+        if (image->bitmap) {
+            native.image_request = std::make_shared<UiImageRequest>();
+            native.image_request->bitmap = image->bitmap;
+        } else {
+            native.attributes.erase("src");
+        }
+    }
+#endif
+    names.click = !source.click_callbacks.empty();
+    for (const auto& [name, callbacks] : source.event_callbacks)
+        if (!callbacks->empty())
+            names.events.push_back(name);
+    const auto input_type = native.attributes.find("type");
+    if ((native.tag == "input" || native.tag == "textarea" || native.tag == "select") &&
+        (input_type == native.attributes.end() || input_type->second != "file") &&
+        std::find(names.events.begin(), names.events.end(), "input") == names.events.end())
+        names.events.push_back("input");
+#if BBLITE_HAS_BROWSER_FILE
+    // File callbacks, selections and object URLs belong to the application, not its
+    // display snapshot. A visible control forwards activation to that same owner.
+    names.click = names.click || source.file_input || !source.download_name.empty();
+#endif
+    return native;
+}
+
+std::unique_ptr<DocumentSnapshot> snapshot_document(
+    const Engine& engine, std::optional<std::uint64_t> text_since = std::nullopt,
+    std::uint64_t canvas_since = 0, std::optional<std::uint64_t> records_since = std::nullopt,
+    std::vector<std::uint8_t>* published_retired = nullptr, bool include_display_edits = true,
+    bool include_dom_input = true, const std::vector<std::uint32_t>* dirty_candidates = nullptr) {
     auto snapshot = std::make_unique<DocumentSnapshot>();
     if (text_since) {
         auto& updates = snapshot->text_updates.emplace();
-        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
-            const auto& record = engine.ui_elements[index];
-            if (record.retired)
-                continue;
-            const UiElementHandle handle{index, record.generation};
-            if (record.text_revision > *text_since)
-                updates.push_back({handle, record.text});
-            if (record.canvas && record.canvas->draw_revision > canvas_since)
-                snapshot->canvas_updates.push_back({handle, *record.canvas});
+        if (dirty_candidates && canvas_since == engine.ui_canvas_revision) {
+            for (const std::uint32_t index : *dirty_candidates) {
+                if (index >= engine.ui_elements.size())
+                    continue;
+                const auto& record = engine.ui_elements[index];
+                if (record.retired)
+                    continue;
+                if (record.text_revision > *text_since)
+                    updates.push_back({UiElementHandle{index, record.generation}, record.text});
+            }
+        } else {
+            for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+                const auto& record = engine.ui_elements[index];
+                if (record.retired)
+                    continue;
+                const UiElementHandle handle{index, record.generation};
+                if (record.text_revision > *text_since)
+                    updates.push_back({handle, record.text});
+                if (record.canvas && record.canvas->draw_revision > canvas_since)
+                    snapshot->canvas_updates.push_back({handle, *record.canvas});
+            }
         }
         return snapshot;
     }
+    if (published_retired)
+        grow_geometric(*published_retired, engine.ui_elements.size(), std::uint8_t{0});
     if (records_since) {
         snapshot->slot_count = engine.ui_elements.size();
-        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
+        const auto visit_candidate = [&](std::uint32_t index) {
+            if (index >= engine.ui_elements.size())
+                return;
             const auto& record = engine.ui_elements[index];
-            if (record.record_revision > *records_since || record.retired ||
-                ui_display_edits_record(record))
+            const bool newly_retired =
+                record.retired && (!published_retired || !(*published_retired)[index]);
+            if (record.record_revision > *records_since || newly_retired ||
+                (include_display_edits && ui_display_edits_record(record)))
                 snapshot->indices.push_back(index);
+            if (published_retired)
+                (*published_retired)[index] = record.retired ? 1 : 0;
+        };
+        if (dirty_candidates) {
+            for (const std::uint32_t index : *dirty_candidates)
+                visit_candidate(index);
+            if (include_display_edits) {
+                for (const std::uint32_t index : engine.ui_form_elements) {
+                    if (index < engine.ui_dirty_marks.size() && engine.ui_dirty_marks[index])
+                        continue;
+                    visit_candidate(index);
+                }
+            }
+        } else {
+            for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index)
+                visit_candidate(index);
         }
+    } else if (published_retired) {
+        for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index)
+            (*published_retired)[index] = engine.ui_elements[index].retired ? 1 : 0;
     }
     const auto count = records_since ? snapshot->indices.size() : engine.ui_elements.size();
     snapshot->elements.reserve(count);
     snapshot->listeners.reserve(count);
     for (std::size_t slot = 0; slot < count; ++slot) {
         const auto& source = engine.ui_elements[records_since ? snapshot->indices[slot] : slot];
-        auto& native = snapshot->elements.emplace_back(source);
-        native.text_revision = 0;
-        native.image_request.reset();
-#if BBLITE_HAS_BROWSER_FILE
-        // Only immutable pixels cross to the display, never the realm's mutable
-        // request or URL registry. Pending and revoked URLs have nothing to paint.
-        if (const auto& image = source.image_request; image && js::is_object_url(image->source)) {
-            if (image->bitmap) {
-                native.image_request = std::make_shared<UiImageRequest>();
-                native.image_request->bitmap = image->bitmap;
-            } else {
-                native.attributes.erase("src");
-            }
-        }
-#endif
         ListenerNames names;
-        names.click = !native.click_callbacks.empty();
-        for (const auto& [name, callbacks] : native.event_callbacks)
-            if (!callbacks->empty())
-                names.events.push_back(name);
-        const auto input_type = native.attributes.find("type");
-        if ((native.tag == "input" || native.tag == "textarea" || native.tag == "select") &&
-            (input_type == native.attributes.end() || input_type->second != "file") &&
-            std::find(names.events.begin(), names.events.end(), "input") == names.events.end())
-            names.events.push_back("input");
-        native.click_callbacks.clear();
-        native.event_callbacks.clear();
-#if BBLITE_HAS_BROWSER_FILE
-        // File callbacks, selections and object URLs belong to the application, not its
-        // display snapshot. A visible control forwards activation to that same owner.
-        names.click = names.click || native.file_input || !native.download_name.empty();
-        native.file_change_callbacks.reset();
-        native.selected_file = {};
-        native.file_input = false;
-        native.download_url = {};
-        native.download_name.clear();
-#endif
-        native.client_rect_requested = true;
+        snapshot->elements.push_back(clone_ui_record_for_display(source, names));
         snapshot->listeners.push_back(std::move(names));
     }
     snapshot->roots = engine.ui_root_children;
@@ -862,7 +1123,8 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
     snapshot->viewport_fit_cover = engine.ui_viewport_fit_cover;
     snapshot->text_selection = engine.ui_text_selection;
     snapshot->text_selection_revision = engine.ui_text_selection_revision;
-    if (engine.dom_input) {
+    if (include_dom_input && engine.dom_input) {
+        snapshot->has_dom_input = true;
         snapshot->dom_event_types = engine.dom_input->event_types;
         snapshot->dom_pointer_elements = engine.dom_input->pointer_elements;
         snapshot->pointer_captures = engine.dom_input->pointer_captures;
@@ -884,14 +1146,35 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
             ui_canvas(engine, update.element) = std::move(update.state);
         return;
     }
+    const auto assign_preserving_pointer = [](UiElementRecord& dst, UiElementRecord&& src) {
+        const bool same_live = !dst.retired && !src.retired && dst.generation == src.generation;
+        const std::uint8_t prev_pointer = dst.pointer_states;
+        const bool prev_rect_req = dst.client_rect_requested;
+        dst = std::move(src);
+        if (same_live) {
+            dst.pointer_states = prev_pointer;
+            dst.client_rect_requested = dst.client_rect_requested || prev_rect_req;
+        }
+    };
     if (snapshot.slot_count) {
         // A sparse delivery is one display revision. Source and display clocks differ:
         // several realm edits may be delivered together, after local input or a full snapshot.
         ++engine.ui_record_revision;
-        engine.ui_elements.resize(*snapshot.slot_count);
+        grow_geometric(engine.ui_elements, *snapshot.slot_count);
         for (std::size_t i = 0; i < snapshot.indices.size(); ++i)
-            engine.ui_elements[snapshot.indices[i]] = std::move(snapshot.elements[i]);
+            assign_preserving_pointer(engine.ui_elements[snapshot.indices[i]],
+                                      std::move(snapshot.elements[i]));
     } else {
+        const std::size_t shared = std::min(engine.ui_elements.size(), snapshot.elements.size());
+        for (std::size_t i = 0; i < shared; ++i) {
+            const auto& prev = engine.ui_elements[i];
+            auto& next = snapshot.elements[i];
+            if (!prev.retired && !next.retired && prev.generation == next.generation) {
+                next.pointer_states = prev.pointer_states;
+                next.client_rect_requested =
+                    next.client_rect_requested || prev.client_rect_requested;
+            }
+        }
         engine.ui_elements = std::move(snapshot.elements);
     }
     engine.ui_root_children = std::move(snapshot.roots);
@@ -904,42 +1187,49 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
     engine.ui_viewport_fit_cover = snapshot.viewport_fit_cover;
     engine.ui_text_selection = snapshot.text_selection;
     engine.ui_text_selection_revision = snapshot.text_selection_revision;
-    if (snapshot.pointer_captures)
-        dom_input(engine).pointer_captures = std::move(snapshot.pointer_captures);
     // A summary activation on the display toggles the realm's details, whose change queues its
     // toggle event there.
-    engine.ui_details_toggled = [post_input](UiElementHandle element) {
-        auto event = std::make_unique<WindowEvent>();
-        event->element = element;
-        event->type = "toggle";
-        event->toggle_open = true;
-        post_input(std::move(event));
-    };
-    if (!snapshot.dom_event_types.empty()) {
+    if (!engine.ui_details_toggled) {
+        engine.ui_details_toggled = [post_input](UiElementHandle element) {
+            auto event = std::make_unique<WindowEvent>();
+            event->element = element;
+            event->type = "toggle";
+            event->toggle_open = true;
+            post_input(std::move(event));
+        };
+    }
+    if (snapshot.has_dom_input) {
         auto& input = dom_input(engine);
+        if (snapshot.pointer_captures)
+            input.pointer_captures = std::move(snapshot.pointer_captures);
         input.event_types = std::move(snapshot.dom_event_types);
         input.pointer_elements = std::move(snapshot.dom_pointer_elements);
-        input.batch_sink = [post_input](std::shared_ptr<DomEventBatch> batch) {
-            auto event = std::make_unique<WindowDomEvent>();
-            event->batch = std::move(batch);
-            post_input(std::move(event));
-        };
-        input.pointer_sink = [post_input, &engine](const PlatformMouseEvent& payload) {
-            if ((payload.dom->type == "input" || payload.dom->type == "change") &&
-                payload.dom->target.kind == DomEventTargetKind::Element) {
-                auto event = std::make_unique<WindowEvent>();
-                event->element = ui_element_handle_at(engine, payload.dom->target.element);
-                event->type = payload.dom->type;
-                event->mouse = payload;
-                event->capture_form_state(engine);
+        ++input.revision;
+        if (!input.batch_sink) {
+            input.batch_sink = [post_input](std::shared_ptr<DomEventBatch> batch) {
+                auto event = std::make_unique<WindowDomEvent>();
+                event->batch = std::move(batch);
                 post_input(std::move(event));
-                return;
-            }
-            auto event = std::make_unique<WindowDomEvent>();
-            event->batch = std::make_shared<DomEventBatch>();
-            event->batch->add(payload);
-            post_input(std::move(event));
-        };
+            };
+        }
+        if (!input.pointer_sink) {
+            input.pointer_sink = [post_input, &engine](const PlatformMouseEvent& payload) {
+                if ((payload.dom->type == "input" || payload.dom->type == "change") &&
+                    payload.dom->target.kind == DomEventTargetKind::Element) {
+                    auto event = std::make_unique<WindowEvent>();
+                    event->element = ui_element_handle_at(engine, payload.dom->target.element);
+                    event->type = payload.dom->type;
+                    event->mouse = payload;
+                    event->capture_form_state(engine);
+                    post_input(std::move(event));
+                    return;
+                }
+                auto event = std::make_unique<WindowDomEvent>();
+                event->batch = std::make_shared<DomEventBatch>();
+                event->batch->add(payload);
+                post_input(std::move(event));
+            };
+        }
     }
     for (std::size_t slot = 0; slot < snapshot.listeners.size(); ++slot) {
         const auto index = snapshot.slot_count ? snapshot.indices[slot] : slot;
@@ -996,8 +1286,9 @@ void tick_document_changes() {
 } // namespace
 
 void tick_document() {
-    // The initial document is on display before the realm continues.
-    update_window_document();
+    // Startup's changes are an update of their own on the display, after the initial
+    // document's: the realm waits for that one only, not for the layout of its own.
+    follow_window_document();
     tick_document_changes();
 }
 
@@ -1148,14 +1439,44 @@ struct WindowSurface {
     std::shared_ptr<bool> disposed;
 };
 
+void apply_engine_canvas_box(Engine& engine, double client_width, double client_height,
+                             double pixel_ratio) {
+    engine.ensure_canvas_box = {};
+    engine.canvas_client_width = client_width;
+    engine.canvas_client_height = client_height;
+    // Keep the engine canvas backing store and `canvas.width`/`height`
+    // synchronized immediately so DOM `resize` listeners and early size reads
+    // observe the real CSS box.
+    if (engine.resize_surface) {
+        engine.resize_surface(engine);
+    } else if (engine.offscreen_run && engine.dom_canvas && client_width > 0.0 &&
+               client_height > 0.0) {
+        const double dpr = pixel_ratio > 0.0 ? pixel_ratio : 1.0;
+        const double scale = std::min(dpr, surface_max_device_pixel_ratio(engine));
+        const auto w = static_cast<std::int32_t>(client_width * scale);
+        const auto h = static_cast<std::int32_t>(client_height * scale);
+        if (w > 0 && h > 0) {
+            const auto extent = engine.offscreen_run->extent();
+            const auto target_w = static_cast<std::uint32_t>(w);
+            const auto target_h = static_cast<std::uint32_t>(h);
+            if (target_w != extent.width || target_h != extent.height)
+                engine.offscreen_run->resize(target_w, target_h);
+            const auto updated = engine.offscreen_run->extent();
+            engine.options.width = static_cast<int>(updated.width);
+            engine.options.height = static_cast<int>(updated.height);
+        }
+    }
+}
+
 void update_window_surfaces(Engine& engine, std::vector<WindowSurface>& surfaces) {
+    bbl::ensure_canvas_box(engine);
     if (surfaces.empty()) {
         if (engine.resize_surface)
             engine.resize_surface(engine);
         engine.offscreen_run->set_views(engine.offscreen_run->extent(), {});
         return;
     }
-    update_window_document();
+    flush_window_document();
     if (engine.resize_surface)
         engine.resize_surface(engine);
     std::erase_if(surfaces, [](const auto& surface) {
@@ -1204,12 +1525,54 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
         throw InvalidCanvasState("Engine canvas is not attached to this Window.");
     if (!doc.primary_canvas)
         doc.primary_canvas = entry->first;
-    doc.input_targets.insert_or_assign(entry->first, WindowDocument::InputTarget(engine, true));
+    auto& target =
+        doc.input_targets.insert_or_assign(entry->first, WindowDocument::InputTarget(engine, true))
+            .first->second;
     // The engine's lowered `resizeSurface` sizes the backing store from this
-    // client box, as createEngine and every frame head run it.
-    const auto box = window_element_size({entry->first});
-    engine->canvas_client_width = box.width;
-    engine->canvas_client_height = box.height;
+    // client box, as createEngine and every frame head run it. While the host
+    // still holds its pre-seeded layout (before presenter and RmlUi finish on
+    // the main thread), seed from the viewport so createEngine overlaps boot
+    // and resolve the exact CSS box on the first real layout or canvas size read.
+    std::shared_ptr<const LayoutSnapshot> preseeded_layout;
+    {
+        const std::lock_guard lock(doc.host->mutex);
+        if (doc.host->layout && doc.host->layout->preseeded)
+            preseeded_layout = doc.host->layout;
+    }
+    if (preseeded_layout) {
+        engine->canvas_client_width = preseeded_layout->width / preseeded_layout->pixel_ratio;
+        engine->canvas_client_height = preseeded_layout->height / preseeded_layout->pixel_ratio;
+        if (entry->first < doc.engine.ui_elements.size())
+            doc.engine.ui_elements[entry->first].client_rect_requested = true;
+        target.canvas_box_pending = true;
+        const auto element = ui_element_handle_at(doc.engine, entry->first);
+        engine->ensure_canvas_box = [weak_doc = doc.weak_from_this(),
+                                     weak_engine = std::weak_ptr<Engine>(engine), element]() {
+            const auto locked_doc = weak_doc.lock();
+            const auto locked_engine = weak_engine.lock();
+            if (!locked_doc || !locked_engine || document != locked_doc.get())
+                return;
+            const auto current_target = locked_doc->input_targets.find(element.value);
+            if (current_target == locked_doc->input_targets.end() ||
+                !current_target->second.canvas_box_pending)
+                return;
+            const auto box = window_element_size(element);
+            // The measurement publishes to the display and invokes `apply_host_layout`,
+            // which clears `canvas_box_pending` and resizes the engine surface. Sync here as
+            // well in case the layout snapshot was already equal to `doc.layout`.
+            if (const auto refreshed = locked_doc->input_targets.find(element.value);
+                refreshed != locked_doc->input_targets.end() &&
+                refreshed->second.canvas_box_pending) {
+                refreshed->second.canvas_box_pending = false;
+                const double dpr = locked_doc->layout ? locked_doc->layout->pixel_ratio : 1.0;
+                apply_engine_canvas_box(*locked_engine, box.width, box.height, dpr);
+            }
+        };
+    } else {
+        const auto box = window_element_size({entry->first});
+        engine->canvas_client_width = box.width;
+        engine->canvas_client_height = box.height;
+    }
     engine->dom_canvas = true;
     auto surfaces = std::make_shared<std::vector<WindowSurface>>();
     engine->attach_surface = [surfaces, owner = std::weak_ptr<Engine>(engine)](
@@ -1499,34 +1862,71 @@ namespace {
  * whose time reaches the display's next update, and also publishes when
  * nothing changed if the display's time-driven work is due by that time;
  * `query` waits for an update of the display, publishing an empty delta when
- * nothing changed, so the display answers a request made of it.
+ * nothing changed, so the display answers a request made of it; `follow`
+ * waits for the previous snapshot only, so the changes are an update of their
+ * own; `frame` is a `follow` that ends an animation frame off the fixed
+ * clock: the display's update of it ends the hold on the UI
+ * (`WindowServices::render_release`).
  */
-enum class DocumentPublication { post, await_display, render, query };
+enum class DocumentPublication { post, await_display, render, query, follow, frame };
 
-/** Publish the document's changes, stamped with the realm's fixed capture time. */
+/** The distinct elements targeted reads measure on one revision before a full readback. */
+constexpr std::size_t max_narrow_metric_targets = 16;
+
+/** Adopt the display's layout: its boxes and styles, and the canvas boxes its update measured. */
 void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSnapshot>& layout) {
     if (doc.layout == layout || !layout)
         return;
     const auto previous = std::exchange(doc.layout, layout);
-    for (std::size_t index = 0;
-         index < layout->elements.size() && index < doc.engine.ui_elements.size(); ++index) {
-        if (!layout->elements.slots[index] && previous && index < previous->elements.size() &&
-            !previous->elements.slots[index])
-            continue;
-        const auto& laid = layout->elements[index];
-        auto& record = doc.engine.ui_elements[index];
-        record.client_rect = laid.rectangle;
-        record.content_box = laid.content_box;
-        if (!laid.style && previous && index < previous->elements.size() &&
-            !previous->elements[index].style)
-            continue;
-        record.computed_style = layout->elements.styles[laid.style];
-        for (auto* lengths : {&record.computed_style.padding, &record.computed_style.border_width})
-            for (double& length : *lengths)
-                length /= layout->pixel_ratio;
+    const auto apply_style = [&](UiElementRecord& record, std::uint32_t style_index) {
+        if (style_index) {
+            auto& style = record.computed_style.ensure();
+            style = layout->elements.styles[style_index];
+            for (auto* lengths : {&style.padding, &style.border_width})
+                for (double& length : *lengths)
+                    length /= layout->pixel_ratio;
+        } else {
+            record.computed_style.reset();
+        }
+    };
+    if (layout->elements.is_sparse) {
+        bool target_updated = false;
+        for (const auto& [index, laid] : layout->elements.sparse_entries) {
+            if (index >= doc.engine.ui_elements.size())
+                continue;
+            if (index == layout->metric_target.value)
+                target_updated = true;
+            auto& record = doc.engine.ui_elements[index];
+            record.client_rect = laid.rectangle;
+            record.content_box = laid.content_box;
+            apply_style(record, laid.style);
+        }
+        if (!target_updated && layout->metric_target.value < doc.engine.ui_elements.size()) {
+            auto& record = doc.engine.ui_elements[layout->metric_target.value];
+            record.client_rect = {};
+            record.content_box = {};
+            record.computed_style.reset();
+        }
+    } else {
+        const bool prev_dense = previous && !previous->elements.is_sparse;
+        for (std::size_t index = 0;
+             index < layout->elements.size() && index < doc.engine.ui_elements.size(); ++index) {
+            if (!layout->elements.slots[index] && prev_dense && index < previous->elements.size() &&
+                !previous->elements.slots[index])
+                continue;
+            const auto& laid = layout->elements[index];
+            auto& record = doc.engine.ui_elements[index];
+            record.client_rect = laid.rectangle;
+            record.content_box = laid.content_box;
+            if (!laid.style && prev_dense && index < previous->elements.size() &&
+                !previous->elements[index].style)
+                continue;
+            apply_style(record, laid.style);
+        }
     }
     for (const auto& [index, canvas] : doc.canvases) {
-        if (index >= layout->elements.size())
+        // A canvas the update did not measure keeps its box.
+        if (index >= layout->elements.size() || !layout->measured_canvas(index))
             continue;
         const auto& box = layout->elements[index].rectangle;
         const auto target = doc.input_targets.find(index);
@@ -1534,12 +1934,9 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
             target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
         if (engine) {
             if (target->second.engine_canvas) {
-                engine->canvas_client_width = box.width / layout->pixel_ratio;
-                engine->canvas_client_height = box.height / layout->pixel_ratio;
-                // Keep the engine canvas backing store and `canvas.width`/`height`
-                // synchronized immediately so DOM `resize` listeners observe the new size.
-                if (engine->resize_surface)
-                    engine->resize_surface(*engine);
+                target->second.canvas_box_pending = false;
+                apply_engine_canvas_box(*engine, box.width / layout->pixel_ratio,
+                                        box.height / layout->pixel_ratio, layout->pixel_ratio);
             }
         } else if (box.width > 0 && box.height > 0) {
             canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
@@ -1548,15 +1945,29 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
     }
 }
 
-void publish_window_document(DocumentPublication mode) {
+/**
+ * Publish the document's changes, stamped with the realm's fixed capture time. A targeted
+ * update of the display measures `metric_batch` with `metric_target`.
+ */
+void publish_window_document(DocumentPublication mode, UiElementHandle metric_target = {},
+                             std::span<const UiElementHandle> metric_batch = {}) {
     auto& doc = current_document();
     auto& host = *doc.host;
-    const bool wait = mode != DocumentPublication::post;
-    const auto await_display = [&host](std::unique_lock<std::mutex>& lock, std::uint64_t revision) {
+    const bool ordered = mode != DocumentPublication::post;
+    const bool wait =
+        ordered && mode != DocumentPublication::follow && mode != DocumentPublication::frame;
+    const auto await_display = [&](std::unique_lock<std::mutex>& lock, std::uint64_t revision) {
         host.wake.wait(lock, [&] { return host.stopping || host.completed >= revision; });
         if (host.stopping)
             throw WorkerTerminated{};
     };
+    const auto input_revision = doc.engine.dom_input ? doc.engine.dom_input->revision : 0;
+    const bool changed =
+        doc.published_revision != doc.engine.ui_revision ||
+        doc.published_input_revision != input_revision ||
+        doc.published_canvas_revision != doc.engine.ui_canvas_revision ||
+        doc.published_focus_revision != doc.engine.ui_focus_revision ||
+        doc.published_text_selection_revision != doc.engine.ui_text_selection_revision;
     // One snapshot is applied at a time, since a text-only snapshot is a delta
     // over the one before it. Without waiting, changes stay unpublished until
     // the display has applied that earlier snapshot.
@@ -1566,14 +1977,30 @@ void publish_window_document(DocumentPublication mode) {
         if (host.stopping)
             throw WorkerTerminated{};
         if (host.completed < host.requested) {
-            if (wait)
+            if (ordered) {
+                // A posted snapshot the display has not taken becomes a measurement, so the
+                // display lays it out and leaves its paint work to the next frame: this
+                // read's own when the document is still as posted, in one update instead of
+                // two; otherwise the root's, which every snapshot holds. The display's first
+                // layout stays whole, since it measures the canvases, and so does a frame's
+                // document, whose update runs the page's animations and ends the hold on the UI.
+                if (!host.capture_frame_count && host.pending && host.layout &&
+                    !host.layout->preseeded && !host.render_release &&
+                    metric_target.value != invalid_handle &&
+                    host.pending->metric_target.value == invalid_handle &&
+                    !host.pending->force_all_metrics) {
+                    host.pending->metric_target =
+                        changed ? doc.engine.ui_document_roots.html : metric_target;
+                    if (!changed)
+                        host.pending->metric_batch.assign(metric_batch.begin(), metric_batch.end());
+                }
                 await_display(lock, host.requested);
-            else
+            } else {
                 publish = false;
+            }
         }
     }
     // Snapshot source state on its owner before taking the presentation lock.
-    const auto input_revision = doc.engine.dom_input ? doc.engine.dom_input->revision : 0;
     const auto text_since =
         doc.published_input_revision == input_revision &&
                 doc.published_focus_revision == doc.engine.ui_focus_revision &&
@@ -1587,14 +2014,14 @@ void publish_window_document(DocumentPublication mode) {
                                            doc.published_revision, doc.published_record_revision)
                                    ? std::optional(doc.published_record_revision)
                                    : std::nullopt;
+    const auto display_edit_epoch = host.display_edit_epoch.load(std::memory_order_acquire);
+    const bool include_display_edits = display_edit_epoch != doc.published_display_edit_epoch;
+    const bool include_dom_input = !records_since || doc.published_input_revision != input_revision;
     auto snapshot =
-        publish && (doc.published_revision != doc.engine.ui_revision ||
-                    doc.published_input_revision != input_revision ||
-                    doc.published_canvas_revision != doc.engine.ui_canvas_revision ||
-                    doc.published_focus_revision != doc.engine.ui_focus_revision ||
-                    doc.published_text_selection_revision != doc.engine.ui_text_selection_revision)
+        publish && changed
             ? snapshot_document(doc.engine, text_since, doc.published_canvas_revision,
-                                records_since)
+                                records_since, &doc.published_retired, include_display_edits,
+                                include_dom_input, &doc.engine.ui_dirty_elements)
             : nullptr;
     std::unique_lock lock(host.mutex);
     if (host.stopping)
@@ -1605,10 +2032,42 @@ void publish_window_document(DocumentPublication mode) {
     // empty delta waits for its update.
     const bool current = host.next_update && host.time == host.next_update->milliseconds &&
                          !host.next_update->due(*time);
-    if (!snapshot &&
-        (mode == DocumentPublication::query || (mode == DocumentPublication::render && !current))) {
+    // Keep targeted metric reads narrow across up to 16 distinct elements on
+    // the same revision before promoting to a full layout readback.
+    const bool detached_target = !snapshot && metric_target.value != invalid_handle &&
+                                 !ui_is_connected(doc.engine, metric_target);
+    const bool target_covered =
+        !host.layout ||
+        (!host.layout->preseeded &&
+         (detached_target ||
+          (metric_target.value == invalid_handle
+               ? host.layout->metric_target.value == invalid_handle
+               : ((!host.layout->lazy_rects &&
+                   host.layout->metric_target.value == invalid_handle) ||
+                  host.layout->metric_target == metric_target ||
+                  std::find(host.layout->metric_targets.begin(), host.layout->metric_targets.end(),
+                            metric_target) != host.layout->metric_targets.end() ||
+                  std::binary_search(host.layout->measured_indices.begin(),
+                                     host.layout->measured_indices.end(), metric_target.value)))));
+    const bool incomplete = host.layout && !target_covered;
+    if (snapshot) {
+        snapshot->metric_target = metric_target;
+        if (metric_target.value != invalid_handle)
+            snapshot->metric_batch.assign(metric_batch.begin(), metric_batch.end());
+    } else if (publish && (incomplete || mode == DocumentPublication::query ||
+                           (mode == DocumentPublication::render && !current))) {
         snapshot = std::make_unique<DocumentSnapshot>();
         snapshot->text_updates.emplace();
+        if (incomplete && metric_target.value != invalid_handle &&
+            mode != DocumentPublication::render && mode != DocumentPublication::query) {
+            if (host.layout->metric_targets.size() < max_narrow_metric_targets) {
+                snapshot->metric_target = metric_target;
+                snapshot->metric_batch.assign(metric_batch.begin(), metric_batch.end());
+                snapshot->metric_read_only = true;
+            } else {
+                snapshot->force_all_metrics = true;
+            }
+        }
     }
     if (snapshot || mode == DocumentPublication::render)
         host.time = time;
@@ -1616,6 +2075,7 @@ void publish_window_document(DocumentPublication mode) {
         if (!time && EventLoop::current().awaiting_rendering_update())
             host.layout_awaits_render = true;
         snapshot->scroll_requests = std::exchange(doc.engine.ui_scroll_requests, {});
+        const bool is_text_only = snapshot->text_updates.has_value();
         host.pending = std::move(snapshot);
         doc.published_revision = doc.engine.ui_revision;
         doc.published_text_revision = doc.engine.ui_text_revision;
@@ -1624,14 +2084,25 @@ void publish_window_document(DocumentPublication mode) {
         doc.published_focus_revision = doc.engine.ui_focus_revision;
         doc.published_text_selection_revision = doc.engine.ui_text_selection_revision;
         doc.published_input_revision = input_revision;
+        if (!is_text_only) {
+            doc.published_display_edit_epoch = display_edit_epoch;
+            drain_ui_dirty_elements(doc.engine);
+        }
         const auto revision = ++host.requested;
+        if (mode == DocumentPublication::frame)
+            host.render_release = revision;
         host.wake.notify_all();
         if (wait)
             await_display(lock, revision);
+    } else if (mode == DocumentPublication::frame) {
+        // The display already holds the frame's document.
+        host.layout_awaits_render = false;
+        host.wake.notify_all();
     }
-    const auto layout = host.layout;
+    const auto layout = host.completed >= host.requested ? host.layout : nullptr;
     lock.unlock();
-    apply_host_layout(doc, layout);
+    if (layout)
+        apply_host_layout(doc, layout);
 }
 
 /** Finish any measured layout after the animation callbacks and their microtasks.
@@ -1643,20 +2114,54 @@ void render_window_document() {
         publish_window_document(DocumentPublication::render);
     // A canvas can start publishing before the engine selects a fixed clock.
     // Waiting for the periodic document tick would lose its first capture frames.
-    else if (host.layout_awaits_render || (host.capture_frame_count && !doc.canvases.empty()))
+    else if (host.capture_frame_count && (host.layout_awaits_render || !doc.canvases.empty()))
         publish_window_document(DocumentPublication::await_display);
-    else
+    else {
+        // The realm goes on: the display ends the hold with its update of this frame's document.
+        if (host.layout_awaits_render)
+            publish_window_document(DocumentPublication::frame);
         return;
+    }
     host.layout_awaits_render = false;
+    host.wake.notify_all();
+}
+
+void flush_window_document() {
+    sync_ui_packaged_responses();
+    publish_window_document(DocumentPublication::await_display);
+}
+
+void follow_window_document() {
+    // A screenshot run waits for the display's layout of the changes too.
+    if (current_document().host->capture_frame_count) {
+        flush_window_document();
+        return;
+    }
+    sync_ui_packaged_responses();
+    publish_window_document(DocumentPublication::follow);
 }
 } // namespace
 
 void update_window_document(bool wait) {
+    auto& host = *current_document().host;
+    if (wait && !host.capture_frame_count) {
+        // While the display still creates its page it has laid nothing out to adopt (its
+        // layout is the pre-seeded one): the realm goes on, and each read that needs a box
+        // resolves it, as `bind_canvas_engine` defers an engine canvas's. A screenshot run
+        // waits all the same.
+        const std::lock_guard lock(host.mutex);
+        wait = !host.layout || !host.layout->preseeded;
+    }
+    if (wait) {
+        flush_window_document();
+        return;
+    }
     sync_ui_packaged_responses();
-    publish_window_document(wait ? DocumentPublication::await_display : DocumentPublication::post);
+    publish_window_document(DocumentPublication::post);
 }
 namespace {
-std::shared_ptr<const LayoutSnapshot> window_host_layout() {
+/** The display's latest layout; `screen` asks for one that carries the screen's metrics. */
+std::shared_ptr<const LayoutSnapshot> window_host_layout(bool screen = false) {
     auto& doc = current_document();
     {
         const std::lock_guard lock(doc.host->mutex);
@@ -1665,11 +2170,12 @@ std::shared_ptr<const LayoutSnapshot> window_host_layout() {
         // Display metrics do not depend on pending DOM or canvas writes.
         // Leave doc.layout adoption to update_window_document, which also
         // propagates rectangles and canvas sizes to the owning realm.
-        if (doc.host->layout)
+        if (doc.host->layout &&
+            (!screen || (doc.host->layout->screen_known && !doc.host->capture_frame_count)))
             return doc.host->layout;
     }
     // The first read still needs the host's initial layout and display scale.
-    update_window_document();
+    flush_window_document();
     return doc.layout;
 }
 } // namespace
@@ -1695,10 +2201,10 @@ ScreenMetrics window_screen_metrics() {
     auto& doc = current_document();
     if (!doc.host->screen_requested.exchange(true))
         ++doc.engine.ui_revision;
-    update_window_document();
-    if (!doc.layout)
+    const auto layout = window_host_layout(true);
+    if (!layout || !layout->screen_known)
         throw std::logic_error("Window screen has no layout snapshot.");
-    return doc.layout->screen;
+    return layout->screen;
 }
 const void* window_screen_identity() { return std::addressof(current_document().screen_identity); }
 namespace {
@@ -1716,6 +2222,16 @@ void adopt_window_pointer_states() {
          states && index < states->size() && index < doc.engine.ui_elements.size(); ++index)
         doc.engine.ui_elements[index].pointer_states = (*states)[index];
 }
+std::pair<double, double> window_gpu_canvas_size(UiElementHandle element) {
+    auto& doc = current_document();
+    if (const auto target = doc.input_targets.find(element.value);
+        target != doc.input_targets.end()) {
+        if (const auto canvas_engine = target->second.engine.lock())
+            bbl::ensure_canvas_box(*canvas_engine);
+    }
+    const auto canvas = window_canvas(element);
+    return std::pair{static_cast<double>(canvas->width()), static_cast<double>(canvas->height())};
+}
 } // namespace
 std::optional<DomEventTarget> window_element_at(double x, double y) {
     auto& doc = current_document();
@@ -1730,20 +2246,31 @@ std::optional<DomEventTarget> window_element_at(double x, double y) {
     doc.host->hit_point.reset();
     return std::exchange(doc.host->hit_target, std::nullopt);
 }
-UiClientRect window_element_size(UiElementHandle element) {
-    update_window_document();
-    const auto& layout = current_document().layout;
+namespace {
+const LayoutSnapshot& window_measure_element_layout(UiElementHandle element,
+                                                    std::span<const UiElementHandle> batch = {}) {
+    sync_ui_packaged_responses();
+    auto& doc = current_document();
+    if (element.value < doc.engine.ui_elements.size())
+        doc.engine.ui_elements[element.value].client_rect_requested = true;
+    publish_window_document(DocumentPublication::await_display, element, batch);
+    const auto& layout = doc.layout;
     if (!layout || element.value >= layout->elements.size())
         throw std::out_of_range("Window element has no layout box.");
-    return handle_at(layout->elements, element).rectangle.scaled(1.0 / layout->pixel_ratio);
+    return *layout;
+}
+UiClientRect measure_window_element(UiElementHandle element,
+                                    std::span<const UiElementHandle> batch = {}) {
+    const auto& layout = window_measure_element_layout(element, batch);
+    return handle_at(layout.elements, element).rectangle.scaled(1.0 / layout.pixel_ratio);
+}
+} // namespace
+UiClientRect window_element_size(UiElementHandle element) {
+    return measure_window_element(element);
 }
 UiContentBox window_element_content_box(UiElementHandle element) {
-    update_window_document();
-    const auto& layout = current_document().layout;
-    if (!layout || element.value >= layout->elements.size())
-        throw std::out_of_range("Window element has no layout box.");
-    const auto& box = handle_at(layout->elements, element).content_box;
-    return box.scaled(1.0 / layout->pixel_ratio);
+    const auto& layout = window_measure_element_layout(element);
+    return handle_at(layout.elements, element).content_box.scaled(1.0 / layout.pixel_ratio);
 }
 std::shared_ptr<CanvasElement> window_canvas(UiElementHandle element) {
     auto& doc = current_document();
@@ -1795,11 +2322,47 @@ void ResizeObserver::disconnect() {
                   [this](const auto& observer) { return observer.get() == this; });
 }
 void ResizeObserver::deliver() {
+    // Each element is read on its own, in order, as before. A read that publishes takes the
+    // elements read after it along, this observer's and then those of the observers delivered
+    // next, so the display measures them in the same update and their reads find them
+    // covered; a read the document changed before publishes again. The display handles an
+    // inline SVG and a canvas target on their own, so a run of elements ends before one.
+    auto& doc = current_document();
+    const std::size_t upcoming_limit = observed_.size() + max_narrow_metric_targets;
+    std::vector<UiElementHandle> upcoming;
+    upcoming.reserve(upcoming_limit);
+    for (const auto& entry : observed_)
+        upcoming.push_back({entry.first});
+    const auto self = std::find_if(doc.observers.begin(), doc.observers.end(),
+                                   [this](const auto& observer) { return observer.get() == this; });
+    for (auto later = self == doc.observers.end() ? self : std::next(self);
+         later != doc.observers.end() && upcoming.size() < upcoming_limit; ++later) {
+        for (const auto& entry : (*later)->observed_) {
+            if (upcoming.size() == upcoming_limit)
+                break;
+            upcoming.push_back({entry.first});
+        }
+    }
+    const auto batchable = [&](UiElementHandle element) {
+        if (element.value >= doc.engine.ui_elements.size())
+            return false;
+        const auto& record = doc.engine.ui_elements[element.value];
+        return !record.svg_namespace && record.tag != "canvas";
+    };
     bool changed = false;
+    std::size_t position = 0;
     for (auto& [index, prior] : observed_) {
-        const auto next = window_element_size({index});
+        std::size_t run = 0;
+        if (batchable(upcoming[position])) {
+            while (run + 1 < max_narrow_metric_targets && position + 1 + run < upcoming.size() &&
+                   batchable(upcoming[position + 1 + run]))
+                ++run;
+        }
+        const auto batch = std::span<const UiElementHandle>(upcoming).subspan(position + 1, run);
+        const auto next = measure_window_element({index}, batch);
         changed |= prior.width != next.width || prior.height != next.height;
         prior = next;
+        ++position;
     }
     if (changed)
         EventLoop::current().dispatch_callback(callback_);
@@ -1890,13 +2453,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::filesystem::remove(detail::utf8_file_path(checkpoint.path + ".build-stamp"));
         }
         SDL_InitFlags init_flags = SDL_INIT_VIDEO | SDL_INIT_EVENTS;
-#if BBLITE_HAS_GAMEPAD
-        // This thread's SDL events announce the gamepads the realm reads.
-        init_flags |= SDL_INIT_GAMEPAD;
-#endif
         SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
         if (!SDL_Init(init_flags))
             throw std::runtime_error(SDL_GetError());
+#if BBLITE_HAS_GAMEPAD
+        // Defer SDL_INIT_GAMEPAD until after the first window present so cold
+        // startup does not block on OS controller/HID enumeration before present=0.
+        bool gamepad_subsystem_initialized = false;
+#endif
         struct Quit {
             ~Quit() {
                 if (!active_sdl_application)
@@ -1915,16 +2479,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         if (!window)
             throw std::runtime_error(SDL_GetError());
         const GpuBackend& backend = selected_gpu_backend();
-        const std::shared_ptr<WindowPresenter> presenter =
-            backend.create_window_presenter ? backend.create_window_presenter(window.get())
-                                            : nullptr;
-        if (!presenter)
-            throw std::runtime_error("Requested Window GPU backend is unavailable.");
+        std::shared_ptr<WindowPresenter> presenter;
         const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
         // A frame budget or capture bounds the run: a clock that stops ticking fails it.
         WindowFrameClock compositor_clock(cpu_profile, capture_frame_count != 0 ||
                                                            frame_options.frame_budget() > 0);
-        presenter->set_display_paced(compositor_clock.available());
         // Under the fixed capture clock each repaint waits for its animation
         // frame, as the browser capture's turns do, paced or not.
         const bool fixed_clock = frame_options.frame_delta_ms > 0;
@@ -1933,21 +2492,97 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         const auto location = std::make_shared<WindowLocation>();
         for (;;) {
             auto services = std::make_shared<WindowServices>(
-                std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()),
+                presenter ? std::shared_ptr<OffscreenDevice>(presenter, &presenter->device())
+                          : std::shared_ptr<OffscreenDevice>{},
                 capture_frame_count);
             services->location = location;
+            const auto wake_window = [services] {
+                {
+                    std::lock_guard lock(services->mutex);
+                }
+                services->wake.notify_all();
+            };
+            // A presenter that can tell when the GPU work that kept it from presenting completed
+            // wakes this thread instead of being polled. Its callback owns `services`, whose
+            // graphics device owns the presenter: detached when this realm's services go.
+            bool presenter_wakes = false;
+            const auto attach_presenter_wake = [&] {
+                presenter_wakes = presenter->set_wake_callback([services] {
+                    services->presenter_wake.store(true);
+                    {
+                        std::lock_guard lock(services->mutex);
+                    }
+                    services->wake.notify_all();
+                });
+            };
+            struct DetachPresenterWake {
+                const std::shared_ptr<WindowPresenter>& presenter;
+                ~DetachPresenterWake() {
+                    if (presenter)
+                        presenter->set_wake_callback({});
+                }
+            } detach_presenter_wake{presenter};
+            if (presenter)
+                attach_presenter_wake();
+            // Start off-thread GPU device creation (when supported by the backend) before
+            // starting the application realm and RmlUi runtime. Declared before `application`
+            // and `Stop` so teardown joins `application` first, then joins/destroys any
+            // unfinished background device while `services` is still alive for `wake_window`.
+            std::unique_ptr<PendingWindowPresenter> pending_presenter;
+            if (!presenter && backend.start_window_presenter)
+                pending_presenter = backend.start_window_presenter(wake_window);
+            compositor_clock.set_notifier(wake_window);
+            services->inbox->set_animation_frame_notifier(wake_window);
+            struct ClearClockNotifier {
+                WindowFrameClock& clock;
+                EventLoop::Inbox& inbox;
+                ~ClearClockNotifier() {
+                    clock.set_notifier({});
+                    inbox.set_animation_frame_notifier({});
+                }
+            } clear_clock_notifier{compositor_clock, *services->inbox};
             Engine display;
             display.options = options;
             dom_input(display).canvas_background = false;
             std::unique_ptr<UiRmlRuntime, decltype(&destroy_ui_rml_runtime)> ui(
-                create_ui_rml_runtime(display, window.get(), options.width, options.height),
-                &destroy_ui_rml_runtime);
+                nullptr, &destroy_ui_rml_runtime);
+            // Pre-seed viewport, display scale, and input capabilities before starting the
+            // application realm so initial queries (`devicePixelRatio`, `innerWidth`/`innerHeight`,
+            // media queries) return immediately while GPU device and UI runtime creation overlap
+            // on this thread.
+            {
+                int initial_width = 0, initial_height = 0;
+                if (SDL_GetWindowSizeInPixels(window.get(), &initial_width, &initial_height) &&
+                    initial_width > 0 && initial_height > 0) {
+                    const float density = SDL_GetWindowDisplayScale(window.get());
+                    const float effective_density = density > 0 ? density : 1.0f;
+                    const float pixel_density = SDL_GetWindowPixelDensity(window.get());
+                    const float effective_pixel_density = pixel_density > 0 ? pixel_density : 1.0f;
+                    const auto safe_area = window_safe_area(window.get(), display);
+                    update_engine_canvas_metrics(display, initial_width, initial_height,
+                                                 effective_density, effective_pixel_density,
+                                                 safe_area);
+                    auto initial_layout = std::make_shared<LayoutSnapshot>();
+                    initial_layout->lazy_rects = true;
+                    initial_layout->preseeded = true;
+                    initial_layout->width = display.ui_page_viewport.pixels.width;
+                    initial_layout->height = display.ui_page_viewport.pixels.height;
+                    initial_layout->pixel_ratio = effective_density;
+                    initial_layout->input = platform_input_capabilities();
+                    services->layout = std::move(initial_layout);
+                }
+            }
             std::atomic<bool> finished = false;
             std::exception_ptr application_error;
 #if BBLITE_HAS_AUDIO
-            // SDL initializes audio on this, its main thread, once for the run:
-            // right after the application realm starts, whose device opens wait for it.
-            audio_announce_subsystem();
+            // SDL initializes audio lazily on this, its main thread, on first audio use:
+            // announce before the application realm starts and wake this thread on demand.
+            audio_announce_subsystem([services] {
+                {
+                    const std::lock_guard lock(services->mutex);
+                }
+                services->wake.notify_all();
+            });
 #endif
             std::thread application([&] {
                 try {
@@ -1958,16 +2593,24 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (frame_options.frame_delta_ms > 0)
                         loop.use_fixed_animation_time(frame_options.frame_delta_ms);
 #endif
-                    WindowDocument owner(services, options);
-                    document = &owner;
+                    auto owner = std::make_shared<WindowDocument>(services, options);
+                    document = owner.get();
                     struct Reset {
-                        ~Reset() { document = nullptr; }
-                    } reset;
+                        WindowDocument& doc;
+                        ~Reset() {
+                            for (auto& [index, target] : doc.input_targets) {
+                                static_cast<void>(index);
+                                if (const auto engine = target.engine.lock())
+                                    engine->ensure_canvas_box = {};
+                            }
+                            document = nullptr;
+                        }
+                    } reset{*owner};
                     WorkerRealm realm(loop, {}, services);
                     realm.provide_host_accessor(HostAccessor::device_pixel_ratio,
                                                 window_device_pixel_ratio);
-                    ApplicationErrors errors(loop, owner.engine);
-                    owner.errors = &errors;
+                    ApplicationErrors errors(loop, owner->engine);
+                    owner->errors = &errors;
                     loop.on_rendering_update(render_window_document);
                     realm.on_platform_event([services](std::unique_ptr<ExternalEvent> packet) {
                         if (const auto* pointer = dynamic_cast<WindowPointerEvent*>(packet.get())) {
@@ -2011,15 +2654,29 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             services->wake.notify_all();
                         });
                         if (const auto* focus = dynamic_cast<WindowFocusEvent*>(packet.get())) {
-                            auto& document = window_document_engine();
-                            document.ui_focus_modality_keyboard = focus->keyboard;
-                            ui_record_focus(document, focus->element, focus->visible);
+                            auto& doc_engine = window_document_engine();
+                            if (focus->expected_element &&
+                                doc_engine.ui_focused_element != *focus->expected_element)
+                                return;
+                            doc_engine.ui_focus_modality_keyboard = focus->keyboard;
+                            ui_record_focus(doc_engine, focus->element, focus->visible);
                             return;
                         }
                         if (const auto* event = dynamic_cast<WindowDomEvent*>(packet.get())) {
                             // Adopt any newer display layout (and resize engine backing stores)
-                            // before DOM listeners such as `window` `resize` read canvas sizes.
-                            apply_host_layout(current_document(), window_host_layout());
+                            // before DOM listeners such as `window` `resize` read canvas sizes,
+                            // once the display has caught up with published realm snapshots.
+                            auto& doc = current_document();
+                            std::shared_ptr<const LayoutSnapshot> completed_layout;
+                            {
+                                const std::lock_guard lock(doc.host->mutex);
+                                if (doc.host->stopping)
+                                    throw WorkerTerminated{};
+                                if (doc.host->completed >= doc.host->requested)
+                                    completed_layout = doc.host->layout;
+                            }
+                            if (completed_layout)
+                                apply_host_layout(doc, completed_layout);
                             event->batch->dispatch(window_document_engine(),
                                                    [](auto& callback, const auto& payload) {
                                                        EventLoop::current().dispatch_callback(
@@ -2103,13 +2760,71 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 std::thread& application;
                 ~Stop() {
                     services->stop();
+#if BBLITE_HAS_AUDIO
+                    audio_cancel_subsystem();
+#endif
                     if (application.joinable())
                         application.join();
                 }
             } stop{services, application};
+            // Completes presenter construction on this (window-owning) thread once any
+            // background GPU device creation has finished (or synchronously when `wait` is true
+            // or the backend creates its device synchronously).
+            const auto complete_presenter = [&](bool wait) -> bool {
+                if (presenter)
+                    return true;
+                if (pending_presenter && !wait && !pending_presenter->ready())
+                    return false;
+                try {
+                    if (const SDL_PropertiesID window_props = SDL_GetWindowProperties(window.get()))
+                        static_cast<void>(SDL_SetBooleanProperty(window_props,
+                                                                 "bblite.gpu.display_paced",
+                                                                 compositor_clock.available()));
+                    if (pending_presenter) {
+                        auto pending = std::move(pending_presenter);
+                        presenter = pending->finish(window.get());
+                    } else {
+                        presenter = backend.create_window_presenter
+                                        ? backend.create_window_presenter(window.get())
+                                        : nullptr;
+                    }
+                    if (!presenter)
+                        throw std::runtime_error("Requested Window GPU backend is unavailable.");
+                    presenter->set_display_paced(compositor_clock.available());
+                    attach_presenter_wake();
+                } catch (...) {
+                    services->set_graphics_error(std::current_exception());
 #if BBLITE_HAS_AUDIO
-            audio_initialize_subsystem();
+                    audio_cancel_subsystem();
 #endif
+                    services->stop();
+                    throw;
+                }
+                services->set_graphics(
+                    std::shared_ptr<OffscreenDevice>(presenter, &presenter->device()));
+                return true;
+            };
+            // Initialize RmlUi immediately on the main thread (pure CPU) so the host can
+            // service initial layout queries while background GPU device creation runs.
+            try {
+                ui.reset(
+                    create_ui_rml_runtime(display, window.get(), options.width, options.height));
+                set_ui_rml_lazy_client_rects(*ui, true);
+            } catch (...) {
+#if BBLITE_HAS_AUDIO
+                audio_cancel_subsystem();
+#endif
+                services->stop();
+                throw;
+            }
+            // Synchronous backends (no `pending_presenter`) and fixed-clock / capture runs
+            // complete the presenter before the frame loop starts so `presenter_ready` is true on
+            // frame 0; interactive async runs finish non-blockingly as soon as their device thread
+            // completes.
+            if (!presenter && (!pending_presenter || fixed_clock || capture_frame_count != 0))
+                complete_presenter(true);
+            else
+                complete_presenter(false);
             std::unordered_map<std::uint32_t, OffscreenFrame> latest;
             PageFullscreen page_fullscreen;
             PlatformInputReplay input_replay;
@@ -2121,6 +2836,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             LayoutSnapshot next_layout;
             std::shared_ptr<const LayoutSnapshot> layout;
             std::vector<std::uint8_t> next_pointer_states;
+            std::vector<std::uint32_t> active_pointer_indices;
             std::shared_ptr<const std::vector<std::uint8_t>> pointer_states;
             const auto canvas_at = [&](double x, double y) -> UiElementHandle {
                 for (std::size_t index = 0;
@@ -2150,89 +2866,164 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::uint64_t sampled_input = 0;
             bool ui_mutated_since_present = true;
             bool presentation_pending = true;
+            bool has_presented = false;
+            bool canvas_update_pending = false;
             bool ui_has_visible_anim = false;
             double ui_next_update_due_ms = 0.0;
             double last_present_ms = 0.0;
+            double last_canvas_present_ms = 0.0;
+            double last_visible_anim_ms = 0.0;
             double last_hidden_anim_ms = 0.0;
             bool ui_recorded_valid = false;
+            bool ui_geometry_upload_pending = true;
             int recorded_width = 0, recorded_height = 0;
             bool recorded_canvas_focused = false, recorded_ui_focus_visible = false;
             UiElementHandle recorded_focused_element{};
-            const auto update_layout = [&] {
-                if (!SDL_GetWindowSizeInPixels(window.get(), &width, &height))
-                    throw std::runtime_error(SDL_GetError());
-                if (width <= 0 || height <= 0)
-                    return false;
+            struct TakenDocument {
                 std::unique_ptr<DocumentSnapshot> snapshot;
                 std::uint64_t revision = 0;
                 std::optional<std::pair<double, double>> hit_point;
-                {
-                    std::lock_guard lock(services->mutex);
-                    snapshot = std::move(services->pending);
-                    revision = services->requested;
-                    updated_time = services->time;
-                    if (fixed_clock || services->input_posted == services->input_handled)
-                        input_time.reset();
-                    else if (!input_time || sampled_input != services->input_handled) {
-                        sampled_input = services->input_handled;
-                        input_time = performance_milliseconds();
-                    }
-                    // A timed paint (e.g. the caret) need not change the tree or its metrics.
-                    if (updated_time && services->next_update &&
-                        services->next_update->due(*updated_time))
-                        ui_mutated_since_present = true;
-                    hit_point = services->hit_point;
+                int width = 0, height = 0;
+            };
+            const auto take_document_locked = [&](int w, int h) -> TakenDocument {
+                TakenDocument taken;
+                taken.snapshot = std::move(services->pending);
+                taken.revision = services->requested;
+                taken.width = w;
+                taken.height = h;
+                updated_time = services->time;
+                if (fixed_clock || services->input_posted == services->input_handled)
+                    input_time.reset();
+                else if (!input_time || sampled_input != services->input_handled) {
+                    sampled_input = services->input_handled;
+                    input_time = performance_milliseconds();
                 }
+                // A timed paint (e.g. the caret) need not change the tree or its metrics.
+                if (updated_time && services->next_update &&
+                    services->next_update->due(*updated_time))
+                    ui_mutated_since_present = true;
+                taken.hit_point = services->hit_point;
+                return taken;
+            };
+            const auto post_focus = [&](std::optional<UiElementHandle> expected_element =
+                                            std::nullopt) {
+                auto focus = std::make_unique<WindowFocusEvent>();
+                focus->element = display.ui_focused_element;
+                focus->expected_element = expected_element;
+                focus->visible = display.ui_focus_visible;
+                focus->keyboard = display.ui_focus_modality_keyboard;
+                services->post_input(std::move(focus));
+            };
+            std::shared_ptr<const LayoutSnapshot> prev_published_layout;
+            bool display_metrics_cached = false;
+            float cached_density = 1.0f;
+            float cached_pixel_density = 1.0f;
+            decltype(window_safe_area(window.get(), display)) cached_safe_area{};
+            InputCapabilities cached_input_caps{};
+            const auto update_layout = [&](std::optional<TakenDocument> pre_taken = std::nullopt) {
+                TakenDocument taken;
+                if (pre_taken) {
+                    width = pre_taken->width;
+                    height = pre_taken->height;
+                    taken = std::move(*pre_taken);
+                } else {
+                    if (!SDL_GetWindowSizeInPixels(window.get(), &width, &height))
+                        throw std::runtime_error(SDL_GetError());
+                    if (width <= 0 || height <= 0)
+                        return false;
+                    std::lock_guard lock(services->mutex);
+                    taken = take_document_locked(width, height);
+                }
+                auto& snapshot = taken.snapshot;
+                const std::uint64_t revision = taken.revision;
+                const auto& hit_point = taken.hit_point;
                 const bool had_snapshot = snapshot != nullptr;
+                const bool metric_read_only = snapshot && snapshot->metric_read_only;
+                const bool force_all_metrics = snapshot && snapshot->force_all_metrics;
+                next_layout.metric_target = snapshot ? snapshot->metric_target : UiElementHandle{};
+                const auto metric_batch =
+                    snapshot ? std::move(snapshot->metric_batch) : std::vector<UiElementHandle>{};
                 // Under the fixed capture clock CSS animations run at the
                 // application realm's latest published or rendered time.
                 if (updated_time)
                     set_ui_rml_time(*ui, updated_time);
-                if (snapshot)
+                if (snapshot) {
+                    const std::uint64_t prev_display_rev = display.ui_revision;
+                    std::vector<std::uint32_t> dirty_indices;
+                    bool has_dirty_indices = false;
+                    if (snapshot->slot_count) {
+                        dirty_indices = snapshot->indices;
+                        has_dirty_indices = true;
+                    } else if (snapshot->text_updates) {
+                        dirty_indices.reserve(snapshot->text_updates->size());
+                        for (const auto& update : *snapshot->text_updates)
+                            dirty_indices.push_back(update.element.value);
+                        has_dirty_indices = true;
+                    }
                     apply_document(display, std::move(*snapshot),
                                    [services](std::unique_ptr<ExternalEvent> event) {
                                        services->post_input(std::move(event));
                                    });
-                const auto density = SDL_GetWindowDisplayScale(window.get());
-                next_layout.pixel_ratio = density > 0 ? density : 1;
-                const auto pixel_density = SDL_GetWindowPixelDensity(window.get());
+                    set_ui_rml_dirty_indices(*ui, has_dirty_indices ? &dirty_indices : nullptr,
+                                             prev_display_rev);
+                }
+                const bool targeted_flush = next_layout.metric_target.value != invalid_handle;
+                if (!targeted_flush || !display_metrics_cached) {
+                    const auto density = SDL_GetWindowDisplayScale(window.get());
+                    cached_density = density > 0 ? density : 1.0f;
+                    const auto pixel_density = SDL_GetWindowPixelDensity(window.get());
+                    cached_pixel_density = pixel_density > 0 ? pixel_density : 1.0f;
+                    cached_safe_area = window_safe_area(window.get(), display);
+                    cached_input_caps = platform_input_capabilities();
+                    display_metrics_cached = true;
+                }
+                next_layout.pixel_ratio = cached_density;
                 update_engine_canvas_metrics(display, width, height, next_layout.pixel_ratio,
-                                             pixel_density > 0 ? pixel_density : 1,
-                                             window_safe_area(window.get(), display));
+                                             cached_pixel_density, cached_safe_area);
                 // One read of the pointing devices per frame, for the page and the realm; the
                 // page reads the motion preference itself, only while a sheet observes it.
-                next_layout.input = platform_input_capabilities();
+                next_layout.input = cached_input_caps;
                 supply_ui_rml_media_device(*ui, std::nullopt, next_layout.input);
                 if (input_time)
                     set_ui_rml_time(*ui, input_time);
+                const auto focused_before_update = display.ui_focused_element;
+                const auto focus_rev_before_update = display.ui_focus_revision;
+                set_ui_rml_metric_target(*ui, next_layout.metric_target, force_all_metrics,
+                                         metric_batch);
                 update_ui_rml_runtime(*ui, width, height, true);
+                if (display.ui_focused_element != focused_before_update &&
+                    display.ui_focus_revision != focus_rev_before_update)
+                    post_focus(focused_before_update);
                 if (input_time)
                     set_ui_rml_time(*ui, std::nullopt);
-                const double rml_delay = ui_rml_next_update_delay(*ui);
-                const bool was_visible = ui_has_visible_anim;
-                ui_has_visible_anim = ui_rml_has_visible_animation(*ui) ||
-                                      (rml_delay > 0 && std::isfinite(rml_delay));
-                if (!updated_time && was_visible &&
-                    (!ui_has_visible_anim ||
-                     (rml_delay > 0 && monotonic_milliseconds() >= ui_next_update_due_ms)))
-                    ui_mutated_since_present = true;
-                if (std::isfinite(rml_delay))
-                    ui_next_update_due_ms =
-                        monotonic_milliseconds() + std::max(0.0, rml_delay * 1000.0);
-                else
-                    ui_next_update_due_ms = std::numeric_limits<double>::infinity();
+                decltype(ui_rml_next_update(*ui)) next_update{};
+                if (!metric_read_only) {
+                    const double rml_delay = ui_rml_next_update_delay(*ui);
+                    const bool was_visible = ui_has_visible_anim;
+                    ui_has_visible_anim = ui_rml_has_visible_animation(*ui) ||
+                                          (rml_delay > 0 && std::isfinite(rml_delay));
+                    if (!updated_time && was_visible &&
+                        (!ui_has_visible_anim ||
+                         (rml_delay > 0 && monotonic_milliseconds() >= ui_next_update_due_ms)))
+                        ui_mutated_since_present = true;
+                    if (std::isfinite(rml_delay))
+                        ui_next_update_due_ms =
+                            monotonic_milliseconds() + std::max(0.0, rml_delay * 1000.0);
+                    else
+                        ui_next_update_due_ms = std::numeric_limits<double>::infinity();
+                    next_update = ui_rml_next_update(*ui);
+                }
                 if (ui_rml_last_mutated(*ui))
                     ui_mutated_since_present = true;
                 const auto hit_target =
                     hit_point && display.dom_input && display.dom_input->element_at
                         ? display.dom_input->element_at(hit_point->first, hit_point->second)
                         : std::nullopt;
-                const auto next_update = ui_rml_next_update(*ui);
                 // The document lays out in the page viewport, which the realm reads as its window.
                 next_layout.width = display.ui_page_viewport.pixels.width;
                 next_layout.height = display.ui_page_viewport.pixels.height;
                 const bool screen_requested = services->screen_requested.load();
-                if (screen_requested) {
+                if (screen_requested && (!targeted_flush || !layout)) {
                     const auto display_id = SDL_GetDisplayForWindow(window.get());
                     SDL_Rect bounds{}, available{};
                     const auto* mode = SDL_GetCurrentDisplayMode(display_id);
@@ -2250,6 +3041,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         std::round(available.w / scale), std::round(available.h / scale),
                         static_cast<double>(std::popcount(red) + std::popcount(green) +
                                             std::popcount(blue))};
+                    next_layout.screen_known = true;
+                } else if (screen_requested && layout) {
+                    next_layout.screen = layout->screen;
+                    next_layout.screen_known = layout->screen_known;
                 }
                 const bool layout_inputs_changed =
                     !layout || ui_rml_last_metrics_changed(*ui) || had_snapshot ||
@@ -2258,42 +3053,135 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     layout->pixel_ratio != next_layout.pixel_ratio ||
                     layout->input != next_layout.input ||
                     layout->elements.size() != display.ui_elements.size();
-                const auto& connected = ui_rml_connected_indices(*ui);
-                if (layout_inputs_changed) {
-                    next_layout.elements.capture(display.ui_elements, &connected);
+                std::shared_ptr<const LayoutSnapshot> published_layout = layout;
+                // `targeted_flush` preserves `layout->screen` above when `screen_requested`, so
+                // sparse layout stays valid once a prior `layout` snapshot exists.
+                const bool can_sparse_layout = next_layout.metric_target.value != invalid_handle &&
+                                               layout && layout->width == next_layout.width &&
+                                               layout->height == next_layout.height &&
+                                               layout->pixel_ratio == next_layout.pixel_ratio &&
+                                               layout->input == next_layout.input;
+                const auto publish_dense_layout = [&]() {
+                    next_layout.lazy_rects = !force_all_metrics;
+                    const auto& metric_indices = ui_rml_metric_indices(*ui);
+                    if (next_layout.lazy_rects) {
+                        next_layout.measured_indices = metric_indices;
+                        std::sort(next_layout.measured_indices.begin(),
+                                  next_layout.measured_indices.end());
+                    } else {
+                        next_layout.measured_indices.clear();
+                    }
+                    next_layout.elements.capture(display.ui_elements, &metric_indices);
                     if (!layout || !layout->equals(next_layout))
                         layout = std::make_shared<LayoutSnapshot>(next_layout);
+                    published_layout = layout;
+                };
+                if (can_sparse_layout) {
+                    auto sparse_layout = std::make_shared<LayoutSnapshot>();
+                    sparse_layout->metric_target = next_layout.metric_target;
+                    sparse_layout->width = next_layout.width;
+                    sparse_layout->height = next_layout.height;
+                    sparse_layout->pixel_ratio = next_layout.pixel_ratio;
+                    sparse_layout->screen = layout->screen;
+                    sparse_layout->screen_known = layout->screen_known;
+                    sparse_layout->input = next_layout.input;
+                    sparse_layout->elements.capture_sparse(display.ui_elements,
+                                                           ui_rml_metric_indices(*ui));
+                    if (metric_read_only && prev_published_layout &&
+                        prev_published_layout->elements.is_sparse &&
+                        prev_published_layout->elements.element_count ==
+                            sparse_layout->elements.element_count) {
+                        sparse_layout->metric_targets = prev_published_layout->metric_targets;
+                        if (std::find(sparse_layout->metric_targets.begin(),
+                                      sparse_layout->metric_targets.end(),
+                                      next_layout.metric_target) ==
+                            sparse_layout->metric_targets.end())
+                            sparse_layout->metric_targets.push_back(next_layout.metric_target);
+                        sparse_layout->elements.merge_sparse_from(prev_published_layout->elements);
+                    } else {
+                        sparse_layout->metric_targets = {next_layout.metric_target};
+                    }
+                    // The elements measured with the target are covered as it is; one the
+                    // update could not measure is left to its own read.
+                    const auto& measured = ui_rml_metric_indices(*ui);
+                    for (const UiElementHandle extra : metric_batch) {
+                        auto& targets = sparse_layout->metric_targets;
+                        if (std::find(measured.begin(), measured.end(), extra.value) !=
+                                measured.end() &&
+                            std::find(targets.begin(), targets.end(), extra) == targets.end())
+                            targets.push_back(extra);
+                    }
+                    bool canvas_rect_changed = false;
+                    for (const auto& [index, laid] : sparse_layout->elements.sparse_entries) {
+                        if (index < display.ui_elements.size() &&
+                            display.ui_elements[index].tag == "canvas" &&
+                            (index >= layout->elements.size() ||
+                             layout->elements[index].rectangle != laid.rectangle)) {
+                            canvas_rect_changed = true;
+                            break;
+                        }
+                    }
+                    if (!canvas_rect_changed)
+                        published_layout = std::move(sparse_layout);
+                    else
+                        publish_dense_layout();
+                } else if (layout_inputs_changed) {
+                    publish_dense_layout();
                 }
-                next_pointer_states.assign(display.ui_elements.size(), 0);
-                for (const auto index : connected)
-                    next_pointer_states[index] = display.ui_elements[index].pointer_states;
-                if (!pointer_states || *pointer_states != next_pointer_states)
-                    pointer_states =
-                        std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);
+                bool active_pointer_stale = false;
+                if (pointer_states && targeted_flush) {
+                    for (const std::uint32_t idx : active_pointer_indices) {
+                        if (idx >= display.ui_elements.size() ||
+                            display.ui_elements[idx].pointer_states != (*pointer_states)[idx]) {
+                            active_pointer_stale = true;
+                            break;
+                        }
+                    }
+                }
+                if (!pointer_states || ui_rml_last_hover_changed(*ui) || active_pointer_stale ||
+                    (!targeted_flush && (pointer_states->size() != display.ui_elements.size() ||
+                                         ui_rml_last_sync_pruned(*ui)))) {
+                    const auto& connected = ui_rml_connected_indices(*ui);
+                    next_pointer_states.assign(display.ui_elements.size(), 0);
+                    active_pointer_indices.clear();
+                    for (const auto index : connected) {
+                        const std::uint8_t state = display.ui_elements[index].pointer_states;
+                        next_pointer_states[index] = state;
+                        if (state != 0)
+                            active_pointer_indices.push_back(index);
+                    }
+                    if (!pointer_states || *pointer_states != next_pointer_states)
+                        pointer_states =
+                            std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);
+                }
+                prev_published_layout = published_layout;
                 {
                     const std::lock_guard lock(services->mutex);
-                    services->layout = layout;
+                    services->layout = published_layout;
                     services->pointer_states = pointer_states;
                     if (hit_point)
                         services->hit_target = hit_target;
                     services->completed = revision;
-                    services->next_update = next_update;
+                    if (services->render_release && revision >= *services->render_release) {
+                        services->render_release.reset();
+                        services->layout_awaits_render = false;
+                    }
+                    if (!metric_read_only)
+                        services->next_update = next_update;
                 }
                 services->wake.notify_all();
                 dispatch_ui_rml_scrolls(*ui);
                 return true;
             };
-            const auto post_focus = [&] {
-                auto focus = std::make_unique<WindowFocusEvent>();
-                focus->element = display.ui_focused_element;
-                focus->visible = display.ui_focus_visible;
-                focus->keyboard = display.ui_focus_modality_keyboard;
-                services->post_input(std::move(focus));
-            };
             // Checked with the services mutex held, before sleeping on its wake signal.
             const auto display_request_pending = [&] {
                 return services->completed < services->requested || services->message_box ||
-                       !services->window_requests.empty();
+                       !services->window_requests.empty() ||
+                       (pending_presenter && pending_presenter->ready())
+#if BBLITE_HAS_AUDIO
+                       || audio_subsystem_requested()
+#endif
+                    ;
             };
             // Waits until the realm has handled every document input packet
             // posted so far. Source callbacks can synchronously request layout:
@@ -2310,11 +3198,17 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (services->input_handled == services->input_posted || finished)
                         return;
                     const bool message_box = services->message_box != nullptr;
+                    const bool layout_pending = services->completed < services->requested;
                     lock.unlock();
+                    complete_presenter(false);
+#if BBLITE_HAS_AUDIO
+                    if (audio_subsystem_requested())
+                        audio_initialize_subsystem();
+#endif
                     serve_window_requests(*services, window.get(), page_fullscreen, display);
                     if (message_box)
                         serve_message_box(*services, window.get());
-                    else if (!update_layout())
+                    else if (layout_pending && !update_layout())
                         SDL_Delay(1);
                 }
             };
@@ -2328,7 +3222,13 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             bool running = true;
             while (running && !finished) {
                 co_yield true;
+                display_metrics_cached = false;
                 const double started = cpu_profile ? monotonic_milliseconds() : 0;
+                complete_presenter(false);
+#if BBLITE_HAS_AUDIO
+                if (audio_subsystem_requested())
+                    audio_initialize_subsystem();
+#endif
                 serve_window_requests(*services, window.get(), page_fullscreen, display);
                 serve_message_box(*services, window.get());
                 SDL_Event event;
@@ -2416,6 +3316,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const bool focus_visible = display.ui_focus_visible;
                     const bool focus_modality = display.ui_focus_modality_keyboard;
                     const bool reaches_canvas = handle_ui_rml_event(*ui, event);
+                    if (!move)
+                        services->display_edit_epoch.fetch_add(1, std::memory_order_release);
                     if (!move || event.motion.state != 0 || pointer_buttons != 0)
                         ui_mutated_since_present = true;
                     if (display.ui_focused_element != focused ||
@@ -2557,50 +3459,165 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 if (finished)
                     break;
                 const double input_finished = cpu_profile ? monotonic_milliseconds() : 0;
-                bool layout_requested = !layout || polled_any_event || fixed_clock;
-                if (!layout_requested) {
-                    int cur_w = 0, cur_h = 0;
-                    if (!SDL_GetWindowSizeInPixels(window.get(), &cur_w, &cur_h) ||
-                        cur_w != width || cur_h != height)
-                        layout_requested = true;
+                const auto latch_heartbeat = [&] {
+                    if (batched_repaints && compositor_clock.available()) {
+                        if (const auto timestamp = compositor_clock.take_latest())
+                            next_repaint = timestamp;
+                    }
+                };
+                const auto wait_for_compositor_or_request = [&] {
+                    std::unique_lock lock(services->mutex);
+                    services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                        return finished || compositor_clock.has_latest() ||
+                               display_request_pending() || services->hit_point.has_value() ||
+                               services->presenter_wake.load() ||
+                               (repaint_batch && repaint_batch->ready());
+                    });
+                };
+                // Release completed image leases before waking their producers, and latch any
+                // pending compositor heartbeat so a finished live frame can tick immediately.
+                // The presenter's wake is cleared before it is asked: one that follows a
+                // refusal ends the wait this turn sleeps in.
+                services->presenter_wake.store(false);
+                const bool presenter_ready = complete_presenter(false) && presenter->can_present();
+                latch_heartbeat();
+                const bool interactive_live_canvas =
+                    !fixed_clock && frame_options.frame_budget() == 0 && !capture_frame_count &&
+                    frame_options.screenshot_path.empty() && !latest.empty();
+                bool layout_requested =
+                    !layout || polled_any_event || (fixed_clock && presenter_ready);
+                int cur_w = width, cur_h = height;
+                if (!SDL_GetWindowSizeInPixels(window.get(), &cur_w, &cur_h) || cur_w != width ||
+                    cur_h != height)
+                    layout_requested = true;
+                bool overlapped_tick = false;
+                bool pre_frames_taken = false;
+                std::vector<WindowCanvasFrame> frames;
+                bool canvases_ready = false;
+                bool document_ready = false;
+                bool canvas_updated = false;
+                const auto collect_canvas_frames_locked = [&] {
+                    std::size_t presenting = 0;
+                    for (const auto& [index, canvas] : services->canvases) {
+                        if (!canvas->surface->presenting()) {
+                            if (latest.erase(index))
+                                presentation_pending = true;
+                            continue;
+                        }
+                        ++presenting;
+                        if (auto frame = canvas->surface->take_frame()) {
+                            latest.insert_or_assign(index, std::move(*frame));
+                            canvas_updated = true;
+                        }
+                        if (const auto found = latest.find(index);
+                            found != latest.end() && index < layout->elements.size()) {
+                            frames.push_back({UiElementHandle{index}, found->second});
+                            WindowCanvasFrame& entry = frames.back();
+                            // A frozen canvas draws no later frame, so its source readiness
+                            // is read now rather than at the publication it may predate.
+                            if (canvas->surface->frozen()) {
+                                entry.frozen = true;
+                                entry.frame.capture_ready = canvas->surface->capture_ready_now();
+                            }
+                        }
+                    }
+                    canvases_ready = services->completed > 0 && frames.size() == presenting;
+                    document_ready = services->capture_ready->load() &&
+                                     services->completed > services->capture_after_revision &&
+                                     monotonic_milliseconds() >= services->capture_after_ms;
+                };
+                std::optional<TakenDocument> pre_taken;
+                if (batched_repaints && !fixed_clock && interactive_live_canvas &&
+                    presenter_ready && next_repaint && layout && cur_w > 0 && cur_h > 0) {
+                    if (repaint_batch && repaint_batch->ready()) {
+                        bool can_overlap = false;
+                        {
+                            std::lock_guard lock(services->mutex);
+                            // A hold the pending frame's document ends is taken below.
+                            if ((!services->layout_awaits_render || services->render_release) &&
+                                !services->hit_point.has_value()) {
+                                collect_canvas_frames_locked();
+                                const bool doc_pending =
+                                    services->requested > services->completed ||
+                                    services->pending != nullptr;
+                                if (doc_pending)
+                                    layout_requested = true;
+                                pre_frames_taken = true;
+                                can_overlap =
+                                    canvas_updated || !canvases_ready || !ui_recorded_valid ||
+                                    recorded_width != cur_w || recorded_height != cur_h ||
+                                    ui_mutated_since_present || presentation_pending || doc_pending;
+                                if (can_overlap)
+                                    pre_taken = take_document_locked(cur_w, cur_h);
+                            }
+                        }
+                        if (pre_frames_taken)
+                            services->wake.notify_all();
+                        if (can_overlap) {
+                            repaint_batch = services->animation_frames->tick(*next_repaint);
+                            next_repaint.reset();
+                            overlapped_tick = true;
+                        }
+                    } else if (!repaint_batch) {
+                        bool started_before_layout = false;
+                        {
+                            std::lock_guard lock(services->mutex);
+                            if (!services->layout_awaits_render &&
+                                !services->hit_point.has_value() &&
+                                services->requested == services->completed) {
+                                if (layout_requested)
+                                    pre_taken = take_document_locked(cur_w, cur_h);
+                                started_before_layout = true;
+                            }
+                        }
+                        if (started_before_layout) {
+                            repaint_batch = services->animation_frames->tick(*next_repaint);
+                            next_repaint.reset();
+                        }
+                    }
                 }
-                if (!layout_requested) {
+                if (!layout_requested && !overlapped_tick) {
                     std::lock_guard lock(services->mutex);
                     if (services->requested > services->completed ||
                         services->hit_point.has_value() || services->pending != nullptr)
                         layout_requested = true;
                 }
+                constexpr double interactive_anim_interval_ms = 16.0;
+                constexpr double defer_ui_present_cap_ms = 64.0;
                 const double now_ms = monotonic_milliseconds();
-                const bool interactive_live_canvas =
-                    !fixed_clock && frame_options.frame_budget() == 0 && !latest.empty();
-                const double anim_interval_ms = ui_has_visible_anim ? 16.0 : 100.0;
-                const double anim_anchor_ms =
-                    ui_has_visible_anim ? last_present_ms : last_hidden_anim_ms;
+                const bool throttle_ui_anim = !fixed_clock && frame_options.frame_budget() == 0 &&
+                                              frame_options.screenshot_path.empty();
+                const double anim_interval_ms =
+                    ui_has_visible_anim ? interactive_anim_interval_ms : 100.0;
+                const double anim_anchor_ms = ui_has_visible_anim
+                                                  ? std::max(last_present_ms, last_visible_anim_ms)
+                                                  : last_hidden_anim_ms;
                 const bool anim_due =
-                    std::isfinite(ui_next_update_due_ms) &&
-                    (!repaint_batch || repaint_batch->ready()) && now_ms >= ui_next_update_due_ms &&
-                    (!interactive_live_canvas || now_ms - anim_anchor_ms >= anim_interval_ms);
+                    presenter_ready && std::isfinite(ui_next_update_due_ms) &&
+                    (overlapped_tick || !repaint_batch || repaint_batch->ready()) &&
+                    now_ms >= ui_next_update_due_ms &&
+                    (!throttle_ui_anim || now_ms - anim_anchor_ms >= anim_interval_ms);
                 if (layout_requested || anim_due) {
-                    if (!update_layout()) {
+                    if (!update_layout(std::move(pre_taken))) {
                         SDL_Delay(1);
                         continue;
                     }
                     if (anim_due) {
-                        if (ui_has_visible_anim)
+                        if (ui_has_visible_anim) {
+                            last_visible_anim_ms = now_ms;
                             ui_mutated_since_present = true;
-                        else
+                        } else {
                             last_hidden_anim_ms = now_ms;
+                        }
                     }
                 }
                 const double layout_finished = cpu_profile ? monotonic_milliseconds() : 0;
-                // Release completed image leases before waking their producers.
-                const bool presenter_ready = presenter->can_present();
-                if (batched_repaints) {
+                if (batched_repaints && !overlapped_tick) {
                     if (!compositor_clock.available()) {
                         if (!repaint_batch)
                             next_repaint = EventLoop::Clock::now();
-                    } else if (const auto timestamp = compositor_clock.take_latest()) {
-                        next_repaint = timestamp;
+                    } else {
+                        latch_heartbeat();
                     }
                     if (!repaint_batch && next_repaint) {
                         repaint_batch = services->animation_frames->tick(*next_repaint);
@@ -2618,63 +3635,51 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             std::unique_lock lock(services->mutex);
                             services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
                                 return finished || repaint_batch->ready() ||
-                                       services->requested > services->completed;
+                                       display_request_pending();
                             });
-                        } else if (compositor_clock.available())
-                            compositor_clock.wait_for(std::chrono::milliseconds(1));
-                        else
+                        } else if (compositor_clock.available()) {
+                            wait_for_compositor_or_request();
+                        } else {
                             SDL_Delay(1);
+                        }
                         continue;
                     }
                 }
-                std::vector<WindowCanvasFrame> frames;
-                bool canvases_ready = false;
-                bool document_ready = false;
-                bool canvas_updated = false;
-                {
-                    std::lock_guard lock(services->mutex);
-                    // A frame its realm ended without publishing presents
-                    // after the display's update at its time.
-                    if (batched_repaints && fixed_clock && services->time != updated_time)
+                // A finished animation frame published its document without waiting for this
+                // thread (`DocumentPublication::frame`), and a realm may wait on a layout it
+                // asked for while the update above ran: apply either before presenting.
+                if (!fixed_clock && !overlapped_tick) {
+                    bool realm_published = false;
+                    {
+                        std::lock_guard lock(services->mutex);
+                        realm_published = services->requested > services->completed;
+                    }
+                    if (realm_published && !update_layout()) {
+                        SDL_Delay(1);
                         continue;
-                    if ((frame_options.max_frames > 0 || !frame_options.screenshot_path.empty()) &&
-                        !services->capture_failure.empty())
-                        throw std::runtime_error("Source canvas initialization failed: " +
-                                                 services->capture_failure);
-                    std::size_t presenting = 0;
-                    for (const auto& [index, canvas] : services->canvases) {
-                        if (!canvas->surface->presenting()) {
-                            if (latest.erase(index))
-                                presentation_pending = true;
+                    }
+                }
+                if (!pre_frames_taken) {
+                    {
+                        std::lock_guard lock(services->mutex);
+                        // A frame its realm ended without publishing presents
+                        // after the display's update at its time.
+                        if (batched_repaints && fixed_clock && services->time != updated_time)
                             continue;
-                        }
-                        ++presenting;
-                        if (auto frame = canvas->surface->take_frame()) {
-                            latest.insert_or_assign(index, std::move(*frame));
-                            canvas_updated = true;
-                        }
-                        if (const auto found = latest.find(index);
-                            found != latest.end() && index < layout->elements.size()) {
-                            frames.push_back({UiElementHandle{index}, found->second});
-                            WindowCanvasFrame& entry = frames.back();
-                            // A frozen canvas draws no later frame, so its
-                            // source readiness is read now rather than at
-                            // the publication it may predate.
-                            if (canvas->surface->frozen()) {
-                                entry.frozen = true;
-                                entry.frame.capture_ready = canvas->surface->capture_ready_now();
-                            }
-                        }
+                        if ((frame_options.max_frames > 0 ||
+                             !frame_options.screenshot_path.empty()) &&
+                            !services->capture_failure.empty())
+                            throw std::runtime_error("Source canvas initialization failed: " +
+                                                     services->capture_failure);
+                        collect_canvas_frames_locked();
                     }
-                    canvases_ready = services->completed > 0 && frames.size() == presenting;
-                    document_ready = services->capture_ready->load() &&
-                                     services->completed > services->capture_after_revision &&
-                                     monotonic_milliseconds() >= services->capture_after_ms;
+                    services->wake.notify_all();
                 }
-                services->wake.notify_all();
                 // A synchronous layout is not a completed paint. In particular a retained
                 // Canvas2D has no GPU frame of its own to carry the readiness marker.
-                const bool hold_ui = services->layout_awaits_render;
+                // An early overlapped tick already verified !layout_awaits_render before releasing
+                // the next batch, so keep that latched decision for this frame.
+                const bool hold_ui = !overlapped_tick && services->layout_awaits_render.load();
                 const bool source_ready =
                     document_ready && !hold_ui &&
                     std::all_of(frames.begin(), frames.end(),
@@ -2710,11 +3715,18 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool capture = canvases_ready && source_ready &&
                                      !frame_options.screenshot_path.empty() &&
                                      (capture_ready || checkpoint_ready);
-                if (presenter_ready && interactive_live_canvas && !layout_requested && !anim_due &&
-                    canvas_updated && ui_has_visible_anim && std::isfinite(ui_next_update_due_ms) &&
-                    monotonic_milliseconds() >= ui_next_update_due_ms) {
-                    if (update_layout() && ui_has_visible_anim)
-                        ui_mutated_since_present = true;
+                if (!overlapped_tick && presenter_ready && interactive_live_canvas &&
+                    !layout_requested && !anim_due && canvas_updated && ui_has_visible_anim &&
+                    std::isfinite(ui_next_update_due_ms)) {
+                    const double piggyback_now_ms = monotonic_milliseconds();
+                    if (piggyback_now_ms >= ui_next_update_due_ms &&
+                        piggyback_now_ms - last_visible_anim_ms >= interactive_anim_interval_ms) {
+                        if (update_layout()) {
+                            last_visible_anim_ms = piggyback_now_ms;
+                            if (ui_has_visible_anim)
+                                ui_mutated_since_present = true;
+                        }
+                    }
                 }
                 // A slow callback can outlive the display heartbeat. Its layout changes
                 // stay dirty until the completed UI can replace the one on screen.
@@ -2723,23 +3735,48 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     ui_recorded_valid && recorded_width == width && recorded_height == height;
                 // A consumed canvas update or an exposure still needs a successful
                 // presentation, even if the presenter was not ready on that turn.
-                if (canvas_updated || !canvases_ready || !have_ui)
+                if (canvas_updated)
+                    canvas_update_pending = true;
+                // A registered canvas that has not yet produced its first frame will set
+                // `canvas_updated` when that frame arrives; do not force continuous splash
+                // repaints while `frames` is empty and the UI is unchanged.
+                const bool canvas_readiness_pending =
+                    !canvases_ready && (!frames.empty() || !frame_options.screenshot_path.empty());
+                if (canvas_updated || canvas_readiness_pending || !have_ui)
                     presentation_pending = true;
+                const double present_now_ms = monotonic_milliseconds();
+                const bool canvas_in_flight = batched_repaints && interactive_live_canvas &&
+                                              repaint_batch && !repaint_batch->ready();
+                const bool canvas_actively_presenting =
+                    canvas_in_flight ||
+                    (last_canvas_present_ms > 0.0 &&
+                     (present_now_ms - last_canvas_present_ms) < defer_ui_present_cap_ms);
+                // While an interactive live canvas is actively producing frames (>= ~16 FPS),
+                // let UI mutations ride the next canvas frame instead of stalling the window
+                // thread on a standalone UI-only present.
+                const bool defer_ui_only_present =
+                    interactive_live_canvas && !frozen && !capture && !presentation_pending &&
+                    canvas_actively_presenting &&
+                    (present_now_ms - last_present_ms < defer_ui_present_cap_ms);
+                const bool focus_changed = recorded_canvas_focused != display.canvas_focused ||
+                                           recorded_ui_focus_visible != display.ui_focus_visible ||
+                                           recorded_focused_element != display.ui_focused_element;
                 const bool skip_redundant_present =
                     (hold_ui && !have_ui) ||
                     (!fixed_clock && frame_options.frame_budget() == 0 && !capture &&
-                     !frames.empty() && !frozen && !presentation_pending &&
-                     (hold_ui || !ui_mutated_since_present));
+                     !presentation_pending &&
+                     ((!frames.empty() && !frozen &&
+                       (hold_ui || !ui_mutated_since_present || defer_ui_only_present)) ||
+                      (frames.empty() && have_ui && has_presented &&
+                       frame_options.screenshot_path.empty() &&
+                       !input_replay.has_pending(display) && !focus_changed &&
+                       (hold_ui || !ui_mutated_since_present))));
                 bool did_present = false;
-                bool overlapped_tick = false;
                 double record_ms = 0, present_ms = 0;
                 if (presenter_ready && !skip_redundant_present) {
                     const double record_started = cpu_profile ? monotonic_milliseconds() : 0;
-                    const bool must_record_ui =
-                        !hold_ui && (!have_ui || ui_mutated_since_present || capture ||
-                                     recorded_canvas_focused != display.canvas_focused ||
-                                     recorded_ui_focus_visible != display.ui_focus_visible ||
-                                     recorded_focused_element != display.ui_focused_element);
+                    const bool must_record_ui = !hold_ui && (!have_ui || ui_mutated_since_present ||
+                                                             capture || focus_changed);
                     // A synchronous measurement can expose intermediate boxes.
                     // Only the completed frame may change the stationary hit.
                     if (must_record_ui)
@@ -2782,21 +3819,45 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const auto views = window_canvas_views(visible, frames);
                     // Overlap only a real pending heartbeat with submission. An
                     // idle clock or a retry is not another animation frame.
-                    if (interactive_live_canvas && !capture && next_repaint && repaint_batch &&
-                        repaint_batch->ready()) {
+                    if (!overlapped_tick && !next_repaint)
+                        latch_heartbeat();
+                    if (!overlapped_tick && interactive_live_canvas && !capture && next_repaint &&
+                        repaint_batch && repaint_batch->ready()) {
                         repaint_batch = services->animation_frames->tick(*next_repaint);
                         next_repaint.reset();
                         overlapped_tick = true;
                     }
                     const double present_started = cpu_profile ? monotonic_milliseconds() : 0;
-                    did_present =
-                        presenter->present(frames, views ? *views : visible, screenshot_path);
+                    const bool ui_frame_changed =
+                        must_record_ui && (!have_ui || !ui_rml_last_frame_unchanged(*ui));
+                    ui_geometry_upload_pending |=
+                        ui_frame_changed || views.has_value() || canvas_capture.has_value();
+                    did_present = presenter->present_with_ui_change(
+                        frames, views ? *views : visible, screenshot_path,
+                        ui_geometry_upload_pending);
                     presentation_pending =
-                        !did_present || !canvases_ready || canvas_capture.has_value();
+                        !did_present || canvas_readiness_pending || canvas_capture.has_value();
                     if (did_present) {
+                        has_presented = true;
+                        ui_geometry_upload_pending =
+                            views.has_value() || canvas_capture.has_value();
                         if (!hold_ui)
                             ui_mutated_since_present = false;
                         last_present_ms = monotonic_milliseconds();
+                        if (frames.empty()) {
+                            canvas_update_pending = false;
+                            last_canvas_present_ms = 0.0;
+                        } else if (canvas_update_pending) {
+                            last_canvas_present_ms = last_present_ms;
+                            canvas_update_pending = false;
+                        }
+#if BBLITE_HAS_GAMEPAD
+                        if (!gamepad_subsystem_initialized) {
+                            gamepad_subsystem_initialized = true;
+                            if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+                                throw std::runtime_error(SDL_GetError());
+                        }
+#endif
                     }
                     if (cpu_profile)
                         present_ms = monotonic_milliseconds() - present_started;
@@ -2866,23 +3927,51 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                                   presented >= frame_options.frame_budget())
                         running = false;
                 }
-                if (hold_ui && have_ui && skip_redundant_present && next_repaint && repaint_batch &&
-                    !repaint_batch->ready()) {
-                    // A heartbeat is already pending. Wake for synchronous layout instead
-                    // of making each read in the unfinished callback wait for another tick.
+                if (skip_redundant_present && next_repaint && repaint_batch &&
+                    !repaint_batch->ready() && ((hold_ui && have_ui) || defer_ui_only_present)) {
+                    if (defer_ui_only_present && !(hold_ui && have_ui)) {
+                        latch_heartbeat();
+                        wait_for_compositor_or_request();
+                    } else {
+                        // A heartbeat is already pending. Wake for synchronous layout instead
+                        // of making each read in the unfinished callback wait for another tick.
+                        std::unique_lock lock(services->mutex);
+                        services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                            return finished || !services->layout_awaits_render ||
+                                   display_request_pending() || services->hit_point.has_value() ||
+                                   repaint_batch->ready();
+                        });
+                    }
+                } else if (compositor_clock.available()) {
+                    if (!did_present &&
+                        (!presenter_ready || (repaint_batch && repaint_batch->ready()))) {
+                        // Avoid busy-spinning on an already-finished repaint batch while the
+                        // presenter is still initializing or temporarily unable to present.
+                        std::unique_lock lock(services->mutex);
+                        services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                            return finished || display_request_pending() ||
+                                   services->hit_point.has_value() ||
+                                   services->presenter_wake.load() ||
+                                   (presenter_ready && compositor_clock.has_latest());
+                        });
+                    } else if (!did_present || (!next_repaint && !overlapped_tick)) {
+                        wait_for_compositor_or_request();
+                    }
+                } else if (presenter_wakes && !presenter_ready) {
+                    // The presenter's frames in flight keep it from presenting: its wake ends
+                    // the delay.
                     std::unique_lock lock(services->mutex);
                     services->wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
-                        return finished || !services->layout_awaits_render ||
-                               display_request_pending() || services->hit_point.has_value();
+                        return finished || services->presenter_wake.load();
                     });
-                } else if (compositor_clock.available()) {
-                    if (!did_present || !next_repaint)
-                        compositor_clock.wait_for(std::chrono::milliseconds(1));
                 } else {
                     SDL_Delay(1);
                 }
             }
             services->stop();
+#if BBLITE_HAS_AUDIO
+            audio_cancel_subsystem();
+#endif
             application.join();
             if (application_error)
                 std::rethrow_exception(application_error);

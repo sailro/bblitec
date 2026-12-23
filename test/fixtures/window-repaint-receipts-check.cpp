@@ -36,6 +36,8 @@ class ReceiptFixtureClock {
 public:
     explicit ReceiptFixtureClock(bool = false, bool = false) {}
     bool available() const { return true; }
+    void set_notifier(std::function<void()>) {}
+    bool has_latest() const { return false; }
     std::optional<EventLoop::Clock::time_point> take_latest() {
         require(EventLoop::Clock::now() < deadline, "Window repaint fixture failed to progress");
         if (interactive && pulses == 3 && !exposure_sent) {

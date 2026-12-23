@@ -192,6 +192,16 @@ export function typedArrayElementNamed(
     return undefined;
 }
 
+/** C++ record type passed to an `event-callback` parameter. */
+export function eventCallbackCpp(parameter: {
+    readonly event?: string;
+    readonly typedElement?: TypedArrayElement;
+}): string {
+    return parameter.typedElement
+        ? `bbl::js::TypedArray<${typedArrayElementCpp(parameter.typedElement)}>`
+        : parameter.event!;
+}
+
 /** An element's native type (the compiler's typed-array table). */
 export function typedArrayElementCpp(element: TypedArrayElement): string {
     return typedArrayClassElementCpp(TYPED_ARRAY_ELEMENTS[element].pinned)!;
@@ -216,6 +226,10 @@ export interface SpelledField {
     readonly typedArray?: (
         element: TypedArrayElement,
         what: string,
+    ) => string | undefined;
+    /** A typed array the run may leave undefined, as storage holds it natively (`EngineOperand.optionalTypedArray`). */
+    readonly optionalTypedArray?: (
+        element: TypedArrayElement,
     ) => string | undefined;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
     readonly color4?: () => string | undefined;
@@ -1666,7 +1680,9 @@ export type EngineArgument =
      */
     | {
           readonly kind: "event-callback";
-          readonly event: string;
+          readonly event?: string;
+          /** When set, derives the C++ event type and passes native callbacks a `TypedArray` directly without boxing. */
+          readonly typedElement?: TypedArrayElement;
           readonly value: (record: string) => string;
       }
     /**
@@ -1679,6 +1695,8 @@ export type EngineArgument =
           readonly callbacks?: readonly BagCallback[];
           /** Native typed-array element kinds this bag argument accepts without boxing. */
           readonly typedArrayElements?: readonly TypedArrayElement[];
+          /** True when the typed array may be undefined and `spell` takes it as held (`SpelledField.optionalTypedArray`): an argument whose type admits null or another value is boxed. */
+          readonly optionalTypedArray?: true;
           /** Native engine-handle array element kind this bag argument accepts without boxing. */
           readonly handleListElement?: EngineObjectKind;
           /** True when `spell` reads the outer argument as a boxed `bbl::ir::Value` instead of by fields. */
@@ -2713,12 +2731,26 @@ function meshGeometryResizeCpp(
     return `bbl::${shared ? "resize_shared_retained_mesh_geometry" : "resize_retained_mesh_geometry"}(${[engine, meshes, ...streams].join(",")})`;
 }
 
-/** The four optional CPU vertex streams (`uvs`, `uvs2`, `tangents`, `colors`) passed to mesh geometry resize/update calls. */
+/**
+ * The four optional CPU vertex streams (`uvs`, `uvs2`, `tangents`, `colors`)
+ * passed to mesh geometry resize/update calls: each none where it is
+ * undefined, else a Float32Array. A native one, or one whose none is
+ * undefined, is taken as held; any other form (one that may be null, a
+ * union, a value) is boxed, which the run checks.
+ */
 function optionalGeometryStreams(name: string): EngineArgument[] {
     return Array.from({ length: 4 }, (): EngineArgument => ({
         kind: "bag",
+        typedArrayElements: ["f32"],
+        optionalTypedArray: true,
         spell: (stream) =>
-            `bbl::ir::optional_typed_array<float>(${stream.boxed?.() ?? stream.fail(`${name}'s optional streams are held as values here.`)}, "${name}")`,
+            `bbl::ir::optional_typed_array<float>(${
+                stream.optionalTypedArray?.("f32") ??
+                stream.boxed?.() ??
+                stream.fail(
+                    `${name}'s optional streams are held as values here.`,
+                )
+            }, "${name}")`,
     }));
 }
 
@@ -3009,6 +3041,15 @@ export function gltfLoadCpp(
     cameras: boolean,
 ): string {
     return `bbl::load_gltf(${engine}, ${path}${cameras ? ", true" : ""})`;
+}
+
+/** `loadGltf(engine, url)` in an application realm: reads and prepares on NativeWorkers. */
+export function gltfRealmLoadCpp(
+    engine: string,
+    path: string,
+    cameras: boolean,
+): string {
+    return `bbl::pal::load_realm_gltf${cameras ? "<true>" : ""}(${engine}, ${path})`;
 }
 
 /** What `bbl::create_node_material` takes after the engine: the graph's variant index and its textures. */
@@ -4030,7 +4071,8 @@ export function shaderUniformByNameCpp(
     name: string,
     value: string,
 ): string {
-    return `bbl::set_shader_uniform(${engine}, ${material}, ${name}, ${value})`;
+    const view = /^std::string\(("(?:[^"\\]|\\.)*")\)$/.exec(name);
+    return `bbl::set_shader_uniform(${engine}, ${material}, ${view ? `bbl::ShaderUniformName(${view[1]})` : name}, ${value})`;
 }
 
 /**
@@ -6489,7 +6531,7 @@ function textDataUpdateCpp(update: SpelledField): string {
  * reference and the offset.
  */
 function textWeightSetterValueCpp(): string {
-    return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${lazyWeightSetterCpp()}(bbl::ir::unbox_engine<bbl::TextData>(bbl::ir::argument(arguments, 0), "a TextData"), ${textRunRefCpp("bbl::ir::argument(arguments, 1)")}, bbl::ir::to_number(bbl::ir::argument(arguments, 2))); return bbl::ir::Value(); })))`;
+    return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args arguments) -> bbl::ir::Value { ${lazyWeightSetterCpp()}(bbl::ir::unbox_engine<bbl::TextData>(bbl::ir::argument(arguments, 0), "a TextData"), ${textRunRefCpp("bbl::ir::argument(arguments, 1)")}, bbl::ir::to_number(bbl::ir::argument(arguments, 2))); return bbl::ir::Value(); })))`;
 }
 
 /**
@@ -13146,7 +13188,7 @@ export const ENGINE_OPERATIONS = operations({
             handle("shadow-generator"),
             {
                 kind: "event-callback",
-                event: "bbl::js::F32Array",
+                typedElement: "f32",
                 value: (data) => `bbl::ir::typed_value(${data})`,
             },
         ],
@@ -14650,6 +14692,7 @@ function shaderUniformWrite(): EngineOperation {
             { kind: "bag", spell: (name) => name.cpp },
             {
                 kind: "bag",
+                typedArrayElements: ["f32", "f64"],
                 spell: (value) => {
                     const lanes = value.elements?.();
                     // Another value as it is held, a dynamic one read as

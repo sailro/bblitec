@@ -27,7 +27,7 @@ import {
     runGeneratedProgram,
     irRuntimeMacroFlags,
 } from "./native-fixture.js";
-import { nodeScript } from "./language-construct-programs.js";
+import { irCorpusPrograms, nodeScript } from "./language-construct-programs.js";
 
 const native = optionalNativeFixtureTools(false);
 
@@ -171,11 +171,14 @@ console.log(first([1, 2], 1, item), second([1, 2], 1, item));
     };
     const { cppFiles, cpp } = compile("");
     const caches = [
-        ...cpp.matchAll(/thread_local bbl::ir::PropertyCache (cache_\w+);/g),
-    ].map((m) => m[1]!);
+        ...cpp.matchAll(
+            /inline bbl::ir::PropertyCache& (cache_\w+)\(\) \{ return (caches_\w+)::property\(\d+\); \}/g,
+        ),
+    ];
     assert.ok(caches.length >= 2);
-    assert.equal(new Set(caches).size, caches.length);
-    for (const name of caches) assert.ok(cpp.includes(`${name} = {};`));
+    assert.equal(new Set(caches.map((m) => m[1])).size, caches.length);
+    for (const [, , block] of caches)
+        assert.ok(cpp.includes(`${block}::reset();`));
     assert.ok(cppFiles.has("sources/second.cpp"));
     for (const change of [
         "console.log(item.bonus);",
@@ -200,6 +203,584 @@ console.log(first([1, 2], 1, item), second([1, 2], 1, item));
             flags: OBSERVE_CONSOLE_FLAGS,
         });
     });
+});
+
+test("constants of literals are constexpr whatever ran before them, and one read ahead of its declaration keeps its check", async (t) => {
+    const source = `
+const holder = { value: 3, read() { return this.value; } };
+const dynamic = holder.read();
+const SCALE = 2.5;
+const NEG_ZERO = -0;
+const DOUBLE = SCALE * 2;
+const FLAG = !0;
+const POWER = SCALE ** 2;
+const RATIO = SCALE / 0;
+function early() { return LATE + 1; }
+let failed = "";
+try { early(); } catch { failed = "unset"; }
+const LATE = 7;
+console.log(dynamic, SCALE, Object.is(NEG_ZERO, -0), DOUBLE, FLAG, POWER, RATIO, failed, early());
+`;
+    const { cpp } = compileIrSource(source, { fileName: "constants.ts" });
+    assert.match(cpp, /^inline constexpr double g\d+_SCALE = 2\.5;$/m);
+    assert.match(cpp, /^inline constexpr double g\d+_NEG_ZERO = -0\.0;$/m);
+    assert.match(cpp, /^inline constexpr double g\d+_DOUBLE = 5\.0;$/m);
+    assert.match(cpp, /^inline constexpr bool g\d+_FLAG = true;$/m);
+    // Nothing initializes or resets a constant of the generated code.
+    assert.doesNotMatch(
+        cpp,
+        /g\d+_(?:SCALE|NEG_ZERO|DOUBLE|FLAG)(?:\.init\(|\.ref\(| = \{\})/,
+    );
+    // A power is the platform's, and C++ has no constant of a division by zero.
+    assert.doesNotMatch(cpp, /constexpr \w+ g\d+_(?:POWER|RATIO|LATE)\b/);
+    assert.match(cpp, /^thread_local bbl::ir::Binding<double> g\d+_LATE;$/m);
+    assert.match(cpp, /g\d+_LATE\.ref\("LATE"\)/);
+    await expectNodeOutput(t, "constants", cpp, source);
+
+    // A module of an import cycle runs a function of the module importing
+    // it before that module's statements: the constant it reads keeps its
+    // check, the others of both modules are constants of every unit.
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "constants-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "first.ts"),
+        `
+import { early } from "./second";
+export const READ_EARLY = 3;
+export const FREE = 0.25;
+export function readEarly(): number { return READ_EARLY; }
+export const seen = early;
+`,
+    );
+    writeFileSync(
+        join(root, "second.ts"),
+        `
+import { readEarly } from "./first";
+let found = "";
+try { found = String(readEarly()); } catch { found = "unset"; }
+export const STEP = 0.5;
+export const early = found;
+`,
+    );
+    const cycle = compileIrSource(
+        `
+import { seen, readEarly, READ_EARLY, FREE } from "./first";
+import { STEP } from "./second";
+console.log(seen, readEarly(), READ_EARLY, FREE, STEP);
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    assert.match(
+        cycle.cpp,
+        /^thread_local bbl::ir::Binding<double> g\w+_READ_EARLY;$/m,
+    );
+    assert.match(cycle.cpp, /^inline constexpr double g\w+_FREE = 0\.25;$/m);
+    assert.match(cycle.cpp, /^inline constexpr double g\w+_STEP = 0\.5;$/m);
+    const units = [...cycle.cppFiles.values()].join("\n");
+    assert.match(units, /^inline constexpr double g\w+_FREE = 0\.25;$/m);
+    assert.doesNotMatch(units, /thread_local [^;\n]*g\w+_(?:FREE|STEP)\b/);
+    await t.test("the cycle prints as it runs", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-emit/constants-cycle", cycle.cpp, {
+            expectedOutput: "unset 3 3 0.25 0.5\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
+        });
+    });
+});
+
+test("a constant read by a function value bound after a function that reads its binding ran keeps its check", (t) => {
+    // `callEarly` ran, and failed, before `early` held its function: its
+    // next run calls that function, which reads `LATE` ahead of it.
+    const source = `
+function callEarly(): number { const f = early; return f(); }
+try { callEarly(); } catch {}
+const early = () => LATE;
+let failed = "";
+try { callEarly(); } catch { failed = "unset"; }
+const LATE = 7;
+console.log(failed, callEarly());
+`;
+    const { cpp } = compileIrSource(source, { fileName: "rebound.ts" });
+    assert.doesNotMatch(cpp, /constexpr \w+ g\d+_LATE\b/);
+    assert.match(cpp, /^thread_local bbl::ir::Binding<double> g\d+_LATE;$/m);
+    assert.match(cpp, /g\d+_LATE\.ref\("LATE"\)/);
+    return expectNodeOutput(t, "constants-rebound", cpp, source);
+});
+
+test("a constant whose initializer runs code is a binding no read checks where every read follows its declaration, and a function reads a checked one once", (t) => {
+    // `guarded` is read by a function value made before its declaration,
+    // which a throw of its initializer would leave to run; `late` by
+    // functions that ran before it.
+    const source = `
+let calls = 0;
+const hooks: (() => number)[] = [];
+hooks.push(() => guarded[0]! + 1);
+const guarded = new Float64Array(1);
+const table = new Float64Array(4);
+for (let i = 0; i < 4; i++) table[i] = i * 1.5;
+const scale = Math.sqrt(16);
+const names = ["a", "b"];
+function sum(): number {
+    let t = 0;
+    for (let i = 0; i < 4; i++) t += table[i]! * scale;
+    return t + names.length;
+}
+function tick(): number { return ++calls; }
+function early(): number { return late[0]! + late[1]! + late.length; }
+function guard(k: number): number {
+    if (k > 100) return 0;
+    const first = late[0]!;
+    return first + late[1]! + late.length;
+}
+function bump(): number {
+    calls++;
+    return late[0]! + late[1]!;
+}
+function mixed(): number { return tick() + late[0]! + late[1]!; }
+let order = "";
+try { early(); } catch { order += "e"; }
+try { order += guard(200); order += guard(1); } catch { order += "g"; }
+try { bump(); } catch { order += "b" + calls; }
+try { mixed(); } catch { order += "m" + calls; }
+const late = new Float64Array(2);
+late[1] = 3;
+console.log(sum(), order, early(), guard(1), bump(), mixed(), hooks[0]!(), calls);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "settled.ts" });
+    assert.match(
+        cpp,
+        /^thread_local bbl::js::InitializedBinding<bbl::js::TypedArray<double>> g\d+_table;$/m,
+    );
+    assert.match(
+        cpp,
+        /^thread_local bbl::js::InitializedBinding<double> g\d+_scale;$/m,
+    );
+    assert.match(
+        cpp,
+        /^inline bbl::js::InitializedBinding<bbl::js::Array<std::string>>& g\d+_names\(\) \{/m,
+    );
+    assert.doesNotMatch(
+        cpp,
+        /bbl::ir::Binding<[^\n]*> g\d+_(?:table|scale|names)\b/,
+    );
+    for (const checked of ["guarded", "late"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `^thread_local bbl::ir::Binding<bbl::js::TypedArray<double>> g\\d+_${checked};$`,
+                "m",
+            ),
+        );
+    // The function's first read of the binding is the one check: where
+    // the statement that reads it first starts with it, after what runs
+    // before that statement.
+    const body = (name: string): string => {
+        const match = new RegExp(
+            `^double f\\d+_${name}\\([^\\n]*\\) \\{\\n((?:    [^\\n]*\\n)*)\\}$`,
+            "m",
+        ).exec(cpp);
+        assert.ok(match, name);
+        return match[1]!;
+    };
+    const reads = (text: string): number =>
+        text.split('.ref("late")').length - 1;
+    assert.match(
+        body("early"),
+        /^ {4}\[\[maybe_unused\]\] auto& (t\d+) = g\d+_late\.ref\("late"\);\n {4}return [^\n]*\1[^\n]*\1[^\n]*\1[^\n]*;\n$/,
+    );
+    assert.match(
+        body("guard"),
+        /^ {4}if \([^\n]*\) \{\n {8}return 0\.0;\n {4}\}\n {4}\[\[maybe_unused\]\] auto& t\d+ = g\d+_late\.ref\("late"\);\n/,
+    );
+    assert.match(
+        body("bump"),
+        /^ {4}g\d+_calls\.ref\("calls"\) \+= 1\.0;\n {4}\[\[maybe_unused\]\] auto& t\d+ = g\d+_late\.ref\("late"\);\n/,
+    );
+    for (const name of ["early", "guard", "bump"])
+        assert.equal(reads(body(name)), 1, name);
+    // A call runs before the statement's first read: each read checks.
+    assert.equal(reads(body("mixed")), 2);
+    assert.doesNotMatch(body("mixed"), /auto& t\d+ = g\d+_late/);
+    return expectNodeOutput(t, "settled", cpp, source);
+});
+
+test("a compound element store reads its element before the checked constant its value reads", (t) => {
+    // The getter of `store.v` runs before the read of `late` fails.
+    const source = `
+const seen: string[] = [];
+const store: Record<string, number> = {};
+Object.defineProperty(store, "v", {
+    get() { seen.push("get"); return 1; },
+    set(n: number) { seen.push("set " + n); },
+});
+function add(obj: Record<string, number>, k: string): number {
+    obj[k] += late[0]!;
+    return late[1]!;
+}
+try { add(store, "v"); } catch { seen.push("unset"); }
+const late = new Float64Array(2);
+late[0] = 2;
+late[1] = 3;
+console.log(add(store, "v"), seen.join());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "settled-element-store.ts",
+    });
+    assert.match(cpp, /g\d+_late\.ref\("late"\)/);
+    assert.doesNotMatch(cpp, /auto& t\d+ = g\d+_late\.ref\("late"\)/);
+    return expectNodeOutput(t, "settled-element-store", cpp, source);
+});
+
+test("a method call reads its receiver before the checked constant its argument reads", (t) => {
+    // The call on `null` fails before the read of `late` or `lateScalar` does.
+    const source = `
+function append(arr: number[] | null): number {
+    (arr as number[]).push(late[0]!);
+    return late[1]!;
+}
+function appendScalar(arr: number[] | null): number {
+    (arr as number[]).push(lateScalar);
+    return lateScalar;
+}
+let order = "";
+try { append(null); } catch (error) { order += (error as Error).name; }
+try { appendScalar(null); } catch (error) { order += "," + (error as Error).name; }
+const late = new Float64Array(2);
+late[1] = 3;
+const lateScalar = Math.floor(4.9);
+const list: number[] = [];
+console.log(order, append(list), appendScalar(list), list.join());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "settled-receiver.ts",
+    });
+    assert.match(cpp, /g\d+_late\.ref\("late"\)/);
+    assert.match(cpp, /g\d+_lateScalar\.ref\("lateScalar"\)/);
+    assert.doesNotMatch(cpp, /^ {4}auto& t\d+ = g\d+_late\.ref\("late"\);/m);
+    assert.doesNotMatch(
+        cpp,
+        /^ {4}auto& t\d+ = g\d+_lateScalar\.ref\("lateScalar"\);/m,
+    );
+    return expectNodeOutput(t, "settled-receiver", cpp, source);
+});
+
+test("the access sites of a unit share one block of inline caches their thread makes at its first access", (t) => {
+    const source = `
+class Counter {
+    total = 0;
+    bump(by: number): number { this.total += by; return this.total; }
+}
+const plain: { bonus: number; other?: number } = { bonus: 3, other: 7 };
+delete plain.other;
+const counters: { bump(by: number): number }[] = [new Counter(), { bump: (by: number) => by * 2 }];
+function sum(item: { bonus: number }): number {
+    let total = item.bonus;
+    for (const counter of counters) total += counter.bump(2);
+    return total;
+}
+console.log(sum(plain), sum({ bonus: 1 }), sum(plain));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "site-caches.ts" });
+    assert.doesNotMatch(cpp, /thread_local [^;\n]*Cache\b/);
+    const block =
+        /^using (caches_\w+) = bbl::ir::SiteCaches<\1_sites, (\d+), (\d+)>;$/m.exec(
+            cpp,
+        );
+    assert.ok(block);
+    const [, name, properties, methods] = block;
+    // Each kind's sites index the block from zero, without a gap.
+    for (const [kind, member, count] of [
+        ["PropertyCache", "property", Number(properties)],
+        ["MethodCache", "method", Number(methods)],
+    ] as const) {
+        assert.ok(count > 0, kind);
+        assert.deepEqual(
+            [
+                ...cpp.matchAll(
+                    new RegExp(
+                        `^inline bbl::ir::${kind}& cache_\\d+\\(\\) \\{ return ${name}::${member}\\((\\d+)\\); \\}$`,
+                        "gm",
+                    ),
+                ),
+            ].map((site) => Number(site[1])),
+            Array.from({ length: count }, (_, index) => index),
+        );
+    }
+    assert.match(cpp, /bbl::ir::get\(l\d+_item, "bonus", cache_\d+\(\)\)/);
+    assert.match(
+        cpp,
+        new RegExp(
+            `bbl::ir::on_realm_exit\\(\\[\\] \\{[^\\n]*${name}::reset\\(\\);`,
+        ),
+    );
+    return expectNodeOutput(t, "site-caches", cpp, source);
+});
+
+test("a small function of numbers is defined inline in every unit that calls it or holds it as a value", async (t) => {
+    const source = `
+const HALF = 0.5;
+function clamp01(x: number): number { return x < 0 ? 0 : x > 1 ? 1 : x; }
+function smooth(x: number): number { const t = clamp01(x); return t * t * (3 - 2 * t) * HALF; }
+function count(n: number): number { return n <= 0 ? 0 : 1 + count(n - 1); }
+const apply = (f: (x: number) => number, v: number) => f(v);
+console.log(clamp01(1.5), smooth(0.25), apply(smooth, 0.75), [-1, 0.5, 2].map(clamp01), count(3));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "leaves.ts" });
+    for (const leaf of ["clamp01", "smooth"]) {
+        // Its prototype and its one definition, both inline.
+        const spelled = [
+            ...cpp.matchAll(
+                new RegExp(
+                    `^(inline )?double f\\d+_${leaf}\\(.*\\)( \\{|;)$`,
+                    "gm",
+                ),
+            ),
+        ];
+        assert.deepEqual(
+            spelled.map((match) => [match[1], match[2]]),
+            [
+                ["inline ", ";"],
+                ["inline ", " {"],
+            ],
+            leaf,
+        );
+    }
+    // A function that calls itself stays out of line.
+    assert.match(cpp, /^double f\d+_count\(.*\) \{$/m);
+    assert.doesNotMatch(cpp, /^inline double f\d+_count\(/m);
+    await expectNodeOutput(t, "leaves", cpp, source);
+
+    // Every unit that reaches a leaf, also through another leaf only,
+    // defines it with the constants it reads; no unit defines it out of line.
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "leaves-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "mix.ts"),
+        `
+export const WEIGHT = 0.25;
+export function mix(a: number, b: number, t: number): number { return a + (b - a) * t * WEIGHT; }
+export function blend(x: number): number { return mix(0, 8, x) + 1; }
+`,
+    );
+    writeFileSync(
+        join(root, "sum.ts"),
+        `
+import { blend } from "./mix";
+export function sumBlend(values: number[]): number {
+    let total = 0;
+    for (const value of values) total += blend(value);
+    return total;
+}
+`,
+    );
+    const split = compileIrSource(
+        `
+import { mix, blend } from "./mix";
+import { sumBlend } from "./sum";
+const apply = (f: (x: number) => number, v: number) => f(v);
+console.log(mix(1, 3, 2), apply(blend, 1), sumBlend([0.5, 1]));
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    const sum = split.cppFiles.get("sources/sum.cpp");
+    assert.ok(sum, [...split.cppFiles.keys()].join());
+    const reaching = [...split.cppFiles.values()].filter((unit) =>
+        /f\d+_blend\(/.test(unit),
+    );
+    assert.ok(reaching.length >= 2 && reaching.includes(sum));
+    for (const unit of reaching) {
+        assert.match(unit, /^inline double f\d+_mix\(.*\) \{$/m);
+        assert.match(unit, /^inline double f\d+_blend\(.*\) \{$/m);
+        assert.match(unit, /^inline constexpr double g\w+_WEIGHT = 0\.25;$/m);
+    }
+    assert.doesNotMatch(
+        [...split.cppFiles.values()].join("\n"),
+        /^double f\d+_(?:mix|blend)\(/m,
+    );
+    await t.test(
+        "the units' program prints as it runs",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/leaves-split", split.cpp, {
+                expectedOutput: "2 3 5\n",
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
+test("a small function of numbers with a loop and constant defaults is defined inline, its body taking the defaults as numbers", async (t) => {
+    const noise = (exported: string) => `
+${exported}const GAIN = 0.5;
+function hash(x: number, y: number): number {
+    let h = (x * 374761393 + y * 668265263) | 0;
+    h = (h ^ (h >>> 13)) * 1274126177;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+${exported}function fbm(x: number, y: number, octaves = 4, flip = false): number {
+    let total = 0;
+    let amplitude = 1;
+    let frequency = 1;
+    for (let i = 0; i < octaves; i++) {
+        const sample = hash(Math.floor(x * frequency), Math.floor(y * frequency));
+        if (sample < 0.01) continue;
+        total += sample * amplitude;
+        amplitude *= GAIN;
+        frequency *= 2;
+        if (total > 100) break;
+    }
+    return flip ? -total : total;
+}
+${exported}function twice(x: number): number { return fbm(x, 1) + fbm(x, 2, 3) + fbm(x, 2, undefined, true); }
+`;
+    // No argument, one, an undefined one, one only the run knows undefined
+    // or not, and a call of the function as a value.
+    const calls = `
+const dynamic: unknown[] = [undefined, 2];
+const apply = (f: (x: number, y: number, o?: number) => number, v: number) => f(v, 1, 2);
+console.log(fbm(1.5, 2.5), fbm(1.5, 2.5, 6), fbm(1.5, 2.5, undefined), fbm(1.5, 2.5, 2, true), twice(0.75), apply(fbm, 3), fbm(1, 2, dynamic[0] as number | undefined), fbm(1, 2, dynamic[1] as number | undefined));
+`;
+    const source = noise("") + calls;
+    const { cpp } = compileIrSource(source, { fileName: "leaf-loops.ts" });
+    const numbers =
+        /\[\[maybe_unused\]\] double l\w+_x, \[\[maybe_unused\]\] double l\w+_y, \[\[maybe_unused\]\] double l\w+_octaves, \[\[maybe_unused\]\] bool l\w+_flip/
+            .source;
+    const absent =
+        /\[\[maybe_unused\]\] double l\w+_x, \[\[maybe_unused\]\] double l\w+_y, \[\[maybe_unused\]\] std::optional<double> l\w+_octaves_in, \[\[maybe_unused\]\] std::optional<bool> l\w+_flip_in/
+            .source;
+    // The body and the overload that binds the defaults: each one
+    // prototype and one definition, all inline.
+    const inlineOnly = (unit: string): void => {
+        for (const parameters of [numbers, absent])
+            assert.deepEqual(
+                [
+                    ...unit.matchAll(
+                        new RegExp(
+                            `^(inline )?double f\\w+_fbm\\(${parameters}\\)( \\{|;)$`,
+                            "gm",
+                        ),
+                    ),
+                ].map((match) => [match[1], match[2]]),
+                [
+                    ["inline ", ";"],
+                    ["inline ", " {"],
+                ],
+            );
+    };
+    inlineOnly(cpp);
+    assert.match(cpp, /^inline double f\d+_hash\(.*\) \{$/m);
+    // The body's loop, over the default as the number it takes.
+    assert.match(cpp, /^ {8}for \(; l\d+_i < l\d+_octaves; /m);
+    assert.match(
+        cpp,
+        /^ {4}return f\d+_fbm\(l\d+_x, l\d+_y, l\d+_octaves_in\.has_value\(\) \? \*l\d+_octaves_in : double\(4\.0\), l\d+_flip_in\.has_value\(\) \? \*l\d+_flip_in : bool\(false\)\);$/m,
+    );
+    // A call giving numbers, or nothing, calls the body, the defaults its
+    // constants; one that may give undefined calls the overload.
+    for (const call of [
+        /f\d+_fbm\(1\.5, 2\.5, double\(4\.0\), bool\(false\)\)/,
+        /f\d+_fbm\(1\.5, 2\.5, double\(6\.0\), bool\(false\)\)/,
+        /f\d+_fbm\(1\.5, 2\.5, double\(2\.0\), bool\(true\)\)/,
+        /f\d+_fbm\(l\d+_x, 2\.0, double\(4\.0\), bool\(true\)\)/,
+        /f\d+_fbm\(1\.0, 2\.0, bbl::ir::present<double>\([^\n]*?\), std::nullopt\)/,
+    ])
+        assert.match(cpp, call);
+    await expectNodeOutput(t, "leaf-loops", cpp, source);
+
+    // Units: each one that calls the function defines both with the shared
+    // declarations, and none out of line.
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "leaf-loops-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(join(root, "noise.ts"), noise("export "));
+    writeFileSync(
+        join(root, "field.ts"),
+        `
+import { fbm } from "./noise";
+export function field(values: number[]): number {
+    let total = 0;
+    for (const value of values) total += fbm(value, 1, 2);
+    return total;
+}
+`,
+    );
+    const split = compileIrSource(
+        `
+import { fbm, twice } from "./noise";
+import { field } from "./field";
+console.log(fbm(1.5, 2.5), twice(0.75), field([0.5, 1.5]));
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    const field = split.cppFiles.get("sources/field.cpp");
+    assert.ok(field, [...split.cppFiles.keys()].join());
+    const reaching = [...split.cppFiles.values()].filter((unit) =>
+        /f\w+_fbm\(/.test(unit),
+    );
+    assert.ok(reaching.length >= 2 && reaching.includes(field));
+    for (const unit of reaching) inlineOnly(unit);
+    assert.doesNotMatch(
+        [...split.cppFiles.values()].join("\n"),
+        /^double f\w+_(?:fbm|hash)\(/m,
+    );
+    const expected = nodeRun(
+        `${noise("")}
+function field(values: number[]): number {
+    let total = 0;
+    for (const value of values) total += fbm(value, 1, 2);
+    return total;
+}
+console.log(fbm(1.5, 2.5), twice(0.75), field([0.5, 1.5]));
+`,
+    );
+    assert.equal(expected.uncaught, undefined);
+    await t.test(
+        "the units' program prints as it runs",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(
+                native!,
+                "ir-emit/leaf-loops-split",
+                split.cpp,
+                {
+                    expectedOutput: expected.stdout,
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                },
+            );
+        },
+    );
+});
+
+test("a number converts to 32 bits as ToInt32 and ToUint32 do, whatever its size", (t) => {
+    // Zeros, fractions, the 32-bit and 64-bit integer bounds on both
+    // sides, integers a double holds exactly past them, and no number.
+    const source = `
+const values = [-0, -1.9, -2147483648, 2147483648, 4294967295, 4294967296, -4294967297.9, 9007199254740992 + 1, 1152921504606846976 + 1024, 1180591620717411303424 + 1048576, -9223372036854775808, 9223372036854775808, 1e300, NaN, Infinity, -Infinity];
+function bits(v: number): string {
+    return [v >>> 0, v | 0, ~v, v << 1, v >> 1, v >>> 31, Math.imul(v, 3)].join(" ");
+}
+const i32 = new Int32Array(1);
+const u32 = new Uint32Array(1);
+const i16 = new Int16Array(1);
+const u8 = new Uint8Array(1);
+for (const v of values) {
+    i32[0] = v;
+    u32[0] = v;
+    i16[0] = v;
+    u8[0] = v;
+    console.log(bits(v), i32[0], u32[0], i16[0], u8[0]);
+}
+`;
+    const { cpp } = compileIrSource(source, { fileName: "to-int32.ts" });
+    // The run converts: generation folds none of these.
+    assert.match(cpp, /bbl::js::shift_right_unsigned\(l\d+_v, 0\.0\)/);
+    assert.match(cpp, /bbl::js::bitwise_or\(l\d+_v, 0\.0\)/);
+    assert.match(cpp, /bbl::js::math_imul\(l\d+_v, 3\.0\)/);
+    return expectNodeOutput(t, "to-int32", cpp, source);
 });
 
 test("a shared selector re-reads live parameters, short circuits and keeps exceptions", (t) => {
@@ -276,9 +857,9 @@ console.log(a.size + b.id, all.length, all);
     // property site reads through its inline cache.
     assert.match(
         cpp,
-        /bbl::ir::(?:get(?:_in)?|field_number)\(g\d+_a\.ref\("a"\), (?:shape_\d+\(\), \d+, )?"size"(?:, cache_\d+)?\)/,
+        /bbl::ir::(?:get(?:_in)?|field_number)\(g\d+_a\.ref\("a"\), (?:shape_\d+\(\), \d+, )?"size"(?:, cache_\d+\(\))?\)/,
     );
-    assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\)/);
+    assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\(\)\)/);
     return expectNodeOutput(t, "records", cpp, source);
 });
 
@@ -1689,6 +2270,23 @@ console.log(copy.big === 123456789012345678901234567890n);
     return expectNodeOutput(t, "clone-entries", cpp, source);
 });
 
+test("truth tests read dynamic slots in place and run an accessor only once", (t) => {
+    const source = `
+const item = { enabled: true };
+const flags = [true, false];
+console.log(JSON.stringify(item), JSON.stringify(flags));
+let reads = 0;
+const other = { get enabled() { return ++reads === 1; } };
+function active(v: { enabled: boolean }) { return !v.enabled ? 0 : 1; }
+if (item.enabled && flags[0]) console.log(active(item), active(other), active(other), reads);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "truth-reads.ts" });
+    assert.match(cpp, /bbl::ir::truthy\(bbl::ir::get_in\(/);
+    assert.match(cpp, /bbl::ir::truthy\(bbl::ir::field_in\(/);
+    assert.match(cpp, /bbl::ir::truthy\(bbl::ir::element_in\(/);
+    return expectNodeOutput(t, "truth-reads", cpp, source);
+});
+
 test("checked reads take their values before a later argument mutates the receiver", (t) => {
     const source = `
 const item = { label: "first", count: 7 };
@@ -1715,7 +2313,8 @@ console.log(item.label, item.count, list[0], numbers[1]);
     assert.match(cpp, /bbl::ir::field_in\(/);
     assert.match(cpp, /bbl::ir::field_number_checked\(/);
     assert.match(cpp, /bbl::ir::element_in\(/);
-    assert.match(cpp, /bbl::ir::element_number_checked\(/);
+    assert.match(cpp, /bbl::ir::element_number_checked<float>\(/);
+    assert.match(cpp, /bbl::ir::set_element<float>\(/);
     return expectNodeOutput(t, "read-before-write", cpp, source);
 });
 
@@ -1759,7 +2358,7 @@ function read(i: number) {
 read(-1);
 `;
     const { cpp } = compileIrSource(source, { fileName: "strict-element.ts" });
-    assert.match(cpp, /unbox<double>\(bbl::ir::native_element\(/);
+    assert.match(cpp, /bbl::ir::native_element_unbox<double>\(/);
     return t.test(
         "the representation failure propagates",
         { skip: !native },
@@ -1797,6 +2396,73 @@ sample(box.values, 0);
     const { cpp } = compileIrSource(source, { fileName: "typed-number.ts" });
     assert.match(cpp, /bbl::ir::element_number<float>\(/);
     return expectNodeOutput(t, "typed-number", cpp, source);
+});
+
+test("checked typed reads and numeric writes guard the live array kind", (t) => {
+    const source = `
+function update(a: Float32Array, i: number): number {
+    a[i] = a[i]! + 0.75;
+    return a[i]!;
+}
+const box = { values: new Float32Array([3, 5]) };
+console.log(JSON.stringify(box.values), update(box.values, 1));
+Object.assign(box, { values: new Uint16Array([257, 513]) });
+console.log(update(box.values, 0), box.values[0]);
+Object.assign(box, { values: [9, 11] });
+console.log(update(box.values, 1), box.values[1]);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "typed-access.ts" });
+    assert.match(cpp, /bbl::ir::element_number_checked<float>\(/);
+    assert.match(cpp, /bbl::ir::set_element<float>\(/);
+    return expectNodeOutput(t, "typed-access", cpp, source);
+});
+
+test("typed-array IR preserves constructor identity, union sources and in-place reversal", async (t) => {
+    const programs = irCorpusPrograms();
+    for (const name of [
+        "uint8-clamped-arrays-clamp-and-round-half-to-even",
+        "typed-array-set-and-constructor-sources",
+        "typed-array-spreads-and-reverse",
+    ]) {
+        const program = programs.find((entry) => entry.name === name);
+        assert.ok(program, name);
+        const { cpp } = compileIrSource(program.source, {
+            fileName: `${name}.ts`,
+        });
+        await expectNodeOutput(t, name, cpp, program.source);
+    }
+});
+
+test("typed-array set reads native sources even when the destination escapes", (t) => {
+    const source = `
+function copy(dst: Float32Array, src: Float32Array) { dst.set(src, 1); }
+const out = new Float32Array(7);
+console.log(JSON.stringify(out));
+const input = new Float32Array([0, 1.5, 2]);
+const part = input.subarray(1);
+part.fill(1.5, -2, Infinity);
+copy(out, part);
+const words = new Uint16Array([513, 257]);
+const reversed = words.reverse();
+out.set(reversed, 3);
+const tail: number[] = [7, 8];
+out.set(tail, 5);
+input[1] = 9;
+console.log(out.join(), input[1], reversed === words, words[0]);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "typed-set-source.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::ir::Value& \w+_dst, .*bbl::js::TypedArray<float> \w+_src/,
+    );
+    assert.match(cpp, /bbl::js::typed_array_subarray\(/);
+    assert.match(cpp, /bbl::ir::native_typed_fill\(/);
+    assert.match(cpp, /bbl::js::typed_array_reverse\(/);
+    assert.match(cpp, /bbl::ir::native_typed_from<std::uint16_t>\(/);
+    assert.match(cpp, /Binding<bbl::js::Array<double>>&? \w+_tail/);
+    return expectNodeOutput(t, "typed-set-source", cpp, source);
 });
 
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
@@ -2463,6 +3129,104 @@ int main() {
 });
 
 test(
+    "boxed typed-array set preserves raw bits, overlapping views and offset errors",
+    { skip: !native },
+    () => {
+        const output = runGeneratedProgram(
+            native!,
+            "ir-emit/typed-set",
+            `#include <bblite/ir_runtime.hpp>
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    using namespace bbl;
+    js::U32Array bits{0, 0x7f800123, 0x80000000, 42, 0};
+    const auto src = ir::typed_value(js::F32Array(bits.buffer(), 4, 2));
+    const auto dst = ir::typed_value(js::F32Array(bits.buffer(), 4, 3));
+    ir::typed_set(dst, src, 1.9);
+    assert(bits.load(2) == 0x7f800123 && bits.load(3) == 0x80000000);
+    ir::typed_set(src, ir::typed_subarray(dst, 1, 3), std::numeric_limits<double>::quiet_NaN());
+    assert(bits.load(1) == 0x7f800123 && bits.load(2) == 0x80000000);
+    const auto rejects = [](const ir::Value& target, const ir::Value& source, double offset, const char* name) {
+        try {
+            ir::typed_set(target, source, offset);
+            assert(false);
+        } catch (const js::NamedError& error) {
+            assert(error.name == name);
+        }
+    };
+    rejects(dst, src, 2, "RangeError");
+    rejects(dst, src, -1, "RangeError");
+    rejects(dst, src, std::numeric_limits<double>::infinity(), "RangeError");
+    assert(bits.load(3) == 0x80000000 && bits.load(4) == 0);
+    const auto empty = ir::typed_value(js::F32Array{});
+    ir::typed_set(dst, empty, 3);
+    rejects(dst, empty, 4, "RangeError");
+    const auto missing = [&](double index) {
+        ir::set_element<float>(dst, index, 7.0);
+        assert(std::isnan(ir::element_number<float>(dst, index)));
+        try {
+            static_cast<void>(ir::element_number_checked<float>(dst, index));
+            assert(false);
+        } catch (const std::logic_error&) {
+            // A checked number read must reject undefined, not turn it into NaN.
+        }
+    };
+    missing(3);
+    missing(0.5);
+    static_cast<void>(bits.buffer().detach());
+    missing(0);
+    rejects(dst, empty, 0, "TypeError");
+    rejects(empty, src, 0, "TypeError");
+    js::U16Array words{1, 2, 3, 4};
+    ir::typed_set(ir::typed_value(words), ir::typed_value(js::TypedArray<std::uint8_t>(words.buffer(), 0, 4)));
+    js::U16Array alias{1, 2, 3, 4};
+    ir::native_typed_set(alias, js::TypedArray<std::uint8_t>(alias.buffer(), 0, 4));
+    for (std::size_t i = 0; i < words.size(); ++i)
+        assert(alias.load(i) == words.load(i));
+    // Array-like set reads the original length but converts each slot in order.
+    // A user conversion can replace later numbers and remove the last slot.
+    static js::Array<ir::Value> input;
+    static const ir::Class conversion{
+        "Conversion", nullptr,
+        {{"toString", [](const ir::Value&, ir::Args) {
+             input.resize(2);
+             input[1] = ir::Value(11.5);
+             return ir::Value(std::string("6.25"));
+         }}},
+        {}, nullptr, {}};
+    js::F32Array output(5);
+    for (bool boxed : {true, false}) {
+        input = {ir::make_instance(conversion), ir::Value(2.0), ir::Value(3.0)};
+        if (boxed)
+            ir::typed_set(ir::typed_value(output), ir::Value(input), 1);
+        else
+            ir::native_typed_set(output, input, 1);
+        assert(output.load(0) == 0 && output.load(1) == 6.25f && output.load(2) == 11.5f &&
+               std::isnan(output.load(3)) && output.load(4) == 0);
+    }
+    // An array-like need not be iterable. It reads length and the indexed properties.
+    const auto object = ir::make_object(ir::Shape::literal({"length", "0", "2"}),
+                                        {ir::Value(3.0), ir::Value(1.25), ir::Value(-3.0)});
+    ir::typed_set(ir::typed_value(output), object);
+    assert(output.load(0) == 1.25f && std::isnan(output.load(1)) && output.load(2) == -3.f);
+    js::U8CArray bytes(5);
+    const auto clamped = ir::typed_value(bytes);
+    ir::typed_set(clamped, ir::typed_value(js::F64Array{-1, 2.5, 3.5, 300}), -0.5);
+    ir::typed_set(clamped, ir::Value(js::Array<ir::Value>{ir::Value(7.0)}), 4);
+    assert(bytes.load(0) == 0 && bytes.load(1) == 2 && bytes.load(2) == 4 &&
+           bytes.load(3) == 255 && bytes.load(4) == 7);
+    std::printf("%u %u %u %u\\n", unsigned(words.load(0)), unsigned(words.load(1)),
+                unsigned(words.load(2)), unsigned(words.load(3)));
+}
+`,
+        );
+        assert.equal(output.trim(), "1 0 2 0");
+    },
+);
+
+test(
     "an engine operation's typed-array argument shares the value's buffer, of its element type",
     { skip: !native },
     () => {
@@ -2523,6 +3287,41 @@ int main() {
         assert.equal(
             output.replaceAll("\r\n", "\n"),
             "0 1 TypeError: setThinInstances takes a Float32Array or a Float64Array.\n",
+        );
+    },
+);
+
+test(
+    "an engine operation's optional typed-array argument is none where it is undefined, a TypeError where it is null, held as a value or natively",
+    { skip: !native },
+    () => {
+        const output = runGeneratedProgram(
+            native!,
+            "ir-emit/optional-typed-array-bridge",
+            `#include <bblite/ir_runtime.hpp>
+#include <cstdio>
+
+int main() {
+    const auto values = bbl::ir::make_typed<float>(bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(1.0), bbl::ir::Value(2.0)}));
+    const auto typed = bbl::ir::typed_array<float>(values, "updateMeshGeometry");
+    std::printf("%d %d %d %d\\n",
+        bbl::ir::optional_typed_array<float>(values, "updateMeshGeometry").has_value(),
+        bbl::ir::optional_typed_array<float>(bbl::ir::Value(), "updateMeshGeometry").has_value(),
+        bbl::ir::optional_typed_array<float>(typed, "updateMeshGeometry").has_value(),
+        bbl::ir::optional_typed_array<float>(std::optional<bbl::js::TypedArray<float>>(), "updateMeshGeometry").has_value());
+    for (const auto& other : {bbl::ir::Value(bbl::js::Null{}), bbl::ir::Value(7.0)}) {
+        try {
+            static_cast<void>(bbl::ir::optional_typed_array<float>(other, "updateMeshGeometry"));
+        } catch (const bbl::js::NamedError& error) {
+            std::printf("%s: %s\\n", error.name.c_str(), error.what());
+        }
+    }
+}
+`,
+        );
+        assert.equal(
+            output.replaceAll("\r\n", "\n"),
+            "1 0 1 0\nTypeError: updateMeshGeometry takes a Float32Array.\nTypeError: updateMeshGeometry takes a Float32Array.\n",
         );
     },
 );
@@ -2872,6 +3671,49 @@ console.log(
     assert.match(cpp, /bbl::js::array_set_length\(/);
     assert.doesNotMatch(cpp, /bbl::ir::number_is_finite\(bbl::ir::box\(/);
     return expectNodeOutput(t, "native-debox-parity", cpp, source);
+});
+
+test("updating a counter keeps interface dispatch arguments native", (t) => {
+    const source = `
+interface Item { values: Float32Array }
+interface Reader { read(item: Item): number }
+class IndexReader implements Reader {
+    index = 0;
+    read(item: Item) { return item.values[this.index++]!; }
+}
+const last: Reader = { read: item => item.values[2]! };
+function visit(reader: Reader, item: Item) { return reader.read(item); }
+const first = new IndexReader();
+const item = { values: new Float32Array([3, 5, 7]) };
+console.log(visit(first, item), visit(last, item), visit(first, item));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "update-dispatch.ts" });
+    assert.match(cpp, /bbl::ir::calls_tagged_closure</);
+    assert.match(cpp, /bbl::js::Ref<native_\d+>&? \w+_item/);
+    assert.match(cpp, /bbl::ir::native_typed_from<float>\(/);
+    return expectNodeOutput(t, "update-dispatch", cpp, source);
+});
+
+test("optional native callbacks keep numeric buffers native and skip absent arguments", (t) => {
+    const source = `
+let calls = 0;
+function send(data: Float32Array, cb?: (values: Float32Array, n: number) => void) {
+    cb?.(data, ++calls);
+}
+const data = new Float32Array(2);
+send(data);
+send(data, (values, n) => { values[0] = n; });
+send(data, (values, n) => { values[1] = n + 4; });
+console.log(calls, data[0], data[1]);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "optional-dispatch.ts",
+    });
+    assert.match(
+        cpp,
+        /std::optional<bbl::js::FunctionRef<void\(bbl::js::TypedArray<float>, double\)>>/,
+    );
+    return expectNodeOutput(t, "optional-dispatch", cpp, source);
 });
 
 test("closed-set polymorphic interface dispatch matches Node across classes, capturing closures, and this-reading literals", (t) => {
@@ -3903,4 +4745,1324 @@ test("keeps unchecked DOM element array ?? null and ?. reads dynamic instead of 
         cpp,
         /bbl::ir::unbox_engine<bbl::UiElementHandle>\(bbl::ir::Value\((?:bbl::js::Null\{\})?\)/,
     );
+});
+
+test("speculative tagged-closure dispatch retains self-replacing closures and falls back cleanly", (t) => {
+    const source = `interface Stepper {
+    step(delta: number): number;
+}
+function makeSelfReplacing(seed: number, extraKey: string): Stepper {
+    let n = seed;
+    const obj: Record<string, unknown> = {
+        step(delta: number): number {
+            obj.step = (d: number) => -(d + 100);
+            n += delta;
+            return n;
+        },
+    };
+    obj[extraKey] = 1;
+    return obj as unknown as Stepper;
+}
+function invoke(s: Stepper, delta: number): number {
+    return s.step(delta);
+}
+const key = ["ex", "tra"].join("");
+const stepKey = ["st", "ep"].join("");
+const a = makeSelfReplacing(1, key);
+const fallback: Record<string, unknown> = {};
+fallback[stepKey] = (delta: number): number => delta * 3;
+const items: unknown[] = [a, fallback];
+console.log(
+    invoke(items[0] as Stepper, 4),
+    invoke(items[0] as Stepper, 5),
+    invoke(items[1] as Stepper, 7),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "speculative-self-replace.ts",
+    });
+    assert.match(cpp, /bbl::ir::resolve_tagged_method\(/);
+    assert.match(cpp, /bbl::ir::calls_tagged_closure</);
+    assert.match(cpp, /bbl::ir::call_resolved_tagged\(/);
+    return expectNodeOutput(t, "speculative-self-replace", cpp, source);
+});
+
+test("reads a method before arguments that run code, then calls the typed body of the closure it read, as Node does", (t) => {
+    const source = `interface Stepper {
+    step(delta: number, extra: number): number;
+}
+const log: string[] = [];
+let calls = 0;
+function bump(label: string): number {
+    log.push(label);
+    return ++calls;
+}
+function fail(): number {
+    log.push("fail");
+    throw new Error("argument");
+}
+function makeStepper(seed: number, extraKey: string): Stepper {
+    let n = seed;
+    const obj: Record<string, unknown> = {
+        step(delta: number, extra: number): number {
+            n += delta * 100 + extra;
+            return n;
+        },
+    };
+    obj[extraKey] = 1;
+    return obj as unknown as Stepper;
+}
+function replace(s: Stepper): number {
+    (s as unknown as Record<string, unknown>).step = (delta: number, extra: number): number => -(delta * 100 + extra);
+    return bump("replace");
+}
+function invoke(s: Stepper): number {
+    return s.step(bump("first"), bump("second"));
+}
+function invokeReplacing(s: Stepper): number {
+    return s.step(replace(s), bump("after"));
+}
+function invokeThrowing(s: Stepper): number {
+    return s.step(bump("before"), fail());
+}
+function attempt(run: () => number): string {
+    try {
+        return String(run());
+    } catch (error) {
+        return error instanceof TypeError ? "TypeError" : (error as Error).message;
+    }
+}
+const key = ["ex", "tra"].join("");
+const stepKey = ["st", "ep"].join("");
+const a = makeStepper(1, key);
+const fallback: Record<string, unknown> = {};
+fallback[stepKey] = (delta: number, extra: number): number => delta * 3 + extra;
+const missing: Record<string, unknown> = {};
+missing[key] = 1;
+const items: unknown[] = [a, fallback, missing, null];
+const results = [
+    // The closure the site speculates on: its typed body, the arguments in order.
+    attempt(() => invoke(items[0] as Stepper)),
+    // An argument replaces the method: the one read before it is called.
+    attempt(() => invokeReplacing(items[0] as Stepper)),
+    // The replacement, and another object's function: the call of the method read.
+    attempt(() => invoke(items[0] as Stepper)),
+    attempt(() => invoke(items[1] as Stepper)),
+    // An argument throws after the first ran: nothing is called.
+    attempt(() => invokeThrowing(items[1] as Stepper)),
+    // No method: the arguments run, then the call throws.
+    attempt(() => invoke(items[2] as Stepper)),
+    // No receiver: the read throws before any argument runs.
+    attempt(() => invoke(items[3] as Stepper)),
+];
+console.log(results.join(" "), calls, log.join(","));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "speculative-read-first.ts",
+    });
+    // The receiver, the method read off it, each argument in order, then
+    // the guarded typed body over the method read, else its call.
+    assert.match(
+        cpp,
+        /const bbl::ir::Value&? (t\d+) = [^;]*; const bbl::ir::ResolvedMethod (t\d+) = bbl::ir::resolve_method\(\1, "step", [^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"first"[^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"second"[^;]*\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_step_tag\)\) return f\d+_step\(\5->c0, \3, \4\);[^\n]*return bbl::ir::unbox<double>\(bbl::ir::call_resolved_method\(\2, \1, std::array<bbl::ir::Value, 2>\{bbl::ir::box\(\3\), bbl::ir::box\(\4\)\}\)\); \}\(\)/,
+    );
+    // No argument that runs code is spelled inside a branch or the fallback.
+    assert.doesNotMatch(
+        cpp,
+        /calls_tagged_closure<env_\d+>\(t\d+, &f\d+_step_tag\)\) return [^;]*f\d+_(?:bump|replace|fail)\(/,
+    );
+    return expectNodeOutput(t, "speculative-read-first", cpp, source);
+});
+
+test("D9 generic dynamic/boxing elimination passes preserve exact JS runtime semantics", (t) => {
+    const source = `
+// 1. TypedArray WeakMap/WeakSet native + boxed cross-boundary identity
+const ta = new Float32Array([1, 2, 3]);
+const wm = new WeakMap<object, number>();
+const ws = new WeakSet<object>();
+wm.set(ta, 99);
+ws.add(ta);
+const boxedTa: unknown = ta;
+const crossGet = wm.get(boxedTa as object);
+const crossHas = ws.has(boxedTa as object);
+
+// 2. Frozen DictionarySite: pure read works, mutated frozen throws TypeError
+const pureDict: Record<string, number> = {};
+const frozenPure = Object.freeze(pureDict);
+const pureDictRead = frozenPure["missing"];
+
+const mutDict: Record<string, number> = {};
+const frozenMut = Object.freeze(mutDict);
+let freezeWriteThrew = false;
+try {
+    frozenMut["k"] = 1;
+} catch {
+    freezeWriteThrew = true;
+}
+let freezeDeleteThrew = false;
+const delDict: Record<string, number> = {};
+delDict["a"] = 5;
+Object.freeze(delDict);
+try {
+    delete delDict["a"];
+} catch {
+    freezeDeleteThrew = true;
+}
+
+// 3. Literal vs class neverSet field elision
+interface Opts {
+    a: number;
+    unused?: unknown;
+}
+const lit: Opts = { a: 7 };
+class Box {
+    a = 8;
+    unused?: unknown;
+}
+const inst = new Box();
+const litIn = "unused" in lit;
+const instIn = "unused" in inst;
+
+// 4. if/else-if hoisting & straight-line CSE with getter guard
+let getterCalls = 0;
+class GetterObj {
+    get tag(): string {
+        getterCalls += 1;
+        return getterCalls === 2 ? "hit" : "miss";
+    }
+}
+function testGetter(o: Record<string, unknown>): number {
+    if (o.tag === "never") return 1;
+    else if (o.tag === "hit") return 2;
+    return 0;
+}
+const getterRes = testGetter(new GetterObj() as unknown as Record<string, unknown>);
+
+function testPureCse(o: Record<string, unknown>): number {
+    if (o.kind === "x") return 1;
+    else if (o.kind === "y") return 2;
+    const p = o.v;
+    const q = o.v;
+    return p === q ? 10 : 20;
+}
+const cseRes = testPureCse({ kind: "z", v: 42 });
+
+// 5. optional<undefined, number> local propagation + NaN arithmetic/comparison
+function testOptNum(idx: number): string {
+    const arr = [10, 20];
+    const x: number = arr[idx];
+    const y: number = x;
+    const added = y + 5;
+    const cmp = y >= 0;
+    const strConcat = (y as unknown as string) + "!";
+    return [String(added), String(cmp), strConcat].join(":");
+}
+const optPresent = testOptNum(1);
+const optMissing = testOptNum(5);
+
+console.log(
+    crossGet,
+    crossHas,
+    pureDictRead,
+    freezeWriteThrew,
+    freezeDeleteThrew,
+    lit.unused,
+    litIn,
+    instIn,
+    getterRes,
+    getterCalls,
+    cseRes,
+    optPresent,
+    optMissing,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "d9-runtime-parity.ts",
+    });
+    return expectNodeOutput(t, "d9-runtime-parity", cpp, source);
+});
+
+test("native-value dictionaries return undefined for missing keys across lookups, optional chains, property reads, and logical assignments", (t) => {
+    const source = `
+type TradeTable = Record<string, readonly string[]>;
+const SCOPE = Object.freeze({
+    constants: Object.freeze<TradeTable>({
+        alpha: ["steward", "baker"],
+    }),
+});
+function omitted(trades: readonly string[] | undefined): boolean {
+    return trades !== undefined && trades.length > 0;
+}
+const GOODS: Record<string, { label: string }> = {
+    bread: { label: "Loaf" },
+};
+function lookupGood(key: string): string {
+    const item = GOODS[key];
+    return item ? item.label : "none";
+}
+const BUCKETS: Record<string, string[]> = {
+    a: ["x"],
+};
+function ensureBucket(key: string, item: string): number {
+    const list = (BUCKETS[key] ??= []);
+    list.push(item);
+    return list.length;
+}
+const propHit = GOODS.bread;
+const propMiss = GOODS.missing;
+const andMiss = (BUCKETS["missing"] &&= ["y"]);
+const andHit = (BUCKETS["a"] &&= ["replaced"]);
+let assignTarget: string[] = ["init"];
+const assignExprMiss = (assignTarget = BUCKETS["missing"]);
+let nullishTarget: string[] | null = null;
+const nullishExprMiss = (nullishTarget ??= BUCKETS["missing"]);
+let orTarget: string[] | null = null;
+const orExprMiss = (orTarget ||= BUCKETS["missing"]);
+let nullableGood: { label: string } | null = null;
+nullableGood = GOODS["missing"];
+const nullableGoodMissing = nullableGood === undefined;
+nullableGood = null;
+const nullableGoodNull = nullableGood === null;
+nullableGood = GOODS["bread"];
+const nullableGoodHit = nullableGood ? nullableGood.label : "none";
+let nullableBucket: string[] | null = null;
+nullableBucket = BUCKETS["missing"];
+const nullableBucketMissing = nullableBucket === undefined;
+nullableBucket = null;
+const nullableBucketNull = nullableBucket === null;
+nullableBucket = BUCKETS["a"];
+const nullableBucketHit = nullableBucket ? nullableBucket.join(",") : "none";
+console.log(
+    omitted(SCOPE.constants["alpha"]),
+    omitted(SCOPE.constants["roamEpisodeSeconds"]),
+    SCOPE.constants["alpha"]?.includes("baker") ?? false,
+    SCOPE.constants["missing"]?.includes("baker") ?? false,
+    lookupGood("bread"),
+    lookupGood("missing"),
+    propHit ? propHit.label : "none",
+    propMiss ? propMiss.label : "none",
+    ensureBucket("a", "y"),
+    ensureBucket("b", "z"),
+    BUCKETS["b"]?.join(",") ?? "none",
+    andMiss === undefined,
+    andHit?.join(",") ?? "none",
+    assignExprMiss === undefined,
+    nullishExprMiss === undefined,
+    orExprMiss === undefined,
+    nullableGoodMissing,
+    nullableGoodNull,
+    nullableGoodHit,
+    nullableBucketMissing,
+    nullableBucketNull,
+    nullableBucketHit,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-dictionary-missing-keys.ts",
+    });
+    assert.match(cpp, /bbl::ir::record_find\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::record_get\(/);
+    return expectNodeOutput(t, "native-dictionary-missing-keys", cpp, source);
+});
+
+test("D10 passes preserve JS runtime parity", async (t) => {
+    const source = `
+// 1. TypedArray length construction via static number (present, undefined->0, negative->RangeError)
+function testTypedLen(idx: number): string {
+    const sizes = [3, -2];
+    const n: number = sizes[idx];
+    try {
+        const ta = new Float32Array(n);
+        return "len:" + ta.length;
+    } catch (e) {
+        return "err:" + (e instanceof RangeError);
+    }
+}
+const tlOk = testTypedLen(0);
+const tlUndef = testTypedLen(5);
+const tlNeg = testTypedLen(1);
+
+// 2. Native Promise<T>.prototype.then / .catch / .finally
+interface Item {
+    label: string;
+    value: number;
+}
+async function makeItem(fail: boolean): Promise<Item> {
+    if (fail) throw new Error("boom");
+    return { label: "ok", value: 21 };
+}
+async function makeNum(fail: boolean): Promise<number> {
+    if (fail) throw new Error("num-boom");
+    return 7;
+}
+const log: string[] = [];
+async function runAsync(): Promise<void> {
+await makeItem(false).then((it) => {
+    log.push("then:" + it.label + ":" + it.value);
+});
+await makeItem(true).then(
+    (it) => {
+        log.push("unexpected:" + it.label);
+    },
+    (err) => {
+        log.push("rej:" + (err instanceof Error ? err.message : String(err)));
+    },
+);
+makeItem(true).catch((err) => {
+    log.push("discard-catch:" + (err instanceof Error ? err.message : String(err)));
+});
+const caughtNum = await makeNum(false).catch(() => -1);
+const caughtErrNum = await makeNum(true).catch(() => -1);
+const finallyNum = await makeNum(false).finally(() => {
+    log.push("finally-ran");
+});
+console.log(
+    tlOk,
+    tlUndef,
+    tlNeg,
+    caughtNum,
+    caughtErrNum,
+    finallyNum,
+    log.join(";"),
+    optHit,
+    optMiss,
+    spTrue,
+    spFalse,
+    cl1,
+    cl2,
+);
+}
+
+// 3. Compositional optional<undefined, P>, neverSet read, optional return
+interface OptHolder {
+    a: number;
+    neverWritten?: number;
+}
+function fetchNum(arr: number[], i: number): number {
+    return arr[i];
+}
+function testOptional(arr: number[], f32: Float32Array, idx: number, flag: boolean): string {
+    const h: OptHolder = { a: 1 };
+    const r1: number = fetchNum(arr, idx);
+    const r2: number = flag ? arr[idx] : 99;
+    const r3: number = f32[idx];
+    const r4: number = flag ? (h.neverWritten as number) : 5;
+    return [String(r1), String(r2), String(r3), String(r4)].join(",");
+}
+const f32Arr = new Float32Array([1.5, 2.5]);
+const optHit = testOptional([10, 20], f32Arr, 1, true);
+const optMiss = testOptional([10, 20], f32Arr, 5, true);
+
+// 4. Native struct & dictionary spread into dynamic object literals + own-key parity
+function testSpread(k: string, flag: boolean): string {
+    const s = { "2": "two", x: "ex", "0": "zero" };
+    const dict: Record<string, number> = {};
+    dict["b"] = 2;
+    dict["1"] = 1;
+    dict["a"] = 3;
+    const d1: Record<string, unknown> = { ...s, [k]: "added" };
+    const d2: Record<string, unknown> = { ...dict, [k]: 99 };
+    const optStruct = flag ? { a: 10, b: 20 } : { b: 30 };
+    const d3: Record<string, unknown> = { ...optStruct, [k]: 1 };
+    const explicitUndef = flag ? { a: undefined as number | undefined, b: 1 } : { b: 2 };
+    const d4: Record<string, unknown> = { ...explicitUndef, [k]: 1 };
+    return [
+        Object.keys(d1).join(","),
+        Object.keys(d2).join(","),
+        String("a" in d3),
+        String("a" in d4),
+    ].join("|");
+}
+const spTrue = testSpread("z", true);
+const spFalse = testSpread("z", false);
+
+// 5. Callable FunctionRef vs unknown closure isolation
+function testClosures(flag: boolean): number {
+    const f1 = (x: number): number => x + 10;
+    const f2 = (x: number): number => x * 3;
+    const cb: (x: number) => number = flag ? f1 : f2;
+    const u1 = (): number => 1;
+    const u2 = (s: string): number => s.length;
+    const boxed: unknown = flag ? u1 : u2;
+    return cb(4) + (typeof boxed === "function" ? 1 : 0);
+}
+const cl1 = testClosures(true);
+const cl2 = testClosures(false);
+
+void runAsync();
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "d10-runtime-parity.ts",
+    });
+    return expectNodeOutput(t, "d10-runtime-parity", cpp, source, {
+        settled: true,
+    });
+});
+
+test("tuple-array non-null assertions and unchecked struct(absent:none) | null locals match Node", (t) => {
+    const source = `
+const TINTS: readonly (readonly [number, number])[] = [
+    [1.5, 2.5],
+    [3.5, 4.5],
+];
+function planAsserted(flag: boolean, idx: number): string {
+    const tint = flag ? TINTS[idx]! : null;
+    if (tint === null) return "null";
+    if (tint === undefined) return "undef";
+    return String(tint[0] + tint[1]);
+}
+function planUnchecked(flag: boolean, idx: number): string {
+    const tint: readonly [number, number] | null = flag ? TINTS[idx] : null;
+    if (tint === null) return "null";
+    if (tint === undefined) return "undef";
+    return String(tint[0] + tint[1]);
+}
+console.log(
+    planAsserted(true, 0),
+    planAsserted(false, 0),
+    planUnchecked(true, 1),
+    planUnchecked(true, 5),
+    planUnchecked(false, 0),
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "tuple-array-nonnull-and-both-parity.ts",
+    });
+    return expectNodeOutput(
+        t,
+        "tuple-array-nonnull-and-both-parity",
+        cpp,
+        source,
+    );
+});
+
+test("non-null struct array length growth, sparse writes, pop/shift/find/&&=/for-of holes, and nullable struct arrays match Node", (t) => {
+    const source = `
+interface Host {
+    key: number;
+    visible: boolean;
+}
+interface NullableItem {
+    id: number;
+}
+const hosts: Host[] = [];
+function sync(n: number): string {
+    hosts.length = n;
+    for (let i = 0; i < n; i++) {
+        const host = hosts[i] ?? (hosts[i] = { key: 0, visible: false });
+        host.key = (i + 1) * 10;
+        host.visible = i % 2 === 0;
+    }
+    return hosts.map((h) => h.key + ":" + (h.visible ? "1" : "0")).join(",");
+}
+const first = sync(2);
+const grown = sync(3);
+const shrunk = sync(1);
+const foundHit = hosts.find((h) => h.key === 10)?.key ?? -1;
+const foundMiss = hosts.find((h) => h.key === 999)?.key ?? -1;
+
+const sparse: Host[] = [];
+sparse[2] = { key: 99, visible: true };
+const sparse0 = sparse[0] === undefined ? "hole" : String(sparse[0].key);
+const andAssign = (sparse[0] &&= { key: 5, visible: false });
+const andAssignRes = andAssign === undefined ? "hole" : String(andAssign.key);
+const loopSeen: string[] = [];
+for (let h of sparse) {
+    if (loopSeen.length === 99) h = sparse[5];
+    loopSeen.push(h === undefined ? "hole" : String(h.key));
+}
+const shifted = sparse.shift();
+const shiftRes = shifted === undefined ? "hole" : String(shifted.key);
+sparse.length = 4;
+const popped = sparse.pop();
+const popRes = popped === undefined ? "hole" : String(popped.key);
+
+const nullable: (NullableItem | null)[] = [];
+nullable.push(null);
+nullable.push({ id: 7 });
+nullable.push(null);
+function tag(item: NullableItem | null | undefined): string {
+    if (item === null) return "null";
+    if (item === undefined) return "undef";
+    return String(item.id);
+}
+const n0 = tag(nullable[0]);
+const n1 = tag(nullable[1]);
+const n5 = tag(nullable[5]);
+const nPop = tag(nullable.pop());
+const nShift = tag(nullable.shift());
+console.log(
+    first,
+    grown,
+    shrunk,
+    foundHit,
+    foundMiss,
+    sparse0,
+    andAssignRes,
+    loopSeen.join("/"),
+    shiftRes,
+    popRes,
+    n0,
+    n1,
+    n5,
+    nPop,
+    nShift,
+);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-array-holes-and-nulls-parity.ts",
+    });
+    return expectNodeOutput(
+        t,
+        "struct-array-holes-and-nulls-parity",
+        cpp,
+        source,
+    );
+});
+
+test("variant holding FunctionRef and false preserves typeof and invocation parity with Node", (t) => {
+    const source = `
+function run(mode: number, bias: number): string {
+    const add = (x: number): number => x + bias;
+    const mul = (x: number): number => x * bias;
+    const cb: ((x: number) => number) | false =
+        mode === 0 ? false : mode === 1 ? add : mul;
+    const kind = typeof cb;
+    const isFn = typeof cb === "function";
+    const value = typeof cb === "function" ? cb(10) : -1;
+    return kind + ":" + String(isFn) + ":" + String(value);
+}
+console.log(run(0, 3), run(1, 3), run(2, 3));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "variant-function-ref-typeof-parity.ts",
+    });
+    assert.match(cpp, /bbl::js::FunctionRef<double\(double\)>/);
+    assert.match(cpp, /bbl::ir::variant_type_of\(/);
+    return expectNodeOutput(
+        t,
+        "variant-function-ref-typeof-parity",
+        cpp,
+        source,
+    );
+});
+
+test("keeps a typed array native while a typed array views its buffer, as Node does", (t) => {
+    const source = `
+const hashFloats = new Float64Array(2);
+const hashLanes = new Int32Array(hashFloats.buffer);
+function hash(x: number, z: number): number {
+    hashFloats[0] = x;
+    hashFloats[1] = z;
+    return (hashLanes[0]! ^ hashLanes[1]!) + (hashLanes[2]! ^ hashLanes[3]!);
+}
+function bits(): number {
+    const f = new Float64Array(2);
+    const i = new Int32Array(f.buffer);
+    f[0] = 1.5;
+    return i[0]! | i[1]!;
+}
+function ranges(): string {
+    const f = new Float64Array(2);
+    const high = new Uint8Array(f.buffer, 12, 4);
+    const words = new Uint16Array(f.buffer, f.byteOffset + 8);
+    high[3] = 0x40;
+    high[2] = 0x08;
+    return [f[1]!, f.length, f.byteLength, f.byteOffset, high.byteOffset, high.length, words.length, words[3]!].join(",");
+}
+console.log(bits(), hash(1.5, -2.25), hash(0, 0), ranges());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "typed-buffer-view.ts",
+    });
+    // The viewed arrays stay native: neither a dynamic element store nor a
+    // dynamic buffer read.
+    assert.doesNotMatch(cpp, /bbl::ir::set_element/);
+    assert.doesNotMatch(cpp, /bbl::ir::native_typed_view</);
+    assert.match(cpp, /bbl::js::TypedArray<double>>? g\w*_hashFloats\b/);
+    assert.match(cpp, /bbl::js::TypedArray<std::int32_t>\([^;]*\.buffer\(\)\)/);
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<std::uint8_t>\([^;]*\.buffer\(\), 12\.0, 4\.0\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<std::uint16_t>\([^;]*\.buffer\(\), [^;]*\)/,
+    );
+    return expectNodeOutput(t, "typed-buffer-view", cpp, source);
+});
+
+test("calls the typed body of a closure a dynamically held function value is, another function dynamically, as Node does", (t) => {
+    const source = `
+type Op = (x: number) => number;
+function scale(k: number): Op {
+    return (x: number): number => x * k;
+}
+function apply(fn: unknown, x: number): number {
+    return (fn as Op)(x) + 1;
+}
+let calls = 0;
+function bump(): number {
+    return ++calls;
+}
+function biased(fn: unknown, x: number): number {
+    return (fn as (x: number, extra: number) => number)(x, bump());
+}
+function receiver(fn: unknown): string {
+    return (fn as () => string)();
+}
+let total = 0;
+for (let i = 0; i < 4; i++) total += apply(scale(i), i);
+total += apply((x: number): number => x - 100, 7);
+total += apply(Math.abs, -7);
+const withDefault = (x: number, bias = 10): number => x + bias;
+total += biased(withDefault, 2) + biased(Math.abs, -3);
+const self = function (this: unknown): string {
+    return typeof this;
+};
+console.log(total, calls, receiver(self), receiver(() => "arrow"));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "speculative-value-call.ts",
+    });
+    // Each closure the parameter may hold: its typed body over its
+    // environment, the number passed and returned unboxed.
+    assert.match(
+        cpp,
+        /\[&\]\(const bbl::ir::Value& (t\d+)\) -> double \{ if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\1, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<env_\d+>\(\1, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(\2->c0, l\d+_x\);/,
+    );
+    // Another function (`Math.abs`): the dynamic call, its result unboxed.
+    assert.match(
+        cpp,
+        /return bbl::ir::unbox<double>\(bbl::ir::call\(t\d+, bbl::ir::Value\(\), std::array<bbl::ir::Value, 1>\{bbl::ir::box\(l\d+_x\)\}\)\); \}\(l\d+_fn\)/,
+    );
+    // A defaulted parameter takes the argument present; a function reading
+    // `this` takes undefined, as the dynamic call gives it.
+    assert.match(
+        cpp,
+        /calls_tagged_closure<env_\d+>\(t\d+, &f\d+_withDefault_tag\)\) return f\d+_withDefault\(l\d+_x, std::optional<double>\(f\d+_bump\(\)\)\);/,
+    );
+    assert.match(
+        cpp,
+        /calls_tagged_closure<env_\d+>\(t\d+, &f\d+_self_tag\)\) return f\d+_self\(bbl::ir::Value\(\)\);/,
+    );
+    return expectNodeOutput(t, "speculative-value-call", cpp, source);
+});
+
+test("writes and reads a typed array held as a value through a native handle of its elements, one object to every holder, as Node does", (t) => {
+    const source = `
+function poke(value: unknown): void {
+    (value as Float32Array)[2] = 42;
+}
+function build(count: number, sink: unknown[]): Float32Array {
+    const data = new Float32Array(count);
+    const bytes = new Uint8Array(count);
+    for (let i = 0; i < count; i++) {
+        data[i] = i * 0.5;
+        bytes[i] = i * 100;
+    }
+    const holder: Record<string, unknown> = {};
+    holder[["da", "ta"].join("")] = data;
+    sink.push(holder, data, bytes);
+    poke(holder["data"]);
+    data[count] = 5;
+    bytes[1]++;
+    let sum = 0;
+    for (let i = 0; i <= count; i++) sum += data[i]! + bytes[i]!;
+    sink.push(sum, data[count] === undefined);
+    return data;
+}
+const sink: unknown[] = [];
+const made = build(4, sink);
+const held = (sink[0] as Record<string, unknown>)["data"] as Float32Array;
+held[1] = 9;
+console.log(made === held, made === sink[1], made[1], made[2], (sink[2] as Uint8Array)[3], sink[3], sink[4]);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "typed-value-handle.ts",
+    });
+    // The arrays escape (a dynamic object, an unknown list, a returned
+    // value hold them): each is one dynamic object, and its function's
+    // number stores and reads go through a native handle sharing its
+    // elements.
+    assert.match(
+        cpp,
+        /bbl::ir::Value (l\d+_data) = bbl::ir::make_typed<float>\([^;]*\);\s+\[\[maybe_unused\]\] bbl::js::TypedArray<float> \1_typed = bbl::ir::typed_array<float>\(\1, "A typed array"\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<std::uint8_t> (l\d+_bytes)_typed = bbl::ir::typed_array<std::uint8_t>\(\1, "A typed array"\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::typed_array_write\(l\d+_data_typed, t\d+, \(l\d+_i \* 0\.5\)\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::typed_array_write\(l\d+_bytes_typed, t\d+, \(l\d+_i \* 100\.0\)\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::number_at\(l\d+_data_typed, l\d+_i\) \+ bbl::js::number_at\(l\d+_bytes_typed, l\d+_i\)/,
+    );
+    // Another holder of the object (a parameter, a global) stores dynamically.
+    assert.match(cpp, /bbl::ir::set_element<float>\(t\d+, t\d+, 42\.0\);/);
+    assert.doesNotMatch(cpp, /set_element<float>\([^;]*l\d+_i/);
+    return expectNodeOutput(t, "typed-value-handle", cpp, source);
+});
+
+test("loops over a native array a binding keeps by reference, a captured one its closure only reads taken by reference, as Node does", (t) => {
+    const source = `
+function total(values: number[]): () => number {
+    return () => {
+        let sum = 0;
+        for (const v of values) sum += v;
+        return sum;
+    };
+}
+function grower(values: number[]): () => number {
+    return () => {
+        let sum = 0;
+        for (const v of values) {
+            if (v === 1 && values.length < 6) values.push(9);
+            sum += v;
+        }
+        return sum;
+    };
+}
+function swapped(values: number[]): number {
+    let current = values;
+    let sum = 0;
+    for (const v of current) {
+        sum += v;
+        if (v === 2) current = [100];
+    }
+    return sum + current.length;
+}
+async function waited(values: number[]): Promise<number> {
+    let sum = 0;
+    for (const v of values) sum += await Promise.resolve(v);
+    return sum;
+}
+const xs = [1, 2, 3];
+const sum = total(xs);
+const grow = grower(xs);
+xs.push(4);
+console.log(sum(), grow(), sum(), swapped(xs));
+waited(xs).then((n) => console.log(n));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "for-of-array-binding.ts",
+    });
+    // A closure that only loops over its captured array takes it by
+    // reference, and the loop holds that binding by reference.
+    assert.match(
+        cpp,
+        /double f\d+_anonymous\(\[\[maybe_unused\]\] const bbl::js::Array<double>& (l\d+_values)\) \{\s+\[\[maybe_unused\]\] double l\d+_sum = 0\.0;\s+\{\s+const auto& t\d+ = \1;/,
+    );
+    // One that pushes takes its own handle; its binding still keeps its
+    // value, so the loop sees the growth through it.
+    assert.match(
+        cpp,
+        /double f\d+_anonymous\(\[\[maybe_unused\]\] bbl::js::Array<double> (l\d+_values)\) \{\s+\[\[maybe_unused\]\] double l\d+_sum = 0\.0;\s+\{\s+const auto& t\d+ = \1;/,
+    );
+    // A reassigned binding, and a loop that awaits, keep a handle of their own.
+    assert.match(cpp, /const auto t\d+ = bbl::ir::read_now\(l\d+_current\);/);
+    assert.match(
+        cpp,
+        /f\d+_waited_async\(\[\[maybe_unused\]\] bbl::js::Array<double> (l\d+_values)\) \{\s+\[\[maybe_unused\]\] double l\d+_sum = 0\.0;\s+\{\s+const auto t\d+ = \1;/,
+    );
+    return expectNodeOutput(t, "for-of-array-binding", cpp, source, {
+        settled: true,
+    });
+});
+
+test("evaluates once an argument a dispatch target omits, for function values and closed methods of differing arity, as Node does", (t) => {
+    const source = `
+let calls = 0;
+function bump(): number {
+    return ++calls;
+}
+function pick(two: boolean): unknown {
+    return two
+        ? (x: number, y: number): number => x + y
+        : (x: number): number => x + 1;
+}
+function apply(fn: unknown, x: number): number {
+    return (fn as (x: number, y: number) => number)(x, bump());
+}
+interface Op {
+    run(x: number, y: number): number;
+}
+class Inc implements Op {
+    run(x: number): number {
+        return x + 1;
+    }
+}
+class Add implements Op {
+    run(x: number, y: number): number {
+        return x + y;
+    }
+}
+function run(op: Op, x: number): number {
+    return op.run(x, bump());
+}
+const one = apply(pick(false), 10);
+const afterOne = calls;
+const two = apply(pick(true), 10);
+const other = apply(Math.abs, -5);
+const ops: Op[] = [new Inc(), new Add()];
+const inc = run(ops[0]!, 20);
+const afterInc = calls;
+console.log(one, afterOne, two, other, inc, afterInc, run(ops[1]!, 20), calls);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "dispatch-omitted-argument.ts",
+    });
+    // The one-parameter closure's branch spells no second argument: it is
+    // evaluated before the dispatch, for every branch and the fallback.
+    assert.match(
+        cpp,
+        /auto (t\d+) = f\d+_bump\(\); return \[&\]\(const bbl::ir::Value& (t\d+)\) -> double \{ if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x, \1\); if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x\); return bbl::ir::unbox<double>\(bbl::ir::call\(\2, bbl::ir::Value\(\), std::array<bbl::ir::Value, 2>\{bbl::ir::box\(l\d+_x\), bbl::ir::box\(\1\)\}\)\); \}/,
+    );
+    // A closed set of methods, one taking fewer parameters, as well.
+    assert.match(
+        cpp,
+        /auto (t\d+) = f\d+_bump\(\); return \[&\]\(const bbl::ir::Value& object\) -> double \{[^;]*; if \(bbl::ir::calls_method\(resolved_, &f\d+_Inc_run_thunk\)\) return f\d+_Inc_run\(object, l\d+_x\); if \(bbl::ir::calls_method\(resolved_, &f\d+_Add_run_thunk\)\) return f\d+_Add_run\(object, l\d+_x, \1\);/,
+    );
+    assert.doesNotMatch(cpp, /_anonymous\([^;]*f\d+_bump\(\)/);
+    return expectNodeOutput(t, "dispatch-omitted-argument", cpp, source);
+});
+
+test("keeps the dynamic call of a function value whose argument awaits where no statement holds the await, as Node does", (t) => {
+    const source = `
+function pick(two: boolean): unknown {
+    return two
+        ? (x: number): number => x * 2
+        : (x: number): number => x + 1;
+}
+let served = 0;
+async function next(): Promise<number> {
+    return ++served;
+}
+async function rounds(fn: unknown): Promise<number> {
+    let count = 0;
+    while ((fn as (x: number) => number)(await next()) < 8) count++;
+    return count + (fn as (x: number) => number)(await next());
+}
+rounds(pick(false)).then((n) => console.log(n, served));
+rounds(pick(true)).then((n) => console.log(n, served));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "speculative-value-call-await.ts",
+    });
+    // A loop's test awaits in place: no dispatch lambda holds the co_await.
+    assert.match(
+        cpp,
+        /for \(; bbl::ir::unbox<double>\(bbl::ir::call\(l\d+_fn, bbl::ir::Value\(\), std::array<bbl::ir::Value, 1>\{bbl::ir::box\(\(co_await f\d+_next_async\(\)\)\)\}\)\) < 8\.0; \)/,
+    );
+    assert.doesNotMatch(cpp, /calls_tagged_closure[^\n]*co_await/);
+    // An await a statement holds leaves the call its guarded dispatch.
+    assert.match(
+        cpp,
+        /double (l\d+___await_\d+) = \(co_await f\d+_next_async\(\)\);[\s\S]*?calls_tagged_closure<env_\d+>\(t\d+, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(\1\);/,
+    );
+    return expectNodeOutput(t, "speculative-value-call-await", cpp, source, {
+        settled: true,
+    });
+});
+
+test("copies the captures of a native closure called through a place its body replaces, a looped array kept alive, as Node does", (t) => {
+    const source = `
+let onStep: () => void = () => {};
+function makeReader(xs: number[]): () => number {
+    return () => {
+        let sum = 0;
+        for (const x of xs) {
+            sum += x;
+            onStep();
+        }
+        return sum;
+    };
+}
+function makeListed(xs: number[]): () => number {
+    return () => {
+        let sum = 0;
+        for (const x of xs) {
+            sum += x;
+            onStep();
+        }
+        return sum;
+    };
+}
+interface Holder {
+    cb: () => number;
+}
+function stable(): number {
+    const reader = makeReader([100, 200]);
+    return reader();
+}
+let cb = makeReader([1, 2, 3]);
+const holder: Holder = { cb: makeReader([4, 5, 6]) };
+const cbs = [makeListed([7, 8, 9])];
+let steps = 0;
+onStep = (): void => {
+    steps++;
+    if (steps > 12) return;
+    cb = makeReader([10 * steps, 20, 30]);
+    holder.cb = makeReader([40, 50 * steps, 60]);
+    for (let i = 0; i < 8; i++) cbs.push(makeListed([steps, i, 70]));
+};
+const first = cb();
+const held = holder.cb();
+const listed = cbs[0]!();
+console.log(first, held, listed, cb(), holder.cb(), cbs[1]!(), cbs.length, steps, stable());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "closure-capture-alias.ts",
+    });
+    // The closure only loops over its array: it takes it by reference and
+    // its loop binds that reference.
+    assert.match(
+        cpp,
+        /double (f\d+)_anonymous\(\[\[maybe_unused\]\] const bbl::js::Array<double>& (l\d+_xs)\) \{\s+\[\[maybe_unused\]\] double l\d+_sum = 0\.0;\s+\{\s+const auto& t\d+ = \2;/,
+    );
+    // Called through a global or a field, which its body reassigns, it
+    // takes a copy of the capture; through a local nothing else writes,
+    // the capture itself.
+    assert.match(
+        cpp,
+        /f\d+_anonymous\(bbl::js::Array<double>\(g\d+_cb\.ref\("cb"\)\.c0\)\)/,
+    );
+    assert.match(
+        cpp,
+        /f\d+_anonymous\(bbl::js::Array<double>\(g\d+_holder\.ref\("holder"\)->f0_cb\.c0\)\)/,
+    );
+    assert.match(cpp, /return f\d+_anonymous\(l\d+_reader\.c0\);/);
+    assert.doesNotMatch(cpp, /_anonymous\(g\d+_\w+[^,()]*\.c0\)/);
+    return expectNodeOutput(t, "closure-capture-alias", cpp, source);
+});
+
+test("returns a new object literal by value to the callers that only read its fields, as Node does", (t) => {
+    const source = `interface Hit { d2: number; t: number; x: number; z: number }
+function segmentDistance2(px: number, pz: number, ax: number, az: number, bx: number, bz: number): Hit {
+    const dx = bx - ax, dz = bz - az;
+    const length2 = dx * dx + dz * dz;
+    const t = length2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / length2)) : 0;
+    const x = ax + dx * t, z = az + dz * t;
+    return { d2: (px - x) ** 2 + (pz - z) ** 2, t, x, z };
+}
+function nearest(points: number[], px: number, pz: number): string {
+    let best = Infinity, at = -1, along = 0;
+    for (let i = 0; i + 3 < points.length; i += 2) {
+        const { d2, t } = segmentDistance2(px, pz, points[i]!, points[i + 1]!, points[i + 2]!, points[i + 3]!);
+        if (d2 < best) { best = d2; at = i / 2; along = t; }
+    }
+    return at + ":" + best.toFixed(3) + ":" + along.toFixed(3);
+}
+function projected(px: number, pz: number): number {
+    const hit = segmentDistance2(px, pz, 0, 0, 10, 0);
+    hit.x += hit.t;
+    return hit.x + hit.z + segmentDistance2(px, pz, 0, 0, 0, 10).d2;
+}
+console.log(nearest([0, 0, 4, 0, 4, 4, 0, 4], 3, 1), projected(2, 5));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-by-value.ts",
+    });
+    // The body returns its struct by value. The function a value or an
+    // escaping call would take allocates through it: nothing here calls it.
+    assert.match(cpp, /\nnative_\d+ f\d+_segmentDistance2_struct\(/);
+    assert.match(cpp, /return native_\d+\{\.f0_d2 = /);
+    assert.match(
+        cpp,
+        /return bbl::js::make_ref<native_\d+>\(f\d+_segmentDistance2_struct\(/,
+    );
+    assert.equal(cpp.match(/make_ref<native_\d+>/g)?.length, 1);
+    assert.equal(cpp.match(/f\d+_segmentDistance2\(/g)?.length, 2);
+    // A destructured result, a local and a field read at once hold the struct itself.
+    for (const name of ["tmp", "hit"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `native_(\\d+) (l\\d+_${name})_struct = [^\\n]*f\\d+_segmentDistance2_struct\\([^\\n]*;\\s+\\[\\[maybe_unused\\]\\] native_\\1\\* const \\2 = &\\2_struct;`,
+            ),
+        );
+    assert.match(cpp, /f\d+_segmentDistance2_struct\([^;]*\)\.f0_d2/);
+    return expectNodeOutput(t, "struct-by-value", cpp, source);
+});
+
+test("holds an object literal only its function's field reads and stores reach on the stack, as Node does", (t) => {
+    const source = `function centroid(values: number[]): string {
+    const sum = { x: 0, y: 0, count: 0 };
+    for (let i = 0; i + 1 < values.length; i += 2) {
+        const point = { x: values[i]!, y: values[i + 1]! };
+        sum.x += point.x;
+        sum.y += point.y;
+        sum.count++;
+    }
+    const label = { text: "c", parts: [sum.x / sum.count, sum.y / sum.count] };
+    label.text += "=";
+    label.parts.push(sum.count);
+    return label.text + label.parts.join(",");
+}
+console.log(centroid([1, 2, 3, 4, 5, 9]), centroid([]));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-on-stack.ts",
+    });
+    assert.doesNotMatch(cpp, /make_ref<native_/);
+    for (const name of ["sum", "point", "label"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `native_(\\d+) (l\\d+_${name})_struct = native_\\1\\{[^;]*\\};\\s+\\[\\[maybe_unused\\]\\] native_\\1\\* const \\2 = &\\2_struct;`,
+            ),
+        );
+    assert.match(cpp, /l\d+_sum->f2_count\b/);
+    return expectNodeOutput(t, "struct-on-stack", cpp, source);
+});
+
+test("keeps an object another holder, a comparison, a call or a closure can reach one allocated object, as Node does", (t) => {
+    const source = `interface P { x: number; y: number }
+function makeStored(x: number, y: number): P { return { x, y }; }
+function makeCompared(x: number, y: number): P { return { x, y }; }
+function makeDynamic(x: number, y: number): P { return { x, y }; }
+function makeShared(x: number, y: number): P { return { x, y }; }
+function grow(p: P): void { p.x *= 10; }
+function inArray(): string {
+    const list: P[] = [];
+    const stored = makeStored(1, 2);
+    list.push(stored);
+    stored.x = 5;
+    return list[0]!.x + ":" + (list[0] === stored);
+}
+function inMap(): number {
+    const keyed = { x: 1, y: 2 };
+    const map = new Map<string, P>();
+    map.set("k", keyed);
+    keyed.x = 4;
+    return map.get("k")!.x;
+}
+function inObject(): number {
+    const inner = { x: 1, y: 2 };
+    const holder = { inner };
+    holder.inner.x = 9;
+    return inner.x;
+}
+function inUnknowns(): number {
+    const boxed = { x: 1, y: 2 };
+    const all: unknown[] = [boxed];
+    boxed.y = 3;
+    return all.length + (all[0] as P).y;
+}
+function dynamic(): string {
+    const loose = makeDynamic(1, 2);
+    loose.y = 6;
+    return JSON.stringify(loose) + Object.keys(loose).join("");
+}
+function identity(): string {
+    const compared = makeCompared(1, 2);
+    const other = makeCompared(1, 2);
+    const twin = compared;
+    return (compared === twin) + ":" + (compared === other) + ":" + (compared !== other);
+}
+function alias(): number {
+    const aliased = { x: 1, y: 2 };
+    const second = aliased;
+    second.x = 7;
+    return aliased.x;
+}
+function closure(): number {
+    const captured = { x: 1, y: 2 };
+    const bump = (): void => { captured.x++; };
+    bump();
+    bump();
+    return captured.x;
+}
+function argument(): number {
+    const passed = { x: 1, y: 2 };
+    grow(passed);
+    return passed.x;
+}
+function result(): P {
+    const returned = { x: 1, y: 2 };
+    returned.y = 9;
+    return returned;
+}
+function rebound(flag: boolean): number {
+    let reassigned = makeShared(1, 2);
+    if (flag) reassigned = makeShared(3, 4);
+    return reassigned.x;
+}
+function nullable(flag: boolean): P | null {
+    return flag ? { x: 1, y: 2 } : null;
+}
+function guarded(log: string[]): P {
+    try { return { x: 1, y: 2 }; } finally { log.push("done"); }
+}
+function absent(flag: boolean): number {
+    const maybe = nullable(flag);
+    const settled = guarded([]);
+    return (maybe?.x ?? -1) + settled.y;
+}
+const factory: (x: number, y: number) => P = makeShared;
+function firstClass(): number {
+    const made = factory(3, 4);
+    return made.x + made.y;
+}
+export function exported(): P { return makeShared(8, 9); }
+const held = exported();
+held.x++;
+console.log(inArray(), inMap(), inObject(), inUnknowns(), dynamic(), identity(), alias(), closure(), argument(), result().y, rebound(true), absent(true), absent(false), firstClass(), held.x, exported().x);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-escapes.ts",
+    });
+    // No call takes a struct by value: every result escapes its caller.
+    assert.doesNotMatch(cpp, /f\d+_\w+_struct\(/);
+    // An array, a map, a field, a list of unknowns, a comparison, an alias,
+    // a closure, an argument, a result, a reassignment, a result that may
+    // be null, one a finally block completes and one a function value
+    // gives: each local holds a reference.
+    for (const name of [
+        "stored",
+        "keyed",
+        "inner",
+        "boxed",
+        "compared",
+        "other",
+        "twin",
+        "aliased",
+        "second",
+        "captured",
+        "passed",
+        "returned",
+        "reassigned",
+        "maybe",
+        "settled",
+        "made",
+    ])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::js::Ref<native_\\d+> l\\d+_${name} = `),
+        );
+    for (const name of ["keyed", "inner", "boxed", "aliased", "captured"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `l\\d+_${name} = bbl::js::make_ref<native_(\\d+)>\\(native_\\1\\{`,
+            ),
+        );
+    // An object held as a value everywhere is no struct at all.
+    assert.match(cpp, /bbl::ir::Value l\d+_loose = f\d+_makeDynamic\(/);
+    // The holder of a reference is itself only read: its field aliases the object.
+    assert.match(
+        cpp,
+        /native_\d+ l\d+_holder_struct = native_\d+\{\.f0_inner = l\d+_inner\};/,
+    );
+    return expectNodeOutput(t, "struct-escapes", cpp, source);
+});
+
+test("decides each call of a function returning a new object literal on its own, its arguments and its throw in order, as Node does", (t) => {
+    const source = `interface P { x: number; y: number }
+function make(x: number, y: number): P { return { x, y }; }
+function mixed(): string {
+    const kept: P[] = [];
+    const a = make(1, 2);
+    kept.push(a);
+    const b = make(3, 4);
+    b.x += a.x;
+    a.y = b.x;
+    return kept[0]!.y + ":" + (kept[0] === a) + ":" + b.x + ":" + make(5, 6).y;
+}
+function thrower(n: number): P {
+    if (n > 2) throw new Error("too many " + n);
+    return { x: n, y: step("y" + n) };
+}
+const order: string[] = [];
+function step(name: string): number { order.push(name); return order.length; }
+function ordered(): string {
+    let total = 0;
+    try {
+        for (let n = 1; n < 5; n++) {
+            const p = thrower(step("n" + n));
+            total += p.x + p.y;
+        }
+    } catch (error) {
+        return total + ":" + String(error) + ":" + order.join(",");
+    }
+    return "none";
+}
+console.log(mixed(), ordered());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-call-sites.ts",
+    });
+    // The result an array holds is the allocated object; the others are
+    // structs of their caller.
+    assert.match(
+        cpp,
+        /bbl::js::Ref<native_\d+> l\d+_a = f\d+_make\(1\.0, 2\.0\);/,
+    );
+    assert.match(
+        cpp,
+        /native_\d+ l\d+_b_struct = f\d+_make_struct\(3\.0, 4\.0\);/,
+    );
+    assert.match(cpp, /f\d+_make_struct\(5\.0, 6\.0\)\.f1_y/);
+    assert.match(cpp, /native_\d+ l\d+_p_struct = f\d+_thrower_struct\(/);
+    return expectNodeOutput(t, "struct-call-sites", cpp, source);
+});
+
+test("keeps the reference of a function whose body may end without a return, as Node does", (t) => {
+    const source = `interface Hit { x: number; y: number }
+function maybeHit(ok: boolean): Hit | undefined {
+    if (ok) return { x: 1, y: 2 };
+}
+function sureHit(ok: boolean): Hit {
+    if (ok) return { x: 3, y: 4 };
+    else return { x: 5, y: 6 };
+}
+function read(): number {
+    const maybe = maybeHit(true)!;
+    const sure = sureHit(false);
+    return maybe.x + maybeHit(true)!.y + sure.x + sureHit(true).y;
+}
+console.log(read());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-fall-through.ts",
+    });
+    // The end of `maybeHit` gives undefined, which no struct by value
+    // holds: it has no such body, and its calls hold its reference.
+    assert.doesNotMatch(cpp, /f\d+_maybeHit_struct\(/);
+    assert.match(
+        cpp,
+        /bbl::js::Ref<native_\d+> l\d+_maybe = f\d+_maybeHit\(true\);/,
+    );
+    assert.match(cpp, /f\d+_maybeHit\(true\)->f1_y/);
+    // Every path of `sureHit` returns a literal.
+    assert.match(
+        cpp,
+        /native_\d+ l\d+_sure_struct = f\d+_sureHit_struct\(false\);/,
+    );
+    assert.match(cpp, /f\d+_sureHit_struct\(true\)\.f1_y/);
+    return expectNodeOutput(t, "struct-fall-through", cpp, source);
+});
+
+test("reads the fields of a struct on the stack as its own, whatever engine object its type names, as Node does", (t) => {
+    const source = `function area(): number {
+    const bitmap = { width: 10, height: 20 } as unknown as ImageBitmap;
+    return bitmap.width * bitmap.height;
+}
+console.log(area());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-on-stack-typed.ts",
+    });
+    assert.match(
+        cpp,
+        /native_(\d+) (l\d+_bitmap)_struct = native_\1\{\.f0_width = 10\.0, \.f1_height = 20\.0\};\s+\[\[maybe_unused\]\] native_\1\* const \2 = &\2_struct;/,
+    );
+    // No image bitmap is read off the struct, and none is boxed for it.
+    assert.match(
+        cpp,
+        /return \(l\d+_bitmap->f0_width \* l\d+_bitmap->f1_height\);/,
+    );
+    assert.doesNotMatch(cpp, /bbl::ir::image_bitmap\(/);
+    return expectNodeOutput(t, "struct-on-stack-typed", cpp, source);
 });

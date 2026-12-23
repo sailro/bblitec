@@ -52,8 +52,8 @@ export function canvasSizeCpp(
     property: CanvasSizeProperty,
 ): string {
     return property.client
-        ? `${engine}.canvas_client_${property.axis}`
-        : `static_cast<double>(${engine}.options.${property.axis})`;
+        ? `bbl::canvas_client_${property.axis}(${engine})`
+        : `bbl::canvas_backing_${property.axis}(${engine})`;
 }
 
 /**

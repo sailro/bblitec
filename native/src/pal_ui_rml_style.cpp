@@ -301,17 +301,26 @@ std::string rml_css_font_families(std::string value, std::string_view property) 
     return value;
 }
 
-void replace_css_identifier(std::string& text, std::string_view identifier,
-                            std::string_view replacement) {
-    std::size_t position = 0;
-    while ((position = text.find(identifier, position)) != std::string::npos) {
+namespace {
+/** Where `identifier` next is a whole CSS identifier of `text` from `position`, else npos. */
+std::size_t find_css_identifier(std::string_view text, std::string_view identifier,
+                                std::size_t position = 0) {
+    while ((position = text.find(identifier, position)) != std::string_view::npos) {
         const bool starts_identifier = position > 0 && css_identifier_character(text[position - 1]);
         const std::size_t end = position + identifier.size();
         const bool continues_identifier = end < text.size() && css_identifier_character(text[end]);
-        if (starts_identifier || continues_identifier) {
-            position = end;
-            continue;
-        }
+        if (!starts_identifier && !continues_identifier)
+            return position;
+        position = end;
+    }
+    return std::string_view::npos;
+}
+} // namespace
+
+void replace_css_identifier(std::string& text, std::string_view identifier,
+                            std::string_view replacement) {
+    std::size_t position = 0;
+    while ((position = find_css_identifier(text, identifier, position)) != std::string::npos) {
         text.replace(position, identifier.size(), replacement);
         position += replacement.size();
     }
@@ -1009,21 +1018,29 @@ std::uint32_t ui_style_rule_specificity(const UiStyleRule& rule) {
 
 ProjectedUiStyleSource project_ui_style_source(std::string_view style) {
     ProjectedUiStyleSource result;
-    result.private_declarations = filter_private_ui_declarations(style, true);
-    result.public_declarations = filter_private_ui_declarations(style, false);
-    result.declares_pointer_events =
-        !last_css_declaration(result.public_declarations, "pointer-events").empty();
+    for_each_css_declaration(style, [&](std::string_view declaration) {
+        if (declaration.empty())
+            return;
+        if (is_private_ui_declaration(declaration)) {
+            if (!result.private_declarations.empty())
+                result.private_declarations += ';';
+            result.private_declarations += declaration;
+        } else {
+            if (!result.public_declarations.empty())
+                result.public_declarations += ';';
+            result.public_declarations += declaration;
+            if (!result.declares_pointer_events) {
+                const std::size_t colon = declaration.find(':');
+                if (colon != std::string_view::npos &&
+                    css_property_name_equals(trim_css_token(declaration.substr(0, colon)),
+                                             "pointer-events") &&
+                    !trim_css_token(declaration.substr(colon + 1)).empty()) {
+                    result.declares_pointer_events = true;
+                }
+            }
+        }
+    });
     return result;
-}
-
-std::string take_intrinsic_min_width(std::string& style) {
-    return take_css_declaration(style, "--bbl-intrinsic-min-width");
-}
-
-void take_projected_outlines(std::string& style) {
-    // Outside outlines are projected after layout, without altering the box.
-    take_css_declaration(style, "--bbl-outline");
-    take_css_declaration(style, "--bbl-outline-offset");
 }
 
 std::vector<GradientTextColor> gradient_text_colors(std::string_view palette) {
@@ -1218,7 +1235,8 @@ void UiRmlRuntime::require_parsed_motion(std::string_view style) const {
     });
 }
 
-void UiRmlRuntime::set_projected_property(Rml::Element& element, const std::string& name,
+void UiRmlRuntime::set_projected_property(std::uint32_t element_index, Rml::Element& element,
+                                          const std::string& name,
                                           const std::string& stored) const {
     // A declaration set with the important priority keeps its mark in the record.
     const auto [declared, important] = split_css_important(stored);
@@ -1253,7 +1271,8 @@ void UiRmlRuntime::set_projected_property(Rml::Element& element, const std::stri
              value.find("max(") != std::string::npos || value.find("clamp(") != std::string::npos);
         if (percentage_math) {
             const std::string projected_origin = project_css(value, "--bbl-transform-origin");
-            has_custom_transform_origin = true;
+            track_indexed_flag(custom_transform_origin_indices, in_custom_transform_origin,
+                               element_index);
             if (important)
                 set_important_inline_property(element, "--bbl-transform-origin", projected_origin);
             else
@@ -1295,6 +1314,8 @@ bool UiRmlRuntime::sync_root_font_math() {
             throw std::runtime_error("The UI root font size must be finite and positive.");
         root_font_size = font_size;
         sync_style_sheet(true);
+        // The length math of the private styles reads the root's size as the sheet's does.
+        private_style_rules_dirty = true;
         sync_tree();
         for (std::size_t index = 0; index < projected_elements.size(); ++index) {
             auto* element = projected_elements[index].element;
@@ -1302,9 +1323,10 @@ bool UiRmlRuntime::sync_root_font_math() {
                 continue;
             const auto& record = engine.ui_elements[index];
             for (const auto& name : record.style_property_order)
-                set_projected_property(*element, name, record.style_properties.at(name));
+                set_projected_property(static_cast<std::uint32_t>(index), *element, name,
+                                       record.style_properties.at(name));
         }
-        context->Update();
+        context->Update(metric_target.value == invalid_handle);
         changed = true;
     }
     throw std::runtime_error("Root font size and CSS length math did not converge.");
@@ -1395,29 +1417,235 @@ std::string keyframe_variant_key(const std::vector<std::string>& vars,
 }
 } // namespace
 
+// Record revisions cover the node and its ancestors. Sibling, structural and
+// interaction selectors can change without a write to any of those records.
+static bool svg_external_rule(const UiStyleRule& rule) {
+    const auto external = [](const auto& self, const std::vector<UiSelectorStep>& steps) -> bool {
+        for (const auto& step : steps) {
+            if (step.relation == UiSelectorRelation::Next ||
+                step.relation == UiSelectorRelation::Following)
+                return true;
+            for (const auto& test : step.tests) {
+                using Kind = UiSelectorTestKind;
+                switch (test.kind) {
+                case Kind::Tag:
+                case Kind::Id:
+                case Kind::Class:
+                case Kind::Attribute:
+                case Kind::Equals:
+                case Kind::Root:
+                case Kind::Lang:
+                    break;
+                case Kind::Not:
+                case Kind::Is:
+                case Kind::Where:
+                    for (const auto& alternative : test.alternatives)
+                        if (self(self, alternative))
+                            return true;
+                    break;
+                default:
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    return rule.hover || rule.active || rule.focus_visible || rule.container_max_width >= 0 ||
+           external(external, rule.sequence);
+}
+
 void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
-    if (!viewport_changed && projected_style_revision == engine.ui_style_revision &&
+    const bool style_rev_matches = projected_style_revision == engine.ui_style_revision;
+    if (!viewport_changed && !parameterized_keyframes_dirty && style_rev_matches &&
         document->GetStyleSheetContainer())
         return;
-    // Viewport, density and root-font changes all rebuild the sheet. Inline CSS
-    // length math must be evaluated against the same metrics as that sheet.
-    projected_style_attributes.clear();
+    // RmlUi's parse of a sheet's projected text.
+    const auto instance_sheet = [&](const std::string& projected, bool keyframes) {
+        auto sheet = Rml::Factory::InstanceStyleSheetString(projected);
+        if (!sheet)
+            throw std::runtime_error(
+                keyframes ? "RmlUi could not create the retained UI keyframe stylesheet."
+                          : "RmlUi could not create the retained UI stylesheet.");
+        return sheet;
+    };
+    // A container of its own of `sheets`, in order. RmlUi compiles the container a document
+    // holds, and extends only one the document alone holds. The document therefore takes a
+    // container of its own of `cached_document_sheets` at each relink: a container it held
+    // before would come back compiled, which RmlUi takes for an unchanged sheet, and the
+    // elements would keep the definitions of the container held in between.
+    using Sheets = std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>>;
+    const auto combine_sheets = [](const Sheets& sheets) {
+        const Rml::StyleSheetContainer no_sheets;
+        auto container = sheets.front()->CombineStyleSheetContainer(no_sheets);
+        for (std::size_t index = 1; index < sheets.size(); ++index)
+            container->MergeStyleSheetContainer(*sheets[index]);
+        return container;
+    };
+    // Variants following the cached ones: a sheet of their own, for the tail of the document's.
+    const auto add_kf_variants = [&](std::string raw) {
+        cached_param_kf_raw += raw;
+        const std::string projected = project_css(std::move(raw));
+        cached_param_kf_css += projected;
+        cached_param_kf_added.push_back(instance_sheet(projected, true));
+        return cached_param_kf_added.back();
+    };
+
+    const auto substitute_kf_vars = [](const std::string& body,
+                                       const std::unordered_map<std::string, std::string>& values) {
+        std::string out;
+        out.reserve(body.size());
+        std::size_t pos = 0;
+        while (pos < body.size()) {
+            const std::size_t at = body.find("var(--", pos);
+            if (at == std::string::npos) {
+                out.append(body, pos, std::string::npos);
+                break;
+            }
+            out.append(body, pos, at - pos);
+            int depth = 1;
+            std::size_t scan = at + 4;
+            std::size_t comma = std::string::npos;
+            while (scan < body.size() && depth > 0) {
+                if (body[scan] == '(')
+                    ++depth;
+                else if (body[scan] == ')')
+                    --depth;
+                else if (body[scan] == ',' && depth == 1 && comma == std::string::npos)
+                    comma = scan;
+                if (depth > 0)
+                    ++scan;
+            }
+            if (depth != 0) {
+                out.append(body, at, std::string::npos);
+                break;
+            }
+            const std::string var_name(trim_css_token(std::string_view(
+                body.data() + at + 4, (comma == std::string::npos ? scan : comma) - (at + 4))));
+            const std::string fallback = comma == std::string::npos
+                                             ? std::string{}
+                                             : std::string(trim_css_token(std::string_view(
+                                                   body.data() + comma + 1, scan - (comma + 1))));
+            if (const auto found = values.find(var_name);
+                found != values.end() && !found->second.empty()) {
+                out += found->second;
+            } else if (!fallback.empty()) {
+                out += fallback;
+            } else {
+                out += "0";
+            }
+            pos = scan + 1;
+        }
+        return out;
+    };
+
+    const auto append_kf_variant =
+        [&](std::string& out_css, const ParameterizedKeyframeSpec& spec, std::size_t variant_id,
+            const std::unordered_map<std::string, std::string>& elem_values) {
+            const std::string specialized_name = spec.name + "__bbl_" + std::to_string(variant_id);
+            const std::string substituted_body = substitute_kf_vars(spec.body, elem_values);
+            out_css += "@keyframes " + specialized_name + "{" + substituted_body + "}\n";
+            std::string rewritten_anim = spec.matching_anim;
+            replace_all(rewritten_anim, spec.name, specialized_name);
+            out_css += "[data-bbl-kf-" + spec.name + "=\"" + std::to_string(variant_id) +
+                       "\"]{animation:" + rewritten_anim + ";}\n";
+        };
+    const auto sync_live_kf_attrs = [&](std::size_t elem_index, const std::string& attr_name,
+                                        std::size_t variant_id) {
+        if (elem_index < projected_elements.size() && projected_elements[elem_index].element) {
+            auto& raw = *projected_elements[elem_index].element;
+            const std::string val = std::to_string(variant_id);
+            if (raw.GetAttribute<Rml::String>(attr_name, "") != val)
+                raw.SetAttribute(attr_name, val);
+        }
+    };
+    // Give every live element that sets the spec's custom properties its variant, appending
+    // to `out_css` the variants the spec does not have yet.
+    const auto assign_kf_variants = [&](ParameterizedKeyframeSpec& spec, std::string& out_css) {
+        const std::string attr_name = "data-bbl-kf-" + spec.name;
+        std::unordered_map<std::string, std::string> elem_values;
+        for (std::size_t elem_index = 0; elem_index < engine.ui_elements.size(); ++elem_index) {
+            const UiElementRecord& elem = engine.ui_elements[elem_index];
+            if (elem.retired)
+                continue;
+            read_keyframe_element_vars(elem, spec.vars, elem_values);
+            if (elem_values.empty())
+                continue;
+            std::string key = keyframe_variant_key(spec.vars, elem_values);
+            std::size_t variant_id = 0;
+            if (const auto found = spec.variants.find(key); found != spec.variants.end()) {
+                variant_id = found->second;
+            } else {
+                variant_id = spec.variants.size();
+                spec.variants.emplace(std::move(key), variant_id);
+                append_kf_variant(out_css, spec, variant_id, elem_values);
+            }
+            sync_live_kf_attrs(elem_index, attr_name, variant_id);
+        }
+    };
+
+    // Fast path: only a new parameterized @keyframes custom-property tuple appeared while the
+    // author/UA sheets and viewport metrics are unchanged. Retain existing variants (capped at
+    // 512) and append only the small @keyframes delta to the document's sheets. An animation
+    // declared after the place of the variants would lose to a delta at the tail, where it wins
+    // over the variants: the full path then replaces them in their place.
+    std::size_t existing_kf_variants = 0;
+    for (const auto& spec : parameterized_keyframes)
+        existing_kf_variants += spec.variants.size();
+    if (!viewport_changed && style_rev_matches && parameterized_keyframes_dirty &&
+        param_kf_tail_plain && !cached_document_sheets.empty() &&
+        document->GetStyleSheetContainer() && existing_kf_variants < 512) {
+        parameterized_keyframes_dirty = false;
+        std::string delta_css;
+        for (ParameterizedKeyframeSpec& spec : parameterized_keyframes)
+            assign_kf_variants(spec, delta_css);
+        if (delta_css.empty())
+            return;
+        // The document alone holds a container of the sheets before this one, and the new
+        // container repeats them: RmlUi extends it in place.
+        cached_document_sheets.push_back(add_kf_variants(std::move(delta_css)));
+        document->SetStyleSheetContainer(combine_sheets(cached_document_sheets));
+        return;
+    }
+
+    // Viewport, density and root-font changes all project the sheet again; RmlUi parses
+    // again only the projections they changed. Inline CSS length math must be evaluated
+    // against the same metrics as that sheet.
+    if (viewport_changed) {
+        projected_style_attributes.clear();
+        for (auto& chunk : cached_style_chunks)
+            chunk.second.stale = true;
+        cached_style_elements.clear();
+        cached_ua_raw.clear();
+        param_kf_stale = true;
+    }
     parameterized_keyframes_dirty = false;
     // Browser user-agent defaults belong below author rules, in the
     // user-agent origin revert rolls back to. Keeping them in this cascade
     // rather than on each element also lets :hover and media rules
     // participate in the ordinary RmlUi cascade.
-    std::string user_agent(ui_user_agent_css);
-    user_agent +=
+    std::string user_agent_raw(ui_user_agent_css);
+    user_agent_raw +=
         "html{width:100%;height:100%;font-family:initial;font-size:initial;line-height:initial;}"
         "head{display:none;}body{display:block;height:100%;}\n";
     // Only the synthetic overlay passes through to a background scene. A Window
     // has real canvas elements, so ordinary boxes participate in CSS hit testing.
     const bool overlay = ui_scene_overlay(engine);
     if (overlay)
-        user_agent += ui_overlay_pointer_css;
-    user_agent = project_css(std::move(user_agent));
-    std::string source;
+        user_agent_raw += ui_overlay_pointer_css;
+    if (!cached_ua_sheet || cached_ua_raw != user_agent_raw) {
+        std::string projected = project_css(user_agent_raw);
+        if (!cached_ua_sheet || projected != cached_ua_projected) {
+            cached_ua_projected = std::move(projected);
+            cached_ua_sheet = instance_sheet(cached_ua_projected, false);
+            cached_ua_sheet->SetUserAgentOrigin();
+        }
+        cached_ua_raw = user_agent_raw;
+    }
+    std::vector<std::string> style_raw_chunks;
+    std::string keyframes_raw;
+    std::string* current_chunk_source = nullptr;
+    bool next_sheet_has_absolute_inline = false;
+    bool next_sheet_has_scrollbar_style = false;
     std::vector<Rml::String> selectors;
     std::vector<MediaTheme> themes;
     std::vector<CachedPrivateStyleRule> private_rules_cache;
@@ -1426,139 +1654,313 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
     std::vector<const UiStyleRule*> generated_rule_sources;
     std::vector<ActiveStyleRuleRef> element_rules_cache;
     std::vector<const UiStyleRule*> element_rule_sources;
+    std::vector<std::pair<bool, bool>> element_rule_decoration_flags;
     bool any_private_state_rule = false;
     bool any_generated_state_rule = false;
-    const auto rule_uses_interaction_state = [](const UiStyleRule& rule) {
+    struct InteractionKinds {
+        bool hover = false;
+        bool focus = false;
+        bool focus_within = false;
+        bool nested_complex_hover = false;
+        bool nested_complex_focus = false;
+    };
+    const auto scan_interaction_kinds =
+        [](const auto& self, const std::vector<UiSelectorTest>& tests, InteractionKinds& out,
+           bool descend_has, bool mark_complex_nested = false) -> void {
+        for (const UiSelectorTest& t : tests) {
+            switch (t.kind) {
+            case UiSelectorTestKind::Hover:
+            case UiSelectorTestKind::Active:
+            case UiSelectorTestKind::Disabled:
+            case UiSelectorTestKind::Checked:
+                out.hover = true;
+                break;
+            case UiSelectorTestKind::Focus:
+            case UiSelectorTestKind::FocusVisible:
+                out.focus = true;
+                break;
+            case UiSelectorTestKind::FocusWithin:
+                out.focus = true;
+                out.focus_within = true;
+                break;
+            case UiSelectorTestKind::Has:
+                if (!descend_has)
+                    break;
+                [[fallthrough]];
+            case UiSelectorTestKind::Not:
+            case UiSelectorTestKind::Is:
+            case UiSelectorTestKind::Where:
+                for (const auto& alt : t.alternatives) {
+                    const bool complex_alt =
+                        mark_complex_nested && t.kind != UiSelectorTestKind::Has && alt.size() > 1;
+                    InteractionKinds nested{};
+                    for (const UiSelectorStep& st : alt)
+                        self(self, st.tests, complex_alt ? nested : out, descend_has,
+                             mark_complex_nested);
+                    if (complex_alt) {
+                        out.hover = out.hover || nested.hover;
+                        out.focus = out.focus || nested.focus;
+                        out.focus_within = out.focus_within || nested.focus_within;
+                        if (nested.hover)
+                            out.nested_complex_hover = true;
+                        if (nested.focus)
+                            out.nested_complex_focus = true;
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    };
+    const auto rule_uses_interaction_state = [&](const UiStyleRule& rule) {
         if (rule.hover || rule.active || rule.focus_visible)
             return true;
-        for (const auto kind :
-             {UiSelectorTestKind::Hover, UiSelectorTestKind::Active, UiSelectorTestKind::Focus,
-              UiSelectorTestKind::FocusVisible, UiSelectorTestKind::FocusWithin,
-              UiSelectorTestKind::Disabled, UiSelectorTestKind::Checked}) {
-            if (ui_selector_uses_test(rule.sequence, kind))
-                return true;
-        }
-        return false;
+        InteractionKinds kinds{};
+        for (const UiSelectorStep& step : rule.sequence)
+            scan_interaction_kinds(scan_interaction_kinds, step.tests, kinds, true);
+        return kinds.hover || kinds.focus;
     };
     std::unordered_set<std::string> selector_attrs;
-    const auto collect_selector_attrs =
-        [&selector_attrs](const auto& self, const std::vector<UiSelectorStep>& steps) -> void {
+    const auto collect_selector_attrs = [](const auto& self,
+                                           const std::vector<UiSelectorStep>& steps,
+                                           std::unordered_set<std::string>& out) -> void {
         for (const UiSelectorStep& step : steps) {
             for (const UiSelectorTest& test : step.tests) {
                 if (test.kind == UiSelectorTestKind::Lang)
-                    selector_attrs.insert("lang");
+                    out.insert("lang");
                 else if ((test.kind == UiSelectorTestKind::Attribute ||
                           test.kind == UiSelectorTestKind::Equals) &&
                          !test.name.empty()) {
-                    selector_attrs.insert(js::string_lower(test.name));
+                    out.insert(js::string_lower(test.name));
                 }
                 for (const auto& alt : test.alternatives)
-                    self(self, alt);
+                    self(self, alt, out);
             }
         }
     };
-    std::vector<std::string> animation_declarations;
-    observes_focus_within = false;
-    observes_generated_content = false;
-    focus_within_revision = std::numeric_limits<std::uint64_t>::max();
-    std::size_t rule_order = 0;
-    const auto append_rule = [&source, &selectors, &themes, &private_rules_cache,
-                              &private_rule_sources, &generated_rules_cache,
-                              &generated_rule_sources, &element_rules_cache, &element_rule_sources,
-                              &any_private_state_rule, &any_generated_state_rule,
-                              &rule_uses_interaction_state, &animation_declarations,
-                              &collect_selector_attrs, &rule_order, overlay,
-                              this](std::uint32_t style_elem_index, std::size_t rule_index,
-                                    const UiStyleRule& rule) {
-        const std::size_t order = rule_order++;
-        selectors.push_back(ui_style_rule_selector(rule, true));
-        collect_selector_attrs(collect_selector_attrs, rule.sequence);
-        if (rule.generated == UiGeneratedPart::None && rule.range == UiRangePart::None &&
-            rule.scrollbar == UiScrollbarPart::None) {
-            element_rules_cache.push_back({style_elem_index, rule_index, order});
-            element_rule_sources.push_back(&rule);
-        }
-        auto theme = std::find_if(themes.begin(), themes.end(), [&](const auto& candidate) {
-            return candidate.condition == rule.media;
+    const auto classify_rule_decorations = [](std::string_view style, bool& declares_decoration,
+                                              bool& declares_inherited_or_clip) {
+        declares_decoration = false;
+        declares_inherited_or_clip = false;
+        for_each_css_declaration(style, [&](std::string_view decl) {
+            const std::size_t colon = decl.find(':');
+            if (colon == std::string_view::npos)
+                return;
+            const std::string name =
+                js::string_lower(std::string(trim_css_token(decl.substr(0, colon))));
+            if (name.empty())
+                return;
+            if (is_inherited_decoration_property(name)) {
+                declares_inherited_or_clip = true;
+                declares_decoration = true;
+                return;
+            }
+            if (name == "display" || name == "transform" || name == "scale" || name == "outline" ||
+                name == "outline-offset" || name == "scrollbar-width" || name == "overflow" ||
+                name == "overflow-x" || name == "overflow-y" || name == "will-change" ||
+                name == "background" || name.starts_with("background-") ||
+                name.starts_with("bbl-background") || name == "mask" || name.starts_with("mask-") ||
+                name.starts_with("-webkit-mask") || name.starts_with("bbl-mask") ||
+                name.starts_with("bbl-text-gradient")) {
+                declares_decoration = true;
+            }
         });
-        if (!rule.media.empty() && theme == themes.end())
-            theme = themes.insert(themes.end(),
-                                  {rule.media, "bbl-media-" + std::to_string(themes.size())});
-        observes_focus_within =
-            observes_focus_within ||
-            ui_selector_uses_test(rule.sequence, UiSelectorTestKind::FocusWithin);
-        observes_generated_content = observes_generated_content || rule.content.has_value();
-        std::string public_style;
-        if (rule.generated != UiGeneratedPart::None) {
-            const bool abs_inline =
-                !last_css_declaration(rule.style, "--bbl-absolute-inline").empty();
-            if (rule.content || abs_inline) {
-                const bool uses_state = rule_uses_interaction_state(rule);
-                any_generated_state_rule = any_generated_state_rule || uses_state;
-                generated_rules_cache.push_back(
-                    {order, ui_style_rule_specificity(rule), rule.generated, rule.content,
-                     abs_inline, uses_state, rule.orientation, rule.viewport, rule.media});
-                generated_rule_sources.push_back(&rule);
-            }
-            public_style = filter_private_ui_declarations(rule.style, false);
-        } else if (rule.range == UiRangePart::None && rule.scrollbar == UiScrollbarPart::None) {
-            ProjectedUiStyleSource projected_source = project_ui_style_source(rule.style);
-            public_style = std::move(projected_source.public_declarations);
-            if (!projected_source.private_declarations.empty() ||
-                (overlay && projected_source.declares_pointer_events)) {
-                const bool uses_state = rule_uses_interaction_state(rule);
-                any_private_state_rule = any_private_state_rule || uses_state;
-                private_rules_cache.push_back({order, ui_style_rule_specificity(rule),
-                                               std::move(projected_source.private_declarations),
-                                               projected_source.declares_pointer_events, uses_state,
-                                               rule.orientation, rule.viewport, rule.media});
-                private_rule_sources.push_back(&rule);
-            }
-        } else {
-            public_style = filter_private_ui_declarations(rule.style, false);
-        }
-        require_parsed_motion(public_style);
-        if (public_style.find("animation:") != std::string::npos ||
-            public_style.find("animation :") != std::string::npos) {
-            for_each_css_declaration(public_style, [&](std::string_view decl) {
-                const std::size_t colon = decl.find(':');
-                if (colon == std::string_view::npos)
-                    return;
-                const std::string_view prop = trim_css_token(decl.substr(0, colon));
-                if (ascii_iequals(prop, "animation")) {
-                    animation_declarations.emplace_back(trim_css_token(decl.substr(colon + 1)));
-                }
-            });
-        }
-        // Empty conditional nodes still register thresholds used by native
-        // presentation adaptations and content-only generated parts.
-        if (public_style.empty() && rule.container_max_width < 0.0)
+    };
+    const auto append_rule_chunk = [](std::string& out, const UiStyleRule& rule,
+                                      const CachedStyleRulePrep& rp,
+                                      const std::string* theme_name) {
+        if (rp.public_style.empty() && rule.container_max_width < 0.0)
             return;
         std::vector<std::string> conditions;
         for (const auto& [feature, bound] : ui_viewport_features)
             if (rule.viewport.*bound >= 0.0)
                 conditions.push_back("(" + std::string(feature) + ":" +
                                      std::to_string(rule.viewport.*bound) + "px)");
-        if (!rule.media.empty())
-            conditions.push_back("(theme:" + theme->name + ")");
+        if (theme_name && !rule.media.empty())
+            conditions.push_back("(theme:" + *theme_name + ")");
         if (rule.orientation != UiOrientation::Any)
             conditions.push_back(
                 std::string("(orientation:") +
                 (rule.orientation == UiOrientation::Portrait ? "portrait" : "landscape") + ")");
         const bool media = !conditions.empty();
         for (std::size_t index = 0; index < conditions.size(); ++index)
-            source += (index ? " and " : "@media ") + conditions[index];
+            out += (index ? " and " : "@media ") + conditions[index];
         if (media)
-            source += "{";
-        source += ui_style_rule_selector(rule);
-        source += "{";
-        source += public_style;
-        source += "}";
+            out += "{";
+        out += rp.full_selector;
+        out += "{";
+        out += rp.public_style;
+        out += "}";
         if (media)
-            source += "}";
-        source += "\n";
+            out += "}";
+        out += "\n";
     };
-    for_each_active_style_rule(append_rule);
+    const auto build_style_element_prep = [&](const UiElementRecord& record) {
+        CachedStyleElementPrep prep;
+        prep.generation = record.generation;
+        prep.record_revision = record.record_revision;
+        prep.rule_count = record.style_rules.size();
+        prep.overlay = overlay;
+        prep.rules.reserve(record.style_rules.size());
+        std::unordered_set<std::string> elem_attrs;
+        for (const UiStyleRule& rule : record.style_rules) {
+            CachedStyleRulePrep rp;
+            rp.origin_selector = ui_style_rule_selector(rule, true);
+            rp.full_selector = ui_style_rule_selector(rule);
+            rp.specificity = ui_style_rule_specificity(rule);
+            rp.simple_match = SimpleSelectorMatch::from_rule(rule);
+            rp.observes_focus_within =
+                ui_selector_uses_test(rule.sequence, UiSelectorTestKind::FocusWithin);
+            collect_selector_attrs(collect_selector_attrs, rule.sequence, elem_attrs);
+            if (!rule.media.empty())
+                prep.has_media_conditions = true;
+            if (rule.generated == UiGeneratedPart::None && rule.range == UiRangePart::None &&
+                rule.scrollbar == UiScrollbarPart::None) {
+                rp.svg_external_inputs = svg_external_rule(rule);
+                classify_rule_decorations(rule.style, rp.declares_decoration,
+                                          rp.declares_inherited_or_clip);
+                ProjectedUiStyleSource projected_source = project_ui_style_source(rule.style);
+                rp.public_style = std::move(projected_source.public_declarations);
+                rp.private_declarations = std::move(projected_source.private_declarations);
+                rp.declares_pointer_events = projected_source.declares_pointer_events;
+                if (!rp.private_declarations.empty() || (overlay && rp.declares_pointer_events))
+                    rp.uses_interaction_state = rule_uses_interaction_state(rule);
+            } else if (rule.generated != UiGeneratedPart::None) {
+                rp.generated_abs_inline =
+                    !last_css_declaration(rule.style, "--bbl-absolute-inline").empty();
+                if (rule.content || rp.generated_abs_inline)
+                    rp.uses_interaction_state = rule_uses_interaction_state(rule);
+                rp.public_style = filter_private_ui_declarations(rule.style, false);
+            } else {
+                rp.public_style = filter_private_ui_declarations(rule.style, false);
+            }
+            rp.has_absolute_inline =
+                rp.generated_abs_inline ||
+                rp.public_style.find("--bbl-absolute-inline") != std::string::npos;
+            rp.has_scrollbar_style = ascii_icontains(rp.public_style, "scrollbar-width") ||
+                                     ascii_icontains(rp.public_style, "scrollbar-color");
+            require_parsed_motion(rp.public_style);
+            if (rp.public_style.find("animation:") != std::string::npos ||
+                rp.public_style.find("animation :") != std::string::npos) {
+                for_each_css_declaration(rp.public_style, [&](std::string_view decl) {
+                    const std::size_t colon = decl.find(':');
+                    if (colon == std::string_view::npos)
+                        return;
+                    const std::string_view prop = trim_css_token(decl.substr(0, colon));
+                    if (ascii_iequals(prop, "animation")) {
+                        rp.animation_declarations.emplace_back(
+                            trim_css_token(decl.substr(colon + 1)));
+                    }
+                });
+            }
+            prep.rules.push_back(std::move(rp));
+        }
+        prep.selector_attrs.assign(elem_attrs.begin(), elem_attrs.end());
+        if (!prep.has_media_conditions) {
+            for (std::size_t rule_index = 0; rule_index < record.style_rules.size(); ++rule_index) {
+                append_rule_chunk(prep.static_raw_chunk, record.style_rules[rule_index],
+                                  prep.rules[rule_index], nullptr);
+            }
+        }
+        return prep;
+    };
+    std::vector<std::string> animation_declarations;
+    observes_focus_within = false;
+    observes_generated_content = false;
+    focus_within_revision = std::numeric_limits<std::uint64_t>::max();
+    std::size_t rule_order = 0;
+    std::unordered_map<std::uint32_t, CachedStyleElementPrep> next_cached_style_elements;
+    for_each_active_style_element([&](std::uint32_t style_index, const UiElementRecord& record) {
+        auto cached_it = cached_style_elements.find(style_index);
+        CachedStyleElementPrep prep;
+        if (cached_it != cached_style_elements.end() &&
+            cached_it->second.generation == record.generation &&
+            cached_it->second.record_revision == record.record_revision &&
+            cached_it->second.rule_count == record.style_rules.size() &&
+            cached_it->second.overlay == overlay) {
+            prep = std::move(cached_it->second);
+        } else {
+            prep = build_style_element_prep(record);
+        }
+        for (const std::string& attr : prep.selector_attrs)
+            selector_attrs.insert(attr);
+        if (!prep.has_media_conditions) {
+            if (!prep.static_raw_chunk.empty())
+                style_raw_chunks.push_back(prep.static_raw_chunk);
+            current_chunk_source = nullptr;
+        } else {
+            style_raw_chunks.emplace_back();
+            current_chunk_source = &style_raw_chunks.back();
+        }
+        for (std::size_t rule_index = 0; rule_index < record.style_rules.size(); ++rule_index) {
+            const UiStyleRule& rule = record.style_rules[rule_index];
+            const CachedStyleRulePrep& rp = prep.rules[rule_index];
+            const std::size_t order = rule_order++;
+            selectors.push_back(rp.origin_selector);
+            if (rule.generated == UiGeneratedPart::None && rule.range == UiRangePart::None &&
+                rule.scrollbar == UiScrollbarPart::None) {
+                element_rules_cache.push_back(
+                    {style_index, rule_index, order, rp.svg_external_inputs});
+                element_rule_sources.push_back(&rule);
+                element_rule_decoration_flags.emplace_back(rp.declares_decoration,
+                                                           rp.declares_inherited_or_clip);
+            }
+            auto theme = std::find_if(themes.begin(), themes.end(), [&](const auto& candidate) {
+                return candidate.condition == rule.media;
+            });
+            if (!rule.media.empty() && theme == themes.end())
+                theme = themes.insert(themes.end(),
+                                      {rule.media, "bbl-media-" + std::to_string(themes.size())});
+            observes_focus_within = observes_focus_within || rp.observes_focus_within;
+            observes_generated_content = observes_generated_content || rule.content.has_value();
+            if (rp.has_absolute_inline)
+                next_sheet_has_absolute_inline = true;
+            if (rp.has_scrollbar_style)
+                next_sheet_has_scrollbar_style = true;
+            if (rule.generated != UiGeneratedPart::None) {
+                if (rule.content || rp.generated_abs_inline) {
+                    any_generated_state_rule =
+                        any_generated_state_rule || rp.uses_interaction_state;
+                    generated_rules_cache.push_back({order, rp.specificity, rule.generated,
+                                                     rule.content, rp.generated_abs_inline,
+                                                     rp.uses_interaction_state, rp.simple_match,
+                                                     rule.orientation, rule.viewport, rule.media});
+                    generated_rule_sources.push_back(&rule);
+                }
+            } else if (rule.range == UiRangePart::None && rule.scrollbar == UiScrollbarPart::None) {
+                if (!rp.private_declarations.empty() || (overlay && rp.declares_pointer_events)) {
+                    any_private_state_rule = any_private_state_rule || rp.uses_interaction_state;
+                    private_rules_cache.push_back({order, rp.specificity, rp.private_declarations,
+                                                   rp.declares_pointer_events,
+                                                   rp.uses_interaction_state, rp.simple_match,
+                                                   rule.orientation, rule.viewport, rule.media});
+                    private_rule_sources.push_back(&rule);
+                }
+            }
+            if (!rp.animation_declarations.empty()) {
+                animation_declarations.insert(animation_declarations.end(),
+                                              rp.animation_declarations.begin(),
+                                              rp.animation_declarations.end());
+            }
+            if (current_chunk_source) {
+                const std::string* theme_name = theme != themes.end() ? &theme->name : nullptr;
+                append_rule_chunk(*current_chunk_source, rule, rp, theme_name);
+            }
+        }
+        if (current_chunk_source && current_chunk_source->empty())
+            style_raw_chunks.pop_back();
+        // An element's keyframes follow its rules: a style element appended to the document
+        // then appends its chunks to the sheet's, which RmlUi extends in place.
+        if (!record.style_keyframes.empty()) {
+            style_raw_chunks.push_back(record.style_keyframes);
+            keyframes_raw += record.style_keyframes;
+        }
+        next_cached_style_elements.emplace(style_index, std::move(prep));
+    });
+    cached_style_elements = std::move(next_cached_style_elements);
+    sheet_has_absolute_inline = next_sheet_has_absolute_inline;
+    sheet_has_scrollbar_style = next_sheet_has_scrollbar_style;
     std::vector<std::size_t> private_order(private_rules_cache.size());
     std::iota(private_order.begin(), private_order.end(), std::size_t{0});
     std::stable_sort(private_order.begin(), private_order.end(), [&](std::size_t a, std::size_t b) {
@@ -1568,8 +1970,12 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
             return left.specificity < right.specificity;
         return left.rule_order < right.rule_order;
     });
-    cached_private_style_rules.clear();
-    cached_private_style_rules.reserve(private_order.size());
+    std::vector<CachedPrivateStyleRule> next_private_rules;
+    std::vector<std::string> next_private_selectors;
+    std::vector<StyleRuleBucketIndex::Bucket> next_private_buckets;
+    next_private_rules.reserve(private_order.size());
+    next_private_selectors.reserve(private_order.size());
+    next_private_buckets.reserve(private_order.size());
     private_rule_index.clear();
     bool any_private_has = false;
     bool any_private_sibling = false;
@@ -1584,13 +1990,95 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         if (!any_private_sibling &&
             (sel.find('+') != std::string_view::npos || sel.find('~') != std::string_view::npos))
             any_private_sibling = true;
-        cached_private_style_rules.push_back(std::move(private_rules_cache[orig]));
-        private_rule_index.add(*private_rule_sources[orig], sorted_idx);
+        next_private_rules.push_back(std::move(private_rules_cache[orig]));
+        next_private_selectors.emplace_back(sel);
+        next_private_buckets.push_back(
+            StyleRuleBucketIndex::bucket_of(*private_rule_sources[orig]));
+        private_rule_index.add(next_private_buckets.back(), sorted_idx);
     }
+    // The private rules this sheet adds, removes or changes, against the last sheet's. Both
+    // lists are in cascade order. A rule kept is one of each list, equal in all that resolves a
+    // private style, and the kept rules are in the same order in both: an element that
+    // collects kept rules only resolves the style it had. Every other rule is a change, and
+    // only an element its bucket collects can match it.
+    const std::size_t previous_private_count = cached_private_style_rules.size();
+    const std::size_t next_private_count = next_private_rules.size();
+    const auto kept_private_rule = [&](std::size_t previous, std::size_t next) {
+        const auto& a = next_private_rules[next];
+        const auto& b = cached_private_style_rules[previous];
+        return next_private_selectors[next] == cached_private_rule_selectors[previous] &&
+               next_private_buckets[next] == cached_private_rule_buckets[previous] &&
+               a.specificity == b.specificity && a.private_declarations == b.private_declarations &&
+               a.declares_pointer_events == b.declares_pointer_events &&
+               a.uses_interaction_state == b.uses_interaction_state &&
+               a.orientation == b.orientation && a.viewport.max_width == b.viewport.max_width &&
+               a.viewport.min_width == b.viewport.min_width &&
+               a.viewport.max_height == b.viewport.max_height &&
+               a.viewport.min_height == b.viewport.min_height && a.media == b.media;
+    };
+    bool private_rules_changed = next_private_count != previous_private_count;
+    for (std::size_t idx = 0; !private_rules_changed && idx < next_private_count; ++idx)
+        private_rules_changed = !kept_private_rule(idx, idx);
+    if (private_rules_changed && !private_style_rules_dirty) {
+        // Only the choice between "added" and "removed" for a rule out of step reads these
+        // hashes; two rules pair as kept by the full comparison alone.
+        const auto rule_hash = [](const std::string& selector, const CachedPrivateStyleRule& rule) {
+            std::size_t hash = std::hash<std::string_view>{}(selector);
+            hash_combine(hash, std::hash<std::string_view>{}(rule.private_declarations));
+            return hash;
+        };
+        std::vector<std::size_t> next_hashes(next_private_count);
+        std::unordered_map<std::size_t, std::size_t> next_remaining;
+        for (std::size_t next = 0; next < next_private_count; ++next) {
+            next_hashes[next] = rule_hash(next_private_selectors[next], next_private_rules[next]);
+            ++next_remaining[next_hashes[next]];
+        }
+        std::size_t previous = 0;
+        std::size_t next = 0;
+        while (previous < previous_private_count && next < next_private_count) {
+            if (kept_private_rule(previous, next)) {
+                --next_remaining[next_hashes[next]];
+                ++previous;
+                ++next;
+                continue;
+            }
+            // A previous rule the new list still holds further on stays for it: the new
+            // rule here is an added one. Else the previous rule is a removed one.
+            const auto later = next_remaining.find(rule_hash(
+                cached_private_rule_selectors[previous], cached_private_style_rules[previous]));
+            if (later != next_remaining.end() && later->second > 0) {
+                private_rule_changes.add(next_private_buckets[next], 0);
+                --next_remaining[next_hashes[next]];
+                ++next;
+            } else {
+                private_rule_changes.add(cached_private_rule_buckets[previous], 0);
+                ++previous;
+            }
+        }
+        for (; previous < previous_private_count; ++previous)
+            private_rule_changes.add(cached_private_rule_buckets[previous], 0);
+        for (; next < next_private_count; ++next)
+            private_rule_changes.add(next_private_buckets[next], 0);
+    }
+    cached_private_style_rules = std::move(next_private_rules);
+    cached_private_rule_selectors = std::move(next_private_selectors);
+    cached_private_rule_buckets = std::move(next_private_buckets);
     any_private_rule_uses_interaction_state = any_private_state_rule;
     any_private_rule_uses_has = any_private_has;
     any_private_rule_uses_sibling = any_private_sibling;
-    private_style_rules_dirty = true;
+    any_rule_uses_sibling = any_private_sibling;
+    for (const auto& sel : selectors) {
+        if (sel.find('+') != std::string::npos || sel.find('~') != std::string::npos) {
+            any_rule_uses_sibling = true;
+            break;
+        }
+    }
+    // A universal rule can match any element, and so can a rule under a recheck of them all.
+    if (private_rules_changed &&
+        (private_style_rules_dirty || !private_rule_changes.universal.empty())) {
+        private_style_rules_dirty = true;
+        private_rule_changes.clear();
+    }
     cached_generated_rules = std::move(generated_rules_cache);
     generated_rule_index.clear();
     for (std::size_t idx = 0; idx < cached_generated_rules.size(); ++idx)
@@ -1602,73 +2090,400 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
         element_rule_index.add(*element_rule_sources[idx], idx);
     active_style_rule_count = rule_order;
     selector_attribute_names = std::move(selector_attrs);
-    style_selectors.set(selectors);
+    private_descendant_inv.clear();
+    private_sibling_inv.clear();
+    private_has_subject_inv.clear();
+    decoration_descendant_inv.clear();
+    decoration_sibling_inv.clear();
+    interaction_descendant_inv.clear();
+    hover_has_ancestor_inv.clear();
+    hover_has_self_inv.clear();
+    focus_has_ancestor_inv.clear();
+    focus_has_self_inv.clear();
+    tail_sibling_inv.clear();
+    any_tail_sibling_needs_all_preceding = false;
+    any_hover_has_non_ancestor = false;
+    any_focus_has_non_ancestor = false;
+    {
+        struct HasInteractionInfo {
+            bool hover = false;
+            bool focus = false;
+            bool hover_non_ancestor = false;
+            bool focus_non_ancestor = false;
+        };
+        const auto scan_has_interactions =
+            [&](const auto& self, const std::vector<UiSelectorTest>& tests, HasInteractionInfo& out,
+                bool non_terminal_context) -> void {
+            for (const UiSelectorTest& t : tests) {
+                if (t.kind == UiSelectorTestKind::Has) {
+                    for (const auto& alt : t.alternatives) {
+                        bool sibling_rel = false;
+                        InteractionKinds kinds{};
+                        for (const UiSelectorStep& st : alt) {
+                            if (st.relation == UiSelectorRelation::Next ||
+                                st.relation == UiSelectorRelation::Following)
+                                sibling_rel = true;
+                            scan_interaction_kinds(scan_interaction_kinds, st.tests, kinds, true,
+                                                   true);
+                        }
+                        if (kinds.hover) {
+                            out.hover = true;
+                            if (sibling_rel || non_terminal_context || kinds.nested_complex_hover)
+                                out.hover_non_ancestor = true;
+                        }
+                        if (kinds.focus) {
+                            out.focus = true;
+                            if (sibling_rel || non_terminal_context || kinds.nested_complex_focus)
+                                out.focus_non_ancestor = true;
+                        }
+                    }
+                } else if (t.kind == UiSelectorTestKind::Not || t.kind == UiSelectorTestKind::Is ||
+                           t.kind == UiSelectorTestKind::Where) {
+                    for (const auto& alt : t.alternatives) {
+                        for (std::size_t si = 0; si < alt.size(); ++si) {
+                            self(self, alt[si].tests, out,
+                                 non_terminal_context || (si + 1 < alt.size()));
+                        }
+                    }
+                }
+            }
+        };
+        const auto index_step_into = [](const std::vector<UiSelectorTest>& tests,
+                                        UiSelectorInvalidationSet& target) {
+            if (target.match_all)
+                return;
+            for (const UiSelectorTest& t : tests) {
+                if (t.kind == UiSelectorTestKind::Id && !t.name.empty()) {
+                    target.ids.insert(t.name);
+                    return;
+                }
+            }
+            for (const UiSelectorTest& t : tests) {
+                if (t.kind == UiSelectorTestKind::Class && !t.name.empty()) {
+                    target.classes.insert(t.name);
+                    return;
+                }
+            }
+            for (const UiSelectorTest& t : tests) {
+                if (t.kind == UiSelectorTestKind::Tag && !t.name.empty()) {
+                    target.tags.insert(js::string_lower(t.name));
+                    return;
+                }
+            }
+            for (const UiSelectorTest& t : tests) {
+                if ((t.kind == UiSelectorTestKind::Attribute ||
+                     t.kind == UiSelectorTestKind::Equals) &&
+                    !t.name.empty()) {
+                    target.attributes.insert(js::string_lower(t.name));
+                    return;
+                }
+            }
+            target.match_all = true;
+        };
+        const auto collect_interaction_invalidation = [&](const UiStyleRule& rule,
+                                                          bool include_subject) {
+            if (rule.selector != UiStyleSelectorKind::Sequence)
+                return;
+            const auto& steps = rule.sequence;
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                const bool is_subject = i + 1 == steps.size();
+                InteractionKinds direct_kinds{};
+                scan_interaction_kinds(scan_interaction_kinds, steps[i].tests, direct_kinds, false);
+                HasInteractionInfo has_info{};
+                scan_has_interactions(scan_has_interactions, steps[i].tests, has_info, false);
+                if (has_info.hover_non_ancestor)
+                    any_hover_has_non_ancestor = true;
+                if (has_info.focus_non_ancestor)
+                    any_focus_has_non_ancestor = true;
+                const bool needs_descendant_inv =
+                    !is_subject ? (steps[i + 1].relation != UiSelectorRelation::Next &&
+                                   steps[i + 1].relation != UiSelectorRelation::Following)
+                                : include_subject;
+                if (has_info.hover) {
+                    index_step_into(steps[i].tests, (!is_subject || include_subject)
+                                                        ? hover_has_ancestor_inv
+                                                        : hover_has_self_inv);
+                }
+                if (has_info.focus || direct_kinds.focus_within) {
+                    index_step_into(steps[i].tests, (!is_subject || include_subject)
+                                                        ? focus_has_ancestor_inv
+                                                        : focus_has_self_inv);
+                }
+                if (needs_descendant_inv && (direct_kinds.hover || direct_kinds.focus))
+                    index_step_into(steps[i].tests, interaction_descendant_inv);
+            }
+        };
+        const auto collect_tail_sibling = [&](const UiStyleRule& rule) {
+            if (rule.selector != UiStyleSelectorKind::Sequence)
+                return;
+            const auto tests_have_tail =
+                [](const auto& self, const std::vector<UiSelectorTest>& tests,
+                   bool& non_terminal_hit, bool& all_preceding_hit) -> bool {
+                bool found = false;
+                for (const UiSelectorTest& t : tests) {
+                    if (t.kind == UiSelectorTestKind::OnlyChild) {
+                        found = true;
+                    } else if (t.kind == UiSelectorTestKind::NthLastChild) {
+                        found = true;
+                        if (t.a != 0 || t.b != 1)
+                            all_preceding_hit = true;
+                    } else if (t.kind == UiSelectorTestKind::NthLastOfType ||
+                               t.kind == UiSelectorTestKind::OnlyOfType) {
+                        found = true;
+                        all_preceding_hit = true;
+                    } else if (t.kind == UiSelectorTestKind::Has) {
+                        for (const auto& alt : t.alternatives)
+                            for (const UiSelectorStep& st : alt)
+                                if (self(self, st.tests, non_terminal_hit, all_preceding_hit)) {
+                                    non_terminal_hit = true;
+                                    found = true;
+                                }
+                    } else if (t.kind == UiSelectorTestKind::Not ||
+                               t.kind == UiSelectorTestKind::Is ||
+                               t.kind == UiSelectorTestKind::Where) {
+                        for (const auto& alt : t.alternatives) {
+                            for (std::size_t si = 0; si < alt.size(); ++si) {
+                                if (self(self, alt[si].tests, non_terminal_hit,
+                                         all_preceding_hit)) {
+                                    if (si + 1 < alt.size())
+                                        non_terminal_hit = true;
+                                    found = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                return found;
+            };
+            for (const UiSelectorStep& step : rule.sequence) {
+                bool non_terminal_hit = false;
+                bool all_preceding_hit = false;
+                if (tests_have_tail(tests_have_tail, step.tests, non_terminal_hit,
+                                    all_preceding_hit)) {
+                    if (all_preceding_hit)
+                        any_tail_sibling_needs_all_preceding = true;
+                    if (non_terminal_hit) {
+                        tail_sibling_inv.match_all = true;
+                    } else {
+                        index_step_into(step.tests, tail_sibling_inv);
+                    }
+                }
+            }
+        };
+        const auto collect_sequence_invalidation =
+            [](const auto& self, const std::vector<UiSelectorStep>& steps,
+               UiSelectorInvalidationSet& desc_inv, UiSelectorInvalidationSet& sib_inv,
+               UiSelectorInvalidationSet* subject_target) -> void {
+            if (steps.empty())
+                return;
+            const auto collect_step = [&](const std::vector<UiSelectorTest>& tests,
+                                          UiSelectorInvalidationSet& target) {
+                for (const UiSelectorTest& test : tests) {
+                    switch (test.kind) {
+                    case UiSelectorTestKind::Class:
+                        if (!test.name.empty())
+                            target.classes.insert(test.name);
+                        break;
+                    case UiSelectorTestKind::Id:
+                        if (!test.name.empty())
+                            target.ids.insert(test.name);
+                        break;
+                    case UiSelectorTestKind::Attribute:
+                    case UiSelectorTestKind::Equals:
+                        if (!test.name.empty())
+                            target.attributes.insert(js::string_lower(test.name));
+                        break;
+                    case UiSelectorTestKind::Checked:
+                        target.match_checked = true;
+                        break;
+                    case UiSelectorTestKind::Disabled:
+                        target.match_disabled = true;
+                        target.attributes.insert("disabled");
+                        break;
+                    case UiSelectorTestKind::Lang:
+                        desc_inv.match_lang = true;
+                        desc_inv.attributes.insert("lang");
+                        break;
+                    case UiSelectorTestKind::Not:
+                    case UiSelectorTestKind::Is:
+                    case UiSelectorTestKind::Where:
+                        for (const auto& alt : test.alternatives)
+                            self(self, alt, desc_inv, sib_inv, &target);
+                        break;
+                    case UiSelectorTestKind::Has:
+                        target.match_all = true;
+                        break;
+                    case UiSelectorTestKind::Tag:
+                    case UiSelectorTestKind::Root:
+                    case UiSelectorTestKind::Scope:
+                    case UiSelectorTestKind::Empty:
+                    case UiSelectorTestKind::NthChild:
+                    case UiSelectorTestKind::NthLastChild:
+                    case UiSelectorTestKind::NthOfType:
+                    case UiSelectorTestKind::NthLastOfType:
+                    case UiSelectorTestKind::OnlyChild:
+                    case UiSelectorTestKind::OnlyOfType:
+                    case UiSelectorTestKind::Hover:
+                    case UiSelectorTestKind::Active:
+                    case UiSelectorTestKind::Focus:
+                    case UiSelectorTestKind::FocusVisible:
+                    case UiSelectorTestKind::FocusWithin:
+                        break;
+                    default:
+                        target.match_all = true;
+                        break;
+                    }
+                }
+            };
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                const bool is_subject = i + 1 == steps.size();
+                if (!is_subject) {
+                    const auto next_rel = steps[i + 1].relation;
+                    const bool is_sib = next_rel == UiSelectorRelation::Next ||
+                                        next_rel == UiSelectorRelation::Following;
+                    collect_step(steps[i].tests, is_sib ? sib_inv : desc_inv);
+                } else if (subject_target) {
+                    collect_step(steps[i].tests, *subject_target);
+                } else {
+                    for (const UiSelectorTest& test : steps[i].tests) {
+                        if (test.kind == UiSelectorTestKind::Lang) {
+                            desc_inv.match_lang = true;
+                            desc_inv.attributes.insert("lang");
+                        } else if (test.kind == UiSelectorTestKind::Not ||
+                                   test.kind == UiSelectorTestKind::Is ||
+                                   test.kind == UiSelectorTestKind::Where) {
+                            for (const auto& alt : test.alternatives)
+                                self(self, alt, desc_inv, sib_inv, nullptr);
+                        }
+                    }
+                }
+            }
+        };
+        const auto collect_rule_invalidation =
+            [&](const UiStyleRule& rule, UiSelectorInvalidationSet& desc_inv,
+                UiSelectorInvalidationSet& sib_inv, bool include_subject_in_desc) {
+                switch (rule.selector) {
+                case UiStyleSelectorKind::Id:
+                    if (include_subject_in_desc && !rule.primary.empty())
+                        desc_inv.ids.insert(rule.primary);
+                    return;
+                case UiStyleSelectorKind::Class:
+                case UiStyleSelectorKind::TagClass:
+                    if (include_subject_in_desc && !rule.primary.empty())
+                        desc_inv.classes.insert(rule.primary);
+                    return;
+                case UiStyleSelectorKind::CompoundClass:
+                case UiStyleSelectorKind::TagChildClass:
+                    if (include_subject_in_desc) {
+                        if (!rule.primary.empty())
+                            desc_inv.classes.insert(rule.primary);
+                        if (!rule.secondary.empty())
+                            desc_inv.classes.insert(rule.secondary);
+                    }
+                    return;
+                case UiStyleSelectorKind::IdDescendantClass:
+                    if (!rule.primary.empty())
+                        desc_inv.ids.insert(rule.primary);
+                    if (include_subject_in_desc && !rule.secondary.empty())
+                        desc_inv.classes.insert(rule.secondary);
+                    return;
+                case UiStyleSelectorKind::ClassDescendantTag:
+                    if (!rule.primary.empty())
+                        desc_inv.classes.insert(rule.primary);
+                    return;
+                case UiStyleSelectorKind::Sequence:
+                    collect_sequence_invalidation(collect_sequence_invalidation, rule.sequence,
+                                                  desc_inv, sib_inv,
+                                                  include_subject_in_desc ? &desc_inv : nullptr);
+                    return;
+                }
+            };
+        const auto collect_private_has_subjects = [&](const UiStyleRule& rule) {
+            if (rule.selector != UiStyleSelectorKind::Sequence)
+                return;
+            const auto tests_contain_has = [](const auto& self,
+                                              const std::vector<UiSelectorTest>& tests) -> bool {
+                for (const UiSelectorTest& t : tests) {
+                    if (t.kind == UiSelectorTestKind::Has)
+                        return true;
+                    if (t.kind == UiSelectorTestKind::Not || t.kind == UiSelectorTestKind::Is ||
+                        t.kind == UiSelectorTestKind::Where) {
+                        for (const auto& alt : t.alternatives)
+                            for (const UiSelectorStep& st : alt)
+                                if (self(self, st.tests))
+                                    return true;
+                    }
+                }
+                return false;
+            };
+            const auto& steps = rule.sequence;
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                if (!tests_contain_has(tests_contain_has, steps[i].tests))
+                    continue;
+                if (i + 1 == steps.size())
+                    index_step_into(steps[i].tests, private_has_subject_inv);
+                else
+                    private_has_subject_inv.match_all = true;
+            }
+        };
+        for (std::size_t sorted_idx = 0; sorted_idx < private_order.size(); ++sorted_idx) {
+            const UiStyleRule* rule = private_rule_sources[private_order[sorted_idx]];
+            collect_rule_invalidation(*rule, private_descendant_inv, private_sibling_inv, false);
+            collect_interaction_invalidation(*rule, false);
+            collect_private_has_subjects(*rule);
+            collect_tail_sibling(*rule);
+        }
+        for (std::size_t idx = 0; idx < generated_rule_sources.size(); ++idx) {
+            const UiStyleRule* rule = generated_rule_sources[idx];
+            collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
+                                      false);
+            collect_interaction_invalidation(*rule, false);
+            collect_tail_sibling(*rule);
+        }
+        for (std::size_t idx = 0; idx < element_rule_sources.size(); ++idx) {
+            const UiStyleRule* rule = element_rule_sources[idx];
+            const auto [declares_decoration, declares_inherited_or_clip] =
+                element_rule_decoration_flags[idx];
+            if (declares_decoration) {
+                collect_rule_invalidation(*rule, decoration_descendant_inv, decoration_sibling_inv,
+                                          declares_inherited_or_clip);
+                collect_interaction_invalidation(*rule, declares_inherited_or_clip);
+                collect_tail_sibling(*rule);
+            } else if (cached_element_rules[idx].svg_external_inputs) {
+                collect_interaction_invalidation(*rule, true);
+                collect_tail_sibling(*rule);
+            }
+        }
+    }
+    // A rule keeps the selector its text already parsed; the pool drops the unnamed ones.
+    std::unordered_map<Rml::String, UiStyleSelectors> next_selector_pool;
+    next_selector_pool.reserve(selectors.size());
+    style_rule_selectors.clear();
+    style_rule_selectors.reserve(selectors.size());
+    for (const Rml::String& selector : selectors) {
+        auto pooled = next_selector_pool.find(selector);
+        if (pooled == next_selector_pool.end()) {
+            if (auto retained = style_selector_pool.extract(selector); !retained.empty()) {
+                pooled = next_selector_pool.insert(std::move(retained)).position;
+            } else {
+                pooled = next_selector_pool.try_emplace(selector).first;
+                pooled->second.set({selector});
+            }
+        }
+        style_rule_selectors.push_back(&pooled->second);
+    }
+    style_selector_pool.swap(next_selector_pool);
     if (themes != media_themes) {
         media_themes = std::move(themes);
         media_themes_changed = true;
     }
-    std::string keyframes_raw;
-    for_each_active_style_element([&keyframes_raw](std::uint32_t, const UiElementRecord& record) {
-        keyframes_raw += record.style_keyframes;
-    });
-    source += keyframes_raw;
 
     // RmlUi parses `@keyframes` at stylesheet load time and cannot resolve element-local
     // `var(--...)` inside keyframe rules. Specialize any `@keyframes` block referencing
     // custom properties per distinct custom-property tuple present on elements.
     std::vector<ParameterizedKeyframeSpec> next_param_kf;
+    std::string param_kf_raw;
     if (keyframes_raw.find("var(--") != std::string::npos) {
-        const auto substitute_vars =
-            [](const std::string& body,
-               const std::unordered_map<std::string, std::string>& values) {
-                std::string out;
-                out.reserve(body.size());
-                std::size_t pos = 0;
-                while (pos < body.size()) {
-                    const std::size_t at = body.find("var(--", pos);
-                    if (at == std::string::npos) {
-                        out.append(body, pos, std::string::npos);
-                        break;
-                    }
-                    out.append(body, pos, at - pos);
-                    int depth = 1;
-                    std::size_t scan = at + 4;
-                    std::size_t comma = std::string::npos;
-                    while (scan < body.size() && depth > 0) {
-                        if (body[scan] == '(')
-                            ++depth;
-                        else if (body[scan] == ')')
-                            --depth;
-                        else if (body[scan] == ',' && depth == 1 && comma == std::string::npos)
-                            comma = scan;
-                        if (depth > 0)
-                            ++scan;
-                    }
-                    if (depth != 0) {
-                        out.append(body, at, std::string::npos);
-                        break;
-                    }
-                    const std::string var_name(trim_css_token(
-                        std::string_view(body.data() + at + 4,
-                                         (comma == std::string::npos ? scan : comma) - (at + 4))));
-                    const std::string fallback =
-                        comma == std::string::npos
-                            ? std::string{}
-                            : std::string(trim_css_token(
-                                  std::string_view(body.data() + comma + 1, scan - (comma + 1))));
-                    if (const auto found = values.find(var_name);
-                        found != values.end() && !found->second.empty()) {
-                        out += found->second;
-                    } else if (!fallback.empty()) {
-                        out += fallback;
-                    } else {
-                        out += "0";
-                    }
-                    pos = scan + 1;
-                }
-                return out;
-            };
-
         std::size_t cursor = 0;
         while (cursor < keyframes_raw.size()) {
             const std::size_t kf_pos = keyframes_raw.find("@keyframes", cursor);
@@ -1727,44 +2542,22 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                 continue;
             ParameterizedKeyframeSpec spec;
             spec.name = kf_name;
+            spec.body = body;
+            spec.matching_anim = matching_anim;
             spec.vars = std::move(vars);
-            std::unordered_map<std::string, std::string> elem_values;
-            for (const UiElementRecord& elem : engine.ui_elements) {
-                if (elem.retired)
-                    continue;
-                read_keyframe_element_vars(elem, spec.vars, elem_values);
-                if (elem_values.empty())
-                    continue;
-                std::string key = keyframe_variant_key(spec.vars, elem_values);
-                if (spec.variants.contains(key))
-                    continue;
-                const std::size_t variant_id = spec.variants.size();
-                spec.variants.emplace(std::move(key), variant_id);
-                const std::string specialized_name =
-                    kf_name + "__bbl_" + std::to_string(variant_id);
-                const std::string substituted_body = substitute_vars(body, elem_values);
-                source += "@keyframes " + specialized_name + "{" + substituted_body + "}\n";
-                std::string rewritten_anim = matching_anim;
-                replace_all(rewritten_anim, kf_name, specialized_name);
-                source += "[data-bbl-kf-" + kf_name + "=\"" + std::to_string(variant_id) +
-                          "\"]{animation:" + rewritten_anim + ";}\n";
-            }
-            if (!spec.variants.empty())
-                next_param_kf.push_back(std::move(spec));
+            assign_kf_variants(spec, param_kf_raw);
+            next_param_kf.push_back(std::move(spec));
         }
     }
     parameterized_keyframes = std::move(next_param_kf);
-    source = project_css(std::move(source));
-    if (user_agent + source == projected_style_sheet_source && document->GetStyleSheetContainer()) {
-        projected_style_revision = engine.ui_style_revision;
-        return;
-    }
-    projected_style_sheet_source = user_agent + source;
-    sheet_has_text_gradient = source.find("bbl-text-gradient") != std::string::npos;
-    sheet_has_interaction_text_gradient = false;
-    if (sheet_has_text_gradient) {
+    // Whether a projected chunk declares gradient text, and under an interaction selector.
+    const auto scan_text_gradient = [](CachedStyleChunk& chunk) {
+        const std::string& source = chunk.projected;
+        chunk.text_gradient = false;
+        chunk.interaction_text_gradient = false;
         std::size_t pos = 0;
         while ((pos = source.find("bbl-text-gradient", pos)) != std::string::npos) {
+            chunk.text_gradient = true;
             const std::size_t open = source.rfind('{', pos);
             if (open != std::string::npos) {
                 const std::size_t prev = source.rfind('}', open);
@@ -1774,23 +2567,139 @@ void UiRmlRuntime::sync_style_sheet(bool viewport_changed) {
                     selector.find(":active") != std::string_view::npos ||
                     selector.find(":focus") != std::string_view::npos ||
                     selector.find(":checked") != std::string_view::npos) {
-                    sheet_has_interaction_text_gradient = true;
+                    chunk.interaction_text_gradient = true;
                     break;
                 }
             }
             pos += 17;
         }
+    };
+    // The chunk sheets in cascade order, after the user-agent sheet. A sheet is the parse of one
+    // projected text, so equal lists are the same style sheet.
+    Sheets chunk_sheets;
+    chunk_sheets.reserve(style_raw_chunks.size() + 2);
+    chunk_sheets.push_back(cached_ua_sheet);
+    // The place of the keyframe variants: after the last chunk that defines a parameterized
+    // keyframes or declares an animation naming one, the rules a variant specializes. A chunk
+    // after it that declares an animation wins over the variants, so none may follow it.
+    std::size_t kf_position = chunk_sheets.size();
+    bool kf_tail_plain = true;
+    bool next_has_text_gradient = false;
+    bool next_has_interaction_text_gradient = false;
+    std::unordered_map<std::string, CachedStyleChunk> next_cached_style_chunks;
+    next_cached_style_chunks.reserve(style_raw_chunks.size());
+    for (std::string& raw_chunk : style_raw_chunks) {
+        const auto [next_it, inserted] = next_cached_style_chunks.try_emplace(std::move(raw_chunk));
+        const std::string& raw = next_it->first;
+        CachedStyleChunk& entry = next_it->second;
+        if (inserted) {
+            if (auto old_it = cached_style_chunks.find(raw); old_it != cached_style_chunks.end())
+                entry = std::move(old_it->second);
+            if (!entry.sheet || entry.stale) {
+                std::string projected = project_css(raw);
+                if (!entry.sheet || projected != entry.projected) {
+                    entry.projected = std::move(projected);
+                    entry.sheet = instance_sheet(entry.projected, false);
+                    scan_text_gradient(entry);
+                    entry.declares_animation = ascii_icontains(raw, "animation");
+                }
+                entry.stale = false;
+            }
+        }
+        next_has_text_gradient = next_has_text_gradient || entry.text_gradient;
+        next_has_interaction_text_gradient =
+            next_has_interaction_text_gradient || entry.interaction_text_gradient;
+        chunk_sheets.push_back(entry.sheet);
+        const bool names_param_kf =
+            !parameterized_keyframes.empty() &&
+            (entry.declares_animation || raw.find("@keyframes") != std::string::npos) &&
+            std::any_of(parameterized_keyframes.begin(), parameterized_keyframes.end(),
+                        [&](const ParameterizedKeyframeSpec& spec) {
+                            return find_css_identifier(raw, spec.name) != std::string::npos;
+                        });
+        if (names_param_kf) {
+            kf_position = chunk_sheets.size();
+            kf_tail_plain = true;
+        } else if (entry.declares_animation) {
+            kf_tail_plain = false;
+        }
     }
+    cached_style_chunks = std::move(next_cached_style_chunks);
+    param_kf_tail_plain = kf_tail_plain;
+    const auto with_variants = [&](const Rml::SharedPtr<Rml::StyleSheetContainer>& variants) {
+        Sheets sheets = chunk_sheets;
+        if (variants)
+            sheets.insert(sheets.begin() + static_cast<std::ptrdiff_t>(kf_position), variants);
+        return sheets;
+    };
+    // Unchanged variants keep their sheets without another projection or parse, and ones that
+    // only follow the cached ones add a sheet at the tail where that cascades as in their
+    // place; the others replace them all.
+    bool retains = !param_kf_stale && param_kf_raw == cached_param_kf_raw;
+    std::string added_raw;
+    if (!retains && !param_kf_stale && kf_tail_plain && !cached_param_kf_raw.empty() &&
+        param_kf_raw.starts_with(cached_param_kf_raw)) {
+        added_raw = param_kf_raw.substr(cached_param_kf_raw.size());
+        retains = true;
+    }
+    param_kf_stale = false;
+    Sheets next_sheets;
+    if (!retains) {
+        std::string projected = project_css(param_kf_raw);
+        // Changed metrics may leave the projection as it was.
+        if (projected != cached_param_kf_css) {
+            cached_param_kf_css = std::move(projected);
+            cached_param_kf_sheet = cached_param_kf_css.empty()
+                                        ? Rml::SharedPtr<Rml::StyleSheetContainer>{}
+                                        : instance_sheet(cached_param_kf_css, true);
+            cached_param_kf_added.clear();
+        }
+    }
+    next_sheets = with_variants(cached_param_kf_sheet);
+    if (!cached_param_kf_added.empty()) {
+        // The sheets added since stay where the document's container holds them when the
+        // sheets are otherwise the document's with chunks appended; else they join the
+        // variants in their place. With no variants sheet the lists do not show that place:
+        // one past the chunks the document holds, after a chunk appended since, joins them too.
+        Sheets held = cached_document_sheets;
+        std::erase_if(held, [&](const auto& sheet) {
+            return std::find(cached_param_kf_added.begin(), cached_param_kf_added.end(), sheet) !=
+                   cached_param_kf_added.end();
+        });
+        if ((cached_param_kf_sheet || kf_position <= held.size()) &&
+            held.size() <= next_sheets.size() &&
+            std::equal(held.begin(), held.end(), next_sheets.begin())) {
+            Sheets extended = cached_document_sheets;
+            extended.insert(extended.end(),
+                            next_sheets.begin() + static_cast<std::ptrdiff_t>(held.size()),
+                            next_sheets.end());
+            next_sheets = std::move(extended);
+        } else {
+            Sheets variants = std::move(cached_param_kf_added);
+            cached_param_kf_added.clear();
+            if (cached_param_kf_sheet)
+                variants.insert(variants.begin(), cached_param_kf_sheet);
+            cached_param_kf_sheet = combine_sheets(variants);
+            next_sheets = with_variants(cached_param_kf_sheet);
+        }
+    }
+    if (!added_raw.empty())
+        next_sheets.push_back(add_kf_variants(std::move(added_raw)));
+    cached_param_kf_raw = std::move(param_kf_raw);
+    if (next_sheets == cached_document_sheets && document->GetStyleSheetContainer()) {
+        projected_style_revision = engine.ui_style_revision;
+        return;
+    }
+    sheet_has_text_gradient = next_has_text_gradient;
+    sheet_has_interaction_text_gradient = next_has_interaction_text_gradient;
     invalidate_gradient_text();
-    auto style_sheet = Rml::Factory::InstanceStyleSheetString(user_agent);
-    auto author = source.empty() ? nullptr : Rml::Factory::InstanceStyleSheetString(source);
-    if (!style_sheet || (!source.empty() && !author)) {
-        throw std::runtime_error("RmlUi could not create the retained UI stylesheet.");
-    }
-    style_sheet->SetUserAgentOrigin();
-    if (author)
-        style_sheet = style_sheet->CombineStyleSheetContainer(*author);
-    document->SetStyleSheetContainer(std::move(style_sheet));
+    cached_document_sheets = std::move(next_sheets);
+    // The document alone holds a container of the last sheets: RmlUi extends in place a
+    // container that repeats them, the user-agent sheet and a chunk at least, and appends
+    // sheets to them.
+    document->SetStyleSheetContainer(combine_sheets(cached_document_sheets));
+    if (!svg_elements.empty())
+        svg_style_sheet_dirty = true;
     projected_style_revision = engine.ui_style_revision;
 }
 
@@ -1818,48 +2727,56 @@ void UiRmlRuntime::sync_parameterized_keyframe_attrs(Rml::Element& raw,
     }
 }
 
-void UiRmlRuntime::StyleRuleBucketIndex::add(const UiStyleRule& rule, std::size_t index) {
+UiRmlRuntime::StyleRuleBucketIndex::Bucket
+UiRmlRuntime::StyleRuleBucketIndex::bucket_of(const UiStyleRule& rule) {
     switch (rule.selector) {
     case UiStyleSelectorKind::Id:
-        by_id[rule.primary].push_back(index);
-        return;
+        return {BucketKind::Id, rule.primary};
     case UiStyleSelectorKind::Class:
     case UiStyleSelectorKind::CompoundClass:
     case UiStyleSelectorKind::TagClass:
     case UiStyleSelectorKind::TagChildClass:
-        by_class[rule.primary].push_back(index);
-        return;
+        return {BucketKind::Class, rule.primary};
     case UiStyleSelectorKind::IdDescendantClass:
-        by_class[rule.secondary].push_back(index);
-        return;
+        return {BucketKind::Class, rule.secondary};
     case UiStyleSelectorKind::ClassDescendantTag:
-        by_tag[js::string_lower(rule.tag)].push_back(index);
-        return;
+        return {BucketKind::Tag, js::string_lower(rule.tag)};
     case UiStyleSelectorKind::Sequence:
         break;
     }
     if (!rule.sequence.empty()) {
         const auto& tests = rule.sequence.back().tests;
         for (const auto& test : tests) {
-            if (test.kind == UiSelectorTestKind::Id && !test.name.empty()) {
-                by_id[test.name].push_back(index);
-                return;
-            }
+            if (test.kind == UiSelectorTestKind::Id && !test.name.empty())
+                return {BucketKind::Id, test.name};
         }
         for (const auto& test : tests) {
-            if (test.kind == UiSelectorTestKind::Class && !test.name.empty()) {
-                by_class[test.name].push_back(index);
-                return;
-            }
+            if (test.kind == UiSelectorTestKind::Class && !test.name.empty())
+                return {BucketKind::Class, test.name};
         }
         for (const auto& test : tests) {
-            if (test.kind == UiSelectorTestKind::Tag && !test.name.empty()) {
-                by_tag[js::string_lower(test.name)].push_back(index);
-                return;
-            }
+            if (test.kind == UiSelectorTestKind::Tag && !test.name.empty())
+                return {BucketKind::Tag, js::string_lower(test.name)};
         }
     }
-    universal.push_back(index);
+    return {};
+}
+
+void UiRmlRuntime::StyleRuleBucketIndex::add(const Bucket& bucket, std::size_t index) {
+    switch (bucket.kind) {
+    case BucketKind::Id:
+        by_id[bucket.name].push_back(index);
+        return;
+    case BucketKind::Class:
+        by_class[bucket.name].push_back(index);
+        return;
+    case BucketKind::Tag:
+        by_tag[bucket.name].push_back(index);
+        return;
+    case BucketKind::Universal:
+        universal.push_back(index);
+        return;
+    }
 }
 
 void UiRmlRuntime::StyleRuleBucketIndex::collect_fields(std::string_view id, std::string_view tag,
@@ -1936,8 +2853,8 @@ void UiRmlRuntime::StyleRuleBucketIndex::collect(const UiElementRecord& record,
     collect_fields(id, record.tag, classes, out);
 }
 
-std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
-                                                   const UiElementRecord& record) {
+const ResolvedUiStyle& UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
+                                                              const UiElementRecord& record) {
     std::string style;
     const auto append = [&style](std::string_view declaration) {
         if (declaration.empty())
@@ -1952,11 +2869,15 @@ std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
                                ? projected_elements[handle.value].element
                                : nullptr;
     if (origin && !cached_private_style_rules.empty()) {
-        private_rule_index.collect(*origin, rule_candidates_scratch);
+        collect_rule_candidates(private_rule_index, record, *origin, rule_candidates_scratch);
         for (const std::size_t idx : rule_candidates_scratch) {
             const CachedPrivateStyleRule& rule = cached_private_style_rules[idx];
-            if (!style_media_matches(rule.orientation, rule.viewport, rule.media) ||
-                !style_selectors.matches(origin, rule.rule_order))
+            if (!style_media_matches(rule.orientation, rule.viewport, rule.media))
+                continue;
+            const bool matched = rule.simple_match.active
+                                     ? rule.simple_match.matches(*origin)
+                                     : style_rule_matches(origin, rule.rule_order);
+            if (!matched)
                 continue;
             if (!rule.private_declarations.empty())
                 append(rule.private_declarations);
@@ -1988,19 +2909,30 @@ std::string UiRmlRuntime::resolved_style_attribute(UiElementHandle handle,
         append(*order < 0 ? "tab-index:none;" : "tab-index:auto;");
     // Match selectors and synthesize input behavior on every read. Only the
     // conversion of the resulting declaration text is shared between elements.
+    static const ResolvedUiStyle empty;
     if (style.empty())
-        return {};
+        return empty;
     if (const auto it = projected_style_attributes.find(style);
         it != projected_style_attributes.end())
         return it->second;
-    auto projected = project_css(style);
+    ResolvedUiStyle projected;
+    auto& declarations = projected.declarations;
+    declarations = project_css(style);
+    const bool cacheable = style.size() <= 1024 && declarations.size() <= 4096;
+    // Keep layout hints and outside outlines separate from RmlUi's style attribute.
+    projected.intrinsic_min_width = take_css_declaration(declarations, "--bbl-intrinsic-min-width");
+    if (!projected.intrinsic_min_width.empty())
+        has_intrinsic_min_width = true;
+    projected.outline = take_css_declaration(declarations, "--bbl-outline");
+    projected.outline_offset = take_css_declaration(declarations, "--bbl-outline-offset");
     // Keep changing user-authored CSS from accumulating for the page lifetime.
-    if (style.size() <= 1024 && projected.size() <= 4096) {
-        if (projected_style_attributes.size() >= 256)
-            projected_style_attributes.clear();
-        projected_style_attributes.emplace(std::move(style), projected);
+    if (!cacheable) {
+        uncached_style_attribute = std::move(projected);
+        return uncached_style_attribute;
     }
-    return projected;
+    if (projected_style_attributes.size() >= 2048)
+        projected_style_attributes.clear();
+    return projected_style_attributes.emplace(std::move(style), std::move(projected)).first->second;
 }
 
 /**
@@ -2023,33 +2955,38 @@ bool UiRmlRuntime::restore_stopped_animation_declarations() {
             const Rml::PropertyId id = Rml::StyleSheetSpecification::GetPropertyId(name);
             if (id == Rml::PropertyId::Invalid || local.find(id) != local.end())
                 continue;
-            set_projected_property(*raw, name, record.style_properties.at(name));
+            set_projected_property(handle.value, *raw, name, record.style_properties.at(name));
             restored = true;
         }
     }
     return restored;
 }
 
-bool UiRmlRuntime::sync_outlines(bool styles_changed) {
+bool UiRmlRuntime::sync_outlines(bool styles_changed,
+                                 const std::vector<UiElementHandle>* dirty_roots,
+                                 const std::vector<UiElementHandle>* dirty_self) {
     bool changed = false;
-    for (const auto index : connected_indices) {
+    const auto sync_index = [&](std::uint32_t index) {
+        if (index >= projected_elements.size() || index >= engine.ui_elements.size())
+            return;
         auto& projected = projected_elements[index];
         auto* parent = projected.element;
         if (!parent)
-            continue;
-        if (styles_changed) {
-            std::string style = resolved_style_attribute(
-                UiElementHandle{index, engine.ui_elements[index].generation},
-                engine.ui_elements[index]);
-            projected.outline = take_css_declaration(style, "--bbl-outline");
-            projected.outline_offset = take_css_declaration(style, "--bbl-outline-offset");
-        }
+            return;
         const auto& record = engine.ui_elements[index];
+        if (styles_changed) {
+            const auto& style =
+                resolved_style_attribute(UiElementHandle{index, record.generation}, record);
+            projected.outline = style.outline;
+            projected.outline_offset = style.outline_offset;
+        }
         const auto declaration = [&](const char* name,
                                      const std::string& fallback) -> std::string_view {
-            const auto it = record.style_properties.find(name);
-            if (it != record.style_properties.end() && !it->second.empty())
-                return split_css_important(it->second).first;
+            if (!record.style_properties.empty()) {
+                const auto it = record.style_properties.find(name);
+                if (it != record.style_properties.end() && !it->second.empty())
+                    return split_css_important(it->second).first;
+            }
             return fallback;
         };
         const auto outline = declaration("--bbl-outline", projected.outline);
@@ -2059,7 +2996,7 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
                                !record.svg_namespace &&
                                ui_is_focus_target(engine, engine.ui_focused_element);
         if (!automatic && outline.empty() && !projected.outline_ring)
-            continue;
+            return;
         const float ring_ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(parent);
         double width = 0;
         double extent = 0;
@@ -2091,10 +3028,14 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
                 state->position.set(*parent, Rml::PropertyId::Position, std::nullopt);
                 changed = true;
             }
-            continue;
+            return;
         }
-        if (!projected.outline_ring)
+        if (!projected.outline_ring) {
             projected.outline_ring = std::make_unique<UiOutlineRing>();
+            if (std::find(outline_ring_indices.begin(), outline_ring_indices.end(), index) ==
+                outline_ring_indices.end())
+                outline_ring_indices.push_back(index);
+        }
         auto& state = *projected.outline_ring;
         auto* ring = state.element.get();
         const bool ring_created = !ring;
@@ -2147,66 +3088,186 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed) {
             state.radii = next_radii;
             changed = true;
         }
+    };
+    if (dirty_roots || dirty_self) {
+        grow_geometric(outline_visit_scratch, projected_elements.size(), std::uint8_t{0});
+        outline_visited_indices.clear();
+        const auto visit_one = [&](std::uint32_t idx) {
+            if (idx < outline_visit_scratch.size() && !outline_visit_scratch[idx]) {
+                outline_visit_scratch[idx] = 1;
+                outline_visited_indices.push_back(idx);
+                sync_index(idx);
+            }
+        };
+        const auto visit_subtree = [&](const auto& self, std::uint32_t idx) -> void {
+            if (idx >= outline_visit_scratch.size() || outline_visit_scratch[idx])
+                return;
+            outline_visit_scratch[idx] = 1;
+            outline_visited_indices.push_back(idx);
+            sync_index(idx);
+            if (idx >= engine.ui_elements.size())
+                return;
+            const auto& rec = engine.ui_elements[idx];
+            for (const UiElementHandle child : rec.children)
+                self(self, child.value);
+            for (const UiElementHandle child : rec.markup_children)
+                self(self, child.value);
+        };
+        if (dirty_roots) {
+            for (const UiElementHandle root : *dirty_roots) {
+                if (is_live(root))
+                    visit_subtree(visit_subtree, root.value);
+            }
+        }
+        if (dirty_self) {
+            for (const UiElementHandle handle : *dirty_self) {
+                if (is_live(handle))
+                    visit_one(handle.value);
+            }
+        }
+        if (engine.ui_focused_element.value != invalid_handle)
+            visit_one(engine.ui_focused_element.value);
+        const std::size_t existing_count = outline_ring_indices.size();
+        for (std::size_t i = 0; i < existing_count; ++i)
+            visit_one(outline_ring_indices[i]);
+        for (const std::uint32_t idx : outline_visited_indices)
+            outline_visit_scratch[idx] = 0;
+    } else {
+        for (const auto index : connected_indices)
+            sync_index(index);
     }
+    std::erase_if(outline_ring_indices, [&](std::uint32_t idx) {
+        return idx >= projected_elements.size() || !projected_elements[idx].outline_ring;
+    });
     return changed;
 }
 
-bool UiRmlRuntime::sync_transform_origins() {
-    if (!has_custom_transform_origin)
+bool UiRmlRuntime::sync_transform_origin_element(std::uint32_t index, bool& any_remaining) {
+    if (index >= projected_elements.size())
         return false;
-    bool changed = false;
-    bool any_remaining = false;
-    for (const auto index : connected_indices) {
-        auto& projected = projected_elements[index];
-        auto* element = projected.element;
-        if (!element)
-            continue;
-        const Rml::Property* prop = element->GetLocalProperty("--bbl-transform-origin");
-        if (!prop) {
-            if (!projected.resolved_transform_origin.empty()) {
-                projected.resolved_transform_origin.clear();
-                element->RemoveProperty("transform-origin");
-                changed = true;
-            }
-            continue;
-        }
-        any_remaining = true;
-        const std::string raw = prop->ToString();
-        if (raw.empty())
-            continue;
-        const Rml::Vector2f border = element->GetBox().GetSize(Rml::BoxArea::Border);
-        const float ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
-        const double box_w = ratio > 0.0f ? static_cast<double>(border.x / ratio) : 0.0;
-        const double box_h = ratio > 0.0f ? static_cast<double>(border.y / ratio) : 0.0;
-        Rml::StringList tokens;
-        Rml::StringUtilities::ExpandString(tokens, raw, ' ', '(', ')', true);
-        std::string resolved;
-        for (std::size_t i = 0; i < tokens.size(); ++i) {
-            if (i > 0)
-                resolved += ' ';
-            const std::string& token = tokens[i];
-            const std::string lower = js::string_lower(token);
-            if (lower.starts_with("calc(") || lower.starts_with("min(") ||
-                lower.starts_with("max(") || lower.starts_with("clamp(")) {
-                const double ref = i == 0 ? box_w : i == 1 ? box_h : 0.0;
-                UiLengthMath math(lower, viewport_width / density_ratio,
-                                  viewport_height / density_ratio, root_font_size, true);
-                resolved += detail::css_serialized_number(math.resolve_against(ref)) + "dp";
-            } else {
-                resolved += rml_css_density_units(token);
-            }
-        }
-        if (resolved != projected.resolved_transform_origin) {
-            projected.resolved_transform_origin = resolved;
-            element->SetProperty("transform-origin", resolved);
-            changed = true;
+    auto& projected = projected_elements[index];
+    auto* element = projected.element;
+    if (!element)
+        return false;
+    const Rml::Property* prop = element->GetLocalProperty("--bbl-transform-origin");
+    if (!prop) {
+        // set_projected_property already clears or overwrites the transform-origin
+        // shorthand whenever --bbl-transform-origin is removed.
+        projected.resolved_transform_origin.clear();
+        projected.cached_transform_origin_raw.clear();
+        projected.cached_transform_origin_w = -1.0;
+        projected.cached_transform_origin_h = -1.0;
+        return false;
+    }
+    any_remaining = true;
+    const std::string raw = prop->ToString();
+    if (raw.empty())
+        return false;
+    const Rml::Vector2f border = element->GetBox().GetSize(Rml::BoxArea::Border);
+    const float ratio = Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
+    const double box_w = ratio > 0.0f ? static_cast<double>(border.x / ratio) : 0.0;
+    const double box_h = ratio > 0.0f ? static_cast<double>(border.y / ratio) : 0.0;
+    const double vp_w = viewport_width / density_ratio;
+    const double vp_h = viewport_height / density_ratio;
+    if (projected.cached_transform_origin_raw == raw &&
+        projected.cached_transform_origin_w == box_w &&
+        projected.cached_transform_origin_h == box_h &&
+        projected.cached_transform_origin_vp_w == vp_w &&
+        projected.cached_transform_origin_vp_h == vp_h &&
+        projected.cached_transform_origin_font == root_font_size) {
+        return false;
+    }
+    projected.cached_transform_origin_raw = raw;
+    projected.cached_transform_origin_w = box_w;
+    projected.cached_transform_origin_h = box_h;
+    projected.cached_transform_origin_vp_w = vp_w;
+    projected.cached_transform_origin_vp_h = vp_h;
+    projected.cached_transform_origin_font = root_font_size;
+    Rml::StringList tokens;
+    Rml::StringUtilities::ExpandString(tokens, raw, ' ', '(', ')', true);
+    std::string resolved;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0)
+            resolved += ' ';
+        const std::string& token = tokens[i];
+        const std::string lower = js::string_lower(token);
+        if (lower.starts_with("calc(") || lower.starts_with("min(") || lower.starts_with("max(") ||
+            lower.starts_with("clamp(")) {
+            const double ref = i == 0 ? box_w : i == 1 ? box_h : 0.0;
+            UiLengthMath math(lower, vp_w, vp_h, root_font_size, true);
+            resolved += detail::css_serialized_number(math.resolve_against(ref)) + "dp";
+        } else {
+            resolved += rml_css_density_units(token);
         }
     }
-    has_custom_transform_origin = any_remaining;
+    if (resolved != projected.resolved_transform_origin) {
+        projected.resolved_transform_origin = resolved;
+        element->SetProperty("transform-origin", resolved);
+        return true;
+    }
+    return false;
+}
+
+bool UiRmlRuntime::sync_transform_origins() {
+    if (custom_transform_origin_indices.empty())
+        return false;
+    bool changed = false;
+    std::size_t write = 0;
+    for (std::size_t read = 0; read < custom_transform_origin_indices.size(); ++read) {
+        const std::uint32_t index = custom_transform_origin_indices[read];
+        bool keep = false;
+        if (index < engine.ui_elements.size() &&
+            is_live(UiElementHandle{index, engine.ui_elements[index].generation}) &&
+            index < projected_elements.size()) {
+            auto& projected = projected_elements[index];
+            if (auto* element = projected.element) {
+                if (!element->GetOwnerDocument()) {
+                    keep = element->GetLocalProperty("--bbl-transform-origin") != nullptr ||
+                           !projected.resolved_transform_origin.empty();
+                } else {
+                    changed = sync_transform_origin_element(index, keep) || changed;
+                }
+            }
+        }
+        if (keep) {
+            custom_transform_origin_indices[write++] = index;
+        } else if (index < in_custom_transform_origin.size()) {
+            in_custom_transform_origin[index] = 0;
+        }
+    }
+    custom_transform_origin_indices.resize(write);
+    return changed;
+}
+
+bool UiRmlRuntime::sync_transform_origins_for_ancestors(UiElementHandle target) {
+    if (custom_transform_origin_indices.empty() || target.value >= engine.ui_elements.size())
+        return false;
+    bool changed = false;
+    bool unused_remaining = false;
+    UiElementHandle cur = target;
+    for (std::size_t depth = 0; depth < engine.ui_elements.size() && cur.value != invalid_handle &&
+                                cur.value < engine.ui_elements.size();
+         ++depth) {
+        if (cur.value < in_custom_transform_origin.size() &&
+            in_custom_transform_origin[cur.value] && cur.value < projected_elements.size()) {
+            // `transform-origin` only affects layout metrics when the ancestor declares a local
+            // transform; non-targeted updates still sync all custom origins before paint.
+            if (auto* el = projected_elements[cur.value].element;
+                el && el->GetComputedValues().has_local_transform()) {
+                changed = sync_transform_origin_element(cur.value, unused_remaining) || changed;
+            }
+        }
+        cur = engine.ui_elements[cur.value].parent;
+    }
     return changed;
 }
 
 void UiRmlRuntime::update_intrinsic_widths() {
+    if (!has_intrinsic_min_width || intrinsic_min_width_indices.empty()) {
+        has_intrinsic_min_width = false;
+        any_intrinsic_dirty = false;
+        return;
+    }
     struct IntrinsicChild {
         Rml::Element* element = nullptr;
         std::string width;
@@ -2219,27 +3280,43 @@ void UiRmlRuntime::update_intrinsic_widths() {
     };
 
     bool cleared_width = false;
-    for (const auto index : connected_indices) {
-        ProjectedUiElement& projected = projected_elements[index];
-        if (!projected.element || !projected.intrinsic_width.applied) {
-            continue;
+    std::size_t write = 0;
+    for (std::size_t read = 0; read < intrinsic_min_width_indices.size(); ++read) {
+        const std::uint32_t index = intrinsic_min_width_indices[read];
+        bool keep = false;
+        if (index < engine.ui_elements.size() && index < projected_elements.size() &&
+            is_live(UiElementHandle{index, engine.ui_elements[index].generation})) {
+            ProjectedUiElement& projected = projected_elements[index];
+            if (projected.element) {
+                if (projected.intrinsic_width.applied && projected.element->IsDisplayed()) {
+                    projected.intrinsic_width.set(*projected.element, Rml::PropertyId::Width,
+                                                  std::nullopt);
+                    cleared_width = true;
+                }
+                keep = !projected.intrinsic_min_width.empty() || projected.intrinsic_width.applied;
+            }
         }
-        if (!projected.element->IsDisplayed()) {
-            continue;
+        if (keep) {
+            intrinsic_min_width_indices[write++] = index;
+        } else if (index < in_intrinsic_min_width.size()) {
+            in_intrinsic_min_width[index] = 0;
         }
-        projected.intrinsic_width.set(*projected.element, Rml::PropertyId::Width, std::nullopt);
-        cleared_width = true;
     }
+    intrinsic_min_width_indices.resize(write);
     any_intrinsic_dirty = false;
     if (cleared_width)
-        context->Update();
+        context->Update(false);
 
+    bool any_intrinsic_present = false;
     std::vector<IntrinsicParent> parents;
-    for (const auto index : connected_indices) {
+    for (const std::uint32_t index : intrinsic_min_width_indices) {
+        if (index >= reachable_scratch.size() || !reachable_scratch[index])
+            continue;
         ProjectedUiElement& projected = projected_elements[index];
         if (!projected.element || projected.intrinsic_min_width.empty()) {
             continue;
         }
+        any_intrinsic_present = true;
         if (!projected.element->IsDisplayed()) {
             continue;
         }
@@ -2276,6 +3353,8 @@ void UiRmlRuntime::update_intrinsic_widths() {
             parents.push_back(std::move(parent));
         }
     }
+    if (!any_intrinsic_present && !cleared_width)
+        has_intrinsic_min_width = false;
     if (parents.empty())
         return;
 
@@ -2337,88 +3416,160 @@ void UiRmlRuntime::update_intrinsic_widths() {
 }
 
 bool UiRmlRuntime::refresh_gradient_text() {
-    if (!gradient_text_dirty)
+    const bool full = gradient_text_full_dirty;
+    if (!full && gradient_text_dirty_subtrees.empty() && gradient_text_dirty_self.empty())
         return false;
-    gradient_text_dirty = false;
-    if (!sheet_has_text_gradient && !inline_has_text_gradient && gradient_text.empty())
+    gradient_text_full_dirty = false;
+    auto dirty_subtrees = std::exchange(gradient_text_dirty_subtrees, {});
+    auto dirty_self = std::exchange(gradient_text_dirty_self, {});
+    if (!sheet_has_text_gradient && !inline_has_text_gradient && gradient_text.empty() &&
+        gradient_text_hosts.empty())
         return false;
     bool mutated = false;
-    gradient_text.clear();
-    Rml::ElementList elements;
-    document->QuerySelectorAll(elements, "*");
-    for (Rml::Element* element : elements) {
-        if (element->GetTagName().starts_with("bbl-gradient-"))
-            continue;
-        const Rml::String palette = element->GetProperty<Rml::String>("bbl-text-gradient");
-        ProjectedGradientText projected;
-        projected.element = element;
-        projected.gradient_text_colors = gradient_text_colors(palette);
-        const bool enabled = projected.gradient_text_colors.size() > 1;
-        for (int index = 0; index < element->GetNumChildren(); ++index) {
-            Rml::Element* child = element->GetChild(index);
-            if (enabled) {
-                if (const auto* text = rmlui_dynamic_cast<Rml::ElementText*>(child)) {
-                    const std::string value = text->GetText();
-                    auto run = document->CreateElement("bbl-gradient-run");
-                    for (const std::string& character : js::string_characters(value)) {
-                        auto glyph = document->CreateElement("bbl-gradient-glyph");
-                        // An isolated whitespace-only inline box otherwise
-                        // collapses to nothing between adjacent glyph boxes.
-                        glyph->AppendChild(
-                            document->CreateTextNode(character == " " ? "\xC2\xA0" : character));
-                        run->AppendChild(std::move(glyph));
+    const auto process_one =
+        [&](Rml::Element* element,
+            std::unordered_map<Rml::Element*, Rml::ObserverPtr<Rml::Element>>& hosts_out,
+            std::vector<ProjectedGradientText>& out) {
+            const Rml::Property* prop = element->GetLocalProperty(gradient_property_id)
+                                            ? element->GetProperty(gradient_property_id)
+                                            : nullptr;
+            const bool had_host = gradient_text_hosts.contains(element);
+            if (!prop && !had_host)
+                return;
+            const Rml::String palette = prop ? prop->Get<Rml::String>() : Rml::String{};
+            ProjectedGradientText projected;
+            projected.element = element->GetObserverPtr();
+            projected.gradient_text_colors = gradient_text_colors(palette);
+            const bool enabled = projected.gradient_text_colors.size() > 1;
+            bool has_run = false;
+            for (int index = 0; index < element->GetNumChildren(); ++index) {
+                Rml::Element* child = element->GetChild(index);
+                if (enabled) {
+                    if (const auto* text = rmlui_dynamic_cast<Rml::ElementText*>(child)) {
+                        const std::string value = text->GetText();
+                        auto run = document->CreateElement("bbl-gradient-run");
+                        for (const std::string& character : js::string_characters(value)) {
+                            auto glyph = document->CreateElement("bbl-gradient-glyph");
+                            // An isolated whitespace-only inline box otherwise
+                            // collapses to nothing between adjacent glyph boxes.
+                            glyph->AppendChild(document->CreateTextNode(
+                                character == " " ? "\xC2\xA0" : character));
+                            run->AppendChild(std::move(glyph));
+                        }
+                        child = run.get();
+                        element->ReplaceChild(std::move(run), element->GetChild(index));
+                        mutated = true;
                     }
-                    child = run.get();
-                    element->ReplaceChild(std::move(run), element->GetChild(index));
-                    mutated = true;
+                }
+                if (child->GetTagName() != "bbl-gradient-run")
+                    continue;
+                has_run = true;
+                for (int glyph_index = 0; glyph_index < child->GetNumChildren(); ++glyph_index) {
+                    Rml::Element* glyph = child->GetChild(glyph_index);
+                    if (enabled)
+                        projected.gradient_text_elements.push_back(glyph);
+                    else {
+                        glyph->RemoveProperty("color");
+                        mutated = true;
+                    }
                 }
             }
-            if (child->GetTagName() != "bbl-gradient-run")
-                continue;
-            for (int glyph_index = 0; glyph_index < child->GetNumChildren(); ++glyph_index) {
-                Rml::Element* glyph = child->GetChild(glyph_index);
-                if (enabled)
-                    projected.gradient_text_elements.push_back(glyph);
-                else {
-                    glyph->RemoveProperty("color");
-                    mutated = true;
-                }
+            if (has_run)
+                hosts_out.emplace(element, element->GetObserverPtr());
+            if (!projected.gradient_text_elements.empty()) {
+                const Rml::Property* scale_prop = element->GetProperty(gradient_scale_property_id);
+                const Rml::String scale_value =
+                    scale_prop ? scale_prop->Get<Rml::String>() : Rml::String{};
+                char* end = nullptr;
+                const double scale = std::strtod(scale_value.c_str(), &end);
+                projected.scale = end != scale_value.c_str() && scale > 0.0 ? scale / 100.0 : 1.0;
+                projected.rendered_colors.resize(projected.gradient_text_elements.size(),
+                                                 invalid_handle);
+                projected.rendered_positions.resize(projected.gradient_text_elements.size());
+                projected.rendered_half_extents.resize(projected.gradient_text_elements.size());
+                out.push_back(std::move(projected));
             }
-        }
-        if (!projected.gradient_text_elements.empty()) {
-            const Rml::String scale_value =
-                element->GetProperty<Rml::String>("bbl-text-gradient-scale");
-            char* end = nullptr;
-            const double scale = std::strtod(scale_value.c_str(), &end);
-            projected.scale = end != scale_value.c_str() && scale > 0.0 ? scale / 100.0 : 1.0;
-            projected.rendered_colors.resize(projected.gradient_text_elements.size(),
-                                             invalid_handle);
-            projected.rendered_positions.resize(projected.gradient_text_elements.size());
-            projected.rendered_half_extents.resize(projected.gradient_text_elements.size());
-            gradient_text.push_back(std::move(projected));
-        }
+        };
+
+    if (full) {
+        gradient_text.clear();
+        std::unordered_map<Rml::Element*, Rml::ObserverPtr<Rml::Element>> next_hosts;
+        const auto visit = [&](const auto& self, Rml::Element* element) -> void {
+            if (!element || element->GetTagName().starts_with("bbl-gradient-"))
+                return;
+            process_one(element, next_hosts, gradient_text);
+            for (int index = 0; index < element->GetNumChildren(); ++index)
+                self(self, element->GetChild(index));
+        };
+        visit(visit, document);
+        gradient_text_hosts = std::move(next_hosts);
+        return mutated;
     }
+
+    std::unordered_set<Rml::Element*> visited;
+    std::vector<ProjectedGradientText> updated_entries;
+    std::unordered_map<Rml::Element*, Rml::ObserverPtr<Rml::Element>> updated_hosts;
+    const auto visit_one = [&](Rml::Element* element) {
+        if (!element || element->GetTagName().starts_with("bbl-gradient-") ||
+            !visited.insert(element).second)
+            return;
+        process_one(element, updated_hosts, updated_entries);
+    };
+    const auto visit_subtree = [&](const auto& self, Rml::Element* element) -> void {
+        if (!element || element->GetTagName().starts_with("bbl-gradient-") ||
+            !visited.insert(element).second)
+            return;
+        process_one(element, updated_hosts, updated_entries);
+        for (int index = 0; index < element->GetNumChildren(); ++index)
+            self(self, element->GetChild(index));
+    };
+    for (const UiElementHandle root : dirty_subtrees) {
+        if (root.value < projected_elements.size() && projected_elements[root.value].element)
+            visit_subtree(visit_subtree, projected_elements[root.value].element);
+    }
+    for (const UiElementHandle handle : dirty_self) {
+        if (handle.value < projected_elements.size() && projected_elements[handle.value].element)
+            visit_one(projected_elements[handle.value].element);
+    }
+    std::vector<Rml::Element*> live_hosts;
+    live_hosts.reserve(gradient_text_hosts.size());
+    for (const auto& [ptr, obs] : gradient_text_hosts) {
+        if (Rml::Element* el = obs.get())
+            live_hosts.push_back(el);
+    }
+    for (Rml::Element* host : live_hosts)
+        visit_one(host);
+    std::erase_if(gradient_text, [&](const ProjectedGradientText& entry) {
+        Rml::Element* el = entry.element.get();
+        return !el || visited.contains(el);
+    });
+    for (auto& entry : updated_entries)
+        gradient_text.push_back(std::move(entry));
+    std::erase_if(gradient_text_hosts,
+                  [&](const auto& kv) { return !kv.second || visited.contains(kv.first); });
+    for (auto& [ptr, obs] : updated_hosts)
+        gradient_text_hosts.emplace(ptr, obs);
     return mutated;
 }
 
 bool UiRmlRuntime::update_gradient_text() {
     bool changed = false;
     for (ProjectedGradientText& projected : gradient_text) {
+        Rml::Element* host = projected.element.get();
         const std::size_t glyph_count = projected.gradient_text_elements.size();
         const std::size_t color_count = projected.gradient_text_colors.size();
-        if (glyph_count == 0 || color_count < 2)
+        if (!host || glyph_count == 0 || color_count < 2)
             continue;
-        const auto origin = projected.element->GetAbsoluteOffset(Rml::BoxArea::Border);
-        const double width =
-            std::max(1.0f, projected.element->GetBox().GetSize(Rml::BoxArea::Border).x);
+        const auto origin = host->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const double width = std::max(1.0f, host->GetBox().GetSize(Rml::BoxArea::Border).x);
         // The image spans `scale` box widths; its horizontal position, animated as authored,
         // places its left edge at a percentage of the box width less its own (CSS Backgrounds 3).
-        const Rml::Property* offset = projected.element->GetProperty("bbl-background-position-x");
+        const Rml::Property* offset = host->GetProperty("bbl-background-position-x");
         if (!Rml::Any(offset->unit & Rml::Unit::NUMBER_LENGTH_PERCENT))
             throw std::runtime_error("Gradient text represents a length or percentage "
                                      "background position, not: " +
                                      offset->ToString());
-        const double image_left = projected.element->ResolveNumericValue(
+        const double image_left = host->ResolveNumericValue(
             offset->GetNumericValue(), static_cast<float>(width * (1.0 - projected.scale)));
         const double phase = -image_left / (width * projected.scale);
         const bool shifted = phase != 0.0;

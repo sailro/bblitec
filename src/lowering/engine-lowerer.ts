@@ -302,6 +302,7 @@ ${body}
 // ${this.context.provenance(module, "setSurfaceSize")}
 void set_engine_size(Engine& engine, double width_px, double height_px) {
     if (!engine.offscreen_run) throw pal::InvalidCanvasState("Engine has no realm canvas.");
+    bbl::ensure_canvas_box(engine);
 ${body}
     pal::resize_realm_surface(engine, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
 }

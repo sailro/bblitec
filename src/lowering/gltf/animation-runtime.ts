@@ -351,15 +351,7 @@ export function gltfAnimationLoadingCpp(
         animation_runtime->asset_index=engine.assets.size();
         asset.source_animation=std::make_shared<GltfAnimationRuntimeState>(GltfAnimationRuntimeState{animation_runtime});
         const auto read_animation_floats=[&](std::size_t index) {
-            const auto& accessor=accessors.at(index);
-            if(accessor.component_type!=5126)throw std::runtime_error("Invalid source animation Float32 storage.");
-            GltfAnimationFloats result;
-            const auto components=component_count(accessor.type);
-            result.reserve(accessor.count*components);
-            for(std::size_t element=0;element<accessor.count;++element)
-                for(std::size_t component=0;component<components;++component)
-                    result.push_back(static_cast<float>(read_accessor_component(buffer,container,views,accessor,element,component,false)));
-            return result;
+            return read_gltf_animation_floats(buffer,container,views,accessors,index);
         };
         const auto animation_bindings=read_gltf_animation_bindings(required(mesh_plan,"animationBindings"),
             planned_meshes.size(),node_json.size(),[&](std::size_t index,std::size_t count) {
@@ -385,7 +377,7 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
                 skeleton->meshes.push_back(target);
             }
             if(source.meshes.empty())throw std::runtime_error("Source animation skeleton has no native resource.");
-            const auto& skin=required(planned_meshes.at(source.meshes.front()).as_object(),"skin").as_object();
+            const ts::JsonValue skin=required(planned_meshes.at(source.meshes.front()),"skin");
             *skeleton->boneMatrices=read_animation_floats(unsigned_value(required(skin,"matrices")));
             if(skeleton->boneMatrices->size()!=source.joints.size()*16)
                 throw std::runtime_error("Source animation bone storage differs from its resource.");
@@ -406,14 +398,16 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
             animation_runtime->source_morphs.entries.push_back(std::move(morph));
         }
         if (animated) {
-        for(const auto& value:required(source_animation.as_object(),"nodeNames").as_array())
-            animation_runtime->node_names.push_back(value.is_null()?std::nullopt:std::optional<std::string>{value.as_string()});
+        required(source_animation,"nodeNames").for_each_element([&](const ts::JsonValue& value) {
+            animation_runtime->node_names.push_back(value.is_null()?std::nullopt:std::optional<std::string>{std::string(value.as_string_view())});
+        });
+        // A clip stays materialized: its object's address names its prepared pose.
         for(const auto& value:required(source_animation.as_object(),"clips").as_array()) {
             const auto& source=value.as_object();
             const auto index=animation_runtime->clips.size();
             AnimationClip clip;
             const auto* frame_rate=optional(source,"frameRate");
-            gltf_initialize_animation_group(clip,required(source,"name").as_string(),required(source,"duration").as_number(),
+            gltf_initialize_animation_group(clip,std::string(required(source,"name").as_string_view()),required(source,"duration").as_number(),
                 frame_rate?frame_rate->as_number():std::numeric_limits<double>::quiet_NaN(),static_cast<double>(index),required(source,"startTime").as_number());
             clip.pose=read_gltf_animation_pose(source,animation_runtime->source_nodes,animation_runtime->source_skeletons,
                 animation_runtime->source_morphs,read_animation_floats,
@@ -421,10 +415,10 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
             clip.pose->mask_resolver=${options.animationMask === true};
             clip.channel_count=clip.pose->channels.size();
             clip.controller.time=clip.time;
-            for(const auto& targeted:required(source,"targetedAnimations").as_array()) {
-                const auto* name=optional(targeted.as_object(),"targetName");
-                clip.target_names.push_back(name?std::optional<std::string>{name->as_string()}:std::nullopt);
-            }
+            required(source,"targetedAnimations").for_each_element([&](const ts::JsonValue& targeted) {
+                const auto name=optional(targeted,"targetName");
+                clip.target_names.push_back(name?std::optional<std::string>{std::string(name->as_string_view())}:std::nullopt);
+            });
             engine.animation_groups.push_back(AnimationGroupRecord{clip.name,static_cast<std::uint32_t>(engine.assets.size()),index,clip.weight,{},clip.duration,clip.frame_rate,{},clip.start_time});
             asset.animation_groups.push_back(AnimationGroupHandle{static_cast<std::uint32_t>(engine.animation_groups.size()-1)});
             animation_runtime->clips.push_back(std::move(clip));

@@ -731,12 +731,13 @@ for (const [variant, context] of [
                 "const ts::JsonValue& required(",
                 "const ts::JsonValue* optional(",
                 "std::size_t unsigned_value(",
-                "std::size_t unsigned_or(",
                 "std::string string_or(",
                 "std::vector<double> double_array(",
                 "const ts::JsonValue* texture_transform_value(",
                 "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
                 "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
+                "template <typename Prepared, typename Compute> auto read_prepared(const Prepared* prepared,",
+                "template <typename Prepared, typename Compute> auto read_prepared(const std::vector<Prepared>* prepared,",
             ]
                 .map((signature) => cppFunction(loader, signature))
                 .join("\n")}
@@ -1084,7 +1085,8 @@ for (const [variant, context] of [
                     .join("\n")}
                 Engine engine;
                 const auto source_textures = ts::JsonValue::from_native(nlohmann::json::parse(R"([{ "source": 0, "sampler": 0 },{ "source": 1, "sampler": 0 },{ "source": 2 },{ "source": 3 },{ "source": 4 },{ "source": 5 },{ "source": 6 }])"));
-                const JsonObject image_document{{"textures", source_textures}};
+                JsonObject image_document;
+                image_document.emplace("textures", source_textures);
                 const auto extension_fetcher = make_gltf_extension_image_fetcher(image_document, double(features.size()),
                     [](std::size_t index) -> GltfMaterialImage { return std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{index}); });
                 GltfMaterialImageCache variant_cache;

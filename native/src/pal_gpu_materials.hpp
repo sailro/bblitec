@@ -510,6 +510,58 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
                         // rather than a second derivation of it.
                         PinnedVariantKey* key_out = nullptr);
 
+/** Scene-level variant inputs hoisted once per scene per frame. */
+struct PinnedSceneVariantContext {
+    bool scene_has_shadows = false;
+    std::uint32_t shadow_filter = 0;
+    bool tone_mapping = false;
+    bool has_environment = false;
+#if BBLITE_RECT_AREA_LIGHTS
+    std::uint32_t area_lighting = 0;
+#endif
+};
+
+/** Per-frame cache of resolved PBR variants across passes (shadow cascades + main/task passes). */
+struct PinnedVariantCache {
+    struct Key {
+        const Scene* scene = nullptr;
+        std::size_t geometry_task = 0;
+        std::uint32_t mesh = 0;
+        std::uint32_t material = 0;
+        std::size_t mesh_feature_extra = 0;
+        bool operator==(const Key&) const = default;
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const noexcept {
+            std::uint64_t h =
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(k.scene)) *
+                0x9e3779b97f4a7c15ULL;
+            hash_combine(h, static_cast<std::uint64_t>(k.geometry_task));
+            hash_combine(h, (static_cast<std::uint64_t>(k.mesh) << 32) | k.material);
+            hash_combine(h, static_cast<std::uint64_t>(k.mesh_feature_extra));
+            return static_cast<std::size_t>(h);
+        }
+    };
+    std::unordered_map<const Scene*, PinnedSceneVariantContext> scenes;
+    std::unordered_map<Key, std::size_t, KeyHash> entries;
+
+    void clear() {
+        scenes.clear();
+        entries.clear();
+    }
+};
+
+/**
+ * Cached counterpart of `pinned_variant_for_draw` for repeated lookups within one frame.
+ * `key_out` is populated on a cache miss (including every `npos` return); cache hits only
+ * cache resolved non-`npos` variants and leave `key_out` untouched.
+ */
+std::size_t pinned_variant_for_draw_cached(PinnedVariantCache& cache, const Scene& scene,
+                                           const Engine& engine,
+                                           const upstream::RenderDrawCommand& draw,
+                                           std::size_t geometry_task = npos,
+                                           PinnedVariantKey* key_out = nullptr);
+
 /**
  * The baked texture's shape: the bone palette's own row, `frame_count`
  * rows tall. Both backends size and fill from this; only the upload

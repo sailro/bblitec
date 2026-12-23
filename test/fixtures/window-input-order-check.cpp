@@ -251,7 +251,7 @@ static void check_host_metrics(UiElementHandle canvas) {
     latest->input = {PointerPrecision::Coarse, false};
     auto displayed = doc.engine.ui_elements;
     displayed[canvas.value].client_rect = {150, 50, 160, 90};
-    auto& style = displayed[canvas.value].computed_style;
+    auto& style = displayed[canvas.value].computed_style.ensure();
     style.padding[0] = 14;
     style.border_width[3] = 4;
     style.custom_properties.emplace_back("--tone", "bright");
@@ -276,7 +276,7 @@ static void check_host_metrics(UiElementHandle canvas) {
            unchanged.width == previous_box.width && unchanged.height == previous_box.height);
     update_window_document();
     assert(doc.layout == latest);
-    const auto& applied_style = ui_element(doc.engine, canvas).computed_style;
+    const auto& applied_style = ui_element(doc.engine, canvas).computed_style_or_empty();
     assert(applied_style.padding[0] == 7 && applied_style.border_width[3] == 2);
     assert(applied_style.custom_properties.size() == 1 &&
            applied_style.custom_properties.front().second == "bright");
@@ -290,7 +290,7 @@ static void check_host_metrics(UiElementHandle canvas) {
     }
     update_window_document();
 
-    assert(ui_element(doc.engine, canvas).computed_style == UiComputedStyle{});
+    assert(ui_element(doc.engine, canvas).computed_style_or_empty() == UiComputedStyle{});
     const auto published_canvas_revision = doc.published_canvas_revision;
     for (int stroke = 0; stroke < 54; ++stroke) {
         ui_canvas_begin_path(doc.engine, canvas);
@@ -1034,10 +1034,20 @@ int main() {
                 ui_set_style_property(owner, kept, "height", "19px");
                 ui_append_child(owner, panel, kept);
                 assert(window_element_size(kept).offset_height == 19);
+                // A synchronous measurement need not publish the rest of the tree.
+                // A different clean read can still recover its current geometry.
+                const auto measured = current_document().layout;
+                assert(measured->elements.has_entry(kept.value));
+                assert(!measured->elements.has_entry(panel.value));
+                assert(measured->elements.has_entry(canvas.value));
+                assert(window_element_size(kept).offset_height == 19);
+                assert(current_document().layout == measured);
+                assert(window_element_content_box(panel).height == 19);
+                assert(window_element_size(button).offset_width == 80);
                 assert(ui_computed_style(owner, kept, "display") == "block");
                 ui_remove(owner, kept);
                 assert(window_element_size(kept).offset_height == 0);
-                assert(ui_element(owner, kept).computed_style.display.empty());
+                assert(ui_element(owner, kept).computed_style_or_empty().display.empty());
                 for (int i = 1; i <= 16; ++i) {
                     const auto child = ui_create_element(owner, "div");
                     ui_set_style_property(owner, child, "height", std::to_string(i) + "px");

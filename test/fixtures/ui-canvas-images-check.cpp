@@ -253,9 +253,9 @@ int main() try {
                 ui_set_style_property(engine, tile, "scale", "1");
                 ui_set_style_property(engine, tile, "will-change", "auto");
                 static_cast<void>(tile_pixels(2, false));
-                ui_set_style_property(engine, tile, "bbl-transform", "rotate(15deg)");
+                ui_set_style_property(engine, tile, "transform", "rotate(15deg)");
                 static_cast<void>(tile_pixels(4, false));
-                ui_set_style_property(engine, tile, "bbl-transform", "none");
+                ui_set_style_property(engine, tile, "transform", "none");
                 static_cast<void>(tile_pixels(2, false));
                 ui_set_style_property(engine, tile, "will-change", "transform");
                 ui_set_style_property(engine, tile, "width", "6px");

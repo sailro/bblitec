@@ -12,6 +12,35 @@ import {
 
 const nativeTools = optionalNativeFixtureTools();
 const dxc = discoverDevelopmentTools().dxc;
+
+/** Builds `test/fixtures/<fixture>.cpp` against the installed SDL into `output`; returns its runner. */
+function sdlCheck(
+    output: string,
+    fixture: string,
+): (arguments_: readonly string[]) => string {
+    const executable = join(output, "check.exe");
+    runNativeFixtureCompiler(nativeTools!, [
+        "/O2",
+        resolve(`test/fixtures/${fixture}.cpp`),
+        `/Fe:${executable}`,
+        `/Fo:${join(output, "check.obj")}`,
+        "/link",
+        `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
+        "SDL3.lib",
+    ]);
+    return (arguments_) =>
+        execFileSync(executable, arguments_, {
+            encoding: "utf8",
+            timeout: 30000,
+            windowsHide: true,
+            env: {
+                ...process.env,
+                SDL_ASSERT: "always_ignore",
+                PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${process.env.PATH ?? ""}`,
+            },
+        });
+}
+
 test(
     "SDL D3D12 descriptor rollover preserves graphics and compute tables",
     { skip: !nativeTools || !dxc },
@@ -65,38 +94,51 @@ cbuffer Slot : register(b0, space2) { uint slot; };
                 { stdio: "pipe" },
             );
         }
-        const executable = join(output, "check.exe");
-        runNativeFixtureCompiler(nativeTools!, [
-            "/O2",
-            resolve("test/fixtures/sdl-descriptor-heaps-check.cpp"),
-            `/Fe:${executable}`,
-            `/Fo:${join(output, "check.obj")}`,
-            "/link",
-            `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
-            "SDL3.lib",
-        ]);
+        const run = sdlCheck(output, "sdl-descriptor-heaps-check");
         for (const phase of [
             "graphics",
             "graphics-exact",
             "compute",
             "mixed",
         ]) {
-            const result = execFileSync(executable, [output, phase], {
-                encoding: "utf8",
-                timeout: 30000,
-                windowsHide: true,
-                env: {
-                    ...process.env,
-                    SDL_ASSERT: "always_ignore",
-                    PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${process.env.PATH ?? ""}`,
-                },
-            });
             assert.match(
-                result,
+                run([output, phase]),
                 new RegExp(
                     `${phase}: 1100 operations preserved descriptor bindings`,
                 ),
             );
         }
+    },
+);
+
+// A fence the caller releases once it is signaled is the first the next
+// submission takes from the pool: the command buffer it was acquired for
+// must hold a reference of its own to be found complete and reclaimed.
+test(
+    "SDL D3D12 fenced submissions reclaim their command buffers and fences",
+    { skip: !nativeTools },
+    () => {
+        const output = resolve("artifacts/test-sdl-command-buffer-fences");
+        mkdirSync(output, { recursive: true });
+        assert.match(
+            sdlCheck(output, "sdl-command-buffer-fences-check")([]),
+            /256 fenced submissions reused [1-4] command buffers and [1-4] fences/,
+        );
+    },
+);
+
+// GPU buffers and single-sample textures of at most 4 MiB are placed in heap
+// slabs. The fixture fails on a D3D12 debug layer error or warning, on a D3D12
+// object that outlives the device, and when no released heap range is reused.
+test(
+    "SDL D3D12 placed resources keep their contents as heap ranges are reused",
+    { skip: !nativeTools },
+    () => {
+        const output = resolve("artifacts/test-sdl-placed-heaps");
+        mkdirSync(output, { recursive: true });
+        assert.match(
+            sdlCheck(output, "sdl-placed-heaps-check")([]),
+            /168 buffers and 120 textures kept their contents in placed heaps; [1-9]\d* of 56 buffers reused released heap ranges/,
+        );
     },
 );

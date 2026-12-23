@@ -43,12 +43,29 @@ inline GpuCompletion submitted_gpu_work(const std::shared_ptr<OffscreenDevice>& 
     return result;
 }
 
+inline std::shared_ptr<OffscreenDevice> ensure_source_gpu_device(Engine& engine) {
+    if (engine.device_disposed)
+        return {};
+    if (!engine.source_gpu_device && engine.offscreen_run) {
+        engine.source_gpu_device =
+            std::shared_ptr<OffscreenDevice>(engine.offscreen_run, &engine.offscreen_run->device());
+    }
+    return engine.source_gpu_device;
+}
+
 inline std::shared_ptr<GpuRetirementState> gpu_retirement_state(Engine& engine) {
     if (!engine.gpu_retirements) {
         auto state = std::make_shared<GpuRetirementState>();
         state->submitted_work_done = [&engine] {
-            return submitted_gpu_work(engine.device_disposed ? std::shared_ptr<OffscreenDevice>{}
-                                                             : engine.source_gpu_device);
+            try {
+                return submitted_gpu_work(ensure_source_gpu_device(engine));
+            } catch (const WorkerTerminated&) {
+                throw;
+            } catch (...) {
+                GpuCompletion result;
+                result.reject(std::current_exception());
+                return result;
+            }
         };
         engine.gpu_retirements = state;
         engine.flush_gpu_retirements = [state] {
@@ -64,6 +81,8 @@ inline GpuCompletion submitted_gpu_work(const std::shared_ptr<OffscreenRun>& run
     try {
         return submitted_gpu_work(run ? std::shared_ptr<OffscreenDevice>(run, &run->device())
                                       : std::shared_ptr<OffscreenDevice>{});
+    } catch (const WorkerTerminated&) {
+        throw;
     } catch (...) {
         GpuCompletion result;
         result.reject(std::current_exception());
@@ -72,9 +91,10 @@ inline GpuCompletion submitted_gpu_work(const std::shared_ptr<OffscreenRun>& run
 }
 
 inline OffscreenDevice& source_gpu_device(Engine& engine) {
-    if (!engine.source_gpu_device || engine.device_disposed)
+    const auto device = ensure_source_gpu_device(engine);
+    if (!device)
         throw std::runtime_error("Engine has no GPU device.");
-    return *engine.source_gpu_device;
+    return *device;
 }
 
 } // namespace bbl::pal

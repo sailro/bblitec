@@ -397,20 +397,23 @@ IcuNumberFormat open_number_format(const std::vector<std::string>& locales,
 }
 
 // Sorting and formatting repeatedly use the same locale/options. Keep bounded
-// per-thread state: ICU collators and formatters are mutable objects and must
-// not cross worker realms.
+// per-thread state: a realm opens and configures its own ICU handles. A handle
+// is complete when `open` returns it and is only read from then on, through
+// the ICU functions taking it const, so the Intl objects of a realm share the
+// cached one and keep it open past its eviction.
 template <typename Options, typename Handle> class LocaleCache {
 public:
+    /** The handle `open` resolved for `locales` and `options`; a throwing `open` caches nothing. */
     template <typename Open>
-    auto* get(const std::vector<std::string>& locales, const Options& options, Open open) {
+    const Handle& get(const std::vector<std::string>& locales, const Options& options, Open open) {
         for (const auto& entry : entries_)
             if (entry.locales == locales && entry.options == options)
-                return entry.handle.get();
+                return entry.handle;
         auto handle = open(locales, options);
         if (entries_.size() == 8)
             entries_.pop_front();
         entries_.push_back({locales, options, std::move(handle)});
-        return entries_.back().handle.get();
+        return entries_.back().handle;
     }
 
 private:
@@ -422,10 +425,16 @@ private:
     std::deque<Entry> entries_;
 };
 
-UCollator* cached_collator(const std::vector<std::string>& locales,
-                           const CollationOptions& options) {
-    thread_local LocaleCache<CollationOptions, IcuCollator> cache;
+const std::shared_ptr<UCollator>& cached_collator(const std::vector<std::string>& locales,
+                                                  const CollationOptions& options) {
+    thread_local LocaleCache<CollationOptions, std::shared_ptr<UCollator>> cache;
     return cache.get(locales, options, open_collator);
+}
+
+const std::shared_ptr<UNumberFormat>& cached_number_format(const std::vector<std::string>& locales,
+                                                           const NumberFormatOptions& options) {
+    thread_local LocaleCache<NumberFormatOptions, std::shared_ptr<UNumberFormat>> cache;
+    return cache.get(locales, options, open_number_format);
 }
 
 std::string format_double(const UNumberFormat* format, double value) {
@@ -439,15 +448,13 @@ std::string format_double(const UNumberFormat* format, double value) {
 
 std::string format_number(double value, const std::vector<std::string>& locales,
                           const NumberFormatOptions& options) {
-    thread_local LocaleCache<NumberFormatOptions, IcuNumberFormat> cache;
-    return format_double(cache.get(locales, options, open_number_format), value);
+    return format_double(cached_number_format(locales, options).get(), value);
 }
 
 NumberFormat make_number_format(const std::vector<std::string>& locales,
                                 const NumberFormatOptions& options) {
-    auto format = open_number_format(locales, options);
-    return js::make_ref<NumberFormatState>(std::shared_ptr<void>(
-        format.release(), [](void* value) { unum_close(static_cast<UNumberFormat*>(value)); }));
+    return js::make_ref<NumberFormatState>(
+        std::shared_ptr<void>(cached_number_format(locales, options)));
 }
 
 std::string number_format_format(const NumberFormat& format, double value) {
@@ -669,7 +676,8 @@ std::string format_date_time(const js::Date& date, const std::vector<std::string
         return "Invalid Date";
     // A cached format keeps the host zone it opened in, as local time does.
     thread_local LocaleCache<DateFormatKey, IcuDateFormat> cache;
-    const auto* format = cache.get(locales, DateFormatKey{options, components}, open_date_format);
+    const auto* format =
+        cache.get(locales, DateFormatKey{options, components}, open_date_format).get();
     return js::string_from_code_units(
         icu_buffer<char16_t>([&](UChar* output, int32_t capacity, UErrorCode* status) {
             return udat_format(format, time, output, capacity, nullptr, status);
@@ -783,10 +791,8 @@ double collate(const UCollator* collator, const std::string& left, const std::st
 
 Collator make_collator(const std::vector<std::string>& locales, const CollationOptions& options) {
     // The constructor resolves its locale and options, throwing where they
-    // are invalid; the collator it opens serves every compare.
-    auto collator = open_collator(locales, options);
-    return js::make_ref<CollatorState>(std::shared_ptr<void>(
-        collator.release(), [](void* value) { ucol_close(static_cast<UCollator*>(value)); }));
+    // are invalid; the collator they resolve to serves every compare.
+    return js::make_ref<CollatorState>(std::shared_ptr<void>(cached_collator(locales, options)));
 }
 
 double collator_compare(const Collator& collator, const std::string& left,
@@ -796,7 +802,7 @@ double collator_compare(const Collator& collator, const std::string& left,
 
 double compare_strings(const std::string& left, const std::string& right,
                        const std::vector<std::string>& locales, const CollationOptions& options) {
-    return collate(cached_collator(locales, options), left, right);
+    return collate(cached_collator(locales, options).get(), left, right);
 }
 
 } // namespace bbl::pal

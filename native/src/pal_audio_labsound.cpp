@@ -753,14 +753,23 @@ std::shared_ptr<lab::AudioParam> require_param(AudioParamHandle handle) {
     return param;
 }
 
-void audio_announce_subsystem() {
+void audio_announce_subsystem(std::function<void()> on_request) {
     if (!audio_capture_requested())
-        detail::SdlAudioSubsystem::instance().announce();
+        detail::SdlAudioSubsystem::instance().announce(std::move(on_request));
 }
 
 void audio_initialize_subsystem() {
     if (!audio_capture_requested())
         detail::SdlAudioSubsystem::instance().initialize();
+}
+
+bool audio_subsystem_requested() {
+    return !audio_capture_requested() && detail::SdlAudioSubsystem::instance().requested();
+}
+
+void audio_cancel_subsystem() {
+    if (!audio_capture_requested())
+        detail::SdlAudioSubsystem::instance().cancel();
 }
 
 bool audio_begin_context() {
@@ -789,15 +798,10 @@ bool audio_begin_context() {
 std::shared_ptr<AudioPlaybackDevice> audio_open_device(bool capture) {
     if (capture)
         return nullptr;
-    std::shared_ptr<AudioPlaybackDevice> device;
-    if (detail::SdlAudioSubsystem::instance().available())
-        device =
-            std::make_shared<AudioPlaybackDevice>(lab::AudioStreamConfig{}, requested_output());
-    if (!device || !device->opened()) {
-        throw std::runtime_error("Audio: SDL could not open a playback device. bblitec has no "
-                                 "silent fallback -- an unavailable device is the answer.");
-    }
-    return device;
+    std::string error;
+    if (!detail::SdlAudioSubsystem::instance().available(&error))
+        throw detail::playback_device_error("SDL_InitSubSystem", error);
+    return std::make_shared<AudioPlaybackDevice>(lab::AudioStreamConfig{}, requested_output());
 }
 
 AudioContextHandle audio_create_context() {

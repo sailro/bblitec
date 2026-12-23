@@ -36,7 +36,8 @@ void sync_storage_records(const std::vector<Source>& sources,
         }
         if (index < targets.size()) {
             const auto& target = targets[index];
-            changed = changed ||
+            changed = changed || target.lost != external.lost ||
+                      (!target.buffer && !source.disposed && !external.lost) ||
                       (target.buffer &&
                        (source.disposed ||
                         target.size != (external.buffer ? external.size : source.bytes.size()) ||

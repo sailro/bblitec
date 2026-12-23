@@ -465,8 +465,20 @@ function engineOriginated(
         : options.engine;
     return {
         handleType: (handle) => engine(() => emission.handleType(handle)),
-        call: (name, args, node, expression) =>
-            engine(() => emission.call(name, args, node, expression)),
+        call: (name, args, node, expression, factoredInit) =>
+            engine(() =>
+                emission.call(name, args, node, expression, factoredInit),
+            ),
+        factoredPostCreate: (name, args, node, expression, target) =>
+            engine(() =>
+                emission.factoredPostCreate(
+                    name,
+                    args,
+                    node,
+                    expression,
+                    target,
+                ),
+            ),
         inTest: (object, key) => engine(() => emission.inTest(object, key)),
         read: (object, name, site) =>
             uiElementRead(
@@ -595,6 +607,7 @@ function engineProgram(
         nodeParameterKinds: lowered.reach.nodeParameterKinds,
         passedHandleParameters: lowered.reach.passedHandleParameters,
         keyedStores: lowered.reach.keyedStores,
+        heldResults: lowered.reach.heldResults,
         shaderViewDerivations: lowered.reach.shaderViewDerivations,
         flatMarkup: (store) => {
             const spelling = lowered.reach.storeSpellings.get(store);
@@ -602,6 +615,17 @@ function engineProgram(
                 ? spelling
                 : undefined;
         },
+        factoredCallKey: (call) => {
+            if (lowered.reach.runtimeMeshes.has(call)) return undefined;
+            return lowered.reach.preparedCalls.get(call)?.factored?.key;
+        },
+        hasSiteSpecificLowering: (expr) =>
+            lowered.reach.preparedCalls.has(expr) ||
+            lowered.reach.runtimeMeshes.has(expr) ||
+            lowered.reach.storeSpellings.has(expr) ||
+            lowered.reach.taskTextures.has(expr) ||
+            lowered.reach.taskTargets.has(expr) ||
+            lowered.reach.keyedStores.has(expr),
         native,
         // A realm's document is made before its entry runs (`realmBody`).
         engineCreated: lowered.facts.realm ? [] : lowered.reach.hostUi,

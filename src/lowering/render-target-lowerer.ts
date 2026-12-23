@@ -175,6 +175,13 @@ RenderTargetHandle create_render_target(
         throw std::runtime_error(
             "Render target fixed dimensions must both be non-zero.");
     }
+    if (options.scale_source.value == invalid_handle && options.resolve_surface_size) {
+        if (options.width != 0 || options.height != 0) {
+            throw std::runtime_error(
+                "Scaled surface render targets cannot carry fixed dimensions.");
+        }
+        static_cast<void>(options.resolve_surface_size(1.0, 1.0, options.width_ratio));
+    }
     if (
         options.scale_source.value != invalid_handle &&
         (!handle_names_record(engine.render_targets, options.scale_source) ||

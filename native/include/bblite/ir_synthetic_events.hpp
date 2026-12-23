@@ -10,26 +10,24 @@ inline const OwnedDomEvent& owned_event(const Value& self) {
     return host_of<OwnedDomEvent>(self, "Event");
 }
 
-template <auto Action> Value event_action(const Value& self, Array<Value>) {
+template <auto Action> Value event_action(const Value& self, Args) {
     (owned_event(self).*Action)();
     return {};
 }
 
-inline Value event_path(const Value& self, Array<Value>) {
+inline Value event_path(const Value& self, Args) {
     return event_composed_path_value(owned_event(self).event());
 }
-inline Value event_default_prevented(const Value& self, Array<Value>) {
+inline Value event_default_prevented(const Value& self, Args) {
     return Value(owned_event(self).is_default_prevented());
 }
-inline Value event_phase(const Value& self, Array<Value>) {
-    return Value(owned_event(self).dom->phase);
-}
-template <bool Current> Value event_target(const Value& self, Array<Value>) {
+inline Value event_phase(const Value& self, Args) { return Value(owned_event(self).dom->phase); }
+template <bool Current> Value event_target(const Value& self, Args) {
     return event_target_value(owned_event(self).target(Current));
 }
 
 // Event methods and live properties share the payload with the PAL, even after dispatch.
-inline constinit const Class event_class{
+inline const Class event_class{
     "Event",
     nullptr,
     {{"preventDefault", &event_action<&OwnedDomEvent::prevent_default>},
@@ -105,8 +103,8 @@ template <class Fields>
         put("relatedTarget", std::move(related_target));
     if (kind == DomInputEventKind::Pointer)
         put("getCoalescedEvents",
-            Value(Function(js::make_closure(
-                std::move(samples), [](const Array<Value>& points, Value, Array<Value>) {
+            Value(Function(
+                js::make_closure(std::move(samples), [](const Array<Value>& points, Value, Args) {
                     return Value(Array<Value>(points.begin(), points.end()));
                 }))));
     fields(event, put);

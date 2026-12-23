@@ -173,7 +173,10 @@ test("notices follow the reached features, the trimmed SDL and the codecs the bu
         "data:json",
     ]);
     for (const feature of jsonFeatures)
-        assert.deepEqual(names(request([feature])), ["nlohmann-json.txt"]);
+        assert.deepEqual(names(request([feature])), [
+            "nlohmann-json.txt",
+            "yyjson.txt",
+        ]);
     assert.deepEqual(names(request(["renderer:scene"])), []);
     // Codecs, and PNG whenever capture can write screenshots.
     const common = ["SDL3_image.txt"];
@@ -210,8 +213,11 @@ test("notices follow the reached features, the trimmed SDL and the codecs the bu
         "libpng.txt",
         "zlib.txt",
     ]);
-    // Compression streams link zlib on every platform.
-    assert.deepEqual(names(request(["platform:compression"])), ["zlib.txt"]);
+    // Compression streams link zlib and libdeflate on every platform.
+    assert.deepEqual(names(request(["platform:compression"])), [
+        "libdeflate.txt",
+        "zlib.txt",
+    ]);
 });
 
 test("package notices copy the artifacts' own notices and every transitive vcpkg port", (t) => {
@@ -237,6 +243,7 @@ test("package notices copy the artifacts' own notices and every transitive vcpkg
         "libjpeg-turbo",
         "freetype",
         "nlohmann-json",
+        "yyjson",
         "brotli",
     ]) {
         write(
@@ -275,6 +282,7 @@ test("package notices copy the artifacts' own notices and every transitive vcpkg
             paragraph("zlib", ""),
             paragraph("libjpeg-turbo", ""),
             paragraph("nlohmann-json", ""),
+            paragraph("yyjson", ""),
             // A transitive port the table does not name travels under its own name.
             paragraph("freetype", "brotli"),
             paragraph("brotli", "boost-uninstall"),
@@ -327,6 +335,7 @@ test("package notices copy the artifacts' own notices and every transitive vcpkg
             "libjpeg-turbo.txt",
             "libpng.txt",
             "nlohmann-json.txt",
+            "yyjson.txt",
             "zlib.txt",
         ],
     );

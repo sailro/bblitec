@@ -367,7 +367,7 @@ int main() try {
         check(close_to(after_rel_x(), 25.f, "switch ON final left"),
               "switch ON final left settles at 25px after OFF->ON transition");
 
-        // Fixed centered flex card with overflow-y:auto, opacity 0->1 + bbl-transform transition,
+        // Fixed centered flex card with overflow-y:auto, opacity 0->1 + transform transition,
         // and multi-line var()/calc() filter matching authored stylesheet emission.
         ui_add_class_style(engine, sheet, "card-host", "--vw: 12.8px; --vh: 7.2px; --night: 0;");
         ui_add_class_style(
@@ -383,8 +383,8 @@ int main() try {
             "border-image:none;border:1px solid rgba(176, 138, 88, 0.36);"
             "box-shadow:0 14px 38px rgba(60, 45, 30, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 -2px 5px rgba(180, 140, 90, 0.16);"
             "cursor:pointer;pointer-events:none;opacity:0;"
-            "bbl-transform:translate(-50%, -50%) scale(0.96);"
-            "transition:opacity 320ms ease, bbl-transform 320ms ease;"
+            "transform:translate(-50%, -50%) scale(0.96);"
+            "transition:opacity 320ms ease, transform 320ms ease;"
             "filter:brightness(calc(1 - var(--night) * 0.26))\n"
             "    sepia(calc(var(--night) * 0.28))\n"
             "    saturate(calc(1 - var(--night) * 0.08))\n"
@@ -397,7 +397,7 @@ int main() try {
                 .primary = "help-card",
                 .secondary = "is-on",
                 .style =
-                    "opacity:1;bbl-transform:translate(-50%, -50%) scale(1);pointer-events:auto;"});
+                    "opacity:1;transform:translate(-50%, -50%) scale(1);pointer-events:auto;"});
         const auto card_host = make("", "card-host");
         const auto help_card = ui_create_element(engine, "div");
         ui_set_attribute(engine, help_card, "class", "help-card");
@@ -435,9 +435,8 @@ int main() try {
     {
         Engine engine;
         const auto sheet = ui_create_element(engine, "style");
-        ui_set_style_keyframes(
-            engine, sheet,
-            "@keyframes grow{from{bbl-transform:scale(.25)}to{bbl-transform:scale(1)}}");
+        ui_set_style_keyframes(engine, sheet,
+                               "@keyframes grow{from{transform:scale(.25)}to{transform:scale(1)}}");
         ui_add_class_style(engine, sheet, "entering",
                            "animation:grow 120ms cubic-bezier(.2,.9,.3,1.5);");
         ui_append_to_root(engine, sheet);
@@ -515,6 +514,8 @@ int main() try {
         paint(5410);
         check(outlined(), "a sibling selector reaches nested descendants");
         check(item_ring(), "the item has its own ring");
+        check(runtime.sync_updated_count == 1,
+              "only the changed trigger needs its DOM state projected again");
         const auto resolved = runtime.sync_resolved_count;
         ui_set_class(engine, trigger, "selected", false);
         paint(5420);
@@ -526,6 +527,15 @@ int main() try {
               "following subtrees resolve only once per selector change");
         ui_set_class(engine, trigger, "selected", true);
         paint(5460);
+        const auto spacer = ui_create_element(engine, "div");
+        auto* retained_item = origin(item);
+        ui_insert_child(engine, panel, spacer, group);
+        paint(5462);
+        check(!outlined() && !item_ring(), "insertion breaks the adjacent sibling selector");
+        ui_remove(engine, spacer);
+        paint(5464);
+        check(outlined() && item_ring() && origin(item) == retained_item,
+              "removing a sibling restores the retained descendant's outline");
         ui_set_attribute(engine, group, "style", "--bbl-outline:2px solid red;");
         paint(5470);
         auto* child_ring = item_ring();

@@ -13,23 +13,8 @@ loaded_light_get(Engine& engine, LightHandle handle, std::string_view key) {
     if (key == "intensity")
         return Value(rec.intensity);
     if (key == "position") {
-        return live_vec3_value(
-            std::pair<WeakEngine, LightHandle>{WeakEngine{engine}, handle},
-            [](const auto& env, std::size_t ax) -> double {
-                const auto& p = handle_at(env.first->lights, env.second).position;
-                return static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z);
-            },
-            [](const auto& env, std::size_t ax, double value) {
-                auto& lr = handle_at(env.first->lights, env.second);
-                const float v = static_cast<float>(value);
-                if (ax == 0)
-                    lr.position.x = v;
-                else if (ax == 1)
-                    lr.position.y = v;
-                else
-                    lr.position.z = v;
-                lr.parameter_version += 1.0;
-            });
+        return box_engine(LiveVec3{WeakEngine{engine}, handle, ClusteredLightHandle{},
+                                   LiveVec3::Kind::light_position});
     }
     if (key == "diffuse")
         return make_array({Value(rec.diffuse_color.r), Value(rec.diffuse_color.g), Value(rec.diffuse_color.b)});
@@ -259,22 +244,12 @@ clustered_light_get(Engine& engine, ClusteredLightHandle handle, std::string_vie
     if (key == "angle")
         return Value(rec.angle);
     if (key == "position" || key == "diffuse" || key == "direction") {
-        const int field = key == "position" ? 0 : (key == "diffuse" ? 1 : 2);
-        return live_vec3_value(
-            std::tuple<WeakEngine, ClusteredLightHandle, int>{WeakEngine{engine}, handle, field},
-            [](const auto& env, std::size_t ax) -> double {
-                const auto& [w, h, fld] = env;
-                const auto& cl = clustered_light_at(*w, h);
-                const auto& v =
-                    fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                return v[ax];
-            },
-            [](const auto& env, std::size_t ax, double value) {
-                const auto& [w, h, fld] = env;
-                auto& cl = clustered_light_at(*w, h);
-                auto& v = fld == 0 ? cl.position : (fld == 1 ? cl.diffuse : cl.direction);
-                v[ax] = value;
-            });
+        const LiveVec3::Kind kind =
+            key == "position"
+                ? LiveVec3::Kind::clustered_position
+                : (key == "diffuse" ? LiveVec3::Kind::clustered_diffuse
+                                    : LiveVec3::Kind::clustered_direction);
+        return box_engine(LiveVec3{WeakEngine{engine}, LightHandle{}, handle, kind});
     }
     return std::nullopt;
 }
@@ -354,9 +329,9 @@ render_target_get(Engine& engine, RenderTargetHandle handle, std::string_view ke
         return box_engine(GpuTextureView{tex, tex.object});
     }
     if (key == "_width")
-        return Value(static_cast<double>(rec.swapchain || !rec.width ? engine.options.width : rec.width));
+        return Value(rec.swapchain || !rec.width ? canvas_backing_width(engine) : static_cast<double>(rec.width));
     if (key == "_height")
-        return Value(static_cast<double>(rec.swapchain || !rec.height ? engine.options.height : rec.height));
+        return Value(rec.swapchain || !rec.height ? canvas_backing_height(engine) : static_cast<double>(rec.height));
     return std::nullopt;
 }
 
@@ -384,9 +359,9 @@ stored_engine_get(const StoredEngine& se, std::string_view key) {
     if (key == "canvas")
         return box_engine(engine_canvas(e));
     if (key == "width")
-        return Value(static_cast<double>(e.options.width));
+        return Value(canvas_backing_width(e));
     if (key == "height")
-        return Value(static_cast<double>(e.options.height));
+        return Value(canvas_backing_height(e));
     if (key == "format")
         return Value(std::string("bgra8unorm"));
     if (key == "_renderFn") {
@@ -395,7 +370,7 @@ stored_engine_get(const StoredEngine& se, std::string_view key) {
             return Value(Null{});
         return Value(Function(js::make_closure(
             std::tuple<js::Callback<void(double)>>{std::move(fn)},
-            [](auto& env, Value, js::Array<Value> args) -> Value {
+            [](auto& env, Value, Args args) -> Value {
                 std::get<0>(env)(to_number(argument(args, 0)));
                 return Value();
             })));
@@ -692,7 +667,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #if BBLITE_HAS_DOM_INPUT
     if (key == "setPointerCapture") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             dom_set_pointer_capture(dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
                                     to_number(argument(args, 0)));
             return Value();
@@ -702,7 +677,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #if BBLITE_HAS_DOM_INPUT
     if (key == "releasePointerCapture") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             dom_release_pointer_capture(
                 dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
                 to_number(argument(args, 0)));
@@ -713,7 +688,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #if BBLITE_HAS_DOM_INPUT
     if (key == "hasPointerCapture") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             return Value(dom_has_pointer_capture(
                 dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
                 to_number(argument(args, 0))));
@@ -722,21 +697,21 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #endif
     if (key == "focus") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+        return ir::native_function([target_engine, ui](Args) -> Value {
             ui_focus(*target_engine, ui);
             return Value();
         });
     }
     if (key == "blur") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+        return ir::native_function([target_engine, ui](Args) -> Value {
             ui_blur(*target_engine, ui);
             return Value();
         });
     }
     if (key == "getAttribute") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             const std::string name = to_string(argument(args, 0));
             return ui_has_attribute(*target_engine, ui, name)
                        ? Value(ui_get_attribute(*target_engine, ui, name))
@@ -745,7 +720,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
     if (key == "setAttribute") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             ui_set_attribute(*target_engine, ui, to_string(argument(args, 0)),
                              to_string(argument(args, 1)));
             return Value();
@@ -753,20 +728,20 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
     if (key == "removeAttribute") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             ui_remove_attribute(*target_engine, ui, to_string(argument(args, 0)));
             return Value();
         });
     }
     if (key == "hasAttribute") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             return Value(ui_has_attribute(*target_engine, ui, to_string(argument(args, 0))));
         });
     }
     if (key == "contains") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value> args) -> Value {
+        return ir::native_function([target_engine, ui](Args args) -> Value {
             const Value other = argument(args, 0);
             const auto* obj = other.get_if<EngineObject>();
             const auto child = obj ? ui_handle_of(*obj) : std::nullopt;
@@ -775,8 +750,8 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
     if (key == "width" || key == "height") {
         if (engine.ir_realm_canvas && engine.ir_realm_canvas->value == ui.value)
-            return Value(static_cast<double>(key == "width" ? engine.options.width
-                                                            : engine.options.height));
+            return Value(key == "width" ? canvas_backing_width(engine)
+                                        : canvas_backing_height(engine));
         const auto* rec = handle_find(ui_engine.ui_elements, ui);
         if (!rec)
             return std::nullopt;
@@ -798,7 +773,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
     if (key == "getBoundingClientRect") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Array<Value>) -> Value {
+        return ir::native_function([target_engine, ui](Args) -> Value {
             const auto r = ui_get_client_rect(*target_engine, ui);
             static const Shape& rect_shape =
                 Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});

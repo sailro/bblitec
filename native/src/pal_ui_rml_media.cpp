@@ -2,10 +2,13 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/workers.hpp>
 #include <bblite/js_search_params.hpp>
+#include <bblite/pal_native_job.hpp>
 #include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_rml_internal.hpp"
 #include <bblite/detail/pal_canvas_pixels_impl.inl>
 #include <bblite/detail/pal_image_sampling_impl.inl>
+
+#include <future>
 
 namespace bbl {
 
@@ -13,14 +16,30 @@ namespace bbl {
 namespace {
 /**
  * HTML's image request completion: a task fires `load` at a decoded image, else `error`; an
- * aborted request (its src changed again) fires neither.
+ * aborted request (its src changed again) fires neither, nor does one whose element or realm
+ * is gone when the task runs.
  */
 void queue_image_event(Engine& engine, UiElementHandle element,
                        std::shared_ptr<UiImageRequest> request) {
-    pal::EventLoop::current().post([&engine, element, request = std::move(request)] {
-        if (!request->invalidated)
-            fire_element_event(engine, element, request->decoded ? "load" : "error");
-    });
+    pal::EventLoop::current().post(
+        [weak = WeakEngine(engine), element, request = std::move(request)] {
+            Engine* const live = weak.try_get();
+            if (live && !request->invalidated) {
+                if (const auto* record = handle_find(live->ui_elements, element);
+                    record && !record->retired && record->image_request == request)
+                    fire_element_event(*live, element, request->decoded ? "load" : "error");
+            }
+        });
+}
+
+/** `decode()`'s outcome for a request that completed, or that its image's src aborted. */
+void settle_image_decode_promise(const UiImageRequest& request,
+                                 const js::Promise<js::PromiseVoid>& result) {
+    if (request.invalidated || !request.decoded)
+        result.reject(std::make_exception_ptr(
+            std::runtime_error("EncodingError: image data could not be decoded")));
+    else
+        result.resolve(js::PromiseVoid{});
 }
 
 #if BBLITE_HAS_IMAGE_DECODER
@@ -36,25 +55,103 @@ std::string packaged_image_path(std::string path) {
     return path;
 }
 
-/** Reads encoded image bytes from a data: URL, registered packaged response, or packaged asset path. */
-std::vector<std::uint8_t> read_image_source_bytes(const std::string& source) {
+/** Where an image source's encoded bytes are: a data: URL's own, else the file holding them. */
+struct ImageSourceBytes {
+    std::vector<std::uint8_t> inline_bytes;
+    std::string path;
+    /** The bytes, read from the file when one holds them; on any thread. */
+    std::vector<std::uint8_t> read() {
+        return path.empty() ? std::move(inline_bytes) : pal::read_binary_file(path);
+    }
+};
+
+/**
+ * Locates the encoded image bytes of a data: URL, registered packaged response, or packaged
+ * asset path, on the realm's thread: the packaged responses are the realm's.
+ */
+ImageSourceBytes locate_image_source(const std::string& source) {
     if (source.starts_with("data:")) {
         const auto comma = source.find(',');
         if (comma == std::string::npos)
             throw std::runtime_error("Invalid data: image URL.");
         const std::string_view header(source.data(), comma);
         if (header.find(";base64") != std::string_view::npos)
-            return js::base64_to_bytes(std::string_view(source).substr(comma + 1));
+            return {js::base64_to_bytes(std::string_view(source).substr(comma + 1)), {}};
         throw std::runtime_error("Non-base64 data: image URL is unsupported.");
     }
     if (auto packaged = pal::packaged_response(source); packaged && !packaged->path.empty())
-        return pal::read_binary_file(packaged->path);
+        return {{}, std::move(packaged->path)};
     const std::string stripped = packaged_url_path(source);
     if (stripped != source) {
         if (auto packaged = pal::packaged_response(stripped); packaged && !packaged->path.empty())
-            return pal::read_binary_file(packaged->path);
+            return {{}, std::move(packaged->path)};
     }
-    return pal::read_binary_file(asset_path(packaged_image_path(source)));
+    return {{}, asset_path(packaged_image_path(source))};
+}
+
+std::vector<std::uint8_t> read_image_source_bytes(const std::string& source) {
+    return locate_image_source(source).read();
+}
+
+/**
+ * Completes a request with its worker's decode (`UiImageRequest::pending_size`), waiting for
+ * one that still runs, and settles its `decode()` promises with it: a src write after the
+ * completion does not abort them.
+ */
+void settle_image_decode(Engine& engine, UiImageRequest& request) {
+    if (request.complete || request.invalidated)
+        return;
+    try {
+        const auto [width, height] = request.pending_size.get();
+        remember_image_dimensions(engine, request.source, width, height);
+        request.width = width;
+        request.height = height;
+        request.decoded = true;
+    } catch (const std::exception&) {
+        // A broken image completes with zero natural dimensions.
+        request.width = 0;
+        request.height = 0;
+    }
+    request.complete = true;
+    for (const auto& result : std::exchange(request.pending_decodes, {}))
+        settle_image_decode_promise(request, result);
+}
+
+/**
+ * Reads and decodes a request's image on a native worker, which publishes the decoded size or
+ * the decode's failure. The realm completes the request with it when the job completes, or
+ * when a read of the image's state finds it pending (`settled_image_request`). Jobs complete
+ * in start order, so images whose src was written in an order fire `load` or `error` in it.
+ */
+void start_image_decode(Engine& engine, UiElementHandle element,
+                        std::shared_ptr<UiImageRequest> request, bool notifies,
+                        ImageSourceBytes located) {
+    std::packaged_task<std::pair<int, int>()> decode([located = std::move(located)]() mutable {
+        const auto image = pal::decode_image(located.read());
+        return std::pair<int, int>{image.width, image.height};
+    });
+    request->pending_size = decode.get_future().share();
+    pal::start_native_job(
+        [decode = std::move(decode)]() mutable { decode(); },
+        [weak = WeakEngine(engine), element, request, notifies](pal::NativeWork<void>& job) {
+            job.get();
+            // The realm may be gone since the decode started.
+            Engine* const live = weak.try_get();
+            if (live)
+                settle_image_decode(*live, *request);
+            // The promises left are those of a request that never completes:
+            // its src aborted it, or its realm is gone.
+            for (const auto& result : std::exchange(request->pending_decodes, {}))
+                settle_image_decode_promise(*request, result);
+            // No decode is pending any more: a later `decode()` settles at once.
+            request->pending_size = {};
+            if (!live || !notifies)
+                return;
+            // The element may be gone too, and its slot another's.
+            if (const auto* record = handle_find(live->ui_elements, element);
+                record && !record->retired && record->image_request == request)
+                queue_image_event(*live, element, request);
+        });
 }
 #endif
 } // namespace
@@ -93,8 +190,19 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
                     mark_ui_changed(engine);
                 } else
 #endif
-                {
-                    const auto image = pal::decode_image(read_image_source_bytes(request->source));
+                    if (const auto size = cached_image_dimensions(engine, request->source)) {
+                    request->width = size->first;
+                    request->height = size->second;
+                } else {
+                    auto located = locate_image_source(request->source);
+                    // A realm on a native worker decodes itself: native work never waits on
+                    // other native work.
+                    if (!pal::detail::on_native_worker) {
+                        start_image_decode(engine, element, request, notifies, std::move(located));
+                        return;
+                    }
+                    const auto image = pal::decode_image(located.read());
+                    remember_image_dimensions(engine, request->source, image.width, image.height);
                     request->width = image.width;
                     request->height = image.height;
                 }
@@ -114,15 +222,30 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
     return request;
 }
 
+namespace {
+/**
+ * The img element's request for a read of the image's state: a decode a native worker still
+ * runs completes it first, so the read sees a started request as complete.
+ */
+std::shared_ptr<UiImageRequest> settled_image_request(Engine& engine, UiElementHandle element) {
+    auto request = image_request(engine, element);
+#if BBLITE_HAS_IMAGE_DECODER
+    if (!request->complete && request->pending_size.valid())
+        settle_image_decode(engine, *request);
+#endif
+    return request;
+}
+} // namespace
+
 bool ui_image_complete(Engine& engine, UiElementHandle element) {
-    return image_request(engine, element)->complete;
+    return settled_image_request(engine, element)->complete;
 }
 double ui_image_natural_width(Engine& engine, UiElementHandle element) {
-    const auto request = image_request(engine, element);
+    const auto request = settled_image_request(engine, element);
     return request->width;
 }
 double ui_image_natural_height(Engine& engine, UiElementHandle element) {
-    const auto request = image_request(engine, element);
+    const auto request = settled_image_request(engine, element);
     return request->height;
 }
 namespace {
@@ -133,7 +256,7 @@ double image_extent(Engine& engine, UiElementHandle element, const char* axis) {
             "The rendered size of a connected img element is not represented.");
     if (const auto value = html_non_negative_attribute(ui_element(engine, element), axis))
         return *value;
-    const auto request = image_request(engine, element);
+    const auto request = settled_image_request(engine, element);
     return std::string_view(axis) == "width" ? request->width : request->height;
 }
 } // namespace
@@ -147,11 +270,14 @@ js::Promise<js::PromiseVoid> ui_decode_image(Engine& engine, UiElementHandle ele
     const auto request = image_request(engine, element);
     js::Promise<js::PromiseVoid> result;
     pal::EventLoop::current().queue_microtask([request, result] {
-        if (request->invalidated || !request->decoded)
-            result.reject(std::make_exception_ptr(
-                std::runtime_error("EncodingError: image data could not be decoded")));
-        else
-            result.resolve(js::PromiseVoid{});
+#if BBLITE_HAS_IMAGE_DECODER
+        // The promise of an image a native worker still decodes settles as its request does.
+        if (!request->complete && !request->invalidated && request->pending_size.valid()) {
+            request->pending_decodes.push_back(result);
+            return;
+        }
+#endif
+        settle_image_decode_promise(*request, result);
     });
     return result;
 }
@@ -614,7 +740,7 @@ std::optional<pal::CanvasImageSource> canvas_image_source(Engine& engine, UiElem
     if (record.tag != "img")
         throw std::runtime_error("Canvas2D drawImage requires an image or canvas source.");
 #if BBLITE_WORKERS
-    const auto request = image_request(engine, source);
+    const auto request = settled_image_request(engine, source);
     if (!request->complete)
         return std::nullopt;
     if (!request->decoded)
@@ -1032,12 +1158,100 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
     const Rml::Vector2f offset = element.GetAbsoluteOffset(Rml::BoxArea::Content).Round();
     const double layout_width = element.GetClientWidth();
     const double layout_height = element.GetClientHeight();
+    ProjectedUiElement* projected =
+        handle.value < projected_elements.size() ? &projected_elements[handle.value] : nullptr;
     if (record.canvas->width <= 0.0 || record.canvas->height <= 0.0 || layout_width <= 0.0 ||
-        layout_height <= 0.0) {
+        layout_height <= 0.0 || record.canvas->draws.empty()) {
+        if (projected && projected->canvas_cache.valid)
+            release_projected_canvas_cache(*projected);
         return;
     }
     const double scale_x = layout_width / record.canvas->width;
     const double scale_y = layout_height / record.canvas->height;
+    // Dynamic retained-canvas-to-canvas blits depend on source canvas extents, so bypass caching
+    // only for canvases containing them.
+    bool cacheable = projected != nullptr;
+    if (cacheable) {
+        for (const auto& draw : record.canvas->draws) {
+            if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit && !draw.bitmap) {
+                cacheable = false;
+                break;
+            }
+        }
+    }
+    const auto resolve_blit_texture = [&](const UiElementRecord::CanvasDrawCommand& draw) {
+        if (draw.bitmap)
+            return render_interface.canvas_bitmap_texture(draw.bitmap);
+        if (draw.source.value >= engine.ui_elements.size())
+            return Rml::TextureHandle{};
+        const UiElementRecord& source = handle_at(engine.ui_elements, draw.source);
+        if (!source.canvas)
+            return Rml::TextureHandle{};
+        return render_interface.retained_canvas_texture(draw.source, *source.canvas);
+    };
+    if (cacheable) {
+        auto& cache = projected->canvas_cache;
+        const bool hit = cache.valid && cache.draw_revision == record.canvas->draw_revision &&
+                         cache.canvas_width == record.canvas->width &&
+                         cache.canvas_height == record.canvas->height && cache.scale_x == scale_x &&
+                         cache.scale_y == scale_y;
+        if (!hit) {
+            release_projected_canvas_cache(*projected);
+            cache.draws.reserve(record.canvas->draws.size());
+            for (std::size_t draw_index = 0; draw_index < record.canvas->draws.size();
+                 ++draw_index) {
+                const auto& draw = record.canvas->draws[draw_index];
+                CanvasMesh mesh;
+                bool is_blit = false;
+                if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit) {
+                    mesh = canvas_blit_mesh(draw, draw.bitmap->width, draw.bitmap->height, scale_x,
+                                            scale_y);
+                    is_blit = true;
+                } else if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text) {
+                    if (render_canvas_text(draw, {}, scale_x, scale_y, &cache.draws, draw_index))
+                        continue;
+                    mesh = canvas_text_mesh(draw, scale_x, scale_y);
+                } else {
+                    mesh = canvas_mesh(draw, scale_x, scale_y);
+                }
+                if (mesh.vertices.empty() || mesh.indices.empty())
+                    continue;
+                const Rml::CompiledGeometryHandle geometry =
+                    render_interface.CompileGeometry(mesh.vertices, mesh.indices);
+                if (!geometry)
+                    continue;
+                UiCachedCanvasDraw cached;
+                cached.geometry = geometry;
+                cached.source_draw_index = draw_index;
+                cached.is_blit = is_blit;
+                cached.nearest_sampling = draw.nearest_sampling;
+                cache.draws.push_back(std::move(cached));
+            }
+            cache.draw_revision = record.canvas->draw_revision;
+            cache.canvas_width = record.canvas->width;
+            cache.canvas_height = record.canvas->height;
+            cache.scale_x = scale_x;
+            cache.scale_y = scale_y;
+            cache.valid = true;
+        }
+        for (auto& cached : cache.draws) {
+            if (cached.is_text) {
+                cached.text_geometry.Render(offset, cached.text_texture);
+                continue;
+            }
+            Rml::TextureHandle texture{};
+            if (cached.is_blit) {
+                texture = resolve_blit_texture(record.canvas->draws[cached.source_draw_index]);
+                if (!texture)
+                    continue;
+            }
+            render_interface.RenderGeometryWithSampling(cached.geometry, offset, texture,
+                                                        cached.nearest_sampling);
+        }
+        return;
+    }
+    if (projected && projected->canvas_cache.valid)
+        release_projected_canvas_cache(*projected);
     for (const auto& draw : record.canvas->draws) {
         CanvasMesh mesh;
         Rml::TextureHandle texture{};
@@ -1045,18 +1259,16 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
             if (draw.bitmap) {
                 mesh = canvas_blit_mesh(draw, draw.bitmap->width, draw.bitmap->height, scale_x,
                                         scale_y);
-                texture = render_interface.canvas_bitmap_texture(draw.bitmap);
             } else {
-                if (draw.source.value >= engine.ui_elements.size()) {
+                if (draw.source.value >= engine.ui_elements.size())
                     continue;
-                }
                 const UiElementRecord& source = handle_at(engine.ui_elements, draw.source);
                 if (!source.canvas)
                     continue;
                 mesh = canvas_blit_mesh(draw, source.canvas->width, source.canvas->height, scale_x,
                                         scale_y);
-                texture = render_interface.retained_canvas_texture(draw.source, *source.canvas);
             }
+            texture = resolve_blit_texture(draw);
             if (!texture)
                 continue;
         } else if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text) {
@@ -1080,7 +1292,9 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
 }
 
 bool UiRmlRuntime::render_canvas_text(const UiElementRecord::CanvasDrawCommand& draw,
-                                      Rml::Vector2f canvas_offset, double scale_x, double scale_y) {
+                                      Rml::Vector2f canvas_offset, double scale_x, double scale_y,
+                                      std::vector<UiCachedCanvasDraw>* cache_out,
+                                      std::size_t source_draw_index) {
     Rml::FontEngineInterface* fonts = Rml::GetFontEngineInterface();
     if (!fonts || !context || draw.text.empty())
         return false;
@@ -1114,7 +1328,16 @@ bool UiRmlRuntime::render_canvas_text(const UiElementRecord::CanvasDrawCommand& 
                               meshes);
         for (Rml::TexturedMesh& textured_mesh : meshes) {
             Rml::Geometry geometry = render_manager.MakeGeometry(std::move(textured_mesh.mesh));
-            geometry.Render({}, textured_mesh.texture);
+            if (cache_out) {
+                UiCachedCanvasDraw cached;
+                cached.text_geometry = std::move(geometry);
+                cached.text_texture = textured_mesh.texture;
+                cached.source_draw_index = source_draw_index;
+                cached.is_text = true;
+                cache_out->push_back(std::move(cached));
+            } else {
+                geometry.Render({}, textured_mesh.texture);
+            }
         }
     };
 

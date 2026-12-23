@@ -1299,14 +1299,8 @@ function lowerBuild(
         ],
         ["camera.nearPlane", scalar("sceneCamera->near_plane")],
         ["camera.farPlane", scalar("sceneCamera->far_plane")],
-        [
-            "engine.canvas.width",
-            scalar("static_cast<double>(engine.options.width)"),
-        ],
-        [
-            "engine.canvas.height",
-            scalar("static_cast<double>(engine.options.height)"),
-        ],
+        ["engine.canvas.width", scalar("bbl::canvas_backing_width(engine)")],
+        ["engine.canvas.height", scalar("bbl::canvas_backing_height(engine)")],
     ]);
     let paramsBuffer: ts.VariableDeclaration | undefined;
     const stored = new Set<string>();

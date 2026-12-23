@@ -8,6 +8,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     classMethod,
+    engineCallName,
     type IrArgument,
     type IrBlock,
     type IrCallee,
@@ -27,6 +28,7 @@ import {
 import { walker, walkFunction } from "./walk.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import { typedArrayMethod } from "./intrinsics.js";
+import { engineOperation, typedArrayElementCpp } from "../engine-operations.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import {
     DATA_VIEW,
@@ -34,8 +36,12 @@ import {
     classAccessor,
     constantIndex,
     dictionaryValueType,
+    classesByDeclaration,
+    enclosingClassOfArrow,
     isArraySite,
     isDictionarySite,
+    isEntriesArraySite,
+    isEntriesSite,
     isFunction,
     isJsonSite,
     isLayout,
@@ -51,6 +57,7 @@ import {
     type Allocation,
     type ArraySite,
     type DictionarySite,
+    type EntriesArraySite,
     type JsonSite,
     type MapSite,
     type PromiseSite,
@@ -60,7 +67,6 @@ import {
 
 /** The library calls that define or delete properties of their first argument. */
 const PROPERTY_DEFINING_INTRINSICS: ReadonlySet<string> = new Set([
-    "Object.assign",
     "Object.defineProperty",
     "Object.defineProperties",
     "Object.setPrototypeOf",
@@ -527,6 +533,12 @@ export interface StorageFlowResult {
         readonly IrExpression[],
         IrExpression,
     ][];
+    readonly objectAssigns: readonly [
+        IrExpression,
+        FlowNode,
+        readonly FlowNode[],
+        readonly IrExpression[],
+    ][];
     readonly field: (layout: IrLayout, name: string) => FlowNode;
     readonly lacking: (layout: IrLayout) => readonly string[];
     readonly fieldsOf: (layout: IrLayout) => readonly string[];
@@ -536,6 +548,67 @@ export interface StorageFlowResult {
         layout: IrLayout,
     ) => readonly string[] | undefined;
     readonly storedNode: (value: IrStored) => FlowNode | undefined;
+}
+
+/**
+ * Marks reshaped each layout an `Object.assign` call targets, unless the call
+ * lists its sources (no spread), each holds un-reshaped literals alone, and
+ * `sourceIsSafe` holds for it. Runs to a fixed point: reshaping a source can
+ * reshape a downstream target.
+ */
+export function reshapeAssignTargets(
+    objectAssigns: StorageFlowResult["objectAssigns"],
+    reshaped: Map<IrLayout, string>,
+    sourceIsSafe: (
+        target: IrLayout,
+        source: IrExpression,
+        literals: readonly IrLayout[],
+    ) => boolean,
+): void {
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const [
+            at,
+            targetNode,
+            sourceNodes,
+            sourceExprs,
+        ] of objectAssigns) {
+            const fixedCall =
+                at.kind === "call" &&
+                at.arguments.length >= 2 &&
+                at.arguments.every((arg) => !arg.spread) &&
+                sourceExprs.length === sourceNodes.length;
+            for (const allocation of targetNode.values) {
+                if (!isLayout(allocation) || reshaped.has(allocation)) continue;
+                const safe =
+                    fixedCall &&
+                    sourceNodes.every(({ values }, index) => {
+                        const literals = values.filter(
+                            (value): value is IrLayout =>
+                                isLayout(value) &&
+                                value.kind === "literal" &&
+                                !reshaped.has(value),
+                        );
+                        return (
+                            values.length > 0 &&
+                            literals.length === values.length &&
+                            sourceIsSafe(
+                                allocation,
+                                sourceExprs[index]!,
+                                literals,
+                            )
+                        );
+                    });
+                if (!safe) {
+                    reshaped.set(
+                        allocation,
+                        `Object.assign at ${site(at.node)}`,
+                    );
+                    changed = true;
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -690,6 +763,13 @@ export function buildStorageFlow(
     };
     /** Each literal's spreads: the layout, its active branches, and the whole spread expression. */
     const spreads: [IrLayout, readonly IrExpression[], IrExpression][] = [];
+    /** Each `Object.assign(target, ...sources)` call, checked for reshaping after flow converges. */
+    const objectAssigns: [
+        IrExpression,
+        FlowNode,
+        readonly FlowNode[],
+        readonly IrExpression[],
+    ][] = [];
     const reshapes = (on: FlowNode, why: string): void =>
         rule(on, (allocation) => {
             if (isLayout(allocation)) reshape(allocation, why);
@@ -770,6 +850,24 @@ export function buildStorageFlow(
             node: at,
             element: new FlowNode(),
         }));
+    };
+    const entriesArraySites = new Map<ts.Node, EntriesArraySite>();
+    const entriesArraySite = (at: ts.Node): EntriesArraySite => {
+        return memo(entriesArraySites, at, () => {
+            const pair = {
+                kind: "entries-site" as const,
+                node: at,
+                value: new FlowNode(),
+            };
+            const pairNode = new FlowNode();
+            add(pairNode, pair);
+            return {
+                kind: "entries-array-site",
+                node: at,
+                pair,
+                pairNode,
+            };
+        });
     };
     const mapSites = new Map<ts.Node, MapSite>();
     const mapSite = (at: ts.Node, weak = false): MapSite => {
@@ -861,6 +959,10 @@ export function buildStorageFlow(
             rule(value, (allocation) => {
                 if (isArraySite(allocation) || isSetSite(allocation))
                     flow(allocation.element, elements);
+                else if (isEntriesArraySite(allocation))
+                    flow(allocation.pairNode, elements);
+                else if (isEntriesSite(allocation))
+                    flow(allocation.value, elements);
             });
             result.push(elements);
         }
@@ -1047,7 +1149,11 @@ export function buildStorageFlow(
                                 : allocation.element,
                             result,
                         );
-                    else if (isDictionarySite(allocation))
+                    else if (isEntriesArraySite(allocation))
+                        flow(allocation.pairNode, result);
+                    else if (isEntriesSite(allocation)) {
+                        if (index !== 0) flow(allocation.value, result);
+                    } else if (isDictionarySite(allocation))
                         flow(allocation.element, result);
                     else if (isJsonSite(allocation)) add(result, allocation);
                     // A computed key reads any of an object's fields.
@@ -1057,15 +1163,42 @@ export function buildStorageFlow(
                 });
                 break;
             }
-            case "call":
-                callee(
-                    value.callee,
-                    argumentNodes(value.arguments),
-                    result,
-                    value,
-                    fn,
-                );
+            case "call": {
+                const argNodes = argumentNodes(value.arguments);
+                callee(value.callee, argNodes, result, value, fn);
+                const opName = engineCallName(value);
+                const op =
+                    opName === undefined ? undefined : engineOperation(opName);
+                if (op) {
+                    value.arguments.forEach((arg, index) => {
+                        if (arg.spread) return;
+                        const param = op.parameters[index];
+                        if (
+                            param?.kind === "event-callback" &&
+                            param.typedElement &&
+                            argNodes[index]
+                        ) {
+                            const eventNode = new FlowNode();
+                            add(
+                                eventNode,
+                                typedSite(
+                                    arg.value.node,
+                                    typedArrayElementCpp(param.typedElement),
+                                ),
+                            );
+                            rule(argNodes[index], (allocation) => {
+                                if (isFunction(allocation))
+                                    call(
+                                        allocation,
+                                        [eventNode],
+                                        new FlowNode(),
+                                    );
+                            });
+                        }
+                    });
+                }
                 break;
+            }
             case "new": {
                 add(result, value.class.layout);
                 const construct = value.class.construct;
@@ -1115,6 +1248,10 @@ export function buildStorageFlow(
                                     isSetSite(allocation)
                                 )
                                     flow(allocation.element, site.element);
+                                else if (isEntriesArraySite(allocation))
+                                    flow(allocation.pairNode, site.element);
+                                else if (isEntriesSite(allocation))
+                                    flow(allocation.value, site.element);
                             });
                         }
                     }
@@ -1147,11 +1284,14 @@ export function buildStorageFlow(
                 break;
             }
             case "object":
-                if (
-                    value.layout.fields.length === 0 &&
-                    dictionaryValueType(checker, value.node)
-                ) {
-                    add(result, dictionarySite(value.node));
+                if (dictionaryValueType(checker, value.node)) {
+                    const site = dictionarySite(value.node);
+                    add(result, site);
+                    value.layout.fields.forEach((_slot, index) => {
+                        const fieldExpr = value.fields[index]!;
+                        flow(expression(fieldExpr, fn), site.element);
+                        storeInto(site.element, fieldExpr);
+                    });
                     break;
                 }
                 add(result, value.layout);
@@ -1338,6 +1478,25 @@ export function buildStorageFlow(
                     awaited.callee.function.async
                 )
                     flow(returned(awaited.callee.function), result);
+                else if (
+                    awaited.kind === "call" &&
+                    !awaited.optional &&
+                    awaited.callee.kind === "method"
+                ) {
+                    const name = awaited.callee.name;
+                    rule(node(awaited.callee.receiver), (allocation) => {
+                        if (!isLayout(allocation)) return;
+                        const found = classMethod(allocation.class, name);
+                        if (found) {
+                            if (found.async) flow(returned(found), result);
+                            return;
+                        }
+                        rule(field(allocation, name), (held) => {
+                            if (isFunction(held) && held.async)
+                                flow(returned(held), result);
+                        });
+                    });
+                }
                 break;
             }
             case "view":
@@ -1476,6 +1635,9 @@ export function buildStorageFlow(
             if (self)
                 rule(self, (allocation) => {
                     if (isArraySite(allocation)) each(allocation.element);
+                    else if (isEntriesArraySite(allocation))
+                        each(allocation.pairNode);
+                    else if (isEntriesSite(allocation)) each(allocation.value);
                 });
         };
         const callback = (
@@ -1496,10 +1658,16 @@ export function buildStorageFlow(
                     if (isMapSite(allocation)) each(allocation.element);
                 });
         };
-        // A typed array's fill returns the typed array; its slice (a copy)
-        // and subarray (a view) are typed arrays of its elements.
+        // In-place operations return their receiver; ranges and maps have a new identity.
+        if (name === "Promise.prototype.then" && self && args[0]) {
+            rule(self, (allocation) => {
+                if (isPromiseSite(allocation))
+                    callback(0, [allocation.element], new FlowNode());
+            });
+            return;
+        }
         const typed = self && typedArrayMethod(name);
-        if (self && typed?.method === "fill") {
+        if (self && (typed?.method === "fill" || typed?.method === "reverse")) {
             flow(self, result);
             return;
         }
@@ -1607,6 +1775,10 @@ export function buildStorageFlow(
                                     isSetSite(allocation)
                                 )
                                     flow(allocation.element, target);
+                                else if (isEntriesArraySite(allocation))
+                                    flow(allocation.pairNode, target);
+                                else if (isEntriesSite(allocation))
+                                    flow(allocation.value, target);
                             });
                         }
                     };
@@ -1626,6 +1798,15 @@ export function buildStorageFlow(
                 // values of the sources' own properties flow into it.
                 const [target, ...sources] = args;
                 if (!target) return;
+                objectAssigns.push([
+                    at,
+                    target,
+                    sources,
+                    at.kind === "call" &&
+                    at.arguments.every((arg) => !arg.spread)
+                        ? at.arguments.slice(1).map((arg) => arg.value)
+                        : [],
+                ]);
                 rule(target, (allocation) => {
                     // A callable with attached properties stays a dynamic
                     // object, not a closed call target.
@@ -1663,6 +1844,25 @@ export function buildStorageFlow(
             case "Object.keys":
                 add(result, arraySite(at.node));
                 return;
+            case "Object.entries": {
+                const entriesArr = entriesArraySite(at.node);
+                add(result, entriesArr);
+                if (args[0])
+                    rule(args[0], (allocation) => {
+                        if (isLayout(allocation))
+                            for (const name of fieldsOf(allocation))
+                                flow(
+                                    field(allocation, name),
+                                    entriesArr.pair.value,
+                                );
+                        else if (
+                            isDictionarySite(allocation) ||
+                            isArraySite(allocation)
+                        )
+                            flow(allocation.element, entriesArr.pair.value);
+                    });
+                return;
+            }
             // An object's values: an array of its fields' or entries'.
             case "Object.values": {
                 const site = arraySite(at.node);
@@ -1672,7 +1872,10 @@ export function buildStorageFlow(
                         if (isLayout(allocation))
                             for (const name of fieldsOf(allocation))
                                 flow(field(allocation, name), site.element);
-                        else if (isDictionarySite(allocation))
+                        else if (
+                            isDictionarySite(allocation) ||
+                            isArraySite(allocation)
+                        )
                             flow(allocation.element, site.element);
                     });
                 return;
@@ -1695,6 +1898,7 @@ export function buildStorageFlow(
             case "Array.prototype.some":
             case "Array.prototype.every":
             case "Array.prototype.findIndex":
+            case "Array.prototype.findLastIndex":
                 elements((element) => callback(0, [element], new FlowNode()));
                 return;
             // `array.sort(compare)` and `array.reverse()` mutate in place and return the array.
@@ -1734,6 +1938,10 @@ export function buildStorageFlow(
                             rule(arg, (allocation) => {
                                 if (isArraySite(allocation))
                                     flow(allocation.element, site.element);
+                                else if (isEntriesArraySite(allocation))
+                                    flow(allocation.pairNode, site.element);
+                                else if (isEntriesSite(allocation))
+                                    flow(allocation.value, site.element);
                             });
                         else flow(arg, site.element);
                     });
@@ -1812,6 +2020,10 @@ export function buildStorageFlow(
                 rule(iterable, (allocation) => {
                     if (isArraySite(allocation) || isSetSite(allocation))
                         flow(allocation.element, local);
+                    else if (isEntriesArraySite(allocation))
+                        flow(allocation.pairNode, local);
+                    else if (isEntriesSite(allocation))
+                        flow(allocation.value, local);
                     else if (isJsonSite(allocation)) add(local, allocation);
                     else if (
                         entries &&
@@ -1878,13 +2090,23 @@ export function buildStorageFlow(
         }
     }
 
-    // A method or a constructor runs on the instances of its class and of
-    // the classes extending it, called or not.
+    // A method, constructor, or arrow function lexically enclosed in an
+    // instance member runs on the instances of its class and subclasses.
+    const arrowFunctionsByClass = new Map<IrClass, IrFunction[]>();
+    const declaredClasses = classesByDeclaration(program);
+    for (const fn of program.functions) {
+        const owner = enclosingClassOfArrow(fn, declaredClasses);
+        if (!owner) continue;
+        const list = arrowFunctionsByClass.get(owner);
+        if (list) list.push(fn);
+        else arrowFunctionsByClass.set(owner, [fn]);
+    }
     for (const layout of program.layouts)
         for (let owner = layout.class; owner; owner = owner.base)
             for (const fn of [
                 ...owner.methods.values(),
                 ...(owner.construct ? [owner.construct] : []),
+                ...(arrowFunctionsByClass.get(owner) ?? []),
             ])
                 add(receiver(fn), layout);
     // An accessor runs on the instances of its class and of the classes
@@ -1921,6 +2143,57 @@ export function buildStorageFlow(
         if (at.rules) for (const fire of at.rules) fire(value);
     }
 
+    // `Object.assign(target, ...sources)` reshapes `target` unless every source
+    // is a non-spread, non-reshaped literal layout whose own keys (and concrete
+    // checked type's keys, with no index signature or top/generic type) are
+    // already own keys of `target`. Run to a fixed point because reshaping a
+    // source can reshape a downstream target.
+    const spreadLayouts = new Set(spreads.map(([layout]) => layout));
+    const UNSAFE_ASSIGN_SOURCE_FLAGS =
+        ts.TypeFlags.Any |
+        ts.TypeFlags.Unknown |
+        ts.TypeFlags.NonPrimitive |
+        ts.TypeFlags.TypeParameter |
+        ts.TypeFlags.Conditional |
+        ts.TypeFlags.IndexedAccess |
+        ts.TypeFlags.Substitution;
+    const sourceTypeFitsTarget = (
+        type: ts.Type,
+        targetFieldNames: ReadonlySet<string>,
+    ): boolean => {
+        const members = presentMembers(type);
+        if (members.length === 0) return false;
+        return members.every((member) => {
+            if (member.flags & UNSAFE_ASSIGN_SOURCE_FLAGS) return false;
+            if (
+                checker.getIndexTypeOfType(member, ts.IndexKind.String) ||
+                checker.getIndexTypeOfType(member, ts.IndexKind.Number)
+            )
+                return false;
+            const props = checker.getPropertiesOfType(member);
+            return (
+                props.length > 0 &&
+                props.every((prop) => targetFieldNames.has(prop.getName()))
+            );
+        });
+    };
+    reshapeAssignTargets(
+        objectAssigns,
+        reshaped,
+        (target, source, literals) => {
+            const targetFieldNames = new Set(target.fields.map((f) => f.name));
+            return (
+                sourceTypeFitsTarget(source.type, targetFieldNames) &&
+                literals.every(
+                    (s) =>
+                        !spreadLayouts.has(s) &&
+                        lacking(s).length === 0 &&
+                        s.fields.every((f) => targetFieldNames.has(f.name)),
+                )
+            );
+        },
+    );
+
     // A function's layouts are those its calls return.
     const storedNode = (value: IrStored): FlowNode | undefined =>
         "body" in value
@@ -1949,6 +2222,7 @@ export function buildStorageFlow(
         slotStores,
         reshaped,
         spreads,
+        objectAssigns,
         field,
         lacking,
         fieldsOf,

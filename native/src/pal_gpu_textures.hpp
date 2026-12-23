@@ -31,6 +31,10 @@ EnvironmentState local_cubemap_texture(const LocalCubemapRecord& local);
 #if BBLITE_HAS_PBR_RENDERER
 std::vector<std::uint16_t> decode_rgbd(const TextureData& texture_data, int& width, int& height);
 
+/** One RGBD face of an environment cube, decoded in the row order its upload takes. */
+std::vector<std::uint16_t> decode_rgbd_cube_face(const TextureData& texture_data, int& width,
+                                                 int& height);
+
 /**
  * Whether the compiled environment carries a complete specular cube: a
  * nonzero extent and mip count, and one face per (mip, face) cell. Moved

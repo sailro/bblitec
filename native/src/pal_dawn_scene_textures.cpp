@@ -112,7 +112,7 @@ void write_float_texture(WGPUQueue queue, WGPUTexture texture, const float* data
 WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipGenerator& mips,
                                     const TextureData& texture_data, bool srgb,
                                     const std::array<std::uint8_t, 4>& fallback,
-                                    std::uint32_t& out_mip_count) {
+                                    std::uint32_t& out_mip_count, const DecodedImage* predecoded) {
     if (const auto& texels = texture_data.float_texels) {
         out_mip_count = 1;
         WGPUTexture texture = create_float_texture(device, texels->width, texels->height,
@@ -133,7 +133,10 @@ WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipG
         out_mip_count = static_cast<std::uint32_t>(compressed.mips.size());
         return upload_compressed_texture(device, queue, compressed);
     }
-    const DecodedImage image = decode_uploadable_image(texture_data, fallback);
+    DecodedImage local_decoded;
+    const DecodedImage& image =
+        predecoded ? *predecoded
+                   : (local_decoded = decode_uploadable_image(texture_data, fallback));
     const std::uint32_t mip_count = full_mip_chain(static_cast<std::uint32_t>(image.width),
                                                    static_cast<std::uint32_t>(image.height));
     out_mip_count = mip_count;
@@ -171,9 +174,9 @@ WGPUTexture upload_material_texture(WGPUDevice device, WGPUQueue queue, DawnMipG
 
 WGPUTexture upload_material_texture(DawnState& state, const TextureData& texture_data, bool srgb,
                                     const std::array<std::uint8_t, 4>& fallback,
-                                    std::uint32_t& out_mip_count) {
+                                    std::uint32_t& out_mip_count, const DecodedImage* predecoded) {
     return upload_material_texture(state.device, state.queue, state.mips, texture_data, srgb,
-                                   fallback, out_mip_count);
+                                   fallback, out_mip_count, predecoded);
 }
 
 WGPUTexture upload_reflection_cube(DawnState& state,
@@ -183,7 +186,8 @@ WGPUTexture upload_reflection_cube(DawnState& state,
     int height = 1;
     for (std::size_t index = 0; index < images.size(); ++index) {
         if (!texture_data[index].bytes.empty()) {
-            images[index] = decode_image(js::ArrayBuffer(texture_data[index].bytes));
+            images[index] = decode_image(std::span<const std::uint8_t>{
+                texture_data[index].bytes.data(), texture_data[index].bytes.size()});
         } else {
             images[index].width = 1;
             images[index].height = 1;
@@ -272,24 +276,9 @@ WGPUTexture create_environment_texture(WGPUDevice device, WGPUQueue queue,
                 }
                 source_bytes = face_data.bytes.data();
             } else {
-                // RGBD faces are Y-flipped on upload, matching the
-                // pinned uploadCubemapRGBD (BJS invertY cubemaps). The
-                // decode already hands back the upload's own type, so the
-                // flip is a row swap in place rather than a second buffer.
                 int face_width = 0;
                 int face_height = 0;
-                half_pixels = decode_rgbd(face_data, face_width, face_height);
-                const std::size_t row_channels = static_cast<std::size_t>(face_width) * 4;
-                for (int row = 0; row < face_height / 2; ++row) {
-                    const auto top =
-                        half_pixels.begin() +
-                        static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row) * row_channels);
-                    const auto bottom =
-                        half_pixels.begin() +
-                        static_cast<std::ptrdiff_t>(
-                            static_cast<std::size_t>(face_height - row - 1) * row_channels);
-                    std::swap_ranges(top, top + static_cast<std::ptrdiff_t>(row_channels), bottom);
-                }
+                half_pixels = decode_rgbd_cube_face(face_data, face_width, face_height);
                 source_bytes = reinterpret_cast<const std::uint8_t*>(half_pixels.data());
                 byte_size = half_pixels.size() * sizeof(std::uint16_t);
             }

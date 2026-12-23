@@ -2,6 +2,7 @@
 #include <bblite/pal_offscreen.hpp>
 #include <bblite/pal_ui.hpp>
 #include <SDL3/SDL.h>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -59,9 +60,38 @@ public:
     /** Select presentation pacing before the first frame; the host owns the display clock. */
     virtual void set_display_paced(bool) {}
     virtual bool can_present() = 0;
+    /**
+     * Has `wake` run, on any thread, once a presentation `can_present` refused may be possible
+     * again. False when this presenter never runs it: its host polls `can_present`. Replacing
+     * the callback, also by an empty one, returns once the previous one neither runs nor will
+     * run, so the caller holds no lock that `wake` takes.
+     */
+    virtual bool set_wake_callback(std::function<void()> /*wake*/) { return false; }
     virtual bool present(std::span<const WindowCanvasFrame> frames, const UiRenderFrame& ui,
                          const std::string& capture) = 0;
+    virtual bool present_with_ui_change(std::span<const WindowCanvasFrame> frames,
+                                        const UiRenderFrame& ui, const std::string& capture,
+                                        bool /*ui_changed*/) {
+        return present(frames, ui, capture);
+    }
 };
+/**
+ * Background pre-initialization handle for a WindowPresenter (such as off-thread
+ * SDL_CreateGPUDevice while the main thread initializes RmlUi and services
+ * initial CPU-only layout queries). Destroying an unfinished handle joins its
+ * worker thread and releases any created GPU device cleanly.
+ */
+class PendingWindowPresenter {
+public:
+    virtual ~PendingWindowPresenter() = default;
+    /** Non-blocking poll: true once off-thread preparation has finished (or failed). */
+    virtual bool ready() const = 0;
+    /** Completes presenter construction on the window-owning thread, waiting if needed. */
+    virtual std::shared_ptr<WindowPresenter> finish(SDL_Window* window) = 0;
+};
+
 std::shared_ptr<WindowPresenter> create_window_sdl_gpu_presenter(SDL_Window* window);
+std::unique_ptr<PendingWindowPresenter>
+start_window_sdl_gpu_presenter(std::function<void()> on_ready);
 std::shared_ptr<WindowPresenter> create_window_dawn_presenter(SDL_Window* window);
 } // namespace bbl::pal

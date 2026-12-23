@@ -52,21 +52,44 @@
 #include "src/tint/api/common/substitute_overrides_config.h"
 #include "src/tint/api/tint.h"
 #include "src/tint/cmd/common/helper.h"
+#include "src/tint/lang/core/ir/access.h"
+#include "src/tint/lang/core/ir/block.h"
+#include "src/tint/lang/core/ir/block_param.h"
+#include "src/tint/lang/core/ir/control_instruction.h"
 #include "src/tint/lang/core/ir/core_builtin_call.h"
+#include "src/tint/lang/core/ir/discard.h"
+#include "src/tint/lang/core/ir/exit.h"
+#include "src/tint/lang/core/ir/function.h"
+#include "src/tint/lang/core/ir/function_param.h"
+#include "src/tint/lang/core/ir/instruction.h"
 #include "src/tint/lang/core/ir/instruction_result.h"
+#include "src/tint/lang/core/ir/let.h"
 #include "src/tint/lang/core/ir/load.h"
+#include "src/tint/lang/core/ir/load_vector_element.h"
+#include "src/tint/lang/core/ir/loop.h"
+#include "src/tint/lang/core/ir/member_builtin_call.h"
 #include "src/tint/lang/core/ir/module.h"
+#include "src/tint/lang/core/ir/multi_in_block.h"
+#include "src/tint/lang/core/ir/return.h"
+#include "src/tint/lang/core/ir/store.h"
+#include "src/tint/lang/core/ir/store_vector_element.h"
+#include "src/tint/lang/core/ir/terminate_invocation.h"
+#include "src/tint/lang/core/ir/terminator.h"
 #include "src/tint/lang/core/ir/transform/direct_variable_access.h"
 #include "src/tint/lang/core/ir/transform/resource_table_helper.h"
 #include "src/tint/lang/core/ir/transform/single_entry_point.h"
 #include "src/tint/lang/core/ir/transform/substitute_overrides.h"
 #include "src/tint/lang/core/ir/traverse.h"
+#include "src/tint/lang/core/ir/unreachable.h"
+#include "src/tint/lang/core/ir/user_call.h"
+#include "src/tint/lang/core/ir/validator.h"
 #include "src/tint/lang/core/ir/var.h"
 #include "src/tint/lang/core/type/depth_multisampled_texture.h"
 #include "src/tint/lang/core/type/depth_texture.h"
 #include "src/tint/lang/core/type/f32.h"
 #include "src/tint/lang/core/type/i32.h"
 #include "src/tint/lang/core/type/multisampled_texture.h"
+#include "src/tint/lang/core/type/pointer.h"
 #include "src/tint/lang/core/type/sampled_texture.h"
 #include "src/tint/lang/core/type/sampler.h"
 #include "src/tint/lang/core/type/storage_texture.h"
@@ -506,8 +529,356 @@ BindingPoint HandleBinding(const tint::core::ir::Value* value) {
     Fail("a texture or sampler operand does not load a bound module variable");
 }
 
-ReachedResources Reached(const tint::Program& program, const std::string& entry_point,
-                         const tint::SubstituteOverridesConfig& overrides) {
+const tint::core::ir::Var* RootPointerVar(const tint::core::ir::Value* value) {
+    while (value) {
+        const auto* result = value->As<tint::core::ir::InstructionResult>();
+        if (!result) {
+            return nullptr;
+        }
+        const auto* instruction = result->Instruction();
+        if (!instruction) {
+            return nullptr;
+        }
+        if (const auto* variable = instruction->As<tint::core::ir::Var>()) {
+            return variable;
+        }
+        if (const auto* access = instruction->As<tint::core::ir::Access>()) {
+            value = access->Object();
+            continue;
+        }
+        if (const auto* let = instruction->As<tint::core::ir::Let>()) {
+            value = let->Value();
+            continue;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+bool BuiltinHasSideEffects(const tint::core::ir::CoreBuiltinCall* call) {
+    if (!call->GetSideEffects().Contains(tint::core::ir::Instruction::Access::kStore)) {
+        return false;
+    }
+    // Tint marks screen-space derivatives {kLoad, kStore} only to keep them sequenced
+    // across non-uniform control flow; dropping an unused derivative has no side effect.
+    switch (call->Func()) {
+    case tint::core::BuiltinFn::kDpdx:
+    case tint::core::BuiltinFn::kDpdxCoarse:
+    case tint::core::BuiltinFn::kDpdxFine:
+    case tint::core::BuiltinFn::kDpdy:
+    case tint::core::BuiltinFn::kDpdyCoarse:
+    case tint::core::BuiltinFn::kDpdyFine:
+    case tint::core::BuiltinFn::kFwidth:
+    case tint::core::BuiltinFn::kFwidthCoarse:
+    case tint::core::BuiltinFn::kFwidthFine:
+        return false;
+    default:
+        return true;
+    }
+}
+
+/// Non-entry-point functions whose calls have no observable side effects (no discard,
+/// no writes to module-scope memory or pointer parameters, no side-effecting builtins,
+/// and no exitless loops). Computed bottom-up in dependency order.
+std::set<const tint::core::ir::Function*> PureFunctions(const tint::core::ir::Module& ir) {
+    namespace core_ir = tint::core::ir;
+    std::set<const core_ir::Function*> pure;
+    for (const core_ir::Function* function : ir.DependencyOrderedFunctions()) {
+        if (function->IsEntryPoint()) {
+            continue;
+        }
+        bool has_side_effects = false;
+        for (const core_ir::FunctionParam* param : function->Params()) {
+            if (param->Type()->Is<tint::core::type::Pointer>()) {
+                has_side_effects = true;
+                break;
+            }
+        }
+        if (!has_side_effects) {
+            std::function<void(const core_ir::Block*)> scan = [&](const core_ir::Block* block) {
+                for (const core_ir::Instruction* inst : *block) {
+                    if (has_side_effects) {
+                        return;
+                    }
+                    if (inst->IsAnyOf<core_ir::Discard, core_ir::TerminateInvocation,
+                                      core_ir::MemberBuiltinCall>()) {
+                        has_side_effects = true;
+                        return;
+                    }
+                    if (const auto* builtin = inst->As<core_ir::CoreBuiltinCall>()) {
+                        if (BuiltinHasSideEffects(builtin)) {
+                            has_side_effects = true;
+                            return;
+                        }
+                    } else if (const auto* call = inst->As<core_ir::UserCall>()) {
+                        if (!pure.contains(call->Target())) {
+                            has_side_effects = true;
+                            return;
+                        }
+                    } else if (const auto* store = inst->As<core_ir::Store>()) {
+                        const core_ir::Var* root = RootPointerVar(store->To());
+                        if (!root || root->Block() == ir.root_block) {
+                            has_side_effects = true;
+                            return;
+                        }
+                    } else if (const auto* store_vec = inst->As<core_ir::StoreVectorElement>()) {
+                        const core_ir::Var* root = RootPointerVar(store_vec->To());
+                        if (!root || root->Block() == ir.root_block) {
+                            has_side_effects = true;
+                            return;
+                        }
+                    } else if (const auto* control = inst->As<core_ir::ControlInstruction>()) {
+                        if (const auto* loop = control->As<core_ir::Loop>()) {
+                            if (loop->Exits().IsEmpty()) {
+                                has_side_effects = true;
+                                return;
+                            }
+                        }
+                        control->ForeachBlock([&](const core_ir::Block* child) { scan(child); });
+                    }
+                }
+            };
+            scan(function->Block());
+        }
+        if (!has_side_effects) {
+            pure.insert(function);
+        }
+    }
+    return pure;
+}
+
+/// Backward mark-and-sweep dead-code elimination within one function. Dead local variables
+/// (even self-updating ones like `col = col + ...` whose values never reach a live root),
+/// dead pure calls, dead resource loads/samples, and dead pure control flow are removed so
+/// subsequent SingleEntryPoint pruning drops every unreferenced module-scope binding.
+void PruneDeadCodeInFunction(tint::core::ir::Module& ir, tint::core::ir::Function* function,
+                             const std::set<const tint::core::ir::Function*>& pure_functions) {
+    namespace core_ir = tint::core::ir;
+    std::set<const core_ir::Var*> local_vars;
+    std::map<const core_ir::Var*, std::vector<core_ir::Instruction*>> var_stores;
+    std::function<void(core_ir::Block*)> collect_vars = [&](core_ir::Block* block) {
+        for (core_ir::Instruction* inst : *block) {
+            if (auto* variable = inst->As<core_ir::Var>()) {
+                local_vars.insert(variable);
+            } else if (auto* store = inst->As<core_ir::Store>()) {
+                if (const core_ir::Var* root = RootPointerVar(store->To())) {
+                    if (root->Block() != ir.root_block) {
+                        var_stores[root].push_back(store);
+                    }
+                }
+            } else if (auto* store_vec = inst->As<core_ir::StoreVectorElement>()) {
+                if (const core_ir::Var* root = RootPointerVar(store_vec->To())) {
+                    if (root->Block() != ir.root_block) {
+                        var_stores[root].push_back(store_vec);
+                    }
+                }
+            } else if (auto* control = inst->As<core_ir::ControlInstruction>()) {
+                control->ForeachBlock([&](core_ir::Block* child) { collect_vars(child); });
+            }
+        }
+    };
+    collect_vars(function->Block());
+
+    // Any local variable whose pointer escapes to something other than direct loads,
+    // stores, accesses, or lets is conservatively treated as root-live.
+    std::set<const core_ir::Var*> escaping_vars;
+    for (const core_ir::Var* variable : local_vars) {
+        const core_ir::InstructionResult* var_result = variable->Result();
+        if (!var_result) {
+            continue;
+        }
+        std::vector<const core_ir::Value*> pointer_values{var_result};
+        std::set<const core_ir::Value*> visited{var_result};
+        bool escapes = false;
+        while (!pointer_values.empty() && !escapes) {
+            const core_ir::Value* current = pointer_values.back();
+            pointer_values.pop_back();
+            for (const auto& entry : current->UsagesUnsorted()) {
+                const core_ir::Usage& usage = entry.Value();
+                const core_ir::Instruction* user = usage.instruction;
+                if (user->Is<core_ir::Load>() &&
+                    usage.operand_index == core_ir::Load::kFromOperandOffset) {
+                    continue;
+                }
+                if (user->Is<core_ir::LoadVectorElement>() &&
+                    usage.operand_index == core_ir::LoadVectorElement::kFromOperandOffset) {
+                    continue;
+                }
+                if (user->Is<core_ir::Store>() &&
+                    usage.operand_index == core_ir::Store::kToOperandOffset) {
+                    continue;
+                }
+                if (user->Is<core_ir::StoreVectorElement>() &&
+                    usage.operand_index == core_ir::StoreVectorElement::kToOperandOffset) {
+                    continue;
+                }
+                if (const auto* access = user->As<core_ir::Access>();
+                    access && usage.operand_index == core_ir::Access::kObjectOperandOffset) {
+                    if (visited.insert(access->Result()).second) {
+                        pointer_values.push_back(access->Result());
+                    }
+                    continue;
+                }
+                if (const auto* let = user->As<core_ir::Let>();
+                    let && usage.operand_index == core_ir::Let::kValueOperandOffset) {
+                    if (visited.insert(let->Result()).second) {
+                        pointer_values.push_back(let->Result());
+                    }
+                    continue;
+                }
+                escapes = true;
+                break;
+            }
+        }
+        if (escapes) {
+            escaping_vars.insert(variable);
+        }
+    }
+
+    std::set<const core_ir::Instruction*> live;
+    std::vector<core_ir::Instruction*> worklist;
+    const auto mark = [&](core_ir::Instruction* inst) {
+        if (inst && live.insert(inst).second) {
+            worklist.push_back(inst);
+        }
+    };
+
+    std::function<void(core_ir::Block*)> seed_roots = [&](core_ir::Block* block) {
+        for (core_ir::Instruction* inst : *block) {
+            if (inst->IsAnyOf<core_ir::Return, core_ir::TerminateInvocation, core_ir::Unreachable,
+                              core_ir::Discard, core_ir::MemberBuiltinCall>()) {
+                mark(inst);
+            } else if (auto* builtin = inst->As<core_ir::CoreBuiltinCall>()) {
+                if (BuiltinHasSideEffects(builtin)) {
+                    mark(inst);
+                }
+            } else if (auto* call = inst->As<core_ir::UserCall>()) {
+                if (!pure_functions.contains(call->Target())) {
+                    mark(inst);
+                }
+            } else if (auto* store = inst->As<core_ir::Store>()) {
+                const core_ir::Var* root = RootPointerVar(store->To());
+                if (!root || !local_vars.contains(root) || escaping_vars.contains(root)) {
+                    mark(inst);
+                }
+            } else if (auto* store_vec = inst->As<core_ir::StoreVectorElement>()) {
+                const core_ir::Var* root = RootPointerVar(store_vec->To());
+                if (!root || !local_vars.contains(root) || escaping_vars.contains(root)) {
+                    mark(inst);
+                }
+            } else if (auto* variable = inst->As<core_ir::Var>()) {
+                if (escaping_vars.contains(variable)) {
+                    mark(inst);
+                }
+            } else if (auto* control = inst->As<core_ir::ControlInstruction>()) {
+                if (auto* loop = control->As<core_ir::Loop>()) {
+                    if (loop->Exits().IsEmpty()) {
+                        mark(inst);
+                    }
+                }
+                control->ForeachBlock([&](core_ir::Block* child) { seed_roots(child); });
+            }
+        }
+    };
+    seed_roots(function->Block());
+
+    while (!worklist.empty()) {
+        core_ir::Instruction* inst = worklist.back();
+        worklist.pop_back();
+
+        for (core_ir::Value* operand : inst->Operands()) {
+            if (!operand) {
+                continue;
+            }
+            if (auto* result = operand->As<core_ir::InstructionResult>()) {
+                core_ir::Instruction* producer = result->Instruction();
+                if (producer && producer->Block() != ir.root_block) {
+                    mark(producer);
+                }
+            } else if (auto* block_param = operand->As<core_ir::BlockParam>()) {
+                if (auto* block = block_param->Block()) {
+                    if (auto* parent = block->Parent()) {
+                        mark(parent);
+                    }
+                }
+            }
+        }
+
+        if (auto* block = inst->Block()) {
+            if (auto* parent = block->Parent()) {
+                mark(parent);
+            }
+        }
+
+        if (const auto* variable = inst->As<core_ir::Var>()) {
+            if (const auto it = var_stores.find(variable); it != var_stores.end()) {
+                for (core_ir::Instruction* store : it->second) {
+                    mark(store);
+                }
+            }
+        }
+
+        if (auto* control = inst->As<core_ir::ControlInstruction>()) {
+            for (const auto& entry : control->Exits()) {
+                mark(entry.Value());
+            }
+            if (auto* loop = control->As<core_ir::Loop>()) {
+                if (auto* body = loop->Body()) {
+                    for (core_ir::Terminator* branch : body->InboundSiblingBranches()) {
+                        mark(branch);
+                    }
+                }
+                if (auto* continuing = loop->Continuing()) {
+                    for (core_ir::Terminator* branch : continuing->InboundSiblingBranches()) {
+                        mark(branch);
+                    }
+                }
+            }
+        }
+    }
+
+    std::function<void(core_ir::Block*)> sweep = [&](core_ir::Block* block) {
+        for (core_ir::Instruction* inst = block->Back(); inst;) {
+            core_ir::Instruction* prev = inst->prev;
+            if (inst->Is<core_ir::Terminator>()) {
+                inst = prev;
+                continue;
+            }
+            if (auto* control = inst->As<core_ir::ControlInstruction>()) {
+                if (!live.contains(control)) {
+                    control->Destroy();
+                } else {
+                    control->ForeachBlock([&](core_ir::Block* child) { sweep(child); });
+                }
+                inst = prev;
+                continue;
+            }
+            if (!live.contains(inst)) {
+                inst->Destroy();
+            }
+            inst = prev;
+        }
+    };
+    sweep(function->Block());
+}
+
+void PruneDeadCode(tint::core::ir::Module& ir, const std::string& entry_point) {
+    const auto pure_functions = PureFunctions(ir);
+    auto ordered = ir.DependencyOrderedFunctions();
+    for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) {
+        PruneDeadCodeInFunction(ir, *it, pure_functions);
+    }
+    if (auto single = tint::core::ir::transform::SingleEntryPoint(ir, entry_point);
+        single != tint::Success) {
+        Fail("cannot prune dead bindings for " + entry_point + ": " + Reason(single.Failure()));
+    }
+}
+
+/// The entry point's lowered IR after SingleEntryPoint, SubstituteOverrides, and dead-code
+/// elimination. Shared by Reached() and every backend writer so `.slots` and emitted shader
+/// code see the exact same live bindings.
+tint::core::ir::Module PreparedIr(const tint::Program& program, const std::string& entry_point,
+                                  const tint::SubstituteOverridesConfig& overrides) {
     namespace transform = tint::core::ir::transform;
     auto ir = LoweredIr(program);
     if (auto single = transform::SingleEntryPoint(ir, entry_point); single != tint::Success) {
@@ -517,6 +888,18 @@ ReachedResources Reached(const tint::Program& program, const std::string& entry_
         substituted != tint::Success) {
         Fail("cannot substitute overrides: " + Reason(substituted.Failure()));
     }
+    PruneDeadCode(ir, entry_point);
+    if (auto valid = tint::core::ir::Validate(ir, "after bblite-tint dead code elimination");
+        valid != tint::Success) {
+        Fail("invalid IR after dead code elimination: " + Reason(valid.Failure()));
+    }
+    return ir;
+}
+
+ReachedResources Reached(const tint::Program& program, const std::string& entry_point,
+                         const tint::SubstituteOverridesConfig& overrides) {
+    namespace transform = tint::core::ir::transform;
+    auto ir = PreparedIr(program, entry_point, overrides);
     ReachedResources reached;
     for (auto* instruction : *ir.root_block) {
         if (auto* variable = instruction->As<tint::core::ir::Var>()) {
@@ -785,10 +1168,12 @@ int main(int argc, const char** argv) {
     // at its first texture's index, matching SDL_GPU's texture-sampler binding.
     tint::hlsl::writer::Output hlsl;
     {
-        auto ir = LoweredIr(program);
+        auto ir = PreparedIr(program, entry_point, overrides);
         tint::hlsl::writer::Options options;
         options.entry_point_name = entry_point;
         options.position_first_interstage = arguments.position_first;
+        options.disable_robustness = true;
+        options.disable_polyfill_integer_div_mod = true;
         options.extensions.polyfill_dot_4x8_packed = true;
         options.extensions.polyfill_pack_unpack_4x8 = true;
         options.compiler = tint::hlsl::writer::Options::Compiler::kDXC_2021;
@@ -805,7 +1190,6 @@ int main(int argc, const char** argv) {
             return BindingPoint{slot.space, slot.index};
         });
         options.resource_table = tint::core::ir::transform::GenerateResourceTableConfig(ir, false);
-        options.substitute_overrides_config = overrides;
         auto result = tint::hlsl::writer::Generate(ir, options);
         if (result != tint::Success) {
             Fail("HLSL: " + Reason(result.Failure()));
@@ -823,7 +1207,7 @@ int main(int argc, const char** argv) {
     std::optional<std::vector<uint32_t>> metal_workgroup_allocations;
     if (!arguments.msl.empty()) {
         TextureSamplers(pairs, entry_point);
-        auto ir = LoweredIr(program);
+        auto ir = PreparedIr(program, entry_point, overrides);
         tint::msl::writer::Options options;
         options.entry_point_name = entry_point;
         options.remapped_entry_point_name = "main0";
@@ -860,7 +1244,6 @@ int main(int argc, const char** argv) {
                     slot.kind_index + (slot.kind == 'w' ? readonly_buffers : 0u));
             }
         }
-        options.substitute_overrides_config = overrides;
         auto result = tint::msl::writer::Generate(ir, options);
         if (result != tint::Success) {
             Fail("MSL: " + Reason(result.Failure()));
@@ -877,7 +1260,7 @@ int main(int argc, const char** argv) {
     std::optional<std::map<uint32_t, uint32_t>> spirv_inputs;
     const auto write_spirv = [&](const std::string& path, bool demote) {
         TextureSamplers(pairs, entry_point);
-        auto ir = LoweredIr(program);
+        auto ir = PreparedIr(program, entry_point, overrides);
         tint::spirv::writer::Options options;
         options.entry_point_name = entry_point;
         options.emit_vertex_point_size = false;
@@ -899,7 +1282,6 @@ int main(int argc, const char** argv) {
             options.statically_paired_texture_binding_points.insert(
                 BindingPoint{texture->resource.bind_group, texture->resource.binding});
         }
-        options.substitute_overrides_config = overrides;
         auto result = tint::spirv::writer::Generate(ir, options);
         if (result != tint::Success) {
             Fail("SPIR-V: " + Reason(result.Failure()));

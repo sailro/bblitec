@@ -30,11 +30,14 @@
 #include "pal_runtime_trace.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <functional>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <cstdio>
 #include <memory>
@@ -59,25 +62,51 @@ public:
         return subsystem;
     }
 
-    /** On SDL's main thread: device opens wait for `initialize`. */
-    void announce() {
+    /** On SDL's main thread: device opens wait for `initialize` and wake the host on demand. */
+    void announce(std::function<void()> on_request = {}) {
         const std::lock_guard lock(mutex_);
-        if (state_ != State::initialized || !SDL_WasInit(SDL_INIT_AUDIO))
+        on_request_ = std::move(on_request);
+        if (state_ != State::initialized || !SDL_WasInit(SDL_INIT_AUDIO)) {
             state_ = State::announced;
+            requested_.store(false, std::memory_order_release);
+        }
     }
     /** On SDL's main thread: initialize for the run, again after SDL_Quit or a failure. */
     void initialize() {
         {
             const std::lock_guard lock(mutex_);
-            if (state_ == State::initialized && SDL_WasInit(SDL_INIT_AUDIO))
+            if (state_ == State::initialized && SDL_WasInit(SDL_INIT_AUDIO)) {
+                requested_.store(false, std::memory_order_release);
                 return;
+            }
         }
         const bool initialized = SDL_InitSubSystem(SDL_INIT_AUDIO);
         {
             const std::lock_guard lock(mutex_);
+            // The thread that opens a device cannot read the main thread's SDL error.
+            error_ = initialized ? "" : SDL_GetError();
             state_ = initialized ? State::initialized : State::failed;
+            requested_.store(false, std::memory_order_release);
         }
         ready_.notify_all();
+    }
+    /** Lock-free check for the main thread: whether a worker is waiting on lazy init. */
+    bool requested() const noexcept { return requested_.load(std::memory_order_acquire); }
+    /** On SDL's main thread during teardown: detach wake callback and unblock any waiter. */
+    void cancel() {
+        bool notify = false;
+        {
+            const std::lock_guard lock(mutex_);
+            on_request_ = {};
+            requested_.store(false, std::memory_order_release);
+            if (state_ == State::announced) {
+                error_ = "Window host closed before audio initialization.";
+                state_ = State::failed;
+                notify = true;
+            }
+        }
+        if (notify)
+            ready_.notify_all();
     }
     /** A new context's step on its realm: initialize on SDL's main thread; elsewhere, refuse
      * unless the main thread has initialized or announced it. */
@@ -92,9 +121,26 @@ public:
                                      "thread, which has neither initialized nor announced it.");
     }
     /** Any thread, before a device opens: whether SDL's audio is up, once announced work ends. */
-    bool available() {
+    bool available(std::string* error = nullptr) {
         std::unique_lock lock(mutex_);
+        if (state_ == State::announced) {
+            if (SDL_IsMainThread()) {
+                lock.unlock();
+                initialize();
+                lock.lock();
+            } else {
+                requested_.store(true, std::memory_order_release);
+                auto notify = on_request_;
+                if (notify) {
+                    lock.unlock();
+                    notify();
+                    lock.lock();
+                }
+            }
+        }
         ready_.wait(lock, [&] { return state_ != State::announced; });
+        if (error && state_ == State::failed)
+            *error = error_;
         return state_ == State::initialized;
     }
 
@@ -103,7 +149,15 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     State state_ = State::absent;
+    std::atomic<bool> requested_{false};
+    std::function<void()> on_request_;
+    std::string error_;
 };
+
+inline std::runtime_error playback_device_error(const char* operation, const std::string& reason) {
+    return std::runtime_error(std::string("Audio: SDL could not open a playback device. ") +
+                              operation + ": " + reason);
+}
 
 class AudioDeviceSdl3 final : public lab::AudioDevice {
 public:
@@ -119,9 +173,8 @@ public:
 
         stream_.value = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
                                                   &AudioDeviceSdl3::feed, this);
-        if (!stream_.value) {
-            return;
-        }
+        if (!stream_.value)
+            throw playback_device_error("SDL_OpenAudioDeviceStream", SDL_GetError());
 
         _outConfig.desired_channels = static_cast<std::uint32_t>(spec.channels);
         _outConfig.desired_samplerate = static_cast<float>(spec.freq);
@@ -160,9 +213,6 @@ public:
                         0.0f);
     }
 
-    /** Whether the SDL device came up at all; the PAL turns this into a throw. */
-    bool opened() const { return stream_.value != nullptr; }
-
     bool set_sink_id(std::string_view sink_id) {
         SDL_AudioDeviceID target_id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
         if (!sink_id.empty() && sink_id != "default") {
@@ -176,7 +226,7 @@ public:
             }
             target_id = static_cast<SDL_AudioDeviceID>(parsed);
         }
-        if (target_id == current_device_id_ && stream_.value)
+        if (target_id == current_device_id_)
             return true;
 
         SDL_AudioSpec spec{};
@@ -192,10 +242,8 @@ public:
             return false;
 
         const bool was_running = running_;
-        if (stream_.value) {
-            SDL_PauseAudioStreamDevice(stream_.value);
-            SDL_DestroyAudioStream(stream_.value);
-        }
+        SDL_PauseAudioStreamDevice(stream_.value);
+        SDL_DestroyAudioStream(stream_.value);
         stream_.value = next_stream;
         current_device_id_ = target_id;
         if (was_running)
@@ -204,16 +252,13 @@ public:
     }
 
     void start() override {
-        if (!stream_.value)
-            return;
         if (!SDL_ResumeAudioStreamDevice(stream_.value))
             return;
         running_ = true;
     }
 
     void stop() override {
-        if (stream_.value)
-            SDL_PauseAudioStreamDevice(stream_.value);
+        SDL_PauseAudioStreamDevice(stream_.value);
         running_ = false;
     }
 

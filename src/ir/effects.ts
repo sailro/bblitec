@@ -16,13 +16,18 @@ import type {
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import { walker, walkFunction } from "./walk.js";
 
-/** Whether a value is a primitive: no conversion of it runs program code. */
-function primitive(value: IrExpression): boolean {
-    return unionMembers(value.type).every((member) =>
+/** Whether a type holds primitives only: no conversion of its values runs program code. */
+export function primitiveType(type: ts.Type): boolean {
+    return unionMembers(type).every((member) =>
         ["number", "string", "boolean", "null", "undefined"].includes(
             valueKindOf(member),
         ),
     );
+}
+
+/** Whether a value is a primitive (`primitiveType`). */
+export function primitiveValue(value: IrExpression): boolean {
+    return primitiveType(value.type);
 }
 
 /** A call of a pure string method (`PURE_STRING_METHODS`) on a primitive string, its arguments primitives. */
@@ -39,7 +44,7 @@ function pureStringCall(value: IrExpression): boolean {
             (member) => valueKindOf(member) === "string",
         ) &&
         value.arguments.every(
-            (argument) => !argument.spread && primitive(argument.value),
+            (argument) => !argument.spread && primitiveValue(argument.value),
         )
     );
 }
@@ -67,7 +72,7 @@ function pureNumberCall(value: IrExpression): boolean {
         (PURE_NUMBER_FUNCTIONS.has(name) ||
             (name.startsWith("Math.") && name !== "Math.random")) &&
         value.arguments.every(
-            (argument) => !argument.spread && primitive(argument.value),
+            (argument) => !argument.spread && primitiveValue(argument.value),
         )
     );
 }
@@ -108,9 +113,24 @@ export function accessorNames(program: IrProgram): ReadonlySet<string> {
 }
 
 /**
+ * Whether an element's key may name an accessor: any key but a constant
+ * number or string none of `accessors` (`accessorNames`) runs for.
+ */
+export function keyMayRunAccessor(
+    index: IrExpression,
+    accessors: ReadonlySet<string>,
+): boolean {
+    return !(
+        index.kind === "constant" &&
+        (typeof index.value === "number" || typeof index.value === "string") &&
+        !accessors.has(String(index.value))
+    );
+}
+
+/**
  * Whether evaluating the expression may run an accessor: a read of a name
- * one of `accessors` (`accessorNames`) runs for, or by a key other than
- * a constant none runs for.
+ * one of `accessors` (`accessorNames`) runs for, or by a key that may name
+ * one (`keyMayRunAccessor`).
  */
 export function readsRunAccessor(
     expression: IrExpression,
@@ -122,12 +142,7 @@ export function readsRunAccessor(
             (value.kind === "property" && accessors.has(value.name)) ||
             value.kind === "super-property" ||
             (value.kind === "element" &&
-                !(
-                    value.index.kind === "constant" &&
-                    (typeof value.index.value === "number" ||
-                        typeof value.index.value === "string") &&
-                    !accessors.has(String(value.index.value))
-                ))
+                keyMayRunAccessor(value.index, accessors))
         )
             runs = true;
     }).expression(expression);

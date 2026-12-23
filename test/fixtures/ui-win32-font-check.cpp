@@ -568,6 +568,8 @@ int main() {
             assert(width == decorated_width && decorated.size() > plain.size());
             assert(plain.size() == 2 && decorated.size() == 4);
             assert(plain[0].texture == plain[1].texture);
+            // A unique effect packs its new glyphs into one immutable strip.
+            assert(decorated[0].texture == decorated[1].texture);
             // A shadow's coverage must not depend on the foreground colour.
             Rml::TexturedMeshList dark, changed;
             const auto black = Rml::Colourb{0, 0, 0}.ToPremultiplied();
@@ -584,8 +586,18 @@ int main() {
                 assert(shadow.texture != plain[i].texture);
                 if (list->list.front()->HasUniqueTexture()) {
                     assert(shadow.texture != dark[i].texture);
-                    assert(shadow.mesh.vertices[0].tex_coord == Rml::Vector2f(0, 0));
-                    assert(shadow.mesh.vertices[2].tex_coord == Rml::Vector2f(1, 1));
+                    const auto size = shadow.texture.GetDimensions();
+                    const auto& vertices = shadow.mesh.vertices;
+                    const auto begin = vertices[0].tex_coord, end = vertices[2].tex_coord;
+                    const auto extent = vertices[2].position - vertices[0].position;
+                    assert(begin.y == 0 && std::lround(end.y * size.y) == extent.y);
+                    assert(std::lround((end.x - begin.x) * size.x) == extent.x);
+                    if (i == 0)
+                        assert(begin.x == 0);
+                    else {
+                        const auto previous = decorated[i - 1].mesh.vertices[2].tex_coord;
+                        assert(std::lround((begin.x - previous.x) * size.x) == 2 && end.x == 1);
+                    }
                 } else {
                     assert(shadow.texture == dark[i].texture);
                     for (std::size_t j = 0; j < 4; ++j)

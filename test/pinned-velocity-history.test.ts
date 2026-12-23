@@ -121,9 +121,11 @@ test("only the geometry task's Standard draws write the velocity tail", () => {
             `${backend} uses the task's composed world and velocity tail`,
         );
     }
+    // The history follows the task's params in its `draw_scene` call; the
+    // thin-instance cull's arguments come after it.
     assert.match(
         sdl,
-        /geometry\.params, &geometry\.velocity\);/,
+        /draw_scene\([^;]*geometry\.params, &geometry\.velocity\b/,
         "the SDL geometry task hands its history to its draws",
     );
     assert.match(

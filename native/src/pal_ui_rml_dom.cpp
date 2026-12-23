@@ -416,19 +416,29 @@ UiElementHandle ui_create_text_node(Engine& engine, std::string text) {
 }
 
 UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
-    // Copied before any creation: element storage may grow.
-    const UiElementRecord source = ui_element(engine, node);
-    if (source.markup_owner.value != invalid_handle || !source.inner_rml.empty() ||
-        !source.markup_children.empty())
-        throw std::runtime_error("Cloning innerHTML content requires an authored markup tree.");
-    if (source.canvas || source.external_gpu_canvas || source.tag == "script" ||
-        source.file_input || source.download_url.slot != invalid_handle ||
-        static_cast<bool>(source.selected_file))
-        throw js::make_dom_exception("Cloning a canvas, script, file input or object-URL "
-                                     "link is not supported natively.",
-                                     "NotSupportedError");
-    const UiElementHandle clone = ui_create_element(engine, source.tag);
+    std::string tag;
     {
+        const UiElementRecord& source = ui_element(engine, node);
+        if (source.markup_owner.value != invalid_handle || !source.inner_rml.empty() ||
+            !source.markup_children.empty())
+            throw std::runtime_error("Cloning innerHTML content requires an authored markup tree.");
+        if (source.canvas || source.external_gpu_canvas || source.tag == "script" ||
+            source.file_input || source.download_url.slot != invalid_handle ||
+            static_cast<bool>(source.selected_file))
+            throw js::make_dom_exception("Cloning a canvas, script, file input or object-URL "
+                                         "link is not supported natively.",
+                                         "NotSupportedError");
+        tag = source.tag;
+    }
+    // Create before copying fields so engine.ui_elements growth never invalidates references,
+    // without copying the full UiElementRecord by value.
+    const UiElementHandle clone = ui_create_element(engine, tag);
+    std::vector<UiElementHandle> children;
+#if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
+    bool clone_object_url = false;
+#endif
+    {
+        const UiElementRecord& source = ui_element(engine, node);
         UiElementRecord& record = ui_element(engine, clone);
         record.svg_namespace = source.svg_namespace;
         record.text = source.text;
@@ -440,15 +450,20 @@ UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
         record.style_property_order = source.style_property_order;
         record.style_rules = source.style_rules;
         record.style_keyframes = source.style_keyframes;
+#if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
+        if (const auto src = source.attributes.find("src");
+            src != source.attributes.end() && ui_object_url_image(source, src->second))
+            clone_object_url = true;
+#endif
+        if (deep && !source.children.empty())
+            children = source.children;
     }
 #if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
-    if (const auto src = source.attributes.find("src");
-        src != source.attributes.end() && ui_object_url_image(source, src->second))
+    if (clone_object_url)
         static_cast<void>(image_request(engine, clone, true));
 #endif
-    if (deep)
-        for (const UiElementHandle child : source.children)
-            static_cast<void>(ui_append_child(engine, clone, ui_clone_node(engine, child, true)));
+    for (const UiElementHandle child : children)
+        static_cast<void>(ui_append_child(engine, clone, ui_clone_node(engine, child, true)));
     return clone;
 }
 
@@ -509,10 +524,11 @@ static double ui_layout_css_scale(const Engine& engine) {
 }
 
 UiClientRect ui_get_client_rect(Engine& engine, UiElementHandle element) {
-    // An SVG child's box is its drawn geometry's bounds, which the runtime measures.
-    if (engine.ui_measure_element && !pal::ui_svg_shape(ui_element(engine, element)))
-        return engine.ui_measure_element(engine, element);
     UiElementRecord& record = ui_element(engine, element);
+    // Window measurements include SVG children: their drawn bounds are resolved
+    // on the display along with the other client rectangles.
+    if (engine.ui_measure_element)
+        return engine.ui_measure_element(engine, element);
     record.client_rect_requested = true;
     return record.client_rect.scaled(ui_layout_css_scale(engine));
 }
@@ -614,7 +630,7 @@ static const UiComputedStyle& measure_ui_style(Engine& engine, UiElementHandle e
     // Window reads flush layout, adopting the display's computed styles.
     if (engine.ui_measure_element)
         static_cast<void>(engine.ui_measure_element(engine, element));
-    return ui_element(engine, element).computed_style;
+    return ui_element(engine, element).computed_style_or_empty();
 }
 
 std::string ui_computed_style(Engine& engine, UiElementHandle element, std::string_view property) {
@@ -1646,9 +1662,10 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
     // Setting a media element's src runs its load algorithm.
     const bool loads_media = record.tag == "video" && !record.svg_namespace && name == "src";
     const auto updated = record.attributes.insert_or_assign(std::move(name), std::move(value));
-    note_attribute_order(record, updated.first->first);
+    const std::string attr_name = updated.first->first;
+    note_attribute_order(record, attr_name);
     if (engine.ui_attribute_changed)
-        engine.ui_attribute_changed(element, updated.first->first);
+        engine.ui_attribute_changed(element, attr_name);
     if (opens_details)
         queue_details_toggle(engine, element);
 #if BBLITE_WORKERS
@@ -1922,7 +1939,7 @@ void ui_clear_style_rules(Engine& engine, UiElementHandle stylesheet) {
         return;
     owner.style_rules.clear();
     owner.style_keyframes.clear();
-    mark_ui_changed(engine, owner);
+    mark_ui_records_changed(engine, {stylesheet}, true);
 }
 
 void ui_set_style_keyframes(Engine& engine, UiElementHandle stylesheet, std::string keyframes) {
@@ -1933,7 +1950,7 @@ void ui_set_style_keyframes(Engine& engine, UiElementHandle stylesheet, std::str
     if (owner.style_keyframes == keyframes)
         return;
     owner.style_keyframes = std::move(keyframes);
-    mark_ui_changed(engine, owner);
+    mark_ui_records_changed(engine, {stylesheet}, true);
 }
 
 void ui_add_id_style(Engine& engine, UiElementHandle stylesheet, std::string id,
@@ -1956,7 +1973,7 @@ void ui_add_style_rule(Engine& engine, UiElementHandle stylesheet, UiStyleRule r
             "A native UI stylesheet rule must have a target and declarations.");
     }
     owner.style_rules.push_back(std::move(rule));
-    mark_ui_changed(engine, owner);
+    mark_ui_records_changed(engine, {stylesheet}, true);
 }
 
 js::Array<UiElementHandle> ui_query_class(Engine& engine, UiElementHandle root,
@@ -2076,7 +2093,7 @@ UiElementHandle ui_first_child_node(Engine& engine, UiElementHandle parent,
     }
     // Leaf text renders before any children: it becomes the first text node.
     auto text = std::exchange(ui_element(engine, parent).text, {});
-    mark_ui_changed(engine, ui_element(engine, parent));
+    mark_ui_record_changed(engine, parent);
     const auto first = ui_element(engine, parent).children.empty()
                            ? UiElementHandle{}
                            : ui_element(engine, parent).children.front();
@@ -2686,7 +2703,7 @@ void ui_set_download_url(Engine& engine, UiElementHandle element, ObjectUrlHandl
     // Validate at assignment and again at click, where revocation is observable.
     static_cast<void>(js::object_url_record(engine, url));
     record.download_url = url;
-    mark_ui_changed(engine);
+    mark_ui_record_changed(engine, element);
 }
 
 void ui_set_download_name(Engine& engine, UiElementHandle element, std::string name) {
@@ -2695,7 +2712,7 @@ void ui_set_download_name(Engine& engine, UiElementHandle element, std::string n
         throw std::runtime_error("A native download name may be assigned only to an <a> element.");
     }
     record.download_name = std::move(name);
-    mark_ui_changed(engine);
+    mark_ui_record_changed(engine, element);
 }
 
 void ui_set_file_input(Engine& engine, UiElementHandle element) {
@@ -2712,7 +2729,7 @@ void ui_set_file_input(Engine& engine, UiElementHandle element) {
         record.file_change_callbacks = std::move(change->second);
         record.event_callbacks.erase(change);
     }
-    mark_ui_changed(engine);
+    mark_ui_record_changed(engine, element);
 }
 
 void ui_set_file_accept(Engine& engine, UiElementHandle element, std::string accept) {
@@ -2723,7 +2740,7 @@ void ui_set_file_accept(Engine& engine, UiElementHandle element, std::string acc
     record.file_accept = std::move(accept);
     record.attributes.insert_or_assign("accept", record.file_accept);
     note_attribute_order(record, "accept");
-    mark_ui_changed(engine);
+    mark_ui_record_changed(engine, element);
 }
 
 #endif

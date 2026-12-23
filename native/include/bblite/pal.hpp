@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -40,7 +41,19 @@ void run_engine(Engine& engine);
 const char* bblite_build_stamp();
 /** Write the build stamp where a measured run asked (`BBLITE_BUILD_STAMP_OUT`). */
 void report_build_stamp();
+/** Owned binary file snapshot: copy-on-write memory-mapped view for large files, or
+ * uninitialized-allocated heap storage for small files (avoids zero-filling). */
+struct OwnedBinaryBytes {
+    std::shared_ptr<void> owner;
+    std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+
+    [[nodiscard]] bool empty() const noexcept { return size == 0; }
+    [[nodiscard]] std::span<const std::uint8_t> span() const noexcept { return {data, size}; }
+};
+
 std::vector<std::uint8_t> read_binary_file(const std::string& path);
+OwnedBinaryBytes read_binary_file_owned(const std::string& path);
 /** Whether `path` names a file `read_binary_file` reads. */
 bool is_file(const std::string& path);
 std::string join_path(const std::string& root, const std::string& relative_path);

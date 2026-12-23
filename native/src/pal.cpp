@@ -333,7 +333,15 @@ Engine create_engine(EngineOptions options) {
 std::vector<std::uint8_t> read_binary_file(const std::string& path) {
     return detail::read_binary_file_bounded(detail::utf8_file_path(path),
                                             detail::maximum_resource_file_bytes,
-                                            "file '" + path + "'", detail::FileLinks::follow);
+                                            "file '" + path + "'", detail::FileLinks::follow,
+                                            /*verify_eof=*/false);
+}
+
+OwnedBinaryBytes read_binary_file_owned(const std::string& path) {
+    auto raw = detail::read_binary_file_raw_bounded(
+        detail::utf8_file_path(path), detail::maximum_resource_file_bytes, "file '" + path + "'",
+        detail::FileLinks::follow, /*verify_eof=*/false);
+    return OwnedBinaryBytes{std::move(raw.owner), raw.data, raw.size};
 }
 
 bool is_file(const std::string& path) {

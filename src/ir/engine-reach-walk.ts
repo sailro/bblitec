@@ -200,23 +200,30 @@ import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import { rewriteFunction, walker, walkFunction } from "./walk.js";
 
+/** Records any reached shader material variants on `value`. */
+function recordMaterialExprVariants(
+    state: ReachState,
+    value: IrExpression,
+    reached: Reached | undefined,
+): void {
+    if (reached?.kind !== "material") return;
+    const variants = shaderVariantsOf(reached.value);
+    if (!variants || variants.length === 0) return;
+    let set = state.materialExprVariants.get(value);
+    if (!set) {
+        set = new Set();
+        state.materialExprVariants.set(value, set);
+    }
+    for (const v of variants) set.add(v);
+}
+
 /** Walks an argument expression and records any reached material shader variants on it. */
 function reachedArgument(
     state: ReachState,
     value: IrExpression,
 ): Reached | undefined {
     const reachedArg = expression(state, value);
-    if (reachedArg?.kind === "material") {
-        const variants = shaderVariantsOf(reachedArg.value);
-        if (variants && variants.length > 0) {
-            let set = state.materialExprVariants.get(value);
-            if (!set) {
-                set = new Set();
-                state.materialExprVariants.set(value, set);
-            }
-            for (const v of variants) set.add(v);
-        }
-    }
+    recordMaterialExprVariants(state, value, reachedArg);
     return reachedArg;
 }
 
@@ -487,7 +494,7 @@ function expression(
                                 argument.value.node,
                                 "A spread argument of a function the engine reach follows.",
                             );
-                        return expression(state, argument.value);
+                        return reachedArgument(state, argument.value);
                     });
                     // A function literal called where it is written
                     // (a settled `then` reaction) is called once.
@@ -561,6 +568,7 @@ function expression(
                     value,
                 );
             const reached = operation(state, name, value, args);
+            recordMaterialExprVariants(state, value, reached);
             // Walked on several paths (`walkIterations`, a function
             // followed per call), what it made is each path's: a read
             // out of run order knows none.
@@ -3561,6 +3569,7 @@ function constructAt(
             "An engine operation that records per call, where the engine reach does not walk it once in run order, is not reached yet: only a factory with a runtime profile constructs there.",
         );
     state.atRunTime.set(call, value);
+    recordMaterialExprVariants(state, call, value);
     return value;
 }
 
@@ -3891,6 +3900,11 @@ function reachUnorderedOnce(
     at: IrExpression | IrBlock,
 ): void {
     const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] = [];
+    const materialArgCalls: Array<IrExpression & { kind: "call" }> = [];
+    const hasMaterialType = (expr: IrExpression): boolean =>
+        unionMembers(state.checker.getNonNullableType(expr.type)).some(
+            (memberType) => engineHandleKind(memberType) === "material",
+        );
     const stores: IrExpression[] = [];
     const pushes: IrExpression[] = [];
     const visit = (value: IrExpression): void =>
@@ -3981,6 +3995,13 @@ function reachUnorderedOnce(
                 const name = engineCallName(value);
                 const fn = programCallee(value);
                 const keyed = keyedStore(state, value);
+                if (
+                    value.kind === "call" &&
+                    value.arguments.some(
+                        (arg) => !arg.spread && hasMaterialType(arg.value),
+                    )
+                )
+                    materialArgCalls.push(value);
                 if (name !== undefined) calls.push({ name, call: value });
                 else if (fn && state.engineFunctions.running.has(fn))
                     calls.push({ call: value, fn });
@@ -4049,6 +4070,19 @@ function reachUnorderedOnce(
                     constructAt(state, name, call),
                     call,
                 );
+        });
+    }
+    for (const call of materialArgCalls) {
+        if (refused.has(call)) continue;
+        reach(call, () => {
+            for (const arg of call.arguments) {
+                if (arg.spread || !hasMaterialType(arg.value)) continue;
+                recordMaterialExprVariants(
+                    state,
+                    arg.value,
+                    runtimeValue(state, arg.value),
+                );
+            }
         });
     }
     // A push or a map's set records what the run gives it

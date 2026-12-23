@@ -39,8 +39,8 @@ int main() {
                     binding.texture = fake<SDL_GPUTexture*>();
                     ++textures;
                 } else {
+                    // Samplers in SdlSampledTextures are device-cached and borrowed.
                     binding.sampler = fake<SDL_GPUSampler*>();
-                    ++samplers;
                 }
             }
         } catch (const std::runtime_error&) {
@@ -52,9 +52,8 @@ int main() {
         auto material = std::make_unique<SdlSampledTextures>(fake<SDL_GPUDevice*>());
         material->bindings.push_back({fake<SDL_GPUTexture*>(), fake<SDL_GPUSampler*>()});
         ++textures;
-        ++samplers;
         cache.push_back(std::move(material));
-        assert(!material && textures == 1 && samplers == 1);
+        assert(!material && textures == 1 && samplers == 0);
         cache.front()->clear();
         cache.front()->clear();
     }
@@ -80,6 +79,12 @@ int main() {
         second_source.sampler.max_lod = 0;
         auto second = acquire(second_source);
         assert(first == second && uploads == 1);
+        // Separate buffers with identical byte content deduplicate to the same upload.
+        bbl::TextureData duplicate_content;
+        duplicate_content.bytes = bbl::SharedTextureBytes::Storage{1, 2, 3, 4};
+        duplicate_content.rgba_width = duplicate_content.rgba_height = 1;
+        assert(duplicate_content.bytes.data() != atlas.bytes.data());
+        assert(acquire(duplicate_content) == first && uploads == 1);
         auto srgb = acquire(atlas, true);
         assert(srgb != first && uploads == 2);
         second_source.bytes[0] = 9;
@@ -92,13 +97,11 @@ int main() {
         assert(flip_image != first);
         SdlSampledTextures a{fake<SDL_GPUDevice*>()}, b{fake<SDL_GPUDevice*>()};
         a.append_shared_texture(first).sampler = fake<SDL_GPUSampler*>();
-        ++samplers;
         // A generated/CSM slot can sit between shared image bindings.
         a.bindings.push_back({fake<SDL_GPUTexture*>(), nullptr});
         ++textures;
         a.append_shared_texture(first);
         b.append_shared_texture(second).sampler = fake<SDL_GPUSampler*>();
-        ++samplers;
         first.reset();
         second.reset();
         srgb.reset();
@@ -107,7 +110,7 @@ int main() {
         assert(textures == 2);
         a.clear();
         a.clear();
-        assert(textures == 1 && samplers == 1);
+        assert(textures == 1 && samplers == 0);
         b.clear();
         assert(textures == 0 && samplers == 0);
         images.prune();
@@ -120,12 +123,12 @@ int main() {
         premultiplied.premultiply_alpha = !atlas.premultiply_alpha;
         assert(acquire(premultiplied) != fresh);
         bbl::TextureData blocks;
-        blocks.compressed.storage =
-            std::make_shared<const std::vector<std::uint8_t>>(16, std::uint8_t{0});
+        auto block_storage = std::make_shared<const std::vector<std::uint8_t>>(16, std::uint8_t{0});
+        blocks.compressed.storage = block_storage;
         blocks.compressed.format = "bc1-rgba-unorm";
         blocks.compressed.width = blocks.compressed.height = 4;
         blocks.compressed.mips.push_back(
-            {4, 4, std::span<const std::uint8_t>(*blocks.compressed.storage).first(8), {8, 4, 4}});
+            {4, 4, std::span<const std::uint8_t>(*block_storage).first(8), {8, 4, 4}});
         auto compressed = acquire(blocks);
         auto other_blocks = blocks;
         assert(acquire(other_blocks) == compressed);
@@ -133,7 +136,7 @@ int main() {
         assert(acquire(other_blocks) != compressed);
         other_blocks = blocks;
         other_blocks.compressed.mips[0].bytes =
-            std::span<const std::uint8_t>(*blocks.compressed.storage).subspan(8);
+            std::span<const std::uint8_t>(*block_storage).subspan(8);
         assert(acquire(other_blocks) != compressed);
         other_blocks = blocks;
         other_blocks.compressed.format = "bc1-rgba-unorm-srgb";
@@ -173,8 +176,12 @@ int main() {
         ++buffers;
         auto second = std::move(first);
         assert(!first && second);
+        OwnedSdlSampler sampler{fake<SDL_GPUSampler*>(), {fake<SDL_GPUDevice*>()}};
+        ++samplers;
+        auto moved_sampler = std::move(sampler);
+        assert(!sampler && moved_sampler);
         throw std::runtime_error("second geometry upload failed");
     } catch (const std::runtime_error&) {
     }
-    assert(buffers == 0);
+    assert(buffers == 0 && samplers == 0);
 }

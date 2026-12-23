@@ -115,7 +115,7 @@ namespace bbl {
 using JsonObject=ts::JsonValue::Object;
 using JsonArray=ts::JsonValue::Array;
 using Matrix=std::array<float,16>;
-${cppFunction(loader, "const ts::JsonValue* optional(")}
+${["const ts::JsonValue* optional(", "std::optional<ts::JsonValue> optional(const ts::JsonValue& object,", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
 ${lowerGltfParserJson(context)}
 ${gltfMatrixReaderCpp()}
 ${lowerGltfHierarchy(context)}

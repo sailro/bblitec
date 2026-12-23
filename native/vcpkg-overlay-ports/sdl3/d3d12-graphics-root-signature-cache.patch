@@ -1,0 +1,261 @@
+Cache shared D3D12GraphicsRootSignature objects on D3D12Renderer keyed by all
+8 shader resource counts, and preserve root bindings and primitive topology in
+D3D12_BindGraphicsPipeline when switching between pipelines that share a root
+signature or topology while still rebinding vertex buffers if vertexStrides
+differ.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 391d8de..c4f49f0 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -735,6 +735,7 @@ typedef struct D3D12CommandBuffer D3D12CommandBuffer;
+ typedef struct D3D12Texture D3D12Texture;
+ typedef struct D3D12Shader D3D12Shader;
+ typedef struct D3D12GraphicsPipeline D3D12GraphicsPipeline;
++typedef struct D3D12GraphicsRootSignature D3D12GraphicsRootSignature;
+ typedef struct D3D12ComputePipeline D3D12ComputePipeline;
+ typedef struct D3D12Buffer D3D12Buffer;
+ typedef struct D3D12BufferContainer D3D12BufferContainer;
+@@ -884,6 +885,24 @@ typedef struct WinPixEventRuntimeFns {
+ } WinPixEventRuntimeFns;
+ #endif
+ 
++typedef struct D3D12GraphicsRootSignatureKey
++{
++    Uint32 numVertexSamplers;
++    Uint32 numVertexStorageTextures;
++    Uint32 numVertexStorageBuffers;
++    Uint32 numVertexUniformBuffers;
++    Uint32 numFragmentSamplers;
++    Uint32 numFragmentStorageTextures;
++    Uint32 numFragmentStorageBuffers;
++    Uint32 numFragmentUniformBuffers;
++} D3D12GraphicsRootSignatureKey;
++
++typedef struct D3D12GraphicsRootSignatureCacheEntry
++{
++    D3D12GraphicsRootSignatureKey key;
++    D3D12GraphicsRootSignature *rootSignature;
++} D3D12GraphicsRootSignatureCacheEntry;
++
+ struct D3D12Renderer
+ {
+     // Reference to the parent device
+@@ -967,6 +986,10 @@ struct D3D12Renderer
+     D3D12StagingDescriptorPool *stagingDescriptorPools[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES];
+     D3D12GPUDescriptorHeapPool gpuDescriptorHeapPools[2];
+ 
++    D3D12GraphicsRootSignatureCacheEntry *graphicsRootSignatureCache;
++    Uint32 graphicsRootSignatureCacheCount;
++    Uint32 graphicsRootSignatureCacheCapacity;
++
+     // Deferred resource releasing
+ 
+     D3D12Buffer **buffersToDestroy;
+@@ -996,6 +1019,7 @@ struct D3D12Renderer
+     SDL_Mutex *windowLock;
+     SDL_Mutex *fenceLock;
+     SDL_Mutex *disposeLock;
++    SDL_Mutex *rootSignatureLock;
+ };
+ 
+ typedef struct D3D12SamplerTableCacheEntry
+@@ -1155,7 +1179,7 @@ struct D3D12Shader
+     Uint32 numStorageTextures;
+ };
+ 
+-typedef struct D3D12GraphicsRootSignature
++struct D3D12GraphicsRootSignature
+ {
+     ID3D12RootSignature *handle;
+ 
+@@ -1172,7 +1196,7 @@ typedef struct D3D12GraphicsRootSignature
+     Sint32 fragmentStorageBufferRootIndex;
+ 
+     Sint32 fragmentUniformBufferRootIndex[MAX_UNIFORM_BUFFERS_PER_STAGE];
+-} D3D12GraphicsRootSignature;
++};
+ 
+ struct D3D12GraphicsPipeline
+ {
+@@ -1531,7 +1555,6 @@ static void D3D12_INTERNAL_DestroyGraphicsPipeline(
+     if (graphicsPipeline->pipelineState) {
+         ID3D12PipelineState_Release(graphicsPipeline->pipelineState);
+     }
+-    D3D12_INTERNAL_DestroyGraphicsRootSignature(graphicsPipeline->rootSignature);
+     SDL_free(graphicsPipeline);
+ }
+ 
+@@ -1707,6 +1730,16 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
+         }
+     }
+ 
++    // Release cached graphics root signatures
++    for (Uint32 i = 0; i < renderer->graphicsRootSignatureCacheCount; i += 1) {
++        D3D12_INTERNAL_DestroyGraphicsRootSignature(
++            renderer->graphicsRootSignatureCache[i].rootSignature);
++    }
++    SDL_free(renderer->graphicsRootSignatureCache);
++    renderer->graphicsRootSignatureCache = NULL;
++    renderer->graphicsRootSignatureCacheCount = 0;
++    renderer->graphicsRootSignatureCacheCapacity = 0;
++
+     // Clean up allocations
+     SDL_free(renderer->availableCommandBuffers);
+     SDL_free(renderer->submittedCommandBuffers);
+@@ -1792,6 +1825,7 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
+     SDL_DestroyMutex(renderer->windowLock);
+     SDL_DestroyMutex(renderer->fenceLock);
+     SDL_DestroyMutex(renderer->disposeLock);
++    SDL_DestroyMutex(renderer->rootSignatureLock);
+     SDL_free(renderer->semantic);
+     SDL_free(renderer);
+ }
+@@ -2827,6 +2861,71 @@ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+     return d3d12GraphicsRootSignature;
+ }
+ 
++static D3D12GraphicsRootSignature *D3D12_INTERNAL_GetOrCreateGraphicsRootSignature(
++    D3D12Renderer *renderer,
++    D3D12Shader *vertexShader,
++    D3D12Shader *fragmentShader)
++{
++    D3D12GraphicsRootSignatureKey key;
++    key.numVertexSamplers = vertexShader->num_samplers;
++    key.numVertexStorageTextures = vertexShader->numStorageTextures;
++    key.numVertexStorageBuffers = vertexShader->numStorageBuffers;
++    key.numVertexUniformBuffers = vertexShader->numUniformBuffers;
++    key.numFragmentSamplers = fragmentShader->num_samplers;
++    key.numFragmentStorageTextures = fragmentShader->numStorageTextures;
++    key.numFragmentStorageBuffers = fragmentShader->numStorageBuffers;
++    key.numFragmentUniformBuffers = fragmentShader->numUniformBuffers;
++
++    SDL_LockMutex(renderer->rootSignatureLock);
++
++    for (Uint32 i = 0; i < renderer->graphicsRootSignatureCacheCount; i += 1) {
++        const D3D12GraphicsRootSignatureKey *cached = &renderer->graphicsRootSignatureCache[i].key;
++        if (cached->numVertexSamplers == key.numVertexSamplers &&
++            cached->numVertexStorageTextures == key.numVertexStorageTextures &&
++            cached->numVertexStorageBuffers == key.numVertexStorageBuffers &&
++            cached->numVertexUniformBuffers == key.numVertexUniformBuffers &&
++            cached->numFragmentSamplers == key.numFragmentSamplers &&
++            cached->numFragmentStorageTextures == key.numFragmentStorageTextures &&
++            cached->numFragmentStorageBuffers == key.numFragmentStorageBuffers &&
++            cached->numFragmentUniformBuffers == key.numFragmentUniformBuffers) {
++            D3D12GraphicsRootSignature *hit = renderer->graphicsRootSignatureCache[i].rootSignature;
++            SDL_UnlockMutex(renderer->rootSignatureLock);
++            return hit;
++        }
++    }
++
++    D3D12GraphicsRootSignature *rootSignature = D3D12_INTERNAL_CreateGraphicsRootSignature(
++        renderer,
++        vertexShader,
++        fragmentShader);
++    if (!rootSignature) {
++        SDL_UnlockMutex(renderer->rootSignatureLock);
++        return NULL;
++    }
++
++    if (renderer->graphicsRootSignatureCacheCount == renderer->graphicsRootSignatureCacheCapacity) {
++        Uint32 newCapacity = renderer->graphicsRootSignatureCacheCapacity ?
++            (renderer->graphicsRootSignatureCacheCapacity * 2) : 16;
++        D3D12GraphicsRootSignatureCacheEntry *resized = (D3D12GraphicsRootSignatureCacheEntry *)SDL_realloc(
++            renderer->graphicsRootSignatureCache,
++            newCapacity * sizeof(D3D12GraphicsRootSignatureCacheEntry));
++        if (!resized) {
++            D3D12_INTERNAL_DestroyGraphicsRootSignature(rootSignature);
++            SDL_UnlockMutex(renderer->rootSignatureLock);
++            return NULL;
++        }
++        renderer->graphicsRootSignatureCache = resized;
++        renderer->graphicsRootSignatureCacheCapacity = newCapacity;
++    }
++
++    renderer->graphicsRootSignatureCache[renderer->graphicsRootSignatureCacheCount].key = key;
++    renderer->graphicsRootSignatureCache[renderer->graphicsRootSignatureCacheCount].rootSignature = rootSignature;
++    renderer->graphicsRootSignatureCacheCount += 1;
++
++    SDL_UnlockMutex(renderer->rootSignatureLock);
++    return rootSignature;
++}
++
+ static bool D3D12_INTERNAL_IsValidShaderBytecode(
+     const Uint8 *code,
+     size_t codeSize)
+@@ -3370,7 +3469,7 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
+ 
+     psoDesc.NodeMask = 0;
+ 
+-    D3D12GraphicsRootSignature *rootSignature = D3D12_INTERNAL_CreateGraphicsRootSignature(
++    D3D12GraphicsRootSignature *rootSignature = D3D12_INTERNAL_GetOrCreateGraphicsRootSignature(
+         renderer,
+         vertShader,
+         fragShader);
+@@ -4860,26 +4959,47 @@ static void D3D12_BindGraphicsPipeline(
+ {
+     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+     D3D12GraphicsPipeline *pipeline = (D3D12GraphicsPipeline *)graphicsPipeline;
++    D3D12GraphicsPipeline *prev = d3d12CommandBuffer->currentGraphicsPipeline;
+     Uint32 i;
+ 
++    if (prev == pipeline) {
++        return;
++    }
++
+     d3d12CommandBuffer->currentGraphicsPipeline = pipeline;
+ 
+     // Set the pipeline state
+     ID3D12GraphicsCommandList_SetPipelineState(d3d12CommandBuffer->graphicsCommandList, pipeline->pipelineState);
+-    ID3D12GraphicsCommandList_SetGraphicsRootSignature(d3d12CommandBuffer->graphicsCommandList, pipeline->rootSignature->handle);
+-    ID3D12GraphicsCommandList_IASetPrimitiveTopology(d3d12CommandBuffer->graphicsCommandList, SDLToD3D12_PrimitiveType[pipeline->primitiveType]);
+ 
+-    // Mark that bindings are needed
+-    d3d12CommandBuffer->needVertexSamplerBind = true;
+-    d3d12CommandBuffer->needVertexStorageTextureBind = true;
+-    d3d12CommandBuffer->needVertexStorageBufferBind = true;
+-    d3d12CommandBuffer->needFragmentSamplerBind = true;
+-    d3d12CommandBuffer->needFragmentStorageTextureBind = true;
+-    d3d12CommandBuffer->needFragmentStorageBufferBind = true;
++    if (prev == NULL || prev->primitiveType != pipeline->primitiveType) {
++        ID3D12GraphicsCommandList_IASetPrimitiveTopology(
++            d3d12CommandBuffer->graphicsCommandList,
++            SDLToD3D12_PrimitiveType[pipeline->primitiveType]);
++    }
++
++    if (prev == NULL || prev->rootSignature != pipeline->rootSignature) {
++        ID3D12GraphicsCommandList_SetGraphicsRootSignature(
++            d3d12CommandBuffer->graphicsCommandList,
++            pipeline->rootSignature->handle);
++
++        // Mark that bindings are needed
++        d3d12CommandBuffer->needVertexSamplerBind = true;
++        d3d12CommandBuffer->needVertexStorageTextureBind = true;
++        d3d12CommandBuffer->needVertexStorageBufferBind = true;
++        d3d12CommandBuffer->needFragmentSamplerBind = true;
++        d3d12CommandBuffer->needFragmentStorageTextureBind = true;
++        d3d12CommandBuffer->needFragmentStorageBufferBind = true;
++
++        for (i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
++            d3d12CommandBuffer->needVertexUniformBufferBind[i] = true;
++            d3d12CommandBuffer->needFragmentUniformBufferBind[i] = true;
++        }
++    }
+ 
+-    for (i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
+-        d3d12CommandBuffer->needVertexUniformBufferBind[i] = true;
+-        d3d12CommandBuffer->needFragmentUniformBufferBind[i] = true;
++    if (prev != NULL &&
++        d3d12CommandBuffer->vertexBufferCount > 0 &&
++        SDL_memcmp(prev->vertexStrides, pipeline->vertexStrides, sizeof(pipeline->vertexStrides)) != 0) {
++        d3d12CommandBuffer->needVertexBufferBind = true;
+     }
+ 
+     for (i = 0; i < pipeline->header.num_vertex_uniform_buffers; i += 1) {
+@@ -10003,6 +10123,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+     renderer->windowLock = SDL_CreateMutex();
+     renderer->fenceLock = SDL_CreateMutex();
+     renderer->disposeLock = SDL_CreateMutex();
++    renderer->rootSignatureLock = SDL_CreateMutex();
+ 
+     renderer->debug_mode = debugMode;
+     renderer->allowedFramesInFlight = 2;

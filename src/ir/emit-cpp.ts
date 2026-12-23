@@ -78,6 +78,7 @@ import {
 } from "../compiler/js-cpp-spelling.js";
 import {
     engineObjectCppType,
+    NATIVE_HANDLE_ARRAY_KINDS,
     SCENE_NODE_HANDLES,
     type EngineObjectKind,
 } from "../compiler/data-types/handles.js";
@@ -93,6 +94,7 @@ import {
     IR_GLOBAL_FUNCTIONS,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
+    nativeArrayCallbackIndex,
     NATIVE_ARRAY_INTRINSICS,
     NATIVE_MAP_INTRINSICS,
     NATIVE_SET_INTRINSICS,
@@ -174,7 +176,7 @@ import type {
     IrStored,
     IrUnaryOperator,
 } from "./model.js";
-import { classMethod } from "./model.js";
+import { classMethod, localInitializer } from "./model.js";
 import {
     containerLiteralEntity,
     type EngineReach,
@@ -251,6 +253,9 @@ import {
 import {
     accessorNames,
     hasEffects,
+    keyMayRunAccessor,
+    primitiveType,
+    primitiveValue,
     readsNoState,
     readsRunAccessor,
     statelessFunction,
@@ -261,6 +266,7 @@ import {
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
+import { findStackStructs, type StackStructs } from "./stack-structs.js";
 import {
     calledFunction,
     constantIndex,
@@ -278,6 +284,11 @@ import {
     presentEngineHandleKind,
 } from "./storage.js";
 import {
+    classesByDeclaration,
+    enclosingClassOfArrow,
+    isStaticNumberType,
+} from "./storage-types.js";
+import {
     enginePathRead,
     helperDataRead,
     helperHandleRead,
@@ -291,7 +302,7 @@ import {
  */
 function literalValuesCpp(items: readonly string[]): string {
     if (items.length <= 256) return `{${items.join(", ")}}`;
-    return `[&]() { std::vector<bbl::ir::Value> values; values.reserve(${items.length}); ${items.map((item) => `values.emplace_back(${item});`).join(" ")} return bbl::ir::LiteralValues::from_vector(std::move(values)); }()`;
+    return `[&]() { bbl::ir::ObjectSlots values; values.reserve(${items.length}); ${items.map((item) => `values.emplace_back(${item});`).join(" ")} return bbl::ir::LiteralValues::from_slots(std::move(values)); }()`;
 }
 
 /**
@@ -312,6 +323,8 @@ export interface EngineProgram {
     >;
     /** The stores by a key of several names, each name's (`EngineReach.keyedStores`). */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
+    /** Engine calls whose lowered expression already yields a specific handle or JS value (`EngineReach.heldResults`). */
+    readonly heldResults?: EngineReach["heldResults"];
     /** ShaderMaterial view derivations lowered to `bbl::derive_shader_material_view`. */
     readonly shaderViewDerivations?: ReadonlyMap<
         IrFunction,
@@ -325,6 +338,10 @@ export interface EngineProgram {
               readonly substitutions: readonly IrExpression[];
           }
         | undefined;
+    /** Factoring key for prepared calls whose post-creation writes can be hoisted across arms. */
+    readonly factoredCallKey?: (call: IrExpression) => string | undefined;
+    /** Whether an expression has site-specific engine lowering that must not be merged across arms. */
+    readonly hasSiteSpecificLowering?: (expr: IrExpression) => boolean;
     /** The native functions its operations reached, defined at namespace scope. */
     readonly native: NativeDefinitions;
     readonly emission: (engine: string | undefined) => EngineEmission;
@@ -392,6 +409,288 @@ const unboxedTypes: ReadonlyMap<Held, string> = new Map([
     ["bigint", "bbl::js::BigInt"],
 ]);
 
+function isArrayOrTupleType(type: ts.Type): boolean {
+    const check = (t: ts.Type): boolean => {
+        if (t.symbol?.name === "Array" || t.symbol?.name === "ReadonlyArray")
+            return true;
+        if ((t.flags & ts.TypeFlags.Object) !== 0) {
+            const obj = t as ts.ObjectType;
+            if ((obj.objectFlags & ts.ObjectFlags.Tuple) !== 0) return true;
+            if ((obj.objectFlags & ts.ObjectFlags.Reference) !== 0) {
+                const target = (obj as ts.TypeReference).target;
+                if (
+                    (target.objectFlags & ts.ObjectFlags.Tuple) !== 0 ||
+                    target.symbol?.name === "Array" ||
+                    target.symbol?.name === "ReadonlyArray"
+                )
+                    return true;
+            }
+        }
+        return false;
+    };
+    return type.isUnion() ? type.types.every(check) : check(type);
+}
+
+function selectorReadKey(site: {
+    readonly object: IrExpression;
+    readonly name: string;
+}): string | undefined {
+    const segments: string[] = [site.name];
+    let current = unview(site.object);
+    while (current.kind === "property" || current.kind === "optional-chain") {
+        if (current.kind === "optional-chain") {
+            current = unview(current.value);
+            continue;
+        }
+        segments.push(current.name);
+        current = unview(current.object);
+    }
+    if (current.kind !== "local") return undefined;
+    return `local:${current.local.id}:${segments.reverse().join(".")}`;
+}
+
+/** Root local, receiver chain, and key for a direct non-optional property chain rooted at a local. */
+function directSelectorReadInfo(site: {
+    readonly object: IrExpression;
+    readonly name: string;
+}):
+    | {
+          readonly key: string;
+          readonly root: IrLocal;
+          readonly receivers: readonly IrExpression[];
+      }
+    | undefined {
+    const segments: string[] = [site.name];
+    const receivers: IrExpression[] = [site.object];
+    let current = unview(site.object);
+    while (current.kind === "property") {
+        if (current.optional) return undefined;
+        segments.push(current.name);
+        receivers.push(current.object);
+        current = unview(current.object);
+    }
+    if (current.kind !== "local") return undefined;
+    return {
+        key: `local:${current.local.id}:${segments.reverse().join(".")}`,
+        root: current.local,
+        receivers,
+    };
+}
+
+/** Like `selectorReadKey`, but only for direct non-optional property chains rooted at a local. */
+function directSelectorReadKey(site: {
+    readonly object: IrExpression;
+    readonly name: string;
+}): string | undefined {
+    return directSelectorReadInfo(site)?.key;
+}
+
+function sameClosedTargets(
+    a: readonly IrClosedMethodTarget[] | undefined,
+    b: readonly IrClosedMethodTarget[] | undefined,
+): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    return a.every(
+        (target, index) =>
+            target.kind === b[index]!.kind && target.fn === b[index]!.fn,
+    );
+}
+
+function sameIrExpr(
+    a: IrExpression,
+    b: IrExpression,
+    depth = 0,
+    extra?: (a: IrExpression, b: IrExpression) => boolean,
+): boolean {
+    if (a === b) return true;
+    if (depth > 32) return false;
+    if (extra && !extra(a, b)) return false;
+    const x = unview(a);
+    const y = unview(b);
+    if (x === y) return true;
+    if (x.kind !== y.kind) return false;
+    if (extra && (x !== a || y !== b) && !extra(x, y)) return false;
+    const next = depth + 1;
+    switch (x.kind) {
+        case "constant":
+            return Object.is(x.value, (y as typeof x).value);
+        case "local":
+            return x.local === (y as typeof x).local;
+        case "global":
+        case "unbound":
+            return x.name === (y as typeof x).name;
+        case "this":
+            return true;
+        case "property": {
+            const py = y as typeof x;
+            return (
+                x.name === py.name &&
+                x.optional === py.optional &&
+                sameIrExpr(x.object, py.object, next, extra)
+            );
+        }
+        case "element": {
+            const ey = y as typeof x;
+            return (
+                x.optional === ey.optional &&
+                sameIrExpr(x.object, ey.object, next, extra) &&
+                sameIrExpr(x.index, ey.index, next, extra)
+            );
+        }
+        case "optional-chain":
+            return sameIrExpr(x.value, (y as typeof x).value, next, extra);
+        case "unary": {
+            const uy = y as typeof x;
+            return (
+                x.operator === uy.operator &&
+                sameIrExpr(x.operand, uy.operand, next, extra)
+            );
+        }
+        case "binary": {
+            const by = y as typeof x;
+            return (
+                x.operator === by.operator &&
+                sameIrExpr(x.left, by.left, next, extra) &&
+                sameIrExpr(x.right, by.right, next, extra)
+            );
+        }
+        case "logical": {
+            const ly = y as typeof x;
+            return (
+                x.operator === ly.operator &&
+                sameIrExpr(x.left, ly.left, next, extra) &&
+                sameIrExpr(x.right, ly.right, next, extra)
+            );
+        }
+        case "conditional": {
+            const cy = y as typeof x;
+            return (
+                sameIrExpr(x.test, cy.test, next, extra) &&
+                sameIrExpr(x.then, cy.then, next, extra) &&
+                sameIrExpr(x.otherwise, cy.otherwise, next, extra)
+            );
+        }
+        case "array": {
+            const ay = y as typeof x;
+            return (
+                x.elements.length === ay.elements.length &&
+                x.elements.every(
+                    (el, i) =>
+                        el.spread === ay.elements[i]!.spread &&
+                        sameIrExpr(
+                            el.value,
+                            ay.elements[i]!.value,
+                            next,
+                            extra,
+                        ),
+                )
+            );
+        }
+        case "object": {
+            const oy = y as typeof x;
+            return (
+                x.layout.fields.length === oy.layout.fields.length &&
+                x.layout.fields.every(
+                    (f, i) => f.name === oy.layout.fields[i]!.name,
+                ) &&
+                x.fields.length === oy.fields.length &&
+                x.fields.every((f, i) =>
+                    sameIrExpr(f, oy.fields[i]!, next, extra),
+                )
+            );
+        }
+        case "object-members": {
+            const my = y as typeof x;
+            return (
+                x.members.length === my.members.length &&
+                x.members.every((m, i) => {
+                    const bm = my.members[i]!;
+                    if (m.kind !== bm.kind) return false;
+                    if (m.kind === "field" && bm.kind === "field")
+                        return (
+                            x.layout.fields[m.field]!.name ===
+                                my.layout.fields[bm.field]!.name &&
+                            sameIrExpr(m.value, bm.value, next, extra)
+                        );
+                    if (m.kind === "spread" && bm.kind === "spread")
+                        return sameIrExpr(m.value, bm.value, next, extra);
+                    return false;
+                })
+            );
+        }
+        case "call": {
+            const cy = y as typeof x;
+            if (x.callee.kind !== cy.callee.kind || x.optional !== cy.optional)
+                return false;
+            let sameCallee = false;
+            if (x.callee.kind === "intrinsic" && cy.callee.kind === "intrinsic")
+                sameCallee =
+                    x.callee.name === cy.callee.name &&
+                    x.callee.optional === cy.callee.optional &&
+                    ((x.callee.receiver === undefined &&
+                        cy.callee.receiver === undefined) ||
+                        (x.callee.receiver !== undefined &&
+                            cy.callee.receiver !== undefined &&
+                            sameIrExpr(
+                                x.callee.receiver,
+                                cy.callee.receiver,
+                                next,
+                                extra,
+                            )));
+            else if (
+                x.callee.kind === "function" &&
+                cy.callee.kind === "function"
+            )
+                sameCallee = x.callee.function === cy.callee.function;
+            else if (x.callee.kind === "value" && cy.callee.kind === "value")
+                sameCallee = sameIrExpr(
+                    x.callee.value,
+                    cy.callee.value,
+                    next,
+                    extra,
+                );
+            else if (x.callee.kind === "method" && cy.callee.kind === "method")
+                sameCallee =
+                    x.callee.name === cy.callee.name &&
+                    x.callee.optional === cy.callee.optional &&
+                    sameIrExpr(
+                        x.callee.receiver,
+                        cy.callee.receiver,
+                        next,
+                        extra,
+                    );
+            return (
+                sameCallee &&
+                x.arguments.length === cy.arguments.length &&
+                x.arguments.every(
+                    (arg, i) =>
+                        arg.spread === cy.arguments[i]!.spread &&
+                        sameIrExpr(
+                            arg.value,
+                            cy.arguments[i]!.value,
+                            next,
+                            extra,
+                        ),
+                )
+            );
+        }
+        default:
+            return false;
+    }
+}
+
+function isSceneNodeBridge(
+    a: EngineObjectKind | undefined,
+    b: EngineObjectKind | undefined,
+): boolean {
+    const united = (kind: EngineObjectKind | undefined): boolean =>
+        kind !== undefined && SCENE_NODE_HANDLES.includes(kind);
+    return (
+        (a === "scene-node" && united(b)) || (b === "scene-node" && united(a))
+    );
+}
+
 function held(representation: IrRepresentation): Held {
     switch (representation.kind) {
         case "number":
@@ -400,12 +699,23 @@ function held(representation: IrRepresentation): Held {
         case "bigint":
         case "void":
             return representation.kind;
-        // An engine object that may be absent is a dynamic value: null,
-        // undefined, or its handle boxed (`bbl::ir::EngineObject`).
+        // Lightweight copyable/comparable engine handles with a single absent
+        // kind (`T | null` or `T | undefined`) are held as `std::optional<Handle>`;
+        // other absent engine objects remain dynamic (`bbl::ir::EngineObject`).
+        // So does a render target that may be absent: its type also names a
+        // texture a task publishes (a `bbl::RenderTextureRef`), which no
+        // `bbl::RenderTargetHandle` holds and a texture slot takes boxed.
         case "handle":
             return representation.absent === "none"
                 ? heldHandle(representation.handle)
-                : "value";
+                : representation.absent !== "both" &&
+                    representation.handle !== "render-target" &&
+                    NATIVE_HANDLE_ARRAY_KINDS.has(representation.handle)
+                  ? heldOptional(
+                        representation.absent,
+                        heldHandle(representation.handle),
+                    )
+                  : "value";
         case "resource":
             return representation.absent === "none"
                 ? heldHandle(representation.resource)
@@ -472,6 +782,18 @@ function nativeFieldName(name: string, index: number): string {
     return `f${index}_${identifier(name)}`;
 }
 
+/** Whether a native struct field has no C++ member slot: never written, dynamic, and in a literal-only struct group. */
+function isElidedNeverSetField(
+    struct: IrNativeStruct,
+    field: IrNativeStruct["fields"][number],
+): boolean {
+    return (
+        struct.literalOnly === true &&
+        field.neverSet === true &&
+        field.representation.kind === "dynamic"
+    );
+}
+
 /** Own property keys as JavaScript orders them: array indices ascending, then the rest in order. */
 function ownKeyOrder(names: readonly string[]): string[] {
     return [
@@ -491,6 +813,27 @@ function containerOf(kind: Held): boolean {
         dictionaryOf(kind) !== undefined ||
         typedOf(kind) !== undefined
     );
+}
+
+/** Whether a block awaits or yields: its coroutine suspends inside it (a closure it makes is another function). */
+function suspends(block: IrBlock): boolean {
+    let found = false;
+    walker(
+        (expression) => {
+            if (expression.kind === "await" || expression.kind === "yield")
+                found = true;
+        },
+        (statement) => {
+            if (statement.kind === "for-of" && statement.await) found = true;
+        },
+    ).block(block);
+    return found;
+}
+
+/** A declared lane selects a guarded fast path, never a reinterpretation. */
+function typedLaneHint(type: ts.Type | undefined): string {
+    const lane = type && typedArrayClassElementCpp(libraryName(type) ?? "");
+    return lane ? `<${lane}>` : "";
 }
 
 /** How a native array's or typed array's elements are held, read by index. */
@@ -692,10 +1035,16 @@ interface Spelled {
     readonly numeric?: string;
     /** A read's spelling as a double, checked to be one as `bbl::ir::unbox<double>` checks it. */
     readonly checked?: string;
+    /** A native element read unboxed directly as `held` without constructing a `Value`, throwing `Unsupported` out of range. */
+    readonly directUnbox?: { readonly held: Held; readonly cpp: string };
     /** Whether `cpp` is a promise (`bbl::js::Promise`) of what `held` holds: an awaited call's, awaiting it gives that. */
     readonly promise?: true;
     /** The source node of an IR `await` emitted while spelling this value, if any. */
     readonly awaitNode?: ts.Node;
+    /** Whether spelling this value emitted a narrowing conversion that may throw (`present_optional`, `unbox`). */
+    readonly throws?: true;
+    /** Whether `cpp` is the native struct `held` names itself (`native_N`), new and by value, where `held` is a reference to one (`StackStructs`). */
+    readonly stack?: true;
 }
 
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
@@ -747,6 +1096,23 @@ interface EngineBinding {
     readonly statements: readonly string[];
 }
 
+/** A lazily cached pure property read hoisted to the top of a selector lambda. */
+interface SelectorCachedRead {
+    readonly valueName: string;
+    readonly getterName: string;
+    readonly receiver: string;
+    readonly key: string;
+    readonly cache: string;
+}
+
+/** Per-selector-chain map of lazily hoisted pure property reads. */
+interface SelectorValueCache {
+    readonly entries: Map<string, SelectorCachedRead>;
+    readonly localIndex: boolean;
+    /** When present, only keys in this set are hoisted into the cache. */
+    readonly allowedKeys?: ReadonlySet<string>;
+}
+
 /** The function whose body is being spelled. */
 interface Scope {
     readonly function: IrFunction;
@@ -754,8 +1120,14 @@ interface Scope {
     dispatchers?: Map<string, string>;
     /** Each selector read cache serves just one fixed property of one receiver. */
     selectorReads?: Map<string, string>;
+    /** Lazily cached pure property reads hoisted to the top of the current selector lambda. */
+    readonly selectorValues?: SelectorValueCache | undefined;
     readonly selecting?: true;
+    /** Factored prepared engine calls mapped to their shared post-creation helper lambda name. */
+    readonly factoredCalls?: ReadonlyMap<IrExpression, string>;
     readonly result: Held;
+    /** Whether the body returns the native struct `result` names by value (`StackStructs.functions`). */
+    readonly stackResult?: true;
     /** Whether `self`, the receiver, is in scope. */
     readonly self: boolean;
     /** The locals the body may name: its own, its parameters' and its captures. */
@@ -783,6 +1155,8 @@ interface SpelledPlace {
     /** Optional unboxed `double` store, skipping Value boxing on numeric writes. */
     readonly writeNumber?: (value: string) => string;
     readonly held: Held;
+    /** Target held kind for writes when different from `held` (e.g. dictionary reads return optional, writes take value). */
+    readonly writeHeld?: Held;
     /** Whether `read` is the C++ lvalue `write` assigns. */
     readonly lvalue: boolean;
     /** The source node of an IR `await` emitted while spelling this place's prelude, if any. */
@@ -893,86 +1267,549 @@ function plainInitializer(
 }
 
 /**
- * The top-level constants (an initializer of constants and earlier such
- * constants, `plainInitializer`; nothing reassigns them)
- * no code reads before their declaration runs: the statements before it
- * read none of them, and run (call, construct, pass as a callback) only
- * functions that read none of them, each found statically; a call the
- * analysis cannot follow (a method, a function value, an accessor's read)
- * before it leaves the constants after it bound.
+ * The value a top-level initializer of constants has at generation
+ * (`plainInitializer`'s numbers and booleans, through the operators whose
+ * result the language fixes bit for bit): `known` holds the earlier
+ * constants'. Undefined where it is not a finite number or a boolean, or
+ * an operator's result is the platform's (`**`).
  */
-function initializedConstants(program: IrProgram): IrLocal[] {
-    const readers = new Map<IrLocal, Set<IrFunction>>();
-    for (const fn of program.functions)
-        if (fn !== program.entry)
-            walkFunction(fn, (expression) => {
-                if (expression.kind !== "local") return;
-                const known = readers.get(expression.local);
-                if (known) known.add(fn);
-                else readers.set(expression.local, new Set([fn]));
-            });
-    const accessors = accessorNames(program);
-    const ran = new Set<IrFunction>();
-    const read = new Set<IrLocal>();
-    let unknown = false;
-    const runs = (fn: IrFunction): void => {
-        if (ran.has(fn)) return;
-        ran.add(fn);
-        walkFunction(fn, visit);
+function foldedConstant(
+    expression: IrExpression,
+    known: ReadonlyMap<IrLocal, number | boolean>,
+): number | boolean | undefined {
+    const settled = (value: number | boolean): number | boolean | undefined =>
+        typeof value === "number" && !Number.isFinite(value)
+            ? undefined
+            : value;
+    switch (expression.kind) {
+        case "constant":
+            return typeof expression.value === "number" ||
+                typeof expression.value === "boolean"
+                ? settled(expression.value)
+                : undefined;
+        case "view":
+            return foldedConstant(expression.value, known);
+        case "local":
+            return known.get(expression.local);
+        case "unary": {
+            const operand = foldedConstant(expression.operand, known);
+            if (operand === undefined) return undefined;
+            if (expression.operator === "!") return !operand;
+            if (typeof operand !== "number") return undefined;
+            switch (expression.operator) {
+                case "-":
+                    return -operand;
+                case "+":
+                    return operand;
+                case "~":
+                    return ~operand;
+                default:
+                    return undefined;
+            }
+        }
+        case "binary": {
+            const left = foldedConstant(expression.left, known);
+            const right = foldedConstant(expression.right, known);
+            if (typeof left !== "number" || typeof right !== "number")
+                return undefined;
+            switch (expression.operator) {
+                case "+":
+                    return settled(left + right);
+                case "-":
+                    return settled(left - right);
+                case "*":
+                    return settled(left * right);
+                case "/":
+                    return settled(left / right);
+                case "%":
+                    return settled(left % right);
+                case "<<":
+                    return left << right;
+                case ">>":
+                    return left >> right;
+                case ">>>":
+                    return left >>> right;
+                case "&":
+                    return left & right;
+                case "|":
+                    return left | right;
+                case "^":
+                    return left ^ right;
+                case "<":
+                    return left < right;
+                case "<=":
+                    return left <= right;
+                case ">":
+                    return left > right;
+                case ">=":
+                    return left >= right;
+                case "==":
+                case "===":
+                    return left === right;
+                case "!=":
+                case "!==":
+                    return left !== right;
+                default:
+                    return undefined;
+            }
+        }
+        default:
+            return undefined;
+    }
+}
+
+/**
+ * What a function's own code, or one top-level statement, does that decides
+ * which code may have run by a point of the program (`initializedConstants`).
+ */
+interface RunSummary {
+    readonly reads: ReadonlySet<IrLocal>;
+    /** The program functions it runs by name: called or constructed. */
+    readonly runs: ReadonlySet<IrFunction>;
+    /** The function values it makes: a call of a value may run one later. */
+    readonly makes: ReadonlySet<IrFunction>;
+    /** The classes it makes an instance of, or reads as a value: their members become callable. */
+    readonly classes: ReadonlySet<IrClass>;
+    /**
+     * Whether it may run a function value it does not name: a call of a
+     * method or a value, an accessor's read or store, an iteration, a
+     * conversion of an object, a library call handed one.
+     */
+    readonly opaque: boolean;
+}
+
+/** The `RunSummary` of the code `walk` visits. */
+function runSummary(
+    walk: (
+        visit: (expression: IrExpression) => void,
+        visitStatement: (statement: IrStatement) => void,
+    ) => void,
+    accessors: ReadonlySet<string>,
+): RunSummary {
+    const reads = new Set<IrLocal>();
+    const runs = new Set<IrFunction>();
+    const makes = new Set<IrFunction>();
+    const classes = new Set<IrClass>();
+    // A class named to test an instance against: its constructor goes nowhere.
+    const named = new Set<IrExpression>();
+    let opaque = false;
+    const constructs = (cls: IrClass | undefined): void => {
+        for (let current = cls; current; current = current.base)
+            if (current.construct) runs.add(current.construct);
+    };
+    const stores = (target: IrPlace): void => {
+        if (
+            (target.kind === "property" && accessors.has(target.name)) ||
+            (target.kind === "element" &&
+                keyMayRunAccessor(target.index, accessors)) ||
+            (target.kind === "private" &&
+                target.name.member.kind === "accessor")
+        )
+            opaque = true;
+    };
+    // Whether the value a compound store converts first is a primitive:
+    // only a local's type says what its place holds.
+    const holdsPrimitive = (target: IrPlace): boolean =>
+        (target.kind === "local" || target.kind === "static") &&
+        primitiveType(target.local.type);
+    const iterates = (value: IrExpression): void => {
+        if (!isArrayOrTupleType(value.type)) opaque = true;
+    };
+    const spreads = (values: readonly IrArgument[]): void => {
+        for (const value of values) if (value.spread) iterates(value.value);
     };
     const visit = (expression: IrExpression): void => {
-        if (unknown) return;
         switch (expression.kind) {
-            case "call":
-                if (expression.callee.kind === "function")
-                    runs(expression.callee.function);
-                else if (expression.callee.kind !== "intrinsic") unknown = true;
-                for (const argument of expression.arguments) {
-                    const value = unview(argument.value);
-                    if (value.kind === "closure") runs(value.function);
-                }
+            case "local":
+                reads.add(expression.local);
+                return;
+            case "closure":
+                makes.add(expression.function);
+                return;
+            case "class":
+                if (!named.has(expression)) classes.add(expression.class);
                 return;
             case "new":
-                if (expression.class.construct)
-                    runs(expression.class.construct);
+                classes.add(expression.class);
+                constructs(expression.class);
+                spreads(expression.arguments);
                 return;
+            case "new-intrinsic":
+                if (
+                    expression.arguments.some(
+                        (argument) =>
+                            argument.spread || !primitiveValue(argument.value),
+                    )
+                )
+                    opaque = true;
+                return;
+            case "call": {
+                const callee = expression.callee;
+                spreads(expression.arguments);
+                if (callee.kind === "function") runs.add(callee.function);
+                else if (callee.kind === "super") constructs(callee.class);
+                else if (callee.kind === "super-method") {
+                    const method = classMethod(callee.class, callee.name);
+                    if (method) runs.add(method);
+                    else opaque = true;
+                } else if (callee.kind === "intrinsic") {
+                    // A library operation calls what it is handed (a
+                    // callback, an object's conversion), nothing else.
+                    const receiver = callee.receiver;
+                    if (
+                        (receiver !== undefined &&
+                            !primitiveValue(receiver) &&
+                            unview(receiver).kind !== "global") ||
+                        expression.arguments.some(
+                            (argument) => !primitiveValue(argument.value),
+                        )
+                    )
+                        opaque = true;
+                } else opaque = true;
+                return;
+            }
+            case "construct":
             case "await":
             case "yield":
             case "tagged-template":
             case "dynamic-import":
-            case "construct":
             case "super-property":
-                unknown = true;
+            case "iterated":
+            case "object-rest":
+                opaque = true;
                 return;
             case "property":
+                if (accessors.has(expression.name)) opaque = true;
+                return;
             case "element":
-                // A read that may run an accessor (`readsRunAccessor`).
-                if (readsRunAccessor(expression, accessors)) unknown = true;
+                if (keyMayRunAccessor(expression.index, accessors))
+                    opaque = true;
+                return;
+            case "private": {
+                const member = expression.name.member;
+                if (member.kind === "accessor") opaque = true;
+                else if (member.kind === "method") makes.add(member.function);
+                return;
+            }
+            case "assign": {
+                const operator = expression.operator;
+                stores(expression.target);
+                // A logical operator tests the place's value, no more.
+                if (
+                    operator !== undefined &&
+                    operator !== "&&" &&
+                    operator !== "||" &&
+                    operator !== "??" &&
+                    !(
+                        primitiveValue(expression.value) &&
+                        holdsPrimitive(expression.target)
+                    )
+                )
+                    opaque = true;
+                return;
+            }
+            case "update":
+                stores(expression.target);
+                if (!holdsPrimitive(expression.target)) opaque = true;
+                return;
+            case "delete":
+                stores(expression.target);
+                return;
+            case "binary": {
+                const operator = expression.operator;
+                if (operator === "instanceof") {
+                    const right = unview(expression.right);
+                    if (right.kind === "class") named.add(right);
+                } else if (operator === "in") {
+                    if (!primitiveValue(expression.left)) opaque = true;
+                } else if (
+                    operator !== "===" &&
+                    operator !== "!==" &&
+                    !(
+                        primitiveValue(expression.left) &&
+                        primitiveValue(expression.right)
+                    )
+                )
+                    opaque = true;
+                return;
+            }
+            case "unary":
+                if (
+                    (expression.operator === "-" ||
+                        expression.operator === "+" ||
+                        expression.operator === "~") &&
+                    !primitiveValue(expression.operand)
+                )
+                    opaque = true;
+                return;
+            case "template":
+                if (!expression.values.every(primitiveValue)) opaque = true;
+                return;
+            case "array":
+                spreads(expression.elements);
+                return;
+            case "object-members":
+                for (const member of expression.members) {
+                    if (member.kind === "spread") opaque = true;
+                    else if (member.kind === "accessor") {
+                        if (member.get) makes.add(member.get);
+                        if (member.set) makes.add(member.set);
+                    } else if (
+                        member.kind === "keyed" &&
+                        !primitiveValue(member.key)
+                    )
+                        opaque = true;
+                }
                 return;
         }
     };
-    const result = new Set<IrLocal>();
-    const walk = walker(
-        (expression) => {
-            if (expression.kind === "local") read.add(expression.local);
-            visit(expression);
-        },
-        () => undefined,
-    );
-    for (const statement of program.entry.body.statements) {
+    walk(visit, (statement) => {
+        if (statement.kind === "for-of") {
+            if (statement.await) opaque = true;
+            else iterates(statement.iterable);
+        }
+    });
+    return { reads, runs, makes, classes, opaque };
+}
+
+/**
+ * The top-level constants (nothing reassigns them) no code reads before
+ * their declaration ran: `initialized`, of an initializer of constants and
+ * earlier such constants (`plainInitializer`), each with its value where
+ * generation knows it (`foldedConstant`); `settled`, of another.
+ *
+ * The top level runs in order, and each of its statements, like each
+ * function it runs, is taken whole (`RunSummary`). A function runs once the
+ * top level calls it by name, directly or through a function that ran; a
+ * function value runs once code that may call any (`opaque`) follows its
+ * making. The value of a function a top-level binding nothing reassigns
+ * holds is made where the binding is read, and a class's members where the
+ * class is constructed or read as a value: code that ran before a module
+ * was reached names none of its functions, so what it calls reads none of
+ * that module's constants, while a module of an import cycle, or a function
+ * declaration called ahead of the statements it reads, still reaches them.
+ *
+ * An initializer other than a plain one runs code, which may read the
+ * constant it initializes, and may throw: the top level stops there, its
+ * constant never initialized, while the function values made by then still
+ * run (a queued job, a listener). A settled constant is one that neither
+ * the code that ran by the end of its declaration nor any of those
+ * function values, through what they run and make, reads (`later`).
+ */
+function initializedConstants(program: IrProgram): {
+    readonly initialized: readonly IrLocal[];
+    readonly settled: readonly IrLocal[];
+    readonly values: ReadonlyMap<IrLocal, number | boolean>;
+} {
+    const accessors = accessorNames(program);
+    const members = new Map<IrClass, Set<IrFunction>>();
+    const member = (cls: IrClass, fn: IrFunction | undefined): void => {
+        if (!fn) return;
+        const known = members.get(cls);
+        if (known) known.add(fn);
+        else members.set(cls, new Set([fn]));
+    };
+    for (const fn of program.functions) if (fn.owner) member(fn.owner, fn);
+    for (const cls of program.classes) {
+        member(cls, cls.construct);
+        for (const method of cls.methods.values()) member(cls, method);
+        for (const accessor of cls.accessors.values()) {
+            member(cls, accessor.get);
+            member(cls, accessor.set);
+        }
+        for (const method of cls.keyedMethods) member(cls, method.function);
+        for (const name of cls.privates) {
+            if (name.member.kind === "method")
+                member(cls, name.member.function);
+            else if (name.member.kind === "accessor") {
+                member(cls, name.member.get);
+                member(cls, name.member.set);
+            }
+        }
+    }
+    const summaries = new Map<IrFunction, RunSummary>();
+    const summaryOf = (fn: IrFunction): RunSummary => {
+        let summary = summaries.get(fn);
+        if (!summary) {
+            summary = runSummary(
+                (visit, visitStatement) =>
+                    walkFunction(fn, visit, visitStatement),
+                accessors,
+            );
+            summaries.set(fn, summary);
+        }
+        return summary;
+    };
+    // Whether a call of the function may run a function value: it, or a
+    // function it runs by name, is opaque.
+    const reaches = new Map<IrFunction, boolean>();
+    const reachesOpaque = (fn: IrFunction): boolean => {
+        const known = reaches.get(fn);
+        if (known !== undefined) return known;
+        const seen = new Set([fn]);
+        const open = [fn];
+        for (let at = open.pop(); at; at = open.pop()) {
+            if (reaches.get(at) === true || summaryOf(at).opaque) {
+                reaches.set(fn, true);
+                return true;
+            }
+            if (reaches.get(at) === false) continue;
+            for (const next of summaryOf(at).runs)
+                if (!seen.has(next)) {
+                    seen.add(next);
+                    open.push(next);
+                }
+        }
+        for (const closed of seen) reaches.set(closed, false);
+        return false;
+    };
+
+    const read = new Set<IrLocal>();
+    const ran = new Set<IrFunction>();
+    const made = new Set<IrFunction>();
+    const reached = new Set<IrClass>();
+    /** The function values made and not run. */
+    const waiting = new Set<IrFunction>();
+    /** The function each top-level binding nothing reassigns holds. */
+    const bound = new Map<IrLocal, IrFunction>();
+    /** `bound` once every declaration ran. */
+    const everBound = new Map<IrLocal, IrFunction>();
+    for (const statement of program.entry.body.statements)
         if (
             statement.kind === "declare" &&
             statement.initializer &&
-            plainInitializer(statement.initializer, result) &&
-            !statement.local.reassigned &&
-            !unknown &&
-            !read.has(statement.local) &&
-            ![...(readers.get(statement.local) ?? [])].some((fn) => ran.has(fn))
-        )
-            result.add(statement.local);
-        walk.block({ statements: [statement] });
+            !statement.local.reassigned
+        ) {
+            const initializer = unview(statement.initializer);
+            if (initializer.kind === "closure")
+                everBound.set(statement.local, initializer.function);
+        }
+    /**
+     * What the function values made so far may read whenever they run: their
+     * own reads, and those of every function they run by name or make, the
+     * members of the classes they reach, the functions the bindings they
+     * read ever hold.
+     */
+    const later = new Set<IrLocal>();
+    const followed = new Set<IrFunction>();
+    const followedClasses = new Set<IrClass>();
+    const follow = (made: IrFunction): void => {
+        const open = [made];
+        const followClass = (cls: IrClass | undefined): void => {
+            for (
+                let current = cls;
+                current && !followedClasses.has(current);
+                current = current.base
+            ) {
+                followedClasses.add(current);
+                for (const fn of members.get(current) ?? []) open.push(fn);
+            }
+        };
+        for (let fn = open.pop(); fn; fn = open.pop()) {
+            if (followed.has(fn)) continue;
+            followed.add(fn);
+            const summary = summaryOf(fn);
+            for (const local of summary.reads) {
+                later.add(local);
+                const held = everBound.get(local);
+                if (held) open.push(held);
+            }
+            for (const next of summary.makes) open.push(next);
+            for (const next of summary.runs) open.push(next);
+            for (const cls of summary.classes) followClass(cls);
+            followClass(fn.owner);
+        }
+    };
+    const make = (fn: IrFunction): void => {
+        if (made.has(fn) || ran.has(fn)) return;
+        made.add(fn);
+        waiting.add(fn);
+        follow(fn);
+    };
+    const reach = (cls: IrClass | undefined): void => {
+        for (let current = cls; current; current = current.base) {
+            if (reached.has(current)) return;
+            reached.add(current);
+            for (const fn of members.get(current) ?? []) make(fn);
+        }
+    };
+    /**
+     * Runs one top-level statement: what it does, then every function that
+     * runs by name; where any of it is opaque, every function value made
+     * by then, and what those run and make in turn.
+     */
+    const runStatement = (statement: RunSummary): void => {
+        const open: IrFunction[] = [];
+        let callsAny = false;
+        const absorb = (summary: RunSummary): void => {
+            for (const local of summary.reads) {
+                read.add(local);
+                const held = bound.get(local);
+                if (held) make(held);
+            }
+            for (const fn of summary.makes) make(fn);
+            for (const cls of summary.classes) reach(cls);
+            for (const fn of summary.runs) open.push(fn);
+            if (summary.opaque) callsAny = true;
+        };
+        absorb(statement);
+        for (;;) {
+            const fn = open.pop();
+            if (fn) {
+                waiting.delete(fn);
+                if (ran.has(fn)) callsAny ||= reachesOpaque(fn);
+                else {
+                    ran.add(fn);
+                    // A member runs on its class or an instance: `this`
+                    // reaches the class's other members.
+                    reach(fn.owner);
+                    absorb(summaryOf(fn));
+                }
+            } else if (callsAny && waiting.size > 0) {
+                for (const made of waiting) open.push(made);
+                waiting.clear();
+            } else return;
+        }
+    };
+
+    const initialized = new Set<IrLocal>();
+    const settled: IrLocal[] = [];
+    const values = new Map<IrLocal, number | boolean>();
+    for (const statement of program.entry.body.statements) {
+        const constant =
+            statement.kind === "declare" &&
+            statement.initializer &&
+            !statement.local.reassigned
+                ? {
+                      local: statement.local,
+                      initializer: statement.initializer,
+                  }
+                : undefined;
+        const closure = constant && unview(constant.initializer);
+        if (constant && closure?.kind === "closure") {
+            bound.set(constant.local, closure.function);
+            // A function that ran read the binding ahead of it, and
+            // holds this value when it runs again.
+            if (read.has(constant.local)) make(closure.function);
+            continue;
+        }
+        runStatement(
+            runSummary(
+                (visit, visitStatement) =>
+                    walker(visit, visitStatement).block({
+                        statements: [statement],
+                    }),
+                accessors,
+            ),
+        );
+        if (!constant || read.has(constant.local)) continue;
+        if (plainInitializer(constant.initializer, initialized)) {
+            initialized.add(constant.local);
+            const value = foldedConstant(constant.initializer, values);
+            if (value !== undefined) values.set(constant.local, value);
+        } else if (!later.has(constant.local)) settled.push(constant.local);
     }
-    return [...result];
+    return { initialized: [...initialized], settled, values };
 }
 
 function isConstant(expression: IrExpression): boolean {
@@ -1071,6 +1908,47 @@ function webHeaders(
     return [...headers];
 }
 
+/** The longest argument a speculative call of a function value spells in each target's branch and in its fallback; a longer one is evaluated once (`speculativeValueCall`). */
+const SPECULATIVE_ARGUMENT_CHARACTERS = 96;
+
+/** The most statements a function every unit defines inline holds, those its loops and branches nest counted (`inlineLeaf`). */
+const INLINE_LEAF_STATEMENTS = 20;
+
+/** An access site's inline cache: its accessor's name and the cache's kind. */
+interface CacheSite {
+    readonly name: string;
+    readonly kind: "PropertyCache" | "MethodCache";
+}
+
+/** The name of the inline caches of the translation unit at `path` (`siteCacheDeclarations`). */
+function siteCachesName(path: string): string {
+    return `caches_${createHash("sha256").update(path).digest("hex").slice(0, 12)}`;
+}
+
+/**
+ * The declarations of the access sites sharing one block of their thread
+ * (`bbl::ir::SiteCaches`), named `name`: the block, which thread storage
+ * holds by one pointer, then each site's accessor, the sites of a kind
+ * numbered from zero. No site, no declaration.
+ */
+function siteCacheDeclarations(
+    name: string,
+    sites: readonly CacheSite[],
+): { readonly block: string; readonly accessors: readonly string[] } {
+    const counts = { PropertyCache: 0, MethodCache: 0 };
+    const accessors = sites.map(
+        (site) =>
+            `inline bbl::ir::${site.kind}& ${site.name}() { return ${name}::${site.kind === "PropertyCache" ? "property" : "method"}(${counts[site.kind]++}); }`,
+    );
+    return {
+        block:
+            sites.length > 0
+                ? `struct ${name}_sites;\nusing ${name} = bbl::ir::SiteCaches<${name}_sites, ${counts.PropertyCache}, ${counts.MethodCache}>;`
+                : "",
+        accessors,
+    };
+}
+
 function headerIncludes(headers: readonly string[]): string[] {
     return [...new Set(headers)]
         .sort()
@@ -1112,17 +1990,40 @@ class ProgramEmitter {
     private readonly globals = new Set<IrLocal>();
     /** The classes' statics: globals no declaration initializes. */
     private readonly statics = new Set<IrLocal>();
+    /**
+     * The top-level constants of an initializer that runs code which no
+     * code reads before their declaration ran (`initializedConstants`),
+     * held as a number, a boolean, a native array, typed array or struct:
+     * each a `bbl::js::InitializedBinding`, a binding no read checks.
+     */
+    private readonly settled = new Set<IrLocal>();
+    /**
+     * The checked top-level constants the C++ scope emission is in read
+     * already, each with the reference that read gave and its function
+     * (`checkedBinding`), in the order they joined: a block's leave with it.
+     */
+    private readonly checkedBindings = new Map<
+        IrLocal,
+        { readonly name: string; readonly function: IrFunction }
+    >();
+    /**
+     * The top-level constants generation knows the value of, each with its
+     * C++ value: an `inline constexpr` every unit reads, with no storage,
+     * no initialization and nothing to reset (`initializedConstants`).
+     */
+    private readonly constants = new Map<IrLocal, string>();
     /** The functions taking a receiver: methods, functions reading `this`, and those passing it on. */
     private readonly withSelf = new Set<IrFunction>();
+    /** Each function's answer to `inlineLeaf`: false while it is asked, so one that calls itself is none. */
+    private readonly inlineLeaves = new Map<IrFunction, boolean>();
     private readonly capturedValues = new Map<IrLocal, boolean>();
     private readonly capturingFunctions = new Map<IrLocal, IrFunction[]>();
     /** The string locals read through their code units (`findStringIndexes`). */
     private readonly stringIndexes = new Set<IrLocal>();
+    /** The typed-array locals held as values whose elements a native handle reads and writes, each with its C++ element type (`findTypedHandles`). */
+    private readonly typedHandles = new Map<IrLocal, string>();
     /** The inline caches of the property and method access sites. */
-    private readonly caches: {
-        readonly name: string;
-        readonly decl: string;
-    }[] = [];
+    private readonly caches: CacheSite[] = [];
     /** The library globals read as values, each one namespace-scope function. */
     private readonly globalValues = new Map<string, string>();
     /** The classes' private names, each a `bbl::ir::PrivateName`; a method read as a value has a `bbl::ir::Method` too. */
@@ -1146,6 +2047,8 @@ class ProgramEmitter {
     private labels = 0;
     /** Active scopes tracking whether an IR `await` was emitted within them. */
     private readonly awaitStack: (ts.Node | undefined)[] = [];
+    /** The native structs held on the stack, which no reference holds. */
+    private readonly stackStructs: StackStructs;
 
     /** In collect mode, the functions, classes and globals a refusal skipped. */
     private readonly refused = new Set<IrFunction | IrClass | IrLocal>();
@@ -1237,12 +2140,49 @@ class ProgramEmitter {
             )
                 this.globals.add(statement.local);
         // A global no code can read before its declaration runs needs no
-        // binding to check: a plain global.
-        for (const local of initializedConstants(program))
-            if (this.globals.has(local)) this.statics.add(local);
+        // binding to check: a plain global, or, where generation knows its
+        // value and storage holds it as that number or boolean, no global.
+        const constants = initializedConstants(program);
+        for (const local of constants.initialized) {
+            if (!this.globals.has(local)) continue;
+            this.statics.add(local);
+            const value = constants.values.get(local);
+            const kind = this.heldOf(local);
+            if (typeof value === "number" && kind === "number")
+                this.constants.set(local, doubleCpp(value));
+            else if (typeof value === "boolean" && kind === "boolean")
+                this.constants.set(local, String(value));
+        }
+        for (const local of constants.settled) {
+            if (!this.globals.has(local)) continue;
+            const kind = this.heldOf(local);
+            if (
+                kind === "number" ||
+                kind === "boolean" ||
+                typedOf(kind) !== undefined ||
+                elementsOf(kind) !== undefined ||
+                structOf(kind) !== undefined
+            )
+                this.settled.add(local);
+        }
         this.findReceivers();
         this.findPrivateNames();
         this.accessorNames = accessorNames(program);
+        const spelled = (fn: IrFunction): boolean =>
+            !engineProgram?.absorbed.has(fn);
+        this.stackStructs = findStackStructs(program, storage, {
+            defined: (fn) =>
+                fn !== program.entry &&
+                !this.constructors.has(fn) &&
+                spelled(fn),
+            spelled,
+            exits: (fn) => this.blockDefinitelyExits(fn.body),
+            variable: (local) =>
+                !this.globals.has(local) && !this.isEngineLocal(local),
+            fieldOwner: (object) =>
+                this.engineTypeOf(object, true) === undefined &&
+                presentEngineHandleKind(unview(object).type) === undefined,
+        });
     }
 
     public emitUnits(entrySource?: string): EmittedProgram {
@@ -1307,7 +2247,27 @@ class ProgramEmitter {
                 this.lines(cls, () => this.constructionThunk(cls)),
             ),
         );
-        const allUnits = [...fnUnits, ...clsUnits, ...thunkUnits];
+        // The leaves every unit defines with the shared declarations
+        // (`inlineLeaf`), each with its definition; one whose spelling took
+        // a cache or a header stays in its unit.
+        const leafDefinitions = new Map<IrFunction, readonly string[]>();
+        for (const [index, fn] of functions.entries()) {
+            const unit = fnUnits[index]!;
+            if (
+                unit.lines.length > 0 &&
+                unit.cacheStart === unit.cacheEnd &&
+                unit.headers.length === 0 &&
+                this.inlineLeaf(fn)
+            )
+                leafDefinitions.set(fn, unit.lines);
+        }
+        const allUnits = [
+            ...fnUnits.filter(
+                (_, index) => !leafDefinitions.has(functions[index]!),
+            ),
+            ...clsUnits,
+            ...thunkUnits,
+        ];
         const totalDefBytes = allUnits.reduce(
             (sum, u) => sum + u.lines.reduce((s, l) => s + l.length + 1, 0),
             0,
@@ -1385,22 +2345,50 @@ class ProgramEmitter {
             readonly names: readonly string[];
             readonly text: string;
         }[] = [];
+        // A leaf's definition follows every function's declaration, so one
+        // leaf calls another whatever their order.
+        const leafDefinitionEntries: typeof forwardDeclEntries = [];
         for (const fn of functions) {
             const settled = this.storage.settled(fn);
-            const tagged = this.storage.closedMethodClosure(fn);
+            const tagged = this.isTaggedClosure(fn);
             const fnName = this.functionNames.get(fn)!;
+            const leaf = leafDefinitions.get(fn);
+            // The overload binding a leaf's defaults (`defaultsOverload`).
+            const overload = this.lines(fn, () =>
+                !settled && this.boundDefaults(fn)
+                    ? [this.defaultsHead(fn)]
+                    : [],
+            )[0];
+            const stack = this.stackStructs.functions.has(fn);
             const lines = this.lines(fn, () => [
-                `${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
+                `${leaf ? "inline " : ""}${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
+                ...(overload ? [`${leaf ? "inline " : ""}${overload};`] : []),
                 ...(tagged ? [`inline constexpr char ${fnName}_tag = 0;`] : []),
+                ...(stack ? [`${this.stackResultHead(fn)};`] : []),
             ]);
             if (lines.length > 0) {
                 forwardDeclEntries.push({
                     names: [
                         settled ? `${fnName}_async` : fnName,
                         ...(tagged ? [`${fnName}_tag`] : []),
+                        ...(stack ? [this.stackResultName(fn)] : []),
                     ],
                     text: lines.join("\n"),
                 });
+                if (leaf)
+                    leafDefinitionEntries.push({
+                        names: [fnName],
+                        // Each of its definitions' heads: its first line,
+                        // and its overload's.
+                        text: leaf
+                            .map((line, index) =>
+                                index === 0 || line === `${overload} {`
+                                    ? `inline ${line}`
+                                    : line,
+                            )
+                            .join("\n")
+                            .trimEnd(),
+                    });
             }
         }
         for (const cls of classes) {
@@ -1416,7 +2404,7 @@ class ProgramEmitter {
                 if (this.nativeClass(cls) === undefined) {
                     forwardDeclEntries.push({
                         names: [`${ctorName}_new`],
-                        text: `bbl::ir::Value ${ctorName}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
+                        text: `bbl::ir::Value ${ctorName}_new(bbl::ir::Args arguments);`,
                     });
                 }
             }
@@ -1440,9 +2428,20 @@ class ProgramEmitter {
                     );
                     const type = this.statics.has(local)
                         ? stored
-                        : `bbl::ir::Binding<${stored}>`;
+                        : this.settled.has(local)
+                          ? `bbl::js::InitializedBinding<${stored}>`
+                          : `bbl::ir::Binding<${stored}>`;
                     const name = this.localBaseName(local);
-                    if (this.lazyGlobal(local)) {
+                    const constant = this.constants.get(local);
+                    if (constant !== undefined) {
+                        const decl = `inline constexpr ${stored} ${name} = ${constant};`;
+                        entries.push({
+                            name,
+                            externDecl: decl,
+                            sharedDef: "",
+                            standaloneDef: decl,
+                        });
+                    } else if (this.lazyGlobal(local)) {
                         const body = `${type}& ${name}() { struct Slot { ${type} value{}; }; return bbl::js::realm_scratch<Slot>().value; }`;
                         entries.push({
                             name,
@@ -1477,6 +2476,13 @@ class ProgramEmitter {
             ...this.classShapes.values(),
         ];
 
+        const unitCacheLines = (
+            name: string,
+            sites: readonly CacheSite[],
+        ): string[] => {
+            const { block, accessors } = siteCacheDeclarations(name, sites);
+            return block ? [block, ...accessors] : [];
+        };
         const buildStandalone = (entryLines: readonly string[]): string => {
             const bodySections = [
                 ...this.recordReaders.values(),
@@ -1486,11 +2492,12 @@ class ProgramEmitter {
                           `thread_local bbl::StoredEngine ${STORED_ENGINE_HANDLE_CPP};`,
                       ]
                     : []),
-                ...this.caches.map((c) => c.decl),
+                ...unitCacheLines(siteCachesName("main.cpp"), this.caches),
                 ...this.globalDefinitions.map((g) => g.decl),
                 ...(this.engineProgram?.native.cpp() ?? []),
                 "",
                 ...forwardDeclEntries.map((entry) => entry.text),
+                ...leafDefinitionEntries.map((entry) => entry.text),
                 "",
                 ...classDefs,
                 ...allUnits.flatMap((u) => u.lines),
@@ -1580,47 +2587,45 @@ class ProgramEmitter {
         collectCaches(classDefs);
         collectCaches(this.engineProgram?.native.bodies() ?? []);
 
+        /**
+         * The caches of the unit at `path` no shared definition reaches:
+         * their declarations, and the statement forgetting what they hold.
+         */
         const unitLocalCaches = (
+            path: string,
             units: readonly {
                 readonly cacheStart: number;
                 readonly cacheEnd: number;
             }[],
-        ): { readonly decls: string[]; readonly names: string[] } => {
-            const decls: string[] = [];
-            const names: string[] = [];
-            for (const u of units) {
-                for (let ci = u.cacheStart; ci < u.cacheEnd; ci++) {
-                    const { name, decl } = this.caches[ci]!;
-                    if (!sharedCacheNames.has(name)) {
-                        decls.push(
-                            decl.replace(
-                                /^thread_local /,
-                                "static thread_local ",
-                            ),
-                        );
-                        names.push(name);
-                    }
-                }
-            }
-            return { decls, names };
+        ): UnitCaches => {
+            const sites = units.flatMap((u) =>
+                this.caches
+                    .slice(u.cacheStart, u.cacheEnd)
+                    .filter((site) => !sharedCacheNames.has(site.name)),
+            );
+            const name = siteCachesName(path);
+            return {
+                decls: unitCacheLines(name, sites),
+                reset: sites.length > 0 ? `${name}::reset();` : undefined,
+            };
         };
 
+        interface UnitCaches {
+            readonly decls: readonly string[];
+            readonly reset: string | undefined;
+        }
+        /** The function forgetting a unit's caches, which the entry calls on realm teardown. */
         const resetNameFor = (
             path: string,
-            localCaches: { readonly names: readonly string[] },
+            localCaches: UnitCaches,
         ): string | undefined =>
-            localCaches.names.length > 0
-                ? `reset_caches_${createHash("sha256").update(path).digest("hex").slice(0, 12)}`
-                : undefined;
+            localCaches.reset ? `reset_${siteCachesName(path)}` : undefined;
 
         interface PlannedUnit {
             readonly source: string;
             readonly path: string;
             readonly pieces: readonly UnitPiece[];
-            readonly localCaches: {
-                readonly decls: string[];
-                readonly names: string[];
-            };
+            readonly localCaches: UnitCaches;
             readonly resetName: string | undefined;
         }
         const plannedUnits: PlannedUnit[] = [];
@@ -1628,7 +2633,7 @@ class ProgramEmitter {
             const stem = `sources/${sourceUnitStem(root, source)}`;
             for (const [partIndex, pieces] of parts.entries()) {
                 const path = uniquePath(stem, partIndex);
-                const localCaches = unitLocalCaches(pieces);
+                const localCaches = unitLocalCaches(path, pieces);
                 plannedUnits.push({
                     source,
                     path,
@@ -1743,7 +2748,7 @@ class ProgramEmitter {
                     const stepName = `entry_step_${k}`;
                     entryStepNames.push(stepName);
                     const path = uniquePath("sources/_entry", k);
-                    const localCaches = unitLocalCaches(chunk);
+                    const localCaches = unitLocalCaches(path, chunk);
                     const wrappedPiece: UnitPiece = {
                         source: entryFile,
                         headers: chunk.flatMap((p) => p.headers),
@@ -1777,42 +2782,35 @@ class ProgramEmitter {
         const unitResetNames = plannedUnits
             .map((u) => u.resetName)
             .filter((name): name is string => name !== undefined);
-        const entryLocalCacheStart = entryOutlined
-            ? this.caches.length
-            : entryCacheStart;
-        const entryUnit = {
-            source: entryFile,
-            lines: this.wrapEntry(
-                entryOutlined
-                    ? entryStepNames.map((name) => `${name}();`)
-                    : entryBody,
-                {
-                    skipGlobals: true,
-                    skipAllCaches: true,
-                    extraResets: [
-                        "reset_shared_globals();",
-                        "reset_shared_caches();",
-                        ...unitResetNames.map((name) => `${name}();`),
-                    ],
-                    localCacheStart: entryLocalCacheStart,
-                },
-            ),
-            cacheStart: entryLocalCacheStart,
-            cacheEnd: this.caches.length,
-        };
-        // Re-scan caches that `entryDefinition` may have emitted inside shared definitions.
+        // Re-scan caches that the entry may have emitted inside shared definitions.
         collectCaches(this.globalDefinitions.map((g) => g.decl));
-        const sharedCacheDecls: {
-            readonly name: string;
-            readonly decl: string;
-        }[] = [];
-        const sharedCacheResets: string[] = [];
-        for (const { name, decl } of this.caches) {
-            if (sharedCacheNames.has(name)) {
-                sharedCacheDecls.push({ name, decl: `inline ${decl}` });
-                sharedCacheResets.push(`${name} = {};`);
-            }
-        }
+        const entryLocalCaches = unitLocalCaches("main.cpp", [
+            {
+                cacheStart: entryOutlined
+                    ? this.caches.length
+                    : entryCacheStart,
+                cacheEnd: this.caches.length,
+            },
+        ]);
+        const entryLines = this.wrapEntry(
+            entryOutlined
+                ? entryStepNames.map((name) => `${name}();`)
+                : entryBody,
+            [
+                ...(entryLocalCaches.reset ? [entryLocalCaches.reset] : []),
+                "reset_shared_globals();",
+                "reset_shared_caches();",
+                ...unitResetNames.map((name) => `${name}();`),
+            ],
+        );
+        const sharedCachesName = "caches_shared";
+        const sharedSites = this.caches.filter((site) =>
+            sharedCacheNames.has(site.name),
+        );
+        const sharedCaches = siteCacheDeclarations(
+            sharedCachesName,
+            sharedSites,
+        );
 
         // Index every shared declaration by its declared identifier(s) and phase
         // so each translation unit receives only what it transitively reaches.
@@ -1864,7 +2862,7 @@ class ProgramEmitter {
         const globalBodies: string[] = [];
         for (const g of globalEntries()) {
             addDecl(5, [g.name], g.externDecl);
-            globalBodies.push(g.sharedDef);
+            if (g.sharedDef) globalBodies.push(g.sharedDef);
         }
         if (this.engineProgram?.facts.engineLocal) {
             addDecl(
@@ -1874,9 +2872,10 @@ class ProgramEmitter {
             );
         }
 
-        // Phase 6: shared inline caches.
-        for (const { name, decl } of sharedCacheDecls) {
-            addDecl(6, [name], decl);
+        // Phase 6: shared inline caches, their block first.
+        addDecl(6, [sharedCachesName], sharedCaches.block);
+        for (const [index, site] of sharedSites.entries()) {
+            addDecl(6, [site.name], sharedCaches.accessors[index]!);
         }
 
         // Phase 7: engine native helper prototypes (bodies in `sources/_shared.cpp`).
@@ -1887,6 +2886,11 @@ class ProgramEmitter {
         // Phase 8: function, constructor, and dynamic-thunk forward declarations.
         for (const entry of forwardDeclEntries) {
             addDecl(8, entry.names, entry.text);
+        }
+
+        // Phase 8.5: the inline leaves' definitions.
+        for (const entry of leafDefinitionEntries) {
+            addDecl(8.5, entry.names, entry.text);
         }
 
         // Phase 9: inline library-global helpers (`firstUseGlobal`).
@@ -2028,14 +3032,6 @@ class ProgramEmitter {
         ];
         files.set(headerPath, applicationHpp);
 
-        const sharedGlobalResetStmts: string[] = [];
-        for (const local of this.globals) {
-            if (!this.lazyGlobal(local))
-                sharedGlobalResetStmts.push(`${this.localName(local)} = {};`);
-        }
-        if (this.engineProgram?.facts.engineLocal) {
-            sharedGlobalResetStmts.push(`${STORED_ENGINE_HANDLE_CPP} = {};`);
-        }
         const chunkedResetHelper = (
             fnName: string,
             stmts: readonly string[],
@@ -2063,11 +3059,8 @@ class ProgramEmitter {
                   ]
                 : []),
             ...(this.engineProgram?.native.bodies() ?? []),
-            ...chunkedResetHelper(
-                "reset_shared_globals",
-                sharedGlobalResetStmts,
-            ),
-            ...chunkedResetHelper("reset_shared_caches", sharedCacheResets),
+            ...chunkedResetHelper("reset_shared_globals", this.globalResets()),
+            `void reset_shared_caches() { ${sharedSites.length > 0 ? `${sharedCachesName}::reset(); ` : ""}}`,
         ];
         const sharedInclude = relative(
             dirname(sharedPath),
@@ -2094,9 +3087,7 @@ class ProgramEmitter {
             const unitBodyLines = [
                 ...unit.localCaches.decls,
                 ...(unit.resetName
-                    ? [
-                          `void ${unit.resetName}() { ${unit.localCaches.names.map((c) => `${c} = {};`).join(" ")} }`,
-                      ]
+                    ? [`void ${unit.resetName}() { ${unit.localCaches.reset} }`]
                     : []),
                 ...unit.pieces.flatMap((p) => p.lines),
             ];
@@ -2130,8 +3121,7 @@ class ProgramEmitter {
             });
         }
 
-        const entryLocalCaches = unitLocalCaches([entryUnit]);
-        const entryBodyLines = [...entryLocalCaches.decls, ...entryUnit.lines];
+        const entryBodyLines = [...entryLocalCaches.decls, ...entryLines];
         const mainText = frame
             ? frame.main(
                   this.engineProgram?.facts.realm
@@ -2213,11 +3203,15 @@ class ProgramEmitter {
     /** Whether `fn` takes or returns a native allocation that cannot cross `bbl::ir::Value`. */
     private hasUnboxableNativeSignature(fn: IrFunction): boolean {
         return (
-            fn.parameters.some(
-                (parameter) =>
-                    !parameter.rest &&
-                    !this.isDynamicBoxable(this.localHeld(parameter.local)),
-            ) || !this.isDynamicBoxable(held(this.resultRepresentation(fn)))
+            fn.parameters.some((parameter) => {
+                const paramHeld = this.localHeld(parameter.local);
+                if (parameter.rest)
+                    return (
+                        paramHeld !== "value" &&
+                        elementsOf(paramHeld) !== "value"
+                    );
+                return !this.isDynamicBoxable(paramHeld);
+            }) || !this.isDynamicBoxable(held(this.resultRepresentation(fn)))
         );
     }
 
@@ -2226,10 +3220,11 @@ class ProgramEmitter {
         const name = `${this.functionNames.get(method)!}_thunk`;
         if (
             this.storage.closedMethodOnly(method) &&
-            this.hasUnboxableNativeSignature(method)
+            (this.hasUnboxableNativeSignature(method) ||
+                this.storage.settled(method) !== undefined)
         ) {
             return [
-                `inline bbl::ir::Value ${name}(const bbl::ir::Value&, [[maybe_unused]] bbl::js::Array<bbl::ir::Value>) {`,
+                `inline bbl::ir::Value ${name}(const bbl::ir::Value&, [[maybe_unused]] bbl::ir::Args) {`,
                 '    throw bbl::ir::Unsupported("Closed-set interface method called dynamically.");',
                 "}",
             ];
@@ -2240,7 +3235,7 @@ class ProgramEmitter {
         ].join(", ")})`;
         const result = held(this.resultRepresentation(method));
         return [
-            `inline bbl::ir::Value ${name}(const bbl::ir::Value& self, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
+            `inline bbl::ir::Value ${name}(const bbl::ir::Value& self, [[maybe_unused]] bbl::ir::Args arguments) {`,
             `    return ${this.convert(call, result, "value", method.declaration)};`,
             "}",
         ];
@@ -2270,13 +3265,24 @@ class ProgramEmitter {
         const name = this.constructorNames.get(cls)!;
         if (cls.construct && this.cellCaptures(cls.construct).length > 0)
             return [
-                `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
+                `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::ir::Args arguments) {`,
                 '    throw bbl::ir::Unsupported("A capturing class constructor called dynamically is not represented.");',
                 "}",
                 "",
             ];
+        if (
+            cls.construct &&
+            this.storage.closedMethodOnly(cls.construct) &&
+            this.hasUnboxableNativeSignature(cls.construct)
+        )
+            return [
+                `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::ir::Args arguments) {`,
+                '    throw bbl::ir::Unsupported("Closed class constructor called dynamically.");',
+                "}",
+                "",
+            ];
         return [
-            `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
+            `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::ir::Args arguments) {`,
             `    auto self = bbl::ir::make_instance(${this.classNames.get(cls)!});`,
             `    ${name}(${["self", ...this.dynamicArguments(this.constructorParameters(cls), "arguments")].join(", ")});`,
             "    return self;",
@@ -2859,6 +3865,23 @@ class ProgramEmitter {
         // `bindEffects`, one that runs code is bound before the call, in
         // source order with the tuples read lane by lane (`engineCall`).
         let spelledOnce: Spelled | undefined;
+        const bindIfEffects = (
+            target: IrExpression,
+            spelled: Spelled,
+        ): Spelled => {
+            if (!bindEffects || !bindings || !this.expressionHasEffects(target))
+                return spelled;
+            const held = this.temporary();
+            bindings.push({
+                expression: target,
+                statements: [
+                    this.evaluatedOnce("auto", held, spelled.cpp, {
+                        isConst: true,
+                    }),
+                ],
+            });
+            return { ...spelled, cpp: held };
+        };
         const spelledValue = (targetHeld?: Held): Spelled => {
             if (spelledOnce) return spelledOnce;
             const raw = this.spell(expression, scope);
@@ -2874,22 +3897,7 @@ class ProgramEmitter {
                           held: targetHeld,
                       }
                     : raw;
-            if (
-                !bindEffects ||
-                !bindings ||
-                !this.expressionHasEffects(expression)
-            )
-                return (spelledOnce = spelled);
-            const held = this.temporary();
-            bindings.push({
-                expression,
-                statements: [
-                    this.evaluatedOnce("auto", held, spelled.cpp, {
-                        isConst: true,
-                    }),
-                ],
-            });
-            return (spelledOnce = { ...spelled, cpp: held });
+            return (spelledOnce = bindIfEffects(expression, spelled));
         };
         const handle = this.engineTypeOf(expression, propertyObject);
         // A render texture a task publishes, read where a slot takes it.
@@ -2952,6 +3960,20 @@ class ProgramEmitter {
                         : spelled.held === "value"
                           ? `bbl::ir::typed_array<${cpp}>(${spelled.cpp}, ${stringLiteral(what)})`
                           : spelled.cpp;
+                },
+                optionalTypedArray: (element) => {
+                    const raw = spelledValue();
+                    const optional = optionalOf(raw.held);
+                    const present =
+                        optional === undefined
+                            ? raw.held
+                            : optional.absent === "undefined"
+                              ? optional.value
+                              : undefined;
+                    return present !== undefined &&
+                        typedOf(present) === typedArrayElementCpp(element)
+                        ? raw.cpp
+                        : undefined;
                 },
                 arrayBuffer: (what) => {
                     const spelled = spelledValue();
@@ -3027,14 +4049,54 @@ class ProgramEmitter {
                 boxed: () => this.boxed(spelledValue(), expression.node),
                 handleList: handleList(spelledValue),
                 numberList: (count) => {
-                    const spelled = spelledValue();
+                    const rawExpr = unview(expression);
+                    const singleSpread =
+                        rawExpr.kind === "array" &&
+                        rawExpr.elements.length === 1 &&
+                        rawExpr.elements[0]!.spread
+                            ? rawExpr.elements[0]!.value
+                            : undefined;
+                    const spreadHeld = singleSpread
+                        ? this.heldOf(singleSpread)
+                        : undefined;
+                    const spreadUnwrapped =
+                        spreadHeld !== undefined
+                            ? this.unwrapNativeHeld(spreadHeld)
+                            : undefined;
+                    const spreadTupleId =
+                        spreadUnwrapped !== undefined
+                            ? structOf(spreadUnwrapped)
+                            : undefined;
+                    const canUnwrapSpread =
+                        singleSpread !== undefined &&
+                        optionalOf(spreadHeld!) === undefined &&
+                        (elementsOf(spreadUnwrapped!) !== undefined ||
+                            typedOf(spreadUnwrapped!) !== undefined ||
+                            (spreadTupleId !== undefined &&
+                                this.nativeStruct(spreadTupleId).length !==
+                                    undefined) ||
+                            isArrayOrTupleType(singleSpread.type));
+                    const targetExpr = canUnwrapSpread
+                        ? singleSpread
+                        : expression;
+                    const spelled = canUnwrapSpread
+                        ? bindIfEffects(
+                              targetExpr,
+                              this.operand(targetExpr, scope),
+                          )
+                        : spelledValue();
                     const present = this.presentNativeSpelled(
                         spelled,
-                        expression.node,
+                        targetExpr.node,
                     );
                     if (elementsOf(present.held) === "number") {
                         const arr = this.temporary();
                         return `[&](const bbl::js::Array<double>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? ${arr}[i] : 0.0); return out; }(${present.cpp})`;
+                    }
+                    const typedElem = typedOf(present.held);
+                    if (typedElem !== undefined) {
+                        const arr = this.temporary();
+                        return `[&](const bbl::js::TypedArray<${typedElem}>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? static_cast<double>(${arr}.load(i)) : 0.0); return out; }(${present.cpp})`;
                     }
                     const tupleId = structOf(present.held);
                     if (
@@ -3043,9 +4105,9 @@ class ProgramEmitter {
                     ) {
                         const struct = this.nativeStruct(tupleId);
                         const tup = this.temporary();
-                        return `[&](const auto& ${tup}) { return bbl::js::Array<double>{${struct.fields.map((f, i) => this.numeric({ cpp: `${tup}->${nativeFieldName(f.name, i)}`, held: held(f.representation) }, expression.node)).join(", ")}}; }(${present.cpp})`;
+                        return `[&](const auto& ${tup}) { return bbl::js::Array<double>{${struct.fields.map((f, i) => this.numeric({ cpp: `${tup}->${nativeFieldName(f.name, i)}`, held: held(f.representation) }, targetExpr.node)).join(", ")}}; }(${present.cpp})`;
                     }
-                    return `bbl::ir::tuple_numbers(${this.boxed(spelled, expression.node)}, ${count})`;
+                    return `bbl::ir::tuple_numbers(${this.boxed(spelled, targetExpr.node)}, ${count})`;
                 },
                 // Read once per field; an operand whose read runs code is
                 // bound once, before the call, where the call binds, and
@@ -3108,13 +4170,23 @@ class ProgramEmitter {
                             );
                             if (ref === undefined) return undefined;
                             return matched.map((entry) =>
-                                this.numeric(
-                                    {
-                                        cpp: `${ref}->${entry.cpp}`,
-                                        held: held(entry.field.representation),
-                                    },
-                                    expression.node,
-                                ),
+                                isElidedNeverSetField(struct, entry.field)
+                                    ? this.numeric(
+                                          {
+                                              cpp: UNDEFINED_VALUE_CPP,
+                                              held: "value",
+                                          },
+                                          expression.node,
+                                      )
+                                    : this.numeric(
+                                          {
+                                              cpp: `${ref}->${entry.cpp}`,
+                                              held: held(
+                                                  entry.field.representation,
+                                              ),
+                                          },
+                                          expression.node,
+                                      ),
                             );
                         }
                     }
@@ -3192,6 +4264,13 @@ class ProgramEmitter {
                                         refuse(expression.node, message),
                                 };
                             const field = struct.fields[fieldIndex]!;
+                            if (isElidedNeverSetField(struct, field))
+                                return {
+                                    cpp: UNDEFINED_VALUE_CPP,
+                                    orAbsent: (_p, absent) => absent,
+                                    fail: (message) =>
+                                        refuse(expression.node, message),
+                                };
                             const read = `${record}->${nativeFieldName(field.name, fieldIndex)}`;
                             const fieldHeld = held(field.representation);
                             return {
@@ -3264,14 +4343,21 @@ class ProgramEmitter {
                 },
                 asOptionalHandle: (kind) => {
                     const spelled = spelledValue();
-                    return spelled.held === "value"
-                        ? `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`
-                        : this.convert(
-                              spelled.cpp,
-                              spelled.held,
-                              heldHandle(kind),
-                              expression.node,
-                          );
+                    if (spelled.held === "value")
+                        return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`;
+                    const opt = optionalOf(spelled.held);
+                    if (opt && opt.absent === "undefined") {
+                        if (heldEquals(opt.value, heldHandle(kind)))
+                            return `(${spelled.cpp}).value_or(${this.heldType(heldHandle(kind))}{})`;
+                        if (isSceneNodeBridge(handleOf(opt.value), kind))
+                            return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${this.convert(spelled.cpp, spelled.held, "value", expression.node)}, ${stringLiteral(engineObjectLabel(kind))})`;
+                    }
+                    return this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        heldHandle(kind),
+                        expression.node,
+                    );
                 },
                 ...(this.isNativeCallable(this.heldOf(expression))
                     ? {
@@ -3483,9 +4569,10 @@ class ProgramEmitter {
         const { node } = read;
         const local = this.readLocal(read.local, scope, node);
         const handle = heldHandle("ui-element");
+        const localInner = optionalOf(local.held)?.value ?? local.held;
         if (
             !local.identifier ||
-            (local.held !== "value" && !heldEquals(local.held, handle)) ||
+            (local.held !== "value" && !heldEquals(localInner, handle)) ||
             this.convert(local.cpp, local.held, handle, node) !== receiver
         )
             return undefined;
@@ -3499,6 +4586,11 @@ class ProgramEmitter {
         body: (element: string) => string,
         css: string,
     ): string {
+        const opt = optionalOf(receiver.held);
+        if (opt && heldEquals(opt.value, heldHandle("ui-element"))) {
+            const definition = `[](const ${this.heldType(receiver.held)}& bbl_target, const std::string& bbl_css, const char* bbl_site) { ${body("bbl::ir::present_optional(bbl_target, bbl_site)")} }`;
+            return `${this.dispatcher(scope, "sheet", definition)}(${receiver.cpp}, ${css}, ${siteLiteral(node)});`;
+        }
         const target = this.convert(
             "bbl_target",
             receiver.held,
@@ -3916,10 +5008,32 @@ class ProgramEmitter {
                 cpp: this.convert(cpp, spelled.primitive, held, node),
                 held,
             };
+        if (spelled.optionalHandle)
+            return {
+                cpp,
+                held: heldOptional(
+                    spelled.optionalHandle.absent,
+                    heldHandle(spelled.optionalHandle.handle),
+                ),
+                ...fill,
+            };
+        // A bare handle read whose expected type is an optional handle
+        // (`scene.camera`, `mesh.material`, etc.) may carry an invalid
+        // sentinel: map sentinels to `std::nullopt` via `optional_engine_handle`.
+        const opt = optionalOf(held);
+        if (
+            spelled.handle &&
+            opt &&
+            heldEquals(opt.value, heldHandle(spelled.handle))
+        )
+            return {
+                cpp: `bbl::ir::optional_engine_handle<${this.heldType(opt.value)}>(${cpp})`,
+                held,
+                ...fill,
+            };
         // No engine spelling yields a primitive that may be absent: a value
         // it yields there is a dynamic one.
-        if (!spelled.handle && optionalOf(held))
-            return { cpp, held: "value", ...fill };
+        if (!spelled.handle && opt) return { cpp, held: "value", ...fill };
         return {
             cpp,
             held: spelled.handle
@@ -3999,6 +5113,22 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled {
         const node = expression.node;
+        const factoredInit = scope.factoredCalls?.get(expression);
+        if (factoredInit !== undefined) {
+            const call = this.engine(node, scope).call(
+                name,
+                [],
+                node,
+                expression,
+                factoredInit,
+            );
+            if (call)
+                return this.engineResult(
+                    call,
+                    call.primitive ? this.heldOf(expression) : "void",
+                    node,
+                );
+        }
         // The arguments spelled; with `bindEffects`, the parts that run code
         // bound beside the tuples read lane by lane.
         const spelledCall = (bindEffects: boolean) => {
@@ -4674,15 +5804,18 @@ class ProgramEmitter {
         const {
             identifier: _identifier,
             borrowed: _borrowed,
+            local: _local,
             ...rest
         } = operand;
         void _identifier;
         void _borrowed;
+        void _local;
         return {
             ...rest,
             cpp: this.convert(operand.cpp, operand.held, inner, node),
             held: inner,
             effects: true,
+            constant: false,
         };
     }
 
@@ -4714,6 +5847,10 @@ class ProgramEmitter {
             if (to === "string") return `(${cpp}).to_string()`;
             if (to === "boolean") return `(${cpp}).truthy()`;
         }
+        const withAbsent = (synthesized: string): string =>
+            cpp === UNDEFINED_VALUE_CPP || cpp === NULL_VALUE_CPP
+                ? synthesized
+                : `(static_cast<void>(${cpp}), ${synthesized})`;
         if (to === "json") {
             if (from === "number")
                 return `bbl::js::JsonValue::from_number(${cpp})`;
@@ -4722,9 +5859,10 @@ class ProgramEmitter {
             if (from === "boolean")
                 return `bbl::js::JsonValue::from_boolean(${cpp})`;
             if (from === "value") {
-                if (absent === "undefined") return "bbl::js::JsonValue{}";
+                if (absent === "undefined")
+                    return withAbsent("bbl::js::JsonValue{}");
                 if (absent === "null")
-                    return "bbl::js::JsonValue::null_value()";
+                    return withAbsent("bbl::js::JsonValue::null_value()");
                 return `bbl::ir::to_json(${cpp})`;
             }
         }
@@ -4739,7 +5877,9 @@ class ProgramEmitter {
                 return `bbl::ir::box_variant(${cpp})`;
             if (toVariant && from === "value") {
                 if (absent !== undefined && hasAbsent(toVariant, absent))
-                    return `${this.heldType(to)}(std::in_place_type<${absent === "null" ? "bbl::ir::Null" : "bbl::ir::Undefined"}>)`;
+                    return withAbsent(
+                        `${this.heldType(to)}(std::in_place_type<${absent === "null" ? "bbl::ir::Null" : "bbl::ir::Undefined"}>)`,
+                    );
                 if (isPrimitiveVariant(to))
                     return `bbl::ir::unbox_variant<${this.heldType(to)}>(${cpp})`;
             }
@@ -4831,9 +5971,11 @@ class ProgramEmitter {
                 to === "value" &&
                 absent === fromOptional.absent
             )
-                return fromOptional.absent === "null"
-                    ? NULL_VALUE_CPP
-                    : UNDEFINED_VALUE_CPP;
+                return withAbsent(
+                    fromOptional.absent === "null"
+                        ? NULL_VALUE_CPP
+                        : UNDEFINED_VALUE_CPP,
+                );
             if (fromOptional && to === "value" && boxes(fromOptional))
                 return `bbl::ir::box_optional(${cpp}, ${fromOptional.absent === "null"})`;
             if (fromOptional && to === "value" && optFromHandle !== undefined) {
@@ -4846,7 +5988,7 @@ class ProgramEmitter {
             // The absent constant it stands for is none; null, where a
             // struct reference stands for undefined, a reference to none.
             if (toOptional && from === "value" && absent === toOptional.absent)
-                return `${this.heldType(to)}()`;
+                return withAbsent(`${this.heldType(to)}()`);
             // The other absent constant: present, as its value holds it (a
             // struct reference to none, an inner optional's none).
             if (
@@ -4866,10 +6008,44 @@ class ProgramEmitter {
                 return `bbl::ir::unbox_optional_engine<${this.heldType(toOptional.value)}>(${cpp}, ${toOptional.absent === "null"}, ${stringLiteral(engineObjectLabel(optToHandle))})`;
             if (toOptional && from === "value" && optToTyped !== undefined)
                 return `bbl::ir::optional_typed_array<${optToTyped}>(${cpp}, "A typed array", ${toOptional.absent === "null"})`;
-            if (fromOptional && heldEquals(to, fromOptional.value))
+            if (fromOptional && heldEquals(to, fromOptional.value)) {
+                const toStruct = structOf(to);
+                if (
+                    fromOptional.absent === "undefined" &&
+                    toStruct !== undefined &&
+                    this.nativeStruct(toStruct).absent === "undefined"
+                )
+                    return `${cpp}.value_or(${this.heldType(to)}{})`;
                 return `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`;
+            }
             if (toOptional && heldEquals(from, toOptional.value))
-                return `${this.heldType(to)}(${cpp})`;
+                return optToHandle !== undefined
+                    ? `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${cpp})`
+                    : toOptional.absent === "undefined" &&
+                        this.nonNullStruct(from)
+                      ? `bbl::ir::optional_nonnull_ref(${cpp})`
+                      : `${this.heldType(to)}(${cpp})`;
+            // Same outer absence tag wrapping/unwrapping an inner optional (e.g.
+            // `optional<undefined, T>` <-> `optional<undefined, optional<null, T>>`).
+            if (
+                fromOptional &&
+                toOptional &&
+                fromOptional.absent === toOptional.absent
+            ) {
+                const toInner = optionalOf(toOptional.value);
+                if (toInner && heldEquals(fromOptional.value, toInner.value)) {
+                    const tmp = this.temporary();
+                    return `[&]() -> ${this.heldType(to)} { auto ${tmp} = ${cpp}; if (!${tmp}.has_value()) return std::nullopt; return ${this.heldType(toOptional.value)}(std::move(*${tmp})); }()`;
+                }
+                const fromInner = optionalOf(fromOptional.value);
+                if (
+                    fromInner &&
+                    heldEquals(fromInner.value, toOptional.value)
+                ) {
+                    const tmp = this.temporary();
+                    return `[&]() -> ${this.heldType(to)} { auto ${tmp} = ${cpp}; if (!${tmp}.has_value()) return std::nullopt; return bbl::ir::present_optional(*${tmp}, ${siteLiteral(node)}); }()`;
+                }
+            }
             // An optional of an optional: its value, present, as the other.
             if (
                 fromOptional &&
@@ -4898,6 +6074,37 @@ class ProgramEmitter {
                     node,
                     absent,
                 );
+            // A scene node and a node handle it unites, when either or both
+            // sides may be absent: checked through the union's handle or box.
+            if (
+                fromOptional &&
+                toOptional &&
+                isSceneNodeBridge(optFromHandle, optToHandle)
+            )
+                return this.convert(
+                    this.convert(cpp, from, "value", node, absent),
+                    "value",
+                    to,
+                    node,
+                    absent,
+                );
+            if (
+                fromOptional &&
+                !toOptional &&
+                isSceneNodeBridge(optFromHandle, handleOf(to))
+            )
+                return this.convert(
+                    `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`,
+                    fromOptional.value,
+                    to,
+                    node,
+                );
+            if (
+                !fromOptional &&
+                toOptional &&
+                isSceneNodeBridge(handleOf(from), optToHandle)
+            )
+                return `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${this.convert(cpp, from, toOptional.value, node, absent)})`;
             return refuse(
                 node,
                 `A ${formatHeld(from)} is used as a ${formatHeld(to)}; the IR states no conversion.`,
@@ -4911,7 +6118,7 @@ class ProgramEmitter {
                 from === "value" &&
                 absent !== undefined
             )
-                return `${this.heldType(to)}{}`;
+                return withAbsent(`${this.heldType(to)}{}`);
             // A dynamic typed array where native ones are (storage's
             // `unboxedTyped`): its native handle, sharing its elements.
             const typed = typedOf(to);
@@ -4953,12 +6160,7 @@ class ProgramEmitter {
             }
             // A scene node and a node handle it unites, either way (a type
             // guard's narrowing): through its engine object, checked.
-            const united = (kind: EngineObjectKind | undefined): boolean =>
-                kind !== undefined && SCENE_NODE_HANDLES.includes(kind);
-            if (
-                (fromHandle === "scene-node" && united(toHandle)) ||
-                (toHandle === "scene-node" && united(fromHandle))
-            )
+            if (isSceneNodeBridge(fromHandle, toHandle))
                 return `bbl::ir::unbox_engine<${this.heldType(to)}>(bbl::ir::box_engine<${this.heldType(from)}>(${cpp}), ${stringLiteral(engineObjectLabel(toHandle!))})`;
             return refuseEngine(
                 node,
@@ -4988,6 +6190,14 @@ class ProgramEmitter {
     private numeric(operand: Spelled, node: ts.Node): string {
         if (variantOf(operand.held))
             return `bbl::ir::variant_to_number(${operand.cpp})`;
+        const opt = optionalOf(operand.held);
+        if (opt?.value === "number") {
+            const absentVal =
+                opt.absent === "null"
+                    ? "0.0"
+                    : "std::numeric_limits<double>::quiet_NaN()";
+            return `${asOperand(operand, CPP_PRECEDENCE.postfix)}.value_or(${absentVal})`;
+        }
         switch (operand.held) {
             case "number":
                 return operand.cpp;
@@ -5080,15 +6290,195 @@ class ProgramEmitter {
             !this.openBlocks.includes(fn.body)
         )
             return undefined;
+        if (!this.pureSelectorTests(branches, fn)) return undefined;
+        scope.selectorReads ??= new Map();
+        return { ...scope, selecting: true };
+    }
+
+    /**
+     * Checks whether two distinct IR expressions have identical storage and
+     * engine lowering metadata, so spelling one arm once is sound.
+     */
+    private sameLoweringMetadata(
+        a: IrExpression,
+        b: IrExpression,
+        scope: Scope,
+    ): boolean {
+        if (!heldEquals(this.heldOf(a), this.heldOf(b))) return false;
+        if (
+            this.storage.representation(a).kind !==
+            this.storage.representation(b).kind
+        )
+            return false;
+        if (this.storage.lenient(a) !== this.storage.lenient(b)) return false;
+        if (this.storage.libraryClass(a) !== this.storage.libraryClass(b))
+            return false;
+        if (scope.factoredCalls?.get(a) !== scope.factoredCalls?.get(b))
+            return false;
+        if (this.engineProgram) {
+            if (
+                this.engineProgram.heldResults?.get(a) !==
+                this.engineProgram.heldResults?.get(b)
+            )
+                return false;
+            if (
+                this.engineProgram.hasSiteSpecificLowering?.(a) ||
+                this.engineProgram.hasSiteSpecificLowering?.(b)
+            )
+                return false;
+        }
+        if (a.kind === "property" && b.kind === "property") {
+            const fa = this.storage.field(a);
+            const fb = this.storage.field(b);
+            if (
+                (fa?.layout.id ?? -1) !== (fb?.layout.id ?? -1) ||
+                (fa?.slot ?? -1) !== (fb?.slot ?? -1)
+            )
+                return false;
+        } else if (
+            (a.kind === "object" && b.kind === "object") ||
+            (a.kind === "object-members" && b.kind === "object-members")
+        ) {
+            if (a.layout !== b.layout && structOf(this.heldOf(a)) === undefined)
+                return false;
+        } else if (a.kind === "call" && b.kind === "call") {
+            const engineNameA = engineCallName(a);
+            if (engineNameA !== engineCallName(b)) return false;
+            if (this.engineProgram && engineNameA !== undefined) return false;
+            if (this.storage.sealedMethod(a) !== this.storage.sealedMethod(b))
+                return false;
+            if (
+                !sameClosedTargets(
+                    this.storage.closedMethodTargets(a),
+                    this.storage.closedMethodTargets(b),
+                )
+            )
+                return false;
+            if (
+                !sameClosedTargets(
+                    this.storage.speculativeMethodTargets(a),
+                    this.storage.speculativeMethodTargets(b),
+                ) ||
+                !sameClosedTargets(
+                    this.storage.speculativeValueTargets(a),
+                    this.storage.speculativeValueTargets(b),
+                )
+            )
+                return false;
+        }
+        return true;
+    }
+
+    /** Structural and lowering equivalence of two IR arm expressions before spelling. */
+    private sameLoweredExpr(
+        a: IrExpression,
+        b: IrExpression,
+        scope: Scope,
+    ): boolean {
+        return sameIrExpr(a, b, 0, (ea, eb) =>
+            this.sameLoweringMetadata(ea, eb, scope),
+        );
+    }
+
+    private selectorGetterNames?: ReadonlySet<string> | "any";
+
+    /**
+     * Whether property `name` has no user-defined getter anywhere in the
+     * program, so repeated reads of `(local, name)` within one side-effect-free
+     * selector evaluation can be lazily cached.
+     */
+    private isPureSelectorProperty(name: string): boolean {
+        if (this.selectorGetterNames === undefined) {
+            const getters = new Set<string>();
+            let dynamic = false;
+            for (const cls of this.program.classes) {
+                for (const [prop, acc] of cls.accessors)
+                    if (acc.get) getters.add(prop);
+            }
+            for (const fn of this.program.functions) {
+                walkFunction(fn, (expr) => {
+                    if (expr.kind === "object-members") {
+                        for (const member of expr.members) {
+                            if (member.kind === "accessor" && member.get) {
+                                const field = expr.layout.fields[member.field];
+                                if (field) getters.add(field.name);
+                                else dynamic = true;
+                            }
+                        }
+                    } else if (
+                        expr.kind === "new-intrinsic" &&
+                        expr.name === "Proxy"
+                    ) {
+                        dynamic = true;
+                    } else if (
+                        expr.kind === "call" &&
+                        expr.callee.kind === "intrinsic" &&
+                        expr.callee.name === "Object.create" &&
+                        (expr.arguments.length >= 2 ||
+                            expr.arguments.some((a) => a.spread))
+                    ) {
+                        dynamic = true;
+                    } else if (
+                        expr.kind === "call" &&
+                        ((expr.callee.kind === "intrinsic" &&
+                            (expr.callee.name ===
+                                "Object.prototype.__defineGetter__" ||
+                                expr.callee.name ===
+                                    "Object.prototype.__defineSetter__")) ||
+                            (expr.callee.kind === "method" &&
+                                (expr.callee.name === "__defineGetter__" ||
+                                    expr.callee.name === "__defineSetter__")))
+                    ) {
+                        dynamic = true;
+                    } else if (
+                        expr.kind === "call" &&
+                        expr.callee.kind === "intrinsic" &&
+                        (expr.callee.name === "Object.defineProperty" ||
+                            expr.callee.name === "Object.defineProperties" ||
+                            expr.callee.name === "Reflect.defineProperty")
+                    ) {
+                        const keyArg =
+                            expr.callee.name === "Object.defineProperties" ||
+                            expr.arguments.some((a) => a.spread)
+                                ? undefined
+                                : expr.arguments[1]?.value;
+                        const keyConst = keyArg
+                            ? constantOf(keyArg)
+                            : undefined;
+                        if (typeof keyConst?.value === "string")
+                            getters.add(keyConst.value);
+                        else dynamic = true;
+                    }
+                });
+            }
+            this.selectorGetterNames = dynamic ? "any" : getters;
+        }
+        return (
+            this.selectorGetterNames !== "any" &&
+            !this.selectorGetterNames.has(name)
+        );
+    }
+
+    /** Whether every selector branch test contains only side-effect-free test operations.
+     * When `parameterFn` is given, only its parameters are accepted as locals. */
+    private pureSelectorTests(
+        branches: readonly { test: IrExpression }[],
+        parameterFn?: IrFunction,
+    ): boolean {
         const eligible = (test: IrExpression): boolean => {
             const e = unview(test);
             switch (e.kind) {
                 case "constant":
                     return true;
                 case "local":
-                    return fn.parameters.some((p) => p.local === e.local);
+                    return (
+                        parameterFn === undefined ||
+                        parameterFn.parameters.some((p) => p.local === e.local)
+                    );
                 case "property":
                     return eligible(e.object);
+                case "optional-chain":
+                    return eligible(e.value);
                 case "logical":
                 case "binary":
                     return eligible(e.left) && eligible(e.right);
@@ -5098,9 +6488,111 @@ class ProgramEmitter {
                     return false;
             }
         };
-        if (!branches.every((b) => eligible(b.test))) return undefined;
-        scope.selectorReads ??= new Map();
-        return { ...scope, selecting: true };
+        return branches.every((b) => eligible(b.test));
+    }
+
+    private readonly hostOrEngineReceiverCache = new WeakMap<
+        IrExpression,
+        boolean
+    >();
+
+    /** Whether `expr` could be a DOM/host `EngineObject` whose property reads may invoke host getters. */
+    private isHostOrEngineReceiver(expr: IrExpression): boolean {
+        const read = unview(expr);
+        if (read.kind === "local" && this.probeHandleLocals.has(read.local))
+            return true;
+        const cached = this.hostOrEngineReceiverCache.get(expr);
+        if (cached !== undefined) return cached;
+        let result: boolean;
+        if (
+            this.engineTypeOf(expr, true) !== undefined ||
+            handleOf(this.heldOf(expr)) !== undefined ||
+            handleOf(this.heldOf(read)) !== undefined
+        ) {
+            result = true;
+        } else {
+            const hasEngineType = (type: ts.Type): boolean => {
+                if (
+                    presentEngineHandleKind(type) !== undefined ||
+                    engineHandleKind(type) !== undefined
+                )
+                    return true;
+                if (type.isUnion() || type.isIntersection())
+                    return type.types.some(hasEngineType);
+                return false;
+            };
+            result = hasEngineType(expr.type) || hasEngineType(read.type);
+        }
+        this.hostOrEngineReceiverCache.set(expr, result);
+        return result;
+    }
+
+    /**
+     * Strict soundness gate for hoisting lazily cached property read values
+     * (`selectorValues`) across branches of a selector chain:
+     * (a) every property read anywhere in the tests (including intermediate
+     *     segments and sibling reads) must be a pure property with no getter
+     *     and on a non-host/non-engine receiver,
+     * (b) unary operators are restricted to `!`, `typeof`, and `void` (never
+     *     `delete` or coercing `+`/`-`/`~`),
+     * (c) binary operators are restricted to `===` and `!==` (plus logical
+     *     `&&`, `||`, `??`).
+     */
+    private canHoistSelectorValues(
+        branches: readonly { test: IrExpression }[],
+    ): boolean {
+        const safe = (test: IrExpression): boolean => {
+            const e = unview(test);
+            switch (e.kind) {
+                case "constant":
+                case "local":
+                    return true;
+                case "property":
+                    return (
+                        this.isPureSelectorProperty(e.name) &&
+                        !this.isHostOrEngineReceiver(e.object) &&
+                        safe(e.object)
+                    );
+                case "optional-chain":
+                    return safe(e.value);
+                case "logical":
+                    return (
+                        (e.operator === "&&" ||
+                            e.operator === "||" ||
+                            e.operator === "??") &&
+                        safe(e.left) &&
+                        safe(e.right)
+                    );
+                case "binary":
+                    return (
+                        (e.operator === "===" || e.operator === "!==") &&
+                        safe(e.left) &&
+                        safe(e.right)
+                    );
+                case "unary":
+                    return (
+                        (e.operator === "!" ||
+                            e.operator === "typeof" ||
+                            e.operator === "void") &&
+                        safe(e.operand)
+                    );
+                default:
+                    return false;
+            }
+        };
+        return branches.every((b) => safe(b.test));
+    }
+
+    /** Lazy `std::optional<Value>` cache declarations for pure selector property reads. */
+    private selectorValuePrologue(
+        selectorValues?: ReadonlyMap<string, SelectorCachedRead>,
+    ): string[] {
+        return [...(selectorValues?.values() ?? [])].flatMap(
+            ({ valueName, getterName, receiver, key, cache }) => [
+                `std::optional<bbl::ir::Value> ${valueName};`,
+                `[[maybe_unused]] const auto ${getterName} = [&]() -> const bbl::ir::Value& { if (!${valueName}) ${valueName} = bbl::ir::get(${receiver}, ${key}, ${cache}); return *${valueName}; };`,
+            ],
+        );
     }
 
     /** Re-evaluate the ordered, short-circuiting tests on every use. Even when
@@ -5109,21 +6601,136 @@ class ProgramEmitter {
         scope: Scope,
         branches: readonly { test: Spelled; then: string }[],
         otherwise: string,
+        selectorValues?: ReadonlyMap<string, SelectorCachedRead>,
     ): string {
+        const cached = this.selectorValuePrologue(selectorValues);
         const tests = branches.map(
             ({ test }, index) => `if (${test.cpp}) return ${index};`,
         );
         const select = this.dispatcher(
             scope,
             "select",
-            `[&]() -> int {\n${tests.join("\n")}\nreturn ${branches.length};\n}`,
+            `[&]() -> int {\n${[...cached, ...tests].join("\n")}\nreturn ${branches.length};\n}`,
         );
         if (branches.every(({ then }) => then === otherwise))
             return `static_cast<void>(${select}());\nreturn ${otherwise};`;
-        const cases = branches.map(
-            ({ then }, index) => `case ${index}: return ${then};`,
+        const grouped = new Map<string, number[]>();
+        for (let index = 0; index < branches.length; index++) {
+            const then = branches[index]!.then;
+            if (then === otherwise) continue;
+            let indices = grouped.get(then);
+            if (!indices) grouped.set(then, (indices = []));
+            indices.push(index);
+        }
+        const cases = [...grouped].map(
+            ([then, indices]) =>
+                `${indices.map((index) => `case ${index}:`).join(" ")} return ${then};`,
         );
         return `switch (${select}()) {\n${cases.join("\n")}\ndefault: return ${otherwise};\n}`;
+    }
+
+    /**
+     * Factors repeated post-creation uniform-default writes across arms of a
+     * multi-variant conditional chain (`createShaderMaterial` case splits):
+     * arms sharing the same post-creation spec and uniforms expression call a
+     * single local `bbl_init_K` lambda instead of duplicating uniform writes
+     * and PropertyCaches per variant.
+     */
+    private factorConditionalArms(
+        branchExprs: readonly IrExpression[],
+        tailExpr: IrExpression,
+        scope: Scope,
+    ): {
+        readonly map: Map<IrExpression, string>;
+        readonly helpers: string[];
+    } {
+        const map = new Map<IrExpression, string>();
+        const helpers: string[] = [];
+        const engineProgram = this.engineProgram;
+        if (!engineProgram) return { map, helpers };
+        interface Group {
+            readonly key: string;
+            readonly engineName: string;
+            readonly hasUniformsField: boolean;
+            readonly uniformsExpr: IrExpression;
+            readonly calls: (IrExpression & { kind: "call" })[];
+        }
+        const groupsByKey = new Map<string, Group[]>();
+        for (const arm of [...branchExprs, tailExpr]) {
+            const call = unview(arm);
+            if (call.kind !== "call") continue;
+            const engineName = engineCallName(call);
+            if (engineName === undefined) continue;
+            const key = engineProgram.factoredCallKey?.(call);
+            if (key === undefined) continue;
+            const firstArg = call.arguments[0];
+            if (!firstArg || firstArg.spread) continue;
+            const extractedUniforms = objectFields(firstArg.value)?.get(
+                "uniforms",
+            );
+            const hasUniformsField = extractedUniforms !== undefined;
+            const uniformsExpr = extractedUniforms ?? firstArg.value;
+            let list = groupsByKey.get(key);
+            if (!list) {
+                list = [];
+                groupsByKey.set(key, list);
+            }
+            const existing = list.find(
+                (g) =>
+                    g.hasUniformsField === hasUniformsField &&
+                    sameIrExpr(g.uniformsExpr, uniformsExpr),
+            );
+            if (existing) existing.calls.push(call);
+            else
+                list.push({
+                    key,
+                    engineName,
+                    hasUniformsField,
+                    uniformsExpr,
+                    calls: [call],
+                });
+        }
+        for (const list of groupsByKey.values()) {
+            for (const group of list) {
+                if (group.calls.length < 2) continue;
+                const rep = group.calls[0]!;
+                const cachesBefore = this.caches.length;
+                const tempsBefore = this.temporaries;
+                const matParam = this.temporary();
+                const bindings: EngineBinding[] = [];
+                const { value: postCreate, awaitNode } = this.trackAwait(() => {
+                    const args = this.expandEngineArguments(
+                        rep.arguments,
+                        scope,
+                        bindings,
+                        false,
+                        "A spread argument of an engine operation is not spelled.",
+                    );
+                    return this.engine(rep.node, scope).factoredPostCreate(
+                        group.engineName,
+                        args,
+                        rep.node,
+                        rep,
+                        matParam,
+                    );
+                });
+                if (
+                    awaitNode !== undefined ||
+                    bindings.length > 0 ||
+                    !postCreate
+                ) {
+                    this.caches.length = cachesBefore;
+                    this.temporaries = tempsBefore;
+                    continue;
+                }
+                const initName = `bbl_init_${this.temporaries++}`;
+                helpers.push(
+                    `const auto ${initName} = [&](const auto ${matParam}) { ${postCreate} return ${matParam}; };`,
+                );
+                for (const call of group.calls) map.set(call, initName);
+            }
+        }
+        return { map, helpers };
     }
 
     /**
@@ -5168,7 +6775,9 @@ class ProgramEmitter {
                       ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && static_cast<bool>(*t); }()`
                       : optionalOf(optional.value)
                         ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && t->has_value(); }()`
-                        : `${asOperand(operand, CPP_PRECEDENCE.postfix)}.has_value()`,
+                        : handleOf(optional.value) !== undefined
+                          ? `bbl::ir::truthy_optional_engine(${operand.cpp})`
+                          : `${asOperand(operand, CPP_PRECEDENCE.postfix)}.has_value()`,
                 held: "boolean",
             };
         // A struct reference is truthy unless absent; an array always is.
@@ -5187,13 +6796,16 @@ class ProgramEmitter {
                 cpp: `(static_cast<void>(${operand.cpp}), true)`,
                 held: "boolean",
             };
-        // An engine object is truthy, unless its handle names none (`box_engine`).
+        // An engine object is truthy, unless its handle names none (`truthy_engine`).
         if (handleOf(operand.held))
             return {
-                cpp: `bbl::ir::truthy(bbl::ir::box_engine<${this.heldType(operand.held)}>(${operand.cpp}))`,
+                cpp: `bbl::ir::truthy_engine(${operand.cpp})`,
                 held: "boolean",
             };
-        return { cpp: `bbl::ir::truthy(${operand.cpp})`, held: "boolean" };
+        return {
+            cpp: `bbl::ir::truthy(${operand.borrowed ?? operand.cpp})`,
+            held: "boolean",
+        };
     }
 
     /**
@@ -5284,27 +6896,35 @@ class ProgramEmitter {
                 precedence: CPP_PRECEDENCE.unary,
             };
         // A value that may be absent is absent as the one it stands for; a
-        // struct reference that may be undefined is null where it is none.
+        // struct reference that may be absent carries its own inner absent kind.
         const optional = optionalOf(operand.held);
-        // An optional of a struct reference or of an optional: undefined
-        // where none, null where its value is none.
+        const optionalStruct = optional ? structOf(optional.value) : undefined;
+        const innerStructAbsent =
+            optionalStruct !== undefined
+                ? this.nativeStruct(optionalStruct).absent
+                : "none";
+        const innerOpt = optional ? optionalOf(optional.value) : undefined;
         const inner =
             optional &&
-            (structOf(optional.value) !== undefined
-                ? "struct"
-                : optionalOf(optional.value)
-                  ? "optional"
+            (optionalStruct !== undefined && innerStructAbsent !== "none"
+                ? ("struct" as const)
+                : innerOpt
+                  ? ("optional" as const)
                   : undefined);
         if (optional && inner) {
             const value = this.temporary();
             const innerNone =
                 inner === "struct" ? `!*${value}` : `!${value}->has_value()`;
+            const innerAbsent =
+                inner === "struct" ? innerStructAbsent : innerOpt!.absent;
             const test =
                 which === "nullish"
                     ? `!${value}.has_value() || ${innerNone}`
-                    : which === "null"
-                      ? `${value}.has_value() && ${innerNone}`
-                      : `!${value}.has_value()`;
+                    : which === optional.absent
+                      ? `!${value}.has_value()`
+                      : which === innerAbsent
+                        ? `${value}.has_value() && ${innerNone}`
+                        : "false";
             return {
                 cpp: `[&]() { const auto& ${value} = ${operand.cpp}; return ${test}; }()`,
                 held: "boolean",
@@ -5475,6 +7095,11 @@ class ProgramEmitter {
             return cpp;
         };
         if (this.globals.has(local)) {
+            // A read after the function's first one of the constant, in
+            // its C++ scope (`checkedBinding`).
+            const checked = this.checkedBindings.get(local);
+            if (checked?.function === scope.function && !scope.selecting)
+                return { cpp: checked.name, held, identifier: true };
             if (this.statics.has(local)) {
                 this.variableNames.add(name);
                 return {
@@ -5536,14 +7161,231 @@ class ProgramEmitter {
         });
     }
 
-    /** A new inline cache for an access site, declared thread-local at namespace scope. */
-    private cache(kind: "PropertyCache" | "MethodCache"): string {
-        const name = `cache_${this.scopePrefix}${this.caches.length - this.firstCache}`;
-        this.caches.push({
-            name,
-            decl: `thread_local bbl::ir::${kind} ${name};`,
+    /**
+     * Whether a function is a small leaf every unit defines `inline`, with
+     * the shared declarations, so a call of it inlines across units: no
+     * receiver, not async or a generator; numbers and booleans in, one
+     * out; at most `INLINE_LEAF_STATEMENTS` statements of branches, loops,
+     * returns and arithmetic over its own locals and the constants every
+     * unit reads (`constants`), calling only `Math` and other such leaves.
+     * A parameter's default is of those constants alone (`boundDefaults`).
+     */
+    private inlineLeaf(fn: IrFunction): boolean {
+        const known = this.inlineLeaves.get(fn);
+        if (known !== undefined) return known;
+        this.inlineLeaves.set(fn, false);
+        const scalar = (kind: Held): boolean =>
+            kind === "number" || kind === "boolean";
+        const own = (local: IrLocal): boolean =>
+            local.function === fn &&
+            !local.captured &&
+            scalar(this.localHeld(local));
+        // `fixed`: of constants alone, the function's locals aside.
+        const expression = (value: IrExpression, fixed = false): boolean => {
+            if (!scalar(this.heldOf(value))) return false;
+            switch (value.kind) {
+                case "constant":
+                    return true;
+                case "view":
+                    return expression(value.value, fixed);
+                case "local":
+                    return (
+                        (!fixed && own(value.local)) ||
+                        this.constants.has(value.local)
+                    );
+                case "unary":
+                    return (
+                        value.operator !== "typeof" &&
+                        value.operator !== "void" &&
+                        expression(value.operand, fixed)
+                    );
+                case "binary":
+                    return (
+                        value.operator !== "in" &&
+                        value.operator !== "instanceof" &&
+                        expression(value.left, fixed) &&
+                        expression(value.right, fixed)
+                    );
+            }
+            if (fixed) return false;
+            switch (value.kind) {
+                case "logical":
+                    return (
+                        value.operator !== "??" &&
+                        expression(value.left) &&
+                        expression(value.right)
+                    );
+                case "conditional":
+                    return (
+                        expression(value.test) &&
+                        expression(value.then) &&
+                        expression(value.otherwise)
+                    );
+                case "assign":
+                    return (
+                        value.target.kind === "local" &&
+                        own(value.target.local) &&
+                        value.operator !== "??" &&
+                        expression(value.value)
+                    );
+                case "update":
+                    return (
+                        value.target.kind === "local" && own(value.target.local)
+                    );
+                case "call": {
+                    const callee = value.callee;
+                    if (
+                        value.optional ||
+                        !value.arguments.every(
+                            (argument) =>
+                                !argument.spread && expression(argument.value),
+                        )
+                    )
+                        return false;
+                    if (callee.kind === "intrinsic")
+                        return (
+                            callee.receiver === undefined &&
+                            callee.name.startsWith("Math.") &&
+                            callee.name !== "Math.random"
+                        );
+                    // A leaf's missing arguments are its defaults.
+                    return (
+                        callee.kind === "function" &&
+                        callee.receiver === undefined &&
+                        value.arguments.length <=
+                            callee.function.parameters.length &&
+                        callee.function.parameters
+                            .slice(value.arguments.length)
+                            .every((parameter) => parameter.initializer) &&
+                        this.inlineLeaf(callee.function)
+                    );
+                }
+                default:
+                    return false;
+            }
+        };
+        let statements = 0;
+        const block = (body: IrBlock): boolean =>
+            body.statements.every((statement) => {
+                if (++statements > INLINE_LEAF_STATEMENTS) return false;
+                switch (statement.kind) {
+                    case "declare":
+                        return (
+                            own(statement.local) &&
+                            (!statement.initializer ||
+                                expression(statement.initializer))
+                        );
+                    case "expression":
+                        return expression(statement.value);
+                    case "return":
+                        return (
+                            statement.value !== undefined &&
+                            expression(statement.value)
+                        );
+                    case "if":
+                        return (
+                            expression(statement.test) &&
+                            block(statement.then) &&
+                            (!statement.otherwise || block(statement.otherwise))
+                        );
+                    case "block":
+                        return block(statement.body);
+                    case "loop":
+                        return (
+                            (!statement.test || expression(statement.test)) &&
+                            (!statement.update ||
+                                expression(statement.update)) &&
+                            block(statement.body)
+                        );
+                    case "break":
+                    case "continue":
+                        return true;
+                    default:
+                        return false;
+                }
+            });
+        const answer =
+            fn !== this.program.entry &&
+            !fn.owner &&
+            !fn.async &&
+            !fn.generator &&
+            !this.constructors.has(fn) &&
+            !this.withSelf.has(fn) &&
+            this.cellCaptures(fn).length === 0 &&
+            this.storage.reachable(fn) &&
+            scalar(held(this.resultRepresentation(fn))) &&
+            fn.parameters.every(
+                (parameter) =>
+                    !parameter.rest &&
+                    (!parameter.initializer ||
+                        expression(parameter.initializer, true)) &&
+                    own(parameter.local),
+            ) &&
+            block(fn.body);
+        this.inlineLeaves.set(fn, answer);
+        return answer;
+    }
+
+    /**
+     * Whether a function's body takes its defaulted parameters bound, as
+     * numbers and booleans: a leaf (`inlineLeaf`), whose defaults are
+     * constants. A call that gives each of them a number or a boolean calls
+     * the body; any other calls the overload that binds the defaults
+     * (`defaultsOverload`), as it would call another function.
+     */
+    private boundDefaults(fn: IrFunction): boolean {
+        return (
+            fn.parameters.some((parameter) => parameter.initializer) &&
+            this.inlineLeaf(fn)
+        );
+    }
+
+    /** Whether a parameter is taken absent where its argument is undefined, its default bound by the prologue. */
+    private defaultedInput(parameter: IrParameter): boolean {
+        return (
+            parameter.initializer !== undefined &&
+            !this.boundDefaults(parameter.local.function)
+        );
+    }
+
+    /** The head of `defaultsOverload`. */
+    private defaultsHead(fn: IrFunction): string {
+        const parameters = fn.parameters.map((parameter) => {
+            const type = this.heldType(this.localHeld(parameter.local));
+            const name = this.localName(parameter.local);
+            return parameter.initializer
+                ? `[[maybe_unused]] std::optional<${type}> ${name}_in`
+                : `[[maybe_unused]] ${type} ${name}`;
         });
-        return name;
+        return `${this.heldType(held(this.resultRepresentation(fn)))} ${this.functionNames.get(fn)!}(${parameters.join(", ")})`;
+    }
+
+    /**
+     * The overload of a function whose body takes its defaults bound
+     * (`boundDefaults`): each defaulted parameter as every call of a
+     * defaulted parameter spells it, absent where undefined, the body
+     * called with the default there.
+     */
+    private defaultsOverload(fn: IrFunction, scope: Scope): string[] {
+        const bound = fn.parameters.map((parameter) => {
+            const name = this.localName(parameter.local);
+            if (!parameter.initializer) return name;
+            const kind = this.localHeld(parameter.local);
+            return `${name}_in.has_value() ? *${name}_in : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`;
+        });
+        return [
+            `${this.defaultsHead(fn)} {`,
+            `${indentUnit}return ${this.functionNames.get(fn)!}(${bound.join(", ")});`,
+            "}",
+            "",
+        ];
+    }
+
+    /** A new inline cache for an access site: its accessor's call (`siteCacheDeclarations`). */
+    private cache(kind: CacheSite["kind"]): string {
+        const name = `cache_${this.scopePrefix}${this.caches.length - this.firstCache}`;
+        this.caches.push({ name, kind });
+        return `${name}()`;
     }
 
     /**
@@ -5718,7 +7560,7 @@ class ProgramEmitter {
         const type = parameter.rest
             ? "bbl::ir::Value"
             : this.heldType(this.localHeld(parameter.local));
-        return parameter.initializer ? `std::optional<${type}>` : type;
+        return this.defaultedInput(parameter) ? `std::optional<${type}>` : type;
     }
 
     /**
@@ -5806,25 +7648,27 @@ class ProgramEmitter {
     }
 
     /**
-     * An argument for a reference parameter: a read of a global, a cell, or
-     * any non-local expression (such as a struct field or array element that
-     * the call could overwrite or reallocate) is copied; for an rvalue
-     * temporary, C++17 copy elision makes this free.
+     * An argument for a reference parameter, `cpp` of C++ type `type` read
+     * off `operand` (the argument, or the closure whose capture it is): a
+     * read of a global, a cell, or any non-local expression (such as a
+     * struct field or array element that the call could overwrite or
+     * reallocate) is copied; for an rvalue temporary, C++17 copy elision
+     * makes this free.
      */
     private referenceArgument(
         operand: Operand,
         cpp: string,
-        kind: Held,
+        type: string,
     ): string {
         const local = operand.local;
         return !local || this.globals.has(local) || this.celled(local)
-            ? `${this.heldType(kind)}(${cpp})`
+            ? `${type}(${cpp})`
             : cpp;
     }
 
     private parameterName(parameter: IrParameter): string {
         const name = this.localName(parameter.local);
-        return parameter.initializer || this.celled(parameter.local)
+        return this.defaultedInput(parameter) || this.celled(parameter.local)
             ? `${name}_in`
             : name;
     }
@@ -5835,21 +7679,35 @@ class ProgramEmitter {
         return !this.celled(local) && containerOf(kind);
     }
 
-    /** Whether `fn` only reads `local`'s elements and length: no store, call or other use. */
+    /**
+     * Whether `fn` only reads `local`'s elements and length, or loops over
+     * it (`for...of`, not `for await`): no store, call or other use.
+     */
     private readsOnly(local: IrLocal, fn: IrFunction): boolean {
         let reads = 0;
         const elementReads = new Set<IrExpression>();
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "local" && expression.local === local)
-                reads++;
-            const object =
-                (expression.kind === "element" && !expression.optional) ||
-                (expression.kind === "property" && expression.name === "length")
-                    ? unview(expression.object)
-                    : undefined;
-            if (object?.kind === "local" && object.local === local)
-                elementReads.add(object);
-        });
+        const read = (object: IrExpression): void => {
+            const value = unview(object);
+            if (value.kind === "local" && value.local === local)
+                elementReads.add(value);
+        };
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "local" && expression.local === local)
+                    reads++;
+                if (
+                    (expression.kind === "element" && !expression.optional) ||
+                    (expression.kind === "property" &&
+                        expression.name === "length")
+                )
+                    read(expression.object);
+            },
+            (statement) => {
+                if (statement.kind === "for-of" && !statement.await)
+                    read(statement.iterable);
+            },
+        );
         return reads === elementReads.size;
     }
 
@@ -5904,6 +7762,24 @@ class ProgramEmitter {
         return `${this.heldType(held(this.resultRepresentation(fn)))} ${this.functionNames.get(fn)!}(${this.parameterList(fn)})`;
     }
 
+    /** The body of a function of `StackStructs.functions`, which returns its native struct by value. */
+    private stackResultName(fn: IrFunction): string {
+        return `${this.functionNames.get(fn)!}_struct`;
+    }
+
+    private stackResultHead(fn: IrFunction): string {
+        return `${this.stackStructType(held(this.resultRepresentation(fn)))} ${this.stackResultName(fn)}(${this.parameterList(fn)})`;
+    }
+
+    /** A function's inputs as its parameter list names them: its cells, its receiver, its parameters. */
+    private inputNames(fn: IrFunction): string[] {
+        return [
+            ...this.cellCaptures(fn).map((local) => this.localName(local)),
+            ...(this.withSelf.has(fn) ? ["self"] : []),
+            ...fn.parameters.map((parameter) => this.parameterName(parameter)),
+        ];
+    }
+
     /** What an async function's coroutine settles its promise with: its native result (`IrStorage.settled`), else a value. */
     private settledHeld(fn: IrFunction): Held {
         const settled = this.storage.settled(fn);
@@ -5945,7 +7821,8 @@ class ProgramEmitter {
     private parameterPrologue(fn: IrFunction, scope: Scope): string[] {
         return fn.parameters.flatMap((parameter) => {
             const local = parameter.local;
-            if (!parameter.initializer && !this.celled(local)) return [];
+            const defaulted = this.defaultedInput(parameter);
+            if (!defaulted && !this.celled(local)) return [];
             const kind = parameter.rest ? "value" : this.localHeld(local);
             const input = this.parameterName(parameter);
             // Forwarding an optional struct can supply an empty reference
@@ -5956,8 +7833,8 @@ class ProgramEmitter {
                 this.nativeStruct(struct).absent === "undefined"
                     ? `${input}.has_value() && *${input}`
                     : `${input}.has_value()`;
-            const value = parameter.initializer
-                ? `${supplied} ? bbl::js::take_temporary(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
+            const value = defaulted
+                ? `${supplied} ? bbl::js::take_temporary(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer!, kind, scope)})`
                 : `bbl::js::take_temporary(${input})`;
             return [this.declaration(local, value)];
         });
@@ -6004,13 +7881,21 @@ class ProgramEmitter {
                 this.unchanging.has(value),
             copyVariable: this.variableNames.has(value),
         });
+        const element = this.typedHandles.get(local);
+        if (element !== undefined)
+            return `${declared} [[maybe_unused]] bbl::js::TypedArray<${element}> ${name}_typed = bbl::ir::typed_array<${element}>(${name}, "A typed array");`;
         return this.stringIndexes.has(local)
             ? `${declared} ${this.stringIndex(local)}`
             : declared;
     }
 
     private functionBody(fn: IrFunction, scope: Scope): string[] {
+        if (!this.storage.reachable(fn))
+            return [
+                'throw bbl::ir::Unsupported("Unreachable function invoked.");',
+            ];
         this.findStringIndexes(fn);
+        this.findTypedHandles(fn);
         return [
             ...this.parameterPrologue(fn, scope),
             ...fn.parameters.flatMap((parameter) =>
@@ -6048,6 +7933,62 @@ class ProgramEmitter {
     private stringIndex(local: IrLocal): string {
         const name = this.localName(local);
         return `bbl::js::StringIndex ${name}_units(${name});`;
+    }
+
+    /**
+     * The typed arrays a function makes (`new Float32Array(n)`) and holds
+     * as values in locals of its own that nothing reassigns or captures,
+     * where it indexes them by number: each one's elements are read and
+     * written through a native handle declared with the local
+     * (`declaration`), which shares them. The value stays the one object
+     * every other use takes, so its identity and its other properties are
+     * the object's.
+     */
+    private findTypedHandles(fn: IrFunction): void {
+        const indexed = (object: IrExpression, index: IrExpression): void => {
+            const read = unview(object);
+            if (read.kind !== "local") return;
+            const local = read.local;
+            const made = localInitializer(local);
+            const created = made && unview(made);
+            const element =
+                created?.kind === "new-intrinsic"
+                    ? typedArrayClassElementCpp(created.name)
+                    : undefined;
+            if (
+                element !== undefined &&
+                local.function === fn &&
+                !local.reassigned &&
+                !local.captured &&
+                !this.globals.has(local) &&
+                this.localHeld(local) === "value" &&
+                this.heldOf(index) === "number"
+            )
+                this.typedHandles.set(local, element);
+        };
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "element" && !expression.optional)
+                indexed(expression.object, expression.index);
+            else if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update") &&
+                expression.target.kind === "element"
+            )
+                indexed(expression.target.object, expression.target.index);
+        });
+    }
+
+    /** The native handle of the typed array `object` reads off a local of the function being spelled (`findTypedHandles`); undefined for another object. */
+    private typedHandle(
+        object: IrExpression,
+        scope: Scope,
+    ): string | undefined {
+        const read = unview(object);
+        return read.kind === "local" &&
+            read.local.function === scope.function &&
+            this.typedHandles.has(read.local)
+            ? `${this.localName(read.local)}_typed`
+            : undefined;
     }
 
     /** Whether a block unconditionally leaves the function by `return` or `throw` on every C++ path. */
@@ -6140,12 +8081,30 @@ class ProgramEmitter {
             fn.async && !fn.generator ? this.settledHeld(fn) : result,
         );
         if (fn.generator) return this.generatorDefinition(fn, scope);
+        // A body returning its struct by value, and the function allocating
+        // it for the calls and values that hold a reference.
+        if (this.stackStructs.functions.has(fn))
+            return [
+                `${this.stackResultHead(fn)} {`,
+                ...indent(
+                    this.functionBody(fn, { ...scope, stackResult: true }),
+                ),
+                "}",
+                "",
+                `${this.functionHead(fn)} {`,
+                `${indentUnit}return bbl::js::make_ref<${this.stackStructType(result)}>(${this.stackResultName(fn)}(${this.inputNames(fn).join(", ")}));`,
+                "}",
+                "",
+            ];
         if (!fn.async)
             return [
                 `${this.functionHead(fn)} {`,
                 ...indent(this.recentStrings(fn, this.functionBody(fn, scope))),
                 "}",
                 "",
+                ...(this.boundDefaults(fn)
+                    ? this.defaultsOverload(fn, scope)
+                    : []),
             ];
         // An async function: a coroutine settling its promise, which the
         // function returns as an object; one each `await` of whose call
@@ -6158,11 +8117,7 @@ class ProgramEmitter {
                 `An async function's result is held as ${formatHeld(result)}, not as its promise.`,
             );
         const coroutine = `${this.functionNames.get(fn)!}_async`;
-        const inputs = [
-            ...this.cellCaptures(fn).map((local) => this.localName(local)),
-            ...(this.withSelf.has(fn) ? ["self"] : []),
-            ...fn.parameters.map((parameter) => this.parameterName(parameter)),
-        ];
+        const inputs = this.inputNames(fn);
         return [
             `${this.coroutineHead(fn)} {`,
             ...indent(this.functionBody(fn, scope)),
@@ -6243,48 +8198,32 @@ class ProgramEmitter {
         ];
     }
 
-    /** Statements clearing every non-lazy thread-local global and inline cache on realm teardown. */
-    private realmExitResets(options?: {
-        readonly skipGlobals?: boolean;
-        readonly skipAllCaches?: boolean;
-        readonly extraResets?: readonly string[];
-        readonly localCacheStart?: number;
-    }): string[] {
+    /** Statements clearing every non-lazy thread-local global on realm teardown. */
+    private globalResets(): string[] {
         const resets: string[] = [];
-        const seen = new Set<string>();
-        const reset = (name: string): void => {
-            if (seen.has(name)) return;
-            seen.add(name);
-            resets.push(`${name} = {};`);
-        };
-        if (!options?.skipGlobals) {
-            for (const local of this.globals) {
-                if (!this.lazyGlobal(local)) reset(this.localName(local));
-            }
-            if (this.engineProgram?.facts.engineLocal)
-                reset(STORED_ENGINE_HANDLE_CPP);
-        }
-        const start = options?.skipAllCaches
-            ? (options.localCacheStart ?? this.caches.length)
-            : 0;
-        for (let index = start; index < this.caches.length; ++index)
-            reset(this.caches[index]!.name);
-        if (options?.extraResets) resets.push(...options.extraResets);
+        for (const local of this.globals)
+            if (!this.lazyGlobal(local) && !this.constants.has(local))
+                resets.push(`${this.localName(local)} = {};`);
+        if (this.engineProgram?.facts.engineLocal)
+            resets.push(`${STORED_ENGINE_HANDLE_CPP} = {};`);
         return resets;
     }
 
-    /** Wraps an already-emitted entry body with its realm-exit reset registration. */
+    /**
+     * Wraps an already-emitted entry body with its realm-exit reset
+     * registration: `resets`, by default a single unit's globals and inline
+     * caches.
+     */
     private wrapEntry(
         body: readonly string[],
-        resetOptions?: {
-            readonly skipGlobals?: boolean;
-            readonly skipAllCaches?: boolean;
-            readonly extraResets?: readonly string[];
-            readonly localCacheStart?: number;
-        },
+        resets: readonly string[] = [
+            ...this.globalResets(),
+            ...(this.caches.length > 0
+                ? [`${siteCachesName("main.cpp")}::reset();`]
+                : []),
+        ],
     ): string[] {
         const entry = this.program.entry;
-        const resets = this.realmExitResets(resetOptions);
         const setup =
             resets.length > 0
                 ? [`bbl::ir::on_realm_exit([] { ${resets.join(" ")} });`]
@@ -6300,14 +8239,10 @@ class ProgramEmitter {
     }
 
     /** The entry; a module awaiting at its top level is a coroutine. */
-    private entryDefinition(resetOptions?: {
-        readonly skipAllCaches?: boolean;
-        readonly extraResets?: readonly string[];
-        readonly localCacheStart?: number;
-    }): string[] {
+    private entryDefinition(): string[] {
         const entry = this.program.entry;
         const scope = this.scopeOf(entry, entry.async ? "value" : "void");
-        return this.wrapEntry(this.functionBody(entry, scope), resetOptions);
+        return this.wrapEntry(this.functionBody(entry, scope));
     }
 
     /** Record that an IR `await` at `node` was emitted inside all active tracking scopes. */
@@ -6366,12 +8301,683 @@ class ProgramEmitter {
      */
     private block(block: IrBlock, scope: Scope): string[] {
         this.openBlocks.push(block);
+        const checked = this.checkedBindings.size;
         try {
             return this.blockStatements(block, scope);
         } finally {
             this.openBlocks.pop();
             if (this.engineBlock === block) this.engineBlock = "closed";
+            this.forgetCheckedBindings(checked);
         }
+    }
+
+    /** Forgets the checked bindings that joined after the first `count`: their C++ scope ended. */
+    private forgetCheckedBindings(count: number): void {
+        const joined = [...this.checkedBindings.keys()].slice(count);
+        for (const local of joined) this.checkedBindings.delete(local);
+    }
+
+    /**
+     * Whether a function may keep the reference a read of a global's
+     * binding gives: a constant held as a number, a boolean, a string or
+     * a native array, whose reads no emission moves out of the statement
+     * that spells them.
+     */
+    private checkedConstant(local: IrLocal): boolean {
+        if (
+            !this.globals.has(local) ||
+            this.statics.has(local) ||
+            local.reassigned ||
+            this.isEngineLocal(local) ||
+            this.engineProgram?.facts.surfaceCanvases.has(local)
+        )
+            return false;
+        const kind = this.localHeld(local);
+        return (
+            kind === "number" ||
+            kind === "boolean" ||
+            kind === "string" ||
+            typedOf(kind) !== undefined ||
+            elementsOf(kind) !== undefined
+        );
+    }
+
+    /**
+     * The checked constant (`checkedConstant`) whose read is the first
+     * thing running a statement does that a program can observe: before
+     * it, the statement reads only its function's own locals and the
+     * constants every unit reads, and computes numbers from them.
+     */
+    private leadingBinding(
+        statement: IrStatement,
+        fn: IrFunction,
+    ): IrLocal | undefined {
+        const scalar = (value: IrExpression): boolean => {
+            const kind = this.heldOf(value);
+            return kind === "number" || kind === "boolean";
+        };
+        const plain = (local: IrLocal): boolean =>
+            this.constants.has(local) ||
+            (local.function === fn &&
+                !local.captured &&
+                !this.globals.has(local) &&
+                !this.isEngineLocal(local));
+        // The constant an expression reads first, "none" where it runs
+        // nothing a program observes, undefined where something else is first.
+        const first = (value: IrExpression): IrLocal | "none" | undefined => {
+            switch (value.kind) {
+                case "constant":
+                    return "none";
+                case "view":
+                    return first(value.value);
+                case "local":
+                    return this.checkedConstant(value.local)
+                        ? value.local
+                        : plain(value.local)
+                          ? "none"
+                          : undefined;
+                case "unary": {
+                    if (
+                        value.operator === "typeof" ||
+                        value.operator === "void"
+                    )
+                        return undefined;
+                    const operand = first(value.operand);
+                    return operand === "none" && !scalar(value.operand)
+                        ? undefined
+                        : operand;
+                }
+                case "binary": {
+                    if (
+                        value.operator === "in" ||
+                        value.operator === "instanceof"
+                    )
+                        return undefined;
+                    const left = first(value.left);
+                    if (left !== "none") return left;
+                    const right = first(value.right);
+                    if (right !== "none") return right;
+                    return scalar(value.left) && scalar(value.right)
+                        ? "none"
+                        : undefined;
+                }
+                case "logical": {
+                    const left = first(value.left);
+                    return left === "none" ? undefined : left;
+                }
+                case "conditional": {
+                    const test = first(value.test);
+                    return test === "none" ? undefined : test;
+                }
+                case "property": {
+                    if (value.optional) return undefined;
+                    const object = first(value.object);
+                    return object === "none" ? undefined : object;
+                }
+                case "element": {
+                    if (value.optional) return undefined;
+                    const object = first(value.object);
+                    if (object !== "none") return object;
+                    const index = first(value.index);
+                    return index === "none" ? undefined : index;
+                }
+                case "call": {
+                    const callee = value.callee;
+                    if (value.optional) return undefined;
+                    if (callee.kind === "intrinsic") {
+                        // A method reads its receiver, which may throw,
+                        // before its arguments.
+                        if (callee.receiver !== undefined) {
+                            const receiver = first(callee.receiver);
+                            return receiver === "none" ? undefined : receiver;
+                        }
+                    } else if (
+                        callee.kind !== "function" ||
+                        callee.receiver !== undefined
+                    )
+                        return undefined;
+                    for (const argument of value.arguments) {
+                        if (argument.spread) return undefined;
+                        const given = first(argument.value);
+                        if (given !== "none") return given;
+                    }
+                    return callee.kind === "intrinsic" &&
+                        callee.name.startsWith("Math.") &&
+                        callee.name !== "Math.random" &&
+                        value.arguments.every((argument) =>
+                            scalar(argument.value),
+                        )
+                        ? "none"
+                        : undefined;
+                }
+                case "assign": {
+                    const target = value.target;
+                    if (
+                        value.operator === "&&" ||
+                        value.operator === "||" ||
+                        value.operator === "??"
+                    )
+                        return undefined;
+                    // An element store checks its object and key, and a
+                    // compound one reads the element, before the value.
+                    if (target.kind === "element") {
+                        const object = first(target.object);
+                        if (object !== "none") return object;
+                        const index = first(target.index);
+                        return index === "none" ? undefined : index;
+                    }
+                    if (target.kind !== "local" || !plain(target.local))
+                        return undefined;
+                    const stored = first(value.value);
+                    return stored === "none" ? undefined : stored;
+                }
+                default:
+                    return undefined;
+            }
+        };
+        const lead = (value: IrExpression | undefined): IrLocal | undefined => {
+            const read = value && first(value);
+            return read === "none" ? undefined : read;
+        };
+        switch (statement.kind) {
+            case "expression":
+                return lead(statement.value);
+            case "declare":
+                return this.constants.has(statement.local) ||
+                    this.storage.calledOnly(statement.local)
+                    ? undefined
+                    : lead(statement.initializer);
+            case "return":
+                return lead(statement.value);
+            case "if":
+                return lead(statement.test);
+            case "loop":
+                return statement.testAfter ? undefined : lead(statement.test);
+            default:
+                return undefined;
+        }
+    }
+
+    /**
+     * The statements that read a checked constant first
+     * (`leadingBinding`), each with it: the first such statement of each
+     * constant the statements from it on read again, in a function that
+     * runs to its end in one go. The read is spelled once, ahead of the
+     * statement, where JavaScript makes it; the reads after it, in the
+     * statement's C++ scope, name its reference (`checkedBinding`), with
+     * no check of a binding its first read found initialized.
+     */
+    private leadingBindings(
+        statements: readonly IrStatement[],
+        scope: Scope,
+    ): ReadonlyMap<IrStatement, IrLocal> {
+        const leading = new Map<IrStatement, IrLocal>();
+        const fn = scope.function;
+        if (
+            scope.selecting ||
+            fn.async ||
+            fn.generator ||
+            fn === this.program.entry ||
+            this.program.startup.includes(fn)
+        )
+            return leading;
+        const found = new Set<IrLocal>();
+        statements.forEach((statement, index) => {
+            const local = this.leadingBinding(statement, fn);
+            if (!local || found.has(local)) return;
+            let reads = 0;
+            walker((expression) => {
+                if (expression.kind === "local" && expression.local === local)
+                    reads++;
+            }).block({ statements: statements.slice(index) });
+            if (reads < 2) return;
+            found.add(local);
+            leading.set(statement, local);
+        });
+        return leading;
+    }
+
+    /** The read of `local` ahead of the statement it leads (`leadingBindings`), none where the scope read it already. */
+    private checkedBinding(local: IrLocal, scope: Scope): string[] {
+        if (this.checkedBindings.has(local)) return [];
+        const name = this.temporary();
+        this.checkedBindings.set(local, { name, function: scope.function });
+        return [
+            `[[maybe_unused]] auto& ${name} = ${this.localName(local)}.ref(${stringLiteral(local.name)});`,
+        ];
+    }
+
+    /**
+     * Emits a straight-line sequence of statements, applying pure `PropertyCache`
+     * CSE across maximal side-effect-free runs of statements.
+     */
+    private spellStraightLine(
+        statements: readonly IrStatement[],
+        scope: Scope,
+        ownScope: boolean,
+    ): string[] {
+        // The statements' C++ scope is the block's own: a reference one
+        // declares serves those after it (`leadingBindings`).
+        const leading = ownScope
+            ? this.leadingBindings(statements, scope)
+            : undefined;
+        const emitSingle = (statement: IrStatement, s: Scope): string[] =>
+            refusalUnit(
+                statementUnit(statement),
+                () => {
+                    const local = s.selecting
+                        ? undefined
+                        : leading?.get(statement);
+                    if (!local) return this.statement(statement, s);
+                    const checked = this.checkedBindings.size;
+                    try {
+                        return [
+                            ...this.checkedBinding(local, s),
+                            ...this.statement(statement, s),
+                        ];
+                    } catch (error) {
+                        // A refused statement spells nothing.
+                        this.forgetCheckedBindings(checked);
+                        throw error;
+                    }
+                },
+                () => [],
+            );
+        if (statements.length === 0 || scope.selectorValues)
+            return statements.flatMap((s) => emitSingle(s, scope));
+
+        interface StmtCseInfo {
+            readonly pure: boolean;
+            readonly declaredLocal?: IrLocal;
+            readonly mutatedLocals: ReadonlySet<IrLocal>;
+            readonly reads: readonly {
+                readonly key: string;
+                readonly root: IrLocal;
+                readonly unconditional: boolean;
+            }[];
+        }
+
+        const isPrimitiveHeld = (h: Held): boolean =>
+            h === "number" ||
+            h === "string" ||
+            h === "boolean" ||
+            h === "bigint";
+        const isPrimitiveOrOptionalHeld = (h: Held): boolean => {
+            if (isPrimitiveHeld(h)) return true;
+            const opt = optionalOf(h);
+            return opt !== undefined && isPrimitiveHeld(opt.value);
+        };
+
+        const analyzeStmt = (stmt: IrStatement): StmtCseInfo => {
+            if (
+                stmt.kind !== "declare" &&
+                stmt.kind !== "expression" &&
+                stmt.kind !== "return"
+            )
+                return { pure: false, mutatedLocals: new Set(), reads: [] };
+            const mutatedLocals = new Set<IrLocal>();
+            const reads: {
+                readonly key: string;
+                readonly root: IrLocal;
+                readonly unconditional: boolean;
+            }[] = [];
+            const walk = (
+                expr: IrExpression,
+                unconditional: boolean,
+            ): boolean => {
+                const e = unview(expr);
+                switch (e.kind) {
+                    case "constant":
+                    case "local":
+                    case "this":
+                    case "closure":
+                        return true;
+                    case "property": {
+                        if (
+                            !this.isPureSelectorProperty(e.name) ||
+                            this.isHostOrEngineReceiver(e.object)
+                        )
+                            return false;
+                        if (!walk(e.object, unconditional)) return false;
+                        if (!e.optional) {
+                            const info = directSelectorReadInfo(e);
+                            if (
+                                info &&
+                                !this.celled(info.root) &&
+                                info.receivers.every(
+                                    (r) => !this.isHostOrEngineReceiver(r),
+                                )
+                            )
+                                reads.push({
+                                    key: info.key,
+                                    root: info.root,
+                                    unconditional,
+                                });
+                        }
+                        return true;
+                    }
+                    case "element": {
+                        const objHeld = this.heldOf(e.object);
+                        const idxHeld = this.heldOf(e.index);
+                        return (
+                            (elementsOf(objHeld) !== undefined ||
+                                typedOf(objHeld) !== undefined ||
+                                dictionaryOf(objHeld) !== undefined) &&
+                            (idxHeld === "number" || idxHeld === "string") &&
+                            walk(e.object, unconditional) &&
+                            walk(e.index, unconditional)
+                        );
+                    }
+                    case "binary":
+                        return (
+                            (e.operator === "===" ||
+                                e.operator === "!==" ||
+                                (e.operator !== "instanceof" &&
+                                    e.operator !== "in" &&
+                                    isPrimitiveOrOptionalHeld(
+                                        this.heldOf(e.left),
+                                    ) &&
+                                    isPrimitiveOrOptionalHeld(
+                                        this.heldOf(e.right),
+                                    ))) &&
+                            walk(e.left, unconditional) &&
+                            walk(e.right, unconditional)
+                        );
+                    case "unary":
+                        return (
+                            (e.operator === "!" ||
+                                e.operator === "typeof" ||
+                                e.operator === "void" ||
+                                isPrimitiveOrOptionalHeld(
+                                    this.heldOf(e.operand),
+                                )) &&
+                            walk(e.operand, unconditional)
+                        );
+                    case "logical":
+                        return (
+                            walk(e.left, unconditional) && walk(e.right, false)
+                        );
+                    case "conditional":
+                        return (
+                            walk(e.test, unconditional) &&
+                            walk(e.then, false) &&
+                            walk(e.otherwise, false)
+                        );
+                    case "optional-chain":
+                        return walk(e.value, false);
+                    case "template":
+                        return e.values.every(
+                            (v) =>
+                                isPrimitiveOrOptionalHeld(this.heldOf(v)) &&
+                                walk(v, unconditional),
+                        );
+                    case "array":
+                        return e.elements.every(
+                            (el) =>
+                                !el ||
+                                (!el.spread && walk(el.value, unconditional)),
+                        );
+                    case "object":
+                        return e.fields.every((v) => walk(v, unconditional));
+                    case "object-members":
+                        return e.members.every(
+                            (m) =>
+                                m.kind === "field" &&
+                                walk(m.value, unconditional),
+                        );
+                    case "assign":
+                        if (
+                            e.target.kind === "local" &&
+                            !this.celled(e.target.local) &&
+                            (e.operator === undefined ||
+                                (isPrimitiveHeld(this.heldOf(e.target.local)) &&
+                                    isPrimitiveHeld(this.heldOf(e.value))))
+                        ) {
+                            mutatedLocals.add(e.target.local);
+                            const rhsUnconditional =
+                                unconditional &&
+                                e.operator !== "&&" &&
+                                e.operator !== "||" &&
+                                e.operator !== "??";
+                            return walk(e.value, rhsUnconditional);
+                        }
+                        return false;
+                    case "update":
+                        if (
+                            e.target.kind === "local" &&
+                            !this.celled(e.target.local) &&
+                            isPrimitiveOrOptionalHeld(
+                                this.heldOf(e.target.local),
+                            )
+                        ) {
+                            mutatedLocals.add(e.target.local);
+                            return true;
+                        }
+                        return false;
+                    default:
+                        return false;
+                }
+            };
+            const ok =
+                stmt.kind === "declare"
+                    ? !stmt.initializer || walk(stmt.initializer, true)
+                    : stmt.kind === "expression"
+                      ? walk(stmt.value, true)
+                      : !stmt.value || walk(stmt.value, true);
+            if (!ok)
+                return { pure: false, mutatedLocals: new Set(), reads: [] };
+            return {
+                pure: true,
+                ...(stmt.kind === "declare"
+                    ? { declaredLocal: stmt.local }
+                    : {}),
+                mutatedLocals,
+                reads,
+            };
+        };
+
+        const infos = statements.map(analyzeStmt);
+        const out: string[] = [];
+        let segStart = -1;
+        let segRoots = new Set<IrLocal>();
+
+        const flushSegment = (endExclusive: number): void => {
+            if (segStart < 0 || segStart >= endExclusive) {
+                segStart = -1;
+                segRoots = new Set();
+                return;
+            }
+            const excludedRoots = new Set<IrLocal>();
+            for (let k = segStart; k < endExclusive; k++) {
+                const info = infos[k]!;
+                if (info.declaredLocal) excludedRoots.add(info.declaredLocal);
+                for (const m of info.mutatedLocals) excludedRoots.add(m);
+            }
+            const counts = new Map<
+                string,
+                { count: number; unconditional: boolean }
+            >();
+            for (let k = segStart; k < endExclusive; k++) {
+                for (const r of infos[k]!.reads) {
+                    if (excludedRoots.has(r.root)) continue;
+                    const prev = counts.get(r.key);
+                    if (prev) {
+                        prev.count++;
+                        if (r.unconditional) prev.unconditional = true;
+                    } else {
+                        counts.set(r.key, {
+                            count: 1,
+                            unconditional: r.unconditional,
+                        });
+                    }
+                }
+            }
+            const allowedKeys = new Set<string>();
+            for (const [key, stat] of counts)
+                if (stat.count >= 2 && stat.unconditional) allowedKeys.add(key);
+
+            if (allowedKeys.size === 0) {
+                for (let k = segStart; k < endExclusive; k++)
+                    out.push(...emitSingle(statements[k]!, scope));
+            } else {
+                const selectorValues: SelectorValueCache = {
+                    entries: new Map(),
+                    localIndex: false,
+                    allowedKeys,
+                };
+                scope.selectorReads ??= new Map();
+                scope.dispatchers ??= new Map();
+                const cseScope: Scope = {
+                    ...scope,
+                    selectorValues,
+                    selecting: true,
+                };
+                const body: string[] = [];
+                for (let k = segStart; k < endExclusive; k++)
+                    body.push(...emitSingle(statements[k]!, cseScope));
+                if (selectorValues.entries.size > 0)
+                    out.push(
+                        ...this.selectorValuePrologue(selectorValues.entries),
+                    );
+                out.push(...body);
+            }
+            segStart = -1;
+            segRoots = new Set();
+        };
+
+        const lastReadIndex = new Map<IrLocal, number>();
+        for (let i = 0; i < infos.length; i++) {
+            const info = infos[i]!;
+            if (!info.pure) continue;
+            for (const r of info.reads) lastReadIndex.set(r.root, i);
+        }
+
+        for (let i = 0; i < statements.length; i++) {
+            const info = infos[i]!;
+            if (!info.pure) {
+                flushSegment(i);
+                out.push(...emitSingle(statements[i]!, scope));
+                continue;
+            }
+            if (
+                segStart >= 0 &&
+                [...info.mutatedLocals].some((m) => segRoots.has(m))
+            )
+                flushSegment(i);
+            if (segStart < 0) segStart = i;
+            for (const r of info.reads) segRoots.add(r.root);
+            const declaredUsedLater =
+                info.declaredLocal !== undefined &&
+                (lastReadIndex.get(info.declaredLocal) ?? -1) > i;
+            if (
+                declaredUsedLater ||
+                info.mutatedLocals.size > 0 ||
+                statements[i]!.kind === "return"
+            )
+                flushSegment(i + 1);
+        }
+        flushSegment(statements.length);
+        return out;
+    }
+
+    /**
+     * Emits an `if / else if / else` statement chain, hoisting repeated pure
+     * `PropertyCache` reads across branch tests into a scoped lazy cache block.
+     */
+    private ifStatement(
+        statement: IrStatement & { kind: "if" },
+        scope: Scope,
+    ): string[] {
+        const branches: { test: IrExpression; then: IrBlock }[] = [];
+        let tail: IrBlock | undefined;
+        let current: IrStatement & { kind: "if" } = statement;
+        for (;;) {
+            branches.push({ test: current.test, then: current.then });
+            if (
+                current.otherwise &&
+                current.otherwise.statements.length === 1 &&
+                current.otherwise.statements[0]!.kind === "if"
+            ) {
+                current = current.otherwise.statements[0]!;
+                continue;
+            }
+            tail = current.otherwise;
+            break;
+        }
+        let selectorValues: SelectorValueCache | undefined;
+        if (branches.length >= 2 && this.canHoistSelectorValues(branches)) {
+            const counts = new Map<string, number>();
+            const countReads = (expr: IrExpression): void => {
+                const e = unview(expr);
+                switch (e.kind) {
+                    case "property": {
+                        countReads(e.object);
+                        if (
+                            !e.optional &&
+                            this.isPureSelectorProperty(e.name)
+                        ) {
+                            const info = directSelectorReadInfo(e);
+                            if (
+                                info &&
+                                info.receivers.every(
+                                    (r) => !this.isHostOrEngineReceiver(r),
+                                )
+                            )
+                                counts.set(
+                                    info.key,
+                                    (counts.get(info.key) ?? 0) + 1,
+                                );
+                        }
+                        return;
+                    }
+                    case "optional-chain":
+                        countReads(e.value);
+                        return;
+                    case "logical":
+                    case "binary":
+                        countReads(e.left);
+                        countReads(e.right);
+                        return;
+                    case "unary":
+                        countReads(e.operand);
+                        return;
+                }
+            };
+            for (const branch of branches) countReads(branch.test);
+            const allowedKeys = new Set<string>();
+            for (const [key, count] of counts)
+                if (count >= 2) allowedKeys.add(key);
+            if (allowedKeys.size > 0)
+                selectorValues = {
+                    entries: new Map(),
+                    localIndex: false,
+                    allowedKeys,
+                };
+        }
+        if (selectorValues) {
+            scope.selectorReads ??= new Map();
+            scope.dispatchers ??= new Map();
+        }
+        const testScope: Scope = selectorValues
+            ? { ...scope, selectorValues, selecting: true }
+            : scope;
+        const tests = branches.map((b) => this.test(b.test, testScope));
+        const lines: string[] = [];
+        for (let i = 0; i < branches.length; i++) {
+            const head =
+                i === 0
+                    ? `if (${tests[i]!.cpp}) {`
+                    : `} else if (${tests[i]!.cpp}) {`;
+            lines.push(head, ...indent(this.block(branches[i]!.then, scope)));
+        }
+        if (tail) lines.push("} else {", ...indent(this.block(tail, scope)));
+        lines.push("}");
+        if (selectorValues && selectorValues.entries.size > 0)
+            return this.braced([
+                ...this.selectorValuePrologue(selectorValues.entries),
+                ...lines,
+            ]);
+        return lines;
     }
 
     /**
@@ -6385,22 +8991,20 @@ class ProgramEmitter {
                 ? [this.declaration(statement.local, undefined)]
                 : [],
         );
+        // What follows spells a block's statements in continuations.
         const spelled = (statements: readonly IrStatement[]): string[] =>
-            statements.flatMap((statement) =>
-                refusalUnit(
-                    statementUnit(statement),
-                    () => this.statement(statement, scope),
-                    () => [],
-                ),
-            );
+            this.spellStraightLine(statements, scope, false);
+        const whole = (): string[] => [
+            ...cells,
+            ...this.spellStraightLine(block.statements, scope, true),
+        ];
         const start = block.statements.findIndex(isEngineStartStatement);
         const engineLocal = this.engineProgram?.facts.engineLocal;
         // A realm application awaits its engine's start instead.
-        if (!engineLocal || this.engineProgram?.facts.realm)
-            return [...cells, ...spelled(block.statements)];
+        if (!engineLocal || this.engineProgram?.facts.realm) return whole();
         if (start < 0) {
             const tried = this.startingTry(block, scope);
-            if (!tried) return [...cells, ...spelled(block.statements)];
+            if (!tried) return whole();
             // The entry's last statement, a `try` whose block runs
             // `startEngine` at its top level: its finalizer a guard, run
             // where the continuation ends, or where a throw leaves first.
@@ -6595,6 +9199,22 @@ class ProgramEmitter {
             }
             case "declare": {
                 const local = statement.local;
+                // A struct on the stack, which the local's reads reach
+                // through its address, as they reach a referenced one.
+                if (
+                    statement.initializer &&
+                    this.stackStructs.locals.has(local)
+                ) {
+                    const name = this.localName(local);
+                    const struct = this.stackStruct(
+                        statement.initializer,
+                        scope,
+                    );
+                    return [
+                        `[[maybe_unused]] ${this.spelledType(struct)} ${name}_struct = ${struct.cpp};`,
+                        `[[maybe_unused]] ${this.spelledType(struct)}* const ${name} = &${name}_struct;`,
+                    ];
+                }
                 if (
                     !local.reassigned &&
                     statement.initializer &&
@@ -6606,6 +9226,8 @@ class ProgramEmitter {
                 // static method's no read takes, whose promise no value
                 // holds (`IrStorage.settled`).
                 if (this.storage.calledOnly(local)) return [];
+                // A constant every unit reads by value has nothing to run.
+                if (this.constants.has(local)) return [];
                 if (
                     statement.initializer?.kind === "closure" &&
                     this.storage.settled(statement.initializer.function)
@@ -6649,17 +9271,7 @@ class ProgramEmitter {
             case "block":
                 return this.braced(this.block(statement.body, scope));
             case "if":
-                return [
-                    `if (${this.test(statement.test, scope).cpp}) {`,
-                    ...indent(this.block(statement.then, scope)),
-                    ...(statement.otherwise
-                        ? [
-                              "} else {",
-                              ...indent(this.block(statement.otherwise, scope)),
-                          ]
-                        : []),
-                    "}",
-                ];
+                return this.ifStatement(statement, scope);
             case "loop":
                 return this.loop(statement, scope);
             case "for-of":
@@ -6732,6 +9344,8 @@ class ProgramEmitter {
                             viewCpp,
                             (local, want) => {
                                 const sp = this.readLocal(local, scope, node);
+                                if (want === "boolean")
+                                    return this.truthy(sp).cpp;
                                 return this.convert(
                                     sp.cpp,
                                     sp.held,
@@ -6767,6 +9381,8 @@ class ProgramEmitter {
         }
         if (scope.generator) return [...prefix, "co_return;"];
         if (scope.async) return [...prefix, ...this.asyncReturn(value, scope)];
+        if (scope.stackResult && value)
+            return [...prefix, `return ${this.stackStruct(value, scope).cpp};`];
         if (scope.result === "void") {
             if (!value) return [...prefix, "return;"];
             const discarded = this.unconverted(value, scope);
@@ -7063,13 +9679,23 @@ class ProgramEmitter {
         if (elements) {
             // A native array's elements by index, to its live length, each
             // copied as read (`read_now`): the body may change the array.
+            // A copy of the array shares its elements, so it only keeps the
+            // array a reassigned binding held: a binding that keeps its
+            // value is held by reference (`evaluatedOnce`), but a body that
+            // suspends keeps its own handle.
             const values = this.temporary();
             const index = this.temporary();
             const local = statement.local;
+            const bound = (array: string): string =>
+                suspends(statement.body)
+                    ? `const auto ${values} = ${array};`
+                    : this.evaluatedOnce("auto", values, array, {
+                          isConst: true,
+                      });
             return this.withTarget(scope, "loop", statement.label, (target) => [
                 "{",
                 ...indent([
-                    `const auto ${values} = ${this.expression(statement.iterable, iterable, scope)};`,
+                    bound(this.expression(statement.iterable, iterable, scope)),
                     `for (std::size_t ${index} = 0; ${index} < ${values}.size(); ++${index}) {`,
                     ...indent([
                         this.declaration(
@@ -7583,6 +10209,13 @@ class ProgramEmitter {
      * (`Spelled.borrowed`), the conversion reading it at once.
      */
     private converted(spelled: Spelled, to: Held, node: ts.Node): string {
+        // A native element read unboxed directly without constructing a Value.
+        if (
+            spelled.held === "value" &&
+            spelled.directUnbox &&
+            heldEquals(to, spelled.directUnbox.held)
+        )
+            return spelled.directUnbox.cpp;
         // A read unboxed as a number without a value between.
         if (to === "number" && spelled.held === "value" && spelled.checked)
             return spelled.checked;
@@ -7614,6 +10247,7 @@ class ProgramEmitter {
                 cpp:
                     natural.numeric ?? `bbl::ir::number_or_nan(${natural.cpp})`,
                 held: "number",
+                ...(natural.throws ? { throws: true as const } : {}),
                 ...awaited,
             };
         // A read held as it is naturally keeps its borrowed spelling and metadata.
@@ -7623,6 +10257,9 @@ class ProgramEmitter {
                 held: kind,
                 ...(natural.borrowed ? { borrowed: natural.borrowed } : {}),
                 ...(natural.checked ? { checked: natural.checked } : {}),
+                ...(natural.directUnbox
+                    ? { directUnbox: natural.directUnbox }
+                    : {}),
                 ...(natural.parts ? { parts: natural.parts } : {}),
                 ...(natural.meshWalkFill
                     ? { meshWalkFill: natural.meshWalkFill }
@@ -7635,6 +10272,7 @@ class ProgramEmitter {
                 ...(natural.absent !== undefined
                     ? { absent: natural.absent }
                     : {}),
+                ...(natural.throws ? { throws: true as const } : {}),
                 ...awaited,
             };
         const absent =
@@ -7642,20 +10280,36 @@ class ProgramEmitter {
             optionalOf(kind)?.absent === natural.absent
                 ? natural.absent
                 : undefined;
+        const targetOptional = optionalOf(kind);
+        const throws =
+            natural.throws === true ||
+            (kind !== "value" &&
+                kind !== "void" &&
+                !(natural.held === "value" && absent !== undefined) &&
+                !(
+                    targetOptional !== undefined &&
+                    heldEquals(natural.held, targetOptional.value)
+                ));
         return {
-            // Only reuse a borrowed read. A native array's bounds check
-            // throws a catchable error; an invalid unbox must propagate.
-            cpp: natural.borrowed
-                ? this.converted(natural, kind, expression.node)
-                : this.convert(
-                      natural.cpp,
-                      natural.held,
-                      kind,
-                      expression.node,
-                      natural.absent,
-                  ),
+            // Only reuse a borrowed read or direct unbox. A native array's
+            // bounds check throws a catchable error; an invalid unbox must propagate.
+            cpp:
+                natural.held === "value" &&
+                natural.directUnbox &&
+                heldEquals(kind, natural.directUnbox.held)
+                    ? natural.directUnbox.cpp
+                    : natural.borrowed
+                      ? this.converted(natural, kind, expression.node)
+                      : this.convert(
+                            natural.cpp,
+                            natural.held,
+                            kind,
+                            expression.node,
+                            natural.absent,
+                        ),
             held: kind,
             ...(absent !== undefined ? { absent } : {}),
+            ...(throws ? { throws: true as const } : {}),
             ...awaited,
         };
     }
@@ -7683,19 +10337,39 @@ class ProgramEmitter {
     /** An expression's spelling as an operand: its effects, the local it reads, the locals it assigns (`sequenced`). */
     private operandOf(expression: IrExpression, spelled: Spelled): Operand {
         const assigns = new Set<IrLocal>();
+        let readsCheckedBinding = false;
         walker((value) => {
             if (
                 (value.kind === "assign" || value.kind === "update") &&
                 value.target.kind === "local"
             )
                 assigns.add(value.target.local);
+            if (value.kind === "local") {
+                if (
+                    this.globals.has(value.local)
+                        ? !this.statics.has(value.local) &&
+                          !this.settled.has(value.local) &&
+                          !this.constants.has(value.local) &&
+                          !this.isEngineLocal(value.local)
+                        : this.celled(value.local)
+                )
+                    readsCheckedBinding = true;
+            }
         }).expression(expression);
+        const effects =
+            spelled.throws === true ||
+            readsCheckedBinding ||
+            this.expressionHasEffects(expression);
         return {
             ...spelled,
             node: expression.node,
-            effects: this.expressionHasEffects(expression),
-            constant: isConstant(expression) || readsNoState(expression),
-            ...(expression.kind === "local" ? { local: expression.local } : {}),
+            effects,
+            constant:
+                !effects &&
+                (isConstant(expression) || readsNoState(expression)),
+            ...(expression.kind === "local" && !spelled.throws
+                ? { local: expression.local }
+                : {}),
             assigns,
         };
     }
@@ -7725,28 +10399,12 @@ class ProgramEmitter {
             (reading < 2 || !operands.some((operand) => operand.effects))
         )
             return withAwait(combine(operands.map((operand) => operand.cpp)));
-        // A read of a local no function writes (neither captured nor global)
-        // that no later operand assigns keeps its value: it needs no copy (a
-        // long string's would cost its length).
-        const stable = (operand: Operand, index: number): boolean => {
-            if (bindOnce?.has(index)) return false;
-            const local = operand.local;
-            return (
-                operand.constant ||
-                (local !== undefined &&
-                    !local.captured &&
-                    !this.globals.has(local) &&
-                    operands
-                        .slice(index + 1)
-                        .every((later) => !later.assigns?.has(local)))
-            );
-        };
         // One operand that is not stable, which assigns no local another
         // reads, is the only one whose value its order changes: the others'
         // reads are the same before and after it, so none needs a copy (and
         // an await in it stays in the coroutine).
         const unstable = operands.filter(
-            (operand, index) => !stable(operand, index),
+            (_, index) => !this.stableOperand(operands, index, bindOnce),
         );
         if (
             !hasBindOnce &&
@@ -7762,18 +10420,7 @@ class ProgramEmitter {
             )
         )
             return withAwait(combine(operands.map((operand) => operand.cpp)));
-        const names = operands.map((operand, index) =>
-            stable(operand, index) ? operand.cpp : this.temporary(),
-        );
-        const declarations = operands.flatMap((operand, index) =>
-            stable(operand, index)
-                ? []
-                : [
-                      this.evaluatedOnce("auto", names[index]!, operand.cpp, {
-                          maybeUnused: true,
-                      }),
-                  ],
-        );
+        const { names, declarations } = this.boundOperands(operands, bindOnce);
         const { value: combined, awaitNode: combineAwait } = this.trackAwait(
             () => combine(names),
         );
@@ -7785,13 +10432,75 @@ class ProgramEmitter {
             ),
             held: combined.held,
             ...(combined.promise ? { promise: true as const } : {}),
+            ...(combined.stack ? { stack: true as const } : {}),
         };
+    }
+
+    /**
+     * Whether the operand at `index` keeps its value while the later ones
+     * run, so it needs no copy (a long string's would cost its length): a
+     * constant, or a read of a local no function writes (neither captured
+     * nor global) that no later operand assigns. None in `bindOnce` is.
+     */
+    private stableOperand(
+        operands: readonly Operand[],
+        index: number,
+        bindOnce?: ReadonlySet<number>,
+    ): boolean {
+        const operand = operands[index]!;
+        if (bindOnce?.has(index) || operand.effects) return false;
+        const local = operand.local;
+        return (
+            operand.constant ||
+            (local !== undefined &&
+                !local.captured &&
+                !this.globals.has(local) &&
+                operands
+                    .slice(index + 1)
+                    .every((later) => !later.assigns?.has(local)))
+        );
+    }
+
+    /**
+     * Operands evaluated in order before what combines them: each one's
+     * C++ where it is stable (`stableOperand`), else the temporary that
+     * takes its value, with the temporaries' declarations.
+     */
+    private boundOperands(
+        operands: readonly Operand[],
+        bindOnce?: ReadonlySet<number>,
+    ): { readonly names: string[]; readonly declarations: string[] } {
+        const stable = operands.map((_, index) =>
+            this.stableOperand(operands, index, bindOnce),
+        );
+        const names = operands.map((operand, index) =>
+            stable[index] ? operand.cpp : this.temporary(),
+        );
+        const declarations = operands.flatMap((operand, index) =>
+            stable[index]
+                ? []
+                : [
+                      this.evaluatedOnce("auto", names[index]!, operand.cpp, {
+                          maybeUnused: true,
+                      }),
+                  ],
+        );
+        return { names, declarations };
     }
 
     /** The C++ type of a spelled value. */
     private spelledType(spelled: Spelled): string {
+        if (spelled.stack) return this.stackStructType(spelled.held);
         const type = this.heldType(spelled.held);
         return spelled.promise ? `bbl::js::Promise<${type}>` : type;
+    }
+
+    /** The native struct `kind` holds a reference to, as the stack holds it (`StackStructs`). */
+    private stackStructType(kind: Held): string {
+        const struct = structOf(kind);
+        if (struct === undefined)
+            throw new Error(`No native struct is held as ${formatHeld(kind)}.`);
+        return `native_${struct}`;
     }
 
     /** The expression's C++ as it is naturally held. */
@@ -7959,6 +10668,38 @@ class ProgramEmitter {
                         node,
                         "An optional link outside its optional chain is not spelled.",
                     );
+                // A field of the struct a call's body returns by value.
+                const owner = unview(expression.object);
+                if (this.stackStructs.calls.has(owner)) {
+                    const struct = this.stackStruct(owner, scope);
+                    const member = this.nativeField(
+                        structOf(struct.held)!,
+                        expression.name,
+                        node,
+                    );
+                    return {
+                        cpp: `${struct.cpp}.${member.cpp}`,
+                        held: member.held,
+                    };
+                }
+                // A field of a struct on the stack, read through the
+                // local's address: its own, whatever an engine object's
+                // property of that name is.
+                if (
+                    owner.kind === "local" &&
+                    this.stackStructs.locals.has(owner.local)
+                ) {
+                    const struct = this.readLocal(owner.local, scope, node);
+                    const member = this.nativeField(
+                        structOf(struct.held)!,
+                        expression.name,
+                        node,
+                    );
+                    return {
+                        cpp: `${struct.cpp}->${member.cpp}`,
+                        held: member.held,
+                    };
+                }
                 const field = this.staticField(
                     expression.object,
                     expression.name,
@@ -8046,6 +10787,7 @@ class ProgramEmitter {
                     node,
                     expression,
                     scope.selecting ? scope.selectorReads : undefined,
+                    scope.selecting ? scope.selectorValues : undefined,
                 );
             }
             case "element": {
@@ -8115,7 +10857,8 @@ class ProgramEmitter {
                         const kind = held(
                             this.storage.representation(expression),
                         );
-                        const structFields = this.nativeStruct(record).fields;
+                        const structMeta = this.nativeStruct(record);
+                        const structFields = structMeta.fields;
                         return this.sequenced(
                             [object, index],
                             ([values, key]) => ({
@@ -8131,6 +10874,14 @@ class ProgramEmitter {
                                         const meta = structFields.find(
                                             (f) => f.name === name,
                                         );
+                                        if (
+                                            meta &&
+                                            isElidedNeverSetField(
+                                                structMeta,
+                                                meta,
+                                            )
+                                        )
+                                            return `if (key == ${stringLiteral(name)}) return ${structOf(kind) !== undefined ? `${this.heldType(kind)}{}` : this.convert(UNDEFINED_VALUE_CPP, "value", kind, node)};`;
                                         if (
                                             meta?.neverSet ||
                                             (field.held === "value" &&
@@ -8205,6 +10956,9 @@ class ProgramEmitter {
                         node,
                         !key.effects || key.constant,
                         expression.object.type,
+                        key.held === "number"
+                            ? this.typedHandle(expression.object, scope)
+                            : undefined,
                     ),
                 );
             }
@@ -8244,14 +10998,40 @@ class ProgramEmitter {
                         (param, index) =>
                             `[[maybe_unused]] ${this.heldType(param)} a${index}`,
                     );
-                    const callArgs = fn.parameters.map((parameter, index) =>
-                        this.convert(
+                    const callArgs = fn.parameters.map((parameter, index) => {
+                        const paramKind = this.localHeld(parameter.local);
+                        const fromKind = fnRef.parameters[index]!;
+                        if (parameter.initializer) {
+                            const mode = this.defaultedArgumentMode(
+                                parameter,
+                                fromKind,
+                                paramKind,
+                                false,
+                            );
+                            if (mode === "matching-optional")
+                                return `a${index}`;
+                            if (mode === "same-optional")
+                                return `bbl::ir::present_optional_argument(a${index})`;
+                            if (mode === "dynamic")
+                                return this.presentArgument(
+                                    this.convert(
+                                        `a${index}`,
+                                        fromKind,
+                                        "value",
+                                        node,
+                                    ),
+                                    paramKind,
+                                    node,
+                                );
+                            return `std::optional<${this.heldType(paramKind)}>(${this.convert(`a${index}`, fromKind, paramKind, node)})`;
+                        }
+                        return this.convert(
                             `a${index}`,
-                            fnRef.parameters[index]!,
-                            this.localHeld(parameter.local),
+                            fromKind,
+                            paramKind,
                             node,
-                        ),
-                    );
+                        );
+                    });
                     const fnResult = held(this.resultRepresentation(fn));
                     const envArgs = envValues.map((_, i) => `env->c${i}`);
                     const invoke = `${fnName}(${[...envArgs, ...callArgs].join(", ")})`;
@@ -8384,34 +11164,168 @@ class ProgramEmitter {
                     tail = tail.otherwise;
                 }
                 if (branches.length >= 4) {
+                    const cachesBefore = this.caches.length;
+                    const tempsBefore = this.temporaries;
                     const selector = this.selectorScope(scope, branches);
+                    const localSelectorReads =
+                        !selector && branches.length >= 16
+                            ? new Map<string, string>()
+                            : undefined;
+                    const selectorValues: SelectorValueCache | undefined =
+                        (selector || localSelectorReads) &&
+                        this.canHoistSelectorValues(branches)
+                            ? {
+                                  entries: new Map(),
+                                  localIndex: selector !== undefined,
+                              }
+                            : undefined;
+                    const testScope: Scope = selector
+                        ? {
+                              ...selector,
+                              selectorValues,
+                          }
+                        : localSelectorReads
+                          ? {
+                                ...scope,
+                                selectorReads: localSelectorReads,
+                                selectorValues,
+                                selecting: true,
+                            }
+                          : { ...scope, selectorValues: undefined };
+                    const factored = this.factorConditionalArms(
+                        branches.map((branch) => branch.then),
+                        tail,
+                        scope,
+                    );
+                    const armScope: Scope = factored.map.size
+                        ? { ...scope, factoredCalls: factored.map }
+                        : scope;
+                    const allArms = [
+                        ...branches.map((branch) => branch.then),
+                        tail,
+                    ];
+                    const classes: IrExpression[] = [];
+                    const armClass: number[] = [];
+                    for (const arm of allArms) {
+                        let found = -1;
+                        for (let c = 0; c < classes.length; c++) {
+                            if (
+                                this.sameLoweredExpr(classes[c]!, arm, armScope)
+                            ) {
+                                found = c;
+                                break;
+                            }
+                        }
+                        if (found < 0) {
+                            found = classes.length;
+                            classes.push(arm);
+                        }
+                        armClass.push(found);
+                    }
                     const {
-                        value: { emitted, otherwise },
+                        value: { tests, classCpp },
                         awaitNode: branchAwait,
                     } = this.trackAwait(() => ({
-                        emitted: branches.map((branch) => ({
-                            test: this.test(branch.test, selector ?? scope),
-                            then: this.expression(branch.then, kind, scope),
-                        })),
-                        otherwise: this.expression(tail, kind, scope),
+                        tests: branches.map((branch) =>
+                            this.test(branch.test, testScope),
+                        ),
+                        classCpp: classes.map((rep) =>
+                            this.expression(rep, kind, armScope),
+                        ),
                     }));
+                    const emitted = branches.map((_, index) => ({
+                        test: tests[index]!,
+                        then: classCpp[armClass[index]!]!,
+                    }));
+                    const tailClass = armClass[branches.length]!;
+                    const otherwise = classCpp[tailClass]!;
                     if (branchAwait === undefined) {
-                        const body = selector
-                            ? this.selectedBranch(scope, emitted, otherwise)
-                            : [
-                                  ...emitted.map(
-                                      ({ test, then }) =>
-                                          `if (${test.cpp}) return ${then};`,
-                                  ),
-                                  `return ${otherwise};`,
-                              ].join("\n");
+                        const localPrologue: string[] = [];
+                        for (const cacheName of localSelectorReads?.values() ??
+                            [])
+                            localPrologue.push(
+                                `[[maybe_unused]] auto& ${cacheName} = ${this.cache("PropertyCache")};`,
+                            );
+                        if (!selector && selectorValues)
+                            localPrologue.push(
+                                ...this.selectorValuePrologue(
+                                    selectorValues.entries,
+                                ),
+                            );
+                        localPrologue.push(...factored.helpers);
+                        let body: string;
+                        if (selector) {
+                            body = this.selectedBranch(
+                                scope,
+                                emitted,
+                                otherwise,
+                                selectorValues?.entries,
+                            );
+                        } else if (classes.length === 1) {
+                            const runTests = tests.map(
+                                (test) => `if (${test.cpp}) return;`,
+                            );
+                            body = `[&]() -> void {\n${runTests.join("\n")}\n}();\nreturn ${otherwise};`;
+                        } else if (classes.length < allArms.length) {
+                            const pickLines = tests.map(
+                                (test, index) =>
+                                    `if (${test.cpp}) return ${armClass[index]!};`,
+                            );
+                            const cases = classCpp.flatMap((cpp, classIndex) =>
+                                classIndex === tailClass
+                                    ? []
+                                    : [`case ${classIndex}: return ${cpp};`],
+                            );
+                            body = `switch ([&]() -> int {\n${pickLines.join("\n")}\nreturn ${tailClass};\n}()) {\n${cases.join("\n")}\ndefault: return ${otherwise};\n}`;
+                        } else {
+                            body = [
+                                ...emitted.map(
+                                    ({ test, then }) =>
+                                        `if (${test.cpp}) return ${then};`,
+                                ),
+                                `return ${otherwise};`,
+                            ].join("\n");
+                        }
+                        const fullBody = localPrologue.length
+                            ? `${localPrologue.join("\n")}\n${body}`
+                            : body;
                         return {
                             cpp: this.immediate(
                                 this.heldType(kind),
-                                `\n${body}\n`,
+                                `\n${fullBody}\n`,
                                 undefined,
                             ),
                             held: kind,
+                        };
+                    }
+                    // Fallback when an arm awaits: rewind caches/temps from the
+                    // discarded pass and re-emit without local lambda-scoped
+                    // helpers/selector reads so the ternary stays valid in the coroutine.
+                    if (localSelectorReads?.size || factored.helpers.length) {
+                        this.caches.length = cachesBefore;
+                        this.temporaries = tempsBefore;
+                        const fallback = this.trackAwait(() => ({
+                            emitted: branches.map((branch) => ({
+                                test: this.test(branch.test, scope),
+                                then: this.expression(branch.then, kind, scope),
+                            })),
+                            otherwise: this.expression(tail, kind, scope),
+                        }));
+                        let cpp = fallback.value.otherwise;
+                        for (
+                            let i = fallback.value.emitted.length - 1;
+                            i >= 0;
+                            i--
+                        ) {
+                            const { test, then } = fallback.value.emitted[i]!;
+                            cpp = `(${asOperand(test, CPP_PRECEDENCE.logicalOr)} ? ${then} : ${cpp})`;
+                        }
+                        return {
+                            cpp,
+                            held: kind,
+                            ...(fallback.awaitNode !== undefined
+                                ? { awaitNode: fallback.awaitNode }
+                                : {}),
                         };
                     }
                     let cpp = otherwise;
@@ -8486,6 +11400,27 @@ class ProgramEmitter {
                         held: called.held,
                         awaitNode: node,
                     };
+                }
+                const closedTargets =
+                    awaited.kind === "call"
+                        ? this.storage.closedMethodTargets(awaited)
+                        : undefined;
+                if (
+                    awaited.kind === "call" &&
+                    closedTargets !== undefined &&
+                    closedTargets.length === 1 &&
+                    this.storage.settled(closedTargets[0]!.fn) !== undefined
+                ) {
+                    const called = this.call(awaited, scope);
+                    const inner = promiseOf(this.unwrapNativeHeld(called.held));
+                    if (inner !== undefined) {
+                        const present = this.presentNative(called, node);
+                        return {
+                            cpp: `(co_await ${present.cpp})`,
+                            held: inner,
+                            awaitNode: node,
+                        };
+                    }
                 }
                 const spelled = this.spell(expression.value, scope);
                 const inner = promiseOf(this.unwrapNativeHeld(spelled.held));
@@ -8624,6 +11559,7 @@ class ProgramEmitter {
         node: ts.Node,
         site?: { readonly object: IrExpression; readonly name: string },
         selectorReads?: Map<string, string>,
+        selectorValues?: SelectorValueCache,
     ): Spelled {
         const canvas = site && offscreenMember(site);
         if (canvas) {
@@ -8689,7 +11625,12 @@ class ProgramEmitter {
                 };
             }
             if (objVariant.members.every((m) => structOf(m) !== undefined)) {
-                const perArm = objVariant.members.map((m) => {
+                interface Arm {
+                    cppType: string;
+                    expr: string;
+                    held: Held;
+                }
+                const perArm = objVariant.members.map((m): Arm => {
                     const sid = structOf(m)!;
                     const getter = this.nativeAccessor(sid, name)?.get;
                     if (getter)
@@ -8697,6 +11638,19 @@ class ProgramEmitter {
                             cppType: this.heldType(m),
                             expr: `${this.functionNames.get(getter)!}(item)`,
                             held: held(this.resultRepresentation(getter)),
+                        };
+                    const structMeta = this.nativeStruct(sid);
+                    const fieldMeta = structMeta.fields.find(
+                        (f) => f.name === name,
+                    );
+                    if (
+                        fieldMeta &&
+                        isElidedNeverSetField(structMeta, fieldMeta)
+                    )
+                        return {
+                            cppType: this.heldType(m),
+                            expr: UNDEFINED_VALUE_CPP,
+                            held: "value",
                         };
                     const field = this.nativeField(sid, name, node);
                     return {
@@ -8743,10 +11697,31 @@ class ProgramEmitter {
                     held: held(this.resultRepresentation(getter)),
                 };
             // A field read at once reads its object in place.
+            const structMeta = this.nativeStruct(struct);
+            const fieldMeta = structMeta.fields.find((f) => f.name === name);
+            if (fieldMeta && isElidedNeverSetField(structMeta, fieldMeta)) {
+                const recv = object.borrowed ?? object.cpp;
+                if (structMeta.absent !== "none") {
+                    const temp = this.temporary();
+                    return {
+                        cpp: `[&](const auto& ${temp}) -> bbl::ir::Value { if (!${temp}) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot read properties of ${structMeta.absent === "null" ? "null" : "undefined"} (reading '${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}')")); return ${UNDEFINED_VALUE_CPP}; }(${recv})`,
+                        held: "value",
+                        absent: "undefined",
+                    };
+                }
+                return {
+                    cpp: `(static_cast<void>(${recv}), ${UNDEFINED_VALUE_CPP})`,
+                    held: "value",
+                    absent: "undefined",
+                };
+            }
             const field = this.nativeField(struct, name, node);
             return {
                 cpp: `${object.borrowed ?? object.cpp}->${field.cpp}`,
                 held: field.held,
+                ...(fieldMeta?.neverSet === true && field.held === "value"
+                    ? { absent: "undefined" as const }
+                    : {}),
             };
         }
         if (object.held === "json")
@@ -8811,8 +11786,10 @@ class ProgramEmitter {
             };
         let cache: string;
         if (selectorReads) {
-            const read = `bbl::ir::get(${receiver}, ${key})`;
-            cache = selectorReads.get(read) ?? `bbl_read_${selectorReads.size}`;
+            const read =
+                (site && selectorReadKey(site)) ??
+                `bbl::ir::get(${receiver}, ${key})`;
+            cache = selectorReads.get(read) ?? `bbl_read_${this.temporaries++}`;
             selectorReads.set(read, cache);
         } else cache = this.cache("PropertyCache");
         if (
@@ -8824,6 +11801,41 @@ class ProgramEmitter {
                 cpp: `[&](const bbl::ir::Value& obj) -> bbl::ir::Value { return obj.is<bbl::ir::EngineObject>() ? bbl::ir::Value() : bbl::ir::get(obj, ${key}, ${cache}); }(${receiver})`,
                 held: "value",
             };
+        }
+        if (
+            selectorValues &&
+            site &&
+            this.isPureSelectorProperty(name) &&
+            !this.isHostOrEngineReceiver(site.object)
+        ) {
+            const directRead = directSelectorReadKey(site);
+            if (
+                directRead !== undefined &&
+                (!selectorValues.allowedKeys ||
+                    selectorValues.allowedKeys.has(directRead))
+            ) {
+                let entry = selectorValues.entries.get(directRead);
+                if (!entry) {
+                    const id = selectorValues.localIndex
+                        ? selectorValues.entries.size
+                        : this.temporaries++;
+                    entry = {
+                        valueName: `bbl_v_${id}`,
+                        getterName: `bbl_get_${id}`,
+                        receiver,
+                        key,
+                        cache,
+                    };
+                    selectorValues.entries.set(directRead, entry);
+                }
+                const call = `${entry.getterName}()`;
+                return {
+                    cpp: call,
+                    held: "value",
+                    borrowed: call,
+                    numeric: `bbl::ir::number_or_nan(${call})`,
+                };
+            }
         }
         return {
             cpp: `bbl::ir::get(${receiver}, ${key}, ${cache})`,
@@ -8923,6 +11935,8 @@ class ProgramEmitter {
     /**
      * `object[index]`: an array's element directly for a number index.
      * `stateless`: the index evaluates no write (`hasEffects`, `readsNoState`).
+     * `typedHandle`: the native handle sharing the elements of the typed
+     * array the object is (`findTypedHandles`), which a number reads.
      */
     private elementRead(
         object: Spelled,
@@ -8930,6 +11944,7 @@ class ProgramEmitter {
         node: ts.Node,
         stateless = false,
         receiverType?: ts.Type,
+        typedHandle?: string,
     ): Spelled {
         if (object.held === "json") {
             const key =
@@ -8943,10 +11958,10 @@ class ProgramEmitter {
                 held: "json",
             };
         }
-        const values = dictionaryOf(object.held);
+        const values = dictionaryOf(this.unwrapNativeHeld(object.held));
         if (values)
             return this.dictionaryRead(
-                object.cpp,
+                this.presentNative(object, node).cpp,
                 this.convert(index.cpp, index.held, "string", node),
                 values,
             );
@@ -8966,11 +11981,7 @@ class ProgramEmitter {
         const receiver = simple
             ? this.receiver(object, node)
             : this.boxed(object, node);
-        // A type hint selects a guarded fast path, never a reinterpretation.
-        const lane =
-            receiverType && index.held === "number"
-                ? typedArrayClassElementCpp(libraryName(receiverType) ?? "")
-                : undefined;
+        const lane = index.held === "number" ? typedLaneHint(receiverType) : "";
         return {
             cpp: `bbl::ir::element(${receiver}, ${key})`,
             held: "value",
@@ -8979,8 +11990,10 @@ class ProgramEmitter {
                 : {}),
             ...(index.held === "number"
                 ? {
-                      numeric: `bbl::ir::element_number${lane ? `<${lane}>` : ""}(${receiver}, ${key})`,
-                      checked: `bbl::ir::element_number_checked(${receiver}, ${key})`,
+                      numeric: typedHandle
+                          ? `bbl::js::number_at(${typedHandle}, ${key})`
+                          : `bbl::ir::element_number${lane}(${receiver}, ${key})`,
+                      checked: `bbl::ir::element_number_checked${lane}(${receiver}, ${key})`,
                   }
                 : {}),
         };
@@ -9030,6 +12043,16 @@ class ProgramEmitter {
         kind: Held,
         node: ts.Node,
     ): Spelled {
+        // A read that may be absent held as its value or none (checked before
+        // `structOf` so `optional<undefined, struct>` stays `std::nullopt` out of range).
+        const optionalKind = optionalOf(kind);
+        if (optionalKind && heldEquals(optionalKind.value, elements)) {
+            const nullHole = this.nonNullStruct(elements) ? "<true>" : "";
+            return {
+                cpp: `bbl::ir::native_element_optional${nullHole}(${values}, ${key})`,
+                held: kind,
+            };
+        }
         if (structOf(elements) !== undefined)
             return {
                 cpp: `bbl::ir::native_element_or_none(${values}, ${key})`,
@@ -9046,20 +12069,25 @@ class ProgramEmitter {
                       numeric: `bbl::ir::native_number_or_nan(${values}, ${key})`,
                   }
                 : {};
-        // A read that may be absent held as its primitive or none.
-        const optionalKind = optionalOf(kind);
-        if (optionalKind && heldEquals(optionalKind.value, elements))
-            return {
-                cpp: `bbl::ir::native_element_optional(${values}, ${key})`,
-                held: kind,
-            };
-        if (kind === "value" && !nativeHeld(elements))
+        if (kind === "value" && !nativeHeld(elements)) {
+            const directUnbox =
+                elements === "number" ||
+                elements === "string" ||
+                elements === "boolean" ||
+                elements === "bigint"
+                    ? {
+                          held: elements,
+                          cpp: `bbl::ir::native_element_unbox<${this.heldType(elements)}>(${values}, ${key})`,
+                      }
+                    : undefined;
             return {
                 cpp: `bbl::ir::native_element(${values}, ${key})`,
                 held: "value",
                 ...numbers,
+                ...(directUnbox ? { directUnbox } : {}),
                 ...(elements === "number" ? { checked } : {}),
             };
+        }
         return { cpp: checked, held: elements, ...numbers };
     }
 
@@ -9223,13 +12251,14 @@ class ProgramEmitter {
                 }
                 const struct = structOf(container);
                 if (struct !== undefined) {
+                    // A native class's accessor runs program code that may reassign the
+                    // receiver binding, so always retain a value copy for accessors.
+                    const accessor = this.nativeAccessor(struct, target.name);
                     const holder = this.nativeHolder(
                         target.object,
                         scope,
-                        settled,
+                        settled && !accessor,
                     );
-                    // A native class's accessor, called directly.
-                    const accessor = this.nativeAccessor(struct, target.name);
                     if (accessor) {
                         const setter =
                             accessor.set ??
@@ -9472,9 +12501,20 @@ class ProgramEmitter {
                 const key = this.temporary();
                 const keyHeld: Held =
                     index.held === "number" ? "number" : "value";
+                // A typed array its function made stores a number through
+                // its native handle (`findTypedHandles`).
+                const typedHandle =
+                    keyHeld === "number"
+                        ? this.typedHandle(target.object, scope)
+                        : undefined;
                 return {
                     prelude: [
-                        this.heldOperand(holder, target.object, scope),
+                        this.heldOperand(
+                            holder,
+                            target.object,
+                            scope,
+                            typedHandle !== undefined,
+                        ),
                         this.evaluatedOnce(
                             this.heldType(keyHeld),
                             key,
@@ -9488,7 +12528,9 @@ class ProgramEmitter {
                     ...(keyHeld === "number"
                         ? {
                               writeNumber: (value: string) =>
-                                  `bbl::ir::set_element(${holder}, ${key}, ${value}${scope.strictness});`,
+                                  typedHandle
+                                      ? `bbl::js::typed_array_write(${typedHandle}, ${key}, ${value});`
+                                      : `bbl::ir::set_element${typedLaneHint(target.object.type)}(${holder}, ${key}, ${value}${scope.strictness});`,
                           }
                         : {}),
                     held: "value",
@@ -9501,28 +12543,34 @@ class ProgramEmitter {
     /**
      * An operand evaluated once, before what follows it runs, as `name`: a
      * local nothing reassigns is held by reference, the value it keeps.
+     * `maybeUnused`: what follows may not read it.
      */
     private heldOperand(
         name: string,
         expression: IrExpression,
         scope: Scope,
+        maybeUnused = false,
     ): string {
         return this.evaluatedOnce(
             "bbl::ir::Value",
             name,
             this.expression(expression, "value", scope),
-            { isConst: true },
+            { isConst: true, maybeUnused },
         );
     }
 
     /**
      * A native dictionary's value at `key` (a string's C++): undefined where
-     * absent, as a dynamic value; a native value the type says is present,
-     * refused where absent. A missing key naming an inherited member refuses.
+     * absent, as an optional for native values (struct, container, closure,
+     * etc.) or a dynamic value otherwise. A missing key naming an inherited
+     * member refuses.
      */
     private dictionaryRead(object: string, key: string, values: Held): Spelled {
         return nativeHeld(values)
-            ? { cpp: `bbl::ir::record_get(${object}, ${key})`, held: values }
+            ? {
+                  cpp: `bbl::ir::record_find(${object}, ${key})`,
+                  held: heldOptional("undefined", values),
+              }
             : {
                   cpp: `bbl::ir::record_value(${object}, ${key})`,
                   held: "value",
@@ -9536,7 +12584,7 @@ class ProgramEmitter {
         prelude: readonly string[],
         values: Held,
         scope: Scope,
-        node: ts.Node,
+        _node: ts.Node,
     ): SpelledPlace {
         const holder = this.nativeHolder(object, scope);
         const read = this.dictionaryRead(holder.cpp, key, values);
@@ -9544,8 +12592,9 @@ class ProgramEmitter {
             prelude: [...holder.prelude, ...prelude],
             read: read.cpp,
             write: (value) =>
-                `bbl::ir::record_set(${holder.cpp}, ${key}, ${this.convert(value, read.held, values, node)});`,
+                `bbl::ir::record_set(${holder.cpp}, ${key}, ${value});`,
             held: read.held,
+            writeHeld: values,
             lvalue: false,
         };
     }
@@ -9574,9 +12623,16 @@ class ProgramEmitter {
         }
         if (spelled.identifier) return { prelude: [], cpp: spelled.cpp };
         const holder = this.temporary();
-        // A struct's field is an lvalue a store writes through; another
-        // read (a checked element) may be a constant reference.
-        const inPlace = byReference && unview(object).kind === "property";
+        // A struct's field or settled direct mutable global/celled binding is an
+        // lvalue a store writes through without copying its TypedArray/Array handle;
+        // narrowed reads (e.g. `present_optional` of a `const` parameter) keep a copy.
+        const directMutableLocal =
+            object.kind === "local" &&
+            (this.globals.has(object.local) || this.celled(object.local)) &&
+            heldEquals(this.localHeld(object.local), spelled.held);
+        const inPlace =
+            byReference &&
+            (unview(object).kind === "property" || directMutableLocal);
         return {
             prelude: [
                 `${inPlace ? "auto&&" : "auto"} ${holder} = ${spelled.cpp};`,
@@ -9680,17 +12736,23 @@ class ProgramEmitter {
         const read = this.evaluatedOnce("auto", old, place.read);
         if (operator === "&&" || operator === "||" || operator === "??") {
             const keep = this.keepsCurrent(operator, current);
-            const keptOpt =
-                operator === "??" || operator === "||"
-                    ? optionalOf(place.held)
-                    : undefined;
+            let keptCpp = old;
+            let keptHeld = place.held;
+            if (operator === "??" || operator === "||") {
+                let opt = optionalOf(keptHeld);
+                while (opt) {
+                    keptCpp = `(*${keptCpp})`;
+                    keptHeld = opt.value;
+                    opt = optionalOf(keptHeld);
+                }
+            }
             const value = this.spell(expression.value, scope);
             const right = this.temporary();
             return {
                 cpp: this.placeLambda(
                     place,
                     kind,
-                    `${read} if (${keep}) return ${this.convert(keptOpt ? `(*${old})` : old, keptOpt ? keptOpt.value : place.held, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
+                    `${read} if (${keep}) return ${this.convert(keptCpp, keptHeld, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
                     value.awaitNode,
                 ),
                 held: kind,
@@ -9748,18 +12810,19 @@ class ProgramEmitter {
         place: SpelledPlace,
         node: ts.Node,
     ): Spelled {
-        return structOf(place.held) !== undefined &&
+        const targetHeld = place.writeHeld ?? place.held;
+        return structOf(targetHeld) !== undefined &&
             spelled.held === "value" &&
             spelled.absent !== undefined
             ? {
                   cpp: this.convert(
                       spelled.cpp,
                       "value",
-                      place.held,
+                      targetHeld,
                       node,
                       spelled.absent,
                   ),
-                  held: place.held,
+                  held: targetHeld,
               }
             : spelled;
     }
@@ -9776,7 +12839,7 @@ class ProgramEmitter {
                   this.convert(
                       value.cpp,
                       value.held,
-                      place.held,
+                      place.writeHeld ?? place.held,
                       node,
                       value.absent,
                   ),
@@ -9795,6 +12858,54 @@ class ProgramEmitter {
               : this.negateTest(this.nullish(current, "nullish")).cpp;
     }
 
+    /**
+     * The native typed array whose buffer a view's `buffer` argument reads
+     * (`bytes.buffer`): its buffer is its bytes, no ArrayBuffer object.
+     */
+    private nativeBufferOwner(
+        buffer: IrArgument | undefined,
+    ): IrExpression | undefined {
+        if (!buffer || buffer.spread) return undefined;
+        const read = unview(buffer.value);
+        return read.kind === "property" &&
+            read.name === "buffer" &&
+            typedOf(this.unwrapNativeHeld(this.heldOf(read.object)))
+            ? read.object
+            : undefined;
+    }
+
+    /**
+     * A view of `source` at its number `bounds` (an offset, a length),
+     * evaluated in order: what `view` spells of the source and of the
+     * bounds, each led by a comma.
+     */
+    private nativeBufferView(
+        source: IrExpression,
+        bounds: readonly (IrArgument | undefined)[],
+        scope: Scope,
+        node: ts.Node,
+        view: (source: Spelled, bounds: string) => Spelled,
+    ): Spelled {
+        const viewed = this.presentNativeOperand(
+            this.operand(source, scope),
+            node,
+        );
+        const numbers = bounds
+            .filter((argument) => argument !== undefined)
+            .map((argument) => this.operand(argument.value, scope));
+        return this.sequenced([viewed, ...numbers], ([bytes, ...values]) =>
+            view(
+                { cpp: bytes!, held: viewed.held },
+                values
+                    .map(
+                        (value, index) =>
+                            `, ${this.convert(value, numbers[index]!.held, "number", node)}`,
+                    )
+                    .join(""),
+            ),
+        );
+    }
+
     /** `new DataView(buffer, offset, length)` held natively (`bbl::ir::native_data_view`). */
     private nativeDataView(
         args: readonly IrArgument[],
@@ -9804,29 +12915,44 @@ class ProgramEmitter {
         const [buffer, offset, length] = args;
         if (!buffer || buffer.spread)
             return refuse(node, "A native DataView views a buffer.");
-        // A native typed array's buffer is its bytes, no ArrayBuffer object.
-        const read = unview(buffer.value);
-        const owner =
-            read.kind === "property" &&
-            read.name === "buffer" &&
-            typedOf(this.unwrapNativeHeld(this.heldOf(read.object)))
-                ? read.object
-                : undefined;
-        const source = this.presentNativeOperand(
-            this.operand(owner ?? buffer.value, scope),
+        const owner = this.nativeBufferOwner(buffer);
+        return this.nativeBufferView(
+            owner ?? buffer.value,
+            [offset, length],
+            scope,
             node,
+            (bytes, bounds) => ({
+                cpp: `bbl::ir::native_data_view(${
+                    owner
+                        ? `${bytes.cpp}.buffer()`
+                        : `bbl::ir::array_buffer_of(${this.boxed(bytes, node)}, "DataView")`
+                }${bounds})`,
+                held: "dataview",
+            }),
         );
-        const bounds = [offset, length]
-            .filter((argument) => argument !== undefined)
-            .map((argument) => this.operand(argument.value, scope));
-        return this.sequenced([source, ...bounds], ([bytes, ...values]) => ({
-            cpp: `bbl::ir::native_data_view(${
-                owner
-                    ? `${bytes!}.buffer()`
-                    : `bbl::ir::array_buffer_of(${this.boxed({ cpp: bytes!, held: source.held }, node)}, "DataView")`
-            }${values.map((value, index) => `, ${this.convert(value, bounds[index]!.held, "number", node)}`).join("")})`,
-            held: "dataview",
-        }));
+    }
+
+    /**
+     * `new Int32Array(floats.buffer, offset, length)` held natively as
+     * `result`, of a native typed array `owner`: a view sharing its bytes.
+     */
+    private nativeTypedView(
+        owner: IrExpression,
+        bounds: readonly IrArgument[],
+        result: Held,
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        return this.nativeBufferView(
+            owner,
+            bounds,
+            scope,
+            node,
+            (bytes, numbers) => ({
+                cpp: `${this.heldType(result)}(${bytes.cpp}.buffer()${numbers})`,
+                held: result,
+            }),
+        );
     }
 
     /**
@@ -9978,7 +13104,7 @@ class ProgramEmitter {
                 this.convert(
                     `(${old} ${step} 1.0)`,
                     "number",
-                    place.held,
+                    place.writeHeld ?? place.held,
                     node,
                 ),
             ),
@@ -10043,7 +13169,12 @@ class ProgramEmitter {
                 place,
                 kind,
                 `const double ${old} = ${this.numeric({ cpp: place.read, held: place.held }, node)}; const double ${next} = ${old} ${step} 1.0; ${place.write(
-                    this.convert(next, "number", place.held, node),
+                    this.convert(
+                        next,
+                        "number",
+                        place.writeHeld ?? place.held,
+                        node,
+                    ),
                 )} return ${this.convert(expression.prefix ? next : old, "number", kind, node)};`,
             ),
             held: kind,
@@ -10158,10 +13289,21 @@ class ProgramEmitter {
             );
         const number = (value: string, kind: Held): string =>
             this.numeric({ cpp: value, held: kind }, node);
+        const isNumericOrOptUndef = (kind: Held): boolean => {
+            if (kind === "number") return true;
+            const opt = optionalOf(kind);
+            return opt?.absent === "undefined" && opt.value === "number";
+        };
         switch (operator) {
             case "+": {
                 if (both("number"))
                     return combine("number", (l, r) => `(${l} + ${r})`);
+                if (kinds.every(isNumericOrOptUndef))
+                    return combine(
+                        "number",
+                        (l, r) =>
+                            `(${number(l, left.held)} + ${number(r, right.held)})`,
+                    );
                 if (both("bigint"))
                     return combine("bigint", (l, r) => `(${l} + ${r})`);
                 const unboxed =
@@ -10224,8 +13366,27 @@ class ProgramEmitter {
                     operator === "**"
                         ? `bbl::js::BigInt::pow(${l}, ${r})`
                         : `(${l} ${operator} ${r})`;
+                const admitsBigInt = (kind: Held): boolean => {
+                    const inner = optionalOf(kind)?.value ?? kind;
+                    return (
+                        inner === "bigint" ||
+                        (variantOf(inner)?.members.includes("bigint") ?? false)
+                    );
+                };
+                const guaranteedNonBigIntPrimitive = (kind: Held): boolean => {
+                    const inner = optionalOf(kind)?.value ?? kind;
+                    return (
+                        inner === "number" ||
+                        inner === "boolean" ||
+                        inner === "string"
+                    );
+                };
                 if (both("bigint")) return combine("bigint", bigints);
-                if (!kinds.includes("value") && !kinds.includes("bigint"))
+                if (
+                    !kinds.some(admitsBigInt) &&
+                    (!kinds.includes("value") ||
+                        kinds.some(guaranteedNonBigIntPrimitive))
+                )
                     return combine("number", (l, r) =>
                         numbers(number(l, left.held), number(r, right.held)),
                     );
@@ -10261,6 +13422,12 @@ class ProgramEmitter {
                         held: "boolean",
                         precedence: CPP_PRECEDENCE.relational,
                     }));
+                if (kinds.every(isNumericOrOptUndef))
+                    return combine(
+                        "boolean",
+                        (l, r) =>
+                            `(${number(l, left.held)} ${operator} ${number(r, right.held)})`,
+                    );
                 if (both("string")) {
                     // a > b is b < a; a <= b is !(b < a).
                     const swap = operator === ">" || operator === "<=";
@@ -10357,10 +13524,16 @@ class ProgramEmitter {
                         const branches = rightVariant.members.map((m) => {
                             const sid = structOf(m);
                             const cppType = this.heldType(m);
+                            const structMeta =
+                                sid !== undefined
+                                    ? this.nativeStruct(sid)
+                                    : undefined;
                             const has =
-                                sid !== undefined &&
-                                this.nativeStruct(sid).fields.some(
-                                    (f) => f.name === keyConst,
+                                structMeta !== undefined &&
+                                structMeta.fields.some(
+                                    (f) =>
+                                        f.name === keyConst &&
+                                        !isElidedNeverSetField(structMeta, f),
                                 );
                             return `if constexpr (std::is_same_v<U, ${cppType}>) return ${has ? "true" : "false"};`;
                         });
@@ -10373,8 +13546,11 @@ class ProgramEmitter {
                         this.unwrapNativeHeld(right.held),
                     );
                     if (rightStruct !== undefined) {
-                        const has = this.nativeStruct(rightStruct).fields.some(
-                            (f) => f.name === keyConst,
+                        const structMeta = this.nativeStruct(rightStruct);
+                        const has = structMeta.fields.some(
+                            (f) =>
+                                f.name === keyConst &&
+                                !isElidedNeverSetField(structMeta, f),
                         );
                         return {
                             cpp: `(static_cast<void>(${left.cpp}), static_cast<void>(${right.cpp}), ${has ? "true" : "false"})`,
@@ -10635,6 +13811,62 @@ class ProgramEmitter {
                 held: "boolean",
                 precedence: CPP_PRECEDENCE.equality,
             }));
+        // A scene node and a handle it unites (present or optional): compare
+        // through boxed engine objects so matching handles and shared absence match.
+        if (
+            isSceneNodeBridge(
+                handleOf(leftOptional?.value ?? left.held),
+                handleOf(rightOptional?.value ?? right.held),
+            )
+        )
+            return compare((a, b) => ({
+                cpp: `${boxedOperand(a, left)} == ${boxedOperand(b, right)}`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.equality,
+            }));
+        const compareEager = (
+            spell: (a: string, b: string) => Spelled,
+        ): Spelled =>
+            this.sequenced(
+                [left, right],
+                ([a, b]) => spell(a!, b!),
+                right.effects ? new Set([0, 1]) : undefined,
+            );
+        // Disjoint optional types sharing the same absent kind (`null === null`
+        // or `undefined === undefined`): equal iff both are absent.
+        if (
+            leftOptional &&
+            rightOptional &&
+            leftOptional.absent === rightOptional.absent
+        )
+            return compareEager((a, b) => ({
+                cpp: `!${operand(a, left, CPP_PRECEDENCE.postfix)}.has_value() && !${operand(b, right, CPP_PRECEDENCE.postfix)}.has_value()`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.logicalAnd,
+            }));
+        // An optional and a nullable/undefinable struct sharing the same absent kind.
+        const leftStructId = structOf(left.held);
+        const rightStructId = structOf(right.held);
+        if (
+            leftOptional &&
+            rightStructId !== undefined &&
+            this.nativeStruct(rightStructId).absent === leftOptional.absent
+        )
+            return compareEager((a, b) => ({
+                cpp: `!${operand(a, left, CPP_PRECEDENCE.postfix)}.has_value() && !${operand(b, right, CPP_PRECEDENCE.unary)}`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.logicalAnd,
+            }));
+        if (
+            rightOptional &&
+            leftStructId !== undefined &&
+            this.nativeStruct(leftStructId).absent === rightOptional.absent
+        )
+            return compareEager((a, b) => ({
+                cpp: `!${operand(a, left, CPP_PRECEDENCE.unary)} && !${operand(b, right, CPP_PRECEDENCE.postfix)}.has_value()`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.logicalAnd,
+            }));
         if (left.held !== "value" && right.held !== "value")
             return compare((a, b) => ({
                 cpp: `(static_cast<void>(${a}), static_cast<void>(${b}), false)`,
@@ -10732,6 +13964,41 @@ class ProgramEmitter {
             );
             return awaitNode ? { ...combined, awaitNode } : combined;
         }
+        // Statically nullish left operand (`undefined`, `null`, or a neverSet field):
+        // for `??` and `||`, evaluate `left` for any side effects and take `right`;
+        // for `&&`, `left` always short-circuits without evaluating `right`.
+        if (left.absent !== undefined) {
+            if (operator === "&&") {
+                return {
+                    cpp: this.convert(
+                        left.cpp,
+                        left.held,
+                        kind,
+                        node,
+                        left.absent,
+                    ),
+                    held: kind,
+                    ...(left.awaitNode ? { awaitNode: left.awaitNode } : {}),
+                };
+            }
+            const rightCpp = this.convert(
+                right.cpp,
+                right.held,
+                kind,
+                node,
+                right.absent,
+            );
+            const awaitNode = left.awaitNode ?? right.awaitNode;
+            return {
+                cpp:
+                    left.cpp === UNDEFINED_VALUE_CPP ||
+                    left.cpp === NULL_VALUE_CPP
+                        ? rightCpp
+                        : `(static_cast<void>(${left.cpp}), ${rightCpp})`,
+                held: kind,
+                ...(awaitNode ? { awaitNode } : {}),
+            };
+        }
         // `nonNullable ?? fallback`: a statically non-nullish native/primitive
         // left operand always decides, skipping the lambda and dead nullish test.
         if (operator === "??" && neverNullish(left.held)) {
@@ -10815,7 +14082,7 @@ class ProgramEmitter {
         return {
             cpp: this.immediate(
                 this.heldType(kind),
-                `${this.evaluatedOnce("auto", name, left.cpp)} ${decided}`,
+                `${this.evaluatedOnce("auto", name, left.cpp, { isConst: true })} ${decided}`,
                 right.awaitNode,
             ),
             held: kind,
@@ -10924,7 +14191,7 @@ class ProgramEmitter {
                     arity === "variadic"
                         ? [
                               {
-                                  cpp: "bbl::ir::Value(arguments)",
+                                  cpp: "bbl::ir::Value(arguments.to_array())",
                                   held: "value",
                                   spread: true,
                                   constant: undefined,
@@ -10943,7 +14210,7 @@ class ProgramEmitter {
             cpp: this.firstUseGlobal(
                 name,
                 `global_${this.globalValues.size}_${identifier(name)}`,
-                `bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { return ${this.convert(spelled.cpp, spelled.held, "value", node)}; }))`,
+                `bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args arguments) -> bbl::ir::Value { return ${this.convert(spelled.cpp, spelled.held, "value", node)}; }))`,
             ),
             held: "value",
         };
@@ -10992,12 +14259,11 @@ class ProgramEmitter {
                         return `auto ${key} = bbl::ir::property_key(${this.expression(member.key, "value", scope)}); { bbl::ir::PropertyCache uncached; bbl::ir::define(${object}, ${key}, ${this.expression(member.value, "value", scope)}, uncached); }`;
                     }
                     case "spread":
-                        this.dynamicReceiver(
+                        return this.dynamicObjectSpread(
+                            object,
                             member.value,
-                            "A spread",
-                            member.value.node,
+                            scope,
                         );
-                        return `bbl::ir::define_spread(${object}, ${this.expression(member.value, "value", scope)});`;
                     case "accessor": {
                         const half = (fn: IrFunction | undefined): string =>
                             fn
@@ -11016,6 +14282,167 @@ class ProgramEmitter {
             ),
             held: "value",
         };
+    }
+
+    /** Whether `held` spreads directly into a dynamic object literal without boxing the source. */
+    private isNativeDynamicSpreadHeld(kind: Held): boolean {
+        if (structOf(kind) !== undefined || dictionaryOf(kind) !== undefined)
+            return true;
+        const opt = optionalOf(kind);
+        if (opt) return this.isNativeDynamicSpreadHeld(opt.value);
+        const variant = variantOf(kind);
+        return (
+            variant !== undefined &&
+            variant.members.length > 0 &&
+            variant.members.every(
+                (member) =>
+                    structOf(member) !== undefined ||
+                    dictionaryOf(member) !== undefined,
+            )
+        );
+    }
+
+    /** Whether `expr` (possibly through conditional/logical spread wrappers) contains a native spread target. */
+    private hasNativeDynamicSpread(expr: IrExpression): boolean {
+        if (this.isNativeDynamicSpreadHeld(this.heldOf(expr))) return true;
+        const raw = unview(expr);
+        if (raw.kind === "conditional")
+            return (
+                this.hasNativeDynamicSpread(raw.then) ||
+                this.hasNativeDynamicSpread(raw.otherwise)
+            );
+        if (raw.kind === "logical" && raw.operator === "&&")
+            return this.hasNativeDynamicSpread(raw.right);
+        if (raw.kind === "logical" && raw.operator === "??")
+            return (
+                this.hasNativeDynamicSpread(raw.left) ||
+                this.hasNativeDynamicSpread(raw.right)
+            );
+        return false;
+    }
+
+    /** Emits own-enumerable property definitions into dynamic `object` from a spread operand. */
+    private dynamicObjectSpread(
+        object: string,
+        expr: IrExpression,
+        scope: Scope,
+    ): string {
+        const raw = unview(expr);
+        if (isNoOpSpreadSource(raw)) return "";
+        const emitNative = (
+            kind: Held,
+            cpp: string,
+            node: ts.Node,
+        ): string | undefined => {
+            const structId = structOf(kind);
+            if (structId !== undefined) {
+                const tmp = this.temporary();
+                const structMeta = this.nativeStruct(structId);
+                const ordered = ownKeyOrder(
+                    structMeta.fields
+                        .filter(
+                            (field) =>
+                                !isElidedNeverSetField(structMeta, field),
+                        )
+                        .map((field) => field.name),
+                );
+                const defines = ordered.map((fieldName) => {
+                    const fieldMeta = structMeta.fields.find(
+                        (field) => field.name === fieldName,
+                    )!;
+                    const read = this.nativeField(structId, fieldName, node);
+                    const access = `${tmp}->${read.cpp}`;
+                    const defineCall = (
+                        valCpp: string,
+                        valHeld: Held,
+                    ): string =>
+                        `bbl::ir::define(${object}, ${stringLiteral(fieldName)}, ${this.convert(valCpp, valHeld, "value", node)}, ${this.cache("PropertyCache")});`;
+                    if (!fieldMeta.unset) return defineCall(access, read.held);
+                    const opt = optionalOf(read.held);
+                    if (opt?.absent === "undefined")
+                        return `if (${access}.has_value()) { ${defineCall(`*${access}`, opt.value)} }`;
+                    if (read.held === "value")
+                        return `if (!${access}.is<bbl::js::Undefined>()) { ${defineCall(access, read.held)} }`;
+                    return defineCall(access, read.held);
+                });
+                return `{ const auto ${tmp} = ${cpp}; if (${tmp}) { ${defines.join(" ")} } }`;
+            }
+            const dictVal = dictionaryOf(kind);
+            if (dictVal !== undefined) {
+                const tmp = this.temporary();
+                const keyVar = this.temporary();
+                const valVar = this.temporary();
+                return `{ const auto ${tmp} = ${cpp}; for (const auto& ${keyVar} : bbl::ir::record_keys(${tmp})) { bbl::ir::PropertyCache uncached; const auto ${valVar} = bbl::ir::native_map_get(${tmp}, ${keyVar}); bbl::ir::define(${object}, ${keyVar}, ${this.convert(valVar, dictVal, "value", node)}, uncached); } }`;
+            }
+            const opt = optionalOf(kind);
+            if (opt) {
+                const tmp = this.temporary();
+                const inner = emitNative(opt.value, `(*${tmp})`, node);
+                if (inner !== undefined)
+                    return `{ const auto ${tmp} = ${cpp}; if (${tmp}.has_value()) { ${inner} } }`;
+                return undefined;
+            }
+            const variant = variantOf(kind);
+            if (
+                variant &&
+                variant.members.length > 0 &&
+                variant.members.every(
+                    (member) =>
+                        structOf(member) !== undefined ||
+                        dictionaryOf(member) !== undefined,
+                )
+            ) {
+                const tmp = this.temporary();
+                const arm = this.temporary();
+                const branches = variant.members.map(
+                    (member) =>
+                        `if constexpr (std::is_same_v<T, ${this.heldType(member)}>) { ${emitNative(member, arm, node)!} }`,
+                );
+                return `{ const auto ${tmp} = ${cpp}; std::visit([&]([[maybe_unused]] const auto& ${arm}) { using T = std::decay_t<decltype(${arm})>; ${branches.join(" else ")} }, ${tmp}); }`;
+            }
+            return undefined;
+        };
+        if (
+            raw.kind === "conditional" &&
+            (this.hasNativeDynamicSpread(raw.then) ||
+                this.hasNativeDynamicSpread(raw.otherwise))
+        ) {
+            const cond = this.test(raw.test, scope);
+            return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, raw.then, scope)} } else { ${this.dynamicObjectSpread(object, raw.otherwise, scope)} }`;
+        }
+        if (
+            raw.kind === "logical" &&
+            raw.operator === "&&" &&
+            this.hasNativeDynamicSpread(raw.right)
+        ) {
+            const cond = this.test(raw.left, scope);
+            return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, raw.right, scope)} }`;
+        }
+        if (
+            raw.kind === "logical" &&
+            raw.operator === "??" &&
+            (this.hasNativeDynamicSpread(raw.left) ||
+                this.hasNativeDynamicSpread(raw.right))
+        ) {
+            const leftOp = this.operand(raw.left, scope);
+            const leftTemp = this.temporary();
+            const leftNullish = this.nullish(
+                { cpp: leftTemp, held: leftOp.held },
+                "nullish",
+            );
+            const leftBody =
+                emitNative(leftOp.held, leftTemp, raw.left.node) ??
+                (() => {
+                    this.dynamicReceiver(raw.left, "A spread", raw.left.node);
+                    return `bbl::ir::define_spread(${object}, ${this.convert(leftTemp, leftOp.held, "value", raw.left.node)});`;
+                })();
+            return `{ const auto ${leftTemp} = ${leftOp.cpp}; if (!(${leftNullish.cpp})) { ${leftBody} } else { ${this.dynamicObjectSpread(object, raw.right, scope)} } }`;
+        }
+        const source = this.operand(expr, scope);
+        const native = emitNative(source.held, source.cpp, expr.node);
+        if (native !== undefined) return native;
+        this.dynamicReceiver(expr, "A spread", expr.node);
+        return `bbl::ir::define_spread(${object}, ${this.convert(source.cpp, source.held, "value", expr.node)});`;
     }
 
     /** `delete o.k`, `delete o[k]`: the object, then the key, then the removal. */
@@ -11121,10 +14548,16 @@ class ProgramEmitter {
     }[] {
         return [...this.nativeStructs.values()].map((struct) => {
             const name = `native_${struct.id}`;
-            const fields = struct.fields.map((field, index) => ({
-                cpp: nativeFieldName(field.name, index),
-                held: this.storedHeld(field.representation),
-            }));
+            const fields = struct.fields.flatMap((field, index) =>
+                isElidedNeverSetField(struct, field)
+                    ? []
+                    : [
+                          {
+                              cpp: nativeFieldName(field.name, index),
+                              held: this.storedHeld(field.representation),
+                          },
+                      ],
+            );
             const traced = this.tracedFields(struct);
             return {
                 name,
@@ -11159,6 +14592,14 @@ class ProgramEmitter {
         const index = functionIndex(this.program, fn);
         this.usedClosureEnvs.add(index);
         return `env_${index}`;
+    }
+
+    /** What `fn` captured, read back from its environment struct at `env` in the order its body takes them. */
+    private closureEnvArgs(fn: IrFunction, env: string): string[] {
+        const count =
+            this.cellCaptures(fn).length +
+            (this.withSelf.has(fn) && this.lexicalThis(fn) ? 1 : 0);
+        return Array.from({ length: count }, (_, index) => `${env}->c${index}`);
     }
 
     /** `isPlainRead` as the one predicate `hasEffects` is given. */
@@ -11244,11 +14685,12 @@ class ProgramEmitter {
                 });
             }
             if (this.withSelf.has(fn) && this.lexicalThis(fn)) {
+                const selfHeld = this.selfHeld(fn);
                 fields.push({
                     name: `c${fields.length}`,
-                    type: "bbl::ir::Value",
+                    type: this.heldType(selfHeld),
                     traced: true,
-                    braceInit: true,
+                    braceInit: !nativeHeld(selfHeld),
                     byValueDeps: [],
                 });
             }
@@ -11288,7 +14730,7 @@ class ProgramEmitter {
                 forward: `struct ${name};`,
                 body:
                     fields.length === 0
-                        ? `struct ${name} {};`
+                        ? `struct ${name} { std::uint8_t empty = 0; };`
                         : [
                               `struct ${name} {`,
                               ...fields.map(
@@ -11350,6 +14792,7 @@ class ProgramEmitter {
     /** The members of a native struct that may hold a traced edge: neither numbers, booleans nor strings. */
     private tracedFields(struct: IrNativeStruct): string[] {
         return struct.fields.flatMap((field, index) => {
+            if (isElidedNeverSetField(struct, field)) return [];
             const kind = this.storedHeld(field.representation);
             return kind === "number" || kind === "boolean" || kind === "string"
                 ? []
@@ -11371,7 +14814,8 @@ class ProgramEmitter {
         resultHeld: Held,
         node: ts.Node,
     ): Spelled {
-        const fields = this.nativeStruct(struct).fields;
+        const structMeta = this.nativeStruct(struct);
+        const fields = structMeta.fields;
         if (fields.length === 0)
             return refuse(node, "A native struct is read at a computed key.");
         if (!fields.every((field) => keyIndex(field.name) !== undefined)) {
@@ -11382,6 +14826,8 @@ class ProgramEmitter {
                     : `bbl::ir::to_string(${this.convert(index, indexHeld, "value", node)})`;
             const keyVar = this.temporary();
             const arms = fields.map((field, slot) => {
+                if (isElidedNeverSetField(structMeta, field))
+                    return `if (${keyVar} == ${stringLiteral(field.name)}) return ${structOf(target) !== undefined ? `${this.heldType(target)}{}` : this.convert(UNDEFINED_VALUE_CPP, "value", target, node)};`;
                 const fHeld = this.storedHeld(field.representation);
                 const fCpp = `${record}->${nativeFieldName(field.name, slot)}`;
                 if (
@@ -11406,9 +14852,10 @@ class ProgramEmitter {
                     `inline ${this.heldType(kind)} ${name}(const bbl::js::Ref<native_${struct}>& record, double index) {`,
                     `    if (index >= 0.0 && index <= 999999999.0 && index == std::trunc(index)) {`,
                     "        switch (static_cast<std::int32_t>(index)) {",
-                    ...fields.map(
-                        (field, slot) =>
-                            `        case ${field.name}: return record->${nativeFieldName(field.name, slot)};`,
+                    ...fields.map((field, slot) =>
+                        isElidedNeverSetField(structMeta, field)
+                            ? `        case ${field.name}: return ${this.heldType(kind)}{};`
+                            : `        case ${field.name}: return record->${nativeFieldName(field.name, slot)};`,
                     ),
                     "        default: break;",
                     "        }",
@@ -11475,15 +14922,53 @@ class ProgramEmitter {
         return kind === "void" ? "value" : kind;
     }
 
-    /** A literal: its layout's shape, the values in order (a braced list evaluates in order). */
+    /**
+     * A new native struct by value (`Spelled.stack`): the object literal
+     * `value` is under its views, or the call of its function's body
+     * (`StackStructs.calls`).
+     */
+    private stackStruct(value: IrExpression, scope: Scope): Spelled {
+        const made = unview(value);
+        if (made.kind === "call" && this.stackStructs.calls.has(made))
+            return this.call(made, scope, false, true);
+        if (made.kind === "object" && structOf(this.heldOf(made)) !== undefined)
+            return this.objectLiteral(made, scope, true);
+        throw new Error("No native struct is made by value here.");
+    }
+
+    /**
+     * A literal: its layout's shape, the values in order (a braced list
+     * evaluates in order). `stack`: a native struct's, by value
+     * (`Spelled.stack`).
+     */
     private objectLiteral(
         expression: IrExpression & { kind: "object" },
         scope: Scope,
+        stack = false,
     ): Spelled {
         const kind = this.heldOf(expression);
-        // A dictionary (`Record<string, V>`) made empty.
-        if (dictionaryOf(kind) && expression.fields.length === 0)
-            return { cpp: `${this.heldType(kind)}()`, held: kind };
+        // A dictionary (`Record<string, V>`), empty or initialized with fields in order.
+        const dictValue = dictionaryOf(kind);
+        if (dictValue !== undefined) {
+            const type = this.heldType(kind);
+            if (expression.fields.length === 0)
+                return { cpp: `${type}()`, held: kind };
+            const dict = this.temporary();
+            const { value: stores, awaitNode } = this.trackAwait(() =>
+                expression.layout.fields.map(
+                    (field, index) =>
+                        `${dict}.set(std::string(${stringLiteral(field.name)}), ${this.expression(expression.fields[index]!, dictValue, scope)});`,
+                ),
+            );
+            return {
+                cpp: this.immediate(
+                    undefined,
+                    `${type} ${dict}; ${dict}.reserve(${expression.fields.length}u); ${stores.join(" ")} return ${dict};`,
+                    awaitNode,
+                ),
+                held: kind,
+            };
+        }
         const native = structOf(kind);
         if (native !== undefined)
             return this.nativeStructLiteral(
@@ -11494,6 +14979,7 @@ class ProgramEmitter {
                 native,
                 expression.node,
                 scope,
+                stack,
             );
         const layout = expression.layout;
         const shape = this.shapeNames.get(layout);
@@ -11605,7 +15091,10 @@ class ProgramEmitter {
                 : copied;
             return {
                 cpp: `{ const auto ${copied} = ${source.cpp}; if (${guard}) { ${inner.cpp} } }`,
-                guaranteed: fromOpt ? new Set() : inner.guaranteed,
+                guaranteed:
+                    fromOpt || this.nativeStruct(from).absent !== "none"
+                        ? new Set()
+                        : inner.guaranteed,
             };
         };
         const emitStructCopy = (
@@ -11703,7 +15192,8 @@ class ProgramEmitter {
 
     /**
      * A literal storage holds natively: its struct, the values evaluated in
-     * the literal's order, into temporaries where the struct's differs.
+     * the literal's order, into temporaries where the struct's differs; a
+     * reference to it, or with `stack` the struct itself (`Spelled.stack`).
      */
     private nativeStructLiteral(
         entries: readonly {
@@ -11713,10 +15203,15 @@ class ProgramEmitter {
         struct: number,
         node: ts.Node,
         scope: Scope,
+        stack = false,
     ): Spelled {
         const kind: Held = heldStruct(struct);
         const type = `native_${struct}`;
-        const fields = this.nativeStruct(struct).fields;
+        const made = (value: string): string =>
+            stack ? value : `bbl::js::make_ref<${type}>(${value})`;
+        const form = stack ? { stack: true as const } : {};
+        const structMeta = this.nativeStruct(struct);
+        const fields = structMeta.fields;
         const { value: values, awaitNode } = this.trackAwait(() =>
             entries.map((entry) => {
                 const member = this.nativeField(struct, entry.name, node);
@@ -11733,28 +15228,35 @@ class ProgramEmitter {
         );
         const initializers = (spell: (index: number) => string): string =>
             fields
-                .map((field, fieldIndex) => {
+                .flatMap((field, fieldIndex) => {
+                    if (isElidedNeverSetField(structMeta, field)) return [];
                     const provided = byOrder.get(fieldIndex);
                     if (provided)
-                        return `.${provided.value.member.cpp} = ${spell(provided.index)}`;
+                        return [
+                            `.${provided.value.member.cpp} = ${spell(provided.index)}`,
+                        ];
                     const member = this.nativeField(struct, field.name, node);
-                    return `.${member.cpp} = {}`;
+                    return [`.${member.cpp} = {}`];
                 })
                 .join(", ");
         if (ordered.every((value, index) => value === values[index]))
             return {
-                cpp: `bbl::js::make_ref<${type}>(${type}{${initializers((index) => values[index]!.cpp)}})`,
+                cpp: made(
+                    `${type}{${initializers((index) => values[index]!.cpp)}}`,
+                ),
                 held: kind,
+                ...form,
                 ...(awaitNode ? { awaitNode } : {}),
             };
         const temporaries = values.map(() => this.temporary());
         return {
             cpp: this.immediate(
-                this.heldType(kind),
-                `${values.map((value, index) => `auto ${temporaries[index]!} = ${value.cpp};`).join(" ")} return bbl::js::make_ref<${type}>(${type}{${initializers((index) => (copiesTrivially(values[index]!.member.held) ? temporaries[index]! : `std::move(${temporaries[index]!})`))}});`,
+                this.spelledType({ cpp: type, held: kind, ...form }),
+                `${values.map((value, index) => `auto ${temporaries[index]!} = ${value.cpp};`).join(" ")} return ${made(`${type}{${initializers((index) => (copiesTrivially(values[index]!.member.held) ? temporaries[index]! : `std::move(${temporaries[index]!})`))}}`)};`,
                 awaitNode,
             ),
             held: kind,
+            ...form,
         };
     }
 
@@ -11968,6 +15470,17 @@ class ProgramEmitter {
         });
     }
 
+    /** Converts one native callback argument to `kind`, using `given.boxed` when boxing an escaped parameter. */
+    private nativeCallbackArg(
+        given: NativeCallbackSpec["args"][number] | undefined,
+        kind: Held,
+        node: ts.Node,
+    ): string {
+        if (!given) return this.undefinedAs(kind, node);
+        if (kind === "value" && given.boxed !== undefined) return given.boxed;
+        return this.convert(given.cpp, given.held, kind, node);
+    }
+
     /**
      * Wraps a native closure (`heldClosure`) as a GC-traced
      * `bbl::js::make_closure(env, [](auto& environment, ...params) { ... })`
@@ -11996,10 +15509,9 @@ class ProgramEmitter {
                 if (!given) return "std::nullopt";
                 return given.held === "value"
                     ? this.presentArgument(given.cpp, kind, node)
-                    : `std::optional<${this.heldType(kind)}>(${this.convert(given.cpp, given.held, kind, node)})`;
+                    : `std::optional<${this.heldType(kind)}>(${this.nativeCallbackArg(given, kind, node)})`;
             }
-            if (!given) return this.undefinedAs(kind, node);
-            return this.convert(given.cpp, given.held, kind, node);
+            return this.nativeCallbackArg(given, kind, node);
         });
         return this.nativeCallbackClosure(
             envCpp,
@@ -12017,11 +15529,9 @@ class ProgramEmitter {
         spec: NativeCallbackSpec,
         node: ts.Node,
     ): string {
-        const callArgs = fnRef.parameters.map((paramKind, index) => {
-            const given = spec.args[index];
-            if (!given) return this.undefinedAs(paramKind, node);
-            return this.convert(given.cpp, given.held, paramKind, node);
-        });
+        const callArgs = fnRef.parameters.map((paramKind, index) =>
+            this.nativeCallbackArg(spec.args[index], paramKind, node),
+        );
         return this.nativeCallbackClosure(
             fnCpp,
             `environment(${callArgs.join(", ")})`,
@@ -12084,6 +15594,14 @@ class ProgramEmitter {
               );
     }
 
+    /** Whether `fn` emits a tag symbol and `make_tagged_closure` (closed or speculative). */
+    private isTaggedClosure(fn: IrFunction): boolean {
+        return (
+            this.storage.closedMethodClosure(fn) ||
+            this.storage.speculativeClosure(fn)
+        );
+    }
+
     /**
      * A function value: a `bbl::ir::Function` whose environment holds the
      * function's cells (and an arrow's receiver), calling its definition.
@@ -12095,7 +15613,7 @@ class ProgramEmitter {
                 "A method read as a value is not spelled here.",
             );
         const environment = this.environment(fn, scope, node);
-        const tagged = this.storage.closedMethodClosure(fn);
+        const tagged = this.isTaggedClosure(fn);
         const useNominalEnv = tagged || environment.length > 0;
         const envType = useNominalEnv
             ? this.closureEnvType(fn)
@@ -12103,25 +15621,29 @@ class ProgramEmitter {
         const receiver =
             this.withSelf.has(fn) && !this.lexicalThis(fn) ? ["self_"] : [];
         const fnName = this.functionNames.get(fn)!;
-        const body =
-            this.storage.closedMethodOnly(fn) &&
-            this.hasUnboxableNativeSignature(fn)
-                ? 'throw bbl::ir::Unsupported("Closed-set interface closure called dynamically.");'
-                : `return ${this.convert(
-                      `${fnName}(${[
-                          ...environment.map(
-                              (_, index) => `environment.c${index}`,
-                          ),
-                          ...receiver,
-                          ...this.dynamicArguments(fn.parameters, "arguments"),
-                      ].join(", ")})`,
-                      held(this.resultRepresentation(fn)),
-                      "value",
-                      node,
-                  )};`;
+        const body = !this.storage.reachable(fn)
+            ? 'throw bbl::ir::Unsupported("Unreachable closure invoked.");'
+            : (this.storage.closedMethodOnly(fn) ||
+                    this.storage.neverCalledDynamically(fn)) &&
+                (!this.storage.speculativeClosure(fn) ||
+                    this.hasUnboxableNativeSignature(fn) ||
+                    this.storage.settled(fn) !== undefined)
+              ? `throw bbl::ir::Unsupported("Non-dynamically-called closure invoked dynamically. (${fnName})");`
+              : `return ${this.convert(
+                    `${fnName}(${[
+                        ...environment.map(
+                            (_, index) => `environment.c${index}`,
+                        ),
+                        ...receiver,
+                        ...this.dynamicArguments(fn.parameters, "arguments"),
+                    ].join(", ")})`,
+                    held(this.resultRepresentation(fn)),
+                    "value",
+                    node,
+                )};`;
         const makeClosure = tagged
-            ? `bbl::js::make_tagged_closure(&${fnName}_tag, ${envType}{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${body} })`
-            : `bbl::js::make_closure(${envType}{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${body} })`;
+            ? `bbl::js::make_tagged_closure(&${fnName}_tag, ${envType}{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::ir::Args arguments) -> bbl::ir::Value { ${body} })`
+            : `bbl::js::make_closure(${envType}{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::ir::Args arguments) -> bbl::ir::Value { ${body} })`;
         return {
             cpp: `bbl::ir::Value(bbl::ir::Function(${makeClosure}))`,
             held: "value",
@@ -12224,7 +15746,7 @@ class ProgramEmitter {
             operands.push({
                 ...spelled,
                 cpp: reference
-                    ? this.referenceArgument(spelled, cpp, kind)
+                    ? this.referenceArgument(spelled, cpp, this.heldType(kind))
                     : cpp,
                 held: kind,
             });
@@ -12272,6 +15794,17 @@ class ProgramEmitter {
                     node: argument.value.node,
                 });
         }
+        // A call giving each defaulted parameter of a function whose body
+        // takes them bound (`boundDefaults`) as it holds it, or nothing,
+        // calls the body: with the default, a constant, for nothing.
+        const defaulted = parameters.find((parameter) => parameter.initializer);
+        let body =
+            defaulted !== undefined &&
+            this.boundDefaults(defaulted.local.function);
+        const absent = (parameter: IrParameter, kind: Held): string =>
+            body && parameter.initializer
+                ? `${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
+                : "std::nullopt";
         let next = 0;
         for (const parameter of parameters) {
             if (parameter.rest) {
@@ -12300,12 +15833,13 @@ class ProgramEmitter {
             if (!item) {
                 slots.push(() =>
                     parameter.initializer
-                        ? "std::nullopt"
+                        ? absent(parameter, kind)
                         : this.undefinedAs(kind, node),
                 );
                 continue;
             }
             if (item.kind === "lane") {
+                if (parameter.initializer) body = false;
                 const laneHeld = item.field.held;
                 const mode = this.defaultedArgumentMode(
                     parameter,
@@ -12345,7 +15879,7 @@ class ProgramEmitter {
                 constant !== undefined &&
                 constant.value === undefined
             ) {
-                slots.push(() => "std::nullopt");
+                slots.push(() => absent(parameter, kind));
                 continue;
             }
             // A defaulted parameter given a dynamic or optional-undefined value takes its default where it is undefined.
@@ -12365,15 +15899,18 @@ class ProgramEmitter {
                       : kind,
                 this.referenceParameter(parameter),
             );
+            if (parameter.initializer && mode !== "none") body = false;
             slots.push((values) =>
-                this.spellDefaultedArgument(
-                    parameter,
-                    mode,
-                    values[index]!,
-                    kind,
-                    type,
-                    node,
-                ),
+                parameter.initializer && body
+                    ? `${type}(${values[index]!})`
+                    : this.spellDefaultedArgument(
+                          parameter,
+                          mode,
+                          values[index]!,
+                          kind,
+                          type,
+                          node,
+                      ),
             );
         }
         for (const extra of flatArgs.slice(next))
@@ -12432,6 +15969,28 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * A dispatch's arguments after its receiver or callee, those past the
+     * parameters of its target taking the fewest bound as surplus
+     * (`bindSurplusArguments`): a branch whose target omits one spells none
+     * of it, so one that runs code is evaluated once, before the dispatch.
+     */
+    private bindOmittedArguments(
+        rawArgs: readonly Operand[],
+        targets: readonly IrClosedMethodTarget[],
+        node: ts.Node,
+    ): {
+        readonly operands: Operand[];
+        readonly bindOnce: ReadonlySet<number> | undefined;
+    } {
+        return this.bindSurplusArguments(
+            rawArgs,
+            Math.min(...targets.map((target) => target.fn.parameters.length)),
+            1,
+            node,
+        );
+    }
+
     /** Shift a `bindOnce` index set when leading operands (callee / receiver) are prepended. */
     private shiftBindOnce(
         bindOnce: ReadonlySet<number> | undefined,
@@ -12467,7 +16026,7 @@ class ProgramEmitter {
         return {
             operands,
             array: (values) =>
-                this.argumentArray(
+                this.argumentPack(
                     values.map((cpp, index) => ({
                         cpp,
                         spread: args[index]!.spread,
@@ -12486,6 +16045,20 @@ class ProgramEmitter {
      */
     private spreadSnapshot(value: string): string {
         return `bbl::ir::Value(bbl::ir::collect(${value}))`;
+    }
+
+    /** Stack argument pack for dynamic calls (no heap Array unless a spread is present). */
+    private argumentPack(
+        values: readonly {
+            readonly cpp: string;
+            readonly spread: boolean;
+            readonly awaitNode?: ts.Node;
+        }[],
+    ): string {
+        if (values.some((value) => value.spread))
+            return this.argumentArray(values);
+        if (values.length === 0) return "bbl::ir::Args{}";
+        return `std::array<bbl::ir::Value, ${values.length}>{${values.map((value) => value.cpp).join(", ")}}`;
     }
 
     /** A call's arguments (each a value's C++) as a `bbl::js::Array`, a spread's iteration appended. */
@@ -12512,10 +16085,15 @@ class ProgramEmitter {
         );
     }
 
+    /**
+     * A call. `stack`: a call of `StackStructs.calls`, of its function's
+     * body that returns its native struct by value (`Spelled.stack`).
+     */
     private call(
         expression: IrExpression & { kind: "call" },
         scope: Scope,
         awaited = false,
+        stack = false,
     ): Spelled {
         const node = expression.node;
         const callee = expression.callee;
@@ -12560,16 +16138,22 @@ class ProgramEmitter {
                 // (`IrStorage.settled`) calls its coroutine directly: either
                 // awaited in place, or held as a native `bbl::js::Promise<T>`.
                 const settledFn = this.storage.settled(fn) !== undefined;
-                const name =
-                    awaited || settledFn
-                        ? `${this.functionNames.get(fn)!}_async`
-                        : this.functionNames.get(fn)!;
+                const name = stack
+                    ? this.stackResultName(fn)
+                    : awaited || settledFn
+                      ? `${this.functionNames.get(fn)!}_async`
+                      : this.functionNames.get(fn)!;
                 const result = awaited
                     ? this.settledHeld(fn)
                     : settledFn
                       ? heldPromise(this.settledHeld(fn))
                       : held(this.resultRepresentation(fn));
-                const promise = awaited ? { promise: true as const } : {};
+                // What the call's C++ is of `result`: its promise, or the struct itself.
+                const form = awaited
+                    ? { promise: true as const }
+                    : stack
+                      ? { stack: true as const }
+                      : {};
                 // Spread arguments of non-tuple values bind through a dynamic array;
                 // native tuple spreads expand directly into the function's parameters.
                 if (
@@ -12595,15 +16179,15 @@ class ProgramEmitter {
                             this.spelledType({
                                 cpp: invoke,
                                 held: result,
-                                ...promise,
+                                ...form,
                             }),
-                            `bbl::js::Array<bbl::ir::Value> ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
+                            `const auto ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
                             receiverAwait ??
                                 operands.find((operand) => operand.awaitNode)
                                     ?.awaitNode,
                         ),
                         held: result,
-                        ...promise,
+                        ...form,
                     };
                 }
                 const { operands, spell, bindOnce } = this.callArguments(
@@ -12617,7 +16201,7 @@ class ProgramEmitter {
                     (values) => ({
                         cpp: `${name}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
                         held: result,
-                        ...promise,
+                        ...form,
                     }),
                     bindOnce,
                 );
@@ -12783,6 +16367,7 @@ class ProgramEmitter {
                     expression.arguments,
                     scope,
                     node,
+                    expression,
                 );
             }
             case "intrinsic": {
@@ -13075,6 +16660,46 @@ class ProgramEmitter {
                         scope,
                         node,
                     );
+                const closedTargets = this.storage.closedMethodTargets(site);
+                if (
+                    field.held === "value" &&
+                    closedTargets &&
+                    closedTargets.length === 1 &&
+                    closedTargets[0]!.kind === "closure" &&
+                    this.storage.settled(closedTargets[0]!.fn) !== undefined &&
+                    !args.some((argument) => argument.spread) &&
+                    !(
+                        this.withSelf.has(closedTargets[0]!.fn) &&
+                        !this.lexicalThis(closedTargets[0]!.fn)
+                    )
+                ) {
+                    const fn = closedTargets[0]!.fn;
+                    const fnName = this.functionNames.get(fn)!;
+                    const envType = this.closureEnvType(fn);
+                    const envArgs = this.closureEnvArgs(fn, "env");
+                    const callResult = heldPromise(this.settledHeld(fn));
+                    const { operands, spell, bindOnce } = this.callArguments(
+                        fn.parameters,
+                        args,
+                        scope,
+                        node,
+                    );
+                    const fieldOperand: Operand = {
+                        ...field,
+                        node,
+                        effects: true,
+                        constant: false,
+                    };
+                    const shifted = this.shiftBindOnce(bindOnce, 1);
+                    return this.sequenced(
+                        [fieldOperand, ...operands],
+                        ([closureVal, ...values]) => ({
+                            cpp: `[&](const bbl::ir::Value& resolved_) -> ${this.heldType(callResult)} { if ([[maybe_unused]] auto env = bbl::ir::calls_tagged_closure<${envType}>(resolved_, &${fnName}_tag)) return ${fnName}_async(${[...envArgs, ...spell(values)].join(", ")}); throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call."); }(${closureVal!})`,
+                            held: callResult,
+                        }),
+                        shifted,
+                    );
+                }
                 const { operands, array } = this.dynamicCallArguments(
                     args,
                     scope,
@@ -13097,11 +16722,14 @@ class ProgramEmitter {
                 node,
             );
             const shifted = this.shiftBindOnce(bindOnce, 1);
+            const settledMethod = this.storage.settled(method) !== undefined;
             return this.sequenced(
                 [receiver, ...operands],
                 ([object, ...values]) => ({
-                    cpp: `${this.functionNames.get(method)!}(${[object!, ...spell(values)].join(", ")})`,
-                    held: held(this.resultRepresentation(method)),
+                    cpp: `${this.functionNames.get(method)!}${settledMethod ? "_async" : ""}(${[object!, ...spell(values)].join(", ")})`,
+                    held: settledMethod
+                        ? heldPromise(this.settledHeld(method))
+                        : held(this.resultRepresentation(method)),
                 }),
                 shifted,
             );
@@ -13135,6 +16763,14 @@ class ProgramEmitter {
         );
         // Arguments that run code may replace the method: it is read first, through MethodCache.
         if (operands.some((operand) => operand.effects)) {
+            const speculative = this.speculativeReadFirstCall(
+                receiver,
+                name,
+                args,
+                scope,
+                site,
+            );
+            if (speculative) return speculative;
             const cache = this.cache("MethodCache");
             return this.callReadFirst(
                 this.boxed(receiver, node),
@@ -13156,6 +16792,19 @@ class ProgramEmitter {
             node,
         );
         if (direct) return direct;
+        const speculativeTargets = this.storage.speculativeMethodTargets(site);
+        if (speculativeTargets && speculativeTargets.length > 0) {
+            const speculative = this.closedMethodCall(
+                receiver,
+                name,
+                args,
+                speculativeTargets,
+                scope,
+                site,
+                true,
+            );
+            if (speculative) return speculative;
+        }
         const cache = this.cache("MethodCache");
         return this.sequenced(
             [
@@ -13184,6 +16833,7 @@ class ProgramEmitter {
         targets: readonly IrClosedMethodTarget[],
         scope: Scope,
         site: IrExpression,
+        speculative = false,
     ): Spelled | undefined {
         if (targets.length === 0 || args.some((argument) => argument.spread))
             return undefined;
@@ -13192,12 +16842,28 @@ class ProgramEmitter {
             this.operand(argument.value, scope),
         );
         const key = stringLiteral(name);
-        const result = this.heldOf(site);
+        const settledTargets =
+            !speculative &&
+            targets.every((t) => this.storage.settled(t.fn) !== undefined) &&
+            targets.every((t) =>
+                heldEquals(
+                    this.settledHeld(t.fn),
+                    this.settledHeld(targets[0]!.fn),
+                ),
+            );
+        const result = settledTargets
+            ? heldPromise(this.settledHeld(targets[0]!.fn))
+            : this.heldOf(site);
         const returnType = this.heldType(result);
-        const canFallbackDynamic =
-            argOperands.every((operand) =>
-                this.isDynamicBoxable(operand.held),
-            ) && this.isDynamicBoxable(result);
+        const canFallbackDynamic = this.crossesDynamicCall(argOperands, result);
+        if (speculative) {
+            targets = this.speculativeClosureTargets(
+                targets,
+                argOperands,
+                result,
+            );
+            if (targets.length === 0) return undefined;
+        }
         const receiverChecked: Operand = {
             ...receiver,
             cpp: `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`,
@@ -13205,7 +16871,9 @@ class ProgramEmitter {
             effects: true,
         };
         const sealedSingle =
-            targets.length === 1 && this.storage.sealedMethod(site)
+            !speculative &&
+            targets.length === 1 &&
+            this.storage.sealedMethod(site)
                 ? targets[0]
                 : undefined;
         const sealedZeroEnvClosure =
@@ -13218,83 +16886,42 @@ class ProgramEmitter {
         const directSealed =
             sealedSingle !== undefined &&
             (sealedSingle.kind === "class-method" || sealedZeroEnvClosure);
-        const cache = directSealed ? "" : this.cache("MethodCache");
-        const maxTargetParams = targets.reduce(
-            (max, target) => Math.max(max, target.fn.parameters.length),
-            0,
-        );
+        const sealedClosureSlot =
+            !directSealed &&
+            sealedSingle?.kind === "closure" &&
+            site.kind === "call" &&
+            site.callee.kind === "method"
+                ? this.fieldSlot({ object: site.callee.receiver, name })
+                : undefined;
+        const cache =
+            directSealed || sealedClosureSlot ? "" : this.cache("MethodCache");
         const { operands: normalizedArgs, bindOnce: closedBindOnce } =
-            this.bindSurplusArguments(argOperands, maxTargetParams, 1, node);
+            this.bindOmittedArguments(argOperands, targets, node);
         return this.sequenced(
             [receiverChecked, ...normalizedArgs],
             ([receiverValue, ...values]) => {
                 const buildPassed = (fn: IrFunction): string[] =>
-                    fn.parameters.map((parameter, index) => {
-                        const paramKind = this.localHeld(parameter.local);
-                        const paramType = this.heldType(paramKind);
-                        const argument = args[index];
-                        const constant = argument && constantOf(argument.value);
-                        if (
-                            index >= values.length ||
-                            (parameter.initializer &&
-                                constant !== undefined &&
-                                constant.value === undefined)
-                        ) {
-                            return parameter.initializer
-                                ? "std::nullopt"
-                                : this.undefinedAs(paramKind, node);
-                        }
-                        const argOperand = argOperands[index]!;
-                        const argVal = values[index]!;
-                        const mode = this.defaultedArgumentMode(
-                            parameter,
-                            argOperand.held,
-                            paramKind,
-                            constant !== undefined && constant.value === null,
-                        );
-                        if (mode === "matching-optional") return argVal;
-                        if (mode === "same-optional")
-                            return `bbl::ir::present_optional_argument(${argVal})`;
-                        if (mode === "dynamic")
-                            return this.presentArgument(
-                                this.convert(
-                                    argVal,
-                                    argOperand.held,
-                                    "value",
-                                    node,
-                                    argOperand.absent,
-                                ),
-                                paramKind,
-                                node,
-                            );
-                        const converted = this.convert(
-                            argVal,
-                            argOperand.held,
-                            paramKind,
-                            node,
-                            argOperand.absent,
-                        );
-                        if (parameter.initializer)
-                            return `std::optional<${paramType}>(${converted})`;
-                        return this.referenceParameter(parameter)
-                            ? this.referenceArgument(
-                                  argOperand,
-                                  converted,
-                                  paramKind,
-                              )
-                            : converted;
-                    });
+                    this.targetArguments(
+                        fn,
+                        args,
+                        normalizedArgs,
+                        values,
+                        node,
+                    );
                 if (directSealed && sealedSingle) {
                     const fn = sealedSingle.fn;
                     const fnName = this.functionNames.get(fn)!;
                     const passed = buildPassed(fn);
-                    const branchResult = held(this.resultRepresentation(fn));
+                    const isSettled = settledTargets;
+                    const branchResult = isSettled
+                        ? result
+                        : held(this.resultRepresentation(fn));
                     const selfArg =
                         sealedSingle.kind === "class-method" ||
                         (this.withSelf.has(fn) && !this.lexicalThis(fn))
                             ? [receiverValue!]
                             : [];
-                    const call = `${fnName}(${[...selfArg, ...passed].join(", ")})`;
+                    const call = `${fnName}${isSettled ? "_async" : ""}(${[...selfArg, ...passed].join(", ")})`;
                     const expr =
                         selfArg.length === 0
                             ? `(static_cast<void>(${receiverValue!}), ${call})`
@@ -13304,14 +16931,31 @@ class ProgramEmitter {
                         held: result,
                     };
                 }
+                const closureBranch = (fn: IrFunction, guarded: string) =>
+                    this.taggedClosureBranch(
+                        fn,
+                        { guarded, env: "env", self: "object" },
+                        buildPassed(fn),
+                        result,
+                        settledTargets,
+                        node,
+                    );
+                if (sealedClosureSlot && sealedSingle?.kind === "closure") {
+                    return {
+                        cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { ${closureBranch(sealedSingle.fn, `bbl::ir::field_in(object, ${sealedClosureSlot}, ${key})`)} throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call."); }(${receiverValue!})`,
+                        held: result,
+                    };
+                }
                 const branches: string[] = [];
                 for (const target of targets) {
                     const fn = target.fn;
-                    const fnName = this.functionNames.get(fn)!;
-                    const passed = buildPassed(fn);
-                    const branchResult = held(this.resultRepresentation(fn));
                     if (target.kind === "class-method") {
-                        const call = `${fnName}(${["object", ...passed].join(", ")})`;
+                        const fnName = this.functionNames.get(fn)!;
+                        const isSettled = settledTargets;
+                        const branchResult = isSettled
+                            ? result
+                            : held(this.resultRepresentation(fn));
+                        const call = `${fnName}${isSettled ? "_async" : ""}(${["object", ...buildPassed(fn)].join(", ")})`;
                         const returned = this.convert(
                             call,
                             branchResult,
@@ -13319,45 +16963,376 @@ class ProgramEmitter {
                             node,
                         );
                         branches.push(
-                            `if (bbl::ir::calls_method(object, ${key}, ${cache}, &${fnName}_thunk)) return ${returned};`,
+                            `if (bbl::ir::calls_method(resolved_, &${fnName}_thunk)) return ${returned};`,
                         );
                     } else {
-                        const envType = this.closureEnvType(fn);
-                        const envCount =
-                            this.cellCaptures(fn).length +
-                            (this.withSelf.has(fn) && this.lexicalThis(fn)
-                                ? 1
-                                : 0);
-                        const envArgs = Array.from(
-                            { length: envCount },
-                            (_, index) => `env->c${index}`,
-                        );
-                        const selfArg =
-                            this.withSelf.has(fn) && !this.lexicalThis(fn)
-                                ? ["object"]
-                                : [];
-                        const call = `${fnName}(${[...envArgs, ...selfArg, ...passed].join(", ")})`;
-                        const returned = this.convert(
-                            call,
-                            branchResult,
-                            result,
-                            node,
-                        );
-                        branches.push(
-                            `if ([[maybe_unused]] auto* env = bbl::ir::calls_tagged_closure<${envType}>(object, ${key}, ${cache}, &${fnName}_tag)) return ${returned};`,
-                        );
+                        branches.push(closureBranch(fn, "resolved_"));
                     }
                 }
-                const fallback = canFallbackDynamic
-                    ? `return ${this.convert(`bbl::ir::call_method(object, ${key}, ${cache}, bbl::js::Array<bbl::ir::Value>{${values.map((val, index) => this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent)).join(", ")}})`, "value", result, node)};`
-                    : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`;
+                const fallback =
+                    canFallbackDynamic &&
+                    (speculative || !this.storage.sealedMethod(site))
+                        ? `return ${this.convert(`bbl::ir::call_resolved_tagged(resolved_, object, ${key}, ${cache}, ${this.argumentPack(values.map((val, index) => ({ cpp: this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent), spread: false })))})`, "value", result, node)};`
+                        : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`;
                 return {
-                    cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { ${branches.join(" ")} ${fallback} }(${receiverValue!})`,
+                    cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { const auto resolved_ = bbl::ir::resolve_tagged_method(object, ${key}, ${cache}); ${branches.join(" ")} ${fallback} }(${receiverValue!})`,
                     held: result,
                 };
             },
             closedBindOnce,
         );
+    }
+
+    /** Whether a dynamic call takes the operands and gives `result`: each crosses `bbl::ir::Value`. */
+    private crossesDynamicCall(
+        operands: readonly Operand[],
+        result: Held,
+    ): boolean {
+        return (
+            operands.every((operand) => this.isDynamicBoxable(operand.held)) &&
+            this.isDynamicBoxable(result)
+        );
+    }
+
+    /**
+     * The closure targets a speculative site calls directly, its dynamic
+     * call the fallback: the site's arguments and `result` cross that call,
+     * and the target's typed body takes each argument as the site holds it
+     * (a missing one undefined or its default) and gives `result`.
+     */
+    private speculativeClosureTargets(
+        targets: readonly IrClosedMethodTarget[],
+        argOperands: readonly Operand[],
+        result: Held,
+    ): IrClosedMethodTarget[] {
+        if (!this.crossesDynamicCall(argOperands, result)) return [];
+        return targets.filter((target) => {
+            if (target.kind !== "closure") return false;
+            const fn = target.fn;
+            const branchResult = held(this.resultRepresentation(fn));
+            const resultOk =
+                heldEquals(branchResult, result) ||
+                result === "void" ||
+                result === "value" ||
+                branchResult === "value";
+            if (!resultOk) return false;
+            return fn.parameters.every((parameter, index) => {
+                const paramKind = this.localHeld(parameter.local);
+                if (index >= argOperands.length) {
+                    if (parameter.initializer || paramKind === "value")
+                        return true;
+                    const opt = optionalOf(paramKind);
+                    return opt !== undefined && opt.absent === "undefined";
+                }
+                const argHeld = argOperands[index]!.held;
+                if (heldEquals(argHeld, paramKind)) return true;
+                if (paramKind === "value") return true;
+                if (argHeld === "value")
+                    return this.isDynamicBoxable(paramKind);
+                const opt = optionalOf(paramKind);
+                return opt !== undefined && heldEquals(argHeld, opt.value);
+            });
+        });
+    }
+
+    /**
+     * A dispatch target's parameters from a site's arguments (`values`
+     * their C++, held as `argOperands`): each as its parameter holds it, a
+     * default's absence, undefined for a missing one.
+     */
+    private targetArguments(
+        fn: IrFunction,
+        args: readonly IrArgument[],
+        argOperands: readonly Operand[],
+        values: readonly string[],
+        node: ts.Node,
+    ): string[] {
+        return fn.parameters.map((parameter, index) => {
+            const paramKind = this.localHeld(parameter.local);
+            const paramType = this.heldType(paramKind);
+            const argument = args[index];
+            const constant = argument && constantOf(argument.value);
+            if (
+                index >= values.length ||
+                (parameter.initializer &&
+                    constant !== undefined &&
+                    constant.value === undefined)
+            ) {
+                return parameter.initializer
+                    ? "std::nullopt"
+                    : this.undefinedAs(paramKind, node);
+            }
+            const argOperand = argOperands[index]!;
+            const argVal = values[index]!;
+            const mode = this.defaultedArgumentMode(
+                parameter,
+                argOperand.held,
+                paramKind,
+                constant !== undefined && constant.value === null,
+            );
+            if (mode === "matching-optional") return argVal;
+            if (mode === "same-optional")
+                return `bbl::ir::present_optional_argument(${argVal})`;
+            if (mode === "dynamic")
+                return this.presentArgument(
+                    this.convert(
+                        argVal,
+                        argOperand.held,
+                        "value",
+                        node,
+                        argOperand.absent,
+                    ),
+                    paramKind,
+                    node,
+                );
+            const converted = this.convert(
+                argVal,
+                argOperand.held,
+                paramKind,
+                node,
+                argOperand.absent,
+            );
+            if (parameter.initializer)
+                return `std::optional<${paramType}>(${converted})`;
+            return this.referenceParameter(parameter)
+                ? this.referenceArgument(argOperand, converted, paramType)
+                : converted;
+        });
+    }
+
+    /**
+     * A tagged closure target's guarded direct call: where `guarded` (a
+     * function value or a resolved method) is `fn`'s closure, its typed
+     * body run over that closure's environment (bound as `env`) with
+     * `passed`, `self` its receiver where it takes one, returned as `result`.
+     */
+    private taggedClosureBranch(
+        fn: IrFunction,
+        site: {
+            readonly guarded: string;
+            readonly env: string;
+            readonly self: string;
+        },
+        passed: readonly string[],
+        result: Held,
+        settled: boolean,
+        node: ts.Node,
+    ): string {
+        const fnName = this.functionNames.get(fn)!;
+        const branchResult = settled
+            ? result
+            : held(this.resultRepresentation(fn));
+        const envType = this.closureEnvType(fn);
+        const envArgs = this.closureEnvArgs(fn, site.env);
+        const selfArg =
+            this.withSelf.has(fn) && !this.lexicalThis(fn) ? [site.self] : [];
+        const call = `${fnName}${settled ? "_async" : ""}(${[...envArgs, ...selfArg, ...passed].join(", ")})`;
+        return `if ([[maybe_unused]] auto ${site.env} = bbl::ir::calls_tagged_closure<${envType}>(${site.guarded}, &${fnName}_tag)) return ${this.convert(call, branchResult, result, node)};`;
+    }
+
+    /**
+     * A call of a function value held dynamically whose closures storage
+     * names (`speculativeValueTargets`): where the value is one of them,
+     * its typed body called directly, its arguments and result as the site
+     * holds them (no box); another function, the dynamic call. Undefined
+     * for a call no target takes.
+     */
+    private speculativeValueCall(
+        callee: Operand,
+        args: readonly IrArgument[],
+        scope: Scope,
+        site: IrExpression,
+    ): Spelled | undefined {
+        const candidates = this.storage.speculativeValueTargets(site);
+        if (!candidates || callee.held !== "value") return undefined;
+        const speculated = this.speculativeArguments(
+            candidates,
+            args,
+            scope,
+            site,
+        );
+        if (!speculated || callee.awaitNode !== undefined) return undefined;
+        const { targets, result } = speculated;
+        const node = site.node;
+        const { operands, bindOnce } = this.bindOmittedArguments(
+            speculated.operands,
+            targets,
+            node,
+        );
+        // Each target's branch and the fallback spell every argument: a
+        // long one (a nested call) is evaluated once.
+        const once = new Set(bindOnce);
+        operands.forEach((operand, index) => {
+            if (
+                operand.cpp.length > SPECULATIVE_ARGUMENT_CHARACTERS &&
+                !operand.constant &&
+                operand.local === undefined
+            )
+                once.add(index + 1);
+        });
+        const called = this.temporary();
+        return this.sequenced(
+            [callee, ...operands],
+            ([function_, ...values]) => ({
+                cpp: `[&](const bbl::ir::Value& ${called}) -> ${this.heldType(result)} { ${this.speculativeDispatch(
+                    targets,
+                    args,
+                    operands,
+                    values,
+                    result,
+                    { guarded: called, self: UNDEFINED_VALUE_CPP },
+                    (pack) =>
+                        `bbl::ir::call(${called}, ${UNDEFINED_VALUE_CPP}, ${pack})`,
+                    node,
+                )} }(${function_!})`,
+                held: result,
+            }),
+            once.size > 0 ? once : undefined,
+        );
+    }
+
+    /**
+     * `receiver.name(...)` whose arguments run code, at a site storage
+     * names closures for (`speculativeMethodTargets`): the receiver, the
+     * method read off it (`resolve_method`), the arguments in order, as
+     * JavaScript evaluates them; then, where the method read is one of the
+     * closures, its typed body called directly, another method as read
+     * (`call_resolved_method`). Undefined for a call no target takes.
+     */
+    private speculativeReadFirstCall(
+        receiver: Operand,
+        name: string,
+        args: readonly IrArgument[],
+        scope: Scope,
+        site: IrExpression,
+    ): Spelled | undefined {
+        const candidates = this.storage.speculativeMethodTargets(site);
+        if (!candidates || receiver.awaitNode !== undefined) return undefined;
+        const speculated = this.speculativeArguments(
+            candidates,
+            args,
+            scope,
+            site,
+        );
+        if (!speculated) return undefined;
+        const { operands, targets, result } = speculated;
+        const node = site.node;
+        const object = this.temporary();
+        const method = this.temporary();
+        const { names, declarations } = this.boundOperands(operands);
+        return {
+            cpp: this.immediate(
+                this.heldType(result),
+                [
+                    this.evaluatedOnce(
+                        "bbl::ir::Value",
+                        object,
+                        this.boxed(receiver, node),
+                        { isConst: true },
+                    ),
+                    `const bbl::ir::ResolvedMethod ${method} = bbl::ir::resolve_method(${object}, ${stringLiteral(name)}, ${this.cache("MethodCache")});`,
+                    ...declarations,
+                    this.speculativeDispatch(
+                        targets,
+                        args,
+                        operands,
+                        names,
+                        result,
+                        { guarded: method, self: object },
+                        (pack) =>
+                            `bbl::ir::call_resolved_method(${method}, ${object}, ${pack})`,
+                        node,
+                    ),
+                ].join(" "),
+                undefined,
+            ),
+            held: result,
+        };
+    }
+
+    /**
+     * The arguments of a call a speculative site may dispatch, each as the
+     * site holds it (one that gives nothing, boxed), with the closure
+     * targets that take them (`speculativeClosureTargets`) and the site's
+     * result. Undefined where an argument awaits (the dispatch is a
+     * lambda, where a coroutine cannot suspend: `immediate`), so the call
+     * keeps its dynamic form, or where no target takes them.
+     */
+    private speculativeArguments(
+        candidates: readonly IrClosedMethodTarget[],
+        args: readonly IrArgument[],
+        scope: Scope,
+        site: IrExpression,
+    ):
+        | {
+              readonly operands: Operand[];
+              readonly targets: IrClosedMethodTarget[];
+              readonly result: Held;
+          }
+        | undefined {
+        if (args.some((argument) => argument.spread)) return undefined;
+        const { value: operands, awaitNode } = this.trackAwait(() =>
+            args.map((argument): Operand => {
+                const operand = this.operand(argument.value, scope);
+                return operand.held === "void"
+                    ? {
+                          ...operand,
+                          cpp: this.boxed(operand, site.node),
+                          held: "value",
+                      }
+                    : operand;
+            }),
+        );
+        if (awaitNode !== undefined) return undefined;
+        const result = this.heldOf(site);
+        const targets = this.speculativeClosureTargets(
+            candidates,
+            operands,
+            result,
+        );
+        return targets.length === 0 ? undefined : { operands, targets, result };
+    }
+
+    /**
+     * A speculative dispatch's statements: for each target, where `guarded`
+     * (a function value or a resolved method) is its closure, its typed
+     * body called with the arguments as the site holds them (`values`
+     * their C++, no box) and `self` as its receiver; else `dynamic`'s call
+     * of the arguments boxed. Each returns the site's `result`.
+     */
+    private speculativeDispatch(
+        targets: readonly IrClosedMethodTarget[],
+        args: readonly IrArgument[],
+        operands: readonly Operand[],
+        values: readonly string[],
+        result: Held,
+        callee: { readonly guarded: string; readonly self: string },
+        dynamic: (pack: string) => string,
+        node: ts.Node,
+    ): string {
+        const branches = targets.map(({ fn }) =>
+            this.taggedClosureBranch(
+                fn,
+                { ...callee, env: this.temporary() },
+                this.targetArguments(fn, args, operands, values, node),
+                result,
+                false,
+                node,
+            ),
+        );
+        const pack = this.argumentPack(
+            values.map((value, index) => ({
+                cpp: this.convert(
+                    value,
+                    operands[index]!.held,
+                    "value",
+                    node,
+                    operands[index]!.absent,
+                ),
+                spread: false,
+            })),
+        );
+        return `${branches.join(" ")} return ${this.convert(dynamic(pack), "value", result, node)};`;
     }
 
     /**
@@ -13417,7 +17392,7 @@ class ProgramEmitter {
             ),
         );
         const fast = `${fn}(${["object", ...values].join(", ")})`;
-        const slow = `bbl::ir::call_method(object, ${key}, ${cache}, bbl::js::Array<bbl::ir::Value>{${boxed.join(", ")}})`;
+        const slow = `bbl::ir::call_method(object, ${key}, ${cache}, ${this.argumentPack(boxed.map((cpp) => ({ cpp, spread: false })))})`;
         const receiverCpp = `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`;
         // The method's result held as its body holds it: an override's,
         // which the boxed call returns, is converted, checked, to it.
@@ -13549,12 +17524,17 @@ class ProgramEmitter {
         };
     }
 
-    /** A call of a function value, with undefined as its receiver. */
+    /**
+     * A call of a function value, with undefined as its receiver; `site` is
+     * the call where it is one storage may name closures for
+     * (`speculativeValueCall`).
+     */
     private valueCall(
         callee: Operand,
         args: readonly IrArgument[],
         scope: Scope,
         node: ts.Node,
+        site?: IrExpression,
     ): Spelled {
         // A native closure or FunctionRef (or optional thereof): called directly without Value/Array boxing.
         const optionalCallee = optionalOf(callee.held);
@@ -13614,7 +17594,8 @@ class ProgramEmitter {
         const native = closureOf(unwrappedCallee);
         if (native !== undefined) {
             const fn = this.closureFunction(native);
-            const cells = this.cellCaptures(fn).length;
+            const settledFn = this.storage.settled(fn) !== undefined;
+            const captures = this.cellCaptures(fn);
             const { operands, spell, bindOnce } = this.callArguments(
                 fn.parameters,
                 args,
@@ -13628,15 +17609,21 @@ class ProgramEmitter {
                     const envExpr = optionalCallee
                         ? `bbl::ir::present_optional(${environment!}, ${siteLiteral(node)})`
                         : environment!;
-                    const call = `${this.functionNames.get(fn)!}(${[
-                        ...Array.from(
-                            { length: cells },
-                            (_, index) => `${envExpr}.c${index}`,
+                    // The body takes its captures by reference
+                    // (`parameterList`), and may replace the closure it is
+                    // called through.
+                    const call = `${this.functionNames.get(fn)!}${settledFn ? "_async" : ""}(${[
+                        ...captures.map((local, index) =>
+                            this.referenceArgument(
+                                callee,
+                                `${envExpr}.c${index}`,
+                                this.cellType(local),
+                            ),
                         ),
                         ...spell(values),
                     ].join(", ")})`;
                     const mustEvalCallee =
-                        cells === 0 &&
+                        captures.length === 0 &&
                         (optionalCallee !== undefined ||
                             callee.effects ||
                             (!callee.constant && callee.local === undefined));
@@ -13644,12 +17631,17 @@ class ProgramEmitter {
                         cpp: mustEvalCallee
                             ? `(static_cast<void>(${envExpr}), ${call})`
                             : call,
-                        held: held(this.resultRepresentation(fn)),
+                        held: settledFn
+                            ? heldPromise(this.settledHeld(fn))
+                            : held(this.resultRepresentation(fn)),
                     };
                 },
                 shifted,
             );
         }
+        const speculative =
+            site && this.speculativeValueCall(callee, args, scope, site);
+        if (speculative) return speculative;
         const { operands, array } = this.dynamicCallArguments(
             args,
             scope,
@@ -13827,13 +17819,17 @@ class ProgramEmitter {
         const hold = (value: Spelled, mutable = false): Operand => {
             const name = this.temporary();
             const opt = optionalOf(value.held);
+            const unwrapped = opt
+                ? this.unwrapNativeHeld(value.held)
+                : undefined;
             const mutableNativeOptional =
                 mutable &&
-                opt !== undefined &&
-                (elementsOf(opt.value) !== undefined ||
-                    entriesOf(opt.value) !== undefined ||
-                    membersOf(opt.value) !== undefined ||
-                    typedOf(opt.value) !== undefined);
+                unwrapped !== undefined &&
+                (elementsOf(unwrapped) !== undefined ||
+                    entriesOf(unwrapped) !== undefined ||
+                    membersOf(unwrapped) !== undefined ||
+                    dictionaryOf(unwrapped) !== undefined ||
+                    typedOf(unwrapped) !== undefined);
             statements.push(
                 mutableNativeOptional
                     ? `[[maybe_unused]] auto ${name} = ${value.cpp};`
@@ -14003,6 +17999,8 @@ class ProgramEmitter {
                         object(link.object, link.optional),
                         link.name,
                         node,
+                        link,
+                        scope.selecting ? scope.selectorReads : undefined,
                     ),
                 );
             }
@@ -14198,7 +18196,7 @@ class ProgramEmitter {
                         );
                         return as({
                             // A native struct's field holds functions reading no `this`.
-                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(receiver.held) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
+                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(this.unwrapNativeHeld(receiver.held)) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
                             held: "value",
                         });
                     }
@@ -14261,7 +18259,7 @@ class ProgramEmitter {
                             node,
                         );
                         return as({
-                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
+                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(this.unwrapNativeHeld(receiver.held)) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
                             held: "value",
                         });
                     }
@@ -14424,7 +18422,14 @@ class ProgramEmitter {
                     (expression) => callbackFunction(expression, this.program),
                 )).has(node),
             runtimeLocation: () => this.engineProgram?.runtimeLocation,
+            nonNullStruct: (kind) => this.nonNullStruct(kind),
         };
+    }
+
+    /** Whether `kind` is a native struct whose group admits neither `null` nor `undefined` (so a null `Ref` in an array is a hole). */
+    private nonNullStruct(kind: Held): boolean {
+        const id = structOf(kind);
+        return id !== undefined && this.nativeStruct(id).absent === "none";
     }
     /** The event method calls a reading listener's record serves (`servedEventMethodCalls`), made once. */
     private servedEventCalls: Set<ts.Node> | undefined;
@@ -14633,8 +18638,10 @@ class ProgramEmitter {
      */
     private receiverOperand(receiver: IrExpression, scope: Scope): Operand {
         const operand = this.operand(receiver, scope);
-        const name = engineCallName(unview(receiver));
+        const unwrapped = unview(receiver);
+        const name = engineCallName(unwrapped);
         return name !== undefined &&
+            this.engineProgram?.heldResults?.get(unwrapped) !== "value" &&
             engineOperation(name)?.synchronous &&
             libraryName(receiver.type) === "Promise"
             ? {
@@ -14673,8 +18680,11 @@ class ProgramEmitter {
                 `Object.values of a ${formatHeld(object.held)} as a native array is not spelled.`,
             );
         const value = this.temporary();
+        const structMeta = this.nativeStruct(struct);
         const fields = ownKeyOrder(
-            this.nativeStruct(struct).fields.map((field) => field.name),
+            structMeta.fields
+                .filter((field) => !isElidedNeverSetField(structMeta, field))
+                .map((field) => field.name),
         ).map((name) => {
             const field = this.nativeField(struct, name, node);
             return this.convert(
@@ -15038,8 +19048,14 @@ class ProgramEmitter {
             }
             const struct = structOf(unwrapped);
             if (struct !== undefined) {
+                const structMeta = this.nativeStruct(struct);
                 const ordered = ownKeyOrder(
-                    this.nativeStruct(struct).fields.map((field) => field.name),
+                    structMeta.fields
+                        .filter(
+                            (field) =>
+                                !isElidedNeverSetField(structMeta, field),
+                        )
+                        .map((field) => field.name),
                 );
                 const object = this.presentNativeOperand(
                     this.operand(keyed.value, scope),
@@ -15091,6 +19107,144 @@ class ProgramEmitter {
                         : {}),
                 };
             }
+            const struct = structOf(unwrapped);
+            if (struct !== undefined) {
+                const object = this.presentNativeOperand(
+                    this.operand(keyed.value, scope),
+                    node,
+                );
+                const structMeta = this.nativeStruct(struct);
+                const ordered = ownKeyOrder(
+                    structMeta.fields
+                        .filter(
+                            (field) =>
+                                !isElidedNeverSetField(structMeta, field),
+                        )
+                        .map((field) => field.name),
+                );
+                const obj = this.temporary();
+                const entries = ordered.map((key) => {
+                    const field = this.nativeField(struct, key, node);
+                    const val = this.boxed(
+                        { cpp: `${obj}->${field.cpp}`, held: field.held },
+                        node,
+                    );
+                    return `bbl::ir::make_array({bbl::ir::Value(std::string(${stringLiteral(key)})), ${val}})`;
+                });
+                return {
+                    cpp: `[&](const auto& ${obj}) { if (!${obj}) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot convert undefined or null to object")); return bbl::ir::make_array(${literalValuesCpp(entries)}); }(${object.cpp})`,
+                    held: "value",
+                    ...(object.awaitNode
+                        ? { awaitNode: object.awaitNode }
+                        : {}),
+                };
+            }
+        }
+        if (
+            !receiver &&
+            name === "Object.assign" &&
+            args.length >= 2 &&
+            args.every((arg) => !arg.spread)
+        ) {
+            const dstHeld = this.heldOf(args[0]!.value);
+            const dstStruct = structOf(this.unwrapNativeHeld(dstHeld));
+            const srcStructs = args
+                .slice(1)
+                .map((arg) =>
+                    structOf(this.unwrapNativeHeld(this.heldOf(arg.value))),
+                );
+            if (
+                dstStruct !== undefined &&
+                srcStructs.every((s) => s !== undefined)
+            ) {
+                const { value: ops, awaitNode } = this.trackAwait(() =>
+                    args.map((arg) => this.operand(arg.value, scope)),
+                );
+                const unwrapLayers = (
+                    name: string,
+                    h: Held,
+                ): { guard: string; ref: string; inner: Held } => {
+                    const checks: string[] = [];
+                    let expr = name;
+                    let cur = h;
+                    while (optionalOf(cur) !== undefined) {
+                        checks.push(`${expr}.has_value()`);
+                        expr = `(*${expr})`;
+                        cur = optionalOf(cur)!.value;
+                    }
+                    checks.push(expr);
+                    return {
+                        guard: checks.join(" && "),
+                        ref: expr,
+                        inner: cur,
+                    };
+                };
+                const dstName = this.temporary();
+                const srcNames = ops.slice(1).map(() => this.temporary());
+                const dst = unwrapLayers(dstName, ops[0]!.held);
+                const bodyStmts: string[] = [
+                    `if (!(${dst.guard})) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot convert undefined or null to object"));`,
+                ];
+                for (let i = 0; i < srcStructs.length; i++) {
+                    const srcStruct = srcStructs[i]!;
+                    const src = unwrapLayers(srcNames[i]!, ops[i + 1]!.held);
+                    const srcStructMeta = this.nativeStruct(srcStruct);
+                    const ordered = ownKeyOrder(
+                        srcStructMeta.fields
+                            .filter(
+                                (f) => !isElidedNeverSetField(srcStructMeta, f),
+                            )
+                            .map((f) => f.name),
+                    );
+                    const copies = ordered.map((key) => {
+                        const dstField = this.nativeField(dstStruct, key, node);
+                        const srcField = this.nativeField(srcStruct, key, node);
+                        return `${dst.ref}->${dstField.cpp} = ${this.convert(`${src.ref}->${srcField.cpp}`, srcField.held, dstField.held, node)};`;
+                    });
+                    bodyStmts.push(`if (${src.guard}) { ${copies.join(" ")} }`);
+                }
+                bodyStmts.push(`return ${dst.ref};`);
+                const returnType = this.heldType(dst.inner);
+                let cpp: string;
+                if (awaitNode === undefined) {
+                    const initStmts = [
+                        `auto ${dstName} = ${ops[0]!.cpp};`,
+                        ...ops
+                            .slice(1)
+                            .map(
+                                (op, i) =>
+                                    `const auto ${srcNames[i]} = ${op.cpp};`,
+                            ),
+                        ...bodyStmts,
+                    ];
+                    cpp = this.immediate(
+                        returnType,
+                        initStmts.join(" "),
+                        undefined,
+                    );
+                } else {
+                    // Evaluate arguments in the enclosing coroutine in strict
+                    // left-to-right order via braced std::tuple initialization.
+                    const tupName = this.temporary();
+                    const tupTypes = ops
+                        .map((op) => this.heldType(op.held))
+                        .join(", ");
+                    const bindStmts = [
+                        `auto& ${dstName} = std::get<0>(${tupName});`,
+                        ...srcNames.map(
+                            (n, i) =>
+                                `const auto& ${n} = std::get<${i + 1}>(${tupName});`,
+                        ),
+                        ...bodyStmts,
+                    ];
+                    cpp = `[&](std::tuple<${tupTypes}> ${tupName}) -> ${returnType} { ${bindStmts.join(" ")} }({${ops.map((op) => op.cpp).join(", ")}})`;
+                }
+                return {
+                    cpp,
+                    held: dst.inner,
+                    ...(awaitNode ? { awaitNode } : {}),
+                };
+            }
         }
         if (!receiver && name === "Set" && membersOf(result) !== undefined)
             return this.nativeSetConstruction(args, result, scope, node);
@@ -15125,15 +19279,22 @@ class ProgramEmitter {
             const argHeld = this.unwrapNativeHeld(this.heldOf(args[0]!.value));
             if (
                 structOf(argHeld) !== undefined ||
-                elementsOf(argHeld) !== undefined
+                elementsOf(argHeld) !== undefined ||
+                dictionaryOf(argHeld) !== undefined
             )
                 return this.operand(args[0]!.value, scope);
         }
         if (!receiver && containerOf(result)) {
+            const sourceIsNumber =
+                args.length === 1 &&
+                args[0] !== undefined &&
+                !args[0].spread &&
+                isStaticNumberType(args[0].value.type);
             speller = nativeArrayConstruction(
                 name,
                 result,
                 this.heldType(result),
+                sourceIsNumber,
             );
             if (!speller)
                 return refuse(
@@ -15144,6 +19305,23 @@ class ProgramEmitter {
         // A native DataView: of a typed array's buffer, or of an ArrayBuffer.
         if (!receiver && result === "dataview")
             return this.nativeDataView(args, scope, node);
+        // A native typed array viewing a native typed array's buffer.
+        const viewedTyped =
+            !receiver &&
+            typedOf(result) !== undefined &&
+            typedArrayClassElementCpp(name) !== undefined &&
+            args.length <= 3 &&
+            args.every((argument) => !argument.spread)
+                ? this.nativeBufferOwner(args[0])
+                : undefined;
+        if (viewedTyped)
+            return this.nativeTypedView(
+                viewedTyped,
+                args.slice(1),
+                result,
+                scope,
+                node,
+            );
         // A dynamic typed array of a native array's or typed array's elements.
         const [source] = args;
         const dynamicTyped =
@@ -15212,8 +19390,20 @@ class ProgramEmitter {
             (receiver !== undefined &&
                 (elementsOf(receiver.held) !== undefined ||
                     membersOf(receiver.held) !== undefined));
+        const directDynamicArray =
+            !native &&
+            receiver !== undefined &&
+            receiver.held === "value" &&
+            site.kind === "call" &&
+            nativeArrayCallbackIndex(name) !== undefined &&
+            (name === "Array.prototype.reduce" ||
+            name === "Array.prototype.reduceRight"
+                ? args.length === 2
+                : args.length === 1);
         const callback =
-            native && site.kind === "call" ? directCallback(site) : undefined;
+            (native || directDynamicArray) && site.kind === "call"
+                ? directCallback(site)
+                : undefined;
         const operands = args.map((argument, index): Operand => {
             const read = unview(argument.value);
             if (
@@ -15225,24 +19415,33 @@ class ProgramEmitter {
                     name === "Array.prototype.reduce" ||
                     name === "Array.prototype.reduceRight";
                 const reduceAcc = isReduce
-                    ? result !== "void"
-                        ? result
-                        : args[1]
-                          ? this.heldOf(args[1].value)
-                          : "value"
+                    ? directDynamicArray
+                        ? "value"
+                        : result !== "void"
+                          ? result
+                          : args[1]
+                            ? this.heldOf(args[1].value)
+                            : "value"
+                    : undefined;
+                const elementHeld = receiver
+                    ? (elementsOf(receiver.held) ??
+                      membersOf(receiver.held) ??
+                      "value")
                     : undefined;
                 return {
                     cpp: this.directLambda(
                         callback,
-                        receiver &&
-                            (elementsOf(receiver.held) ??
-                                membersOf(receiver.held)),
+                        elementHeld,
                         isReduce
                             ? reduceAcc!
                             : name === "Array.prototype.flatMap"
-                              ? result
+                              ? directDynamicArray
+                                  ? "value"
+                                  : result
                               : name === "Array.prototype.map" || !receiver
-                                ? (elementsOf(result) ?? "value")
+                                ? directDynamicArray
+                                    ? "value"
+                                    : (elementsOf(result) ?? "value")
                                 : name === "Array.prototype.forEach" ||
                                     name === "Set.prototype.forEach"
                                   ? "void"
@@ -15493,6 +19692,9 @@ class ProgramEmitter {
     /** Each native struct's class (`nativeClass`), indexed at first use. */
     private structClasses: Map<number, IrClass> | undefined;
 
+    /** Each class by its declaration (`classesByDeclaration`), indexed at first use. */
+    private declaredClasses: Map<ts.Node, IrClass> | undefined;
+
     /** The class whose instances a native struct is. */
     private structClass(struct: number): IrClass | undefined {
         if (!this.structClasses) {
@@ -15506,8 +19708,26 @@ class ProgramEmitter {
         return this.structClasses.get(struct);
     }
 
-    /** How a function's `this` is held: its class's instance, or a value. */
+    /** Each function's `selfHeld`, once asked for. */
+    private readonly selfHeldOf = new Map<IrFunction, Held>();
+
+    /** How a function's `this` is held: its class's instance (or enclosing class for an arrow), or a value. */
     private selfHeld(fn: IrFunction): Held {
-        return fn.owner ? held(this.storage.instances(fn.owner)) : "value";
+        let self = this.selfHeldOf.get(fn);
+        if (self === undefined) {
+            const owner =
+                fn.owner ??
+                (this.lexicalThis(fn)
+                    ? enclosingClassOfArrow(
+                          fn,
+                          (this.declaredClasses ??= classesByDeclaration(
+                              this.program,
+                          )),
+                      )
+                    : undefined);
+            self = owner ? held(this.storage.instances(owner)) : "value";
+            this.selfHeldOf.set(fn, self);
+        }
+        return self;
     }
 }

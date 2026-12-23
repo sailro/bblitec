@@ -10,12 +10,10 @@
 #include <bblite/js_realm_state.hpp>
 #include <bblite/dom_event_state.hpp>
 
-// A function kept out of line (a cold path, or one its inlined callers only
-// call): MSVC's spelling, else the GNU attribute clang and GCC read.
-#if defined(_MSC_VER) && !defined(__clang__)
-#define BBLITE_NOINLINE __declspec(noinline)
+#if defined(_MSC_VER)
+#define BBLITE_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
 #else
-#define BBLITE_NOINLINE [[gnu::noinline]]
+#define BBLITE_NO_UNIQUE_ADDRESS [[no_unique_address]]
 #endif
 
 // Plain-data JavaScript runtime support for compiled scene logic: dynamic
@@ -154,21 +152,26 @@ template <typename T> class TypedArray;
 template <typename Values, typename Owner = Values> class TypedArraySlot;
 template <typename T> [[nodiscard]] T numeric_store_value(double value);
 
-/** Integer-indexed typed-array stores ignore absent indices, as JavaScript does. */
-template <typename Values> void typed_array_write(Values& values, double index, double value) {
-    if (!std::isfinite(index) || index < 0 || std::trunc(index) != index ||
-        index >= static_cast<double>(values.size()))
-        return;
-    values.store(static_cast<std::size_t>(index),
-                 numeric_store_value<typename Values::value_type>(value));
+/** Converts an in-bounds integer double index to `std::size_t`, or `std::nullopt`. */
+[[nodiscard]] inline std::optional<std::size_t> try_array_index(std::size_t length, double index) {
+    // Range-check against 2^63 before conversion so NaN, infinities,
+    // negatives and huge values never reach the cast; comparing the cast
+    // back to the source tests integrality without std::trunc/std::floor.
+    constexpr double signed_limit = 9223372036854775808.0; // 2^63
+    if (!(index >= 0.0 && index < signed_limit))
+        return std::nullopt;
+    const auto native = static_cast<std::int64_t>(index);
+    if (static_cast<double>(native) != index)
+        return std::nullopt;
+    const auto position = static_cast<std::size_t>(native);
+    return position < length ? std::optional<std::size_t>(position) : std::nullopt;
 }
 
-[[nodiscard]] inline std::size_t accepted_index(double index);
-
-/** The same for a numeric typed array: its integer index test, no trunc call. */
-template <typename T> void typed_array_write(TypedArray<T>& values, double index, double value) {
-    if (array_has_index(values, index))
-        values.store(accepted_index(index), numeric_store_value<T>(value));
+/** Integer-indexed typed-array stores ignore absent indices, as JavaScript does. */
+template <typename Values> void typed_array_write(Values& values, double index, double value) {
+    if (const auto position = try_array_index(values.size(), index)) {
+        values.store(*position, numeric_store_value<typename Values::value_type>(value));
+    }
 }
 
 /** Runs a JavaScript finally block on every exit from its native scope. */
@@ -200,23 +203,92 @@ template <typename F> [[nodiscard]] Finally<std::decay_t<F>> finally(F&& action)
 }
 
 namespace detail {
+inline constexpr std::size_t recycled_vector_capacity = 64;
+
+template <typename Item> struct DeleteItem {
+    void operator()(Item* item) const noexcept { delete item; }
+};
+
 /** The detachment bit lives as long as the vector, including a zero-length
  * one. The aliasing shared_ptr retains both in the same allocation. */
 template <class Storage> struct BufferOwner {
     Storage storage;
     bool detached = false;
 };
-template <class T, class... Args>
-std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, Args&&... args) {
-    auto owner =
-        std::make_shared<BufferOwner<std::vector<T>>>(std::vector<T>(std::forward<Args>(args)...));
-    detached = &owner->detached;
-    return {owner, &owner->storage};
+
+template <typename T>
+using RecycledBufferOwners =
+    RecycledList<BufferOwner<std::vector<T>>, 256, DeleteItem<BufferOwner<std::vector<T>>>>;
+
+template <typename T> struct RecycleBufferOwner {
+    void operator()(BufferOwner<std::vector<T>>* owner) const noexcept {
+        if (!owner->detached && owner->storage.capacity() <= recycled_vector_capacity) {
+            if (auto* list = recycled_list<RecycledBufferOwners<T>>()) {
+                owner->storage.clear();
+                const std::uint8_t allocs = owner->storage.capacity() > 0 ? 2u : 1u;
+                if (list->keep(owner, allocs))
+                    return;
+            }
+        }
+        delete owner;
+    }
+};
+
+template <class T, class Fill>
+std::shared_ptr<std::vector<T>> make_recycled_buffer_storage(bool*& detached, Fill&& fill) {
+    using Owner = BufferOwner<std::vector<T>>;
+    Owner* owner = take_recycled<RecycledBufferOwners<T>>();
+    if (owner == nullptr)
+        owner = new Owner();
+    owner->detached = false;
+    try {
+        std::forward<Fill>(fill)(owner->storage);
+    } catch (...) {
+        RecycleBufferOwner<T>{}(owner);
+        throw;
+    }
+    std::shared_ptr<Owner> retained(owner, RecycleBufferOwner<T>{},
+                                    RecycledBlockAllocator<Owner, RecycledBufferOwners<T>>{});
+    detached = &retained->detached;
+    auto* storage = &retained->storage;
+    return {std::move(retained), storage};
+}
+
+template <class T> std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached) {
+    return make_recycled_buffer_storage<T>(detached, [](std::vector<T>&) {});
+}
+template <class T>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, std::size_t count) {
+    return make_recycled_buffer_storage<T>(
+        detached, [count](std::vector<T>& storage) { storage.assign(count, T{}); });
+}
+template <class T>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, std::size_t count, const T& value) {
+    return make_recycled_buffer_storage<T>(
+        detached, [count, &value](std::vector<T>& storage) { storage.assign(count, value); });
+}
+template <class T>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, std::initializer_list<T> init) {
+    return make_recycled_buffer_storage<T>(
+        detached, [init](std::vector<T>& storage) { storage.assign(init); });
+}
+template <class T>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, std::vector<T>&& values) {
+    return make_recycled_buffer_storage<T>(
+        detached, [&values](std::vector<T>& storage) { storage = std::move(values); });
+}
+template <class T, class Iterator>
+std::shared_ptr<std::vector<T>> buffer_storage(bool*& detached, Iterator first, Iterator last) {
+    return make_recycled_buffer_storage<T>(
+        detached, [first, last](std::vector<T>& storage) { storage.assign(first, last); });
 }
 template <class T>
 std::shared_ptr<std::vector<T>> retain_storage(bool*& detached,
                                                std::shared_ptr<std::vector<T>> values) {
-    auto owner = std::make_shared<BufferOwner<std::shared_ptr<std::vector<T>>>>(std::move(values));
+    auto owner = std::allocate_shared<BufferOwner<std::shared_ptr<std::vector<T>>>>(
+        RecycledBlockAllocator<BufferOwner<std::shared_ptr<std::vector<T>>>,
+                               BufferOwner<std::shared_ptr<std::vector<T>>>>{},
+        std::move(values));
     detached = &owner->detached;
     return {owner, owner->storage.get()};
 }
@@ -236,6 +308,20 @@ public:
         : bytes_(detail::buffer_storage<std::uint8_t>(detached_, std::move(bytes))) {}
     explicit ArrayBuffer(std::shared_ptr<std::vector<std::uint8_t>> bytes)
         : bytes_(detail::retain_storage(detached_, std::move(bytes))) {}
+    ArrayBuffer(std::unique_ptr<std::uint8_t[]> bytes, std::size_t length) {
+        std::uint8_t* ptr = bytes.get();
+        std::shared_ptr<std::uint8_t[]> retained(std::move(bytes));
+        init_shared_bytes(std::shared_ptr<void>(std::move(retained), ptr), ptr, length);
+    }
+    /**
+     * An ArrayBuffer backed by a shared external byte owner (e.g., a
+     * copy-on-write memory-mapped file view or heap allocation). `detach()`
+     * keeps `owner` alive until the last view or shared-owner reference drops,
+     * so addresses held by views or zero-copy slices never dangle.
+     */
+    ArrayBuffer(std::shared_ptr<void> owner, std::uint8_t* data, std::size_t length) {
+        init_shared_bytes(std::move(owner), data, length);
+    }
     /** A SharedArrayBuffer: bytes no agent but this realm's reaches. */
     [[nodiscard]] static ArrayBuffer shared_bytes(std::vector<std::uint8_t> bytes) {
         ArrayBuffer buffer(std::move(bytes));
@@ -282,6 +368,11 @@ public:
     [[nodiscard]] const std::shared_ptr<std::vector<std::uint8_t>>& storage() const {
         return bytes_;
     }
+    /** Retained shared owner keeping `data()` alive (whether vector-backed or raw-byte-backed). */
+    [[nodiscard]] std::shared_ptr<const void> shared_owner() const noexcept {
+        return bytes_ ? std::shared_ptr<const void>(bytes_)
+                      : std::shared_ptr<const void>(external_owner_);
+    }
     [[nodiscard]] bool retains_storage() const { return bytes_ || external_owner_; }
     /** Whether the buffer is a SharedArrayBuffer rather than an ArrayBuffer. */
     [[nodiscard]] bool shared() const { return shared_; }
@@ -302,7 +393,10 @@ public:
         require_attached();
         if (!detachable())
             throw std::logic_error("This ArrayBuffer cannot be detached.");
-        std::vector<std::uint8_t> bytes(data(), data() + byte_length());
+        const std::size_t length = byte_length();
+        std::vector<std::uint8_t> bytes = length > 0
+                                              ? std::vector<std::uint8_t>(data(), data() + length)
+                                              : std::vector<std::uint8_t>{};
         if (bytes_)
             bytes_->clear();
         else
@@ -321,6 +415,23 @@ public:
     }
 
 private:
+    struct SharedBytesOwner {
+        std::shared_ptr<void> owner;
+        std::size_t length = 0;
+        bool detached = false;
+    };
+    void init_shared_bytes(std::shared_ptr<void> owner, std::uint8_t* data, std::size_t length) {
+        auto shared =
+            std::make_shared<SharedBytesOwner>(SharedBytesOwner{std::move(owner), length, false});
+        detached_ = &shared->detached;
+        external_data_ = data;
+        external_length_ = length;
+        clear_owner_ = [](void* raw) { static_cast<SharedBytesOwner*>(raw)->length = 0; };
+        owner_length_ = [](const void* raw) {
+            return static_cast<const SharedBytesOwner*>(raw)->length;
+        };
+        external_owner_ = std::move(shared);
+    }
     template <typename T>
         requires std::is_trivially_copyable_v<T>
     ArrayBuffer(const std::shared_ptr<std::vector<T>>& values, bool* detached)
@@ -404,7 +515,9 @@ public:
         if ((!count && available % sizeof(T) != 0) || (count && *count > available / sizeof(T))) {
             throw std::runtime_error("TypedArray length is unaligned or exceeds ArrayBuffer.");
         }
-        view_ = std::make_shared<BufferView>(buffer, offset, count.value_or(available / sizeof(T)));
+        view_ = std::allocate_shared<BufferView>(
+            detail::RecycledBlockAllocator<BufferView, BufferView>{}, buffer, offset,
+            count.value_or(available / sizeof(T)));
     }
 
     // Owned elements are reached inline; a buffer view's out-of-line paths
@@ -453,19 +566,26 @@ public:
     }
     [[nodiscard]] TypedArraySlot<TypedArray> slot(std::size_t index);
 
+    /** Raw byte pointer for a live buffer view (never cast to `T*`), or null if owned/empty. */
+    [[nodiscard]] const std::uint8_t* view_bytes() const noexcept {
+        return view_ && view_size() != 0 ? view_->buffer.data() + view_->offset : nullptr;
+    }
+
     /** Copy a validated element range, preserving raw numeric bits in views. */
     [[nodiscard]] TypedArray copy_range(std::size_t begin, std::size_t end) const {
         if (!view_)
             return TypedArray(values_->begin() + begin, values_->begin() + end);
         TypedArray result(end - begin);
         if (end != begin)
-            std::memcpy(result.data(), view_->buffer.data() + view_->offset + begin * sizeof(T),
-                        (end - begin) * sizeof(T));
+            std::memcpy(result.data(), view_bytes() + begin * sizeof(T), (end - begin) * sizeof(T));
         return result;
     }
 
     [[nodiscard]] T* data() { return owned().data(); }
     [[nodiscard]] const T* data() const { return owned().data(); }
+    /** `data()` where `owns_elements()`, and null for a buffer view: it does not throw. */
+    [[nodiscard]] T* owned_data() noexcept { return view_ ? nullptr : values_->data(); }
+    [[nodiscard]] const T* owned_data() const noexcept { return view_ ? nullptr : values_->data(); }
     [[nodiscard]] iterator begin() { return owned().begin(); }
     [[nodiscard]] iterator end() { return owned().end(); }
     [[nodiscard]] const_iterator begin() const { return owned().begin(); }
@@ -512,14 +632,14 @@ private:
                    : view_->length;
     }
     [[nodiscard]] BBLITE_NOINLINE T view_load(std::size_t index) const {
-        if (index >= size())
+        if (index >= view_size())
             throw std::runtime_error("TypedArray view read exceeds its length.");
         T result;
         std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
         return result;
     }
     BBLITE_NOINLINE void view_store(std::size_t index, T value) {
-        if (index >= size())
+        if (index >= view_size())
             throw std::runtime_error("TypedArray view write exceeds its length.");
         std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
     }
@@ -625,6 +745,13 @@ throw_nullish_access(const char* message = "Cannot read properties of null or un
     throw NamedError("TypeError", message);
 }
 
+/** A dereference of an empty or GC-released `Ref<T>`, kept out-of-line for size and C4702. */
+[[noreturn]] BBLITE_NOINLINE inline void throw_invalid_ref(const void* block) {
+    if (!block)
+        throw_nullish_access();
+    throw std::runtime_error("Cannot access a released object.");
+}
+
 /** The object a pointer selects; a null one is a read through null or undefined. */
 template <typename T> [[nodiscard]] T& present_pointee(T* pointer) {
     if (!pointer)
@@ -644,13 +771,79 @@ template <typename T> [[nodiscard]] T& present_pointee(T* pointer) {
  * time in them. The count and the object share one allocation, as
  * `make_shared` fuses them. WeakMap keys allocate a lifetime token on demand.
  */
+namespace gc {
+/** Non-templated ref-counted GC block base so `Ref<T>` supports incomplete `T`. */
+struct RefBase : Node {
+    struct LifetimeOwnerBase {
+        RefBase* block_ = nullptr;
+        LifetimeOwnerBase* previous_ = nullptr;
+        bool holds_lifetime_ = false;
+    };
+    struct IdentityToken {
+        std::shared_ptr<const void> strong;
+    };
+    std::uint32_t count = 1;
+    bool owned_by_self = true;
+    LifetimeOwnerBase* active_owner = nullptr;
+    // Allocated only when a WeakMap/WeakSet or weak handle asks for identity,
+    // keeping the common RefBase header within 48 bytes (1 allocation total).
+    mutable IdentityToken* identity = nullptr;
+
+    void release_identity() noexcept {
+        if (IdentityToken* token = std::exchange(identity, nullptr)) {
+            std::shared_ptr<const void> release = std::move(token->strong);
+            static_cast<void>(release);
+        }
+    }
+
+    ~RefBase() override { release_identity(); }
+    virtual void destroy_self() noexcept = 0;
+
+    std::size_t owners() const noexcept override { return count; }
+    std::weak_ptr<const void> weak_owner() const noexcept override {
+        return identity ? std::weak_ptr<const void>(identity->strong) : std::weak_ptr<const void>{};
+    }
+    void retain() noexcept {
+        if (count == 0 || count == std::numeric_limits<std::uint32_t>::max()) [[unlikely]]
+            std::terminate();
+        ++count;
+    }
+    void release() noexcept {
+        if (count == 0)
+            std::terminate();
+        if (--count == 0)
+            destroy_block();
+    }
+    BBLITE_NOINLINE void destroy_block() noexcept {
+        if (owned_by_self) {
+            owned_by_self = false;
+            destroy_self();
+        } else if (!active_owner) {
+            std::terminate();
+        }
+    }
+    void pin() noexcept override { retain(); }
+    void unpin() noexcept override { release(); }
+    [[nodiscard]] const std::shared_ptr<const void>& weak_identity_shared() const {
+        if (!identity) {
+            auto created = std::make_shared<IdentityToken>();
+            IdentityToken* raw = created.get();
+            raw->strong = std::move(created);
+            identity = raw;
+        }
+        return identity->strong;
+    }
+    [[nodiscard]] std::weak_ptr<const void> weak_identity() const { return weak_identity_shared(); }
+};
+} // namespace gc
+
 template <typename T> class Ref {
     struct Block;
 
 public:
     // Each block keeps its unique storage owner until its last counted reference.
     // Receiver scopes carry that owner temporarily and count as external GC roots.
-    class LifetimeOwner {
+    class LifetimeOwner : private gc::RefBase::LifetimeOwnerBase {
     public:
         LifetimeOwner(const LifetimeOwner&) = delete;
         LifetimeOwner& operator=(const LifetimeOwner&) = delete;
@@ -664,48 +857,56 @@ public:
                 auto* successor = block_->active_owner;
                 while (successor && successor->previous_ != this)
                     successor = successor->previous_;
-                if (!successor || owner_)
+                if (!successor || holds_lifetime_)
                     std::terminate();
                 successor->previous_ = previous_;
                 block_->release();
                 return;
             }
-            if (!owner_ || owner_.get() != block_)
+            if (!holds_lifetime_)
                 std::terminate();
+            holds_lifetime_ = false;
             block_->release();
             block_->active_owner = previous_;
             if (previous_)
-                previous_->owner_ = std::move(owner_);
+                previous_->holds_lifetime_ = true;
             else if (block_->count != 0)
-                block_->lifetime = std::move(owner_);
+                block_->owned_by_self = true;
+            else
+                block_->destroy_self();
         }
 
     private:
         friend class Ref;
-        explicit LifetimeOwner(Block* block)
-            : block_(block), previous_(block ? block->active_owner : nullptr) {
+        explicit LifetimeOwner(gc::RefBase* block) {
+            block_ = block;
+            previous_ = block ? block->active_owner : nullptr;
             if (!block_)
                 return;
             block_->retain();
-            owner_ = previous_ ? std::move(previous_->owner_) : std::move(block_->lifetime);
-            if (!owner_ || owner_.get() != block_)
-                std::terminate();
+            if (previous_) {
+                if (!previous_->holds_lifetime_)
+                    std::terminate();
+                previous_->holds_lifetime_ = false;
+            } else {
+                if (!block_->owned_by_self)
+                    std::terminate();
+                block_->owned_by_self = false;
+            }
+            holds_lifetime_ = true;
             block_->active_owner = this;
         }
-        Block* block_ = nullptr;
-        LifetimeOwner* previous_ = nullptr;
-        std::unique_ptr<Block> owner_;
     };
 
     using element_type = T;
 
-    Ref() = default;
-    Ref(const Ref& other) : block_(other.block_) {
+    Ref() noexcept = default;
+    Ref(const Ref& other) noexcept : block_(other.block_) {
         if (block_)
             block_->retain();
     }
     Ref(Ref&& other) noexcept : block_(other.block_) { other.block_ = nullptr; }
-    Ref& operator=(const Ref& other) {
+    Ref& operator=(const Ref& other) noexcept {
         auto* replacement = other.block_;
         if (replacement)
             replacement->retain();
@@ -725,47 +926,54 @@ public:
             released->release();
         return *this;
     }
-    ~Ref() { reset(); }
+    ~Ref() noexcept { reset(); }
 
     void swap(Ref& other) noexcept {
         auto* previous = block_;
         block_ = other.block_;
         other.block_ = previous;
     }
-    void reset() {
+    void reset() noexcept {
         auto* released = block_;
         block_ = nullptr;
         if (released)
             released->release();
     }
     [[nodiscard]] LifetimeOwner lifetime_owner() const { return LifetimeOwner(block_); }
-    [[nodiscard]] T* get() const { return block_ ? std::addressof(block_->value) : nullptr; }
+    [[nodiscard]] T* get() const noexcept {
+        return block_ ? std::addressof(static_cast<Block*>(block_)->value) : nullptr;
+    }
+    [[nodiscard]] T* get_if_alive() const noexcept {
+        return (block_ && block_->payload_alive)
+                   ? std::addressof(static_cast<Block*>(block_)->value)
+                   : nullptr;
+    }
     [[nodiscard]] T& operator*() const { return require_value(); }
     [[nodiscard]] T* operator->() const { return std::addressof(require_value()); }
-    explicit operator bool() const { return block_ != nullptr; }
+    explicit operator bool() const noexcept { return block_ != nullptr; }
     /** Only a registered block is an edge; `make_ref` registers traceable payloads. */
     void gc_trace(const TraceVisitor& visitor) const { visitor.reference(block_); }
+    [[nodiscard]] gc::Node* gc_node() const noexcept { return block_; }
     [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
-        if (!block_)
-            return {};
-        if (!block_->identity)
-            block_->identity = std::make_shared<int>(0);
-        return block_->identity;
+        return block_ ? block_->weak_identity() : std::weak_ptr<const void>{};
+    }
+    [[nodiscard]] const std::shared_ptr<const void>* weak_identity_token() const {
+        return block_ ? &block_->weak_identity_shared() : nullptr;
     }
 
-    [[nodiscard]] friend bool operator==(const Ref& left, const Ref& right) {
+    [[nodiscard]] friend bool operator==(const Ref& left, const Ref& right) noexcept {
         return left.block_ == right.block_;
     }
 
     /** A reference that does not count: `lock` answers its object while a counted one holds it. */
     class Weak {
     public:
-        Weak() = default;
+        Weak() noexcept = default;
         explicit Weak(const Ref& target)
             : identity_(target.weak_identity()), block_(target.block_) {}
         [[nodiscard]] bool expired() const noexcept { return identity_.expired(); }
-        [[nodiscard]] Ref lock() const {
-            if (identity_.expired() || block_->count == 0)
+        [[nodiscard]] Ref lock() const noexcept {
+            if (identity_.expired() || !block_ || block_->count == 0)
                 return {};
             block_->retain();
             return Ref(block_);
@@ -773,21 +981,19 @@ public:
 
     private:
         std::weak_ptr<const void> identity_;
-        Block* block_ = nullptr;
+        gc::RefBase* block_ = nullptr;
     };
 
 private:
     friend class ViewedObject;
 
     T& require_value() const {
-        if (!block_)
-            throw_nullish_access();
-        if (!block_->payload_alive)
-            throw std::runtime_error("Cannot access a released object.");
-        return block_->value;
+        if (block_ && block_->payload_alive)
+            return static_cast<Block*>(block_)->value;
+        throw_invalid_ref(block_);
     }
 
-    struct Block final : gc::Node {
+    struct Block final : gc::RefBase {
         template <typename... Args>
         explicit Block(Args&&... args) : value(std::forward<Args>(args)...) {
             this->payload_alive = true;
@@ -796,49 +1002,27 @@ private:
             this->detach();
             clear();
         }
-        std::size_t count = 1;
-        std::unique_ptr<Block> lifetime;
-        LifetimeOwner* active_owner = nullptr;
         union {
             T value;
         };
-        std::shared_ptr<const void> identity;
         void trace(const TraceVisitor& visitor) const override {
             if (this->payload_alive)
                 visitor(value);
         }
         void clear() noexcept override {
             if (std::exchange(this->payload_alive, false)) {
-                identity.reset();
+                this->release_identity();
                 std::destroy_at(std::addressof(value));
             }
         }
-        std::size_t owners() const noexcept override { return count; }
-        std::weak_ptr<const void> weak_owner() const noexcept override { return identity; }
-        void retain() noexcept {
-            if (count == 0 || count == std::numeric_limits<std::size_t>::max())
-                std::terminate();
-            ++count;
-        }
-        void release() noexcept {
-            if (count == 0)
-                std::terminate();
-            --count;
-            if (count == 0) {
-                auto owner = std::move(lifetime);
-                if (!owner && !active_owner)
-                    std::terminate();
-            }
-        }
-        void pin() noexcept override { retain(); }
-        void unpin() noexcept override { release(); }
+        void destroy_self() noexcept override { detail::destroy_recycled_node<Block, T>(this); }
     };
 
     template <typename U, typename... Args> friend Ref<U> make_ref(Args&&... args);
 
-    explicit Ref(Block* block) : block_(block) {}
+    explicit Ref(gc::RefBase* block) noexcept : block_(block) {}
 
-    Block* block_ = nullptr;
+    gc::RefBase* block_ = nullptr;
 };
 
 namespace gc {
@@ -854,12 +1038,10 @@ template <typename T> struct Traceable<Ref<T>> : Traceable<std::remove_cv_t<T>> 
  * payload cannot close a cycle, and reference counting alone releases it.
  */
 template <typename T, typename... Args> [[nodiscard]] Ref<T> make_ref(Args&&... args) {
-    auto block = std::make_unique<typename Ref<T>::Block>(std::forward<Args>(args)...);
-    if constexpr (gc_traceable<T>)
-        block->attach();
-    auto* value = block.get();
-    value->lifetime = std::move(block);
-    Ref<T> result(value);
+    using Block = typename Ref<T>::Block;
+    Block* constructed =
+        detail::create_recycled_node<Block, T, gc_traceable<T>>(std::forward<Args>(args)...);
+    Ref<T> result(constructed);
     if constexpr (requires { result->bind_accessors(result); })
         result->bind_accessors(result);
     return result;
@@ -1324,29 +1506,18 @@ private:
 
 namespace detail {
 
-template <typename Vector> struct DeleteVector {
-    void operator()(Vector* vector) const noexcept { delete vector; }
-};
-
-/**
- * One thread's recycled vector storage of one type. Array and tuple storage
- * whose elements own no traced edge dies young -- a mesher's per-face corner
- * and light lists -- so a new array takes a cleared vector, capacity and
- * all, from here (and its control block from `RecycledBlocks`) instead of
- * allocating both. Only small vectors are kept, and only so many, so a
- * thread's list stays small.
- */
-template <typename Vector> using RecycledVectors = RecycledList<Vector, 256, DeleteVector<Vector>>;
-inline constexpr std::size_t recycled_vector_capacity = 64;
+template <typename Vector> using RecycledVectors = RecycledList<Vector, 256, DeleteItem<Vector>>;
 
 /** Returns a vector to its thread's list, cleared, or frees it. */
 template <typename Vector> struct RecycleVector {
     void operator()(Vector* vector) const noexcept {
-        auto* list = thread_list<RecycledVectors<Vector>>;
-        if (list != nullptr && vector->capacity() <= recycled_vector_capacity) {
-            vector->clear();
-            if (list->keep(vector))
-                return;
+        if (vector->capacity() <= recycled_vector_capacity) {
+            if (auto* list = recycled_list<RecycledVectors<Vector>>()) {
+                vector->clear();
+                const std::uint8_t allocs = vector->capacity() > 0 ? 2u : 1u;
+                if (list->keep(vector, allocs))
+                    return;
+            }
         }
         delete vector;
     }
@@ -1358,9 +1529,7 @@ template <typename Vector> struct RecycleVector {
  */
 template <typename Vector, typename Fill>
 [[nodiscard]] std::shared_ptr<Vector> make_recycled_vector(Fill&& fill) {
-    Vector* vector = nullptr;
-    if (auto* list = recycled_list<RecycledVectors<Vector>>())
-        vector = list->take();
+    Vector* vector = take_recycled<RecycledVectors<Vector>>();
     if (vector == nullptr)
         vector = new Vector();
     try {
@@ -1439,6 +1608,26 @@ public:
             static_cast<void>(count);
         }
     }
+    void append_range(const Array& items) {
+        if (items.empty())
+            return;
+        if (identity() == items.identity()) {
+            const Storage copied(*items.values_);
+            reserve_additional(copied.size());
+            values_->insert(values_->end(), copied.begin(), copied.end());
+            return;
+        }
+        reserve_additional(items.size());
+        values_->insert(values_->end(), items.begin(), items.end());
+    }
+    template <typename... Items> void append_values(Items&&... items) {
+        if constexpr (sizeof...(Items) > 0) {
+            std::array<T, sizeof...(Items)> staged{T(std::forward<Items>(items))...};
+            reserve_additional(staged.size());
+            for (auto& item : staged)
+                values_->push_back(std::move(item));
+        }
+    }
     void resize(std::size_t count) { values_->resize(count); }
     void clear() { values_->clear(); }
     iterator erase(iterator position) { return values_->erase(position); }
@@ -1482,6 +1671,21 @@ private:
     // allocation per push for the first four pushes. Start at a small
     // fixed capacity instead, so a short-lived list is one allocation.
     static constexpr std::size_t initial_push_capacity = 8;
+    void reserve_additional(std::size_t extra) {
+        if constexpr (!std::is_same_v<T, bool>) {
+            const std::size_t size = values_->size();
+            const std::size_t max_size = values_->max_size();
+            const std::size_t needed = extra > max_size - size ? max_size : size + extra;
+            const std::size_t cap = values_->capacity();
+            if (needed > cap) {
+                const std::size_t grown =
+                    cap == 0 ? initial_push_capacity : (cap > max_size / 2u ? max_size : cap * 2u);
+                values_->reserve(needed > grown ? needed : grown);
+            }
+        } else {
+            static_cast<void>(extra);
+        }
+    }
     void reserve_for_push() {
         if constexpr (!std::is_same_v<T, bool>) {
             if (values_->capacity() == 0) {
@@ -1522,11 +1726,8 @@ template <typename T, typename Iterable>
 inline void array_append(Array<T>& target, const Iterable& values) {
     // A spread of itself appends the elements it held before.
     if constexpr (std::is_same_v<Iterable, Array<T>>) {
-        if (target.identity() == values.identity()) {
-            const std::vector<T> copied(values.begin(), values.end());
-            target.insert(target.end(), copied.begin(), copied.end());
-            return;
-        }
+        target.append_range(values);
+        return;
     }
     if constexpr (std::is_same_v<decltype(values.begin()), decltype(values.end())>) {
         target.insert(target.end(), values.begin(), values.end());
@@ -2601,6 +2802,17 @@ public:
 
     [[nodiscard]] std::size_t size() const noexcept { return count_; }
 
+    /** Visits every occupied cell's stored position in place (e.g. compaction renumbering). */
+    template <typename Fn> void for_each_position(Fn&& fn) {
+        if (count_ == 0)
+            return;
+        const std::size_t cap = capacity();
+        for (std::size_t i = 0; i < cap; ++i) {
+            if (cells_[i].tag != 0)
+                fn(cells_[i].position);
+        }
+    }
+
     /** The cell filed under `tag` whose entry `matches`, or null. */
     template <typename Matches>
     [[nodiscard]] Cell* find(std::uint64_t tag, Matches&& matches) const {
@@ -2613,6 +2825,23 @@ public:
             if (cell.tag == tag && matches(cell.position))
                 return &cell;
         }
+    }
+
+    /** Make room for `expected` total cells without incremental rehashes. */
+    void reserve(std::size_t expected) {
+        if (expected == 0)
+            return;
+        constexpr std::size_t max_size = (std::numeric_limits<std::size_t>::max)();
+        if (expected > (max_size / 4u) * 3u)
+            throw std::bad_alloc();
+        std::size_t target = capacity() == 0 ? minimum_capacity : capacity();
+        while (expected > (target / 4u) * 3u) {
+            if (target > max_size / 2u)
+                throw std::bad_alloc();
+            target *= 2u;
+        }
+        if (target > capacity())
+            rehash(target);
     }
 
     /** Make room for one more cell, so the `insert` that follows cannot throw. */
@@ -2651,12 +2880,18 @@ public:
      */
     void clear() noexcept {
         if (capacity() > kept_capacity) {
-            cells_.reset();
-            mask_ = 0;
-            shift_ = 64;
+            reset();
         } else if (count_ > 0) {
             std::fill_n(cells_.get(), capacity(), Cell{});
+            count_ = 0;
         }
+    }
+
+    /** Empty the index and release its table storage immediately. */
+    void reset() noexcept {
+        cells_.reset();
+        mask_ = 0;
+        shift_ = 64;
         count_ = 0;
     }
 
@@ -2764,6 +2999,7 @@ public:
         const auto& entries = storage_->entries;
         return ConstIterator(storage_, entries.cend(), entries.cend());
     }
+    void reserve(std::size_t count) { storage_->index.reserve(count); }
     [[nodiscard]] std::size_t size() const { return storage_->index.size(); }
     [[nodiscard]] const void* identity() const { return storage_.get(); }
     void gc_trace(const TraceVisitor& visitor) const { visitor(storage_); }
@@ -3020,14 +3256,26 @@ struct WeakKey {
     };
 
     WeakIdentity weak{};
+    const void* raw_ptr = nullptr;
     std::optional<ValueKey> value;
 
     WeakKey() = default;
     // NOLINTNEXTLINE(google-explicit-constructor): WeakIdentity promotes directly to a WeakKey.
-    WeakKey(WeakIdentity identity) : weak(std::move(identity)) {}
+    WeakKey(WeakIdentity identity) : weak(std::move(identity)) {
+        if (const auto locked = weak.lock())
+            raw_ptr = locked.get();
+    }
     template <typename T>
     // NOLINTNEXTLINE(google-explicit-constructor): shared_ptr promotes directly to a WeakKey.
-    WeakKey(const std::shared_ptr<T>& object) : weak(object) {}
+    WeakKey(const std::shared_ptr<T>& object) : weak(object), raw_ptr(object.get()) {}
+    template <typename T>
+    // NOLINTNEXTLINE(google-explicit-constructor): Ref promotes directly to a WeakKey.
+    WeakKey(const Ref<T>& object) {
+        if (const auto* token = object.weak_identity_token()) {
+            weak = *token;
+            raw_ptr = token->get();
+        }
+    }
     [[nodiscard]] static WeakKey
     from_value(const std::type_info* type, std::size_t hash, std::shared_ptr<const void> data,
                bool (*equals)(const void*, const void*),
@@ -3037,13 +3285,22 @@ struct WeakKey {
         return key;
     }
     [[nodiscard]] bool is_value() const { return value.has_value(); }
-    [[nodiscard]] bool valid() const { return is_value() || !weak.expired(); }
+    [[nodiscard]] bool valid() const {
+        return is_value() || (raw_ptr != nullptr && !weak.expired());
+    }
 };
 
-/** Weak object keys do not retain their payloads. Expired entries are reclaimed on access. */
+/** Weak object keys do not retain their payloads. Expired entries are reclaimed on access and GC. */
 template <typename V> class WeakMap {
     struct Storage {
-        using Entries = std::map<WeakIdentity, V, std::owner_less<WeakIdentity>>;
+        struct Entry {
+            WeakIdentity key;
+            const void* ptr = nullptr;
+            // Empty once a read released a dead key's payload; a write or a
+            // collection then drops the entry.
+            std::optional<V> value;
+        };
+        using Index = detail::HashIndex<std::size_t>;
         using ValueEntries = std::unordered_map<WeakKey::ValueKey, V, WeakKey::ValueKeyHash>;
         Storage() = default;
         Storage(const Storage&) = delete;
@@ -3052,35 +3309,129 @@ template <typename V> class WeakMap {
             if (!entries.empty())
                 --gc::registry.weak_maps;
         }
-        mutable Entries entries;
+        mutable std::vector<Entry> entries;
+        mutable Index index;
         mutable ValueEntries value_entries;
-        mutable typename Entries::iterator cursor = entries.end();
-        void erase(typename Entries::iterator entry) const {
-            if (cursor == entry)
-                ++cursor;
-            const auto removed = entries.extract(entry);
-            if (entries.empty())
-                --gc::registry.weak_maps;
+        mutable std::size_t cursor = 0;
+
+        [[nodiscard]] static bool owner_equal(const WeakIdentity& a,
+                                              const WeakIdentity& b) noexcept {
+            return !a.owner_before(b) && !b.owner_before(a);
         }
-        void prune(std::size_t budget = 8) const {
+        [[nodiscard]] static std::uint64_t tag_of(const void* ptr) noexcept {
+            return Index::tag_of(static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(ptr)));
+        }
+        [[nodiscard]] typename Index::Cell* find_cell(const WeakIdentity& key,
+                                                      const void* ptr) const noexcept {
+            if (!ptr)
+                return nullptr;
+            return index.find(tag_of(ptr), [&](std::size_t idx) {
+                return entries[idx].ptr == ptr && owner_equal(entries[idx].key, key);
+            });
+        }
+        void erase_at(std::size_t idx, typename Index::Cell* cell) const {
+            // Move payload out before mutating containers so ~V() sees a consistent table.
+            const std::optional<V> removed = std::move(entries[idx].value);
+            index.erase(cell);
+            const std::size_t last = entries.size() - 1;
+            if (idx != last) {
+                Entry moved = std::move(entries[last]);
+                entries.pop_back();
+                entries[idx] = std::move(moved);
+                if (auto* moved_cell = index.find(tag_of(entries[idx].ptr),
+                                                  [&](std::size_t pos) { return pos == last; })) {
+                    moved_cell->position = idx;
+                }
+            } else {
+                entries.pop_back();
+            }
+            if (entries.empty()) {
+                cursor = 0;
+                std::vector<Entry>{}.swap(entries);
+                index.reset();
+                --gc::registry.weak_maps;
+            } else if (cursor >= entries.size()) {
+                cursor = 0;
+            }
+            static_cast<void>(removed);
+        }
+        void erase_by_identity(const WeakIdentity& key) const {
+            if (const auto locked = key.lock()) {
+                if (auto* cell = find_cell(key, locked.get())) {
+                    erase_at(cell->position, cell);
+                    return;
+                }
+            }
+            for (std::size_t i = 0; i < entries.size(); ++i) {
+                if (owner_equal(entries[i].key, key)) {
+                    if (auto* cell = index.find(tag_of(entries[i].ptr),
+                                                [&](std::size_t pos) { return pos == i; })) {
+                        erase_at(i, cell);
+                    }
+                    return;
+                }
+            }
+        }
+        void prune(std::size_t budget = 4) const {
             const auto count = std::min(budget, entries.size());
             for (std::size_t i = 0; i < count && !entries.empty(); ++i) {
-                if (cursor == entries.end())
-                    cursor = entries.begin();
-                const auto entry = cursor++;
-                if (entry->first.expired())
-                    erase(entry);
+                if (cursor >= entries.size())
+                    cursor = 0;
+                const std::size_t idx = cursor;
+                if (entries[idx].key.expired()) {
+                    if (auto* cell = index.find(tag_of(entries[idx].ptr),
+                                                [&](std::size_t pos) { return pos == idx; })) {
+                        erase_at(idx, cell);
+                    } else {
+                        ++cursor;
+                    }
+                } else {
+                    ++cursor;
+                }
             }
+        }
+        /**
+         * Releases the payloads of a few dead keys in place. A read sweeps this
+         * way: `prune` moves entries, and the reference a lookup returned must
+         * outlive the lookups that follow it.
+         */
+        void release_dead(std::size_t budget = 8) const {
+            const auto count = std::min(budget, entries.size());
+            for (std::size_t i = 0; i < count && !entries.empty(); ++i) {
+                if (cursor >= entries.size())
+                    cursor = 0;
+                auto& entry = entries[cursor++];
+                if (entry.value && entry.key.expired()) {
+                    // ~V() runs once the slot is empty, as in `erase_at`.
+                    const std::optional<V> released = std::exchange(entry.value, std::nullopt);
+                    static_cast<void>(released);
+                }
+            }
+        }
+        /** The live entry of an object key, after a bounded sweep of dead ones. */
+        [[nodiscard]] typename Index::Cell* live_cell(const WeakKey& key) const {
+            release_dead();
+            if (!key.raw_ptr) {
+                if (!entries.empty() && !owner_equal(key.weak, WeakIdentity{}))
+                    erase_by_identity(key.weak);
+                return nullptr;
+            }
+            auto* cell = find_cell(key.weak, key.raw_ptr);
+            if (cell && key.weak.expired()) {
+                erase_at(cell->position, cell);
+                return nullptr;
+            }
+            return cell;
         }
         void gc_trace(const TraceVisitor& visitor) const {
             prune(entries.size());
-            for (const auto& [key, value] : entries) {
-                visitor.ephemeron(key, value, this, [](const void* owner, const WeakIdentity& key) {
-                    const auto& storage = *static_cast<const Storage*>(owner);
-                    const auto entry = storage.entries.find(key);
-                    if (entry != storage.entries.end())
-                        storage.erase(entry);
-                });
+            for (const auto& entry : entries) {
+                if (!entry.value)
+                    continue;
+                visitor.ephemeron(entry.key, *entry.value, this,
+                                  [](const void* owner, const WeakIdentity& key) {
+                                      static_cast<const Storage*>(owner)->erase_by_identity(key);
+                                  });
             }
             for (const auto& [key, value] : value_entries) {
                 if (key.trace)
@@ -3104,21 +3455,15 @@ public:
             return found == storage_->value_entries.end() ? MapGetResult<V>::missing()
                                                           : MapGetResult<V>::found(found->second);
         }
-        storage_->prune();
-        const auto found = storage_->entries.find(key.weak);
-        if (found != storage_->entries.end() && key.weak.expired()) {
-            storage_->erase(found);
-            return MapGetResult<V>::missing();
-        }
-        return found == storage_->entries.end() ? MapGetResult<V>::missing()
-                                                : MapGetResult<V>::found(found->second);
+        const auto* cell = storage_->live_cell(key);
+        return cell ? MapGetResult<V>::found(*storage_->entries[cell->position].value)
+                    : MapGetResult<V>::missing();
     }
     [[nodiscard]] auto get_owned(const WeakKey& key) const { return snapshot_value(get(key)); }
     [[nodiscard]] bool has(const WeakKey& key) const {
         if (key.is_value())
             return storage_->value_entries.contains(*key.value);
-        storage_->prune();
-        return !key.weak.expired() && storage_->entries.contains(key.weak);
+        return storage_->live_cell(key) != nullptr;
     }
     WeakMap& set(const WeakKey& key, const V& value) {
         if (key.is_value()) {
@@ -3127,26 +3472,29 @@ public:
         }
         storage_->prune();
         // CanBeHeldWeakly: only an insertion refuses a key that is no live object.
-        if (key.weak.expired())
+        if (!key.raw_ptr || key.weak.expired())
             throw NamedError("TypeError", "Invalid value used as weak map key");
-        const auto [entry, inserted] = storage_->entries.try_emplace(key.weak, value);
-        if (inserted) {
-            if (storage_->entries.size() == 1)
-                ++gc::registry.weak_maps;
-        } else {
-            entry->second = value;
+        if (auto* cell = storage_->find_cell(key.weak, key.raw_ptr)) {
+            storage_->entries[cell->position].value = value;
+            return *this;
         }
+        storage_->index.reserve_one();
+        const std::size_t pos = storage_->entries.size();
+        storage_->entries.push_back(typename Storage::Entry{key.weak, key.raw_ptr, value});
+        storage_->index.insert(Storage::tag_of(key.raw_ptr), pos);
+        if (storage_->entries.size() == 1)
+            ++gc::registry.weak_maps;
         return *this;
     }
     bool erase(const WeakKey& key) {
         if (key.is_value())
             return storage_->value_entries.erase(*key.value) > 0;
         storage_->prune();
-        const auto found = storage_->entries.find(key.weak);
-        if (found == storage_->entries.end())
+        auto* cell = storage_->find_cell(key.weak, key.raw_ptr);
+        if (!cell)
             return false;
         const bool alive = !key.weak.expired();
-        storage_->erase(found);
+        storage_->erase_at(cell->position, cell);
         return alive;
     }
     void gc_trace(const TraceVisitor& visitor) const { visitor(storage_); }
@@ -3887,12 +4235,7 @@ struct MapCursor {
     std::optional<InsertionOrderedIterator<std::pair<K, V>, true>> cursor;
     using ProjectorStorage = std::conditional_t<std::is_same_v<EntryProjector, std::nullptr_t>,
                                                 NoMapEntryProjector, EntryProjector>;
-#if defined(_MSC_VER)
-    [[msvc::no_unique_address]]
-#else
-    [[no_unique_address]]
-#endif
-    ProjectorStorage project_entry{};
+    BBLITE_NO_UNIQUE_ADDRESS ProjectorStorage project_entry{};
     Nullable<Yield> operator()() {
         if (!values)
             return {};
@@ -4473,16 +4816,21 @@ private:
     return value > 0.0 ? 1.0 : -1.0;
 }
 
-[[nodiscard]] inline double math_fround(double value) {
+[[nodiscard]] inline float fround_f32(double value) noexcept {
     // Clamp overflow explicitly: an out-of-range floating conversion is
     // undefined in C++, while JavaScript returns the corresponding infinity.
+    // Negated comparison lets NaN through directly, preserving its exact NaN bits.
+    constexpr double max_f32 = static_cast<double>(std::numeric_limits<float>::max());
+    if (!(std::abs(value) > max_f32)) [[likely]]
+        return static_cast<float>(value);
     constexpr double overflow = 0x1.ffffffp127;
-    if (std::abs(value) >= overflow) {
-        return std::copysign(std::numeric_limits<double>::infinity(), value);
-    }
-    if (std::abs(value) > static_cast<double>(std::numeric_limits<float>::max()))
-        return std::copysign(static_cast<double>(std::numeric_limits<float>::max()), value);
-    return static_cast<double>(static_cast<float>(value));
+    const float mag = std::abs(value) >= overflow ? std::numeric_limits<float>::infinity()
+                                                  : std::numeric_limits<float>::max();
+    return std::signbit(value) ? -mag : mag;
+}
+
+[[nodiscard]] inline double math_fround(double value) noexcept {
+    return static_cast<double>(fround_f32(value));
 }
 
 [[nodiscard]] inline double math_clz32(double value) {
@@ -5549,6 +5897,7 @@ template <typename Values>
 
 /** `%TypedArray%.prototype.reverse`: the elements reversed in place; the result is the receiver. */
 template <typename Values> inline Values typed_array_reverse(Values values) {
+    values.buffer().require_attached();
     for (std::size_t low = 0, high = values.size(); low + 1 < high; ++low, --high) {
         const auto first = values.load(low);
         values.store(low, values.load(high - 1));
@@ -5980,21 +6329,7 @@ template <typename T> inline void array_grow_filled(Array<T>&& values, double co
 }
 
 template <typename T> [[nodiscard]] inline bool array_has_index(const T& values, double index) {
-    // Range-check against a constant before conversion so NaN, infinities,
-    // negatives and values past any container never reach the cast; the
-    // container's own bound is then an integer compare, where a size turned
-    // into a double costs an unsigned conversion on every read. Comparing
-    // the cast back to the source is the integer test, avoiding std::floor
-    // in every dynamic read while retaining JavaScript index semantics.
-    constexpr double signed_limit = 9223372036854775808.0; // 2^63
-    if (!(index >= 0.0 && index < signed_limit)) {
-        return false;
-    }
-    // Signed on purpose: the range check above bounds the value below
-    // 2^63, and a double-to-signed conversion is one instruction where the
-    // unsigned form needs a branch around the high half.
-    const auto native = static_cast<std::int64_t>(index);
-    return static_cast<double>(native) == index && static_cast<std::size_t>(native) < values.size();
+    return try_array_index(values.size(), index).has_value();
 }
 
 /**
@@ -6276,33 +6611,60 @@ private:
     std::shared_ptr<Owner> owner_;
 };
 
-// ECMAScript ToUint32: modulo 2^32 with truncation toward zero.
-[[nodiscard]] inline std::uint32_t to_uint32(double value) {
-    // Almost every reached conversion is already within int64 range. C++
-    // truncates floating-to-integer conversion toward zero, and conversion
-    // from signed int64 to uint32 is defined modulo 2^32, which together are
-    // exactly ECMAScript ToUint32 for this range. Keep fmod only for the rare
-    // finite values outside it; NaN and infinities still become zero.
-    constexpr double int64_min = -9223372036854775808.0;
-    constexpr double int64_limit = 9223372036854775808.0;
-    if (value >= int64_min && value < int64_limit) {
-        return static_cast<std::uint32_t>(static_cast<std::int64_t>(value));
-    }
+/**
+ * A top-level constant's binding that generation proved no code reads before
+ * its declaration runs: the interface of `bbl::ir::Binding`, with no temporal
+ * dead zone for a read to check. The value is absent until `init`, so a
+ * thread that never runs the program makes none, and a realm's exit
+ * (`= {}`) releases it.
+ */
+template <typename T> class InitializedBinding {
+public:
+    constexpr InitializedBinding() noexcept = default;
+    /** The bound value, to read or to write: its name serves the checked binding only. */
+    [[nodiscard]] T& ref(const char*) noexcept { return *value_; }
+    /** The declaration's run: the binding's value. */
+    void init(T value) { value_.emplace(std::move(value)); }
+
+private:
+    std::optional<T> value_;
+};
+
+namespace detail {
+/**
+ * ToUint32 of a value `to_uint32` does not convert through int64: NaN and the
+ * infinities are zero; a finite one, of magnitude 2^63 or more, is an integer
+ * already, whose exact remainder modulo 2^32 `fmod` gives with its sign.
+ */
+[[nodiscard]] BBLITE_NOINLINE inline std::uint32_t to_uint32_slow(double value) noexcept {
     if (!std::isfinite(value))
         return 0u;
-    const double truncated = std::trunc(value);
-    const double wrapped = std::fmod(truncated, 4294967296.0);
+    const double wrapped = std::fmod(value, 4294967296.0);
     return static_cast<std::uint32_t>(wrapped < 0.0 ? wrapped + 4294967296.0 : wrapped);
+}
+} // namespace detail
+
+// ECMAScript ToUint32: modulo 2^32 with truncation toward zero.
+[[nodiscard]] inline std::uint32_t to_uint32(double value) {
+    // Almost every reached conversion is of a magnitude below 2^63, which one
+    // comparison tells: it is false for NaN, for the infinities and for every
+    // value an int64 cannot hold (-2^63, which it can, takes the slow path to
+    // the same zero). C++ truncates floating-to-integer conversion toward
+    // zero, and conversion from signed int64 to uint32 is defined modulo 2^32,
+    // which together are exactly ECMAScript ToUint32 for this range.
+    if (std::fabs(value) < 9223372036854775808.0) [[likely]]
+        return static_cast<std::uint32_t>(static_cast<std::int64_t>(value));
+    return detail::to_uint32_slow(value);
 }
 
 template <std::integral Value> [[nodiscard]] inline std::uint32_t to_uint32(Value value) {
     return static_cast<std::uint32_t>(value);
 }
 
-[[nodiscard]] inline std::int32_t uint32_as_int32(std::uint32_t value) {
-    return value <= 0x7fffffffu
-               ? static_cast<std::int32_t>(value)
-               : static_cast<std::int32_t>(static_cast<std::int64_t>(value) - 0x100000000ll);
+// ECMAScript ToInt32 of a ToUint32 result: the same bits, which C++20
+// conversion to a signed type keeps (modulo 2^32).
+[[nodiscard]] constexpr std::int32_t uint32_as_int32(std::uint32_t value) noexcept {
+    return static_cast<std::int32_t>(value);
 }
 
 /**
@@ -6755,36 +7117,34 @@ template <typename Values> inline Values typed_array_sort(Values values) {
     return values;
 }
 
-/**
- * `%TypedArray%.prototype.set(source, offset)` for two arrays of one kind.
- *
- * The spec copies `source` whole into `target` starting at `offset` and
- * raises a RangeError when the run would not fit, so no element is ever
- * written past the end. The refusal here is that RangeError, kept in
- * every build configuration the way `array_pop` keeps its emptiness
- * check: a run that does not fit is a scene bug, and it must not become
- * an out-of-bounds copy in a release parity build.
- */
+/** TypedArray.set checks the whole run before writing, even for an empty source. */
+[[nodiscard]] inline std::size_t typed_array_set_start(std::size_t length, std::size_t count,
+                                                       double offset) {
+    const auto start = to_index(offset);
+    if (!start || *start > length || count > length - *start) [[unlikely]]
+        throw NamedError("RangeError", "offset is out of bounds");
+    return *start;
+}
+
+/** Same-kind copies preserve raw bits, including NaN payloads, even for overlapping views. */
 template <typename T>
 inline void typed_array_set(TypedArray<T> target, const TypedArray<T>& source, double offset) {
-    const auto start = array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start) [[unlikely]] {
-        throw std::runtime_error("TypedArray set does not fit the target array.");
-    }
-    if (source.empty())
-        return;
     auto target_bytes = target.buffer();
     const auto source_bytes = source.buffer();
+    target_bytes.require_attached();
+    source_bytes.require_attached();
+    const auto start = typed_array_set_start(target.size(), source.size(), offset);
+    if (source.empty())
+        return;
     std::memmove(target_bytes.data() + target.byte_offset() + start * sizeof(T),
                  source_bytes.data() + source.byte_offset(), source.size() * sizeof(T));
 }
 
 /** The same `set` for the Uint8Array view, whose storage is its own class. */
 inline void typed_array_set(U8Array target, const U8Array& source, double offset) {
-    const auto start = array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start) [[unlikely]] {
-        throw std::runtime_error("TypedArray set does not fit the target array.");
-    }
+    target.buffer().require_attached();
+    source.buffer().require_attached();
+    const auto start = typed_array_set_start(target.size(), source.size(), offset);
     if (source.size() != 0)
         std::memmove(target.data() + start, source.data(), source.size());
 }
@@ -6792,10 +7152,7 @@ inline void typed_array_set(U8Array target, const U8Array& source, double offset
 /** The same `set`, over the owned storage a lowered pinned body keeps a typed array in. */
 template <typename T>
 inline void typed_array_set(std::vector<T>& target, const std::vector<T>& source, double offset) {
-    const auto start = array_index(offset);
-    if (start > target.size() || source.size() > target.size() - start) [[unlikely]] {
-        throw std::runtime_error("TypedArray set does not fit the target array.");
-    }
+    const auto start = typed_array_set_start(target.size(), source.size(), offset);
     std::copy(source.begin(), source.end(), target.begin() + static_cast<std::ptrdiff_t>(start));
 }
 

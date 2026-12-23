@@ -7,8 +7,9 @@ export const gltfAnimationPointerOwnersCpp = `struct GltfAnimationPointerCapture
     std::function<GltfPbrValue(const std::string&, GltfPbrValue)> bind_closure;
 };
 GltfPbrValue read_gltf_animation_pointer_capture(const ts::JsonValue& source, const GltfAnimationPointerCaptureOwners& owners) {
+    // A literal keeps its value's address, so the capture stays materialized.
     const auto& fields = source.as_object();
-    const auto& kind = fields.at("kind").as_string();
+    const std::string_view kind = fields.at("kind").as_string_view();
     const auto index = [&]() {
         const auto value = fields.at("index").as_number();
         if (!std::isfinite(value) || value < 0 || value > 9007199254740991.0 || std::floor(value) != value ||
@@ -27,18 +28,22 @@ GltfPbrValue read_gltf_animation_pointer_capture(const ts::JsonValue& source, co
     if (kind == "node") return owners.node(index());
     if (kind == "material") {
         std::vector<std::string> path;
-        for (const auto& part : fields.at("path").as_array()) path.push_back(part.as_string());
+        fields.at("path").for_each_element([&](const ts::JsonValue& part) { path.emplace_back(part.as_string_view()); });
         return owners.material(index(), path);
     }
     if (kind == "array") {
         auto values = GltfPbrValue::array({});
-        for (const auto& item : fields.at("values").as_array()) values.push(read_gltf_animation_pointer_capture(item, owners));
+        fields.at("values").for_each_element([&](const ts::JsonValue& item) {
+            values.push(read_gltf_animation_pointer_capture(item, owners));
+        });
         return values;
     }
     if (kind == "closure") {
         auto captures = GltfPbrValue::object();
-        for (const auto& [name, value] : fields.at("values").as_object()) captures.set(name, read_gltf_animation_pointer_capture(value, owners));
-        return owners.bind_closure(fields.at("site").as_string(), std::move(captures));
+        fields.at("values").for_each_member([&](std::string_view name, const ts::JsonValue& value) {
+            captures.set(name, read_gltf_animation_pointer_capture(value, owners));
+        });
+        return owners.bind_closure(std::string(fields.at("site").as_string_view()), std::move(captures));
     }
     throw std::runtime_error("Unrepresented source pointer capture kind.");
 }`;

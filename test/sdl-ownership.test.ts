@@ -29,12 +29,17 @@ test("SDL Window shutdown never drops an image lease after a failed idle wait", 
 #include <string_view>
 namespace bbl::pal {
 bool idle = false;
-bool SDL_WaitForGPUIdle(int) { return idle; }
+bool waiter_reset = false;
+bool SDL_WaitForGPUIdle(int) {
+    if (!waiter_reset) std::puts("waiter-not-reset");
+    return idle;
+}
 const char* SDL_GetError(){return "fixture wait failure";}
 void release_sprite_ui_sdl_gpu_resources(int,int){}
 void SDL_ReleaseWindowFromGPUDevice(int,int){}
 struct SdlWindowPresenter {
     struct Device { int get() { return 1; } } device_;
+    struct Waiter { void reset() { waiter_reset = true; } } fence_waiter_;
     struct Leases { void clear() { std::puts("released"); } } in_flight_;
     struct Composite { void release(int) {} } composite_;
     int ui_ = 0, window_ = 0;
@@ -48,7 +53,9 @@ int main(int argc, char**) {
 }`,
     );
     runNativeFixtureCompiler(tools, [source, `/Fo:${out}/`, `/Fe:${exe}`]);
-    assert.match(execFileSync(exe, { encoding: "utf8" }), /released/);
+    const okOut = execFileSync(exe, { encoding: "utf8" });
+    assert.match(okOut, /released/);
+    assert.doesNotMatch(okOut, /waiter-not-reset/);
     const failed = spawnSync(exe, ["fail"], {
         encoding: "utf8",
         timeout: 5000,
@@ -59,6 +66,7 @@ int main(int argc, char**) {
         /Window SDL_WaitForGPUIdle: fixture wait failure/,
     );
     assert.doesNotMatch(failed.stdout, /released/);
+    assert.doesNotMatch(failed.stdout, /waiter-not-reset/);
 });
 
 test("SDL material and geometry owners unwind partial uploads and cache publication", (t) => {

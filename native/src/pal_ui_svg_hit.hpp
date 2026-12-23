@@ -25,6 +25,19 @@ struct UiSvgGlyphCell {
     double descent = 0;
 };
 
+/** User-space extents shared by hit rejection and layout, including textPath groups. */
+struct UiSvgBounds {
+    double left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
+    bool operator==(const UiSvgBounds&) const = default;
+
+    void include(const UiSvgBounds& box) {
+        left = std::min(left, box.left);
+        top = std::min(top, box.top);
+        right = std::max(right, box.right);
+        bottom = std::max(bottom, box.bottom);
+    }
+};
+
 /**
  * A drawn SVG element's hit geometry in user units (SVG 1.1 §16.6): its selected fill
  * area and stroke band, or a text's glyph cells.
@@ -40,7 +53,7 @@ struct UiSvgHitShape {
     double stroke_width = 0;
     std::vector<UiSvgGlyphCell> cells;
     // Its ui_svg_hit_bounds, kept when the markup is built: hit tests reject outside them first.
-    std::optional<std::array<double, 4>> bounds;
+    std::optional<UiSvgBounds> bounds;
 };
 
 namespace svg_hit_detail {
@@ -168,17 +181,18 @@ inline bool ui_svg_hits(const UiSvgHitShape& shape, UiSvgPoint point) {
         return false;
     if (shape.bounds) {
         // Outside its bounds nothing hits; the slack leaves every rounding edge to the exact test.
-        const auto& [left, top, width, height] = *shape.bounds;
+        const auto& [left, top, right, bottom] = *shape.bounds;
+        const double width = right - left, height = bottom - top;
         const double slack = std::max(0.0, shape.stroke_width) / 2 +
                              1e-9 * (1 + std::abs(left) + std::abs(top) + width + height);
-        if (point.x < left - slack || point.x > left + width + slack || point.y < top - slack ||
-            point.y > top + height + slack)
+        if (point.x < left - slack || point.x > right + slack || point.y < top - slack ||
+            point.y > bottom + slack)
             return false;
         // A segment distance test rounds the ends. At a sharp rectangle corner
         // the stroke instead extends to the miter or stops at the bevel.
         if (shape.rect_join != UiSvgHitShape::RectJoin::None && shape.stroke_width > 0) {
-            const double dx = std::max(left - point.x, point.x - (left + width));
-            const double dy = std::max(top - point.y, point.y - (top + height));
+            const double dx = std::max(left - point.x, point.x - right);
+            const double dy = std::max(top - point.y, point.y - bottom);
             if (dx > 0 && dy > 0) {
                 const double distance =
                     shape.rect_join == UiSvgHitShape::RectJoin::Miter ? std::max(dx, dy) : dx + dy;
@@ -207,13 +221,10 @@ inline bool ui_svg_hits(const UiSvgHitShape& shape, UiSvgPoint point) {
 }
 
 /** Layout bounds in user units do not depend on stroke paint or pointer-events. */
-inline std::optional<std::array<double, 4>> ui_svg_hit_bounds(const UiSvgHitShape& shape) {
-    double left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
+inline std::optional<UiSvgBounds> ui_svg_hit_bounds(const UiSvgHitShape& shape) {
+    UiSvgBounds bounds;
     const auto add = [&](UiSvgPoint point) {
-        left = std::min(left, point.x);
-        top = std::min(top, point.y);
-        right = std::max(right, point.x);
-        bottom = std::max(bottom, point.y);
+        bounds.include({point.x, point.y, point.x, point.y});
     };
     for (const auto& line : shape.outline)
         for (const auto point : line)
@@ -225,9 +236,9 @@ inline std::optional<std::array<double, 4>> ui_svg_hit_bounds(const UiSvgHitShap
                 add({cell.origin.x + along * c - across * s,
                      cell.origin.y + along * s + across * c});
     }
-    if (left > right)
+    if (bounds.left > bounds.right)
         return std::nullopt;
-    return std::array<double, 4>{left, top, right - left, bottom - top};
+    return bounds;
 }
 
 /**

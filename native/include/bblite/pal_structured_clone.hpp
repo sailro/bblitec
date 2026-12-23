@@ -2,7 +2,9 @@
 
 #include <any>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -10,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -63,8 +66,36 @@ struct CloneArray {
 struct CloneObject {
     std::vector<std::pair<std::string, CloneId>> properties;
 };
+/** A snapshot owns only native elements. Keep their allocation through delivery when the
+ * receiver asks for the same type; storage and other views see the same raw bytes. */
 struct CloneBuffer {
-    std::vector<std::uint8_t> bytes;
+    std::variant<std::vector<std::uint8_t>, std::vector<std::int8_t>, std::vector<std::uint16_t>,
+                 std::vector<std::int16_t>, std::vector<std::uint32_t>, std::vector<std::int32_t>,
+                 std::vector<float>, std::vector<double>>
+        storage;
+
+    template <typename T>
+    static constexpr bool holds = std::is_constructible_v<decltype(storage), std::vector<T>>;
+
+    [[nodiscard]] std::span<const std::byte> bytes() const {
+        return std::visit([](const auto& values) { return std::as_bytes(std::span(values)); },
+                          storage);
+    }
+
+    template <typename T> std::vector<T> take() && {
+        static_assert(std::is_trivially_copyable_v<T>);
+        if constexpr (holds<T>) {
+            if (auto* values = std::get_if<std::vector<T>>(&storage))
+                return std::move(*values);
+        }
+        const auto data = bytes();
+        if (data.size() % sizeof(T) != 0)
+            throw DataCloneError("Message buffer is not aligned to its elements.");
+        std::vector<T> copy(data.size() / sizeof(T));
+        if (!data.empty())
+            std::memcpy(copy.data(), data.data(), data.size());
+        return copy;
+    }
 };
 struct CloneTransfer {
     std::size_t index;
@@ -157,6 +188,18 @@ public:
      * used as identities live until serialization finishes, never across realms. */
     void retain(std::shared_ptr<const void> identity) { retained_.push_back(std::move(identity)); }
 
+    /** Pin a single-threaded realm reference (e.g. `js::Ref<T>`) until serialization finishes. */
+    void retain_pin(void* token, void (*release)(void*) noexcept) {
+        if (token && release)
+            retained_pins_.emplace_back(token, release);
+    }
+
+    ~CloneWriter() noexcept = default;
+    CloneWriter(const CloneWriter&) = delete;
+    CloneWriter& operator=(const CloneWriter&) = delete;
+    CloneWriter(CloneWriter&&) noexcept = default;
+    CloneWriter& operator=(CloneWriter&&) noexcept = default;
+
     CloneId transferable(Transferable& value) const {
         const auto& objects = identities(CloneIdentitySpace::object);
         const auto found = objects.find(&value);
@@ -195,10 +238,35 @@ private:
         return identities_[static_cast<std::size_t>(space)];
     }
 
+    struct RetainedPin {
+        void* token = nullptr;
+        void (*release)(void*) noexcept = nullptr;
+        RetainedPin(void* t, void (*r)(void*) noexcept) noexcept : token(t), release(r) {}
+        RetainedPin(const RetainedPin&) = delete;
+        RetainedPin& operator=(const RetainedPin&) = delete;
+        RetainedPin(RetainedPin&& other) noexcept
+            : token(std::exchange(other.token, nullptr)),
+              release(std::exchange(other.release, nullptr)) {}
+        RetainedPin& operator=(RetainedPin&& other) noexcept {
+            if (this != &other) {
+                if (token && release)
+                    release(token);
+                token = std::exchange(other.token, nullptr);
+                release = std::exchange(other.release, nullptr);
+            }
+            return *this;
+        }
+        ~RetainedPin() noexcept {
+            if (token && release)
+                release(token);
+        }
+    };
+
     std::vector<CloneNode> nodes_;
     std::array<Identities, static_cast<std::size_t>(CloneIdentitySpace::view) + 1> identities_;
     std::vector<Transferable*> transfer_list_;
     std::vector<std::shared_ptr<const void>> retained_;
+    std::vector<RetainedPin> retained_pins_;
 };
 
 /** Temporary decode memoization lives and is destroyed on the receiving realm. */
@@ -259,9 +327,10 @@ public:
         const auto found = entry->second.find(name);
         return found == entry->second.end() ? std::nullopt : std::optional<CloneId>(found->second);
     }
-    std::vector<std::uint8_t> take_buffer(CloneId id) {
+    template <typename T = std::uint8_t> std::vector<T> take_buffer(CloneId id) {
         get<CloneBuffer>(id);
-        return std::move(std::get<CloneBuffer>(message_.nodes[id]).bytes);
+        auto& buffer = std::get<CloneBuffer>(message_.nodes[id]);
+        return std::exchange(buffer, CloneBuffer{}).take<T>();
     }
     template <typename T> const T* recalled(CloneId id) const {
         const auto found = decoded_.find(id);

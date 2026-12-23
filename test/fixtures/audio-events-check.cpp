@@ -96,6 +96,9 @@ int main() {
                                     SDL_HINT_OVERRIDE);
         loop.run([&] {
             auto pending = audio_create_context_async(session);
+            // The async open must carry the error from SDL's initialization thread.
+            const std::string init_error = SDL_GetError();
+            SDL_ClearError();
             assert(pending.pending() && session && contexts().empty());
             pending.observe(
                 [&](const AudioContextHandle& created) {
@@ -107,13 +110,16 @@ int main() {
                     settled = true;
                     loop.close();
                 },
-                [&](std::exception_ptr error) {
+                [&, init_error](std::exception_ptr error) {
                     try {
                         std::rethrow_exception(error);
                     } catch (const std::runtime_error& failure) {
-                        assert(!available &&
-                               std::string_view(failure.what())
-                                   .starts_with("Audio: SDL could not open a playback device."));
+                        assert(!available && !init_error.empty());
+                        assert(
+                            failure.what() ==
+                            std::string(
+                                "Audio: SDL could not open a playback device. SDL_InitSubSystem: ") +
+                                init_error);
                     }
                     settled = true;
                     loop.close();

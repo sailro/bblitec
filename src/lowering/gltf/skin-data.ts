@@ -22,7 +22,7 @@ export function lowerGltfInverseBindMatrices(context: LoweringContext): string {
         [
             `${skin}.joints.length`,
             {
-                cpp: 'static_cast<double>(required(skin, "joints").as_array().size())',
+                cpp: 'static_cast<double>(required(skin, "joints").array_size())',
                 type: "scalar",
             },
         ],

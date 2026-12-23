@@ -2,7 +2,9 @@
 #define BBLITE_GPU_INSTANCE_COLORS 1
 #define BBLITE_PBR_VARIANTS 1
 #define BBLITE_GPU_DEFORMATION 0
+#define BBLITE_RECT_AREA_LIGHTS 0
 #include <bblite/runtime.hpp>
+#include <bblite/gpu.hpp>
 #include <SDL3/SDL.h>
 #include <webgpu/webgpu.h>
 #include <cassert>
@@ -86,6 +88,7 @@ struct SdlMesh {
     SDL_GPUBuffer* instances;
     SDL_GPUBuffer* instance_colors;
     SDL_GPUBuffer* indices = nullptr;
+    SDL_GPUIndexElementSize index_element_size = SDL_GPU_INDEXELEMENTSIZE_32BIT;
     unsigned index_count = 6;
     SDL_GPUBuffer* indirect_args = nullptr;
     std::shared_ptr<ThinInstancePoolData> thin_pool = nullptr;

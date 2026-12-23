@@ -392,10 +392,16 @@ export function lowerPbrSceneHookRegistry(context: LoweringContext): string {
 using PbrSceneHook = void (*)(Scene&, Engine&, const std::vector<MeshHandle>&);
 struct PbrSceneHookRegistry {
     std::optional<js::Set<PbrSceneHook>> hooks;
+    std::vector<PbrSceneHook>* capture = nullptr;
 };
 // ${context.provenance(module, "_registerPbrSceneHook")}
 void register_pbr_scene_hook(PbrSceneHook hook) {
-    auto& pbr_scene_hooks = js::realm_scratch<PbrSceneHookRegistry>().hooks;
+    auto& registry = js::realm_scratch<PbrSceneHookRegistry>();
+    if (registry.capture) {
+        registry.capture->push_back(hook);
+        return;
+    }
+    auto& pbr_scene_hooks = registry.hooks;
 ${registerBody}
 }
 // ${context.provenance(module, "_getPbrSceneHooks")}

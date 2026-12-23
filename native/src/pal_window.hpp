@@ -1,6 +1,7 @@
 // The OS window belongs to one engine run, not to a scene's GPU resources.
 #pragma once
 
+#include <bblite/capture_run.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/pal_offscreen.hpp>
 #include <atomic>
@@ -123,6 +124,13 @@ inline SDL_WindowFlags run_window_flags(SDL_WindowFlags flags,
         flags &= ~SDL_WINDOW_HIGH_PIXEL_DENSITY;
     else
         flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#else
+    // `BBLITE_FULLSCREEN=1` creates the desktop window borderless at the display's size, so
+    // the compositor can flip its frames directly. A test pass (a nonfocusable window) and a
+    // capture run keep the requested size.
+    if (!(flags & SDL_WINDOW_NOT_FOCUSABLE) && !capture_run() &&
+        environment_variable("BBLITE_FULLSCREEN") == "1")
+        flags |= SDL_WINDOW_FULLSCREEN;
 #endif
     return flags;
 }
@@ -258,6 +266,16 @@ inline void quit_run_sdl() {
         release_canvas_cursors();
         SDL_Quit();
     }
+}
+
+/** Grows a vector geometrically to at least `needed` elements without O(N^2) incremental resizes. */
+template <typename Vec, typename... Args>
+inline void grow_geometric(Vec& vec, std::size_t needed, Args&&... args) {
+    if (vec.size() >= needed)
+        return;
+    if (vec.capacity() < needed)
+        vec.reserve(std::max(needed, vec.capacity() * 2));
+    vec.resize(needed, std::forward<Args>(args)...);
 }
 
 } // namespace bbl::pal

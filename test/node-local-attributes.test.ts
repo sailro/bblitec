@@ -9,6 +9,7 @@ import { GltfLowerer } from "../src/lowering/gltf-lowerer.js";
 import { importPinnedModuleWithExports } from "../src/pinned-shader-composer.js";
 import { UpstreamSourceStore } from "../src/upstream-source.js";
 import {
+    cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -18,19 +19,34 @@ const tools = optionalNativeFixtureTools(false);
 
 test("the glTF loader stores each primitive's source lanes untransformed", () => {
     const source = lowerer.lowerLoaderAdapter().source;
+    // A tightly packed float stream is copied as its bytes, any other
+    // accessor read a component at a time: neither changes a lane.
+    for (const [lane, stream, packed] of [
+        ["normal", "normals", "norm_ptr"],
+        ["position", "positions", "pos_ptr"],
+    ] as const) {
+        assert.match(
+            source,
+            new RegExp(
+                String.raw`const std::uint8_t\* ${packed} = fast_packed_float_stream\(buffer, container, views, ${stream}, 3, vertex_count\);`,
+            ),
+        );
+        assert.match(
+            source,
+            new RegExp(
+                String.raw`vertex\.${lane} = ${packed}\s*\? read_packed_vec3\(${packed}, index\)\s*: Vec3\{\s*read_component\(buffer, container, views, ${stream}, index, 0\),`,
+            ),
+        );
+    }
     assert.match(
         source,
-        /vertex\.normal = Vec3\{\s*read_component\(buffer, container, views, normals, index, 0\),/,
-    );
-    assert.match(
-        source,
-        /vertex\.position = Vec3\{\s*read_component\(buffer, container, views, positions, index, 0\),/,
+        /inline Vec3 read_packed_vec3\(const std::uint8_t\* base, std::size_t index\) noexcept \{\s*float v\[3\];\s*std::memcpy\(v, base \+ index \* sizeof\(v\), sizeof\(v\)\);\s*return Vec3\{v\[0\], v\[1\], v\[2\]\};\s*\}/,
     );
     assert.doesNotMatch(
         source,
         /transform_point\(|local_normals|bind_vertices/,
     );
-    assert.match(source, /record\.parent_world = mesh_world;/);
+    assert.match(source, /record\.parent_world = meta\.mesh_world;/);
 });
 
 test("the loader refuses a pin that changes the uploaded source lanes", () => {
@@ -109,13 +125,18 @@ test(
         const source = lowerer.lowerLoaderAdapter().source;
         // Whole lines, from the normal store up to the tangent branch,
         // wherever the loader nests the primitive decode.
-        const normal = source.indexOf("vertex.normal = Vec3{");
+        const normal = source.indexOf("vertex.normal = norm_ptr");
         const tangents = source.indexOf("if (tangents) {", normal);
         assert.ok(normal >= 0 && tangents > normal);
         const begin = source.lastIndexOf("\n", normal) + 1;
         const end = source.lastIndexOf("\n", tangents) + 1;
-        // Execute the production accessor/store block over the pin's bytes.
+        // Execute the production accessor/store block over the pin's bytes:
+        // its packed stream read, then its per-component fallback.
         const block = source.slice(begin, end);
+        const packedRead = cppFunction(
+            source,
+            "inline Vec3 read_packed_vec3(const std::uint8_t* base, std::size_t index) noexcept",
+        );
         const output = resolve("artifacts/node-local-normal-check");
         mkdirSync(output, { recursive: true });
         const fixture = join(output, "check.cpp"),
@@ -125,12 +146,16 @@ test(
             `#include <bblite/runtime.hpp>
 #include <bit>
 #include <cassert>
+#include <cstring>
 #include <iostream>
 using namespace bbl;
-void read_normals(ModelGeometry& geometry, const std::vector<float>& source) {
+${packedRead}
+void read_normals(ModelGeometry& geometry, const std::vector<float>& source, bool packed) {
     const auto& buffer = source;
     const int container = 0, views = 0, accessor = 0;
     const int& normals = accessor;
+    const std::uint8_t* norm_ptr =
+        packed ? reinterpret_cast<const std::uint8_t*>(source.data()) : nullptr;
     const auto read_component = [&](const auto&, int, int, int, std::size_t i, std::size_t c) {
         return source[i * 3 + c];
     };
@@ -144,14 +169,16 @@ int main() {
     const std::vector<std::uint32_t> words{${expected.map((word) => `${word}u`).join(",")}};
     std::vector<float> source;
     for (auto word : words) source.push_back(std::bit_cast<float>(word));
-    ModelGeometry geometry;
-    geometry.vertices.resize(2);
-    read_normals(geometry, source);
-    for (std::size_t i = 0; i < 2; ++i) {
-        const auto n = geometry.vertices[i].normal;
-        assert(std::bit_cast<std::uint32_t>(n.x) == words[i*3]);
-        assert(std::bit_cast<std::uint32_t>(n.y) == words[i*3+1]);
-        assert(std::bit_cast<std::uint32_t>(n.z) == words[i*3+2]);
+    for (const bool packed : {true, false}) {
+        ModelGeometry geometry;
+        geometry.vertices.resize(2);
+        read_normals(geometry, source, packed);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto n = geometry.vertices[i].normal;
+            assert(std::bit_cast<std::uint32_t>(n.x) == words[i*3]);
+            assert(std::bit_cast<std::uint32_t>(n.y) == words[i*3+1]);
+            assert(std::bit_cast<std::uint32_t>(n.z) == words[i*3+2]);
+        }
     }
     std::cout << "source normals: ok\\n";
 }

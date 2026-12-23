@@ -197,15 +197,18 @@ test("settles Promise.all over a then reaction that may run at once, its callbac
     assert.doesNotMatch(cpp, /run_window_application/);
 });
 
-test("reacts at run time to the promise of a load the native runtime completes at once", () => {
+test("reacts at run time to the promise of a realm glTF load and a synchronous texture load", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+        `import { addToScene, createEngine, createSceneContext, loadGltf, loadTexture2D, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
     const scene = createSceneContext(engine);
-    await Promise.all([loadGltf(engine, "https://example.com/model.glb").then((asset) => addToScene(scene, asset))]);
+    await Promise.all([
+        loadGltf(engine, "https://example.com/model.glb").then((asset) => addToScene(scene, asset)),
+        loadTexture2D(engine, "https://example.com/tex.png").then((tex) => void tex),
+    ]);
     await registerScene(scene);
     await startEngine(engine);
     canvas.dataset.ready = "true";
@@ -214,11 +217,15 @@ main().catch(console.error);
 `,
         { fileName: "realm-load-then.ts" },
     );
-    // A realm program: the load's result is held, its promise resolved with it.
+    // A realm program: loadGltf runs on NativeWorkers via load_realm_gltf; non-awaited loadTexture2D wraps its resolved handle.
     assert.match(cpp, /run_window_application/);
     assert.match(
         cpp,
-        /bbl::ir::(?:native_)?promise_then\(bbl::ir::promise_resolve\(bbl::ir::box_engine<bbl::AssetHandle>\(bbl::load_gltf\(/,
+        /bbl::ir::(?:native_)?promise_then\(bbl::ir::promise_boxed\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_gltf\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::(?:native_)?promise_then\(bbl::ir::promise_resolve\(bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/,
     );
 });
 
@@ -524,11 +531,8 @@ main().catch(console.error);
     });
     // The size reads are the engine's dimensions; the canvas parameter and
     // its argument are gone.
-    assert.ok(
-        cpp.includes("static_cast<double>((*stored_engine).options.width)"),
-        cpp,
-    );
-    assert.ok(cpp.includes("(*stored_engine).canvas_client_height"), cpp);
+    assert.ok(cpp.includes("bbl::canvas_backing_width((*stored_engine))"), cpp);
+    assert.ok(cpp.includes("bbl::canvas_client_height((*stored_engine))"), cpp);
     assert.match(
         cpp,
         /void f\d+_frame\(\[\[maybe_unused\]\] bbl::Scene l\d+_scene\) \{/,
@@ -622,14 +626,8 @@ test("reads the window's size as the engine's surface size outside a realm", () 
         ),
         { fileName: "window-size.ts" },
     );
-    assert.ok(
-        cpp.includes("static_cast<double>(l1_engine.options.height)"),
-        cpp,
-    );
-    assert.ok(
-        cpp.includes("static_cast<double>(l1_engine.options.width)"),
-        cpp,
-    );
+    assert.ok(cpp.includes("bbl::canvas_backing_height(l1_engine)"), cpp);
+    assert.ok(cpp.includes("bbl::canvas_backing_width(l1_engine)"), cpp);
 });
 
 test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
@@ -805,8 +803,8 @@ main().catch(console.error);
     );
     // Its client box is the engine surface's, also read through a
     // parameter every call passes it.
-    assert.match(cpp, /\(\*\w+\)\.canvas_client_width/);
-    assert.match(cpp, /\w+\.canvas_client_height/);
+    assert.match(cpp, /bbl::canvas_client_width\(\(\*l\d+_engine\)\)/);
+    assert.match(cpp, /bbl::canvas_client_height\(\(\*stored_engine\)\)/);
 });
 test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
     const source = (use: string) =>
@@ -897,9 +895,12 @@ main().catch(console.error);
         [
             // The material a helper returns, made at run time, on each mesh.
             /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
-            // A mesh's material slot boxed: undefined where it holds none (`box_engine`).
-            /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
-            /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(l\d+_mat, "a material"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
+            // A mesh's material slot as an optional handle: none where it
+            // holds none (`optional_engine_handle`), its store under the test
+            // that proves it present.
+            /^\[\[maybe_unused\]\] std::optional<bbl::MaterialHandle> l\d+_mat = bbl::ir::optional_engine_handle<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+            /^if \(bbl::ir::truthy_optional_engine\(l\d+_mat\)\) \{$/,
+            /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::present_optional\(l\d+_mat, "scene-meshes-stores\.ts:\d+"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
         ],
         { trim: true },
     );
@@ -2552,7 +2553,7 @@ main().catch(console.error);
         assert.match(
             cpp,
             new RegExp(
-                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(l\\d+_textures->f${index}_${name},`,
+                `bbl::node_material_texture\\("${name}", bbl::ir::present_optional\\(l\\d+_textures->f${index}_${name}, "node-helper-textures\\.ts:\\d+"\\)\\)`,
             ),
         );
 });
@@ -2582,7 +2583,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get_in\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", \w+\), "a node-input"\), /,
+        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get_in\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", cache_\d+\(\)\), "a node-input"\), /,
     );
     assert.ok(manifest.features.includes("material:node-inputs"));
     assert.throws(
@@ -3683,7 +3684,7 @@ ${store}`,
     );
     assert.match(
         cpp,
-        /bbl::handle_at\(\w+\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(\w+, "a material"\)\)\.use_physical_light_falloff = false;/,
+        /bbl::handle_at\(\w+\.materials, bbl::ir::present_optional\(l\d+_mat, "pbr-falloff\.ts:\d+"\)\)\.use_physical_light_falloff = false;/,
     );
     // A known Standard material is not a PBR one.
     assert.throws(
@@ -5817,7 +5818,7 @@ test("tests an engine object held as its handle for truthiness, a handle naming 
     );
     assert.match(
         cpp,
-        /if \(!bbl::ir::truthy\(bbl::ir::box_engine<bbl::MeshHandle>\(/,
+        /if \(!bbl::ir::truthy_engine\(bbl::ir::present_optional\(l\d+_first, "handle-truthy\.ts:\d+"\)\)\) \{/,
     );
 });
 
@@ -6715,7 +6716,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::ir::scene_node_children_value\(/);
     assert.match(
         cpp,
-        /bbl::bake_vat\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(\w+, "a mesh"\), bbl::ir::engine_handles<bbl::AnimationGroupHandle>\(/,
+        /bbl::bake_vat\(\w+, bbl::ir::present_optional\(l\d+_mesh, "vat\.ts:\d+"\), bbl::ir::engine_handles<bbl::AnimationGroupHandle>\(/,
     );
     assert.match(cpp, /bbl::attach_vat\(\w+, [^;]*std::string\("swimming"\)\)/);
     assert.match(cpp, /bbl::ir::vat_clips\(\w+, \w+\)/);
@@ -6963,6 +6964,103 @@ void main();
     buildIrNative(
         t,
         "ir-engine-native/property-group-record",
+        cpp,
+        manifest.features,
+    );
+});
+
+test("unboxes a property group read off a dynamic record, at a key its type names or a run-time string", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, crossFadeAnimationGroups, enablePropertyAnimationBlending, onBeforeRender, playAnimation, registerScene, setAnimationWeight, startEngine, stopAnimation, updateAnimationManager } from "babylon-lite";
+import type { AnimationGroup, AnimationManager } from "babylon-lite";
+type State = "rest" | "walk";
+class Controller {
+    private readonly manager: AnimationManager;
+    private readonly groups: Record<State, AnimationGroup>;
+    #current: State = "rest";
+    constructor(target: { angle: number }) {
+        this.manager = createAnimationManager();
+        enablePropertyAnimationBlending(this.manager);
+        const clip = createPropertyAnimationClip("swing", [{ path: "angle", frameRate: 30, keys: [{ frame: 0, value: 0 }, { frame: 30, value: 1 }] }]);
+        this.groups = {
+            rest: createPropertyAnimationGroup(this.manager, target, clip, { loop: true }),
+            walk: createPropertyAnimationGroup(this.manager, target, clip, { loop: false }),
+        };
+        stopAnimation(this.groups.walk);
+        setAnimationWeight(this.groups.walk, 0);
+    }
+    fadeTo(state: State): void {
+        if (state === this.#current) return;
+        const from = this.groups[this.#current];
+        const to = this.groups[state];
+        if (!to.loopAnimation) to.currentTime = 0;
+        playAnimation(to);
+        crossFadeAnimationGroups(this.manager, from, to, { durationMs: 150 });
+        this.#current = state;
+    }
+    restart(name: string): void {
+        const named = (this.groups as Record<string, AnimationGroup>)[name];
+        playAnimation(named);
+        crossFadeAnimationGroups(this.manager, this.groups.rest, named, { durationMs: 150 });
+    }
+    tick(deltaMs: number): void {
+        updateAnimationManager(this.manager, deltaMs);
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine));
+    const controller = new Controller({ angle: 0 });
+    let frames = 0;
+    onBeforeRender(scene, (deltaMs) => {
+        frames += 1;
+        controller.fadeTo(frames % 60 < 30 ? "walk" : "rest");
+        if (frames === 90) controller.restart(String(frames % 2 === 0 ? "rest" : "walk"));
+        controller.tick(deltaMs);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        { fileName: "property-group-dynamic-record.ts" },
+    );
+    // A class with a private member is a dynamic object, as is its record.
+    assert.match(
+        cpp,
+        /Controller_fadeTo\(\[\[maybe_unused\]\] const bbl::ir::Value& self\b/,
+    );
+    // A read at a key the record's type names is the member read by name:
+    // its group unboxed checked where it is read, so the operations take
+    // the group itself and its fields stay the group's own.
+    assert.match(
+        cpp,
+        /bbl::PropertyAnimationGroup \w+_to = bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::element\(/,
+    );
+    assert.match(cpp, /bbl::play_animation\(\w+_to\);/);
+    assert.match(
+        cpp,
+        /from_property\(\w+_from\), bbl::AnimationWeightFadeTarget::from_property\(\w+_to\)/,
+    );
+    assert.match(cpp, /\w+_to->loop\b/);
+    assert.match(cpp, /\w+_to->current_time = 0(?:\.0)?;/);
+    // A run-time string may name no member: the local holds the read as a
+    // value, which each group operation unboxes checked.
+    assert.match(cpp, /bbl::ir::Value \w+_named = bbl::ir::element\(/);
+    assert.match(
+        cpp,
+        /bbl::play_animation\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(\w+_named, "a property-animation-group"\)\);/,
+    );
+    assert.match(
+        cpp,
+        /from_property\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(\w+_named, "a property-animation-group"\)\), 150(?:\.0)?, 1\.0\)/,
+    );
+    buildIrNative(
+        t,
+        "ir-engine-native/property-group-dynamic-record",
         cpp,
         manifest.features,
     );
@@ -7568,7 +7666,7 @@ main().catch(console.error);
     );
     assert.match(
         sourced.cpp,
-        /bbl::ir::truthy\(\[&\]\(const auto& owner\) -> bbl::ir::Value \{ if \(!\(bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\)\) return bbl::ir::Value\(\); return bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\); \}\(\w+\)\)/,
+        /bbl::ir::truthy_optional_engine\(bbl::ir::unbox_optional_engine<bbl::StoredTexture>\(\[&\]\(const auto& owner\) -> bbl::ir::Value \{ if \(!\(bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\)\) return bbl::ir::Value\(\); return bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\); \}\(\w+\), false, "a texture"\)\)/,
     );
     assert.match(
         sourced.cpp,
@@ -7998,7 +8096,7 @@ main().catch(console.error);
         assert.match(
             cpp,
             new RegExp(
-                `static_cast<bbl::upstream::${enumName}>\\(bbl::ir::unbox<double>\\(`,
+                `static_cast<bbl::upstream::${enumName}>\\(bbl::ir::native_element_unbox<double>\\(`,
             ),
         );
 });
@@ -8810,9 +8908,9 @@ void main();
     );
     assert.match(
         cpp,
-        /(?:bbl::ui_canvas_width\(bbl::pal::window_document_engine\(\), bbl::ir::engine_canvas\(|\(\*stored_engine\)\.options\.width)/,
+        /(?:bbl::ui_canvas_width\(bbl::pal::window_document_engine\(\), bbl::ir::engine_canvas\(|bbl::canvas_backing_width\(\(\*stored_engine\)\))/,
     );
-    assert.match(cpp, /\(\*stored_engine\)\.canvas_client_width/);
+    assert.match(cpp, /bbl::canvas_client_width\(\(\*stored_engine\)\)/);
     buildIrNative(
         t,
         "ir-engine-native/surface-helper",
@@ -10833,6 +10931,133 @@ main().catch(console.error);
     buildIrNative(
         t,
         "ir-engine-native/clip-runtime-streams",
+        cpp,
+        manifest.features,
+    );
+});
+
+test("keeps the Float32Arrays a geometry update takes as optional streams native, one that may be absent optional", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, startEngine, updateMeshGeometry } from "babylon-lite";
+function streams(count: number, colored: boolean): { uvs: Float32Array; colors: Float32Array | undefined } {
+    const uvs = new Float32Array(count * 2);
+    for (let i = 0; i < uvs.length; i++) uvs[i] = i / uvs.length;
+    let colors: Float32Array | undefined;
+    if (colored) {
+        const made = new Float32Array(count * 4);
+        for (let i = 0; i < made.length; i++) made[i] = 1;
+        colors = made;
+    }
+    return { uvs, colors };
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const indices = new Uint32Array([0, 1, 2]);
+    const mesh = createMeshFromData(engine, "tri", positions, normals, indices);
+    addToScene(scene, mesh);
+    const uvs = new Float32Array(6);
+    for (let i = 0; i < 6; i++) uvs[i] = i * 0.1;
+    const extra = streams(3, Math.random() > 0.5);
+    updateMeshGeometry(engine, mesh, positions, normals, indices, uvs, extra.uvs, undefined, extra.colors);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "optional-geometry-streams.ts" },
+    );
+    // Each stream's array is native where it is made and filled.
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<float> (l\d+_uvs) = bbl::ir::native_typed_of_length<float>\(6\.0\);[\s\S]*?bbl::js::typed_array_write\(\1, t\d+, \(l\d+_i \* 0\.1\)\);/,
+    );
+    assert.match(
+        cpp,
+        /std::optional<bbl::js::TypedArray<float>> l\d+_colors\{\};/,
+    );
+    assert.doesNotMatch(cpp, /set_element<float>/);
+    // The update takes each as it is held: native, optional, undefined.
+    assert.match(
+        cpp,
+        /bbl::update_mesh_geometry\(l\d+_engine, l\d+_mesh, l\d+_positions, l\d+_normals, l\d+_indices, bbl::ir::optional_typed_array<float>\(l\d+_uvs, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_extra->f0_uvs, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(bbl::ir::Value\(\), "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_extra->f1_colors, "updateMeshGeometry"\)\);/,
+    );
+    buildIrNative(
+        t,
+        "ir-engine-native/optional-geometry-streams",
+        cpp,
+        manifest.features,
+    );
+});
+
+test("boxes an optional geometry stream whose type admits null or another value, which the run checks, a Float32Array beside it native", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, startEngine, updateMeshGeometry } from "babylon-lite";
+function filled(count: number): Float32Array {
+    const made = new Float32Array(count);
+    for (let i = 0; i < made.length; i++) made[i] = i / count;
+    return made;
+}
+function nullable(present: boolean): Float32Array | null {
+    return present ? filled(6) : null;
+}
+function either(present: boolean): Float32Array | null | undefined {
+    if (present) return filled(6);
+    if (Math.random() > 0.5) return null;
+    return undefined;
+}
+function mixed(present: boolean): Float32Array | number {
+    return present ? filled(12) : 7;
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const indices = new Uint32Array([0, 1, 2]);
+    const mesh = createMeshFromData(engine, "tri", positions, normals, indices);
+    addToScene(scene, mesh);
+    const uvs = nullable(Math.random() > 0.5);
+    const uvs2 = either(Math.random() > 0.5);
+    const tangents = new Float32Array(12);
+    for (let i = 0; i < 12; i++) tangents[i] = i % 4 === 3 ? 1 : 0;
+    const colors = mixed(Math.random() > 0.5);
+    updateMeshGeometry(engine, mesh, positions, normals, indices, uvs, uvs2, tangents, colors);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "optional-geometry-stream-forms.ts" },
+    );
+    // A stream that may be null, null or undefined, or a number is a value:
+    // `optional_typed_array`'s value overload takes undefined as none and
+    // throws a TypeError for null or the number.
+    for (const name of ["uvs", "uvs2", "colors"])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::ir::Value l\\d+_${name} = f\\d+_\\w+\\(`),
+        );
+    assert.doesNotMatch(
+        cpp,
+        /std::optional<(?:std::optional<)?bbl::js::TypedArray<float>>|std::variant<double, bbl::js::TypedArray<float>>/,
+    );
+    // The Float32Array beside them stays native.
+    assert.match(
+        cpp,
+        /bbl::js::TypedArray<float> l\d+_tangents = bbl::ir::native_typed_of_length<float>\(12\.0\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::update_mesh_geometry\(l\d+_engine, l\d+_mesh, l\d+_positions, l\d+_normals, l\d+_indices, bbl::ir::optional_typed_array<float>\(l\d+_uvs, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_uvs2, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_tangents, "updateMeshGeometry"\), bbl::ir::optional_typed_array<float>\(l\d+_colors, "updateMeshGeometry"\)\);/,
+    );
+    buildIrNative(
+        t,
+        "ir-engine-native/optional-geometry-stream-forms",
         cpp,
         manifest.features,
     );
@@ -12943,7 +13168,7 @@ void main();
     for (const pattern of [
         // The promise of a record, its options' copied fields read off the
         // record once, then the literal's own.
-        /bbl::ir::promise_value\(bbl::load_gaussian_splat_stream\(bbl::StoredEngine\(\(\*l\d+_engine\)\), std::string\("https:\/\/example\.com\/stream\/meta\.json"\), \[&\]\(\) \{ bbl::GaussianSplatStreamOptions options\{\}; \[&\]\(const bbl::ir::Value& t\d+\) \{ return \[&\]\(\) \{ options\.max_splats = bbl::ir::to_number\(bbl::ir::get\(t\d+, "maxSplats"[^;]*; options\.max_gpu_bytes = [^;]*; \}\(\); \}\([^;]*; options\.screen_error = 2\.0; return options; \}\(\)\), \[\]\(std::shared_ptr<bbl::GaussianSplatStream> value\) \{ return bbl::ir::box_engine\(std::move\(value\)\); \}\)/,
+        /bbl::ir::promise_value\(bbl::load_gaussian_splat_stream\(bbl::StoredEngine\(\(\*l\d+_engine\)\), std::string\("https:\/\/example\.com\/stream\/meta\.json"\), \[&\]\(\) \{ bbl::GaussianSplatStreamOptions options\{\}; \[&\]\(const auto& t\d+\) \{ return \[&\]\(\) \{ options\.max_splats = t\d+->f0_maxSplats; options\.max_gpu_bytes = t\d+->f1_maxGpuBytes; \}\(\); \}\(l\d+_limits\); options\.screen_error = 2\.0; return options; \}\(\)\), \[\]\(std::shared_ptr<bbl::GaussianSplatStream> value\) \{ return bbl::ir::box_engine\(std::move\(value\)\); \}\)/,
         /bbl::library::node_euler_write\(\*[^,]+, 2, 3\.141592653589793\);/,
         /->screen_error = 3\.0;/,
         /bbl::attach_gaussian_splat_stream\(l\d+_scene\.state, /,
@@ -14497,7 +14722,7 @@ test("unboxes an engine operand under a type assertion by the asserted type, che
     );
     assert.ok(
         cpp.includes(
-            'bbl::attach_free_control(l1_engine, bbl::ir::unbox_engine<bbl::CameraHandle>(bbl::ir::box_engine<bbl::CameraHandle>(l2_scene.camera), "a camera"), l2_scene)',
+            'bbl::attach_free_control(l1_engine, bbl::ir::present_optional(bbl::ir::optional_engine_handle<bbl::CameraHandle>(l2_scene.camera), "asserted-camera.ts:7"), l2_scene)',
         ),
         cpp,
     );
@@ -15224,7 +15449,7 @@ panel(${stack});
     // The query tests every alternative's elements at run time.
     assert.match(
         cpp,
-        /bbl::ir::nullable_engine\(bbl::ui_query_markup_first\([^;]*\{0u, "div"\}, \{1u, "button"\}[^;]*\{bbl::UiSelectorTestKind::Class, "go", ""\}\)\)/,
+        /bbl::ir::optional_engine\(bbl::ui_query_markup_first\([^;]*\{0u, "div"\}, \{1u, "button"\}[^;]*\{bbl::UiSelectorTestKind::Class, "go", ""\}\)\)/,
     );
     // A dynamic markup string in a realm lowers to runtime HTML parsing (`ui_set_inner_html`).
     assert.match(
@@ -15500,7 +15725,7 @@ test("runs a page script observing its canvas with a named callback and removing
     );
     assert.match(
         cpp,
-        /bbl::ir::nullable_engine\(bbl::ui_tree_element\([^;]*bbl::UiTreeRead::Parent\)\)/,
+        /bbl::ir::optional_engine\(bbl::ui_tree_element\([^;]*bbl::UiTreeRead::Parent\)\)/,
     );
     // A dataset entry's delete removes its attribute.
     assert.match(
@@ -15553,7 +15778,7 @@ main().catch(console.error);
     );
     // A realm program, whose canvas's dataset is its document's.
     assert.match(cpp, /run_window_application/);
-    assert.doesNotMatch(cpp, /fetch/);
+    assert.doesNotMatch(cpp, /fetch(?!-instrumentation\.ts)/);
 });
 
 test("listens to window resizes outside an application realm, and refuses there a window listener only a realm holds", () => {
@@ -15813,7 +16038,7 @@ await startEngine(engine);
     // The awaited tuple is a native struct: its element, the stored texture.
     assert.match(
         cpp,
-        /std::optional<bbl::StoredTexture>\(bbl::load_file_texture\(/,
+        /\.f0_0 = bbl::ir::optional_engine_handle<bbl::StoredTexture>\(bbl::load_file_texture\(/,
     );
 });
 
@@ -16063,7 +16288,7 @@ console.log(injected);
     assert.match(cpp, /g2_hooks\.init\(bbl::ir::window_object\(\)\);/);
     assert.match(
         cpp,
-        /bbl::ir::set\(t\d+, "readCount", g3_readCount\.ref\("readCount"\), cache_1\)/,
+        /bbl::ir::set\(t\d+, "readCount", g3_readCount\.ref\("readCount"\), cache_1\(\)\)/,
     );
     // An alias reading a member the library declares is not the program's.
     assert.throws(
@@ -16167,7 +16392,7 @@ console.log(picked ? boxes.get(picked) : "none", d[1], rect.width > 0);
     // The surface canvas sits at the client origin, its size the client box.
     assert.match(
         cpp,
-        /bbl::ir::make_dom_rect\(0\.0, 0\.0, [^,]*canvas_client_width, [^)]*canvas_client_height\)/,
+        /bbl::ir::make_dom_rect\(0\.0, 0\.0, bbl::canvas_client_width\(l\d+_engine\), bbl::canvas_client_height\(l\d+_engine\)\)/,
     );
     assert.match(cpp, /#include <bblite\/ir_web\.hpp>/);
     for (const feature of [
@@ -18661,6 +18886,932 @@ void main();
         manifest.features.includes("material:shader-declaration-lists"),
         "reading samplerDecls/uniformDecls activates material:shader-declaration-lists",
     );
+});
+
+test("derives WeakMap-registered ShaderMaterial views across multi-hop helpers, runtime uniforms, getters, and depthOnlyFragment", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    isShaderMaterial,
+    isStandardMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type MaterialView,
+    type ShaderMaterial,
+    type ShaderUniformDecl,
+} from "babylon-lite";
+
+interface SurfaceContract {
+    input: "VertexOutput" | "CustomVaryings";
+    surface: "terrain" | "prop";
+}
+const contracts = new WeakMap<Material, SurfaceContract>();
+
+function registerSurface(
+    material: ShaderMaterial,
+    surface: SurfaceContract["surface"],
+    input: SurfaceContract["input"] = "VertexOutput",
+): void {
+    const target = material;
+    contracts.set(target, { input, surface });
+}
+
+function registerPropSurface(material: ShaderMaterial): void {
+    registerSurface(material, "prop");
+}
+
+const INSTANCE_FIELD = "@location(13) @interpolate(flat) tagInstance: u32,";
+const TAG_BASE_UNIFORM: ShaderUniformDecl = {
+    name: "uTagBase",
+    type: "vec4<f32>",
+    defaultValue: [1, 0, 0, 0],
+};
+
+function withInstanceField(source: string, input: SurfaceContract["input"]): string {
+    const entry = \`struct \${input} {\`;
+    if (source.split(entry).length !== 2) throw new Error("expected one struct");
+    if (source.includes("@location(13)")) throw new Error("occupied");
+    return source.replace(entry, \`\${entry}\\n  \${INSTANCE_FIELD}\`);
+}
+
+function captureVertex(source: string, input: SurfaceContract["input"]): string {
+    const sig = \`fn mainVertex(input: VertexInput) -> \${input}\`;
+    const entry = \`@vertex \${sig}\`;
+    if (source.split(entry).length !== 2) throw new Error("expected vertex");
+    const body = withInstanceField(source, input).replace(
+        entry,
+        \`fn visibleVertex(input: VertexInput) -> \${input}\`,
+    );
+    return \`\${body}\\n@vertex fn mainVertex(input: VertexInput, @builtin(instance_index) inst: u32) -> \${input} {
+  var out = visibleVertex(input);
+  out.tagInstance = inst;
+  return out;
+}\`;
+}
+
+function captureFragment(
+    source: string,
+    contract: SurfaceContract,
+    depthOnly = false,
+): string {
+    const sig = \`fn mainFragment(input: \${contract.input}) -> @location(0) vec4<f32>\`;
+    const entry = \`@fragment \${sig}\`;
+    if (source.split(entry).length !== 2) throw new Error("expected fragment");
+    const frag = (
+        depthOnly ? source : withInstanceField(source, contract.input)
+    ).replace(entry, \`fn visibleSurface(input: \${contract.input}) -> vec4<f32>\`);
+    if (depthOnly) {
+        return \`\${frag}\\n@fragment fn mainFragment(input: \${contract.input}) {
+  _ = visibleSurface(input);
+}\`;
+    }
+    return \`\${frag}\\n@fragment \${sig} {
+  _ = visibleSurface(input);
+  let id = u32(shaderUniforms.uTagBase.x) + input.tagInstance;
+  return vec4<f32>(f32(id & 255u) / 255.0, 0.0, 0.0, 1.0);
+}\`;
+}
+
+interface UniformSlot {
+    decl: ShaderUniformDecl;
+    value: Float32Array;
+}
+type UniformState = ShaderMaterial & {
+    _uniformValues: Map<string, UniformSlot>;
+    _uniformVersion: number;
+    _resourceVersion: number;
+    _uboVersion: number;
+};
+
+function viewRevision(readSource: () => number): PropertyDescriptor {
+    let seen = readSource();
+    let revision = seen;
+    return {
+        get: () => {
+            const cur = readSource();
+            if (cur !== seen) {
+                seen = cur;
+                revision++;
+            }
+            return revision;
+        },
+        set: () => {
+            revision++;
+        },
+        enumerable: true,
+        configurable: true,
+    };
+}
+
+function withTagBaseUniform(
+    view: ShaderMaterial & MaterialView,
+    source: ShaderMaterial,
+    base: number,
+): void {
+    if (!Number.isInteger(base) || base < 1 || base > 0xffffff) {
+        throw new RangeError("invalid tag base");
+    }
+    const src = source as UniformState;
+    const uniformValues = new Map<string, UniformSlot>(src._uniformValues);
+    uniformValues.set(TAG_BASE_UNIFORM.name, {
+        decl: TAG_BASE_UNIFORM,
+        value: Float32Array.of(base, 0, 0, 0),
+    });
+    Object.defineProperties(view, {
+        uniformDecls: {
+            value: [
+                ...source.uniformDecls.filter((d) => d.name !== TAG_BASE_UNIFORM.name),
+                TAG_BASE_UNIFORM,
+            ],
+            enumerable: true,
+            configurable: true,
+        },
+        _uniformValues: { value: uniformValues, enumerable: true, configurable: true },
+        _uniformVersion: viewRevision(() => src._uniformVersion),
+        _resourceVersion: viewRevision(() => src._resourceVersion),
+        _uboVersion: viewRevision(() => src._uboVersion),
+    });
+}
+
+const CLEAR_MASK: GPUBlendState = {
+    color: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+    alpha: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+};
+
+function deriveDepthOnlyView(material: Material): ShaderMaterial | null {
+    const contract = contracts.get(material);
+    if (!contract) return null;
+    const source = material as ShaderMaterial;
+    if (source.needAlphaBlending) return null;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial & MaterialView;
+    Object.defineProperties(view, {
+        fragmentSource: { value: captureFragment(source.fragmentSource, contract, true) },
+        depthOnlyFragment: { value: true },
+    });
+    return view;
+}
+
+function deriveSurfaceTagView(material: Material, tagBase = 1): Material | null {
+    if (isStandardMaterial(material)) return material;
+    const contract = contracts.get(material);
+    if (!contract && !isShaderMaterial(material)) return null;
+    const source = material as ShaderMaterial;
+    if (!contract && source.depthWrite && !source.needAlphaBlending) return null;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial & MaterialView;
+    if (contract && !source.needAlphaBlending) {
+        Object.defineProperty(view, "vertexSource", {
+            value: captureVertex(source.vertexSource, contract.input),
+            configurable: true,
+        });
+        Object.defineProperty(view, "fragmentSource", {
+            value: captureFragment(source.fragmentSource, contract, false),
+            configurable: true,
+        });
+        withTagBaseUniform(view, source, tagBase);
+    } else {
+        Object.defineProperty(view, "blend", {
+            value: CLEAR_MASK,
+            configurable: true,
+        });
+    }
+    Object.defineProperty(view, "transmissive", { value: false, configurable: true });
+    return view;
+}
+
+function makePropMaterial(tint: number): { material: ShaderMaterial } {
+    const material = createShaderMaterial({
+        vertexSource: \`struct VertexOutput {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vWorldPos: vec3<f32>,
+};
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vWorldPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOutput {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vWorldPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vWorldPos + shaderSystem.cameraPosition * 0.0 + shaderUniforms.uTint.rgb, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: [
+            "worldViewProjection",
+            "cameraPosition",
+            { name: "uTint", type: "vec4<f32>", defaultValue: [tint, 0, 0, 1] },
+        ],
+        samplers: [],
+    });
+    return { material };
+}
+
+function makeTerrainMaterial(): ShaderMaterial {
+    const material = createShaderMaterial({
+        vertexSource: \`struct CustomVaryings {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vPos: vec3<f32>,
+};
+@vertex fn mainVertex(input: VertexInput) -> CustomVaryings {
+  var out: CustomVaryings;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct CustomVaryings {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vPos: vec3<f32>,
+};
+@fragment fn mainFragment(input: CustomVaryings) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+    });
+    registerSurface(material, "terrain", "CustomVaryings");
+    return material;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const propA = makePropMaterial(Math.random());
+    const propB = makePropMaterial(Math.random());
+    registerPropSurface(propA.material);
+    registerPropSurface(propB.material);
+    const terrain = makeTerrainMaterial();
+    const mask = createShaderMaterial({
+        vertexSource: \`struct VertexOutput { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOutput { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+        depthWrite: false,
+    });
+    const dynamicBase = Math.floor(Math.random() * 100) + 1;
+    const v1 = deriveSurfaceTagView(propA.material, dynamicBase);
+    const v2 = deriveSurfaceTagView(terrain, dynamicBase);
+    const v3 = deriveSurfaceTagView(mask);
+    const d1 = deriveDepthOnlyView(propA.material);
+    const d2 = deriveDepthOnlyView(terrain);
+    void v1;
+    void v2;
+    void v3;
+    void d1;
+    void d2;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-weakmap-capture.ts" },
+    );
+    // Both view functions must emit derived cases (including depthOnlyFragment and runtime uniform updates).
+    const deriveMatches =
+        cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.ok(
+        deriveMatches.length >= 5,
+        `expected derived cases for registered prop, terrain, mask, and depth-only views, found ${deriveMatches.length}`,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_shader_uniform\([^,]+,\s*[^,]+,\s*"uTagBase",\s*std::array<double,\s*4>\{[^}]+,\s*0\.0,\s*0\.0,\s*0\.0\}\)/,
+        "runtime number parameter updates uTagBase uniform on derived view",
+    );
+    assert.ok(
+        manifest.customShaderPrograms.some(
+            (program) =>
+                program.uniforms.includes("uTagBase:vec4<f32>") &&
+                program.uniforms.includes("cameraPosition") &&
+                !program.uniforms.includes("cameraPosition:vec3<f32>") &&
+                program.vertexSource.includes("tagInstance: u32"),
+        ),
+        "derived capture shader adds uTagBase, preserves cameraPosition as a system uniform, and injects u32 varying",
+    );
+    assert.ok(
+        manifest.customShaderPrograms.some(
+            (program) =>
+                program.depthOnlyFragment === true &&
+                program.fragmentSource.includes("visibleSurface(input)"),
+        ),
+        "depth-only derived view registers a depthOnlyFragment shader program",
+    );
+});
+
+test("guards conditional WeakMap ShaderMaterial view derivations on runtime WeakMap lookup", () => {
+    const { cpp } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    isShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+const contracts = new WeakMap<Material, { tag: string }>();
+
+function makeSharedVariant(registerIt: boolean): ShaderMaterial {
+    const material = createShaderMaterial({
+        name: "shared-conditional-surface",
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+        depthWrite: false,
+    });
+    if (registerIt) contracts.set(material, { tag: "receiver" });
+    return material;
+}
+
+const CLEAR_MASK: GPUBlendState = {
+    color: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+    alpha: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+};
+
+function deriveConditionalView(material: Material): Material | null {
+    const contract = contracts.get(material);
+    if (!contract && !isShaderMaterial(material)) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    if (contract) {
+        Object.defineProperty(view, "fragmentSource", {
+            value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}\`,
+            configurable: true,
+        });
+    } else {
+        Object.defineProperty(view, "blend", {
+            value: CLEAR_MASK,
+            configurable: true,
+        });
+    }
+    return view;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const a = makeSharedVariant(Math.random() > 0.5);
+    const va = deriveConditionalView(a);
+    void va;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-conditional-weakmap.ts" },
+    );
+    assert.match(cpp, /if \([^\n]*contract[^\n]*== true\)/);
+    assert.match(cpp, /else if \([^\n]*contract[^\n]*== false\)/);
+});
+
+test("keeps per-call ShaderMaterial variants separate across a shared multi-variant factory and WeakMap contracts", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+interface VariantContract {
+    label: "alpha" | "beta";
+}
+const contracts = new WeakMap<Material, VariantContract>();
+
+function makeMaterial(kind: "alpha" | "beta" | "plain"): ShaderMaterial {
+    return createShaderMaterial({
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, \${kind === "alpha" ? "0.2" : kind === "beta" ? "0.6" : "1.0"});
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+    });
+}
+
+function registerContract(
+    material: ShaderMaterial,
+    label: VariantContract["label"],
+): void {
+    contracts.set(material, { label });
+}
+
+function deriveTaggedView(material: Material): Material | null {
+    const contract = contracts.get(material);
+    if (!contract) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const color =
+        contract.label === "alpha"
+            ? "vec4<f32>(0.25, 0.0, 0.0, 1.0)"
+            : "vec4<f32>(0.0, 0.75, 0.0, 1.0)";
+    Object.defineProperty(view, "fragmentSource", {
+        value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return \${color};
+}\`,
+        configurable: true,
+    });
+    return view;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const matAlpha = makeMaterial("alpha");
+    const matBeta = makeMaterial("beta");
+    const matPlain = makeMaterial("plain");
+    registerContract(matAlpha, "alpha");
+    registerContract(matBeta, "beta");
+    const va = deriveTaggedView(matAlpha);
+    const vb = deriveTaggedView(matBeta);
+    const vp = deriveTaggedView(matPlain);
+    void va;
+    void vb;
+    void vp;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "shader-material-view-shared-factory-variants.ts" },
+    );
+    const deriveMatches =
+        cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.equal(
+        deriveMatches.length,
+        2,
+        `expected exactly two derived cases (alpha and beta, excluding unregistered plain), found ${deriveMatches.length}`,
+    );
+    assert.match(
+        cpp,
+        /case 0u: bbl::derive_shader_material_view\([^,]+,\s*[^,]+,\s*3u,/,
+    );
+    assert.match(
+        cpp,
+        /case 1u: bbl::derive_shader_material_view\([^,]+,\s*[^,]+,\s*4u,/,
+    );
+    assert.doesNotMatch(cpp, /case 2u:/);
+    assert.ok(
+        manifest.customShaderPrograms[3]?.fragmentSource.includes(
+            "vec4<f32>(0.25, 0.0, 0.0, 1.0)",
+        ),
+        "alpha variant derives its own contract fragment",
+    );
+    assert.ok(
+        manifest.customShaderPrograms[4]?.fragmentSource.includes(
+            "vec4<f32>(0.0, 0.75, 0.0, 1.0)",
+        ),
+        "beta variant derives its own contract fragment",
+    );
+});
+
+test("guards multi-WeakMap ShaderMaterial view derivations across all participating tables and skips unguarded or conflicting combinations", () => {
+    const multiSource = (body: string, registerExtra = "") => `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+const primaryMap = new WeakMap<Material, { mode: string }>();
+const secondaryMap = new WeakMap<Material, { color: string }>();
+
+function makeShared(
+    withPrimary: boolean,
+    withSecondary: boolean,
+): ShaderMaterial {
+    const material = createShaderMaterial({
+        name: "shared-multi-surface",
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.vPos, 1.0);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [],
+    });
+    if (withPrimary) primaryMap.set(material, { mode: "primary" });
+    if (withSecondary) {
+        secondaryMap.set(material, { color: "vec4<f32>(0.0, 0.0, 1.0, 1.0)" });
+    }
+    return material;
+}
+
+${body}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const a = makeShared(Math.random() > 0.5, Math.random() > 0.5);
+    ${registerExtra}
+    const va = deriveMultiView(a);
+    void va;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`;
+
+    // 1. Both WeakMaps have top-level lookup locals: all 3 derived combinations are guarded on both locals.
+    const guarded = compileIrSource(
+        multiSource(`function deriveMultiView(material: Material): Material | null {
+    const primary = primaryMap.get(material);
+    const secondary = secondaryMap.get(material);
+    if (!primary && !secondary) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const color =
+        primary && secondary
+            ? "vec4<f32>(1.0, 1.0, 0.0, 1.0)"
+            : primary
+              ? "vec4<f32>(1.0, 0.0, 0.0, 1.0)"
+              : secondary!.color;
+    Object.defineProperty(view, "fragmentSource", {
+        value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return \${color};
+}\`,
+        configurable: true,
+    });
+    return view;
+}`),
+        { fileName: "shader-material-view-multi-weakmap-guarded.ts" },
+    );
+    const guardedDerives =
+        guarded.cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.equal(guardedDerives.length, 3);
+    assert.match(
+        guarded.cpp,
+        /if \(\([^\n]*primary[^\n]*== true\) && \([^\n]*secondary[^\n]*== true\)\)/,
+    );
+    assert.match(
+        guarded.cpp,
+        /else if \(\([^\n]*primary[^\n]*== true\) && \([^\n]*secondary[^\n]*== false\)\)/,
+    );
+    assert.match(
+        guarded.cpp,
+        /else if \(\([^\n]*primary[^\n]*== false\) && \([^\n]*secondary[^\n]*== true\)\)/,
+    );
+
+    // 2. Secondary WeakMap affects the outcome without a top-level lookup local: skip cleanly without conflation.
+    const unguardedSecondary = compileIrSource(
+        multiSource(`function readSecondary(material: Material): { color: string } | undefined {
+    return secondaryMap.get(material);
+}
+function deriveMultiView(material: Material): Material | null {
+    const primary = primaryMap.get(material);
+    if (!primary && !readSecondary(material)) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const color =
+        primary && readSecondary(material)
+            ? "vec4<f32>(1.0, 1.0, 0.0, 1.0)"
+            : primary
+              ? "vec4<f32>(1.0, 0.0, 0.0, 1.0)"
+              : readSecondary(material)!.color;
+    Object.defineProperty(view, "fragmentSource", {
+        value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return \${color};
+}\`,
+        configurable: true,
+    });
+    return view;
+}`),
+        { fileName: "shader-material-view-multi-weakmap-unguarded.ts" },
+    );
+    assert.doesNotMatch(
+        unguardedSecondary.cpp,
+        /bbl::derive_shader_material_view\(/,
+    );
+
+    // 3. Secondary WeakMap has conflicting payloads for the same variant: skip cleanly instead of picking values[0].
+    const conflictingSecondary = compileIrSource(
+        multiSource(
+            `function deriveMultiView(material: Material): Material | null {
+    const primary = primaryMap.get(material);
+    const secondary = secondaryMap.get(material);
+    if (!primary || !secondary) return null;
+    const source = material as ShaderMaterial;
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    Object.defineProperty(view, "fragmentSource", {
+        value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return \${secondary.color};
+}\`,
+        configurable: true,
+    });
+    return view;
+}`,
+            `if (Math.random() > 0.5) secondaryMap.set(a, { color: "vec4<f32>(0.0, 1.0, 0.0, 1.0)" });`,
+        ),
+        { fileName: "shader-material-view-multi-weakmap-conflict.ts" },
+    );
+    assert.doesNotMatch(
+        conflictingSecondary.cpp,
+        /bbl::derive_shader_material_view\(/,
+    );
+});
+
+test("derives ShaderMaterial views for unconditionally registered helper-read WeakMaps and 1-hop lookup wrappers", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+const vertexSamplers = new WeakMap<Material, readonly string[]>();
+const geometryVertices = new WeakMap<Material, { source: string; samplerNames: readonly string[] }>();
+
+function declareVertexSamplers(material: ShaderMaterial, names: readonly string[]): void {
+    if (vertexSamplers.has(material)) throw new Error("duplicate");
+    for (const name of names) {
+        if (!material.samplerDecls.some((d) => d.name === name)) throw new Error("missing");
+    }
+    vertexSamplers.set(material, Object.freeze([...names]));
+}
+
+function readVertexSamplers(material: ShaderMaterial): readonly { name: string }[] {
+    const names = vertexSamplers.get(material);
+    return names ? material.samplerDecls.filter((d) => names.includes(d.name)) : material.samplerDecls;
+}
+
+function declareGeometryVertex(
+    material: ShaderMaterial,
+    geometry: { source: string; samplerNames: readonly string[] },
+): void {
+    if (geometryVertices.has(material)) throw new Error("duplicate");
+    geometryVertices.set(material, Object.freeze({ ...geometry }));
+}
+
+function readGeometryVertex(
+    material: ShaderMaterial,
+): { source: string; samplerNames: readonly string[] } | undefined {
+    return geometryVertices.get(material);
+}
+
+function makeFactoryMaterial(withGeometry: boolean): ShaderMaterial {
+    const mat = createShaderMaterial({
+        name: "masonry-like-surface",
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  out.vWorldPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return textureSample(albedoTex, albedoTexSampler, input.vWorldPos.xy);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: ["albedoTex"],
+    });
+    declareVertexSamplers(mat, []);
+    if (withGeometry) {
+        declareGeometryVertex(mat, {
+            source: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * 0.5, 1.0);
+  out.vWorldPos = input.position;
+  return out;
+}\`,
+            samplerNames: [],
+        });
+    }
+    return mat;
+}
+
+function deriveDepthView(source: ShaderMaterial): ShaderMaterial {
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const geometry = readGeometryVertex(source);
+    const keptSamplers = geometry
+        ? source.samplerDecls.filter((d) => geometry.samplerNames.includes(d.name))
+        : readVertexSamplers(source);
+    const samplerDecls = [...keptSamplers, { name: "extraMaskTex" }];
+    Object.defineProperties(view, {
+        ...(geometry ? { vertexSource: { value: geometry.source, configurable: true } } : {}),
+        fragmentSource: {
+            value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(extraMaskTex, extraMaskTexSampler, input.vWorldPos.xz, 0.0);
+}\`,
+            configurable: true,
+        },
+        samplerDecls: { value: samplerDecls, configurable: true },
+    });
+    return view;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const a = makeFactoryMaterial(Math.random() > 0.5);
+    const va = deriveDepthView(a);
+    void va;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            fileName:
+                "shader-material-view-unconditional-and-wrapper-weakmap.ts",
+        },
+    );
+    // Both geometry-present and geometry-absent branches must derive (never skipped),
+    // guarded on the 1-hop `geometry` wrapper local, with `albedoTex` pruned by the
+    // unconditionally registered `vertexSamplers` WeakMap and `extraMaskTex` added.
+    const deriveMatches =
+        cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.equal(deriveMatches.length, 2);
+    assert.match(cpp, /if \([^\n]*geometry[^\n]*== true\)/);
+    assert.match(cpp, /else if \([^\n]*geometry[^\n]*== false\)/);
+    const derivedPrograms = manifest.customShaderPrograms.slice(1);
+    assert.equal(derivedPrograms.length, 2);
+    for (const prog of derivedPrograms) {
+        assert.deepEqual(prog.samplers, ["extraMaskTex"]);
+    }
+    assert.ok(
+        derivedPrograms.some((prog) =>
+            prog.vertexSource.includes("input.position * 0.5"),
+        ),
+        "geometry-present branch uses replacement geometry vertex shader",
+    );
+});
+
+test("ShaderMaterial view derivation tracks unconditional WeakMap registration across case-split createShaderMaterial chains", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import {
+    createEngine,
+    createMaterialView,
+    createSceneContext,
+    createShaderMaterial,
+    registerScene,
+    startEngine,
+    type Material,
+    type ShaderMaterial,
+} from "babylon-lite";
+
+const vertexSamplers = new WeakMap<Material, readonly string[]>();
+
+function declareVertexSamplers(material: ShaderMaterial, names: readonly string[]): void {
+    if (vertexSamplers.has(material)) throw new Error("duplicate");
+    for (const name of names) {
+        if (!material.samplerDecls.some((d) => d.name === name)) throw new Error("missing");
+    }
+    vertexSamplers.set(material, Object.freeze([...names]));
+}
+
+function readVertexSamplers(material: ShaderMaterial): readonly { name: string }[] {
+    const names = vertexSamplers.get(material);
+    return names ? material.samplerDecls.filter((d) => names.includes(d.name)) : material.samplerDecls;
+}
+
+function makeSplitSurface(opts: { tall: boolean }): ShaderMaterial {
+    const scale = opts.tall ? "1.6" : "0.8";
+    const mat = createShaderMaterial({
+        name: "split-surface",
+        vertexSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@vertex fn mainVertex(input: VertexInput) -> VertexOut {
+  var out: VertexOut;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * \${scale}, 1.0);
+  out.vWorldPos = input.position;
+  return out;
+}\`,
+        fragmentSource: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return textureSample(albedoTex, albedoTexSampler, input.vWorldPos.xy);
+}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: ["albedoTex"],
+    });
+    declareVertexSamplers(mat, []);
+    return mat;
+}
+
+function deriveDepthView(source: ShaderMaterial): ShaderMaterial {
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    const samplerDecls = [...readVertexSamplers(source), { name: "extraMaskTex" }];
+    Object.defineProperties(view, {
+        fragmentSource: {
+            value: \`struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) vWorldPos: vec3<f32> };
+@fragment fn mainFragment(input: VertexOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(extraMaskTex, extraMaskTexSampler, input.vWorldPos.xz, 0.0);
+}\`,
+            configurable: true,
+        },
+        samplerDecls: { value: samplerDecls, configurable: true },
+    });
+    return view;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const rows = JSON.parse('[{ "tall": true }, { "tall": false }]') as { tall: boolean }[];
+    for (const row of rows) {
+        const m = makeSplitSurface(row);
+        const v = deriveDepthView(m);
+        void v;
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            fileName:
+                "shader-material-view-case-split-unconditional-weakmap.ts",
+        },
+    );
+    // Two base case-split variants + two derived depth views (both with `albedoTex` pruned).
+    assert.equal(manifest.customShaderPrograms.length, 4, cpp);
+    const deriveMatches =
+        cpp.match(/bbl::derive_shader_material_view\(/g) ?? [];
+    assert.equal(deriveMatches.length, 2, cpp);
+    const derivedPrograms = manifest.customShaderPrograms.slice(2);
+    for (const prog of derivedPrograms) {
+        assert.deepEqual(prog.samplers, ["extraMaskTex"]);
+    }
 });
 
 function compilePick(body: string, publicDir?: string) {

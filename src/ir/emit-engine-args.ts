@@ -86,7 +86,16 @@ export interface EngineEmission {
         args: readonly EngineOperand[],
         node: ts.Node,
         expression: IrExpression,
+        factoredInit?: string,
     ): EngineSpelled | undefined;
+    /** Spells the shared post-creation statements of a factored prepared call (`target` the created handle variable). */
+    factoredPostCreate(
+        name: string,
+        args: readonly EngineOperand[],
+        node: ts.Node,
+        expression: IrExpression,
+        target: string,
+    ): string | undefined;
     /**
      * `key in object` on a handle-held object, where the engine answers
      * it (a scene node's `thinInstances`); undefined for another key.
@@ -296,6 +305,15 @@ export interface EngineOperand {
         what: string,
     ) => string | undefined;
     /**
+     * A typed-array operand the run may leave undefined, as storage holds
+     * it natively: the `js::TypedArray` of `element`, or the optional one
+     * whose none is undefined. Undefined for another form (a value, one
+     * whose none is null, a union), which the run checks boxed.
+     */
+    readonly optionalTypedArray?: (
+        element: TypedArrayElement,
+    ) => string | undefined;
+    /**
      * The operand's first `count` number lanes as a `bbl::js::Array<double>`,
      * the operand evaluated once; undefined when it is not held as a value.
      */
@@ -373,6 +391,10 @@ export interface EngineSpelled {
     /** Header required by this expression, not by the shared declarations. */
     readonly bodyHeader?: string;
     readonly handle?: EngineObjectKind;
+    readonly optionalHandle?: {
+        readonly handle: EngineObjectKind;
+        readonly absent: "null" | "undefined";
+    };
     readonly value?: true;
     /** The JavaScript primitive a native field read yields, which emission converts to the held form. */
     readonly primitive?: "number" | "boolean" | "string";
@@ -1079,6 +1101,9 @@ export function spelledField(
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.text ? { text: operand.text } : {}),
         ...(operand.typedArray ? { typedArray: operand.typedArray } : {}),
+        ...(operand.optionalTypedArray
+            ? { optionalTypedArray: operand.optionalTypedArray }
+            : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.orAbsent ? { orAbsent: operand.orAbsent } : {}),
         ...(operand.readOnce ? { readOnce: operand.readOnce } : {}),

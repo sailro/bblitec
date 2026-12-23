@@ -9,7 +9,10 @@ import { doctoredContext } from "./doctored-store.js";
 import { lowerShadowCasterBounds } from "../src/lowering/directional-shadow-bounds.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { LightLowerer } from "../src/lowering/light-lowerer.js";
-import { csmCoverageKernel } from "../src/lowering/csm-static-cache.js";
+import {
+    csmCoverageKernel,
+    csmStaticCacheHeader,
+} from "../src/lowering/csm-static-cache.js";
 import { pinnedCsmFunctions } from "../src/lowering/pinned-csm.js";
 import {
     csmShadowHeader,
@@ -1031,3 +1034,15 @@ ${cases.join("\n")}
         );
     },
 );
+
+test("CSM static cache emits layer_has_dynamic skip/restore and target-recreation invalidation", () => {
+    const header = csmStaticCacheHeader(context);
+    assert.match(
+        header,
+        /inline void csm_static_cache_invalidate_layers\(CsmStaticCacheState& cache\) \{[\s\S]*?cache\.cached_content_version = -1\.0;[\s\S]*?std::fill\(refit->layer_has_dynamic\.begin\(\), refit->layer_has_dynamic\.end\(\), true\);/,
+    );
+    assert.match(
+        header,
+        /const bool had_dyn = refit->layer_has_dynamic\[cascade\];[\s\S]*?if \(static_rebuilt \|\| dyn \|\| had_dyn\) \{[\s\S]*?cache\.copy_layers\.push_back\(cascade\);[\s\S]*?\}[\s\S]*?cache\.dynamic_due\[cascade\] = dyn;[\s\S]*?refit->layer_has_dynamic\[cascade\] = dyn;/,
+    );
+});

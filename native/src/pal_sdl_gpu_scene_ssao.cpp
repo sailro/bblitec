@@ -13,6 +13,7 @@
 #include "pal_sdl_gpu_timestamp.hpp"
 #include "pal_sdl_gpu_webgpu.hpp"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
@@ -40,6 +41,22 @@ struct SdlSsaoTask : SsaoTaskResources<OwnedSdlTexture, OwnedSdlBuffer> {
      * of that level, made right before the pass; texel copies are exact.
      */
     std::vector<std::vector<OwnedSdlTexture>> level_copies;
+    /**
+     * Bitmask of owned mip levels written (or not yet copied this frame) whose
+     * single-level copy texture must be refreshed before the next read. Reset
+     * once per `record_ssao_task` frame so repeated reads of an unmodified mip
+     * reuse the existing scratch copy across passes.
+     */
+    std::vector<std::uint64_t> level_copy_dirty;
+    /** Source extent pre-allocated during setup so frame 0 reuses textures without reallocating. */
+    std::uint32_t prewarmed_width = 0;
+    std::uint32_t prewarmed_height = 0;
+};
+
+/** One level of an owned SSAO texture. */
+struct SdlSsaoLevel {
+    std::uint32_t texture = 0;
+    std::uint32_t mip = 0;
 };
 
 /** The bindings one pass encodes, reused across passes and frames. */
@@ -53,6 +70,10 @@ struct SdlSsaoScratch {
     std::vector<SDL_GPUColorTargetInfo> targets;
     StageTextureBindingScratch textures;
     std::vector<SDL_GPUBuffer*> storage;
+    /** The level copies a pass reads, made before it begins. */
+    std::vector<SdlSsaoLevel> pending_copies;
+    /** The levels a pass writes, whose copies it leaves stale. */
+    std::vector<SdlSsaoLevel> pending_writes;
 };
 
 } // namespace
@@ -165,10 +186,40 @@ SDL_GPUSampler* ssao_sampler(GpuSsaoState& ssao, bool min_linear, bool mag_linea
     return slot.get();
 }
 
+/** `enablePbrSsao`'s neutral visibility, uploaded on first use. */
+SDL_GPUTexture* ssao_neutral(GpuSsaoState& ssao) {
+    if (!ssao.neutral)
+        ssao.neutral = OwnedSdlTexture{
+            upload_texture(ssao.device, TextureData{}, false, {255, 255, 255, 255}), {ssao.device}};
+    return ssao.neutral.get();
+}
+
 /** A plan sampler. */
 SDL_GPUSampler* ssao_sampler(GpuSsaoState& ssao, std::uint32_t index) {
     const upstream::SsaoSamplerInfo& info = upstream::ssao_sampler_infos[index];
     return ssao_sampler(ssao, info.min_linear, info.mag_linear);
+}
+
+SdlSsaoProgram build_ssao_program(SDL_GPUDevice* device, std::uint32_t index) {
+    const upstream::SsaoProgramInfo& info = upstream::ssao_program_infos[index];
+    SdlSsaoProgram program;
+    if (info.compute) {
+        program.compute =
+            load_sdl_gpu_compute_pipeline(device, std::string(info.stem), std::string(info.entry));
+    } else {
+        program.vertex_slots = read_pinned_stage_slots(std::string(info.vertex_stem));
+        program.fragment_slots = read_pinned_stage_slots(std::string(info.stem));
+        auto vertex = load_shader(device, std::string(info.vertex_stem), SDL_GPU_SHADERSTAGE_VERTEX,
+                                  program.vertex_slots);
+        auto fragment = load_shader(device, std::string(info.stem), SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                    program.fragment_slots);
+        std::vector<SDL_GPUTextureFormat> formats;
+        for (const std::string_view format : info.targets)
+            formats.push_back(sdl_named_texture_format(format));
+        program.render = create_sdl_fullscreen_pipeline(device, vertex, fragment, formats,
+                                                        "SDL_CreateGPUGraphicsPipeline SSAO");
+    }
+    return program;
 }
 
 const SdlSsaoProgram& ssao_program(GpuSsaoState& ssao, std::uint32_t index) {
@@ -177,25 +228,7 @@ const SdlSsaoProgram& ssao_program(GpuSsaoState& ssao, std::uint32_t index) {
     std::optional<SdlSsaoProgram>& slot = ssao.programs[index];
     if (slot)
         return *slot;
-    const upstream::SsaoProgramInfo& info = upstream::ssao_program_infos[index];
-    SdlSsaoProgram program;
-    if (info.compute) {
-        program.compute = load_sdl_gpu_compute_pipeline(ssao.device, std::string(info.stem),
-                                                        std::string(info.entry));
-    } else {
-        program.vertex_slots = read_pinned_stage_slots(std::string(info.vertex_stem));
-        program.fragment_slots = read_pinned_stage_slots(std::string(info.stem));
-        auto vertex = load_shader(ssao.device, std::string(info.vertex_stem),
-                                  SDL_GPU_SHADERSTAGE_VERTEX, program.vertex_slots);
-        auto fragment = load_shader(ssao.device, std::string(info.stem),
-                                    SDL_GPU_SHADERSTAGE_FRAGMENT, program.fragment_slots);
-        std::vector<SDL_GPUTextureFormat> formats;
-        for (const std::string_view format : info.targets)
-            formats.push_back(sdl_named_texture_format(format));
-        program.render = create_sdl_fullscreen_pipeline(ssao.device, vertex, fragment, formats,
-                                                        "SDL_CreateGPUGraphicsPipeline SSAO");
-    }
-    slot = std::move(program);
+    slot = build_ssao_program(ssao.device, index);
     return *slot;
 }
 
@@ -227,7 +260,10 @@ public:
     SdlSsaoEncoder(GpuSsaoState& ssao, SdlSsaoTask& task, const SsaoFrame& frame,
                    SDL_GPUCommandBuffer* command, const SsaoSources<SDL_GPUTexture*>& sources)
         : ssao_(ssao), task_(task), frame_(frame), command_(command), sources_(sources),
-          scratch_(ssao.scratch) {}
+          scratch_(ssao.scratch) {
+        scratch_.pending_copies.clear();
+        scratch_.pending_writes.clear();
+    }
 
     void pass(const upstream::SsaoPassInfo& pass, std::uint32_t level) {
         switch (pass.stage) {
@@ -254,6 +290,32 @@ private:
     SDL_GPUCommandBuffer* command_;
     const SsaoSources<SDL_GPUTexture*>& sources_;
     SdlSsaoScratch& scratch_;
+
+    void flush_pending_copies() {
+        if (!scratch_.pending_copies.empty()) {
+            SdlCopyPass pass{SDL_BeginGPUCopyPass(command_)};
+            if (!pass)
+                gpu_error("SDL_BeginGPUCopyPass SSAO level");
+            for (const SdlSsaoLevel& pending : scratch_.pending_copies) {
+                const SsaoTextureExtent& chain = task_.extents[pending.texture];
+                const SsaoTextureExtent extent = ssao_level_extent(chain, pending.mip);
+                SDL_GPUTextureLocation from{};
+                from.texture = task_.textures.at(pending.texture).get();
+                from.mip_level = pending.mip;
+                SDL_GPUTextureLocation to{};
+                to.texture = task_.level_copies.at(pending.texture)[pending.mip].get();
+                SDL_CopyGPUTextureToTexture(pass, &from, &to, extent.width, extent.height, 1,
+                                            false);
+            }
+            pass.end();
+            scratch_.pending_copies.clear();
+        }
+        for (const SdlSsaoLevel& written : scratch_.pending_writes) {
+            if (written.mip < 64u)
+                task_.level_copy_dirty[written.texture] |= (std::uint64_t{1} << written.mip);
+        }
+        scratch_.pending_writes.clear();
+    }
 
     SsaoResolvedView view(std::uint32_t index, std::uint32_t level) const {
         return resolve_ssao_view(frame_.mode, index, level, task_.extents);
@@ -284,24 +346,22 @@ private:
         if (!copy)
             copy = create_ssao_texture(ssao_.device, format, ssao_read_usage(format), extent.width,
                                        extent.height, 1u);
-        SDL_GPUTextureLocation from{};
-        from.texture = task_.textures.at(view.texture).get();
-        from.mip_level = view.base_mip;
-        SDL_GPUTextureLocation to{};
-        to.texture = copy.get();
-        SdlCopyPass pass{SDL_BeginGPUCopyPass(command_)};
-        if (!pass)
-            gpu_error("SDL_BeginGPUCopyPass SSAO level");
-        SDL_CopyGPUTextureToTexture(pass, &from, &to, extent.width, extent.height, 1, false);
-        pass.end();
+        const bool dirty = view.base_mip >= 64u || (task_.level_copy_dirty[view.texture] &
+                                                    (std::uint64_t{1} << view.base_mip)) != 0u;
+        if (dirty) {
+            if (view.base_mip < 64u)
+                task_.level_copy_dirty[view.texture] &= ~(std::uint64_t{1} << view.base_mip);
+            scratch_.pending_copies.push_back({view.texture, view.base_mip});
+        }
         return copy.get();
     }
 
     /** A written view: an owned texture's level. */
-    std::pair<SDL_GPUTexture*, std::uint32_t> write_target(const SsaoResolvedView& view) const {
+    std::pair<SDL_GPUTexture*, std::uint32_t> write_target(const SsaoResolvedView& view) {
         if (view.source != upstream::SsaoTextureSource::owned || view.mip_count != 1u)
             throw std::runtime_error(
                 "An SSAO pass writes other than one level of its own texture.");
+        scratch_.pending_writes.push_back({view.texture, view.base_mip});
         return {task_.textures.at(view.texture).get(), view.base_mip};
     }
 
@@ -359,6 +419,7 @@ private:
                 throw std::runtime_error("An SSAO compute stage binds an unrepresented slot.");
             }
         }
+        flush_pending_copies();
         const auto groups =
             ssao_dispatch_groups(frame_.mode, pass, level, task_.extents, frame_.working);
         SdlComputePass encoded{SDL_BeginGPUComputePass(
@@ -398,7 +459,8 @@ private:
             SDL_GPUColorTargetInfo target{};
             target.texture = texture;
             target.mip_level = mip;
-            target.load_op = SDL_GPU_LOADOP_CLEAR;
+            target.load_op =
+                (draws && pass.buffer < 0) ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_CLEAR;
             target.store_op = SDL_GPU_STOREOP_STORE;
             target.clear_color = SDL_FColor{
                 static_cast<float>(attachment.clear[0]), static_cast<float>(attachment.clear[1]),
@@ -417,6 +479,7 @@ private:
                                     });
             }
         }
+        flush_pending_copies();
         SdlRenderPass encoded{SDL_BeginGPURenderPass(command_, scratch_.targets.data(),
                                                      static_cast<Uint32>(scratch_.targets.size()),
                                                      nullptr)};
@@ -494,6 +557,101 @@ GpuSsaoState& ssao_state(GpuState& state) {
     return *state.ssao;
 }
 
+void prepare_ssao_pipeline_jobs(GpuState& state, std::vector<std::function<void()>>& jobs) {
+    GpuSsaoState& ssao = ssao_state(state);
+    const std::size_t count = upstream::ssao_program_infos.size();
+    if (ssao.programs.size() < count)
+        ssao.programs.resize(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        if (ssao.programs[index])
+            continue;
+        jobs.emplace_back([&ssao, index] {
+            ssao.programs[index] =
+                build_ssao_program(ssao.device, static_cast<std::uint32_t>(index));
+        });
+    }
+}
+
+void prewarm_ssao_resources(GpuState& state, const Engine& engine, std::uint32_t width,
+                            std::uint32_t height) {
+    // A disposed task's slot still names the neutral texture its PBR plugin samples.
+    if (std::none_of(
+            engine.frame_tasks.begin(), engine.frame_tasks.end(),
+            [](const FrameTaskRecord& record) { return record.kind == FrameTaskKind::ssao; }))
+        return;
+
+    GpuSsaoState& ssao = ssao_state(state);
+    static_cast<void>(ssao_neutral(ssao));
+    for (bool min_linear : {false, true}) {
+        for (bool mag_linear : {false, true})
+            static_cast<void>(ssao_sampler(ssao, min_linear, mag_linear));
+    }
+    if (width == 0u || height == 0u)
+        return;
+
+    SdlGpuCommand command{nullptr};
+    const auto ensure_command = [&]() -> SDL_GPUCommandBuffer* {
+        if (!command) {
+            command = SdlGpuCommand{SDL_AcquireGPUCommandBuffer(ssao.device)};
+            if (!command)
+                gpu_error("SDL_AcquireGPUCommandBuffer SSAO prewarm");
+        }
+        return command.get();
+    };
+
+    for (std::uint32_t idx = 0; idx < engine.frame_tasks.size(); ++idx) {
+        const FrameTaskRecord& record = engine.frame_tasks[idx];
+        if (record.disposed || record.slot_retired || record.kind != FrameTaskKind::ssao ||
+            !frame_task_executes(record) || !record.ssao.enabled ||
+            record.ssao.plan >= upstream::ssao_plan_infos.size()) {
+            continue;
+        }
+        const upstream::SsaoPlanInfo& plan = upstream::ssao_plan_infos[record.ssao.plan];
+        SsaoTaskOptions probe = record.ssao;
+        const bool half = upstream::ssao_prepare_resolution(probe, width, height);
+        const std::uint32_t mode_idx = ssao_mode_index(plan, probe, half);
+        const upstream::SsaoModeInfo& mode = plan.modes[mode_idx];
+        SdlSsaoTask& task = ssao_task_resources(ssao.tasks, TaskHandle{idx, record.generation});
+        if (task.prewarmed_width == width && task.prewarmed_height == height &&
+            task.textures.size() == plan.textures.size()) {
+            continue;
+        }
+        prepare_ssao_resources(
+            task, plan, mode, width, height, true,
+            [&] {
+                task.level_copies.clear();
+                task.level_copy_dirty.clear();
+            },
+            [&](const upstream::SsaoTextureInfo& info, const SsaoTextureExtent& extent) {
+                return make_ssao_texture(ssao, ensure_command(), info, extent);
+            },
+            [&](const upstream::SsaoBufferInfo& info, std::uint32_t bytes) {
+                return make_ssao_buffer(ssao, ensure_command(), info, bytes);
+            });
+        task.level_copies.resize(plan.textures.size());
+        for (const std::uint32_t tex_index : mode.textures) {
+            const SsaoTextureExtent& chain = task.extents[tex_index];
+            if (chain.levels <= 1u)
+                continue;
+            const std::string_view format = plan.textures[tex_index].format;
+            auto& copies = task.level_copies[tex_index];
+            copies.resize(chain.levels);
+            for (std::uint32_t mip = 0; mip < chain.levels; ++mip) {
+                if (!copies[mip]) {
+                    const SsaoTextureExtent extent = ssao_level_extent(chain, mip);
+                    copies[mip] = create_ssao_texture(ssao.device, format, ssao_read_usage(format),
+                                                      extent.width, extent.height, 1u);
+                }
+            }
+        }
+        task.prewarmed_width = width;
+        task.prewarmed_height = height;
+    }
+
+    if (command && !command.submit())
+        gpu_error("SDL_SubmitGPUCommandBuffer SSAO prewarm");
+}
+
 void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
                       SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth, SDL_GPUTexture* normal,
                       SDL_GPUTexture* velocity, std::uint32_t velocity_width,
@@ -506,8 +664,18 @@ void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
         engine, handle, task, ssao.identities, ssao.device_identity,
         {depth, normal, velocity, velocity_width, velocity_height}, width, height, timing,
         [&](const upstream::SsaoPlanInfo& plan, const upstream::SsaoModeInfo& mode, bool resized) {
+            const bool matches_prewarm = task.prewarmed_width == width &&
+                                         task.prewarmed_height == height &&
+                                         task.textures.size() == plan.textures.size();
+            const bool effective_resized = resized && !matches_prewarm;
+            task.prewarmed_width = 0;
+            task.prewarmed_height = 0;
             prepare_ssao_resources(
-                task, plan, mode, width, height, resized, [&] { task.level_copies.clear(); },
+                task, plan, mode, width, height, effective_resized,
+                [&] {
+                    task.level_copies.clear();
+                    task.level_copy_dirty.clear();
+                },
                 [&](const upstream::SsaoTextureInfo& info, const SsaoTextureExtent& extent) {
                     return make_ssao_texture(ssao, command, info, extent);
                 },
@@ -516,7 +684,9 @@ void record_ssao_task(GpuState& state, Engine& engine, TaskHandle handle,
                 });
             task.level_copies.resize(plan.textures.size());
         },
-        [](const SsaoFrame&) {},
+        [&](const SsaoFrame&) {
+            task.level_copy_dirty.assign(task.extents.size(), ~std::uint64_t{0});
+        },
         // Each of the pin's passes gets its timestamps around the native
         // passes that encode it.
         [&](const SsaoFrame& frame, const SsaoPassInstance& instance,
@@ -549,10 +719,7 @@ SdlDynamicPluginBinding ssao_pbr_binding(GpuState& state, const Engine& engine,
     const SsaoPbrSampling sampling = ssao_pbr_sampling(engine, material, ssao.tasks, pass);
     if (sampling.use_output)
         return {{ssao_output_texture(state, engine, sampling.task), nearest}, sampling.version};
-    if (!ssao.neutral)
-        ssao.neutral = OwnedSdlTexture{
-            upload_texture(ssao.device, TextureData{}, false, {255, 255, 255, 255}), {ssao.device}};
-    return {{ssao.neutral.get(), nearest}, sampling.version};
+    return {{ssao_neutral(ssao), nearest}, sampling.version};
 }
 
 [[maybe_unused]] const bool ssao_owner_registered =

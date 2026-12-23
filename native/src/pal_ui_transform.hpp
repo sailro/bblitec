@@ -223,11 +223,11 @@ inline std::string css_matrix_text(const CssMatrix& matrix) {
 /**
  * The resolved `transform` of `element` (CSS Transforms 1, serialization of the computed value):
  * `none`, or the matrix of its transform list in CSS pixels without transform-origin, percentages
- * of the border box. The list is the transform property's own (`bbl-transform`) at its current
+ * of the border box. The list is the transform property's own at its current
  * animated value; the individual `scale` property is not part of it.
  */
 inline std::string ui_serialized_transform(Rml::Element& element) {
-    const auto transform = element.GetProperty<Rml::TransformPtr>("bbl-transform");
+    const auto transform = element.GetComputedValues().transform();
     if (!transform || transform->GetPrimitives().empty())
         return "none";
     detail::CssMatrix matrix = detail::css_scaling(1, 1, 1);

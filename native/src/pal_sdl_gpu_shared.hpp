@@ -337,29 +337,333 @@ inline void resolve_stage_textures(const PinnedStageSlots& slots, const char* wh
     }
 }
 
-template <typename Resolve>
-inline std::vector<SDL_GPUTextureSamplerBinding>
-resolve_stage_textures(const PinnedStageSlots& slots, const char* what, Resolve resolve) {
-    std::vector<SDL_GPUTextureSamplerBinding> bindings;
-    resolve_stage_textures(slots, what, bindings, resolve);
-    return bindings;
-}
-
 /** Reusable binding storage; sampled and storage texture slots are separate dense lists. */
 struct StageTextureBindingScratch {
     std::vector<SDL_GPUTextureSamplerBinding> sampled;
     std::vector<SDL_GPUTexture*> storage;
 };
 
+/** Per-frame SDL_GPU encode bind counters for BBLITE_CPU_PROFILE diagnostics. */
+struct SdlPassEncodeCounters {
+    std::uint32_t draws = 0;
+    std::uint32_t pipelines = 0;
+    std::uint32_t uniform_pushes = 0;
+    std::uint32_t uniform_skips = 0;
+    std::uint32_t sampler_binds = 0;
+    std::uint32_t sampler_skips = 0;
+    std::uint32_t storage_binds = 0;
+    std::uint32_t storage_skips = 0;
+    std::uint32_t storage_texture_binds = 0;
+    std::uint32_t storage_texture_skips = 0;
+    std::uint32_t vb_binds = 0;
+    std::uint32_t vb_skips = 0;
+    std::uint32_t ib_binds = 0;
+    std::uint32_t ib_skips = 0;
+    void reset() noexcept { *this = {}; }
+};
+
+/** Bytes of one index of an SDL_GPU element size. */
+[[nodiscard]] constexpr std::size_t sdl_index_element_bytes(SDL_GPUIndexElementSize size) noexcept {
+    return size == SDL_GPU_INDEXELEMENTSIZE_16BIT ? sizeof(std::uint16_t) : sizeof(std::uint32_t);
+}
+
+/**
+ * The narrowest element size that holds every index. 0xFFFF stays 32-bit: a 16-bit strip reads
+ * it as its cut value.
+ */
+[[nodiscard]] inline SDL_GPUIndexElementSize
+mesh_index_element_size(std::span<const std::uint32_t> indices) noexcept {
+    std::uint32_t highest = 0;
+    for (const std::uint32_t index : indices)
+        highest = std::max(highest, index);
+    return highest < 0xFFFFu ? SDL_GPU_INDEXELEMENTSIZE_16BIT : SDL_GPU_INDEXELEMENTSIZE_32BIT;
+}
+
+/** Mesh indices as the bytes of an index buffer of one element size. */
+struct PackedMeshIndices {
+    std::span<const std::uint32_t> wide;
+    std::vector<std::uint16_t> narrow;
+    SDL_GPUIndexElementSize element_size = SDL_GPU_INDEXELEMENTSIZE_32BIT;
+
+    [[nodiscard]] const void* data() const noexcept {
+        if (element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT)
+            return narrow.data();
+        return wide.data();
+    }
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return wide.size() * sdl_index_element_bytes(element_size);
+    }
+};
+
+/** `indices` for a buffer of `element_size`, which `mesh_index_element_size` says they fit. */
+[[nodiscard]] inline PackedMeshIndices pack_mesh_indices(std::span<const std::uint32_t> indices,
+                                                         SDL_GPUIndexElementSize element_size) {
+    PackedMeshIndices packed{.wide = indices, .narrow = {}, .element_size = element_size};
+    if (element_size == SDL_GPU_INDEXELEMENTSIZE_16BIT) {
+        packed.narrow.resize(indices.size());
+        std::transform(indices.begin(), indices.end(), packed.narrow.begin(),
+                       [](std::uint32_t index) { return static_cast<std::uint16_t>(index); });
+    }
+    return packed;
+}
+
+/** Per-render-pass SDL_GPU bind cache: skips byte-identical uniforms and duplicate resource binds. */
+struct SdlPassUniformCache {
+    static constexpr std::size_t inline_sampler_cap = 16;
+    static constexpr std::size_t inline_storage_cap = 8;
+    static constexpr std::size_t inline_storage_texture_cap = 8;
+    struct Stage {
+        std::array<std::vector<std::uint8_t>, 4> slots;
+        std::array<bool, 4> valid{};
+        std::array<const void*, 4> immutable_ptr{};
+        std::array<Uint32, 4> immutable_bytes{};
+        std::array<SDL_GPUTextureSamplerBinding, inline_sampler_cap> inline_samplers{};
+        std::vector<SDL_GPUTextureSamplerBinding> overflow_samplers;
+        std::uint32_t sampler_count = 0;
+        bool samplers_valid = false;
+        std::array<SDL_GPUBuffer*, inline_storage_cap> inline_storage{};
+        std::vector<SDL_GPUBuffer*> overflow_storage;
+        std::uint32_t storage_count = 0;
+        bool storage_valid = false;
+        std::array<SDL_GPUTexture*, inline_storage_texture_cap> inline_storage_textures{};
+        std::vector<SDL_GPUTexture*> overflow_storage_textures;
+        std::uint32_t storage_texture_count = 0;
+        bool storage_textures_valid = false;
+    };
+    std::array<Stage, 2> stages{};
+    std::array<SDL_GPUBufferBinding, 3> vertex_buffers{};
+    Uint32 vertex_buffer_count = 0;
+    SDL_GPUBuffer* index_buffer = nullptr;
+    SDL_GPUIndexElementSize index_element_size = SDL_GPU_INDEXELEMENTSIZE_32BIT;
+    MaterialHandle shader_material{};
+    std::uint32_t shader_variant = invalid_handle;
+    const void* shader_textures_key = nullptr;
+    bool shader_resources_valid = false;
+    std::uint64_t pass_serial = 0;
+    SdlPassEncodeCounters counters{};
+
+    void reset_bindings() noexcept {
+        for (Stage& stage : stages) {
+            stage.samplers_valid = false;
+            stage.storage_valid = false;
+            stage.storage_textures_valid = false;
+        }
+        vertex_buffer_count = 0;
+        index_buffer = nullptr;
+        shader_resources_valid = false;
+    }
+
+    void reset() noexcept {
+        for (Stage& stage : stages) {
+            stage.valid.fill(false);
+            stage.immutable_ptr.fill(nullptr);
+        }
+        ++pass_serial;
+        reset_bindings();
+    }
+
+    /** External renderables never bind vertex/index buffers, so preserve geometry bindings. */
+    void reset_after_external_draw() noexcept {
+        for (Stage& stage : stages) {
+            stage.valid.fill(false);
+            stage.immutable_ptr.fill(nullptr);
+            stage.samplers_valid = false;
+            stage.storage_valid = false;
+            stage.storage_textures_valid = false;
+        }
+        ++pass_serial;
+        shader_resources_valid = false;
+    }
+
+    [[nodiscard]] bool matches_shader_resources(MaterialHandle material, std::uint32_t variant,
+                                                const void* textures_key) const noexcept {
+        return shader_resources_valid && shader_material.value == material.value &&
+               shader_material.generation == material.generation && shader_variant == variant &&
+               shader_textures_key == textures_key;
+    }
+
+    void mark_shader_resources(MaterialHandle material, std::uint32_t variant,
+                               const void* textures_key) noexcept {
+        shader_material = material;
+        shader_variant = variant;
+        shader_textures_key = textures_key;
+        shader_resources_valid = true;
+    }
+
+    /** Same-pointer fast path: caller guarantees bytes at `data` do not change until `reset()`. */
+    void push_immutable(SDL_GPUCommandBuffer* command, bool fragment, Uint32 slot, const void* data,
+                        Uint32 bytes) {
+        Stage& stage = stages[fragment ? 1u : 0u];
+        if (stage.valid[slot] && stage.immutable_ptr[slot] == data &&
+            stage.immutable_bytes[slot] == bytes) {
+            ++counters.uniform_skips;
+            return;
+        }
+        push(command, fragment, slot, data, bytes);
+        stage.immutable_ptr[slot] = data;
+        stage.immutable_bytes[slot] = bytes;
+    }
+
+    void push(SDL_GPUCommandBuffer* command, bool fragment, Uint32 slot, const void* data,
+              Uint32 bytes) {
+        Stage& stage = stages[fragment ? 1u : 0u];
+        stage.immutable_ptr[slot] = nullptr;
+        auto& cached = stage.slots[slot];
+        if (stage.valid[slot] && cached.size() == bytes &&
+            (bytes == 0 || std::memcmp(cached.data(), data, bytes) == 0)) {
+            ++counters.uniform_skips;
+            return;
+        }
+        cached.resize(bytes);
+        if (bytes > 0)
+            std::memcpy(cached.data(), data, bytes);
+        stage.valid[slot] = true;
+        ++counters.uniform_pushes;
+        if (fragment)
+            SdlGpuWriteDevice{}.write_fragment_uniform(command, slot, data, bytes);
+        else
+            SdlGpuWriteDevice{}.write_vertex_uniform(command, slot, data, bytes);
+    }
+
+    void bind_samplers(SDL_GPURenderPass* pass, bool fragment,
+                       std::span<const SDL_GPUTextureSamplerBinding> bindings) {
+        Stage& stage = stages[fragment ? 1u : 0u];
+        const auto equal_binding = [](const SDL_GPUTextureSamplerBinding& a,
+                                      const SDL_GPUTextureSamplerBinding& b) {
+            return a.texture == b.texture && a.sampler == b.sampler;
+        };
+        if (stage.samplers_valid && stage.sampler_count == bindings.size()) {
+            const SDL_GPUTextureSamplerBinding* cached_ptr = bindings.size() <= inline_sampler_cap
+                                                                 ? stage.inline_samplers.data()
+                                                                 : stage.overflow_samplers.data();
+            if (std::equal(bindings.begin(), bindings.end(), cached_ptr, equal_binding)) {
+                ++counters.sampler_skips;
+                return;
+            }
+        }
+        shader_resources_valid = false;
+        stage.sampler_count = static_cast<std::uint32_t>(bindings.size());
+        if (bindings.size() <= inline_sampler_cap) {
+            std::copy(bindings.begin(), bindings.end(), stage.inline_samplers.begin());
+        } else {
+            stage.overflow_samplers.assign(bindings.begin(), bindings.end());
+        }
+        stage.samplers_valid = true;
+        ++counters.sampler_binds;
+        if (fragment)
+            SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(),
+                                        static_cast<Uint32>(bindings.size()));
+        else
+            SDL_BindGPUVertexSamplers(pass, 0, bindings.data(),
+                                      static_cast<Uint32>(bindings.size()));
+    }
+
+    void bind_storage(SDL_GPURenderPass* pass, bool fragment,
+                      std::span<SDL_GPUBuffer* const> buffers) {
+        Stage& stage = stages[fragment ? 1u : 0u];
+        if (stage.storage_valid && stage.storage_count == buffers.size()) {
+            SDL_GPUBuffer* const* cached_ptr = buffers.size() <= inline_storage_cap
+                                                   ? stage.inline_storage.data()
+                                                   : stage.overflow_storage.data();
+            if (std::equal(buffers.begin(), buffers.end(), cached_ptr)) {
+                ++counters.storage_skips;
+                return;
+            }
+        }
+        shader_resources_valid = false;
+        stage.storage_count = static_cast<std::uint32_t>(buffers.size());
+        if (buffers.size() <= inline_storage_cap) {
+            std::copy(buffers.begin(), buffers.end(), stage.inline_storage.begin());
+        } else {
+            stage.overflow_storage.assign(buffers.begin(), buffers.end());
+        }
+        stage.storage_valid = true;
+        ++counters.storage_binds;
+        if (fragment)
+            SDL_BindGPUFragmentStorageBuffers(pass, 0, buffers.data(),
+                                              static_cast<Uint32>(buffers.size()));
+        else
+            SDL_BindGPUVertexStorageBuffers(pass, 0, buffers.data(),
+                                            static_cast<Uint32>(buffers.size()));
+    }
+
+    void bind_storage_textures(SDL_GPURenderPass* pass, bool fragment,
+                               std::span<SDL_GPUTexture* const> textures) {
+        if (textures.empty())
+            return;
+        Stage& stage = stages[fragment ? 1u : 0u];
+        if (stage.storage_textures_valid && stage.storage_texture_count == textures.size()) {
+            SDL_GPUTexture* const* cached_ptr = textures.size() <= inline_storage_texture_cap
+                                                    ? stage.inline_storage_textures.data()
+                                                    : stage.overflow_storage_textures.data();
+            if (std::equal(textures.begin(), textures.end(), cached_ptr)) {
+                ++counters.storage_texture_skips;
+                return;
+            }
+        }
+        shader_resources_valid = false;
+        stage.storage_texture_count = static_cast<std::uint32_t>(textures.size());
+        if (textures.size() <= inline_storage_texture_cap) {
+            std::copy(textures.begin(), textures.end(), stage.inline_storage_textures.begin());
+        } else {
+            stage.overflow_storage_textures.assign(textures.begin(), textures.end());
+        }
+        stage.storage_textures_valid = true;
+        ++counters.storage_texture_binds;
+        if (fragment)
+            SDL_BindGPUFragmentStorageTextures(pass, 0, textures.data(),
+                                               static_cast<Uint32>(textures.size()));
+        else
+            SDL_BindGPUVertexStorageTextures(pass, 0, textures.data(),
+                                             static_cast<Uint32>(textures.size()));
+    }
+
+    void bind_vertex_buffers(SDL_GPURenderPass* pass,
+                             std::span<const SDL_GPUBufferBinding> bindings) {
+        if (bindings.size() <= vertex_buffers.size() && vertex_buffer_count == bindings.size() &&
+            std::equal(bindings.begin(), bindings.end(), vertex_buffers.begin(),
+                       [](const SDL_GPUBufferBinding& a, const SDL_GPUBufferBinding& b) {
+                           return a.buffer == b.buffer && a.offset == b.offset;
+                       })) {
+            ++counters.vb_skips;
+            return;
+        }
+        ++counters.vb_binds;
+        SDL_BindGPUVertexBuffers(pass, 0, bindings.data(), static_cast<Uint32>(bindings.size()));
+        if (bindings.size() <= vertex_buffers.size()) {
+            std::copy(bindings.begin(), bindings.end(), vertex_buffers.begin());
+            vertex_buffer_count = static_cast<Uint32>(bindings.size());
+        } else {
+            vertex_buffer_count = 0;
+        }
+    }
+
+    void bind_index_buffer(SDL_GPURenderPass* pass, SDL_GPUBuffer* buffer,
+                           SDL_GPUIndexElementSize element_size) {
+        if (index_buffer == buffer && index_element_size == element_size) {
+            ++counters.ib_skips;
+            return;
+        }
+        ++counters.ib_binds;
+        const SDL_GPUBufferBinding binding{buffer, 0};
+        SDL_BindGPUIndexBuffer(pass, &binding, element_size);
+        index_buffer = buffer;
+        index_element_size = element_size;
+    }
+};
+
 template <typename ResolveSampled, typename ResolveStorage>
 inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
                                 bool fragment, const char* what,
                                 StageTextureBindingScratch& scratch, ResolveSampled resolve_sampled,
-                                ResolveStorage resolve_storage) {
+                                ResolveStorage resolve_storage,
+                                SdlPassUniformCache* pass_cache = nullptr) {
     if (!slots.textures.empty()) {
         auto& bindings = scratch.sampled;
         resolve_stage_textures(slots, what, bindings, resolve_sampled);
-        if (fragment) {
+        if (pass_cache) {
+            pass_cache->bind_samplers(pass, fragment, bindings);
+        } else if (fragment) {
             SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(),
                                         static_cast<Uint32>(bindings.size()));
         } else {
@@ -382,6 +686,10 @@ inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots&
         }
         bindings.push_back(texture);
     }
+    if (pass_cache) {
+        pass_cache->bind_storage_textures(pass, fragment, bindings);
+        return;
+    }
     if (fragment) {
         SDL_BindGPUFragmentStorageTextures(pass, 0, bindings.data(),
                                            static_cast<Uint32>(bindings.size()));
@@ -391,13 +699,23 @@ inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots&
                                      static_cast<Uint32>(bindings.size()));
 }
 
-template <typename Resolve>
+template <typename ResolveSampled, typename ResolveStorage>
 inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
-                                bool fragment, const char* what, Resolve resolve) {
+                                bool fragment, const char* what, ResolveSampled resolve_sampled,
+                                ResolveStorage resolve_storage,
+                                SdlPassUniformCache* pass_cache = nullptr) {
     // Reuse capacity across draws on the render thread instead of heap-allocating
     // binding vectors per stage per draw.
     static thread_local StageTextureBindingScratch scratch;
-    bind_stage_textures(pass, slots, fragment, what, scratch, resolve, resolve);
+    bind_stage_textures(pass, slots, fragment, what, scratch, resolve_sampled, resolve_storage,
+                        pass_cache);
+}
+
+template <typename Resolve>
+inline void bind_stage_textures(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
+                                bool fragment, const char* what, Resolve resolve,
+                                SdlPassUniformCache* pass_cache = nullptr) {
+    bind_stage_textures(pass, slots, fragment, what, resolve, resolve, pass_cache);
 }
 
 /**
@@ -428,10 +746,15 @@ inline void resolve_stage_storage(const PinnedStageSlots& slots, const char* wha
 template <typename Resolve>
 inline void bind_stage_storage(SDL_GPURenderPass* pass, const PinnedStageSlots& slots,
                                bool fragment, const char* what,
-                               std::vector<SDL_GPUBuffer*>& scratch, Resolve resolve) {
+                               std::vector<SDL_GPUBuffer*>& scratch, Resolve resolve,
+                               SdlPassUniformCache* pass_cache = nullptr) {
     if (slots.storage.empty())
         return;
     resolve_stage_storage(slots, what, scratch, resolve);
+    if (pass_cache) {
+        pass_cache->bind_storage(pass, fragment, scratch);
+        return;
+    }
     if (fragment) {
         SDL_BindGPUFragmentStorageBuffers(pass, 0, scratch.data(),
                                           static_cast<Uint32>(scratch.size()));
@@ -453,10 +776,12 @@ inline SDL_GPUColorTargetBlendState blend_state_from(const BlendFactors& factors
     return blend;
 }
 
-/** One block a stage's resolver named: its bytes, or none. */
+/** One block a stage's resolver named: its bytes, or none.
+ * When `immutable_in_pass` is true, the caller guarantees bytes at `data` stay unchanged until `reset()`. */
 struct PinnedStageBlock {
     const void* data = nullptr;
     std::size_t bytes = 0;
+    bool immutable_in_pass = false;
 };
 
 /**
@@ -471,13 +796,24 @@ struct PinnedStageBlock {
  */
 template <typename Resolve>
 inline void push_stage_uniforms(SDL_GPUCommandBuffer* command, const PinnedStageSlots& slots,
-                                bool fragment, const char* what, Resolve resolve) {
+                                bool fragment, const char* what, Resolve resolve,
+                                SdlPassUniformCache* pass_uniforms = nullptr) {
     for (std::size_t slot = 0; slot < slots.uniforms.size(); ++slot) {
         const PinnedStageBlock block = resolve(slots.uniforms[slot], slot);
         if (!block.data) {
             gpu_error((std::string(what) + " declares an unmapped uniform block '" +
                        slots.uniforms[slot] + "'.")
                           .c_str());
+        }
+        if (pass_uniforms) {
+            if (block.immutable_in_pass) {
+                pass_uniforms->push_immutable(command, fragment, static_cast<Uint32>(slot),
+                                              block.data, static_cast<Uint32>(block.bytes));
+            } else {
+                pass_uniforms->push(command, fragment, static_cast<Uint32>(slot), block.data,
+                                    static_cast<Uint32>(block.bytes));
+            }
+            continue;
         }
         if (fragment) {
             SdlGpuWriteDevice{}.write_fragment_uniform(
@@ -510,7 +846,9 @@ inline void push_vertex_stage_uniform(SDL_GPUCommandBuffer* command, int slot, c
 /** A device for the offline compiler's DXIL, SPIR-V or MSL stages. Its SPIR-V
  *  is version 1.3, Tint's minimum, which a Vulkan 1.1 instance consumes; SDL's
  *  default instance requests 1.0. The other backends ignore the Vulkan options. */
-inline SDL_GPUDevice* create_compiled_shader_device(bool debug) {
+inline SDL_GPUDevice*
+create_compiled_shader_device(bool debug,
+                              std::optional<bool> prefer_d3d12_override = std::nullopt) {
     SDL_GPUVulkanOptions vulkan{};
     vulkan.vulkan_api_version = (1u << 22) | (1u << 12); // VK_MAKE_API_VERSION(0, 1, 1, 0)
     const auto properties = SDL_CreateProperties();
@@ -519,7 +857,25 @@ inline SDL_GPUDevice* create_compiled_shader_device(bool debug) {
     SDL_SetBooleanProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
     SDL_SetBooleanProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
     SDL_SetPointerProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &vulkan);
+#if defined(_WIN32)
+    // Prefer Direct3D 12 on Windows when no driver override is set, avoiding
+    // unnecessary backend probing before SDL selects D3D12. Fall back to the
+    // default property set if Direct3D 12 creation fails.
+    const bool prefer_d3d12 =
+        prefer_d3d12_override.value_or(environment_variable("SDL_GPU_DRIVER").empty());
+    if (prefer_d3d12) {
+        SDL_SetStringProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "direct3d12");
+    }
+#else
+    static_cast<void>(prefer_d3d12_override);
+#endif
     SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(properties);
+#if defined(_WIN32)
+    if (!device && prefer_d3d12) {
+        SDL_ClearProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING);
+        device = SDL_CreateGPUDeviceWithProperties(properties);
+    }
+#endif
     SDL_DestroyProperties(properties);
     return device;
 }
@@ -685,21 +1041,18 @@ struct SdlCopyTextureDestination final : GpuObject {
     SDL_GPUTextureRegion target;
     std::vector<OwnedSdlTransfer>& transfers;
     Uint32 pixels_per_row, rows_per_layer;
-    std::size_t flip_row_bytes;
     SdlCopyTextureDestination(SDL_GPUDevice* owner, SDL_GPUCopyPass* command,
                               const SDL_GPUTextureRegion& destination,
                               std::vector<OwnedSdlTransfer>& leases, Uint32 pixels = 0,
-                              Uint32 rows = 0, std::size_t flipped_row = 0)
+                              Uint32 rows = 0)
         : device(owner), pass(command), target(destination), transfers(leases),
-          pixels_per_row(pixels), rows_per_layer(rows), flip_row_bytes(flipped_row) {}
+          pixels_per_row(pixels), rows_per_layer(rows) {}
     const void* device_identity() const override { return device; }
     void write_texture_bytes(std::span<const std::uint8_t> bytes,
                              const GpuTextureWriteLayout& layout,
                              const GpuWriteExtent& extent) override {
         if (!pass || !target.texture)
             throw std::runtime_error("SDL texture write has no copy destination.");
-        if (flip_row_bytes && (layout.offset != 0 || extent.height > bytes.size() / flip_row_bytes))
-            throw std::runtime_error("SDL flipped image exceeds its source bytes.");
         SDL_GPUTransferBufferCreateInfo info{};
         info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
         info.size = gpu_u32(bytes.size());
@@ -709,14 +1062,7 @@ struct SdlCopyTextureDestination final : GpuObject {
         void* mapped = SDL_MapGPUTransferBuffer(device, transfer.get(), false);
         if (!mapped)
             gpu_error("SDL_MapGPUTransferBuffer texture batch");
-        if (flip_row_bytes) {
-            for (std::size_t row = 0; row < extent.height; ++row)
-                std::memcpy(static_cast<std::uint8_t*>(mapped) + row * flip_row_bytes,
-                            bytes.data() + (extent.height - row - 1) * flip_row_bytes,
-                            flip_row_bytes);
-        } else {
-            std::memcpy(mapped, bytes.data(), bytes.size());
-        }
+        std::memcpy(mapped, bytes.data(), bytes.size());
         SDL_UnmapGPUTransferBuffer(device, transfer.get());
         const SDL_GPUTextureTransferInfo source{
             transfer.get(), gpu_u32(layout.offset), pixels_per_row ? pixels_per_row : extent.width,
@@ -777,8 +1123,38 @@ public:
         return buffer.release();
     }
 
+    /**
+     * Create a buffer and reserve staging storage for the caller to fill directly.
+     * `out_staging` is valid until the batch is recorded.
+     */
+    SDL_GPUBuffer* upload_uninitialized(SDL_GPUBufferUsageFlags usage, std::size_t size,
+                                        void*& out_staging) {
+        SDL_GPUBufferCreateInfo buffer_info{};
+        buffer_info.usage = usage;
+        buffer_info.size = gpu_u32(size);
+        OwnedSdlBuffer buffer{SDL_CreateGPUBuffer(device, &buffer_info), {device}};
+        if (!buffer)
+            gpu_error("SDL_CreateGPUBuffer");
+        out_staging = stage_uninitialized(buffer.get(), 0u, size, false);
+        return buffer.release();
+    }
+
     void update(SDL_GPUBuffer* buffer, const void* data, std::size_t size) {
         write_buffer(buffer, 0u, data, size, true);
+    }
+
+    /**
+     * Reserve whole-buffer cycled staging storage for the caller to fill directly.
+     * The returned pointer is valid until the batch is recorded.
+     */
+    void* update_uninitialized(SDL_GPUBuffer* buffer, std::size_t size) {
+        return stage_uninitialized(buffer, 0u, size, true);
+    }
+
+    /** Reserve non-cycling subrange staging storage (preserves bytes outside the range). */
+    void* update_uninitialized(SDL_GPUBuffer* buffer, std::size_t destination_offset,
+                               std::size_t size) {
+        return stage_uninitialized(buffer, destination_offset, size, false);
     }
 
     void update(SDL_GPUBuffer* buffer, std::size_t destination_offset, const void* data,
@@ -790,6 +1166,24 @@ public:
     }
 
     /**
+     * A new buffer's first contents: `initial`, then zeros to `size`, as WebGPU clears a new
+     * buffer. The zeros are owed until the next staging: a write folded into this upload, as
+     * `queue.writeBuffer` right after `createBuffer` is, zeroes only the bytes it leaves.
+     */
+    void fill_new_buffer(SDL_GPUBuffer* buffer, std::size_t size,
+                         std::span<const std::uint8_t> initial) {
+        if (!buffer || initial.size() > size)
+            throw std::runtime_error("SDL buffer fill has no resource or exceeds its size.");
+        gpu_u32(size);
+        if (size == 0)
+            return;
+        std::uint8_t* const destination = stage_upload(buffer, 0u, size, false);
+        if (!initial.empty())
+            std::memcpy(destination, initial.data(), initial.size());
+        owed_zero_ = {initial.size(), size};
+    }
+
+    /**
      * Tightly packed RGBA8 rows into a texture's base level, uploaded in the
      * same copy pass as the batch's buffers (`queue.writeTexture`).
      */
@@ -798,10 +1192,24 @@ public:
                                std::span<const std::uint8_t> texels) {
         if (!texture || texels.size() != static_cast<std::size_t>(width) * height * 4u)
             throw std::runtime_error("SDL texture write has no resource or matching texels.");
-        // The placement alignment a texture copy source keeps on every driver.
-        const std::size_t offset = reserve(texels.size(), 512);
-        std::memcpy(bytes_.get() + offset, texels.data(), texels.size());
-        texture_uploads_.push_back({texture, offset, x, y, width, height});
+        const Staged staged = reserve(texels.size(), texture_alignment);
+        std::memcpy(staged.bytes, texels.data(), texels.size());
+        texture_uploads_.push_back({texture, staged.offset, x, y, width, height, false});
+    }
+
+    /**
+     * Whole 2D base-level texture rewrite (any pixel format, tightly packed rows),
+     * uploaded in the same copy pass as the batch's buffers.
+     */
+    void update_texture_2d(SDL_GPUTexture* texture, const void* data, std::size_t byte_size,
+                           std::uint32_t width, std::uint32_t height, bool cycle = true) {
+        if (!texture || (!data && byte_size))
+            throw std::runtime_error("SDL texture write has no resource or source bytes.");
+        if (byte_size == 0 || width == 0 || height == 0)
+            return;
+        const Staged staged = reserve(byte_size, texture_alignment);
+        std::memcpy(staged.bytes, data, byte_size);
+        texture_uploads_.push_back({texture, staged.offset, 0, 0, width, height, cycle});
     }
 
     // The queue's `submit(commandBuffers)` stays visible beside the batch's own.
@@ -818,31 +1226,32 @@ public:
             gpu_error("SDL_SubmitGPUCommandBuffer buffer batch");
     }
 
+    /**
+     * Create the transfer buffer ahead of the first staged write, at the capacity a trim keeps:
+     * the batch of a run stages its frames into it instead of regrowing it from the initial one.
+     */
+    void prewarm() {
+        transfer_floor_ = trim_floor;
+        ensure_transfer(0);
+    }
+
     /** Record into the caller's command, leaving submission to the frame owner. */
     void record(SDL_GPUCommandBuffer* command) {
         if (uploads_.empty() && texture_uploads_.empty())
             return;
-        if (transfer_capacity_ < bytes_size_) {
-            if (transfer_) {
-                SDL_ReleaseGPUTransferBuffer(device, transfer_);
-                transfer_ = nullptr;
-            }
-            SDL_GPUTransferBufferCreateInfo transfer_info{};
-            transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-            transfer_info.size = static_cast<Uint32>(bytes_size_);
-            transfer_ = SDL_CreateGPUTransferBuffer(device, &transfer_info);
-            if (!transfer_) {
-                gpu_error("SDL_CreateGPUTransferBuffer buffer batch");
-            }
-            transfer_capacity_ = bytes_size_;
-        }
+        settle_zero_fill();
+        ensure_transfer(bytes_size_);
         // Cycling hands back a fresh backing store when the previous
         // submit still reads the kept transfer buffer, which is what
         // makes reuse across submits safe.
-        void* mapped = SDL_MapGPUTransferBuffer(device, transfer_, true);
+        auto* const mapped =
+            static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(device, transfer_, true));
         if (!mapped)
             gpu_error("SDL_MapGPUTransferBuffer buffer batch");
-        std::memcpy(mapped, bytes_.get(), bytes_size_);
+        for (const StagingChunk& chunk : chunks_) {
+            if (chunk.used > 0)
+                std::memcpy(mapped + chunk.transfer_offset, chunk.bytes.get(), chunk.used);
+        }
         SDL_UnmapGPUTransferBuffer(device, transfer_);
 
         SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
@@ -865,22 +1274,87 @@ public:
                                                     upload.height};
             const SDL_GPUTextureRegion destination{
                 upload.texture, 0, 0, upload.x, upload.y, 0, upload.width, upload.height, 1};
-            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+            SDL_UploadToGPUTexture(copy, &source, &destination, upload.cycle);
         }
         copy.end();
         // Empty once recorded: submitting first submits the staged writes, which may be these.
         uploads_.clear();
         texture_uploads_.clear();
-        bytes_size_ = 0;
+        const std::size_t used = std::exchange(bytes_size_, std::size_t{0});
+        recycle_staging();
+        trim_idle_capacity(used);
     }
 
     /** Drops the staged writes to a buffer being released: nothing can read them. */
     void discard(const SDL_GPUBuffer* buffer) noexcept {
+        if (!uploads_.empty() && uploads_.back().buffer == buffer)
+            owed_zero_ = {};
         std::erase_if(uploads_,
                       [buffer](const StagedUpload& upload) { return upload.buffer == buffer; });
     }
 
+    /** Drops the staged writes to a texture being released: nothing can read them. */
+    void discard(const SDL_GPUTexture* texture) noexcept {
+        std::erase_if(texture_uploads_, [texture](const StagedTextureUpload& upload) {
+            return upload.texture == texture;
+        });
+    }
+
 private:
+    /**
+     * Returns the staging and the transfer buffer a burst grew past `trim_floor`, once
+     * `trim_after_records` records in a row each used at most a quarter of them: a first frame
+     * staging a scene's whole instance data must not pin that much memory for the run. Both
+     * regrow on demand, the transfer buffer from its floor; capacity at the floor stays.
+     */
+    void trim_idle_capacity(std::size_t used) {
+        const bool staging_grown = bytes_capacity_ > trim_floor;
+        const bool transfer_grown = transfer_capacity_ > trim_floor;
+        const std::size_t capacity = std::max(staging_grown ? bytes_capacity_ : std::size_t{0},
+                                              transfer_grown ? transfer_capacity_ : std::size_t{0});
+        if (capacity == 0 || used > capacity / 4u) {
+            idle_records_ = 0;
+            return;
+        }
+        if (++idle_records_ < trim_after_records)
+            return;
+        idle_records_ = 0;
+        if (staging_grown) {
+            chunks_.clear();
+            bytes_capacity_ = 0;
+        }
+        if (transfer_grown) {
+            // SDL defers the release past the copy pass just recorded from it.
+            SDL_ReleaseGPUTransferBuffer(device, std::exchange(transfer_, nullptr));
+            transfer_capacity_ = 0;
+        }
+    }
+
+    /**
+     * The kept transfer buffer, holding `size` bytes and never below the batch's floor. Releasing
+     * it releases every backing store SDL cycled it through, so a growth at least doubles it.
+     */
+    void ensure_transfer(std::size_t size) {
+        const std::size_t required = std::max(size, transfer_floor_);
+        if (transfer_ && transfer_capacity_ >= required)
+            return;
+        const std::size_t grown =
+            std::min<std::size_t>(transfer_capacity_ * 2u, std::numeric_limits<Uint32>::max());
+        const std::size_t next_capacity = std::max(required, grown);
+        if (transfer_) {
+            SDL_ReleaseGPUTransferBuffer(device, std::exchange(transfer_, nullptr));
+            transfer_capacity_ = 0;
+        }
+        SDL_GPUTransferBufferCreateInfo transfer_info{};
+        transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transfer_info.size = gpu_u32(next_capacity);
+        transfer_ = SDL_CreateGPUTransferBuffer(device, &transfer_info);
+        if (!transfer_) {
+            gpu_error("SDL_CreateGPUTransferBuffer buffer batch");
+        }
+        transfer_capacity_ = next_capacity;
+    }
+
     struct Destination final : GpuObject {
         GpuBufferUploadBatch& batch;
         SDL_GPUBuffer* buffer;
@@ -908,39 +1382,125 @@ private:
                                 {static_cast<const std::uint8_t*>(data), size});
     }
 
-    void stage(SDL_GPUBuffer* buffer, std::size_t destination_offset, const void* data,
-               std::size_t size, bool cycle) {
-        const std::size_t offset = reserve(size, 4);
-        std::memcpy(bytes_.get() + offset, data, size);
+    /** Reserve staging storage for a buffer upload, valid until the batch is recorded. */
+    void* stage_uninitialized(SDL_GPUBuffer* buffer, std::size_t destination_offset,
+                              std::size_t size, bool cycle) {
+        if (!buffer)
+            throw std::runtime_error("SDL buffer write has no resource.");
+        gpu_u32(destination_offset);
+        gpu_u32(size);
+        if (size > std::numeric_limits<Uint32>::max() - destination_offset)
+            throw std::runtime_error("SDL buffer write exceeds the native API size range.");
+        if (size == 0)
+            return nullptr;
+        // A write inside the range the latest staged upload already gives this buffer replaces
+        // those bytes where they are staged: a buffer created zero-filled and then written, as
+        // `createBuffer` followed by `queue.writeBuffer` is, uploads once.
+        if (!uploads_.empty()) {
+            const StagedUpload& latest = uploads_.back();
+            if (latest.buffer == buffer && (latest.cycle || !cycle) &&
+                destination_offset >= latest.destination_offset) {
+                const std::size_t skipped = destination_offset - latest.destination_offset;
+                if (skipped <= latest.size && size <= latest.size - skipped) {
+                    settle_zero_fill(skipped, skipped + size);
+                    return latest.bytes + skipped;
+                }
+            }
+        }
+        return stage_upload(buffer, destination_offset, size, cycle);
+    }
+
+    /** A new staged upload of `size` bytes, which the caller fills. */
+    std::uint8_t* stage_upload(SDL_GPUBuffer* buffer, std::size_t destination_offset,
+                               std::size_t size, bool cycle) {
+        const Staged staged = reserve(size, 4);
         uploads_.push_back(StagedUpload{
             .buffer = buffer,
-            .offset = offset,
+            .bytes = staged.bytes,
+            .offset = staged.offset,
             .destination_offset = destination_offset,
             .size = size,
             .cycle = cycle,
         });
+        return staged.bytes;
     }
 
-    /** Room for `size` staged bytes at an `alignment` offset, which it returns. */
-    std::size_t reserve(std::size_t size, std::size_t alignment) {
-        const std::size_t offset = (bytes_size_ + alignment - 1) & ~(alignment - 1);
-        const std::size_t required = gpu_u32(offset + size);
-        if (required > bytes_capacity_) {
-            // Grow like a vector, but without the value-initialization
-            // `resize` performs: a streaming frame stages several megabytes
-            // of vertices that the memcpy below overwrites in full, and the
-            // memset the standard container would run first was a third
-            // pass over every byte for nothing.
-            const std::size_t capacity = std::max(required, bytes_capacity_ * 2);
-            auto grown = std::make_unique_for_overwrite<std::uint8_t[]>(capacity);
-            if (bytes_size_ > 0) {
-                std::memcpy(grown.get(), bytes_.get(), bytes_size_);
+    void stage(SDL_GPUBuffer* buffer, std::size_t destination_offset, const void* data,
+               std::size_t size, bool cycle) {
+        if (void* dst = stage_uninitialized(buffer, destination_offset, size, cycle))
+            std::memcpy(dst, data, size);
+    }
+
+    /**
+     * Writes the zeros the latest upload still owes (`fill_new_buffer`), but for the range
+     * `[written_begin, written_end)` of it that the caller overwrites.
+     */
+    void settle_zero_fill(std::size_t written_begin = 0, std::size_t written_end = 0) {
+        if (owed_zero_.begin >= owed_zero_.end)
+            return;
+        const OwedZeroFill owed = std::exchange(owed_zero_, {});
+        std::uint8_t* const bytes = uploads_.back().bytes;
+        const auto zero = [&](std::size_t begin, std::size_t end) {
+            if (end > begin)
+                std::memset(bytes + begin, 0, end - begin);
+        };
+        zero(owed.begin, std::clamp(written_begin, owed.begin, owed.end));
+        zero(std::clamp(written_end, owed.begin, owed.end), owed.end);
+    }
+
+    /** Staged bytes and their offset in the transfer buffer. */
+    struct Staged {
+        std::size_t offset = 0;
+        std::uint8_t* bytes = nullptr;
+    };
+
+    /** Room for `size` staged bytes at an `alignment` offset of the transfer buffer. */
+    Staged reserve(std::size_t size, std::size_t alignment) {
+        // Any staging but a fold ends the latest upload's claim on its owed zeros.
+        settle_zero_fill();
+        if (!chunks_.empty()) {
+            StagingChunk& tail = chunks_.back();
+            const std::size_t start = (tail.used + alignment - 1) & ~(alignment - 1);
+            if (start <= tail.capacity && size <= tail.capacity - start) {
+                const std::size_t offset = tail.transfer_offset + start;
+                bytes_size_ = gpu_u32(offset + size);
+                tail.used = start + size;
+                return {offset, tail.bytes.get() + start};
             }
-            bytes_ = std::move(grown);
-            bytes_capacity_ = capacity;
         }
+        // Staging the tail cannot hold opens a block as large as everything staged so far, so
+        // the capacity doubles like a vector's while the bytes already staged stay where they
+        // are: a first frame staging a scene's whole instance data would otherwise copy them
+        // again at every growth. Blocks are allocated without the value-initialization a
+        // container would run: every staged byte is overwritten in full.
+        const std::size_t offset = (bytes_size_ + texture_alignment - 1) & ~(texture_alignment - 1);
+        const std::size_t required = gpu_u32(offset + size);
+        add_chunk(std::max({size, bytes_capacity_, minimum_chunk}), offset);
+        chunks_.back().used = size;
         bytes_size_ = required;
-        return offset;
+        return {offset, chunks_.back().bytes.get()};
+    }
+
+    void add_chunk(std::size_t capacity, std::size_t transfer_offset) {
+        chunks_.push_back(StagingChunk{
+            .bytes = std::make_unique_for_overwrite<std::uint8_t[]>(capacity),
+            .capacity = capacity,
+            .used = 0,
+            .transfer_offset = transfer_offset,
+        });
+        bytes_capacity_ += capacity;
+    }
+
+    /** Empties the staging for the next record, as one block when a burst left several. */
+    void recycle_staging() {
+        if (chunks_.size() == 1) {
+            chunks_.front().used = 0;
+            chunks_.front().transfer_offset = 0;
+        } else if (!chunks_.empty()) {
+            const std::size_t capacity = std::exchange(bytes_capacity_, std::size_t{0});
+            chunks_.clear();
+            add_chunk(capacity, 0);
+        }
     }
 
     struct StagedTextureUpload {
@@ -950,10 +1510,13 @@ private:
         std::uint32_t y = 0;
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        bool cycle = false;
     };
 
     struct StagedUpload {
         SDL_GPUBuffer* buffer = nullptr;
+        // Where the upload's bytes are staged, and their offset in the transfer buffer.
+        std::uint8_t* bytes = nullptr;
         std::size_t offset = 0;
         std::size_t destination_offset = 0;
         std::size_t size = 0;
@@ -964,13 +1527,39 @@ private:
     // the destructor.
     SDL_GPUTransferBuffer* transfer_ = nullptr;
     std::size_t transfer_capacity_ = 0;
+    // The capacity the transfer buffer is created at and never falls below: the initial one,
+    // or `trim_floor` once prewarmed.
+    static constexpr std::size_t initial_transfer_capacity = 65536;
+    std::size_t transfer_floor_ = initial_transfer_capacity;
     std::vector<StagedUpload> uploads_;
     std::vector<StagedTextureUpload> texture_uploads_;
-    // The staged bytes of one submit; grown without initialization (see
-    // `stage`) and reused across submits like the transfer buffer.
-    std::unique_ptr<std::uint8_t[]> bytes_;
+    /** One block of staged bytes. Blocks never move, so staged bytes keep their address. */
+    struct StagingChunk {
+        std::unique_ptr<std::uint8_t[]> bytes;
+        std::size_t capacity = 0;
+        // The bytes staged in the block, and its first byte's offset in the transfer buffer.
+        std::size_t used = 0;
+        std::size_t transfer_offset = 0;
+    };
+    /** A range of the latest upload's bytes that reads zero but is not written yet. */
+    struct OwedZeroFill {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+    };
+    // The placement alignment a texture copy source keeps on every driver; a block starts on
+    // it, so an offset aligned within a block is aligned in the transfer buffer.
+    static constexpr std::size_t texture_alignment = 512;
+    static constexpr std::size_t minimum_chunk = 65536;
+    // The staged bytes of one submit (`reserve`), reused across submits like the transfer
+    // buffer: the transfer bytes they span, and the blocks' capacity.
+    std::vector<StagingChunk> chunks_;
     std::size_t bytes_size_ = 0;
     std::size_t bytes_capacity_ = 0;
+    OwedZeroFill owed_zero_;
+    // Capacity at or below the floor is kept however little of it a record uses.
+    static constexpr std::size_t trim_floor = std::size_t{1} << 20u;
+    static constexpr std::uint32_t trim_after_records = 64;
+    std::uint32_t idle_records_ = 0;
 };
 
 /** Stages the storage-buffer writes on `batch`'s device into it (`SdlStagedWrites`). */
@@ -1002,9 +1591,10 @@ public:
     // Room for one past the bound, so `release` never allocates.
     SdlKeptBuffers() { kept_.reserve(kept_limit + 1); }
 
-    /** A buffer holding `size` bytes of `data`: a kept one rewritten, or a new one. */
-    SDL_GPUBuffer* upload(GpuBufferUploadBatch& uploads, SDL_GPUBufferUsageFlags usage,
-                          const void* data, std::size_t size) {
+    /** A buffer with `size` bytes of uninitialized staging reserved for direct packing. */
+    SDL_GPUBuffer* upload_uninitialized(GpuBufferUploadBatch& uploads,
+                                        SDL_GPUBufferUsageFlags usage, std::size_t size,
+                                        void*& out_staging) {
         if (!closed_ && size > 0) {
             const bool sized_by_shader =
                 (usage & ~(SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_INDEX)) != 0;
@@ -1022,15 +1612,27 @@ public:
             }
             if (best != kept_.end()) {
                 SDL_GPUBuffer* buffer = *best;
+                out_staging = uploads.update_uninitialized(buffer, size);
                 kept_.erase(best);
                 kept_bytes_ -= best_capacity;
-                uploads.update(buffer, data, size);
                 return buffer;
             }
         }
-        SDL_GPUBuffer* buffer = uploads.upload(usage, data, size);
+        SDL_GPUBuffer* buffer = uploads.upload_uninitialized(usage, size, out_staging);
         if (!closed_)
             shapes_.insert_or_assign(buffer, Shape{usage, size});
+        return buffer;
+    }
+
+    /** A buffer holding `size` bytes of `data`: a kept one rewritten, or a new one. */
+    SDL_GPUBuffer* upload(GpuBufferUploadBatch& uploads, SDL_GPUBufferUsageFlags usage,
+                          const void* data, std::size_t size) {
+        if (!data && size > 0)
+            throw std::runtime_error("SDL buffer write has no source bytes.");
+        void* staging = nullptr;
+        SDL_GPUBuffer* buffer = upload_uninitialized(uploads, usage, size, staging);
+        if (staging && size > 0)
+            std::memcpy(staging, data, size);
         return buffer;
     }
 

@@ -11,6 +11,7 @@ import {
 import {
     classMethod,
     type IrBinaryOperator,
+    type IrClass,
     type IrExpression,
     type IrFunction,
     type IrLayout,
@@ -62,12 +63,19 @@ export type Allocation =
     | DictionarySite
     | TypedSite
     | JsonSite
-    | PromiseSite;
+    | PromiseSite
+    | EntriesArraySite
+    | EntriesSite;
 
 /** What a native array or map holds: one primitive kind, one native group's values, or a variant. */
 export type NativeElement =
     | { readonly kind: "held"; readonly representation: IrRepresentation }
     | { readonly kind: "group"; readonly group: Allocation }
+    | {
+          readonly kind: "optional";
+          readonly absent: "undefined";
+          readonly value: NativeElement;
+      }
     | {
           readonly kind: "variant";
           readonly members: readonly (
@@ -90,6 +98,8 @@ export type NativeField =
           readonly kind: "value";
           /** What its stores give, by `fieldHeldKey` (`IrStorage.report`). */
           readonly stores: readonly string[];
+          /** A literal-only field lacked by some literal and never written anywhere. */
+          readonly neverSet?: true;
       }
     | {
           readonly name: string;
@@ -110,9 +120,13 @@ export type NativeField =
 export interface NativeGroups {
     readonly groups: ReadonlyMap<Allocation, Allocation>;
     readonly elements: ReadonlyMap<ElementSite, NativeElement>;
-    readonly structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
+    structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
+    /** Re-resolves native struct and tuple fields against the current representations. */
+    readonly resolveStructFields: () => Map<IrLayout, NativeField[]>;
     /** A struct group's absent value, where a place may hold none. */
     readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
+    /** Whether any layout in `layouts` may lack `name` when constructed (omitted or conditionally spread). */
+    readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;
     /** A map group's keys, or a set group's members: all strings, all numbers, or weak object keys. */
     readonly keys: ReadonlyMap<MapSite, "string" | "number" | "weak">;
     /** The locals holding a closure every read calls directly. */
@@ -130,12 +144,30 @@ export interface NativeGroups {
     readonly sealedMethodCalls: ReadonlySet<IrExpression>;
     /** Functions only invoked through closed-set method dispatch. */
     readonly closedMethodOnly: ReadonlySet<IrFunction>;
+    /** Functions proven never invoked dynamically (direct/closed calls only, even if boxed as a value). */
+    readonly neverCalledDynamically: ReadonlySet<IrFunction>;
+    /** Functions reachable at run time (direct/closed calls from entry, or potentially invoked dynamically). */
+    readonly reachableFunctions: ReadonlySet<IrFunction>;
     /** Literal-field closure targets of closed-set method calls (need tagged closures). */
     readonly closedMethodClosures: ReadonlySet<IrFunction>;
+    /** Speculative guarded closure targets for open method calls (never feed back into representation). */
+    readonly speculativeMethodCalls: ReadonlyMap<
+        IrExpression,
+        readonly import("./model.js").IrClosedMethodTarget[]
+    >;
+    /** Speculative guarded closure targets for calls of a function value (never feed back into representation). */
+    readonly speculativeValueCalls: ReadonlyMap<
+        IrExpression,
+        readonly import("./model.js").IrClosedMethodTarget[]
+    >;
+    /** Closure targets of speculative guarded calls, of a method or of a function value (need tagged closures, dynamic wrapper kept). */
+    readonly speculativeClosures: ReadonlySet<IrFunction>;
     /** Async functions whose calls settle a native `bbl::js::Promise<T>`. */
     readonly settledAsync: ReadonlySet<IrFunction>;
     /** Each native promise group's settled element kind. */
     readonly promises: ReadonlyMap<PromiseSite, NativeElement>;
+    /** Places that may hold values untracked by the native allocation analysis. */
+    readonly untrackedPlaces: ReadonlySet<FlowNode>;
     /** Places holding a native tagged variant of multiple native kinds or native + primitives. */
     readonly variantPlaces: ReadonlySet<FlowNode>;
     /** Multi-closure groups unified into typed `bbl::js::FunctionRef<R(Args...)>` signatures. */
@@ -147,6 +179,8 @@ export interface NativeGroups {
             readonly result: NativeElement;
         }
     >;
+    /** Layouts reshaped after creation, refined with whole-program untracked/escape analysis. */
+    readonly reshaped: ReadonlyMap<IrLayout, string>;
 }
 
 /** The `type` of a binary view site that is a DataView, not a typed array. */
@@ -204,6 +238,21 @@ export interface PromiseSite {
     readonly node: ts.Node;
     readonly function: IrFunction;
     readonly element: FlowNode;
+}
+
+/** A `[key, value]` pair inside an `Object.entries(obj)` result, tracking flow of `obj`'s field values. */
+export interface EntriesSite {
+    readonly kind: "entries-site";
+    readonly node: ts.Node;
+    readonly value: FlowNode;
+}
+
+/** The dynamic array returned by `Object.entries(obj)`, tracking flow of its `[key, value]` pairs. */
+export interface EntriesArraySite {
+    readonly kind: "entries-array-site";
+    readonly node: ts.Node;
+    readonly pair: EntriesSite;
+    readonly pairNode: FlowNode;
 }
 
 /** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
@@ -269,6 +318,51 @@ export const isJsonSite = (value: Allocation): value is JsonSite =>
 export const isPromiseSite = (value: Allocation): value is PromiseSite =>
     "kind" in value && value.kind === "promise-site";
 
+export const isEntriesSite = (value: Allocation): value is EntriesSite =>
+    "kind" in value && value.kind === "entries-site";
+
+export const isEntriesArraySite = (
+    value: Allocation,
+): value is EntriesArraySite =>
+    "kind" in value && value.kind === "entries-array-site";
+
+/**
+ * The array methods that call their callback with each element, with the
+ * analyses that follow each: `element`, the handle a callback's first
+ * parameter takes from the elements; `tracked`, the native receiver a call
+ * keeps tracked. The non-invoking pass follows them all.
+ */
+const ELEMENT_CALLBACK_METHODS = [
+    { method: "forEach", element: true, tracked: true },
+    { method: "map", element: true, tracked: true },
+    { method: "filter", element: true, tracked: true },
+    { method: "some", element: true, tracked: true },
+    { method: "every", element: true, tracked: true },
+    { method: "find", element: true, tracked: true },
+    { method: "findIndex", element: true, tracked: true },
+    { method: "flatMap", element: true, tracked: false },
+    { method: "findLast", element: false, tracked: false },
+    { method: "findLastIndex", element: false, tracked: false },
+] as const;
+
+const elementCallbacks = (
+    follows: (row: (typeof ELEMENT_CALLBACK_METHODS)[number]) => boolean,
+): ReadonlySet<string> =>
+    new Set(
+        ELEMENT_CALLBACK_METHODS.filter(follows).map(
+            ({ method }) => `Array.prototype.${method}`,
+        ),
+    );
+
+/** Every array method whose callback is called with each element. */
+export const CALLBACK_RECEIVER_INTRINSICS = elementCallbacks(() => true);
+/** The ones whose callback's first parameter takes the element's handle. */
+export const ELEMENT_CALLBACKS = elementCallbacks(({ element }) => element);
+/** The ones that keep a tracked native receiver tracked. */
+export const TRACKED_ELEMENT_CALLBACKS = elementCallbacks(
+    ({ tracked }) => tracked,
+);
+
 export const isElementSite = (value: Allocation): value is ElementSite =>
     isArraySite(value) ||
     isMapSite(value) ||
@@ -281,7 +375,7 @@ export function describeAllocation(value: Allocation): string {
         ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
         : isFunction(value)
           ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
-          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : isPromiseSite(value) ? "promise" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
+          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : isPromiseSite(value) ? "promise" : isEntriesArraySite(value) ? "Object.entries array" : isEntriesSite(value) ? "Object.entries pair" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
 }
 
 /**
@@ -578,18 +672,99 @@ export function setMemberType(
         : undefined;
 }
 
+/** Each class by its declaration: the first the program holds for it. */
+export function classesByDeclaration(
+    program: IrProgram,
+): Map<ts.Node, IrClass> {
+    const classes = new Map<ts.Node, IrClass>();
+    for (const cls of program.classes)
+        if (!classes.has(cls.declaration)) classes.set(cls.declaration, cls);
+    return classes;
+}
+
+/**
+ * The class whose instance an arrow function's lexical `this` refers to,
+ * or undefined if the arrow is outside a class, inside a static member, or
+ * nested inside a non-arrow function that rebinds `this`. `classes` is the
+ * program's `classesByDeclaration`.
+ */
+export function enclosingClassOfArrow(
+    fn: IrFunction,
+    classes: ReadonlyMap<ts.Node, IrClass>,
+): IrClass | undefined {
+    if (fn.owner || !ts.isArrowFunction(fn.declaration)) return undefined;
+    let prev: ts.Node = fn.declaration;
+    for (let at: ts.Node | undefined = prev.parent; at;) {
+        if (ts.isArrowFunction(at)) {
+            prev = at;
+            at = at.parent;
+            continue;
+        }
+        if (ts.isClassStaticBlockDeclaration(at)) return undefined;
+        if (
+            ts.isMethodDeclaration(at) ||
+            ts.isConstructorDeclaration(at) ||
+            ts.isGetAccessorDeclaration(at) ||
+            ts.isSetAccessorDeclaration(at) ||
+            ts.isPropertyDeclaration(at)
+        ) {
+            if (at.parent && ts.isClassLike(at.parent)) {
+                // Computed member names evaluate in the enclosing scope before the class exists.
+                if ("name" in at && at.name === prev) {
+                    prev = at.parent;
+                    at = at.parent.parent;
+                    continue;
+                }
+                if (
+                    ts.canHaveModifiers(at) &&
+                    ts
+                        .getModifiers(at)
+                        ?.some(
+                            (mod) => mod.kind === ts.SyntaxKind.StaticKeyword,
+                        )
+                )
+                    return undefined;
+                prev = at;
+                at = at.parent;
+                continue;
+            }
+            return undefined;
+        }
+        if (ts.isClassLike(at)) {
+            if (ts.isClassElement(prev)) return classes.get(at);
+            // Heritage clauses (`extends`) and decorators evaluate in the enclosing scope.
+            prev = at;
+            at = at.parent;
+            continue;
+        }
+        if (ts.isFunctionLike(at)) return undefined;
+        prev = at;
+        at = at.parent;
+    }
+    return undefined;
+}
+
 export function dictionaryValueType(
     checker: ts.TypeChecker,
     node: ts.Node,
 ): ts.Type | undefined {
     if (!ts.isObjectLiteralExpression(node)) return undefined;
     const type = checker.getContextualType(node);
-    return type
-        ? checker.getIndexInfoOfType(
-              checker.getNonNullableType(type),
-              ts.IndexKind.String,
-          )?.type
-        : undefined;
+    if (!type) return undefined;
+    const nonNullable = checker.getNonNullableType(type);
+    const indexType = checker.getIndexInfoOfType(
+        nonNullable,
+        ts.IndexKind.String,
+    )?.type;
+    if (!indexType) return undefined;
+    // A mixed type (`{ [k: string]: unknown; id: number }`) with named
+    // properties keeps layout/struct lowering when non-empty.
+    if (
+        node.properties.length > 0 &&
+        checker.getPropertiesOfType(nonNullable).length > 0
+    )
+        return undefined;
+    return indexType;
 }
 
 /** Whether a representation holds its value unboxed (a primitive, or a non-undefined primitive variant). */
@@ -733,6 +908,16 @@ const representationCache = new WeakMap<
     ts.TypeChecker,
     [RepresentationCache, RepresentationCache]
 >();
+
+/** Whether `type` is statically guaranteed to hold a non-nullish number. */
+export function isStaticNumberType(type: ts.Type): boolean {
+    if (absentOf(type) !== "none") return false;
+    const present = presentMembers(type);
+    return (
+        present.length > 0 &&
+        present.every((member) => valueKindOf(member) === "number")
+    );
+}
 
 /** How a checked type is held, before the allocation analysis narrows it. */
 export function representationOf(
@@ -955,9 +1140,16 @@ function computeNativeHandleKind(
  * handle's (`nativeHandleKind`, a DOM element's included) or a resource
  * value's (`SpriteRenderer | null`, `HTMLElement | null`), if one.
  */
+const presentEngineHandleCache = new WeakMap<
+    ts.Type,
+    EngineObjectKind | null
+>();
+
 export function presentEngineHandleKind(
     type: ts.Type,
 ): EngineObjectKind | undefined {
+    const cached = presentEngineHandleCache.get(type);
+    if (cached !== undefined) return cached ?? undefined;
     const kinds = new Set(
         presentMembers(type).map(
             (member) =>
@@ -966,7 +1158,9 @@ export function presentEngineHandleKind(
         ),
     );
     const [kind] = kinds;
-    return kinds.size === 1 ? kind : undefined;
+    const result = kinds.size === 1 ? kind : undefined;
+    presentEngineHandleCache.set(type, result ?? null);
+    return result;
 }
 
 /**

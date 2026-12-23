@@ -88,8 +88,8 @@ BBLITE_GC_INLINE std::size_t collect_strong_cycles() {
         node->incoming = 0;
         node->reachable = false;
     }
-    const TraceVisitor count(shared, [](Node* node, void*) { ++node->incoming; }, nullptr, nullptr,
-                             &payloads);
+    const TraceVisitor count(
+        shared, [](Node* node, void*) { ++node->incoming; }, nullptr, nullptr, &payloads);
     for (const auto* node : nodes)
         node->trace(count);
     const TraceVisitor mark(
@@ -106,12 +106,12 @@ BBLITE_GC_INLINE std::size_t collect_strong_cycles() {
         // another, so a node reporting fewer owners than edges has a tracer
         // that enumerated one edge twice. Clearing it would free a live
         // value, so the collector refuses instead.
-        if (node->owners() < node->incoming + 1) {
+        if (node->owners() < static_cast<std::size_t>(node->incoming) + 1) {
             throw std::logic_error("A gc_trace over-reports the edges into a managed node: " +
                                    std::to_string(node->incoming) + " incoming edge(s) against " +
                                    std::to_string(node->owners()) + " owner(s).");
         }
-        if (node->owners() > node->incoming + 1)
+        if (node->owners() > static_cast<std::size_t>(node->incoming) + 1)
             mark.edge(node);
     }
     while (!pending.empty()) {
@@ -186,6 +186,8 @@ class EphemeronGraph {
         if (node->graph_index != Node::no_graph_index)
             return node->graph_index;
         const std::size_t idx = nodes_.size();
+        if (idx >= Node::no_graph_index)
+            throw std::bad_alloc();
         // Reserve all parallel arrays before mutating node state so std::bad_alloc
         // never leaves a stale graph_index or unpaired pin on an untracked node.
         const auto grow = [](auto& vec, std::size_t need) {
@@ -200,7 +202,7 @@ class EphemeronGraph {
         strong_head_.push_back(no_link);
         weak_head_.push_back(no_link);
         scans_.push_back(node);
-        node->graph_index = idx;
+        node->graph_index = static_cast<std::uint32_t>(idx);
         node->pin();
         node->incoming = 0;
         node->reachable = false;
@@ -327,9 +329,9 @@ public:
             }
         };
         for (auto* node : nodes_) {
-            if (node->owners() < node->incoming + 1)
+            if (node->owners() < static_cast<std::size_t>(node->incoming) + 1)
                 throw std::logic_error("A gc_trace over-reports ownership in a weak collection.");
-            if (node->owners() > node->incoming + 1)
+            if (node->owners() > static_cast<std::size_t>(node->incoming) + 1)
                 mark(node);
         }
         const bool has_weak = !weak_pool_.empty();
@@ -442,5 +444,75 @@ BBLITE_GC_INLINE void collect_at_frame_boundary() {
         collect_cycles();
     }
 }
+
+namespace detail {
+
+BBLITE_GC_INLINE void* allocate_heap_bytes(std::size_t bytes, std::size_t align) {
+    if (align > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        return ::operator new(bytes, std::align_val_t{align});
+    return ::operator new(bytes);
+}
+
+BBLITE_GC_INLINE void free_heap_bytes(void* block, std::size_t align) noexcept {
+    if (align > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        ::operator delete(block, std::align_val_t{align});
+    else
+        ::operator delete(block);
+}
+
+BBLITE_GC_INLINE void* allocate_heap_node(std::size_t bytes, std::size_t align) {
+    auto* storage = static_cast<std::byte*>(::operator new(align + bytes));
+    set_node_block_chunk(storage + align, nullptr);
+    return storage + align;
+}
+
+BBLITE_GC_INLINE void free_heap_node(void* block, std::size_t align) noexcept {
+    ::operator delete(static_cast<std::byte*>(block) - align);
+}
+
+BBLITE_GC_INLINE void* allocate_node_slow(std::size_t bytes, std::size_t align) {
+    NodeCarver& carver = node_carver;
+    if (!carver.adopted) {
+        if (carver.retired)
+            return allocate_heap_node(bytes, align);
+        if (carver.fresh < node_chunk_warmup) {
+            ++carver.fresh;
+            return allocate_heap_node(bytes, align);
+        }
+        auto* owner = new (std::nothrow) ThreadBlock;
+        if (owner == nullptr)
+            return allocate_heap_node(bytes, align);
+        // The thread's exit: its chunk stays for the blocks carved from it,
+        // and a node made later is the heap's.
+        const auto retire = [](ThreadBlock* block) noexcept {
+            NodeCarver& exiting = node_carver;
+            if (exiting.chunk != nullptr)
+                release_node_chunk(exiting.chunk, NodeChunk::carving - exiting.carved);
+            exiting.chunk = nullptr;
+            exiting.adopted = false;
+            exiting.retired = true;
+            --recycled_allocations_held;
+            delete block;
+        };
+        if (!adopt_thread_block(*owner, retire)) {
+            delete owner;
+            carver.retired = true;
+            return allocate_heap_node(bytes, align);
+        }
+        ++recycled_allocations_held;
+        carver.adopted = true;
+    }
+    // The carving is unchanged where no memory is left for the chunk.
+    auto* chunk = ::new (::operator new(node_chunk_bytes)) NodeChunk;
+    ++recycled_allocations_held;
+    if (carver.chunk != nullptr)
+        release_node_chunk(carver.chunk, NodeChunk::carving - carver.carved);
+    carver.chunk = chunk;
+    carver.used = sizeof(NodeChunk);
+    carver.carved = 0;
+    return carve_node(carver, bytes, align);
+}
+
+} // namespace detail
 
 } // namespace bbl::js

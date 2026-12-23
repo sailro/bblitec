@@ -12,25 +12,37 @@
 
 namespace bbl::pal {
 
+struct UiGlyphTexture {
+    std::shared_ptr<Rml::CallbackTextureSource> texture;
+    Rml::Vector2f uv0{0, 0}, uv1{1, 1};
+};
+
 struct UiFontEffectRaster {
     Rml::Vector2i offset{}, dimensions{};
-    std::unique_ptr<Rml::CallbackTextureSource> texture;
+    UiGlyphTexture image;
 };
 
 // Platform font engines supply their glyph coverage; RmlUi remains the owner
 // of effect metrics and filtering for both monochrome and color glyphs.
-inline std::optional<UiFontEffectRaster> ui_font_effect_raster(const Rml::FontGlyph& glyph,
-                                                               const Rml::FontEffect& effect) {
+inline std::optional<UiFontEffectRaster> ui_font_effect_metrics(const Rml::FontGlyph& glyph,
+                                                                const Rml::FontEffect& effect) {
     UiFontEffectRaster result{{0, 0}, glyph.bitmap_dimensions, {}};
     if (!effect.GetGlyphMetrics(result.offset, result.dimensions, glyph))
         return std::nullopt;
-    const bool unique = effect.HasUniqueTexture();
-    if (!unique) {
+    if (!effect.HasUniqueTexture())
         result.dimensions = glyph.bitmap_dimensions;
-        // A monochrome base texture already contains the effect's coverage.
-        if (glyph.color_format == Rml::ColorFormat::A8)
-            return result;
-    }
+    return result;
+}
+
+inline std::optional<UiFontEffectRaster> ui_font_effect_raster(const Rml::FontGlyph& glyph,
+                                                               const Rml::FontEffect& effect) {
+    auto raster = ui_font_effect_metrics(glyph, effect);
+    if (!raster)
+        return std::nullopt;
+    auto& result = *raster;
+    const bool unique = effect.HasUniqueTexture();
+    if (!unique && glyph.color_format == Rml::ColorFormat::A8)
+        return raster;
     std::vector<Rml::byte> pixels(static_cast<std::size_t>(result.dimensions.x) *
                                   result.dimensions.y * 4);
     if (unique) {
@@ -44,12 +56,12 @@ inline std::optional<UiFontEffectRaster> ui_font_effect_raster(const Rml::FontGl
                 pixels[index * 4 + channel] = alpha;
         }
     }
-    result.texture = std::make_unique<Rml::CallbackTextureSource>(
+    result.image.texture = std::make_shared<Rml::CallbackTextureSource>(
         [pixels = std::move(pixels),
          dimensions = result.dimensions](const Rml::CallbackTextureInterface& output) {
             return output.GenerateTexture(pixels, dimensions);
         });
-    return result;
+    return raster;
 }
 
 inline void ui_font_effect_mesh(Rml::RenderManager& manager, const UiFontEffectRaster& raster,
@@ -58,13 +70,14 @@ inline void ui_font_effect_mesh(Rml::RenderManager& manager, const UiFontEffectR
                                 float opacity, Rml::TexturedMeshList& meshes,
                                 Rml::Vector2f uv0 = {0, 0}, Rml::Vector2f uv1 = {1, 1}) {
     meshes.emplace_back();
-    meshes.back().texture = (raster.texture ? *raster.texture : base_texture).GetTexture(manager);
+    const auto& image = raster.image;
+    meshes.back().texture = (image.texture ? *image.texture : base_texture).GetTexture(manager);
     auto color = effect.GetColour();
     color.alpha = static_cast<Rml::byte>(std::clamp(std::lround(color.alpha * opacity), 0l, 255l));
     Rml::MeshUtilities::GenerateQuad(
         meshes.back().mesh, glyph_origin + Rml::Vector2f(raster.offset),
-        Rml::Vector2f(raster.dimensions), color.ToPremultiplied(),
-        raster.texture ? Rml::Vector2f{0, 0} : uv0, raster.texture ? Rml::Vector2f{1, 1} : uv1);
+        Rml::Vector2f(raster.dimensions), color.ToPremultiplied(), image.texture ? image.uv0 : uv0,
+        image.texture ? image.uv1 : uv1);
 }
 
 } // namespace bbl::pal

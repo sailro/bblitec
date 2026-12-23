@@ -490,10 +490,11 @@ class StartupWorkBudget {
     double started_ = monotonic_milliseconds();
 
 public:
-    bool exhausted() const {
+    bool exhausted(double limit_ms = 16.0) const {
 #if BBLITE_WORKERS
-        return monotonic_milliseconds() - started_ >= 4.0;
+        return monotonic_milliseconds() - started_ >= limit_ms;
 #else
+        (void)limit_ms;
         return false;
 #endif
     }
@@ -515,7 +516,7 @@ inline bool frame_profile_due(long frame, double elapsed_ms) {
 void print_cpu_frame_profile(long frame, double total_ms, double acquire_ms, double update_ms,
                              double upload_ms, const std::optional<double>& write_ms,
                              double encode_submit_ms, std::size_t render_items,
-                             std::size_t draw_commands);
+                             std::size_t draw_commands, std::string_view extra = {});
 
 /**
  * The per-frame BBLITE_MEM_PROFILE line, printed by every frame loop on

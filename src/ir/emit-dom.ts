@@ -398,7 +398,7 @@ export function uiElementRead(
     }
     if (name === "decode") {
         const decodeFn =
-            "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) -> bbl::ir::Value { return bbl::ir::promise_resolve(); })))";
+            "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::promise_resolve(); })))";
         if (declaresTags(object, ["img"]))
             return {
                 cpp: `(static_cast<void>(${object.cpp}), ${decodeFn})`,
@@ -555,7 +555,11 @@ export function uiElementRead(
         };
     // A tree read (`parentNode`): the element, or null.
     const tree = uiTreeReadCpp(engine, object.cpp, name);
-    if (tree) return { cpp: `bbl::ir::nullable_engine(${tree})`, value: true };
+    if (tree)
+        return {
+            cpp: `bbl::ir::optional_engine(${tree})`,
+            optionalHandle: { handle: "ui-element", absent: "null" },
+        };
     const backing = canvasBackingAxis(object, name);
     if (backing)
         return {
@@ -969,11 +973,18 @@ export function uiElementWrite(store: UiElementStore): string | false {
             spelling?.kind === STORE_SPELLING_KIND.styleSheet
                 ? spelling
                 : undefined;
-        const write = (element: string, css: string) =>
-            [
-                ...(sheet?.statements(engine, element) ?? []),
+        const write = (element: string, css: string) => {
+            if (!sheet) return `${uiSetTextCpp(engine, element, css)};`;
+            if (!sheet.dynamic && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(element))
+                return `{ const auto bbl_style_el = ${element}; ${[
+                    ...sheet.statements(engine, "bbl_style_el"),
+                    `${uiSetTextCpp(engine, "bbl_style_el", css)};`,
+                ].join(" ")} }`;
+            return [
+                ...sheet.statements(engine, element),
                 `${uiSetTextCpp(engine, element, css)};`,
             ].join(" ");
+        };
         if (!sheet?.dynamic) return write(object.cpp, text());
         const dispatch = (element: string) => write(element, "bbl_css");
         const css = text();

@@ -115,7 +115,8 @@ std::vector<std::uint16_t> decode_rgbd(const TextureData& texture_data, int& wid
         width = height = 1;
         return {0, 0, 0, float_to_half_toward_zero(1.0f)};
     }
-    const DecodedImage image = decode_image(js::ArrayBuffer(texture_data.bytes));
+    const DecodedImage image = decode_image(
+        std::span<const std::uint8_t>{texture_data.bytes.data(), texture_data.bytes.size()});
     width = image.width;
     height = image.height;
     std::vector<std::uint16_t> result(static_cast<std::size_t>(width) * height * 4);
@@ -126,6 +127,22 @@ std::vector<std::uint16_t> decode_rgbd(const TextureData& texture_data, int& wid
         }
     }
     return result;
+}
+
+std::vector<std::uint16_t> decode_rgbd_cube_face(const TextureData& texture_data, int& width,
+                                                 int& height) {
+    // RGBD faces are Y-flipped on upload, matching the pinned
+    // uploadCubemapRGBD (BJS invertY cubemaps). The decode already hands
+    // back the upload's own type, so the flip is a row swap in place rather
+    // than a second buffer.
+    std::vector<std::uint16_t> half_pixels = decode_rgbd(texture_data, width, height);
+    const auto row_channels = static_cast<std::ptrdiff_t>(width) * 4;
+    for (int row = 0; row < height / 2; ++row) {
+        const auto top = half_pixels.begin() + row * row_channels;
+        const auto bottom = half_pixels.begin() + (height - row - 1) * row_channels;
+        std::swap_ranges(top, top + row_channels, bottom);
+    }
+    return half_pixels;
 }
 #endif
 
@@ -223,12 +240,17 @@ std::pair<std::uint32_t, std::uint32_t> surface_target_extent(const Engine& engi
                                                               std::uint32_t width,
                                                               std::uint32_t height) {
     const auto pane = surface_canvas_pane(engine, target.surface_canvas, width, height);
-    return {target.width > 0 ? target.width
-            : pane           ? static_cast<std::uint32_t>(pane->width)
-                             : width,
-            target.height > 0 ? target.height
-            : pane            ? static_cast<std::uint32_t>(pane->height)
-                              : height};
+    const std::uint32_t base_w = target.width > 0 ? target.width
+                                 : pane           ? static_cast<std::uint32_t>(pane->width)
+                                                  : width;
+    const std::uint32_t base_h = target.height > 0 ? target.height
+                                 : pane            ? static_cast<std::uint32_t>(pane->height)
+                                                   : height;
+    if (target.scale_source.value == invalid_handle && target.resolve_surface_size) {
+        const auto scaled = scaled_target_extents(target, base_w, base_h);
+        return {scaled.width, scaled.height};
+    }
+    return {base_w, base_h};
 }
 
 PixelViewport scene_surface_extent(const Engine& engine, const Scene& scene,
@@ -508,18 +530,17 @@ DeformationUniforms build_deformation_uniforms(const MeshRecord& mesh) {
 }
 #endif
 
-std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
-                                         [[maybe_unused]] const MeshRecord& mesh) {
+void pack_mesh_gpu_vertex_range(const ModelGeometry& geometry,
+                                [[maybe_unused]] const MeshRecord& mesh, std::size_t begin,
+                                std::size_t end, void* out) {
+    static_assert(std::is_trivially_copyable_v<GpuVertex>);
     const auto& vertices =
         geometry.render_vertices_override ? *geometry.render_vertices_override : geometry.vertices;
-    std::vector<GpuVertex> result;
-    result.reserve(vertices.size());
-    for (const ModelVertex& vertex : vertices) {
-#if BBLITE_GPU_DEFORMATION
-        const float weight_sum = vertex.weights.x + vertex.weights.y + vertex.weights.z +
-                                 vertex.weights.w + vertex.weights1.x + vertex.weights1.y +
-                                 vertex.weights1.z + vertex.weights1.w;
-#endif
+    const std::size_t clamped_end = std::min(end, vertices.size());
+    if (begin >= clamped_end)
+        return;
+    auto* dst = static_cast<std::uint8_t*>(out);
+    const auto write_one = [&](std::size_t out_index, const ModelVertex& vertex, float weight_x) {
         const GpuVertex packed{
             {vertex.position.x, vertex.position.y, vertex.position.z},
             {vertex.normal.x, vertex.normal.y, vertex.normal.z},
@@ -534,30 +555,52 @@ std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
                 static_cast<std::uint32_t>(vertex.joints[2]),
                 static_cast<std::uint32_t>(vertex.joints[3]),
             },
-            {
-                // A deformed mesh with no skin weights reads the identity
-                // palette entry, so the influence sum is the identity.
-                mesh.gpu_deformation && weight_sum <= 0.0f ? 1.0f : vertex.weights.x,
-                vertex.weights.y,
-                vertex.weights.z,
-                vertex.weights.w,
-            },
+            {weight_x, vertex.weights.y, vertex.weights.z, vertex.weights.w},
             {
                 static_cast<std::uint32_t>(vertex.joints1[0]),
                 static_cast<std::uint32_t>(vertex.joints1[1]),
                 static_cast<std::uint32_t>(vertex.joints1[2]),
                 static_cast<std::uint32_t>(vertex.joints1[3]),
             },
-            {
-                vertex.weights1.x,
-                vertex.weights1.y,
-                vertex.weights1.z,
-                vertex.weights1.w,
-            },
+            {vertex.weights1.x, vertex.weights1.y, vertex.weights1.z, vertex.weights1.w},
 #endif
         };
-        result.push_back(packed);
+        static_cast<void>(weight_x);
+        std::memcpy(dst + out_index * sizeof(GpuVertex), &packed, sizeof(GpuVertex));
+    };
+#if BBLITE_GPU_DEFORMATION
+    if (mesh.gpu_deformation) {
+        for (std::size_t i = begin; i < clamped_end; ++i) {
+            const ModelVertex& vertex = vertices[i];
+            const float weight_sum = vertex.weights.x + vertex.weights.y + vertex.weights.z +
+                                     vertex.weights.w + vertex.weights1.x + vertex.weights1.y +
+                                     vertex.weights1.z + vertex.weights1.w;
+            // A deformed mesh with no skin weights reads the identity palette
+            // entry, so the influence sum is the identity.
+            write_one(i - begin, vertex, weight_sum <= 0.0f ? 1.0f : vertex.weights.x);
+        }
+        return;
     }
+#endif
+    for (std::size_t i = begin; i < clamped_end; ++i) {
+        const ModelVertex& vertex = vertices[i];
+#if BBLITE_GPU_DEFORMATION
+        write_one(i - begin, vertex, vertex.weights.x);
+#else
+        write_one(i - begin, vertex, 0.0f);
+#endif
+    }
+}
+
+void pack_mesh_gpu_vertices(const ModelGeometry& geometry, const MeshRecord& mesh, void* out) {
+    pack_mesh_gpu_vertex_range(geometry, mesh, 0u, mesh_gpu_vertex_count(geometry), out);
+}
+
+std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
+                                         [[maybe_unused]] const MeshRecord& mesh) {
+    std::vector<GpuVertex> result(mesh_gpu_vertex_count(geometry));
+    if (!result.empty())
+        pack_mesh_gpu_vertices(geometry, mesh, result.data());
     return result;
 }
 
@@ -1069,10 +1112,53 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
     drawn.composed_pbr_row = row.index;
     return row;
 }
-} // namespace
 
-PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
-                                    const upstream::RenderDrawCommand& draw) {
+#if BBLITE_SHADOW_RECEIVERS
+/** The filter of each of the scene's first ten shadow generators, three bits a slot. */
+static std::uint32_t pinned_scene_shadow_filter(const Scene& scene, const Engine& engine) {
+    std::uint32_t filter = 0u;
+    for_each_shadow_generator(scene, engine,
+                              [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
+                                  if (slot >= 10)
+                                      return;
+                                  const auto& gen = handle_at(engine.shadow_generators, handle);
+                                  std::uint32_t code = 0u;
+                                  switch (gen.filter) {
+                                  case ShadowFilter::esm_directional:
+                                      code = 1u;
+                                      break;
+                                  case ShadowFilter::pcf_directional:
+                                  case ShadowFilter::pcf_spot:
+                                      code = gen.receiver_plane_bias ? 4u : 2u;
+                                      break;
+                                  case ShadowFilter::csm_directional:
+                                      code = 3u;
+                                      break;
+                                  }
+                                  filter |= (code << (slot * 3u));
+                              });
+    return filter;
+}
+#endif
+
+PinnedSceneVariantContext build_pinned_scene_variant_context(const Scene& scene,
+                                                             const Engine& engine) {
+    PinnedSceneVariantContext ctx;
+    ctx.scene_has_shadows = upstream::pinned_scene_has_shadows(engine, scene);
+    ctx.tone_mapping = scene.environment.tone_mapping_enabled;
+    ctx.has_environment = scene.environment.has_irradiance;
+#if BBLITE_SHADOW_RECEIVERS
+    ctx.shadow_filter = pinned_scene_shadow_filter(scene, engine);
+#endif
+#if BBLITE_RECT_AREA_LIGHTS
+    ctx.area_lighting = upstream::scene_rect_area_lighting(scene);
+#endif
+    return ctx;
+}
+
+PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engine,
+                                         const upstream::RenderDrawCommand& draw,
+                                         const PinnedSceneVariantContext* cached_ctx) {
     PinnedVariantKey key;
     if (draw.item.material_kind != upstream::RenderMaterialKind::pbr) {
         key.refusal = "the draw names no PBR material";
@@ -1146,9 +1232,11 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
         key.mesh_features |= mesh_feature_extra(draw.item);
         const std::size_t receive_shadows =
             static_cast<std::size_t>(upstream::pinned_msh_receive_shadows);
+        const bool scene_has_shadows = cached_ctx
+                                           ? cached_ctx->scene_has_shadows
+                                           : upstream::pinned_scene_has_shadows(engine, scene);
         if (upstream::pinned_material_receives_shadows(
-                key.material_view != 0u, record.receives_shadows,
-                upstream::pinned_scene_has_shadows(engine, scene))) {
+                key.material_view != 0u, record.receives_shadows, scene_has_shadows)) {
             key.mesh_features |= receive_shadows;
         } else {
             key.mesh_features &= ~receive_shadows;
@@ -1167,81 +1255,38 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
         (key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0);
     if (key.light_mode != 1)
         key.single_light_type = "";
-    key.tone_mapping = scene.environment.tone_mapping_enabled;
-    key.has_environment = scene.environment.has_irradiance;
+    key.tone_mapping =
+        cached_ctx ? cached_ctx->tone_mapping : scene.environment.tone_mapping_enabled;
+    key.has_environment =
+        cached_ctx ? cached_ctx->has_environment : scene.environment.has_irradiance;
 #if BBLITE_SHADOW_RECEIVERS
     if ((key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0) {
-        for_each_shadow_generator(scene, engine,
-                                  [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
-                                      if (slot >= 10)
-                                          return;
-                                      const auto& gen = handle_at(engine.shadow_generators, handle);
-                                      std::uint32_t code = 0u;
-                                      switch (gen.filter) {
-                                      case ShadowFilter::esm_directional:
-                                          code = 1u;
-                                          break;
-                                      case ShadowFilter::pcf_directional:
-                                      case ShadowFilter::pcf_spot:
-                                          code = gen.receiver_plane_bias ? 4u : 2u;
-                                          break;
-                                      case ShadowFilter::csm_directional:
-                                          code = 3u;
-                                          break;
-                                      }
-                                      key.shadow_filter |= (code << (slot * 3u));
-                                  });
+        key.shadow_filter =
+            cached_ctx ? cached_ctx->shadow_filter : pinned_scene_shadow_filter(scene, engine);
     }
 #endif
 #if BBLITE_RECT_AREA_LIGHTS
-    key.area_lighting = upstream::scene_rect_area_lighting(scene);
+    key.area_lighting =
+        cached_ctx ? cached_ctx->area_lighting : upstream::scene_rect_area_lighting(scene);
 #endif
     key.resolved = true;
     return key;
 }
 
-std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geometry_task) {
+std::size_t pinned_variant_from_key(const Scene& scene, const Engine& engine,
+                                    const upstream::RenderDrawCommand& draw,
+                                    std::size_t geometry_task, const PinnedVariantKey& key,
+                                    PinnedVariantKey* key_out) {
+    if (key_out)
+        *key_out = key;
     if (!key.resolved)
-        return "no key: " + key.refusal;
-    return "material " + std::to_string(key.material_index) + ", view " +
-           std::to_string(key.material_view) + ", mesh features " +
-           std::to_string(key.mesh_features) + ", light mode " + std::to_string(key.light_mode) +
-           ", single light '" + std::string(key.single_light_type) + "'" + ", tone mapping " +
-           (key.tone_mapping ? "on" : "off") + ", environment " +
-           (key.has_environment ? "on" : "off") +
-#if BBLITE_RECT_AREA_LIGHTS
-           ", area lighting " + std::to_string(key.area_lighting) +
-#endif
-           (key.shadow_filter != 0u ? ", shadow filter " + std::to_string(key.shadow_filter)
-                                    : std::string()) +
-           ", geometry task " +
-           (geometry_task == npos ? std::string("none") : std::to_string(geometry_task));
-}
-
-std::size_t
-pinned_variant_for_draw(const Scene& scene, const Engine& engine,
-                        const upstream::RenderDrawCommand& draw,
-                        // The geometry-output task the draw belongs to, npos for the colour
-                        // passes: the selector table keys on it, so a geometry draw resolves
-                        // its own MRT arm and never a colour variant.
-                        std::size_t geometry_task,
-                        // Filled with the key the lookup used, so a miss reports that key
-                        // rather than a second derivation of it.
-                        PinnedVariantKey* key_out) {
-    if (upstream::pbr_variants.empty()) {
         return npos;
-    }
     // An animated node moves through its world, which every variant's mesh
     // block carries; an instanced mesh resolves the pin's own thin-instance
     // arm -- its renderable features carry MSH_HAS_THIN_INSTANCES -- and the
     // draw binds the per-instance matrix buffer as the arm's second stream.
     const bool has_bones = draw.item.mesh.value < engine.meshes.size() &&
                            !handle_at(engine.meshes, draw.item.mesh).bone_matrices.empty();
-    const PinnedVariantKey key = pinned_variant_key(scene, engine, draw);
-    if (key_out)
-        *key_out = key;
-    if (!key.resolved)
-        return npos;
     // Every light mode. All three read the same lights block, whose writers index
     // the pin's own light world matrix; the block itself was diffed against the
     // browser's (`artifacts/capture/scene7/buffers.json`, 1040 bytes beside the
@@ -1276,6 +1321,8 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
                                       throw std::runtime_error(std::string(refusal));
                               });
     }
+#else
+    (void)scene;
 #endif
     // A skeleton variant needs the palette to exist or the deformation is
     // lost.
@@ -1283,6 +1330,71 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
     if (skeleton_variant && !has_bones) {
         return npos;
     }
+    return variant;
+}
+} // namespace
+
+PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
+                                    const upstream::RenderDrawCommand& draw) {
+    return pinned_variant_key_impl(scene, engine, draw, nullptr);
+}
+
+std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geometry_task) {
+    if (!key.resolved)
+        return "no key: " + key.refusal;
+    return "material " + std::to_string(key.material_index) + ", view " +
+           std::to_string(key.material_view) + ", mesh features " +
+           std::to_string(key.mesh_features) + ", light mode " + std::to_string(key.light_mode) +
+           ", single light '" + std::string(key.single_light_type) + "'" + ", tone mapping " +
+           (key.tone_mapping ? "on" : "off") + ", environment " +
+           (key.has_environment ? "on" : "off") +
+#if BBLITE_RECT_AREA_LIGHTS
+           ", area lighting " + std::to_string(key.area_lighting) +
+#endif
+           (key.shadow_filter != 0u ? ", shadow filter " + std::to_string(key.shadow_filter)
+                                    : std::string()) +
+           ", geometry task " +
+           (geometry_task == npos ? std::string("none") : std::to_string(geometry_task));
+}
+
+std::size_t
+pinned_variant_for_draw(const Scene& scene, const Engine& engine,
+                        const upstream::RenderDrawCommand& draw,
+                        // The geometry-output task the draw belongs to, npos for the colour
+                        // passes: the selector table keys on it, so a geometry draw resolves
+                        // its own MRT arm and never a colour variant.
+                        std::size_t geometry_task,
+                        // Filled with the key the lookup used, so a miss reports that key
+                        // rather than a second derivation of it.
+                        PinnedVariantKey* key_out) {
+    if (upstream::pbr_variants.empty()) {
+        return npos;
+    }
+    const PinnedVariantKey key = pinned_variant_key_impl(scene, engine, draw, nullptr);
+    return pinned_variant_from_key(scene, engine, draw, geometry_task, key, key_out);
+}
+
+std::size_t pinned_variant_for_draw_cached(PinnedVariantCache& cache, const Scene& scene,
+                                           const Engine& engine,
+                                           const upstream::RenderDrawCommand& draw,
+                                           std::size_t geometry_task, PinnedVariantKey* key_out) {
+    if (upstream::pbr_variants.empty() ||
+        draw.item.material_kind != upstream::RenderMaterialKind::pbr) {
+        return pinned_variant_for_draw(scene, engine, draw, geometry_task, key_out);
+    }
+    const PinnedVariantCache::Key cache_key{&scene, geometry_task, draw.item.mesh.value,
+                                            draw.item.material.value,
+                                            mesh_feature_extra(draw.item)};
+    if (const auto found = cache.entries.find(cache_key); found != cache.entries.end())
+        return found->second;
+    auto [ctx_it, inserted] = cache.scenes.try_emplace(&scene);
+    if (inserted)
+        ctx_it->second = build_pinned_scene_variant_context(scene, engine);
+    const PinnedVariantKey key = pinned_variant_key_impl(scene, engine, draw, &ctx_it->second);
+    const std::size_t variant =
+        pinned_variant_from_key(scene, engine, draw, geometry_task, key, key_out);
+    if (variant != npos)
+        cache.entries.emplace(cache_key, variant);
     return variant;
 }
 #endif
@@ -2728,15 +2840,22 @@ ShaderPassMatrices shader_packet_published_matrices(const ShaderPacketSystemOwne
     return result;
 }
 
-void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
-                               const ShaderPassMatrices& pass, const MaterialRecord& material,
-                               std::vector<float>& floats) {
+void shader_stage_block_gather_custom(const upstream::ShaderVariantStageBlock& block,
+                                      const MaterialRecord& material, std::vector<float>& floats) {
+    floats.assign(block.float_size, 0.0f);
+    const auto& uniform_values = synced_shader_uniform_values(material);
+    for (const std::array<std::uint32_t, 3>& gather : block.gather) {
+        std::copy_n(uniform_values.data() + gather[1], gather[2], floats.data() + gather[0]);
+    }
+}
+
+void shader_stage_block_write_system(const upstream::ShaderVariantStageBlock& block,
+                                     const ShaderPassMatrices& pass, std::vector<float>& floats) {
     // The world a pass without a mesh (a full-screen shader) reads.
     static constexpr std::array<float, 16> identity{
         1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
     };
-    floats.assign(block.float_size, 0.0f);
     const auto copy_from = [&](std::uint32_t offset, const float* source, std::size_t count,
                                const char* name) {
         if (!source) {
@@ -2747,33 +2866,35 @@ void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
         std::copy_n(source, count, floats.begin() + offset);
     };
     for (const auto& [matrix, offset] : block.system_uniforms) {
+        const std::size_t count = shader_system_uniform_float_count(matrix);
         // No default arm: a new enumerator has to be given a source here
         // rather than silently inheriting one.
         switch (matrix) {
         case upstream::ShaderSystemMatrix::world:
-            copy_from(offset, pass.world ? pass.world->data() : identity.data(), 16, "world");
+            copy_from(offset, pass.world ? pass.world->data() : identity.data(), count, "world");
             break;
         case upstream::ShaderSystemMatrix::world_view:
-            copy_from(offset, pass.world_view ? pass.world_view->data() : nullptr, 16, "worldView");
+            copy_from(offset, pass.world_view ? pass.world_view->data() : nullptr, count,
+                      "worldView");
             break;
         case upstream::ShaderSystemMatrix::view:
-            copy_from(offset, pass.view ? pass.view->data() : nullptr, 16, "view");
+            copy_from(offset, pass.view ? pass.view->data() : nullptr, count, "view");
             break;
         case upstream::ShaderSystemMatrix::projection:
-            copy_from(offset, pass.projection ? pass.projection->data() : nullptr, 16,
+            copy_from(offset, pass.projection ? pass.projection->data() : nullptr, count,
                       "projection");
             break;
         case upstream::ShaderSystemMatrix::view_projection:
-            copy_from(offset, pass.view_projection, 16, "viewProjection");
+            copy_from(offset, pass.view_projection, count, "viewProjection");
             break;
         case upstream::ShaderSystemMatrix::world_view_projection:
             copy_from(offset,
                       pass.world_view_projection ? pass.world_view_projection->data()
                                                  : pass.view_projection,
-                      16, "worldViewProjection");
+                      count, "worldViewProjection");
             break;
         case upstream::ShaderSystemMatrix::camera_position:
-            copy_from(offset, pass.camera_position ? pass.camera_position->data() : nullptr, 3,
+            copy_from(offset, pass.camera_position ? pass.camera_position->data() : nullptr, count,
                       "cameraPosition");
             break;
         case upstream::ShaderSystemMatrix::screen_size:
@@ -2784,14 +2905,14 @@ void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
     }
     // What the pin does to the block once its writer filled it.
     upstream::finish_shader_system_block(floats, block.system_uniforms);
-    const auto& uniform_values = material.shader_uniform_snapshot
-                                     ? material.shader_uniform_snapshot(material)
-                                     : material.shader_uniform_values;
-    for (const std::array<std::uint32_t, 3>& gather : block.gather) {
-        for (std::uint32_t index = 0; index < gather[2]; ++index) {
-            floats[gather[0] + index] = uniform_values[gather[1] + index];
-        }
-    }
+}
+
+void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
+                               const ShaderPassMatrices& pass, const MaterialRecord& material,
+                               std::vector<float>& floats) {
+    shader_stage_block_gather_custom(block, material, floats);
+    if (!block.system_uniforms.empty())
+        shader_stage_block_write_system(block, pass, floats);
 }
 #endif
 

@@ -378,7 +378,7 @@ inline std::string payload_digest(const CompressedTexture& texture) {
     return hex_digits_64(hash);
 }
 
-inline std::string payload_digest(const std::vector<std::uint8_t>& bytes) {
+inline std::string payload_digest(std::span<const std::uint8_t> bytes) {
     return hex_digits_64(fnv1a_64(bytes));
 }
 
@@ -572,7 +572,8 @@ inline void write_texture_slot(JsonWriter& json, const char* slot, const Texture
         json.end_array();
     } else {
         std::size_t byte_length = texture.bytes.size();
-        std::string digest = payload_digest(texture.bytes);
+        std::string digest = payload_digest(
+            std::span<const std::uint8_t>{texture.bytes.data(), texture.bytes.size()});
         if (!texture.compressed.mips.empty()) {
             byte_length = 0;
             for (const CompressedMipLevel& mip : texture.compressed.mips) {

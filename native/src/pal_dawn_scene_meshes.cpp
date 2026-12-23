@@ -16,6 +16,7 @@
 #include <bblite/features/shadows_csm.hpp>
 
 #include "pal_dawn_scene.hpp"
+#include "pal_scene_synchronize.hpp"
 #include "pal_texture_sampler_cache.hpp"
 #if BBLITE_GPU_MORPH_STORAGE
 #include <bblite/upstream/morph_targets.hpp>
@@ -532,8 +533,13 @@ DawnMesh upload_dawn_scene_mesh(DawnState& state, Engine& engine,
     const ModelGeometry& geometry = engine.geometries[item.geometry];
     const MeshRecord& mesh_record = handle_at(engine.meshes, item.mesh);
     const auto& upload_indices = mesh_gpu_indices(geometry);
+    const std::size_t vertex_count = mesh_gpu_vertex_count(geometry);
+    const PrepackedSceneMeshEntry* const prepacked =
+        find_prepacked_scene_mesh(item.geometry, mesh_record, vertex_count);
     const bool shader_material = item.material_kind == upstream::RenderMaterialKind::shader;
-    const std::vector<GpuVertex> vertices = mesh_gpu_vertices(geometry, mesh_record);
+    const std::vector<GpuVertex> local_vertices =
+        prepacked ? std::vector<GpuVertex>{} : mesh_gpu_vertices(geometry, mesh_record);
+    const std::vector<GpuVertex>& vertices = prepacked ? prepacked->vertices : local_vertices;
     DawnMesh mesh(state);
     if (shader_material) {
 #if BBLITE_MESH_ATTRIBUTE_UPDATE || BBLITE_MESH_GEOMETRY_UPDATE
@@ -544,7 +550,9 @@ DawnMesh upload_dawn_scene_mesh(DawnState& state, Engine& engine,
         mesh.indices = create_buffer(state, WGPUBufferUsage_Index, upload_indices.data(),
                                      upload_indices.size() * sizeof(std::uint32_t));
 #else
-        const SharedGeometryIdentity identity = shared_geometry_identity(vertices, upload_indices);
+        const SharedGeometryIdentity identity =
+            prepacked && prepacked->identity ? *prepacked->identity
+                                             : shared_geometry_identity(vertices, upload_indices);
         mesh.shared_geometry = find_shared_shader_geometry(state.shared_shader_geometries, identity,
                                                            vertices, upload_indices);
         if (!mesh.shared_geometry) {

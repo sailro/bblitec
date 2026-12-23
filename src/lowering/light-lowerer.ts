@@ -42,7 +42,16 @@ export class LightLowerer {
         private readonly context: LoweringContext,
         private readonly childMeshes = false,
     ) {}
-    public lowerSpotAngleSetter(): string {
+    /**
+     * The spot cone's two pinned writers, each on its own: the factory's
+     * initial state (`initialize_spot_light_cone`), which only the factory
+     * calls, and the `angle` setter (`refresh_spot_light_cone`), which the
+     * glTF pointer runtime calls too.
+     */
+    public lowerSpotCone(): {
+        readonly initialize: string;
+        readonly refresh: string;
+    } {
         const { file, declaration } = this.context.functionDeclaration(
             "src/light/spot-light.ts",
             "createSpotLight",
@@ -110,19 +119,22 @@ export class LightLowerer {
             // Native light uniforms read live state every frame.
             calls: new Map([["lvs.b", () => "(void)0"]]),
         });
-        return `
+        return {
+            initialize: `
 void initialize_spot_light_cone(LightRecord& light, double angle) {
 ${initialBody}
     light.angle = _angle;
     light.cos_half_angle = static_cast<float>(_cosHalfAngle);
 }
-
+`,
+            refresh: `
 void refresh_spot_light_cone(LightRecord& light, double angle) {
     double cos_half_angle = light.cos_half_angle;
 ${setterBody}
     light.cos_half_angle = static_cast<float>(cos_half_angle);
 }
-`;
+`,
+        };
     }
 
     /** Lights compose the same TRS as every other SceneNode. */
@@ -371,10 +383,11 @@ void set_${native}_light_${vector}(Engine& engine, LightHandle light, Vec3 value
         // The spot's cone is its own slice of the shared shape; every other
         // kind's additions arrive through the extension, after it.
         const spot = kind === "spot";
+        const cone = spot ? this.lowerSpotCone() : undefined;
         const before = [
-            spot
+            cone
                 ? `namespace {
-${this.lowerSpotAngleSetter()}
+${cone.initialize}${cone.refresh}
 }`
                 : "",
             extension?.before ?? "",

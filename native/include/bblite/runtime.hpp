@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bblite/byte_hash.hpp>
 #include <bblite/checked_handles.hpp>
 #include <bblite/pal_audio_types.hpp>
 #include <bblite/audio_types.hpp>
@@ -2615,8 +2616,9 @@ struct CompressedTexture {
     std::string_view format{};
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    // Mip spans share the immutable container across texture/material copies.
-    std::shared_ptr<const std::vector<std::uint8_t>> storage;
+    // Mip spans share the immutable container (or parent GLB buffer) across
+    // texture/material copies.
+    std::shared_ptr<const void> storage;
     std::vector<CompressedMipLevel> mips;
 };
 
@@ -2624,42 +2626,58 @@ struct CompressedTexture {
  * Immutable-in-practice texture payload with copy-on-write value semantics.
  *
  * Texture objects are freely copied into material slots. Sharing their byte
- * backing keeps those copies O(1), while a later loader mutation still
- * detaches and preserves the old value-shaped behavior.
+ * backing — either an owned `Storage` vector or a zero-copy aliased slice of
+ * an immutable parent buffer — keeps those copies O(1), while any mutable
+ * access detaches to a standalone `Storage` vector and preserves value semantics.
  */
 class SharedTextureBytes {
 public:
     using Storage = std::vector<std::uint8_t>;
-    using iterator = Storage::iterator;
-    using const_iterator = Storage::const_iterator;
+    using iterator = std::uint8_t*;
+    using const_iterator = const std::uint8_t*;
 
     SharedTextureBytes() : storage_(std::make_shared<Storage>()) {}
     SharedTextureBytes(Storage bytes) : storage_(std::make_shared<Storage>(std::move(bytes))) {}
 
+    /** Zero-copy view slice retaining `owner` until overwritten or detached on mutation. */
+    [[nodiscard]] static SharedTextureBytes
+    slice(std::shared_ptr<const void> owner, const std::uint8_t* ptr, std::size_t len) noexcept {
+        return SharedTextureBytes(std::move(owner), ptr, len);
+    }
+
     SharedTextureBytes& operator=(Storage bytes) {
         storage_ = std::make_shared<Storage>(std::move(bytes));
+        slice_owner_.reset();
+        slice_data_ = nullptr;
+        slice_size_ = 0;
         return *this;
     }
 
-    [[nodiscard]] bool empty() const { return storage_->empty(); }
-    [[nodiscard]] std::size_t size() const { return storage_->size(); }
-    [[nodiscard]] const std::uint8_t* data() const { return storage_->data(); }
+    [[nodiscard]] bool empty() const noexcept {
+        return storage_ ? storage_->empty() : slice_size_ == 0;
+    }
+    [[nodiscard]] std::size_t size() const noexcept {
+        return storage_ ? storage_->size() : slice_size_;
+    }
+    [[nodiscard]] const std::uint8_t* data() const noexcept {
+        return storage_ ? storage_->data() : slice_data_;
+    }
     [[nodiscard]] std::uint8_t* data() {
         detach();
         return storage_->data();
     }
-    [[nodiscard]] const_iterator begin() const { return storage_->begin(); }
-    [[nodiscard]] const_iterator end() const { return storage_->end(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return data(); }
+    [[nodiscard]] const_iterator end() const noexcept { return data() + size(); }
     [[nodiscard]] iterator begin() {
         detach();
-        return storage_->begin();
+        return storage_->data();
     }
     [[nodiscard]] iterator end() {
         detach();
-        return storage_->end();
+        return storage_->data() + storage_->size();
     }
-    [[nodiscard]] const std::uint8_t& operator[](std::size_t index) const {
-        return (*storage_)[index];
+    [[nodiscard]] const std::uint8_t& operator[](std::size_t index) const noexcept {
+        return data()[index];
     }
     [[nodiscard]] std::uint8_t& operator[](std::size_t index) {
         detach();
@@ -2668,26 +2686,63 @@ public:
 
     template <typename Iterator> void assign(Iterator first, Iterator last) {
         storage_ = std::make_shared<Storage>(first, last);
+        slice_owner_.reset();
+        slice_data_ = nullptr;
+        slice_size_ = 0;
     }
 
-    [[nodiscard]] operator const Storage&() const { return *storage_; }
+    [[nodiscard]] operator const Storage&() const {
+        if (!storage_) {
+            throw std::logic_error(
+                "Aliased SharedTextureBytes slice has no standalone vector storage.");
+        }
+        return *storage_;
+    }
 
     /**
      * The one buffer every holder shares, written in place: a pixels
      * texture's texels, which every copy and binding of the texture sees as
      * the pin's one GPUTexture serves every reference.
      */
-    [[nodiscard]] std::uint8_t* shared_data() { return storage_->data(); }
-    void assign_shared(Storage bytes) { *storage_ = std::move(bytes); }
+    [[nodiscard]] std::uint8_t* shared_data() {
+        if (!storage_)
+            detach();
+        return storage_->data();
+    }
+    void assign_shared(Storage bytes) {
+        if (!storage_) {
+            storage_ = std::make_shared<Storage>(std::move(bytes));
+            slice_owner_.reset();
+            slice_data_ = nullptr;
+            slice_size_ = 0;
+            return;
+        }
+        *storage_ = std::move(bytes);
+    }
 
 private:
+    SharedTextureBytes(std::shared_ptr<const void> owner, const std::uint8_t* ptr,
+                       std::size_t len) noexcept
+        : slice_owner_(len > 0 ? std::move(owner) : nullptr), slice_data_(len > 0 ? ptr : nullptr),
+          slice_size_(len) {}
+
     void detach() {
-        if (storage_.use_count() != 1) {
+        if (!storage_) {
+            storage_ = slice_size_ > 0
+                           ? std::make_shared<Storage>(slice_data_, slice_data_ + slice_size_)
+                           : std::make_shared<Storage>();
+            slice_owner_.reset();
+            slice_data_ = nullptr;
+            slice_size_ = 0;
+        } else if (storage_.use_count() != 1) {
             storage_ = std::make_shared<Storage>(*storage_);
         }
     }
 
     std::shared_ptr<Storage> storage_;
+    std::shared_ptr<const void> slice_owner_;
+    const std::uint8_t* slice_data_ = nullptr;
+    std::size_t slice_size_ = 0;
 };
 
 /** A sampled GPU image shared by source texture facades and render bindings. */
@@ -2926,19 +2981,6 @@ struct TextureImageSource {
     std::string name;
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
 };
-
-/** The hash 64-bit FNV-1a starts from. */
-inline constexpr std::uint64_t fnv1a_64_basis = 0xcbf29ce484222325ull;
-
-/** 64-bit FNV-1a over `bytes`, continuing from `hash`. */
-inline std::uint64_t fnv1a_64(std::span<const std::uint8_t> bytes,
-                              std::uint64_t hash = fnv1a_64_basis) {
-    for (const std::uint8_t byte : bytes) {
-        hash ^= byte;
-        hash *= 0x100000001b3ull;
-    }
-    return hash;
-}
 
 /** A 64-bit value as sixteen lowercase hexadecimal digits. */
 inline std::string hex_digits_64(std::uint64_t value) {
@@ -3491,6 +3533,47 @@ struct ModelGeometry {
     /** Bumped after each in-place procedural attribute upload. */
     std::uint64_t attribute_version = 0;
     /**
+     * Coalesced dirty element subrange since the last synchronized GPU upload.
+     * `base_version` records the geometry version when this range was cleared;
+     * a GPU mesh can apply the partial slice only when `!full` and its own
+     * uploaded version equals `base_version`.
+     */
+    struct DirtyRange {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+        std::uint64_t base_version = 0;
+        bool full = true;
+
+        void mark_range(std::size_t range_begin, std::size_t range_end) noexcept {
+            if (full || range_begin >= range_end)
+                return;
+            if (begin == end) {
+                begin = range_begin;
+                end = range_end;
+            } else {
+                begin = std::min(begin, range_begin);
+                end = std::max(end, range_end);
+            }
+        }
+        void mark_all() noexcept {
+            full = true;
+            begin = 0;
+            end = 0;
+        }
+        void clear(std::uint64_t current_version) noexcept {
+            full = false;
+            begin = 0;
+            end = 0;
+            base_version = current_version;
+        }
+        [[nodiscard]] bool can_partial(std::uint64_t gpu_version,
+                                       std::size_t element_count) const noexcept {
+            return !full && gpu_version == base_version && end <= element_count;
+        }
+    };
+    mutable DirtyRange dirty_vertices;
+    mutable DirtyRange dirty_indices;
+    /**
      * Mesh records whose `geometry` names this slot. A factory gives each
      * mesh its own slot; only an imported-root clone copies a record and so
      * shares one. The count is what lets a removal free the slot without
@@ -3527,6 +3610,8 @@ inline void release_geometry_storage(ModelGeometry& geometry) {
     release_storage(geometry.morph_normals);
     release_storage(geometry.morph_tangents);
     release_storage(geometry.indices);
+    geometry.dirty_vertices.mark_all();
+    geometry.dirty_indices.mark_all();
 }
 
 /**
@@ -3775,6 +3860,8 @@ struct MeshRecord {
     bool slot_offered = false;
     /** The lease the tables that name this mesh share (`name_mesh`). */
     std::weak_ptr<const MeshNameLease> names;
+    /** A live record's own share of `names`: naming a live mesh allocates once. */
+    MeshName live_name;
     /** Bumped each time `store_mesh_record` reuses this slot. */
     std::uint32_t generation = 0;
     /**
@@ -5566,6 +5653,117 @@ struct UiStyleRule {
 using UiEventListeners = PlatformEventListeners<void(const PlatformMouseEvent&)>;
 
 /**
+ * Compact, zero-allocation, noexcept-movable string-keyed map for small DOM maps
+ * (attributes, inline style declarations, event listeners). Preserves insertion
+ * order and uses order-independent equality with a positional fast path.
+ */
+template <typename V> class FlatStringMap {
+public:
+    using value_type = std::pair<std::string, V>;
+    using iterator = typename std::vector<value_type>::iterator;
+    using const_iterator = typename std::vector<value_type>::const_iterator;
+
+    FlatStringMap() noexcept = default;
+    FlatStringMap(const FlatStringMap&) = default;
+    FlatStringMap(FlatStringMap&&) noexcept = default;
+    FlatStringMap& operator=(const FlatStringMap&) = default;
+    FlatStringMap& operator=(FlatStringMap&&) noexcept = default;
+
+    [[nodiscard]] iterator begin() noexcept { return entries_.begin(); }
+    [[nodiscard]] iterator end() noexcept { return entries_.end(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return entries_.begin(); }
+    [[nodiscard]] const_iterator end() const noexcept { return entries_.end(); }
+    [[nodiscard]] const_iterator cbegin() const noexcept { return entries_.cbegin(); }
+    [[nodiscard]] const_iterator cend() const noexcept { return entries_.cend(); }
+
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    void clear() noexcept { entries_.clear(); }
+
+    [[nodiscard]] iterator find(std::string_view key) noexcept {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->first == key)
+                return it;
+        }
+        return entries_.end();
+    }
+    [[nodiscard]] const_iterator find(std::string_view key) const noexcept {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->first == key)
+                return it;
+        }
+        return entries_.end();
+    }
+    [[nodiscard]] bool contains(std::string_view key) const noexcept {
+        return find(key) != entries_.end();
+    }
+    [[nodiscard]] V& at(std::string_view key) {
+        const auto it = find(key);
+        if (it == entries_.end())
+            throw std::out_of_range("FlatStringMap::at: key not found");
+        return it->second;
+    }
+    [[nodiscard]] const V& at(std::string_view key) const {
+        const auto it = find(key);
+        if (it == entries_.end())
+            throw std::out_of_range("FlatStringMap::at: key not found");
+        return it->second;
+    }
+    template <typename K>
+        requires std::is_convertible_v<const K&, std::string_view>
+    [[nodiscard]] V& operator[](K&& key) {
+        const std::string_view view(key);
+        if (const auto it = find(view); it != entries_.end())
+            return it->second;
+        entries_.emplace_back(std::string(std::forward<K>(key)), V{});
+        return entries_.back().second;
+    }
+    template <typename K, typename U>
+        requires std::is_convertible_v<const K&, std::string_view>
+    std::pair<iterator, bool> insert_or_assign(K&& key, U&& val) {
+        const std::string_view view(key);
+        if (const auto it = find(view); it != entries_.end()) {
+            it->second = std::forward<U>(val);
+            return {it, false};
+        }
+        entries_.emplace_back(std::string(std::forward<K>(key)), std::forward<U>(val));
+        return {entries_.end() - 1, true};
+    }
+    std::size_t erase(std::string_view key) noexcept {
+        const auto it = find(key);
+        if (it == entries_.end())
+            return 0;
+        entries_.erase(it);
+        return 1;
+    }
+    iterator erase(const_iterator pos) noexcept { return entries_.erase(pos); }
+
+    [[nodiscard]] bool operator==(const FlatStringMap& other) const {
+        if (entries_.size() != other.entries_.size())
+            return false;
+        bool positional = true;
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (!(entries_[i].first == other.entries_[i].first &&
+                  entries_[i].second == other.entries_[i].second)) {
+                positional = false;
+                break;
+            }
+        }
+        if (positional)
+            return true;
+        for (const auto& [k, v] : entries_) {
+            const auto found = other.find(k);
+            if (found == other.end() || !(found->second == v))
+                return false;
+        }
+        return true;
+    }
+
+private:
+    std::vector<value_type> entries_;
+};
+
+/**
  * The retained UI representation produced by DOM lowering.
  *
  * This deliberately contains browser-neutral data only. RmlUi element
@@ -5668,14 +5866,14 @@ struct UiElementRecord {
     std::uint64_t text_revision = 0;
     /** Static markup assigned through the reached element.innerHTML surface. */
     std::string inner_rml;
-    std::unordered_map<std::string, std::string> attributes;
+    FlatStringMap<std::string> attributes;
     /** The element's attribute list order: first added first, a removal drops its name. */
     std::vector<std::string> attribute_order;
     /** Current input state after a property write or user activation. */
     std::optional<bool> checked;
     /** Current option selection, independent of its default selected attribute. */
     std::optional<bool> selected;
-    std::unordered_map<std::string, std::string> style_properties;
+    FlatStringMap<std::string> style_properties;
     /** Latest write order, one entry per property; empty values remove declarations. */
     std::vector<std::string> style_property_order;
     /** Rules owned by this retained <style> element, in source order. */
@@ -5699,7 +5897,7 @@ struct UiElementRecord {
     std::vector<UiElementHandle> markup_children;
     std::vector<std::function<void()>> click_callbacks;
     /** Form-control and toggle listeners by event; a list exists only while it listens. */
-    std::unordered_map<std::string, std::shared_ptr<UiEventListeners>> event_callbacks;
+    FlatStringMap<std::shared_ptr<UiEventListeners>> event_callbacks;
     /** Browser-file state exists only for retained <a>/<input> elements. */
     ObjectUrlHandle download_url{};
     BrowserFileHandle selected_file{};
@@ -5712,50 +5910,68 @@ struct UiElementRecord {
     /** Synced with `client_rect`: where a canvas presents its GPU content. */
     UiContentBox content_box{};
     bool client_rect_requested = false;
-    /** Read by getComputedStyle; the layout serializes it once requested. */
-    UiComputedStyle computed_style{};
-    bool computed_style_requested = false;
-    /** Whether a computed read named `transform`; the layout serializes it only then. */
-    bool computed_transform_requested = false;
-    /** The custom properties a computed read names; the layout serializes their values. */
-    std::vector<std::string> computed_custom_properties;
-    /** Only canvases need drawing state. A copied record owns a separate snapshot,
-     * including when the Window publishes it to another thread. */
-    class CanvasSlot {
+    /** Heap-allocated optional state with value-copy semantics for rare per-element fields
+     * (canvases, computed styles) so common UiElementRecords stay small and cheap to move/copy. */
+    template <typename State> class CopyableSlot {
     public:
-        CanvasSlot() = default;
-        CanvasSlot(const CanvasSlot& other) { *this = other; }
-        CanvasSlot(CanvasSlot&&) noexcept = default;
-        CanvasSlot& operator=(CanvasSlot&&) noexcept = default;
-        CanvasSlot& operator=(const CanvasSlot& other) {
+        CopyableSlot() = default;
+        CopyableSlot(const CopyableSlot& other) { *this = other; }
+        CopyableSlot(CopyableSlot&&) noexcept = default;
+        CopyableSlot& operator=(CopyableSlot&&) noexcept = default;
+        CopyableSlot& operator=(const CopyableSlot& other) {
+            if (this == &other)
+                return *this;
             if (!other)
                 state.reset();
             else if (state)
                 *state = *other;
             else
-                state = std::make_unique<CanvasState>(*other);
+                state = std::make_unique<State>(*other);
             return *this;
         }
 
-        CanvasState& emplace() {
-            state = std::make_unique<CanvasState>();
+        State& emplace() {
+            state = std::make_unique<State>();
             return *state;
         }
+        State& ensure() {
+            if (!state)
+                state = std::make_unique<State>();
+            return *state;
+        }
+        void reset() noexcept { state.reset(); }
         explicit operator bool() const noexcept { return bool(state); }
-        CanvasState* operator->() noexcept { return state.get(); }
-        const CanvasState* operator->() const noexcept { return state.get(); }
-        CanvasState& operator*() noexcept { return *state; }
-        const CanvasState& operator*() const noexcept { return *state; }
+        State* get() noexcept { return state.get(); }
+        const State* get() const noexcept { return state.get(); }
+        State* operator->() noexcept { return state.get(); }
+        const State* operator->() const noexcept { return state.get(); }
+        State& operator*() noexcept { return *state; }
+        const State& operator*() const noexcept { return *state; }
 
     private:
-        std::unique_ptr<CanvasState> state;
+        std::unique_ptr<State> state;
     };
+    using CanvasSlot = CopyableSlot<CanvasState>;
+    /** Read by getComputedStyle; allocated only once serialized for a requested element. */
+    CopyableSlot<UiComputedStyle> computed_style;
+    [[nodiscard]] const UiComputedStyle& computed_style_or_empty() const noexcept {
+        static const UiComputedStyle empty{};
+        return computed_style ? *computed_style : empty;
+    }
+    bool computed_style_requested = false;
+    /** Whether a computed read named `transform`; the layout serializes it only then. */
+    bool computed_transform_requested = false;
+    /** The custom properties a computed read names; the layout serializes their values. */
+    std::vector<std::string> computed_custom_properties;
     CanvasSlot canvas;
     bool external_gpu_canvas = false;
     bool attached_to_root = false;
     /** `ui_pointer_hover`/`ui_pointer_active` as the UI projection's last update applied them. */
     std::uint8_t pointer_states = 0;
 };
+static_assert(
+    std::is_nothrow_move_constructible_v<UiElementRecord>,
+    "UiElementRecord must remain nothrow-movable so vector growth moves without copying.");
 inline constexpr std::uint8_t ui_pointer_hover = 1, ui_pointer_active = 2;
 
 /**
@@ -6202,6 +6418,11 @@ struct Engine {
     /** SDL window coordinates to browser client coordinates (CSS pixels). */
     double canvas_window_to_client_scale = 1.0;
     /**
+     * Resolves a deferred initial CSS canvas box before any size read observes
+     * pre-seeded viewport dimensions. Empty once resolved or on teardown.
+     */
+    std::function<void()> ensure_canvas_box;
+    /**
      * An input method composition is open: from a non-empty text edit until it commits, empties,
      * the window loses focus or its text input stops (`pal::observe_text_composition`).
      */
@@ -6331,6 +6552,12 @@ struct Engine {
     std::vector<UiElementRecord> ui_elements;
     /** Retired UI element slots `store_ui_element_record` reuses. */
     std::vector<std::uint32_t> free_ui_element_slots;
+    /** Deduplicated UI slot indices created, mutated, or retired since the last non-text publish. */
+    std::vector<std::uint32_t> ui_dirty_elements;
+    std::vector<std::uint8_t> ui_dirty_marks;
+    /** Slots that have held display-editable form tags (input/textarea/option/select/details). */
+    std::vector<std::uint32_t> ui_form_elements;
+    std::vector<std::uint8_t> ui_form_marks;
     /** The primary 2D canvas, when this engine is only a platform host. */
     UiElementHandle primary_canvas{};
     /** Retained canvas of the engine's primary GPU surface, when hosted in a page. */
@@ -6387,9 +6614,15 @@ struct Engine {
     std::uint64_t ui_record_revision = 0;
     std::uint64_t ui_text_revision = 0;
     std::uint64_t ui_canvas_revision = 0;
-    /** Packaged images decoded for Canvas2D draws, by asset path, while a draw keeps them. */
-    std::unordered_map<std::string, std::weak_ptr<const UiElementRecord::CanvasBitmap>>
-        ui_canvas_bitmaps;
+    /** Per-engine image cache: live Canvas2D/SVG bitmaps and bounded retained dimensions. */
+    struct UiImageCacheEntry {
+        std::weak_ptr<const UiElementRecord::CanvasBitmap> bitmap;
+        int width = 0;
+        int height = 0;
+        bool has_dimensions = false;
+    };
+    std::unordered_map<std::string, UiImageCacheEntry> ui_image_cache;
+    std::size_t ui_image_dimension_entries = 0;
     std::uint64_t ui_style_revision = 0;
     /** A raw UI revision or a mutation without a complete record set requires a full copy. */
     bool ui_only_records_changed_since(std::uint64_t revision, std::uint64_t records) const {
@@ -6473,6 +6706,7 @@ struct Engine {
     std::vector<MaterialHandle> tracked_materials;
     /** Meshes a world-matrix provider parents (`MeshRecord::provider_world`). */
     std::vector<MeshHandle> provider_meshes;
+    std::vector<MeshHandle> provider_meshes_scratch;
     struct StorageBufferRecord {
         std::vector<std::uint8_t> bytes;
         std::shared_ptr<pal::StorageBufferOwner> gpu;
@@ -6685,6 +6919,37 @@ struct Engine {
 };
 
 /**
+ * Resolves a deferred initial CSS canvas box before any size read observes
+ * pre-seeded viewport dimensions. Once cleared, this is a single null check.
+ */
+inline void ensure_canvas_box(Engine& engine) {
+    if (engine.ensure_canvas_box) [[unlikely]] {
+        auto resolve = std::exchange(engine.ensure_canvas_box, {});
+        resolve();
+    }
+}
+
+/** Surface canvas CSS client size (`clientWidth`/`clientHeight`), resolving any deferred box. */
+[[nodiscard]] inline double canvas_client_width(Engine& engine) {
+    ensure_canvas_box(engine);
+    return engine.canvas_client_width;
+}
+[[nodiscard]] inline double canvas_client_height(Engine& engine) {
+    ensure_canvas_box(engine);
+    return engine.canvas_client_height;
+}
+
+/** Surface canvas backing-store extent (`width`/`height`), resolving any deferred box. */
+[[nodiscard]] inline double canvas_backing_width(Engine& engine) {
+    ensure_canvas_box(engine);
+    return static_cast<double>(engine.options.width);
+}
+[[nodiscard]] inline double canvas_backing_height(Engine& engine) {
+    ensure_canvas_box(engine);
+    return static_cast<double>(engine.options.height);
+}
+
+/**
  * One property a program adds to engine objects of one kind, a JavaScript own
  * property the pin's type does not declare: the value each object that has it
  * holds, by the object's identity (`engine_object_identity`). An object with
@@ -6730,6 +6995,7 @@ inline void evict_engine_disposed_state(Engine& engine) {
     engine.mesh_identities.clear();
     engine.ir_tables.clear();
     engine.ir_realm_canvas.reset();
+    engine.ensure_canvas_box = {};
 }
 
 /** The value an object holds, or the absent value where it has no such property. */
@@ -6770,15 +7036,49 @@ inline bool ui_display_edits_record(const UiElementRecord& record) {
            record.tag == "select" || record.tag == "details";
 }
 
+namespace detail {
+inline void note_slot_once(std::vector<std::uint8_t>& marks, std::vector<std::uint32_t>& list,
+                           std::uint32_t index) {
+    if (index == invalid_handle)
+        return;
+    if (index >= marks.size()) {
+        const std::size_t grown =
+            std::max<std::size_t>(static_cast<std::size_t>(index) + 1u, marks.size() * 2u);
+        marks.resize(grown, 0u);
+    }
+    if (!marks[index]) {
+        marks[index] = 1u;
+        list.push_back(index);
+    }
+}
+} // namespace detail
+
+/** Records `index` once in `engine.ui_dirty_elements` for O(dirty) Window snapshots. */
+inline void note_ui_dirty_element(Engine& engine, std::uint32_t index) {
+    detail::note_slot_once(engine.ui_dirty_marks, engine.ui_dirty_elements, index);
+}
+
+/** Clears `engine.ui_dirty_elements` after a non-text Window snapshot commits. */
+inline void drain_ui_dirty_elements(Engine& engine) noexcept {
+    for (const std::uint32_t index : engine.ui_dirty_elements) {
+        if (index < engine.ui_dirty_marks.size())
+            engine.ui_dirty_marks[index] = 0u;
+    }
+    engine.ui_dirty_elements.clear();
+}
+
 /** Use only when the mutation affects exactly these records. The Window can then
  * publish them without copying unrelated nodes, including retained detached trees. */
 inline void mark_ui_records_changed(Engine& engine, std::initializer_list<UiElementHandle> handles,
                                     bool style_changed = false) {
     mark_ui_changed(engine, style_changed);
     ++engine.ui_record_revision;
-    for (const auto handle : handles)
-        if (handle.value != invalid_handle)
+    for (const auto handle : handles) {
+        if (handle.value != invalid_handle) {
             handle_at(engine.ui_elements, handle).record_revision = engine.ui_record_revision;
+            note_ui_dirty_element(engine, handle.value);
+        }
+    }
 }
 
 /** Reconstructs the live generational handle for a UI element slot, or an invalid handle if absent/retired. */
@@ -6920,9 +7220,13 @@ inline void retire_render_target_record(Engine& engine, RenderTargetHandle handl
 /** Stores a UI element record in a retired slot (at the next generation) or appends one. */
 inline UiElementHandle store_ui_element_record(Engine& engine, UiElementRecord record) {
     record.retired = false;
+    const bool is_form = ui_display_edits_record(record);
     const auto slot = detail::allocate_generational_slot(
         engine.ui_elements, engine.free_ui_element_slots, std::move(record),
         "Native UI element handle space exhausted.");
+    note_ui_dirty_element(engine, slot.index);
+    if (is_form)
+        detail::note_slot_once(engine.ui_form_marks, engine.ui_form_elements, slot.index);
     return UiElementHandle{slot.index, slot.generation};
 }
 
@@ -6938,6 +7242,7 @@ inline void retire_ui_element_record(Engine& engine, UiElementHandle handle) {
     *found = UiElementRecord{};
     found->generation = generation;
     found->retired = true;
+    note_ui_dirty_element(engine, handle.value);
     if (has_next_generation(generation))
         engine.free_ui_element_slots.push_back(handle.value);
 }
@@ -7123,6 +7428,7 @@ inline RenderTexture retained_render_texture(Engine& engine, RenderTextureRef re
     if (reference.source == RenderTextureSource::transmission_depth &&
         transmission_uses_geometry_depth(handle_at(engine.frame_tasks, reference.task))) {
         // Geometry attachments are built at the frame extent, not the colour target's descriptor size.
+        ensure_canvas_box(engine);
         facade.width = static_cast<std::uint32_t>(engine.options.width);
         facade.height = static_cast<std::uint32_t>(engine.options.height);
     }
@@ -7881,35 +8187,6 @@ inline void offer_retired_mesh_slot(Engine& engine, MeshHandle mesh) {
     }
 }
 
-/**
- * A share of `mesh`'s name lease for a table that keeps reading it after
- * `removeFromScene` (`MeshNameLease`). A retired mesh named again takes its
- * slot back if it was offered; one whose slot a later mesh already took
- * refuses, as every touch through such a kept handle does.
- */
-inline MeshName name_mesh(Engine& engine, MeshHandle mesh) {
-    MeshRecord& record = handle_at(engine.meshes, mesh);
-    if (MeshName shared = record.names.lock()) {
-        return shared;
-    }
-    if (record.slot_offered) {
-        std::erase(engine.free_mesh_slots, mesh.value);
-        record.slot_offered = false;
-    }
-    MeshName lease = std::make_shared<const MeshNameLease>(engine, mesh.value, mesh.generation);
-    record.names = lease;
-    return lease;
-}
-
-inline std::vector<MeshName> name_meshes(Engine& engine, const std::vector<MeshHandle>& meshes) {
-    std::vector<MeshName> names;
-    names.reserve(meshes.size());
-    for (const MeshHandle mesh : meshes) {
-        names.push_back(name_mesh(engine, mesh));
-    }
-    return names;
-}
-
 /** Offers the slots of the retired meshes whose last table name ended. */
 inline void reclaim_mesh_names(Engine& engine) {
     ReleasedMeshNames& released = *engine.released_mesh_names;
@@ -7918,6 +8195,58 @@ inline void reclaim_mesh_names(Engine& engine) {
         released.pop_back();
         offer_retired_mesh_slot(engine, MeshHandle{slot, generation});
     }
+}
+
+/**
+ * A share of `mesh`'s name lease for a table or boxed program value that keeps
+ * reading it after `removeFromScene` (`MeshNameLease`). A live record keeps its
+ * own share (`live_name`) so transient boxes reuse one lease; a retired mesh
+ * named again drains pending releases and takes its slot back if it was offered.
+ */
+inline MeshName name_mesh_record(Engine& engine, MeshRecord& record, MeshHandle mesh) {
+    if (MeshName shared = record.names.lock()) {
+        return shared;
+    }
+    if (record.retired) {
+        reclaim_mesh_names(engine);
+    }
+    if (record.slot_offered) {
+        std::erase(engine.free_mesh_slots, mesh.value);
+        record.slot_offered = false;
+    }
+    MeshName lease = std::make_shared<const MeshNameLease>(engine, mesh.value, mesh.generation);
+    record.names = lease;
+    if (!record.retired) {
+        record.live_name = lease;
+    }
+    return lease;
+}
+
+inline MeshName name_mesh(Engine& engine, MeshHandle mesh) {
+    return name_mesh_record(engine, handle_at(engine.meshes, mesh), mesh);
+}
+
+/** `name_mesh` for a handle that may be stale: no name once a later mesh took the slot. */
+inline MeshName find_mesh_name(Engine& engine, MeshHandle mesh) {
+    MeshRecord* record = handle_find(engine.meshes, mesh);
+    return record ? name_mesh_record(engine, *record, mesh) : MeshName{};
+}
+
+/**
+ * What a boxed mesh (`ir::EngineObject`) holds and exposes to weak collections;
+ * defined alongside `ir::detail::reads_engine()` in `ir_engine.hpp`.
+ */
+[[nodiscard]] inline MeshName engine_object_lease(const MeshHandle& mesh);
+[[nodiscard]] inline std::optional<std::weak_ptr<const void>>
+engine_object_weak_identity(const MeshHandle& mesh);
+
+inline std::vector<MeshName> name_meshes(Engine& engine, const std::vector<MeshHandle>& meshes) {
+    std::vector<MeshName> names;
+    names.reserve(meshes.size());
+    for (const MeshHandle mesh : meshes) {
+        names.push_back(name_mesh(engine, mesh));
+    }
+    return names;
 }
 
 /**
@@ -7969,6 +8298,7 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
         stored_mesh_composition_row(engine, record.composition_feature_row);
     // A clone copies its source's record, not the tables naming the source.
     record.names.reset();
+    record.live_name.reset();
     reclaim_mesh_names(engine);
     if (!engine.free_mesh_slots.empty()) {
         const std::uint32_t slot = engine.free_mesh_slots.back();
@@ -8005,6 +8335,7 @@ inline void retire_mesh_record(
         return;
     }
     record.retired = true;
+    record.live_name.reset();
     const std::uint32_t geometry = std::exchange(record.geometry, invalid_handle);
     if (geometry < engine.geometries.size()) {
         ModelGeometry& shared = engine.geometries[geometry];
@@ -8304,6 +8635,7 @@ inline void install_surface_resize(Engine& engine, void (*resize_surface)(Engine
 
 /** `resizeEngine`: native frame heads refresh extents; an installed resize runs here too. */
 inline void resize_engine(Engine& engine) {
+    ensure_canvas_box(engine);
     if (engine.resize_surface)
         engine.resize_surface(engine);
 }
@@ -9319,11 +9651,12 @@ template <class Visit> void visit_composited_scenes(const Engine& engine, Visit 
  * store, which `setSurfaceSize` and each frame's `_refreshScRT` keep it at. Another target's is
  * its frame-graph-built attachment's, which no native record holds.
  */
-[[nodiscard]] inline double swapchain_render_target_extent(const Engine& engine,
+[[nodiscard]] inline double swapchain_render_target_extent(Engine& engine,
                                                            RenderTargetHandle target, bool height) {
     if (!is_swapchain_target(engine, target))
         throw std::runtime_error(
             "RenderTarget._width and _height are read only on the swapchain target.");
+    ensure_canvas_box(engine);
     return static_cast<double>(height ? engine.options.height : engine.options.width);
 }
 
@@ -10025,7 +10358,12 @@ inline void refresh_world_matrix_providers(Engine& engine) {
         const MeshRecord* record = current_mesh_record(engine, mesh);
         return !record || !record->provider_version;
     });
-    const std::vector<MeshHandle> meshes = engine.provider_meshes;
+    std::vector<MeshHandle> meshes = std::move(engine.provider_meshes_scratch);
+    auto restore_scratch = js::finally([&] {
+        meshes.clear();
+        engine.provider_meshes_scratch = std::move(meshes);
+    });
+    meshes.assign(engine.provider_meshes.begin(), engine.provider_meshes.end());
     for (const MeshHandle mesh : meshes) {
         const MeshRecord* polled = current_mesh_record(engine, mesh);
         if (!polled || !polled->provider_version)
@@ -10729,6 +11067,8 @@ inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,
                 linear_desc.scale_source = old_rt.scale_source;
                 linear_desc.width_ratio = old_rt.width_ratio;
                 linear_desc.height_ratio = old_rt.height_ratio;
+                linear_desc.scale_rounding = old_rt.scale_rounding;
+                linear_desc.resolve_surface_size = old_rt.resolve_surface_size;
             }
             const RenderTargetHandle linear_rt = create_render_target(engine, linear_desc);
             auto& linear_record = handle_at(engine.render_targets, linear_rt);

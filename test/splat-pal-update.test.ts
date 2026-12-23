@@ -60,6 +60,8 @@ test(
             return `void frame_${backend}(Recorder& recorder, const Engine& engine, ${pass}& pass,
             const std::array<float, 16>& frame_view, const CameraRecord* camera) {
             struct { Recorder* device; Recorder* queue; std::span<${pass}> splat_passes; } state{&recorder, &recorder, {&pass, 1}};
+            // The SDL hook stages into its row writer's upload batch.
+            [[maybe_unused]] struct { GpuBufferUploadBatch uploads; } rows{{&recorder}};
             const struct {
                 std::array<float, 16> view, projection;
                 std::array<float, 4> camera_position;

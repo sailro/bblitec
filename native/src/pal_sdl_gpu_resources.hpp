@@ -112,10 +112,15 @@ public:
     SdlSampledTextures(const SdlSampledTextures&) = delete;
     SdlSampledTextures& operator=(const SdlSampledTextures&) = delete;
     ~SdlSampledTextures() { clear(); }
-    SDL_GPUTextureSamplerBinding& append_shared_texture(std::shared_ptr<OwnedSdlTexture> image) {
+    void reserve(std::size_t count) {
+        bindings.reserve(count);
+        shared_images_.reserve(count);
+    }
+    SDL_GPUTextureSamplerBinding& append_shared_texture(std::shared_ptr<OwnedSdlTexture> image,
+                                                        SDL_GPUSampler* sampler = nullptr) {
         shared_images_.resize(bindings.size());
         shared_images_.push_back(std::move(image));
-        bindings.push_back({shared_images_.back()->get(), nullptr});
+        bindings.push_back({shared_images_.back()->get(), sampler});
         return bindings.back();
     }
     void append_borrowed_texture(std::shared_ptr<GpuTextureSource> image, SDL_GPUTexture* texture,
@@ -146,8 +151,6 @@ public:
                 continue;
             if (binding.texture && (i >= shared_images_.size() || !shared_images_[i]))
                 SDL_ReleaseGPUTexture(device_, binding.texture);
-            if (binding.sampler)
-                SDL_ReleaseGPUSampler(device_, binding.sampler);
         }
         bindings.clear();
         shared_images_.clear();

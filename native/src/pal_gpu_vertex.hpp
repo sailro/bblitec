@@ -165,6 +165,19 @@ DeformationUniforms build_deformation_uniforms(const MeshRecord& mesh);
  * The morph lanes carry the geometry's first two targets for the
  * vertex-attribute morph transport.
  */
+inline std::size_t mesh_gpu_vertex_count(const ModelGeometry& geometry) {
+    return (geometry.render_vertices_override ? *geometry.render_vertices_override
+                                              : geometry.vertices)
+        .size();
+}
+
+void pack_mesh_gpu_vertex_range(const ModelGeometry& geometry,
+                                [[maybe_unused]] const MeshRecord& mesh, std::size_t begin,
+                                std::size_t end, void* out);
+
+void pack_mesh_gpu_vertices(const ModelGeometry& geometry, [[maybe_unused]] const MeshRecord& mesh,
+                            void* out);
+
 std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
                                          [[maybe_unused]] const MeshRecord& mesh);
 

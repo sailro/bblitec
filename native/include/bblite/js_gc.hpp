@@ -2,14 +2,26 @@
 
 #include <bblite/teardown.hpp>
 
+// A function kept out of line (a cold path, or one its inlined callers only
+// call): MSVC's spelling, else the GNU attribute clang and GCC read.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BBLITE_NOINLINE __declspec(noinline)
+#else
+#define BBLITE_NOINLINE [[gnu::noinline]]
+#endif
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <list>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -54,10 +66,10 @@ struct Registry {
 inline thread_local Registry registry;
 
 struct Node {
-    static constexpr std::size_t no_graph_index = ~std::size_t{0};
-    std::size_t registry_index = 0;
-    std::size_t graph_index = no_graph_index;
-    std::size_t incoming = 0;
+    static constexpr std::uint32_t no_graph_index = ~std::uint32_t{0};
+    std::uint32_t registry_index = 0;
+    std::uint32_t graph_index = no_graph_index;
+    std::uint32_t incoming = 0;
     bool reachable = false;
     bool payload_alive = false;
     bool linked = false;
@@ -65,8 +77,10 @@ struct Node {
     /** Registers the node; only registered nodes count toward the collection cadence. */
     void attach() {
         const auto index = registry.nodes.size();
+        if (index >= no_graph_index)
+            throw std::bad_alloc();
         registry.nodes.push_back(this);
-        registry_index = index;
+        registry_index = static_cast<std::uint32_t>(index);
         linked = true;
         ++registry.total_allocations;
     }
@@ -91,6 +105,29 @@ struct Node {
     virtual const std::weak_ptr<const void>* shared_owner_ptr() const noexcept { return nullptr; }
     virtual std::weak_ptr<const void> weak_owner() const noexcept { return shared_owner(); }
     virtual const void* payload_address() const noexcept { return nullptr; }
+};
+
+/** Intrusive single-threaded reference-counted GC node base. */
+struct CountedNode : Node {
+    std::size_t count = 1;
+    ~CountedNode() override = default;
+    virtual void destroy_self() noexcept = 0;
+
+    std::size_t owners() const noexcept override { return count; }
+    void retain() noexcept {
+        if (count == 0 || count == std::numeric_limits<std::size_t>::max())
+            std::terminate();
+        ++count;
+    }
+    void release() noexcept {
+        if (count == 0)
+            std::terminate();
+        if (--count == 0)
+            destroy_counted();
+    }
+    BBLITE_NOINLINE void destroy_counted() noexcept { destroy_self(); }
+    void pin() noexcept override { retain(); }
+    void unpin() noexcept override { release(); }
 };
 using SharedNodes = std::vector<std::pair<std::weak_ptr<const void>, Node*>>;
 
@@ -397,52 +434,121 @@ template <typename T> struct SharedBlock final : Node {
 };
 } // namespace gc
 
+/**
+ * A heap block one thread owns until it exits. Thread storage is copied whole
+ * for every thread at its start, so a table most threads never touch lives in
+ * a block instead, behind a pointer in thread storage: created at its first
+ * use on the thread and retired with it, newest first.
+ */
+struct ThreadBlock {
+    /** Clears the thread's pointer to the block, then frees it. */
+    using Retire = void (*)(ThreadBlock*) noexcept;
+    ThreadBlock* next = nullptr;
+    Retire retire = nullptr;
+};
+
+namespace detail {
+
+/** Set once the thread retired its blocks: a block made later finds no owner. */
+inline thread_local bool thread_blocks_retired = false;
+
+struct ThreadBlocks {
+    ThreadBlock* newest = nullptr;
+    ~ThreadBlocks() {
+        thread_blocks_retired = true;
+        while (newest != nullptr) {
+            ThreadBlock* block = std::exchange(newest, newest->next);
+            block->retire(block);
+        }
+    }
+};
+
+} // namespace detail
+
+/**
+ * Hands a new block to the thread, which retires it at its exit; false, the
+ * block staying the caller's, once the thread retired its blocks.
+ */
+[[nodiscard]] inline bool adopt_thread_block(ThreadBlock& block,
+                                             ThreadBlock::Retire retire) noexcept {
+    if (detail::thread_blocks_retired)
+        return false;
+    static thread_local detail::ThreadBlocks blocks;
+    block.retire = retire;
+    block.next = std::exchange(blocks.newest, &block);
+    return true;
+}
+
 namespace detail {
 
 /**
- * Heap allocations the thread's recycled lists hold: every kept item and each
- * list's own storage. Allocation accounting subtracts it, so memory a list
- * keeps for reuse is not counted as outstanding.
+ * What allocation accounting subtracts from the heap's outstanding allocations,
+ * so memory kept for reuse is not counted and a node counts as one allocation
+ * wherever its block comes from: the thread's recycled lists (each list's own
+ * block and every kept item, with its retained buffer if any) and its node
+ * chunks (each chunk and the thread's hold on them, less one per block carved
+ * and not yet freed, so the count wraps below zero). A thread counts what it
+ * does: blocks freed on another thread leave both threads' counts off by them.
  */
 inline thread_local std::size_t recycled_allocations_held = 0;
+
+/** RAII guard that retains a `gc::CountedNode` for the duration of a call. */
+struct CountedNodeGuard {
+    gc::CountedNode* node = nullptr;
+    explicit CountedNodeGuard(gc::CountedNode* target) noexcept : node(target) {
+        if (node)
+            node->retain();
+    }
+    CountedNodeGuard(const CountedNodeGuard&) = delete;
+    CountedNodeGuard& operator=(const CountedNodeGuard&) = delete;
+    ~CountedNodeGuard() noexcept {
+        if (node)
+            node->release();
+    }
+};
 
 /**
  * One thread's free list of `Item`s of one kind, keeping at most `Kept`, so
  * the cells, records and containers a frame creates and drops reuse their
  * memory instead of reaching the heap each time. `Free` releases an item the
  * list does not keep. An item released on another thread joins that
- * thread's list.
+ * thread's list. Inline fixed storage keeps a list one allocation, which the
+ * thread's first release of an item makes (`recycled_list`).
  */
 template <typename Item, std::size_t Kept, typename Free> struct RecycledList {
-    RecycledList() {
-        items.reserve(Kept);
-        ++recycled_allocations_held;
-    }
+    RecycledList() noexcept = default;
     RecycledList(const RecycledList&) = delete;
     RecycledList& operator=(const RecycledList&) = delete;
     ~RecycledList() {
-        for (Item* item : items)
-            Free{}(item);
-        recycled_allocations_held -= items.size() + 1;
+        for (std::size_t i = 0; i < count; ++i)
+            Free{}(items[i]);
+        recycled_allocations_held -= held_allocations;
     }
     /** A kept item, or null. */
     [[nodiscard]] Item* take() noexcept {
-        if (items.empty())
+        if (count == 0)
             return nullptr;
-        Item* item = items.back();
-        items.pop_back();
-        --recycled_allocations_held;
-        return item;
+        --count;
+        const std::size_t allocs = item_allocs[count];
+        held_allocations -= allocs;
+        recycled_allocations_held -= allocs;
+        return items[count];
     }
     /** Keeps `item` when there is room; the caller frees it otherwise. */
-    [[nodiscard]] bool keep(Item* item) noexcept {
-        if (items.size() >= Kept)
+    [[nodiscard]] bool keep(Item* item, std::uint8_t allocs = 1) noexcept {
+        if (count >= Kept)
             return false;
-        items.push_back(item); // Within the reserved capacity: no allocation.
-        ++recycled_allocations_held;
+        items[count] = item;
+        item_allocs[count] = allocs;
+        ++count;
+        held_allocations += allocs;
+        recycled_allocations_held += allocs;
         return true;
     }
-    std::vector<Item*> items;
+    std::array<Item*, Kept> items{};
+    std::array<std::uint8_t, Kept> item_allocs{};
+    std::size_t count = 0;
+    std::size_t held_allocations = 0;
 };
 
 // The thread's list, reached through a trivially destructible pointer so a
@@ -451,25 +557,66 @@ template <typename Item, std::size_t Kept, typename Free> struct RecycledList {
 template <typename List> inline thread_local List* thread_list = nullptr;
 template <typename List> inline thread_local bool thread_list_retired = false;
 
-template <typename List> struct ThreadListOwner {
+template <typename List> struct ThreadListOwner final : ThreadBlock {
     List list;
-    ~ThreadListOwner() {
-        thread_list<List> = nullptr;
-        thread_list_retired<List> = true;
-    }
 };
 
-/** The thread's list, created on first use; null once the thread is tearing down. */
-template <typename List> [[nodiscard]] List* recycled_list() {
-    if (thread_list<List> == nullptr && !thread_list_retired<List>) {
-        static thread_local ThreadListOwner<List> owner;
-        thread_list<List> = &owner.list;
+/**
+ * Creates the thread's recycled list, out of line, as a block of the thread
+ * (`ThreadBlock`): one list per item type would otherwise fill thread storage.
+ * Null where no memory is left, or once the thread retired its blocks.
+ */
+template <typename List> [[nodiscard]] BBLITE_NOINLINE List* init_recycled_list() noexcept {
+    auto* owner = new (std::nothrow) ThreadListOwner<List>;
+    if (owner == nullptr)
+        return nullptr;
+    // The pointer clears before the list frees its items: an item whose
+    // release reaches this list again is freed directly.
+    const auto retire = [](ThreadBlock* block) noexcept {
+        thread_list<List> = nullptr;
+        thread_list_retired<List> = true;
+        --recycled_allocations_held;
+        delete static_cast<ThreadListOwner<List>*>(block);
+    };
+    if (!adopt_thread_block(*owner, retire)) {
+        delete owner;
+        thread_list_retired<List> = true;
+        return nullptr;
     }
+    ++recycled_allocations_held;
+    thread_list<List> = &owner->list;
     return thread_list<List>;
 }
 
+/**
+ * The thread's list for an item to release, created by the first release;
+ * null once the thread is tearing down.
+ */
+template <typename List> [[nodiscard]] List* recycled_list() noexcept {
+    if (thread_list<List> != nullptr) [[likely]]
+        return thread_list<List>;
+    if (thread_list_retired<List>) [[unlikely]]
+        return nullptr;
+    return init_recycled_list<List>();
+}
+
+/**
+ * An item the thread's list keeps, or null. A list no release created keeps
+ * none, and a take creates none: an allocation reaches the heap for its item
+ * alone.
+ */
+template <typename List> [[nodiscard]] auto* take_recycled() noexcept {
+    List* list = thread_list<List>;
+    return list != nullptr ? list->take() : nullptr;
+}
+
+/** Heap storage aligned to `align`, allocated out-of-line from `js_gc_impl.inl`. */
+[[nodiscard]] BBLITE_GC_INLINE void* allocate_heap_bytes(std::size_t bytes, std::size_t align);
+/** Frees storage returned by `allocate_heap_bytes` with the same `align`. */
+BBLITE_GC_INLINE void free_heap_bytes(void* block, std::size_t align) noexcept;
+
 template <typename T> struct FreeBlock {
-    void operator()(T* block) const noexcept { std::allocator<T>{}.deallocate(block, 1); }
+    void operator()(T* block) const noexcept { free_heap_bytes(block, alignof(T)); }
 };
 
 /**
@@ -477,6 +624,191 @@ template <typename T> struct FreeBlock {
  * or a control block alone). The rebound block type owns its allocation contract.
  */
 template <typename T, typename Tag> struct RecycledBlocks : RecycledList<T, 128, FreeBlock<T>> {};
+
+/**
+ * A chunk of the heap a thread carves its fresh `gc::Node` blocks from, where
+ * its recycled lists are empty (a program's start): one heap allocation for
+ * hundreds of nodes. Each block is preceded by its chunk's address, so any
+ * thread frees it to its chunk, never to the heap; the chunk returns to the
+ * heap once all its blocks are freed and its thread carves from it no more.
+ */
+struct NodeChunk {
+    /** What `blocks` counts while the chunk's thread carves from it. */
+    static constexpr std::uint32_t carving = std::uint32_t{1} << 30;
+    /**
+     * The blocks carved and not yet freed, plus `carving` while the chunk's
+     * thread carves from it: that thread counts what it carves by itself
+     * (`NodeCarver::carved`) and settles the two when it leaves the chunk,
+     * so a carve writes nothing shared. The chunk is freed at zero.
+     */
+    std::atomic<std::uint32_t> blocks{carving};
+};
+
+inline constexpr std::size_t node_chunk_bytes = std::size_t{64} * 1024;
+/** A larger block is the heap's: its chunk would end with too much unused. */
+inline constexpr std::size_t node_chunk_block_bytes = 2048;
+/**
+ * The fresh nodes a thread takes from the heap before its first chunk: a
+ * thread that makes a few nodes never holds a chunk.
+ */
+inline constexpr std::uint32_t node_chunk_warmup = 256;
+
+/** A thread's carving, the only part of it in thread storage. */
+struct NodeCarver {
+    NodeChunk* chunk = nullptr;
+    /** Bytes of `chunk` carved, its header included. */
+    std::uint32_t used = 0;
+    /** Blocks carved from `chunk`. */
+    std::uint32_t carved = 0;
+    /** Fresh nodes taken from the heap, up to `node_chunk_warmup`. */
+    std::uint32_t fresh = 0;
+    /** The thread leaves its chunk at its exit (a `ThreadBlock`). */
+    bool adopted = false;
+    /** The thread retired its blocks: its fresh nodes are the heap's. */
+    bool retired = false;
+};
+inline thread_local NodeCarver node_carver;
+
+/** Takes `count` off a chunk's blocks, freeing the chunk with the last. */
+inline void release_node_chunk(NodeChunk* chunk, std::uint32_t count) noexcept {
+    if (chunk->blocks.fetch_sub(count, std::memory_order_acq_rel) != count)
+        return;
+    std::destroy_at(chunk);
+    ::operator delete(chunk);
+    --recycled_allocations_held;
+}
+
+/** The bytes before a node block that hold its chunk's address. */
+inline constexpr std::size_t node_block_header_bytes = sizeof(NodeChunk*);
+
+/** The chunk a node block was carved from, kept before it; null for a block of the heap. */
+[[nodiscard]] inline NodeChunk* node_block_chunk(const void* block) noexcept {
+    NodeChunk* chunk;
+    std::memcpy(&chunk, static_cast<const std::byte*>(block) - node_block_header_bytes,
+                node_block_header_bytes);
+    return chunk;
+}
+
+inline void set_node_block_chunk(void* block, NodeChunk* chunk) noexcept {
+    std::memcpy(static_cast<std::byte*>(block) - node_block_header_bytes, &chunk,
+                node_block_header_bytes);
+}
+
+/** A node block of the heap: `align` bytes before it keep it aligned and hold no chunk. */
+[[nodiscard]] BBLITE_GC_INLINE void* allocate_heap_node(std::size_t bytes, std::size_t align);
+/** Frees a node block of the heap, whose storage starts `align` bytes before it. */
+BBLITE_GC_INLINE void free_heap_node(void* block, std::size_t align) noexcept;
+
+/** A block carved from the thread's chunk; null where it has none, or no room in it. */
+[[nodiscard]] inline void* carve_node(NodeCarver& carver, std::size_t bytes,
+                                      std::size_t align) noexcept {
+    if (carver.chunk == nullptr)
+        return nullptr;
+    const std::size_t at = (carver.used + node_block_header_bytes + align - 1) & ~(align - 1);
+    if (at + bytes > node_chunk_bytes)
+        return nullptr;
+    void* block = reinterpret_cast<std::byte*>(carver.chunk) + at;
+    set_node_block_chunk(block, carver.chunk);
+    carver.used = static_cast<std::uint32_t>(at + bytes);
+    ++carver.carved;
+    --recycled_allocations_held;
+    return block;
+}
+
+/**
+ * A node block where the thread's chunk has no room: from its next chunk,
+ * the full one left to the blocks carved from it. A thread still in its
+ * warm-up, or one that retired its blocks, takes the block from the heap.
+ */
+[[nodiscard]] BBLITE_NOINLINE BBLITE_GC_INLINE void* allocate_node_slow(std::size_t bytes,
+                                                                        std::size_t align);
+
+/** Frees a node block: to its chunk, or to the heap it came from. */
+inline void free_node_storage(void* block, std::size_t align) noexcept {
+    if (NodeChunk* chunk = node_block_chunk(block)) {
+        ++recycled_allocations_held;
+        release_node_chunk(chunk, 1);
+        return;
+    }
+    free_heap_node(block, align);
+}
+
+/**
+ * Whether a node block's storage holds its chunk before it. A block aligned
+ * past what the heap gives by default is the aligned heap's alone.
+ */
+template <typename Block>
+inline constexpr bool node_block_chunked = alignof(Block) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+/** The alignment of a block and of the chunk address before it. */
+template <typename Block>
+inline constexpr std::size_t node_block_align = std::max(alignof(Block), alignof(NodeChunk*));
+
+/** Storage for a fresh node block. */
+template <typename Block> [[nodiscard]] Block* allocate_node() {
+    if constexpr (!node_block_chunked<Block>) {
+        return std::allocator<Block>{}.allocate(1);
+    } else if constexpr (sizeof(Block) > node_chunk_block_bytes) {
+        return static_cast<Block*>(allocate_heap_node(sizeof(Block), node_block_align<Block>));
+    } else {
+        NodeCarver& carver = node_carver;
+        if (void* block = carve_node(carver, sizeof(Block), node_block_align<Block>)) [[likely]]
+            return static_cast<Block*>(block);
+        return static_cast<Block*>(allocate_node_slow(sizeof(Block), node_block_align<Block>));
+    }
+}
+
+/** Frees the storage `allocate_node` gave, on any thread. */
+template <typename Block> void free_node(Block* block) noexcept {
+    if constexpr (!node_block_chunked<Block>)
+        std::allocator<Block>{}.deallocate(block, 1);
+    else
+        free_node_storage(block, node_block_align<Block>);
+}
+
+template <typename Block> struct FreeNode {
+    void operator()(Block* block) const noexcept { free_node(block); }
+};
+
+/** The destroyed `gc::Node` blocks of one type a thread keeps, each freed by `free_node`. */
+template <typename Block, typename Tag>
+struct RecycledNodes : RecycledList<Block, 128, FreeNode<Block>> {};
+
+/** Destroys a recycled `gc::Node` block and returns its raw storage to the thread's pool. */
+template <typename Block, typename Tag = Block>
+inline void destroy_recycled_node(Block* block) noexcept {
+    block->~Block();
+    auto* list = recycled_list<RecycledNodes<Block, Tag>>();
+    if (list != nullptr && list->keep(block))
+        return;
+    free_node(block);
+}
+
+/** Allocates, constructs, and (when traceable) GC-attaches a recycled `gc::Node` block. */
+template <typename Block, typename Tag, bool Traceable, typename... Args>
+[[nodiscard]] BBLITE_NOINLINE inline Block* create_recycled_node(Args&&... args) {
+    Block* raw = take_recycled<RecycledNodes<Block, Tag>>();
+    if (raw == nullptr)
+        raw = allocate_node<Block>();
+    Block* built = nullptr;
+    try {
+        built = ::new (static_cast<void*>(raw)) Block(std::forward<Args>(args)...);
+    } catch (...) {
+        // An allocation creates no list, also where its construction fails.
+        auto* list = thread_list<RecycledNodes<Block, Tag>>;
+        if (list == nullptr || !list->keep(raw))
+            free_node(raw);
+        throw;
+    }
+    if constexpr (Traceable) {
+        try {
+            built->attach();
+        } catch (...) {
+            built->destroy_self();
+            throw;
+        }
+    }
+    return built;
+}
 
 /** Shared-block memory drawn from and returned to the thread's list for `Tag`. */
 template <typename T, typename Tag> struct RecycledBlockAllocator {
@@ -489,18 +821,20 @@ template <typename T, typename Tag> struct RecycledBlockAllocator {
     };
     [[nodiscard]] T* allocate(std::size_t count) {
         if (count == 1) {
-            if (auto* list = recycled_list<RecycledBlocks<T, Tag>>()) {
-                if (T* block = list->take())
-                    return block;
-            }
+            if (T* block = take_recycled<RecycledBlocks<T, Tag>>())
+                return block;
         }
-        return std::allocator<T>{}.allocate(count);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw std::bad_array_new_length();
+        return static_cast<T*>(allocate_heap_bytes(count * sizeof(T), alignof(T)));
     }
     void deallocate(T* block, std::size_t count) noexcept {
-        auto* list = thread_list<RecycledBlocks<T, Tag>>;
-        if (count == 1 && list != nullptr && list->keep(block))
-            return;
-        std::allocator<T>{}.deallocate(block, count);
+        if (count == 1) {
+            auto* list = recycled_list<RecycledBlocks<T, Tag>>();
+            if (list != nullptr && list->keep(block))
+                return;
+        }
+        free_heap_bytes(block, alignof(T));
     }
     template <typename U>
     [[nodiscard]] friend bool operator==(const RecycledBlockAllocator&,

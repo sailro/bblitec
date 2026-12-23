@@ -70,6 +70,9 @@ test("geometry stays local: shader draws share one world record and a mesh uploa
         ${cppRecord(shared, "struct GpuVertex {")}
         ${[
             "std::array<float, 16> mesh_block_world(",
+            "inline std::size_t mesh_gpu_vertex_count(",
+            "void pack_mesh_gpu_vertex_range(",
+            "void pack_mesh_gpu_vertices(",
             "std::vector<GpuVertex> mesh_gpu_vertices(",
             "inline std::optional<std::array<float, 16>> shader_world_view(",
         ]
@@ -79,27 +82,49 @@ test("geometry stays local: shader draws share one world record and a mesh uploa
         ${cppRecord(shared, "struct ShaderDrawMatrices {")}
         ${cppFunction(shared, "ShaderPassMatrices shader_packet_published_matrices(")}
         ${cppFunction(shared, "bool block_is_shared_scene_matrix(")}
-        ${cppFunction(shared, "void shader_stage_block_floats(")}
+        ${[
+            "inline const std::vector<float>& synced_shader_uniform_values(",
+            "constexpr std::uint32_t shader_system_uniform_float_count(",
+            "void shader_stage_block_gather_custom(",
+            "void shader_stage_block_write_system(",
+            "void shader_stage_block_floats(",
+        ]
+            .map((signature) => cppFunction(shared, signature))
+            .join("\n")}
         ${shared.slice(shared.indexOf("struct SharedGeometryIdentity {"), shared.lastIndexOf("/**", shared.indexOf("inline void release_shared_user(")))}
         ${cppFunction(shared, "SharedGeometryIdentity shared_geometry_identity(")}
     }`,
     );
+    // A consumer's publishing site: the shared record, a named local or an
+    // optional the SDL_GPU no-discard guard and draw encoder fill on demand,
+    // then the pass published through its `apply`.
+    const publishingSite =
+        /(?:const ShaderDrawMatrices \w+\(|\b(\w+)\.emplace\()[^;]*;\s*(?:const ShaderPassMatrices )?(\w+) =\s*shader_packet_published_matrices\([^;]*;/g;
     const consumers: string[] = [];
-    for (const source of [
-        sceneBackendSource("sdl"),
-        sceneBackendSource("dawn"),
-        readFileSync("native/src/pal_render_capture.hpp", "utf8"),
-    ]) {
-        let offset = 0;
-        while (true) {
-            const start = source.indexOf(
-                "const ShaderDrawMatrices shader_matrices(",
-                offset,
-            );
-            if (start < 0) break;
-            const apply = source.indexOf("shader_matrices.apply(", start),
-                end = source.indexOf(";", apply) + 1;
-            assert.ok(apply > start && end > apply);
+    for (const [source, sites] of [
+        [sceneBackendSource("sdl"), 3],
+        [sceneBackendSource("dawn"), 1],
+        [readFileSync("native/src/pal_render_capture.hpp", "utf8"), 1],
+    ] as const) {
+        const matches = [...source.matchAll(publishingSite)];
+        // Every pass a consumer publishes is one of these sites.
+        assert.equal(matches.length, sites);
+        assert.equal(
+            source.match(/shader_packet_published_matrices\(/g)?.length,
+            sites,
+        );
+        for (const match of matches) {
+            const [site, optionalRecord, published] = match;
+            assert.ok(published);
+            // An on-demand site assigns locals its function declares.
+            const publishedType = new RegExp(
+                `(std::optional<ShaderPassMatrices>|ShaderPassMatrices)&? ${published}\\b`,
+            ).exec(source)?.[1];
+            assert.ok(publishedType);
+            const locals =
+                optionalRecord === undefined
+                    ? ""
+                    : `std::optional<ShaderDrawMatrices> ${optionalRecord}; ${publishedType} ${published}{};`;
             // Each consumer names the scene it draws under differently.
             consumers.push(`std::vector<float> pack_${consumers.length}(const Engine& engine, const ShaderPassMatrices& pass_matrices,
                 const upstream::ShaderVariantStageBlock& block, const MaterialRecord& material) {
@@ -112,15 +137,18 @@ test("geometry stays local: shader draws share one world record and a mesh uploa
                 const Scene scene{};
                 [[maybe_unused]] const Scene& draw_context = scene;
                 [[maybe_unused]] const Scene* pass_scene = &scene;
-                ${source.slice(start, end)}
-                std::vector<float> values; shader_stage_block_floats(block, shader_pass_matrices, material, values); return values;
+                ${locals}
+                ${site}
+                std::vector<float> values; shader_stage_block_floats(block, published_pass(${published}), material, values); return values;
             }`);
-            offset = end;
         }
     }
     writeFileSync(
         join(output, "shader-consumers.hpp"),
-        consumers.join("\n") +
+        `inline const ShaderPassMatrices& published_pass(const ShaderPassMatrices& pass) { return pass; }
+        inline const ShaderPassMatrices& published_pass(const std::optional<ShaderPassMatrices>& pass) { return pass.value(); }
+        ` +
+            consumers.join("\n") +
             `\nconst std::array packers{${consumers.map((_, index) => `pack_${index}`).join(",")}};`,
     );
     // The per-frame row sync that makes no vertex write for a transform is

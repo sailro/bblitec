@@ -255,7 +255,7 @@ row.insertAdjacentElement("afterend", deep);`,
     );
     assert.match(cpp, /ui_clone_node\([^;]+, false\)/);
     assert.match(cpp, /ui_clone_node\([^;]+, true\)/);
-    assert.match(cpp, /nullable_engine\(bbl::ui_insert_adjacent_element\(/);
+    assert.match(cpp, /optional_engine\(bbl::ui_insert_adjacent_element\(/);
     buildIrNative(t, "ir-browser-native/copy", cpp, manifest.features, {
         flags: HEADLESS_REALM_FLAGS,
     });
@@ -1683,11 +1683,11 @@ install(".b{color:blue}", false);`,
     assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
     assert.match(
         cpp,
-        /\[\]\(const bbl::ir::Value& bbl_target,.*unbox_engine<bbl::UiElementHandle>\(bbl_target,/,
+        /\[\]\(const std::optional<bbl::UiElementHandle>& bbl_target,.*const auto bbl_style_el = bbl::ir::present_optional\(bbl_target,/,
     );
     assert.match(
         cpp,
-        /bbl_sheet_0\(\w+_sheet, \w+_css\);[\s\S]*co_await[\s\S]*bbl_sheet_0\(\w+_sheet, \w+_css\);/,
+        /bbl_sheet_0\(\w+_sheet, \w+_css, "[^"]+"\);[\s\S]*co_await[\s\S]*bbl_sheet_0\(\w+_sheet, \w+_css, "[^"]+"\);/,
     );
     buildIrNative(t, "ir-browser-native/async-styles", cpp, manifest.features, {
         flags: HEADLESS_REALM_FLAGS,
@@ -1777,7 +1777,8 @@ document.body.append(button);
         { fileName: "dom-sheet.ts" },
     );
     for (const pattern of [
-        /bbl::ui_clear_style_rules\([\w:]+\(\), \w+sheet[^;]*\); bbl::ui_add_class_style\([\w:]+\(\), \w+sheet[^;]*, "toggle", "color:#102030;"\);/,
+        // The sheet's element is read once for its rules and its text.
+        /\{ const auto bbl_style_el = \w+sheet[^;]*; bbl::ui_clear_style_rules\([\w:]+\(\), bbl_style_el\); bbl::ui_add_class_style\([\w:]+\(\), bbl_style_el, "toggle", "color:#102030;"\);/,
         /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", listener_id, bbl::js::make_closure\(.+?\), false, false, /,
     ])
         assert.match(cpp, pattern);
@@ -1898,7 +1899,7 @@ new Swatches().build();
     assert.match(
         compileIrSource(swatches(""), { fileName: "dom-query-retained.ts" })
             .cpp,
-        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
+        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
     );
     // An element inserted that the program may not know still queries the retained tree at run time.
     assert.match(
@@ -1908,7 +1909,7 @@ new Swatches().build();
             ),
             { fileName: "dom-query-retained.ts" },
         ).cpp,
-        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
+        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
     );
     // An element's focus and blur on a node.
     const blurred = compileIrSource(
@@ -2159,15 +2160,29 @@ test("reads and writes an element's dataset as its data attributes", () => {
         assert.match(cpp, pattern);
 });
 
-test("unboxes an element held in a dynamic place, checked, for an element operation", () => {
-    const { cpp } = compileIrSource(
+test("unboxes an element held in an optional or dynamic place, checked, for an element operation", () => {
+    const optional = compileIrSource(
         engineProgram(`    let current: HTMLElement | null = null;
+    current = document.createElement("div");
+    current.setAttribute("data-x", "1");`),
+        { fileName: "dom-optional.ts" },
+    );
+    assert.match(
+        optional.cpp,
+        /std::optional<bbl::UiElementHandle> \w+current = std::optional<bbl::UiElementHandle>\(\);/,
+    );
+    assert.match(
+        optional.cpp,
+        /bbl::ui_set_attribute\(\w+, bbl::ir::present_optional\(\w+current, "[^"]*"\), "data-x", /,
+    );
+    const dynamic = compileIrSource(
+        engineProgram(`    let current: HTMLElement | null | undefined = null;
     current = document.createElement("div");
     current.setAttribute("data-x", "1");`),
         { fileName: "dom-boxed.ts" },
     );
     assert.match(
-        cpp,
+        dynamic.cpp,
         /bbl::ui_set_attribute\(\w+, bbl::ir::unbox_engine<bbl::UiElementHandle>\(\w+current, "[^"]*"\), "data-x", /,
     );
 });
@@ -2205,7 +2220,7 @@ test("sets, reads and removes style properties by name through the style rules",
     );
 });
 
-test("looks an element up by id as the element or null, held boxed", () => {
+test("looks an element up by id as an optional handle or null", () => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(`    const status = document.getElementById("status");
     status?.setAttribute("data-state", "ready");`),
@@ -2213,12 +2228,10 @@ test("looks an element up by id as the element or null, held boxed", () => {
     );
     assert.match(
         cpp,
-        /bbl::ir::Value \w+status = bbl::ir::nullable_engine\(bbl::ui_find_element_by_id\(\w+, std::string\("status"\)\)\);/,
+        /std::optional<bbl::UiElementHandle> \w+status = bbl::ir::optional_engine\(bbl::ui_find_element_by_id\(\w+, std::string\("status"\)\)\);/,
     );
-    assert.match(
-        cpp,
-        /bbl::ui_set_attribute\(\w+, bbl::ir::unbox_engine<bbl::UiElementHandle>\(/,
-    );
+    assert.match(cpp, /bbl::ui_set_attribute\(\w+, \(\*\w+\), "data-state", /);
+    assert.doesNotMatch(cpp, /unbox_engine<bbl::UiElementHandle>/);
     assert.ok(manifest.features.includes("ui:rml"));
     const page = compileIrSource(
         'console.log(document.getElementById("status"));\n',
@@ -2227,7 +2240,7 @@ test("looks an element up by id as the element or null, held boxed", () => {
     assert.match(page.cpp, /bbl::pal::run_window_application\(/);
     assert.match(
         page.cpp,
-        /bbl::ir::nullable_engine\(bbl::ui_find_element_by_id\(bbl::pal::window_document_engine\(\),/,
+        /bbl::ir::optional_engine\(bbl::ui_find_element_by_id\(bbl::pal::window_document_engine\(\),/,
     );
     assert.ok(page.manifest.features.includes("ui:rml"));
     assert.ok(!page.manifest.features.includes("input:dom"));
@@ -2304,8 +2317,8 @@ test("queries the document and elements by literal selectors as retained queries
         { fileName: "dom-queries.ts" },
     );
     for (const pattern of [
-        /bbl::ir::Value \w+first = bbl::ir::nullable_engine\(bbl::ui_query_element\(\w+, \{\}, \{\{\{bbl::UiSelectorRelation::/,
-        /bbl::ir::Value \w+inner = bbl::ir::nullable_engine\(bbl::ui_query_element\(\w+, \w+panel, \{/,
+        /std::optional<bbl::UiElementHandle> \w+first = bbl::ir::optional_engine\(bbl::ui_query_element\(\w+, \{\}, \{\{\{bbl::UiSelectorRelation::/,
+        /std::optional<bbl::UiElementHandle> \w+inner = bbl::ir::optional_engine\(bbl::ui_query_element\(\w+, \w+panel, \{/,
         /bbl::ui_query_element\(\w+, \w+panel, \{[^;]*"section"[^;]*, bbl::UiQueryMode::Closest\)/,
         /bbl::ui_matches_element\(\w+, \w+panel, \{[^;]*"open"/,
     ])
@@ -2651,7 +2664,9 @@ test("folds the page's query at generation in the engine stage", () => {
     for (const pattern of [
         /bool \w+shouldFreeze = true;/,
         /double \w+seekTimeParam = 1\.5;/,
-        /\w+missing = bbl::ir::Value\(bbl::js::Null\{\}\);/,
+        // A parameter the query lacks is null: no string, boxed as null.
+        /std::optional<std::string> \w+missing = std::optional<std::string>\(\);/,
+        /bbl::ir::box_optional\(\w+missing, true\)/,
     ])
         assert.match(cpp, pattern);
     // A read of a query built in place from a known text folds as well,

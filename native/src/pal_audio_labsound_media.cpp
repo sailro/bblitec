@@ -376,8 +376,8 @@ void begin_element_load(const AudioElement& element) {
     auto work = [path = key.first, rate = key.second] {
         return audio_decode_samples(read_binary_file(path), rate);
     };
-    start_native_job(std::move(work), [target, session, generation,
-                                       key = std::move(key)](NativeWork<Decoded>& job) mutable {
+    start_native_job_unordered(std::move(work), [target, session, generation, key = std::move(key)](
+                                                    NativeWork<Decoded>& job) mutable {
         Decoded decoded;
         try {
             decoded = job.get();

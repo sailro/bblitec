@@ -112,7 +112,11 @@ import {
     registerNodeMaterial,
     selectedBlockEmitters,
 } from "../compiler/node-material.js";
-import { RENDER_TARGET_DEPTH_SAMPLING } from "../compiler/render-target-options.js";
+import {
+    RENDER_TARGET_DEPTH_SAMPLING,
+    renderTargetRuntimeSizeCpp,
+    renderTargetSurfaceScaleCpp,
+} from "../compiler/render-target-options.js";
 import { sceneMaterialCreationCpp } from "../compiler/runtime-construction.js";
 import {
     shaderExternalTextureSlot,
@@ -278,7 +282,7 @@ import {
     knownString,
     objectUrlHandleCpp,
     patternUrls,
-    realmTextureLoadCpp,
+    realmLoadCpp,
     retainedClearColor,
     selectedUrls,
 } from "./engine-reach-ui.js";
@@ -1444,22 +1448,17 @@ export function recordsNothingPerCall(operation: EngineOperation): boolean {
     );
 }
 
-/** Spells runtime `{ width, height }` render-target extents from either an inline literal or a boxed size object. */
-function renderTargetRuntimeExtent(
+/** Spells direct unboxed `{ width, height }` or `{ canvas: { width, height } }` render-target extents. */
+function renderTargetDirectExtent(
     size: SpelledField | undefined,
-    site: ts.Node,
-): (axis: "width" | "height") => string {
+): (axis: "width" | "height") => string | undefined {
     return (axis) => {
         const direct = size?.field?.(axis)?.number?.();
         if (direct !== undefined) return renderTargetDimensionCpp(direct);
-        const canvasField = size?.field?.("canvas");
-        const canvasDirect = canvasField?.field?.(axis)?.number?.();
+        const canvasDirect = size?.field?.("canvas")?.field?.(axis)?.number?.();
         if (canvasDirect !== undefined)
             return renderTargetDimensionCpp(canvasDirect);
-        const boxed = size?.boxed?.();
-        if (boxed !== undefined)
-            return `([](const bbl::ir::Value& s) -> std::uint32_t { if (bbl::ir::is_engine<bbl::Engine*>(s) || bbl::ir::is_engine<bbl::StoredEngine>(s) || bbl::ir::is_engine<bbl::Surface>(s)) return 0u; bbl::ir::PropertyCache c0; const auto sv = bbl::ir::get(s, "surface", c0); if (!sv.is<bbl::ir::Undefined>() && !sv.is<bbl::ir::Null>()) return 0u; bbl::ir::PropertyCache c1; const auto cv = bbl::ir::get(s, "canvas", c1); bbl::ir::PropertyCache c2; const auto raw = (!cv.is<bbl::ir::Undefined>() && !cv.is<bbl::ir::Null>()) ? bbl::ir::get(cv, ${stringLiteral(axis)}, c2) : bbl::ir::get(s, ${stringLiteral(axis)}, c2); const double n = bbl::ir::to_number(raw); return n > 0.0 ? static_cast<std::uint32_t>(n) : 1u; }(${boxed}))`;
-        return refuse(site, `A render target's ${axis} is a number here.`);
+        return undefined;
     };
 }
 
@@ -1473,9 +1472,26 @@ function renderTargetRuntimeSpellings(
     const samples = bag.field?.("samples");
     const format = bag.field?.("format");
     return {
-        ...(allowExtent
-            ? { extent: renderTargetRuntimeExtent(size, site) }
-            : {}),
+        ...(allowExtent ? { extent: renderTargetDirectExtent(size) } : {}),
+        runtimeSize: (resolveExtents, alwaysScaledSurface) => {
+            if (resolveExtents && !allowExtent)
+                return refuse(
+                    site,
+                    "A surface render target cannot carry runtime extents.",
+                );
+            if (alwaysScaledSurface && size?.field?.("surface") !== undefined) {
+                const directScale = size.field("scale")?.number?.();
+                if (directScale !== undefined)
+                    return renderTargetSurfaceScaleCpp(directScale);
+            }
+            const boxed = size?.boxed?.();
+            if (boxed !== undefined)
+                return renderTargetRuntimeSizeCpp(boxed, resolveExtents);
+            return refuse(
+                site,
+                "A runtime render target size must be representable as a value.",
+            );
+        },
         samples: () =>
             renderTargetSamplesRuntimeCpp(
                 samples?.boxed?.() ??
@@ -1500,6 +1516,7 @@ function renderTargetReachRuntime(
 ): RenderTargetRuntimeSpellings {
     return {
         ...(allowExtent ? { extent: () => "0u" } : {}),
+        runtimeSize: () => "/*runtimeSize*/",
         ...(realm
             ? {
                   samples: () => "1u",
@@ -3851,7 +3868,77 @@ export function reachRenderOperation(
                 );
             // A default only the run knows is written once the material
             // is made, as the pin's creation stores it.
-            else
+            else {
+                const defaultSpec = runtimeDefaults.map((u) => [
+                    u.index,
+                    u.spreadIndex ?? -1,
+                    u.name,
+                    u.lifted,
+                    u.components,
+                ]);
+                const postCreate = (
+                    engine: string,
+                    target: string,
+                    operands: readonly SpelledField[],
+                ): string => {
+                    const uniforms = spelledOperand(
+                        call,
+                        name,
+                        operands,
+                    )(0).field?.("uniforms");
+                    const entries = uniforms?.elements?.();
+                    const spreadBindings = new Map<number, string>();
+                    const spreadDecls: string[] = [];
+                    const writes = runtimeDefaults.map((uniform) => {
+                        if (uniform.spreadIndex !== undefined) {
+                            let spreadVar = spreadBindings.get(uniform.index);
+                            if (!spreadVar) {
+                                const spread = uniforms?.elementAt?.(
+                                    uniform.index,
+                                );
+                                if (!spread?.boxed)
+                                    refuse(
+                                        options.node,
+                                        `Shader uniform default '${uniform.name}' is not spelled here.`,
+                                    );
+                                spreadVar = `spread_${target}_${uniform.index}`;
+                                spreadBindings.set(uniform.index, spreadVar);
+                                spreadDecls.push(
+                                    `const auto ${spreadVar} = ${spread.boxed()};`,
+                                );
+                            }
+                            const defExpr = `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`;
+                            const valueCpp =
+                                uniform.components === 1
+                                    ? `bbl::ir::to_number(${defExpr})`
+                                    : `bbl::ir::tuple_numbers(${defExpr}, ${uniform.components})`;
+                            return `${shaderUniformByNameCpp(
+                                engine,
+                                target,
+                                stringLiteral(uniform.name),
+                                valueCpp,
+                            )};`;
+                        }
+                        const entry =
+                            uniforms?.elementAt?.(uniform.index) ??
+                            entries?.[uniform.index];
+                        const value =
+                            (uniform.lifted
+                                ? entry
+                                : entry?.field?.("defaultValue")) ??
+                            refuse(
+                                options.node,
+                                `Shader uniform default '${uniform.name}' is not spelled here.`,
+                            );
+                        return `${shaderUniformByNameCpp(
+                            engine,
+                            target,
+                            stringLiteral(uniform.name),
+                            runtimeUniformValueCpp(value, uniform.components),
+                        )};`;
+                    });
+                    return [...spreadDecls, ...writes].join(" ");
+                };
                 state.preparedCalls.set(
                     call,
                     preparedCall(
@@ -3861,83 +3948,20 @@ export function reachRenderOperation(
                             atRunTime,
                             id,
                             transmissive,
-                            runtimeDefaults.map((u) => [
-                                u.index,
-                                u.spreadIndex ?? -1,
-                                u.name,
-                                u.lifted,
-                                u.components,
-                            ]),
+                            defaultSpec,
                         ),
-                        (engine, operands) => {
-                            const uniforms = spelledOperand(
-                                call,
-                                name,
-                                operands,
-                            )(0).field?.("uniforms");
-                            const entries = uniforms?.elements?.();
-                            const spreadBindings = new Map<number, string>();
-                            const spreadDecls: string[] = [];
-                            const writes = runtimeDefaults.map((uniform) => {
-                                if (uniform.spreadIndex !== undefined) {
-                                    let spreadVar = spreadBindings.get(
-                                        uniform.index,
-                                    );
-                                    if (!spreadVar) {
-                                        const spread = uniforms?.elementAt?.(
-                                            uniform.index,
-                                        );
-                                        if (!spread?.boxed)
-                                            refuse(
-                                                options.node,
-                                                `Shader uniform default '${uniform.name}' is not spelled here.`,
-                                            );
-                                        spreadVar = `spread_${uniform.index}`;
-                                        spreadBindings.set(
-                                            uniform.index,
-                                            spreadVar,
-                                        );
-                                        spreadDecls.push(
-                                            `const auto ${spreadVar} = ${spread.boxed()};`,
-                                        );
-                                    }
-                                    const defExpr = `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`;
-                                    const valueCpp =
-                                        uniform.components === 1
-                                            ? `bbl::ir::to_number(${defExpr})`
-                                            : `bbl::ir::tuple_numbers(${defExpr}, ${uniform.components})`;
-                                    return `${shaderUniformByNameCpp(
-                                        engine,
-                                        "material",
-                                        stringLiteral(uniform.name),
-                                        valueCpp,
-                                    )};`;
-                                }
-                                const entry =
-                                    uniforms?.elementAt?.(uniform.index) ??
-                                    entries?.[uniform.index];
-                                const value =
-                                    (uniform.lifted
-                                        ? entry
-                                        : entry?.field?.("defaultValue")) ??
-                                    refuse(
-                                        options.node,
-                                        `Shader uniform default '${uniform.name}' is not spelled here.`,
-                                    );
-                                return `${shaderUniformByNameCpp(
-                                    engine,
-                                    "material",
-                                    stringLiteral(uniform.name),
-                                    runtimeUniformValueCpp(
-                                        value,
-                                        uniform.components,
-                                    ),
-                                )};`;
-                            });
-                            return `[&]() { const auto material = ${creation(engine)}; ${[...spreadDecls, ...writes].join(" ")} return material; }()`;
+                        (engine, operands) =>
+                            `[&]() { const auto material = ${creation(engine)}; ${postCreate(engine, "material", operands)} return material; }()`,
+                        {
+                            factored: {
+                                key: JSON.stringify([name, defaultSpec]),
+                                create: creation,
+                                postCreate,
+                            },
                         },
                     ),
                 );
+            }
             return {
                 kind: "material",
                 value: {
@@ -4227,7 +4251,7 @@ export function reachRenderOperation(
                                   "loadKtx2Texture2D's srgb is a boolean here.",
                               ))
                             : "false";
-                        return realmTextureLoadCpp(
+                        return realmLoadCpp(
                             `bbl::pal::load_realm_ktx2_texture(${engine}, bbl::js::object_url_ktx2_path(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))}), ${srgb})`,
                         );
                     },
@@ -4331,7 +4355,7 @@ export function reachRenderOperation(
                                       "loadTexture2D's srgb is a boolean here.",
                                   ))
                                 : undefined;
-                            return realmTextureLoadCpp(
+                            return realmLoadCpp(
                                 `bbl::pal::load_realm_file_texture(${engine}, ${texture2DLoadSpelling(
                                     `bbl::js::object_url_image(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`,
                                     settings,
@@ -4375,7 +4399,7 @@ export function reachRenderOperation(
             if (realmLoad) state.heldResults.set(call, "value");
             const loadCpp = (engine: string, load: string) =>
                 realmLoad
-                    ? realmTextureLoadCpp(
+                    ? realmLoadCpp(
                           `bbl::pal::load_realm_file_texture(${engine}, ${load})`,
                       )
                     : spellEngineOperation(reached, engine, [engine, load]);

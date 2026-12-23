@@ -6,6 +6,7 @@
 #include <bblite/features/thin_instances.hpp>
 
 #include <bblite/runtime.hpp>
+#include <bblite/shader_uniforms.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
 #include <array>
 #include <optional>
@@ -178,21 +179,29 @@ ShaderPassMatrices shader_packet_published_matrices(const ShaderPacketSystemOwne
 #if BBLITE_THIN_INSTANCES
 inline GpuHandle synchronize_thin_binding(Engine& engine, ThinMaterialBinding& binding,
                                           double index_count, bool has_color) {
+    auto& ti = thin_instance_data(binding.pool);
+    auto& device = source_gpu_device(engine);
 #if BBLITE_DEVICE_RECOVERY
-    track_thin_instance_gpu_pool(engine, binding.pool);
+    // Once this binding already published the pool's current draw_args_buffer,
+    // `binding.pool` is already registered in `thin_instance_gpu_owners`.
+    if (!binding.draw_args || binding.draw_args != ti.draw_args_buffer)
+        track_thin_instance_gpu_pool(engine, binding.pool);
 #endif
-    return sync_thin_instance_for_draw(engine, thin_instance_data(binding.pool), has_color,
-                                       ThinInstanceGeometry{index_count, {}},
-                                       source_gpu_device(engine));
+    return sync_thin_instance_for_draw(engine, ti, has_color, ThinInstanceGeometry{index_count, {}},
+                                       device);
 }
 
 template <class Row, class BindBuffers>
 void publish_thin_binding(const ThinMaterialBinding& binding, Row& row, BindBuffers bind_buffers) {
-    row.thin_pool = binding.pool;
-    row.thin_draw_args = binding.draw_args;
-    row.indirect_args = nullptr;
-    if (binding.pool && binding.pool->gpu_buffer)
+    if (row.thin_pool.get() != binding.pool.get())
+        row.thin_pool = binding.pool;
+    if (row.thin_draw_args != binding.draw_args)
+        row.thin_draw_args = binding.draw_args;
+    if (binding.pool && binding.pool->gpu_buffer) {
         bind_buffers(row, binding.draw_args);
+    } else {
+        row.indirect_args = nullptr;
+    }
 }
 
 template <class Row, class BindBuffers>
@@ -214,6 +223,17 @@ void synchronize_node_thin_draw(Engine& engine, const upstream::RenderItem& item
 }
 #endif
 
+/** Refreshes `material.shader_uniform_values` only when the material's uniform version advanced. */
+inline const std::vector<float>& synced_shader_uniform_values(const MaterialRecord& material) {
+    if (material.shader_uniform_snapshot &&
+        (!material.shader_uniform_upload || !material.shader_uniforms ||
+         material.shader_uniform_upload->version !=
+             shader_uniform_version(*material.shader_uniforms))) {
+        return material.shader_uniform_snapshot(material);
+    }
+    return material.shader_uniform_values;
+}
+
 template <class Rows, class BindBuffers>
 void update_material_bindings(const Scene& scene, Engine& engine,
                               const upstream::RenderDrawList& bindings,
@@ -221,24 +241,32 @@ void update_material_bindings(const Scene& scene, Engine& engine,
                               [[maybe_unused]] BindBuffers bind_buffers) {
     for (const auto& binding : bindings.binding_updates) {
         const auto& item = binding.item;
-        const auto& material = handle_at(engine.materials, item.material);
-        const auto update_custom = [&] {
-            if (material.shader_uniform_snapshot)
-                material.shader_uniform_snapshot(material);
-        };
-        const auto update_system = [&] {
-            if constexpr (upstream::public_camera_matrix_caches) {
-                const auto& mesh = handle_at(engine.meshes, item.mesh);
-                shader_packet_system_matrices(item.shader_packet, scene, engine, mesh, material,
-                                              pass);
-            }
-        };
 #if BBLITE_THIN_INSTANCES
         auto& row = rows.at(binding.item_index);
         const auto& mesh = handle_at(engine.meshes, item.mesh);
         if (!item.thin_binding)
             throw std::runtime_error("Material binding has no source thin-instance owner.");
         auto& state = *item.thin_binding;
+        if (item.material_kind != upstream::RenderMaterialKind::shader && !state.pool &&
+            !mesh.thin_instances && !row.indirect_args)
+            continue;
+#else
+        static_cast<void>(rows);
+        if (item.material_kind != upstream::RenderMaterialKind::shader)
+            continue;
+#endif
+        const auto& material = handle_at(engine.materials, item.material);
+        const auto update_custom = [&] {
+            static_cast<void>(synced_shader_uniform_values(material));
+        };
+        const auto update_system = [&] {
+            if constexpr (upstream::public_camera_matrix_caches) {
+                const auto& sys_mesh = handle_at(engine.meshes, item.mesh);
+                shader_packet_system_matrices(item.shader_packet, scene, engine, sys_mesh, material,
+                                              pass);
+            }
+        };
+#if BBLITE_THIN_INSTANCES
         if (item.material_kind != upstream::RenderMaterialKind::shader || state.pool) {
             upstream::update_thin_binding(
                 item.material_kind, false, static_cast<bool>(mesh.visible),
@@ -255,8 +283,6 @@ void update_material_bindings(const Scene& scene, Engine& engine,
             continue;
         }
         publish_thin_binding(state, row, bind_buffers);
-#else
-        static_cast<void>(rows);
 #endif
         if (item.material_kind == upstream::RenderMaterialKind::shader)
             upstream::update_shader_binding(
@@ -276,6 +302,65 @@ void update_material_bindings(const Scene& scene, Engine& engine,
 CameraPassMatrices camera_pass_matrices(const Scene& scene, const Engine& engine,
                                         const CameraRecord* camera, double width, double height,
                                         bool defer_projection_reads = false);
+
+/** Zero-fills `floats` to `block.float_size` and gathers custom uniform floats from `material`. */
+void shader_stage_block_gather_custom(const upstream::ShaderVariantStageBlock& block,
+                                      const MaterialRecord& material, std::vector<float>& floats);
+
+/** Floats one system uniform occupies in a stage block. */
+[[nodiscard]] constexpr std::uint32_t
+shader_system_uniform_float_count(upstream::ShaderSystemMatrix matrix) noexcept {
+    // No default arm: a new enumerator has to be given a size here.
+    switch (matrix) {
+    case upstream::ShaderSystemMatrix::world:
+    case upstream::ShaderSystemMatrix::world_view:
+    case upstream::ShaderSystemMatrix::view:
+    case upstream::ShaderSystemMatrix::projection:
+    case upstream::ShaderSystemMatrix::view_projection:
+    case upstream::ShaderSystemMatrix::world_view_projection:
+        return 16u;
+    case upstream::ShaderSystemMatrix::camera_position:
+        return 3u;
+    case upstream::ShaderSystemMatrix::screen_size:
+        return 2u;
+    }
+    return 0u;
+}
+
+/** Writes `block.system_uniforms` (and right-handed conversion if active) into `floats`. */
+void shader_stage_block_write_system(const upstream::ShaderVariantStageBlock& block,
+                                     const ShaderPassMatrices& pass, std::vector<float>& floats);
+
+/**
+ * Reads the float `block` packs at `byte_offset` straight from the material's synced custom
+ * `values`, the block neither built nor cached. False when a gather alone does not supply it
+ * (a system uniform, padding, an unaligned or out-of-block offset): the packed block decides.
+ */
+[[nodiscard]] inline bool
+read_shader_guard_uniform_float(const upstream::ShaderVariantStageBlock& block,
+                                const std::vector<float>& values, std::uint16_t byte_offset,
+                                float& out) noexcept {
+    if (byte_offset % sizeof(float) != 0u)
+        return false;
+    const std::size_t index = byte_offset / sizeof(float);
+    if (index >= block.float_size)
+        return false;
+    for (const auto& [matrix, offset] : block.system_uniforms) {
+        if (index >= offset && index - offset < shader_system_uniform_float_count(matrix))
+            return false;
+    }
+    // Last gather first: packing copies them in order, so a later one wins.
+    for (auto gather = block.gather.rbegin(); gather != block.gather.rend(); ++gather) {
+        if (index < (*gather)[0] || index - (*gather)[0] >= (*gather)[2])
+            continue;
+        const std::size_t source = (*gather)[1] + (index - (*gather)[0]);
+        if (source >= values.size())
+            return false;
+        out = values[source];
+        return true;
+    }
+    return false;
+}
 
 /**
  * One custom-shader stage block: declared system matrices followed by the

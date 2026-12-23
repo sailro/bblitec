@@ -69,7 +69,7 @@ export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
             )
                 return (
                     `(optional(document, "nodes") && !optional(document, "nodes")->is_null() ? ` +
-                    `static_cast<double>(required(document, "nodes").as_array().size()) : ${lowerer.expression(node.right)})`
+                    `static_cast<double>(required(document, "nodes").array_size()) : ${lowerer.expression(node.right)})`
                 );
             const member = property(node, lowerer);
             if (member)
@@ -233,13 +233,15 @@ export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
 };
 template<std::size_t N>
 struct GltfRestNumbers {
-    const JsonArray* source;
+    const ts::JsonValue* source;
     std::array<double, N> fallback;
-    double at(std::size_t index) const { return source ? source->at(index).as_number() : fallback.at(index); }
+    double at(std::size_t index) const { return source ? source->array_at(index).as_number() : fallback.at(index); }
 };
 template<std::size_t N, class Fallback>
 GltfRestNumbers<N> gltf_rest_numbers(const ts::JsonValue* source, Fallback fallback) {
-    return source && !source->is_null() ? GltfRestNumbers<N>{&source->as_array(), {}} : GltfRestNumbers<N>{nullptr, fallback()};
+    if (!source || source->is_null()) return GltfRestNumbers<N>{nullptr, fallback()};
+    if (!source->is_array()) throw std::runtime_error("Expected JSON array.");
+    return GltfRestNumbers<N>{source, {}};
 }
 // ${context.provenance(module, "parseAnimationData")}
 template<class FindParent>

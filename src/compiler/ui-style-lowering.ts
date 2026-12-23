@@ -1597,8 +1597,6 @@ export class UiStyleLowering {
                 literal.toLowerCase() === "none"
             ) {
                 literal = "1";
-            } else if (property === "transition") {
-                literal = literal.replace(/\btransform\b/g, "bbl-transform");
             } else if (
                 property === "transform-origin" &&
                 /(?:calc|min|max|clamp)\(/i.test(literal) &&
@@ -1767,12 +1765,16 @@ export class UiStyleLowering {
         styleElement: string,
         { rules, keyframes }: LoweredUiStyleSheet,
     ): string[] {
-        const statements = [
-            `bbl::ui_clear_style_rules(${engine}, ${styleElement});`,
+        const hoist =
+            !/^[A-Za-z_][A-Za-z0-9_]*$/.test(styleElement) &&
+            (rules.length > 0 || Boolean(keyframes));
+        const target = hoist ? "bbl_style_el" : styleElement;
+        const statements: string[] = [
+            `bbl::ui_clear_style_rules(${engine}, ${target});`,
         ];
         if (keyframes)
             statements.push(
-                `bbl::ui_set_style_keyframes(${engine}, ${styleElement}, ${this.context.cppString(keyframes)});`,
+                `bbl::ui_set_style_keyframes(${engine}, ${target}, ${this.context.cppString(keyframes)});`,
             );
         for (const rule of rules) {
             statements.push(
@@ -1783,13 +1785,17 @@ export class UiStyleLowering {
                     !rule.pseudo &&
                     !uiStyleRuleHasConditions(rule)
                     ? `bbl::ui_add_${rule.kind}_style(${engine}, ` +
-                          `${styleElement}, ` +
+                          `${target}, ` +
                           `${this.context.cppString(rule.primary)}, ` +
                           `${this.context.cppString(rule.style)});`
-                    : `bbl::ui_add_style_rule(${engine}, ${styleElement}, ${this.uiStyleRuleCpp(rule)});`,
+                    : `bbl::ui_add_style_rule(${engine}, ${target}, ${this.uiStyleRuleCpp(rule)});`,
             );
         }
-        return statements;
+        return hoist
+            ? [
+                  `{ const auto ${target} = ${styleElement}; ${statements.join(" ")} }`,
+              ]
+            : statements;
     }
 
     /**

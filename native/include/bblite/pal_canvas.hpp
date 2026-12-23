@@ -10,6 +10,7 @@
 #include <bblite/pal_offscreen.hpp>
 #include <bblite/pal_host_services.hpp>
 
+#include <functional>
 #include <thread>
 #include <optional>
 #include <string>
@@ -29,6 +30,15 @@ struct CanvasRangeError : std::runtime_error {
 struct CanvasEndpoint {
     std::shared_ptr<OffscreenSurface> surface;
     std::shared_ptr<OffscreenDevice> device;
+    std::function<std::shared_ptr<OffscreenDevice>()> resolve_device;
+
+    std::shared_ptr<OffscreenDevice> require_device() {
+        if (!device && resolve_device) {
+            device = resolve_device();
+            resolve_device = {};
+        }
+        return device;
+    }
 };
 
 /** Optional graphics capability; a computation worker has no provider. */
@@ -96,13 +106,24 @@ public:
             return run_;
         if (context_2d_)
             throw InvalidCanvasState("An OffscreenCanvas with a 2d context has no WebGPU context.");
-        if (!endpoint_ || !endpoint_->device || !endpoint_->surface) {
+        if (!endpoint_ || !endpoint_->surface ||
+            (!endpoint_->device && !endpoint_->resolve_device)) {
             throw InvalidCanvasState("Canvas has no native graphics provider.");
         }
         const auto width = rendering_dimension(width_);
         const auto height = rendering_dimension(height_);
         endpoint_->surface->resize(width, height);
-        run_ = std::make_shared<OffscreenRun>(endpoint_->surface, endpoint_->device);
+        if (endpoint_->device) {
+            run_ = std::make_shared<OffscreenRun>(endpoint_->surface, endpoint_->device);
+        } else {
+            run_ = std::make_shared<OffscreenRun>(
+                endpoint_->surface, [endpoint = endpoint_]() -> std::shared_ptr<OffscreenDevice> {
+                    auto device = endpoint->require_device();
+                    if (!device)
+                        throw InvalidCanvasState("Canvas has no native graphics provider.");
+                    return device;
+                });
+        }
         return run_;
     }
 

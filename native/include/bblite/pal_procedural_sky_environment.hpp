@@ -97,7 +97,7 @@ inline std::shared_ptr<ProceduralSkyGeneration> procedural_sky_generation(const 
 inline std::shared_ptr<ProceduralSkyImage> procedural_sky_decode_image(js::ArrayBuffer bytes) {
     auto image = std::make_shared<ProceduralSkyImage>();
     image->pixels = pal::decode_image(bytes);
-    image->encoded.bytes = bytes.bytes();
+    image->encoded.bytes.assign(bytes.data(), bytes.data() + bytes.byte_length());
     return image;
 }
 inline std::shared_ptr<ProceduralSkyTextureFacade> procedural_sky_texture_facade(

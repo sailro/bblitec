@@ -2,8 +2,11 @@
 #include "allocation-tracker.hpp"
 
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 using namespace bbl::js;
 
@@ -287,6 +290,14 @@ void construction_failure() {
     }
 }
 
+struct GrowthPayload {
+    static inline int live = 0;
+    int value;
+    explicit GrowthPayload(int input) : value(input) { ++live; }
+    ~GrowthPayload() { --live; }
+    void gc_trace(const TraceVisitor&) const {}
+};
+
 void registry_growth_failure() {
     std::vector<Ref<Traced>> roots;
     roots.reserve(gc::registry.nodes.capacity());
@@ -301,19 +312,126 @@ void registry_growth_failure() {
         bool threw = false;
         try {
             if (shared)
-                (void)make_gc_shared<Payload>(29);
+                (void)make_gc_shared<GrowthPayload>(29);
             else
-                (void)make_ref<Payload>(29);
+                (void)make_ref<GrowthPayload>(29);
         } catch (const std::bad_alloc&) {
             threw = true;
         }
         allocation_failure_at = std::numeric_limits<std::size_t>::max();
         assert(threw && allocation_count == allocations + 1);
         assert(gc::registry.total_allocations == managed_allocations);
-        assert(Payload::live == 0 && managed_node_count() == nodes);
+        assert(GrowthPayload::live == 0 && managed_node_count() == nodes);
         assert(live_allocations() == outstanding);
         check_registry();
     }
+}
+
+/** Describes no edge: its references stay out of the registry, so any thread may release them. */
+struct ChunkCell {
+    std::uint64_t value;
+    explicit ChunkCell(std::uint64_t input) : value(input) {}
+};
+
+/** As `ChunkCell`, aligned as far as the default heap aligns; filled, so nothing pads it. */
+struct alignas(__STDCPP_DEFAULT_NEW_ALIGNMENT__) AlignedCell {
+    std::uint64_t values[__STDCPP_DEFAULT_NEW_ALIGNMENT__ / sizeof(std::uint64_t)] = {};
+    explicit AlignedCell(std::uint64_t input) { values[0] = input; }
+};
+
+/** Aligned past the default heap: its block is the aligned heap's, never a chunk's. */
+struct alignas(64) OverAlignedCell {
+    std::uint64_t values[64 / sizeof(std::uint64_t)] = {};
+    explicit OverAlignedCell(std::uint64_t input) { values[0] = input; }
+};
+
+struct FailingCell {
+    explicit FailingCell(int value) { throw value; }
+};
+
+template <typename T> bool aligned(const Ref<T>& value) {
+    return reinterpret_cast<std::uintptr_t>(std::addressof(*value)) % alignof(T) == 0;
+}
+
+/** Fresh cells past the thread's warm-up: `count` of them, carved from its chunks. */
+std::vector<Ref<ChunkCell>> carved_cells(std::size_t count) {
+    std::vector<Ref<ChunkCell>> cells;
+    cells.reserve(detail::node_chunk_warmup + count);
+    for (std::size_t i = 0; i < detail::node_chunk_warmup; ++i)
+        cells.push_back(make_ref<ChunkCell>(i));
+    const auto allocations = allocation_count;
+    for (std::size_t i = 0; i < count; ++i)
+        cells.push_back(make_ref<ChunkCell>(detail::node_chunk_warmup + i));
+    // Chunks and the thread's hold on them, not a block of the heap for each cell.
+    assert(allocation_count - allocations <= 2 + count * 128 / detail::node_chunk_bytes);
+    return cells;
+}
+
+/**
+ * Fresh nodes past a thread's warm-up are carved from chunks. Each counts as
+ * one allocation, is freed to its chunk by the thread that drops it, and the
+ * chunks return to the heap with their last block, their threads gone or not.
+ */
+void chunk_ownership() {
+    constexpr std::size_t count = 4000; // Several chunks.
+    const auto outstanding = outstanding_allocations;
+    // One thread: exact accounting, a recycled block's reuse, alignment, a failed construction.
+    std::thread([] {
+        const auto live = live_allocations();
+        {
+            auto cells = carved_cells(count);
+            assert(live_allocations() == live + 1 + cells.size());
+            for (std::size_t i = 0; i < cells.size(); ++i)
+                assert(cells[i]->value == i);
+            const auto* reused = std::addressof(*cells.back());
+            cells.pop_back();
+            assert(live_allocations() == live + 1 + cells.size());
+            const auto allocations = allocation_count;
+            cells.push_back(make_ref<ChunkCell>(7));
+            assert(std::addressof(*cells.back()) == reused && allocation_count == allocations);
+            auto wide = make_ref<AlignedCell>(11);
+            assert(aligned(wide) && wide->values[0] == 11);
+            assert(live_allocations() == live + 1 + cells.size() + 1);
+            bool threw = false;
+            try {
+                (void)make_ref<FailingCell>(19);
+            } catch (int value) {
+                threw = value == 19;
+            }
+            assert(threw && live_allocations() == live + 1 + cells.size() + 1);
+        }
+        assert(live_allocations() == live);
+        const auto wider = make_ref<OverAlignedCell>(13);
+        assert(aligned(wider) && wider->values[0] == 13);
+    }).join();
+    assert(outstanding_allocations == outstanding);
+    // Cells that outlive their thread keep its chunks. Another thread reuses a
+    // block of them from its own list, frees them all, and exits.
+    std::vector<Ref<ChunkCell>> cells;
+    std::thread([&] { cells = carved_cells(count); }).join();
+    assert(outstanding_allocations > outstanding && cells.back()->value == cells.size() - 1);
+    std::thread([&] {
+        const auto* last = std::addressof(*cells.back());
+        cells.pop_back();
+        const auto allocations = allocation_count;
+        const auto reused = make_ref<ChunkCell>(23);
+        assert(std::addressof(*reused) == last && allocation_count == allocations);
+        std::vector<Ref<ChunkCell>>().swap(cells);
+    }).join();
+    assert(outstanding_allocations == outstanding);
+    // A thread frees its own cells and those of a thread that is gone, in turn.
+    std::vector<Ref<ChunkCell>> other;
+    std::thread([&] { other = carved_cells(count); }).join();
+    std::thread([&] {
+        cells = carved_cells(count);
+        while (!cells.empty() && !other.empty()) {
+            cells.pop_back();
+            other.pop_back();
+        }
+        std::vector<Ref<ChunkCell>>().swap(cells);
+        std::vector<Ref<ChunkCell>>().swap(other);
+    }).join();
+    assert(outstanding_allocations == outstanding);
 }
 
 int main(int argc, char** argv) {
@@ -336,6 +454,8 @@ int main(int argc, char** argv) {
         construction_failure();
         registry_growth_failure();
     }
+    if (selected == "all" || selected == "chunks")
+        chunk_ownership();
     assert(managed_node_count() == nodes && live_allocations() == outstanding);
     std::printf(
         "ref-gc-ownership-check: ok (Ref=1 allocation, weak token=1, shared=1; "

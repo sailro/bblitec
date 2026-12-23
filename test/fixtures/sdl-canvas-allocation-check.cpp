@@ -33,6 +33,13 @@ extern "C" bool SDLCALL SDL_SetBooleanProperty(SDL_PropertiesID id, const char* 
     properties[id][name] = value;
     return true;
 }
+// The optimized-clear hints of `create_frame_texture`: no allocation here declares one.
+extern "C" bool SDLCALL SDL_SetNumberProperty(SDL_PropertiesID, const char*, Sint64) {
+    return !fail_property;
+}
+extern "C" bool SDLCALL SDL_SetFloatProperty(SDL_PropertiesID, const char*, float) {
+    return !fail_property;
+}
 extern "C" bool SDLCALL SDL_GetBooleanProperty(SDL_PropertiesID id, const char* name,
                                                bool fallback) {
     if (id == 1 && std::string(name) == "bblite.gpu.canvas_storage_allocation")

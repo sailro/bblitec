@@ -2,15 +2,29 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
+#if BBLITE_WORKERS
+#include <bblite/pal_native_workers.hpp>
+#endif
 #include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml_internal.hpp"
 #if BBLITE_UI_INLINE_SVG
 #include "pal_ui_svg_coverage.hpp"
 #endif
+#include <charconv>
 
 namespace bbl {
 namespace pal {
+
+/** `run_native_batch`, or the indices in order on this thread in a worker-free build. */
+template <typename Job> static void run_ui_native_batch(std::size_t count, const Job& job) {
+#if BBLITE_WORKERS
+    run_native_batch(count, job);
+#else
+    for (std::size_t index = 0; index < count; ++index)
+        job(index);
+#endif
+}
 
 UiRenderRecorder::~UiRenderRecorder() {
     for (const auto& [key, cached] : retained_canvas_textures) {
@@ -21,6 +35,8 @@ UiRenderRecorder::~UiRenderRecorder() {
         static_cast<void>(key);
         ReleaseTexture(cached.handle);
     }
+    gradient_texture_lru.clear();
+    cached_gradient_lru_bytes = 0;
     for (const auto& [key, entry] : cached_gradient_textures) {
         static_cast<void>(key);
         if (entry.texture)
@@ -35,6 +51,12 @@ UiRenderRecorder::~UiRenderRecorder() {
  */
 void UiRenderRecorder::begin_frame(std::uint32_t width, std::uint32_t height,
                                    const PixelViewport& page) {
+    if (has_recorded_frame) {
+        // Drop shared_ptr ownership before swapping so retired textures can be pruned immediately.
+        frame.textures.clear();
+        std::swap(frame, previous_frame);
+    }
+    last_frame_unchanged = false;
     frame.width = width;
     frame.height = height;
     page_bounds = Rml::Rectanglei::FromPositionSize({page.x, page.y}, {page.width, page.height});
@@ -53,7 +75,8 @@ void UiRenderRecorder::begin_frame(std::uint32_t width, std::uint32_t height,
     frame.operations.clear();
     frame.bounded_layers.clear();
     frame.layer_count = 0;
-    clip_mask.clear();
+    clip_mask_state.reset();
+    clip_mask_cache.clear();
     clip_mask_enabled = false;
     frame.composite_first_index = 0;
     scissor_enabled = false;
@@ -89,6 +112,45 @@ void UiRenderRecorder::paint_letterbox(Rml::ColourbPremultiplied color) {
     frame.draws.push_back(
         UiRenderDraw{first_index, static_cast<std::uint32_t>(frame.indices.size()) - first_index, 0,
                      0, 0, frame.width, frame.height, false, 0});
+}
+
+namespace {
+template <typename T>
+bool equal_trivially_copyable_vec(const std::vector<T>& a, const std::vector<T>& b) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    return a.size() == b.size() &&
+           (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+} // namespace
+
+void UiRenderRecorder::finish_frame() {
+    current_texture_keys.clear();
+    current_texture_keys.reserve(frame.textures.size());
+    for (const UiRenderTexture& tex : frame.textures) {
+        current_texture_keys.push_back({
+            tex.id,
+            tex.width,
+            tex.height,
+#if BBLITE_WORKERS
+            tex.external_canvas,
+#else
+            invalid_handle,
+#endif
+        });
+    }
+    last_frame_unchanged =
+        has_recorded_frame && frame.width == previous_frame.width &&
+        frame.height == previous_frame.height && frame.layer_count == previous_frame.layer_count &&
+        frame.composite_first_index == previous_frame.composite_first_index &&
+        current_texture_keys == previous_texture_keys &&
+        equal_trivially_copyable_vec(frame.indices, previous_frame.indices) &&
+        equal_trivially_copyable_vec(frame.vertices, previous_frame.vertices) &&
+        frame.draws == previous_frame.draws && frame.backdrops == previous_frame.backdrops &&
+        frame.composites == previous_frame.composites &&
+        frame.operations == previous_frame.operations &&
+        frame.bounded_layers == previous_frame.bounded_layers;
+    std::swap(previous_texture_keys, current_texture_keys);
+    has_recorded_frame = true;
 }
 
 /** The engine canvases this frame paints, each occluding until it paints. */
@@ -134,6 +196,7 @@ Rml::CompiledGeometryHandle UiRenderRecorder::CompileGeometry(Rml::Span<const Rm
             vertices.size() * sizeof(Rml::Vertex) + indices.size() * sizeof(int);
     }
     auto geometry = std::make_unique<Geometry>();
+    geometry->serial = ++next_geometry_serial;
     geometry->vertices.assign(vertices.begin(), vertices.end());
     geometry->indices.assign(indices.begin(), indices.end());
     return reinterpret_cast<Rml::CompiledGeometryHandle>(geometry.release());
@@ -146,25 +209,108 @@ void UiRenderRecorder::RenderToClipMask(Rml::ClipMaskOperation operation,
     if (cpu.enabled)
         ++cpu.sample.masks;
     const auto& geometry = *reinterpret_cast<const Geometry*>(handle);
+    ClipMaskCacheKey key;
+    key.operation = operation;
+    key.geometry_serial = geometry.serial;
+    key.input_mask_id = (operation == Rml::ClipMaskOperation::Intersect && clip_mask_state)
+                            ? clip_mask_state->mask_id
+                            : 0;
+    key.tx_bits = std::bit_cast<std::uint32_t>(translation.x);
+    key.ty_bits = std::bit_cast<std::uint32_t>(translation.y);
+    std::memcpy(key.transform_bits.data(), transform.data(), sizeof(key.transform_bits));
+    if (const auto cached = clip_mask_cache.find(key); cached != clip_mask_cache.end()) {
+        clip_mask_state = cached->second;
+        return;
+    }
     std::vector<UiClipTriangle> triangles;
     triangles.reserve(geometry.indices.size() / 3);
     for (std::size_t i = 0; i + 2 < geometry.indices.size(); i += 3) {
         UiClipTriangle triangle{};
         for (std::size_t j = 0; j < 3; ++j) {
             const auto position = geometry.vertices[geometry.indices[i + j]].position + translation;
-            const auto transformed = transform * Rml::Vector4f{position.x, position.y, 0, 1};
-            triangle[j] = {transformed.x / transformed.w, transformed.y / transformed.w};
+            auto transformed = transform * Rml::Vector4f{position.x, position.y, 0, 1};
+            if (std::abs(transformed.w) > 1e-7f) {
+                transformed.x /= transformed.w;
+                transformed.y /= transformed.w;
+            }
+            triangle[j] = {transformed.x, transformed.y};
         }
         triangles.push_back(triangle);
     }
-    if (operation == Rml::ClipMaskOperation::Set)
-        clip_mask = std::move(triangles);
-    else if (operation == Rml::ClipMaskOperation::Intersect)
-        clip_mask = intersect_ui_masks(clip_mask, triangles);
-    else if (operation == Rml::ClipMaskOperation::SetInverse)
-        clip_mask = subtract_ui_masks(ui_frame_mask(), triangles);
-    else
+    auto make_state = [&](std::vector<UiClipTriangle> tris,
+                          std::optional<UiClipMaskInfo> inherited_info = std::nullopt) {
+        auto state = std::make_shared<ClipMaskData>();
+        state->mask_id = ++next_mask_id;
+        state->triangles = std::move(tris);
+        state->bounds = ui_clip_mask_boxes(state->triangles, state->boxes);
+        state->info = ui_clip_mask_info(state->triangles, state->bounds);
+        if (inherited_info &&
+            inherited_info->inner_rects[0].area() > state->info.inner_rects[0].area())
+            state->info.inner_rects = inherited_info->inner_rects;
+        return state;
+    };
+    std::shared_ptr<const ClipMaskData> next_state;
+    if (operation == Rml::ClipMaskOperation::Set) {
+        next_state = make_state(std::move(triangles));
+    } else if (operation == Rml::ClipMaskOperation::Intersect) {
+        if (!clip_mask_state || clip_mask_state->triangles.empty()) {
+            next_state = clip_mask_state ? clip_mask_state : make_state({});
+        } else {
+            std::vector<UiClipBox> rhs_boxes;
+            const UiClipBox rhs_bounds = ui_clip_mask_boxes(triangles, rhs_boxes);
+            UiClipMaskInfo rhs_info = ui_clip_mask_info(triangles, rhs_bounds);
+            const auto& lhs = *clip_mask_state;
+            if (!lhs.bounds.overlaps(rhs_bounds)) {
+                next_state = make_state({});
+            } else if (rhs_info.is_exact_rect && rhs_bounds.contains(lhs.bounds)) {
+                next_state = clip_mask_state;
+            } else if (lhs.info.is_exact_rect && lhs.bounds.contains(rhs_bounds)) {
+                auto state = std::make_shared<ClipMaskData>();
+                state->mask_id = ++next_mask_id;
+                state->triangles = std::move(triangles);
+                state->boxes = std::move(rhs_boxes);
+                state->bounds = rhs_bounds;
+                state->info = std::move(rhs_info);
+                next_state = std::move(state);
+            } else if (lhs.info.is_exact_rect && rhs_info.is_exact_rect) {
+                next_state = make_state(ui_clip_rect_triangles(lhs.bounds.intersect(rhs_bounds)));
+            } else if (!lhs.info.convex_hull.empty() && !rhs_info.convex_hull.empty()) {
+                auto inter_hull = intersect_convex_polygons(lhs.info.convex_hull,
+                                                            rhs_info.convex_hull, clip_scratch);
+                if (inter_hull.empty()) {
+                    next_state = make_state({});
+                } else {
+                    auto state = std::make_shared<ClipMaskData>();
+                    state->mask_id = ++next_mask_id;
+                    triangulate_ui_polygon(state->triangles, inter_hull);
+                    state->bounds = ui_clip_mask_boxes(state->triangles, state->boxes);
+                    state->info = ui_clip_mask_info_from_hull(std::move(inter_hull), state->bounds);
+                    next_state = std::move(state);
+                }
+            } else {
+                const UiClipMaskInfo inter_info = ui_clip_intersect_info(lhs.info, rhs_info);
+                next_state = make_state(intersect_ui_masks(lhs.triangles, triangles), inter_info);
+            }
+        }
+    } else if (operation == Rml::ClipMaskOperation::SetInverse) {
+        if (auto inv_hull = ui_extract_convex_fan_hull(triangles); !inv_hull.empty()) {
+            const UiClipBox inv_bounds = ui_convex_hull_box(inv_hull);
+            const UiClipBox frame_box{float(page_bounds.Left()), float(page_bounds.Top()),
+                                      float(page_bounds.Right()), float(page_bounds.Bottom())};
+            auto state = make_state(
+                subtract_convex_polygon_from_rect(frame_box, inv_hull, inv_bounds, clip_scratch));
+            state->inverted_hull = std::move(inv_hull);
+            state->inverted_hull_bounds = inv_bounds;
+            next_state = std::move(state);
+        } else {
+            next_state = make_state(subtract_ui_masks(ui_frame_mask(), triangles));
+        }
+    } else {
         throw std::runtime_error("Unknown retained UI mask operation.");
+    }
+    clip_mask_state = next_state;
+    if (clip_mask_cache.size() < 512)
+        clip_mask_cache.emplace(key, std::move(next_state));
 }
 
 Rml::CompiledFilterHandle UiRenderRecorder::CompileFilter(const Rml::String& name,
@@ -256,8 +402,33 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
     auto output = active_scissor().Intersect(viewport);
     auto mask = ui_rect_mask(float(output.Left()), float(output.Top()), float(output.Right()),
                              float(output.Bottom()));
-    if (clip_mask_enabled)
-        mask = intersect_ui_masks(mask, clip_mask);
+    if (clip_mask_enabled) {
+        if (!clip_mask_state || clip_mask_state->triangles.empty()) {
+            mask.clear();
+        } else if (!mask.empty()) {
+            const UiClipBox mask_bounds{float(output.Left()), float(output.Top()),
+                                        float(output.Right()), float(output.Bottom())};
+            if (!clip_mask_state->info.contains(mask_bounds)) {
+                if (!clip_mask_state->info.convex_hull.empty()) {
+                    const std::array<UiClipPoint, 4> rect_poly{
+                        {{mask_bounds.min_x, mask_bounds.min_y},
+                         {mask_bounds.max_x, mask_bounds.min_y},
+                         {mask_bounds.max_x, mask_bounds.max_y},
+                         {mask_bounds.min_x, mask_bounds.max_y}}};
+                    const auto clipped = intersect_convex_polygons(
+                        rect_poly, clip_mask_state->info.convex_hull, clip_scratch);
+                    mask.clear();
+                    triangulate_ui_polygon(mask, clipped);
+                } else if (!clip_mask_state->inverted_hull.empty()) {
+                    mask = subtract_convex_polygon_from_rect(
+                        mask_bounds, clip_mask_state->inverted_hull,
+                        clip_mask_state->inverted_hull_bounds, clip_scratch);
+                } else {
+                    mask = intersect_ui_masks(mask, clip_mask_state->triangles);
+                }
+            }
+        }
+    }
     // A layer keeps its filter spread; its composite clips what lies beneath a canvas.
     const bool canvas_clipped =
         destination == 0 && occluded(float(output.Left()), float(output.Top()),
@@ -356,6 +527,9 @@ void UiRenderRecorder::CompositeLayers(Rml::LayerHandle source, Rml::LayerHandle
         auto& kernel = blur_kernels[index];
         if (kernel.sigma != layer.sigma)
             kernel = make_ui_blur_kernel(layer.sigma);
+        backdrop.blur_radius = kernel.radius;
+        for (std::size_t i = 0; i < kernel.taps.size() && i < backdrop.blur_weights.size(); ++i)
+            backdrop.blur_weights[i] = static_cast<float>(kernel.taps[i]) / 255.0f;
         append_ui_backdrop_geometry(frame, backdrop, kernel, mask);
         frame.operations.push_back(
             {UiRenderOperation::Kind::Backdrop, before_draw, static_cast<std::uint32_t>(index)});
@@ -461,6 +635,17 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
     const Geometry& geometry = *reinterpret_cast<const Geometry*>(handle);
     if (geometry.vertices.empty() || geometry.indices.empty())
         return;
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+    if (texture_handle) {
+        Texture& texture = *reinterpret_cast<Texture*>(texture_handle);
+        if (texture.decode) {
+            const UiCpuProfile::Timer decode_timer(cpu, cpu.sample.texture_ms);
+            texture.realize();
+        }
+        if (texture.undecodable)
+            return;
+    }
+#endif
     const UiCpuProfile::Timer timer(cpu, cpu.sample.draw_ms);
     if (cpu.enabled) {
         ++cpu.sample.draws;
@@ -535,14 +720,26 @@ void UiRenderRecorder::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::V
 
     if (clip_mask_enabled) {
         const double started = cpu.now();
+        const UiClipBox draw_box{min_x, min_y, max_x, max_y};
+        static const std::vector<UiClipTriangle> empty_triangles;
+        static const std::vector<UiClipBox> empty_boxes;
+        static const UiClipBox empty_bounds;
+        if (clip_mask_state) {
+            clip_ui_geometry_indexed(frame, base_vertex, first_index, clip_mask_state->triangles,
+                                     clip_mask_state->boxes, clip_mask_state->bounds, draw_box,
+                                     clip_vertices_scratch, clip_pieces_scratch,
+                                     clip_candidates_scratch, clip_scratch, &clip_mask_state->info);
+        } else {
+            clip_ui_geometry_indexed(frame, base_vertex, first_index, empty_triangles, empty_boxes,
+                                     empty_bounds, draw_box, clip_vertices_scratch,
+                                     clip_pieces_scratch, clip_candidates_scratch, clip_scratch);
+        }
         if (cpu.enabled) {
             ++cpu.sample.clips;
-            cpu.sample.clip_pairs +=
-                static_cast<std::uint64_t>(geometry.indices.size() / 3) * clip_mask.size();
-        }
-        clip_ui_geometry(frame, base_vertex, first_index, clip_mask);
-        if (cpu.enabled)
+            cpu.sample.clip_pairs += static_cast<std::uint64_t>(geometry.indices.size() / 3) *
+                                     clip_candidates_scratch.size();
             cpu.sample.clipping += cpu.now() - started;
+        }
     }
     // Geometry painted into the frame before an engine canvas lies
     // beneath the canvas's opaque content. Inside a layer it keeps its
@@ -658,87 +855,41 @@ void UiRenderRecorder::ReleaseGeometry(Rml::CompiledGeometryHandle handle) {
     delete reinterpret_cast<Geometry*>(handle);
 }
 
-#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
-// Only the source coverage contributes to an alpha mask. Both decoders supply RGBA here.
-static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tint) {
-    for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
-        const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
-        for (std::size_t channel = 0; channel < 3; ++channel)
-            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel] * alpha / 255);
-        pixels[offset + 3] = static_cast<Rml::byte>(alpha);
-    }
-}
-#endif
-
-Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensions,
-                                                 const Rml::String& source) {
 #if BBLITE_WORKERS || BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
-    // Sampling prefixes decorate the texture key, including live canvas images.
+struct ParsedUiTextureKey {
+    bool transform_layer = false;
+    bool nearest_texture = false;
+    std::string_view key;
+    std::optional<std::array<int, 4>> mask_tint;
+    Rml::String resolved_source;
+    bool invalid_mask = false;
+};
+
+static ParsedUiTextureKey parse_ui_texture_key(std::string_view source) {
+    ParsedUiTextureKey out;
     std::string_view key = source;
     constexpr std::string_view layer_prefix = ui_layer_prefix;
-    const bool transform_layer = key.starts_with(layer_prefix);
-    if (transform_layer)
+    out.transform_layer = key.starts_with(layer_prefix);
+    if (out.transform_layer)
         key.remove_prefix(layer_prefix.size());
     constexpr std::string_view nearest_prefix = ui_nearest_prefix;
     const auto nearest_pos = key.find(nearest_prefix);
-    const bool nearest_texture = nearest_pos != std::string_view::npos;
-    if (nearest_texture)
+    out.nearest_texture = nearest_pos != std::string_view::npos;
+    if (out.nearest_texture)
         key.remove_prefix(nearest_pos + nearest_prefix.size());
-#endif
-#if BBLITE_WORKERS
-    if (key.starts_with(ui_canvas_prefix)) {
-        const auto suffix = key.substr(ui_canvas_prefix.size());
-        std::uint32_t index = 0;
-        const auto parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), index);
-        if (parsed.ec != std::errc{} || parsed.ptr != suffix.data() + suffix.size() ||
-            index == invalid_handle) {
-            throw std::runtime_error("Invalid native canvas texture identifier.");
-        }
-        auto texture = std::make_unique<Texture>();
-        texture->id = next_texture_id++;
-        texture->width = texture->height = 1;
-        texture->external_canvas = index;
-        texture->nearest = nearest_texture;
-        texture_dimensions = {1, 1};
-        return reinterpret_cast<Rml::TextureHandle>(texture.release());
-    }
-#endif
-#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
-    std::optional<std::array<int, 4>> mask_tint;
-    Rml::String resolved_source(key);
-#if BBLITE_HAS_IMAGE_DECODER
-    const auto raster_texture = [&](const std::vector<Rml::byte>& pixels) {
-        const auto handle = GenerateTexture(pixels, texture_dimensions);
-        if (handle) {
-            auto& texture = *reinterpret_cast<Texture*>(handle);
-            texture.nearest = nearest_texture;
-            texture.raster_image = true;
-            texture.transform_layer = transform_layer;
-        }
-        return handle;
-    };
-#endif
-#if BBLITE_HAS_BROWSER_FILE && BBLITE_HAS_IMAGE_DECODER
-    if (js::is_object_url(resolved_source)) {
-        const auto it = blob_images.find(resolved_source);
-        if (it == blob_images.end())
-            return {};
-        const auto bitmap = it->second.lock();
-        if (!bitmap)
-            return {};
-        texture_dimensions = {bitmap->width, bitmap->height};
-        return raster_texture(bitmap->pixels);
-    }
-#endif
+    out.key = key;
+    out.resolved_source = Rml::String(key);
     constexpr std::string_view mask_prefix = "bbl-mask://";
-    if (const std::size_t mask_pos = resolved_source.find(mask_prefix);
+    if (const std::size_t mask_pos = out.resolved_source.find(mask_prefix);
         mask_pos != Rml::String::npos) {
-        resolved_source = resolved_source.substr(mask_pos);
-        const std::size_t slash = resolved_source.find('/', mask_prefix.size());
-        if (slash == Rml::String::npos)
-            return {};
+        out.resolved_source = out.resolved_source.substr(mask_pos);
+        const std::size_t slash = out.resolved_source.find('/', mask_prefix.size());
+        if (slash == Rml::String::npos) {
+            out.invalid_mask = true;
+            return out;
+        }
         const std::string rgba_text =
-            resolved_source.substr(mask_prefix.size(), slash - mask_prefix.size());
+            out.resolved_source.substr(mask_prefix.size(), slash - mask_prefix.size());
         std::array<int, 4> parsed{255, 255, 255, 255};
         std::size_t pos = 0;
         for (int channel = 0; channel < 4; ++channel) {
@@ -756,11 +907,28 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
                 break;
             pos = comma + 1;
         }
-        mask_tint = parsed;
-        resolved_source = resolved_source.substr(slash + 1);
+        out.mask_tint = parsed;
+        out.resolved_source = out.resolved_source.substr(slash + 1);
     }
-    std::vector<Rml::byte> encoded;
-    Rml::String extension;
+    return out;
+}
+#endif
+
+#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+// Only the source coverage contributes to an alpha mask. Both decoders supply RGBA here.
+static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tint) {
+    for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
+        const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
+        for (std::size_t channel = 0; channel < 3; ++channel)
+            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel] * alpha / 255);
+        pixels[offset + 3] = static_cast<Rml::byte>(alpha);
+    }
+}
+
+static bool read_ui_texture_encoded(const Rml::String& resolved_source, const Rml::String& source,
+                                    std::vector<Rml::byte>& encoded, Rml::String& extension) {
+    encoded.clear();
+    extension.clear();
     const std::string_view source_view(resolved_source);
     std::size_t data_pos = std::string_view::npos;
     if (ascii_istarts_with(source_view, "data:")) {
@@ -777,11 +945,11 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
     if (data_pos != std::string_view::npos) {
         const std::size_t comma = source_view.find(',', data_pos + 5);
         if (comma == std::string_view::npos)
-            return {};
+            return false;
         const std::string meta =
             js::string_lower(std::string(source_view.substr(data_pos + 5, comma - (data_pos + 5))));
         if (!meta.ends_with(";base64"))
-            return {};
+            return false;
         const std::string_view mime(meta.data(), meta.size() - 7);
         if (mime == "image/png")
             extension = "png";
@@ -794,97 +962,448 @@ Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensio
         else if (mime == "image/svg+xml")
             extension = "svg";
         else
-            return {};
+            return false;
         try {
             encoded = js::base64_to_bytes(source_view.substr(comma + 1));
         } catch (const js::NamedError&) {
-            return {};
+            return false;
         }
-        if (encoded.empty())
-            return {};
-    } else {
-        Rml::FileInterface* files = Rml::GetFileInterface();
-        const std::string path = packaged_url_path(resolved_source);
-        Rml::FileHandle file{};
-        if (auto packaged = pal::resolve_ui_packaged_path(resolved_source, path)) {
-            file = files->Open(*packaged);
+        return !encoded.empty();
+    }
+    Rml::FileInterface* files = Rml::GetFileInterface();
+    const std::string path = packaged_url_path(resolved_source);
+    Rml::FileHandle file{};
+    if (auto packaged = pal::resolve_ui_packaged_path(resolved_source, path)) {
+        file = files->Open(*packaged);
+    }
+    if (!file) {
+        file = files->Open(path);
+    }
+    if (!file && !path.empty() && path.front() != '/' && path.front() != '\\' &&
+        path.find("..") == Rml::String::npos && path.find(":") == Rml::String::npos) {
+        file = files->Open(asset_path(path));
+    }
+    if (!file) {
+        if (::bbl::pal::runtime_trace_enabled()) {
+            std::cerr << "[ui-tex-miss] source=" << source << " resolved=" << resolved_source
+                      << " path=" << path << "\n";
         }
-        if (!file) {
-            file = files->Open(path);
-        }
-        if (!file && !path.empty() && path.front() != '/' && path.front() != '\\' &&
-            path.find("..") == Rml::String::npos && path.find(":") == Rml::String::npos) {
-            file = files->Open(asset_path(path));
-        }
-        if (!file) {
-            if (::bbl::pal::runtime_trace_enabled()) {
-                std::cerr << "[ui-tex-miss] source=" << source << " resolved=" << resolved_source
-                          << " path=" << path << "\n";
-            }
-            return {};
-        }
-        files->Seek(file, 0, SEEK_END);
-        const std::size_t size = files->Tell(file);
-        files->Seek(file, 0, SEEK_SET);
-        encoded.resize(size);
-        files->Read(encoded.data(), size, file);
-        files->Close(file);
+        return false;
+    }
+    files->Seek(file, 0, SEEK_END);
+    const std::size_t size = files->Tell(file);
+    files->Seek(file, 0, SEEK_SET);
+    encoded.resize(size);
+    files->Read(encoded.data(), size, file);
+    files->Close(file);
 
-        const std::size_t extension_offset = resolved_source.rfind('.');
-        extension = extension_offset == Rml::String::npos
-                        ? Rml::String{}
-                        : resolved_source.substr(extension_offset + 1);
-    }
-#if BBLITE_UI_INLINE_SVG
-    if (js::string_lower(extension) == "svg") {
-        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded, mask_tint);
-        if (handle && nearest_texture)
-            reinterpret_cast<Texture*>(handle)->nearest = true;
-        return handle;
-    }
+    const std::size_t extension_offset = resolved_source.rfind('.');
+    extension = extension_offset == Rml::String::npos
+                    ? Rml::String{}
+                    : resolved_source.substr(extension_offset + 1);
+    return true;
+}
 #endif
+
 #if BBLITE_HAS_IMAGE_DECODER
-    SDL_Surface* surface = nullptr;
-    {
-        std::lock_guard lock(image_decoder_mutex());
-        surface =
-            IMG_LoadTyped_IO(SDL_IOFromConstMem(encoded.data(), static_cast<int>(encoded.size())),
-                             true, extension.c_str());
+static bool decode_ui_raster_pixels(std::span<const Rml::byte> encoded,
+                                    const Rml::String& extension,
+                                    const std::optional<std::array<int, 4>>& mask_tint,
+                                    Rml::Vector2i& dimensions, std::vector<std::uint8_t>& pixels) {
+    pixels.clear();
+    bool decoded_ok = false;
+    try {
+        DecodedImage decoded = decode_image(encoded);
+        if (decoded.width > 0 && decoded.height > 0 && !decoded.rgba.empty()) {
+            dimensions = {decoded.width, decoded.height};
+            pixels = std::move(decoded.rgba);
+            decoded_ok = true;
+        }
+    } catch (const std::exception&) {
+        decoded_ok = false;
     }
-    if (!surface) {
-        return {};
-    }
-    if (surface->format != SDL_PIXELFORMAT_RGBA32) {
-        SDL_Surface* converted = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
-        SDL_DestroySurface(surface);
-        surface = converted;
+    if (!decoded_ok) {
+        SDL_Surface* surface = nullptr;
+        {
+            std::lock_guard lock(image_decoder_mutex());
+            surface = IMG_LoadTyped_IO(
+                SDL_IOFromConstMem(encoded.data(), static_cast<int>(encoded.size())), true,
+                extension.c_str());
+        }
         if (!surface)
-            return {};
+            return false;
+        if (surface->format != SDL_PIXELFORMAT_RGBA32) {
+            SDL_Surface* converted = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
+            SDL_DestroySurface(surface);
+            surface = converted;
+            if (!surface)
+                return false;
+        }
+        dimensions = {surface->w, surface->h};
+        pixels.resize(static_cast<std::size_t>(surface->w) * surface->h * 4);
+        const auto* source_pixels = static_cast<const Rml::byte*>(surface->pixels);
+        for (int y = 0; y < surface->h; ++y) {
+            std::memcpy(pixels.data() + static_cast<std::size_t>(y) * surface->w * 4,
+                        source_pixels + static_cast<std::size_t>(y) * surface->pitch,
+                        static_cast<std::size_t>(surface->w) * 4);
+        }
+        SDL_DestroySurface(surface);
     }
 
-    texture_dimensions = {surface->w, surface->h};
-    std::vector<Rml::byte> pixels(static_cast<std::size_t>(surface->w) * surface->h * 4);
-    const auto* source_pixels = static_cast<const Rml::byte*>(surface->pixels);
-    for (int y = 0; y < surface->h; ++y) {
-        std::memcpy(pixels.data() + static_cast<std::size_t>(y) * surface->w * 4,
-                    source_pixels + static_cast<std::size_t>(y) * surface->pitch,
-                    static_cast<std::size_t>(surface->w) * 4);
-    }
-    SDL_DestroySurface(surface);
-
-    // SDL_image returns straight alpha. RmlUi vertices and every backend
+    // Decoded raster pixels carry straight alpha. RmlUi vertices and every backend
     // consumer use premultiplied-alpha composition.
     if (mask_tint) {
         tint_mask(pixels, *mask_tint);
     } else {
-        for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
+        for (std::size_t offset = 0; offset + 3 < pixels.size(); offset += 4) {
             const int alpha = pixels[offset + 3];
+            if (alpha == 255)
+                continue;
+            if (alpha == 0) {
+                pixels[offset] = 0;
+                pixels[offset + 1] = 0;
+                pixels[offset + 2] = 0;
+                continue;
+            }
             pixels[offset] = static_cast<Rml::byte>(pixels[offset] * alpha / 255);
             pixels[offset + 1] = static_cast<Rml::byte>(pixels[offset + 1] * alpha / 255);
             pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
         }
     }
-    return raster_texture(pixels);
+    return true;
+}
+#endif
+
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+/**
+ * A raster UI image's decode on the native workers, shared by their queue and the image's
+ * texture. `LoadTexture` starts it for a file whose header declares its size
+ * (`try_parse_image_dimensions`), so the document lays out from that size without waiting
+ * for the pixels; the texture's first draw takes them (`Texture::realize`).
+ */
+class UiTextureDecode final : public detail::NativeWorkItem {
+public:
+    UiTextureDecode(std::vector<Rml::byte> encoded, Rml::String extension,
+                    std::optional<std::array<int, 4>> mask_tint)
+        : encoded_(std::move(encoded)), extension_(std::move(extension)), mask_tint_(mask_tint) {}
+
+    /** A withdrawn decode keeps its file: its owner decodes it (`take`). */
+    void release() noexcept override {}
+
+    /**
+     * On the owner, once: whether the file decoded, with its premultiplied pixels and their
+     * size. A decode no worker started runs here rather than wait behind the workers' queue;
+     * a started one is awaited.
+     */
+    bool take(Rml::Vector2i& dimensions, std::vector<std::uint8_t>& pixels) {
+        if (withdraw())
+            decode();
+        else
+            wait();
+        if (failure_)
+            std::rethrow_exception(failure_);
+        dimensions = dimensions_;
+        pixels = std::move(pixels_);
+        return decoded_;
+    }
+
+    /** On the owner, once, in place of `take`: ends the decode without its pixels. */
+    void abandon() {
+        if (!withdraw())
+            wait();
+    }
+
+private:
+    void execute() override {
+        decode();
+        {
+            const std::lock_guard lock(mutex_);
+            done_ = true;
+        }
+        ended_.notify_all();
+    }
+
+    /** On the one thread the decode's phase gave it to: a worker, or the owner that withdrew it. */
+    void decode() noexcept {
+        try {
+            decoded_ =
+                decode_ui_raster_pixels(encoded_, extension_, mask_tint_, dimensions_, pixels_);
+        } catch (...) {
+            failure_ = std::current_exception();
+        }
+        std::vector<Rml::byte>().swap(encoded_);
+    }
+
+    /** Blocks until the worker that started the decode ends it. */
+    void wait() {
+        std::unique_lock lock(mutex_);
+        ended_.wait(lock, [&] { return done_; });
+    }
+
+    std::vector<Rml::byte> encoded_;
+    const Rml::String extension_;
+    const std::optional<std::array<int, 4>> mask_tint_;
+    std::mutex mutex_;
+    std::condition_variable ended_;
+    Rml::Vector2i dimensions_{};
+    std::vector<std::uint8_t> pixels_;
+    std::exception_ptr failure_;
+    bool decoded_ = false;
+    bool done_ = false;
+};
+
+UiRenderRecorder::Texture::~Texture() {
+    if (decode)
+        run_teardown("UI texture decode", [&] { decode->abandon(); });
+}
+
+void UiRenderRecorder::Texture::realize() {
+    const auto pending = std::exchange(decode, nullptr);
+    if (!pending)
+        return;
+    Rml::Vector2i dimensions;
+    std::vector<std::uint8_t> pixels;
+    if (!pending->take(dimensions, pixels)) {
+        undecodable = true;
+        constexpr std::size_t shown = 120;
+        Rml::Log::Message(Rml::Log::LT_ERROR,
+                          "The UI image %.*s declares %ux%u pixels and does not decode: it "
+                          "paints nothing.",
+                          static_cast<int>(std::min(source_key.size(), shown)), source_key.c_str(),
+                          width, height);
+        return;
+    }
+    // The document laid out from the header's size.
+    if (dimensions.x != static_cast<int>(width) || dimensions.y != static_cast<int>(height))
+        throw std::runtime_error("A UI image decoded to a size other than its header's.");
+    rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+}
+#endif
+
+void UiRenderRecorder::predecode_textures(std::span<const Rml::String> sources,
+                                          UiSystemInterface& system_interface) {
+#if BBLITE_WORKERS && BBLITE_HAS_IMAGE_DECODER
+    if (sources.size() < 2 || detail::on_native_worker)
+        return;
+    if (!predecoded_textures.empty()) {
+        std::erase_if(predecoded_textures,
+                      [this](const auto& entry) { return has_live_texture(entry.first); });
+        std::size_t predecoded_bytes = 0;
+        for (const auto& entry : predecoded_textures) {
+            if (entry.second.rgba)
+                predecoded_bytes += entry.second.rgba->size();
+        }
+        constexpr std::size_t max_predecoded_bytes = 64u * 1024u * 1024u;
+        if (predecoded_bytes > max_predecoded_bytes)
+            predecoded_textures.clear();
+    }
+    struct Candidate {
+        Rml::String translated;
+        ParsedUiTextureKey parsed;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(sources.size());
+    std::unordered_set<std::string> seen;
+    seen.reserve(sources.size());
+    for (const Rml::String& raw_source : sources) {
+        if (raw_source.empty())
+            continue;
+        Rml::String translated;
+        system_interface.JoinPath(translated, "", raw_source);
+        if (translated.empty() || has_live_texture(translated) ||
+            predecoded_textures.contains(translated) || !seen.insert(translated).second)
+            continue;
+        ParsedUiTextureKey parsed = parse_ui_texture_key(translated);
+        if (parsed.invalid_mask || parsed.key.starts_with(ui_canvas_prefix))
+            continue;
+#if BBLITE_HAS_BROWSER_FILE
+        if (js::is_object_url(parsed.resolved_source))
+            continue;
+#endif
+        candidates.push_back({std::move(translated), std::move(parsed)});
+    }
+    if (candidates.size() < 2)
+        return;
+
+    struct DecodeJob {
+        Rml::String translated;
+        std::vector<Rml::byte> encoded;
+        Rml::String extension;
+        std::optional<std::array<int, 4>> mask_tint;
+        bool nearest = false;
+        bool transform_layer = false;
+        Rml::Vector2i dimensions{};
+        std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+        bool ok = false;
+    };
+    std::vector<DecodeJob> jobs;
+    jobs.reserve(candidates.size());
+    for (Candidate& candidate : candidates) {
+        std::vector<Rml::byte> encoded;
+        Rml::String extension;
+        if (!read_ui_texture_encoded(candidate.parsed.resolved_source, candidate.translated,
+                                     encoded, extension))
+            continue;
+        if (js::string_lower(extension) == "svg")
+            continue;
+        DecodeJob job;
+        job.translated = std::move(candidate.translated);
+        job.encoded = std::move(encoded);
+        job.extension = std::move(extension);
+        job.mask_tint = candidate.parsed.mask_tint;
+        job.nearest = candidate.parsed.nearest_texture;
+        job.transform_layer = candidate.parsed.transform_layer;
+        jobs.push_back(std::move(job));
+    }
+    if (jobs.size() < 2)
+        return;
+
+    run_ui_native_batch(jobs.size(), [&jobs](std::size_t index) {
+        DecodeJob& job = jobs[index];
+        std::vector<std::uint8_t> pixels;
+        if (decode_ui_raster_pixels(job.encoded, job.extension, job.mask_tint, job.dimensions,
+                                    pixels)) {
+            job.rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+            job.ok = true;
+        }
+    });
+
+    for (DecodeJob& job : jobs) {
+        if (!job.ok || !job.rgba)
+            continue;
+        predecoded_textures.insert_or_assign(
+            std::move(job.translated), PredecodedTexture{job.dimensions, std::move(job.rgba),
+                                                         job.nearest, true, job.transform_layer});
+    }
+#else
+    static_cast<void>(sources);
+    static_cast<void>(system_interface);
+#endif
+}
+
+Rml::TextureHandle UiRenderRecorder::LoadTexture(Rml::Vector2i& texture_dimensions,
+                                                 const Rml::String& source) {
+    const auto track_live = [&](Rml::TextureHandle handle) {
+        if (handle) {
+            auto& texture = *reinterpret_cast<Texture*>(handle);
+            texture.source_key = source;
+            ++live_texture_sources[source];
+        }
+        return handle;
+    };
+    if (const auto hit = predecoded_textures.find(source); hit != predecoded_textures.end()) {
+        const UiCpuProfile::Timer timer(cpu, cpu.sample.texture_ms);
+        PredecodedTexture predecoded = std::move(hit->second);
+        predecoded_textures.erase(hit);
+        texture_dimensions = predecoded.dimensions;
+        const auto handle = make_texture_handle(std::move(predecoded.rgba), texture_dimensions);
+        if (handle) {
+            auto& texture = *reinterpret_cast<Texture*>(handle);
+            texture.nearest = predecoded.nearest;
+            texture.raster_image = predecoded.raster_image;
+            texture.transform_layer = predecoded.transform_layer;
+        }
+        return track_live(handle);
+    }
+#if BBLITE_WORKERS || BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+    // Sampling prefixes decorate the texture key, including live canvas images.
+    const ParsedUiTextureKey parsed_key = parse_ui_texture_key(source);
+#endif
+#if BBLITE_WORKERS
+    if (parsed_key.key.starts_with(ui_canvas_prefix)) {
+        const auto suffix = parsed_key.key.substr(ui_canvas_prefix.size());
+        std::uint32_t index = 0;
+        const auto parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), index);
+        if (parsed.ec != std::errc{} || parsed.ptr != suffix.data() + suffix.size() ||
+            index == invalid_handle) {
+            throw std::runtime_error("Invalid native canvas texture identifier.");
+        }
+        auto texture = std::make_unique<Texture>();
+        texture->id = next_texture_id++;
+        texture->width = texture->height = 1;
+        texture->external_canvas = index;
+        texture->nearest = parsed_key.nearest_texture;
+        texture_dimensions = {1, 1};
+        return track_live(reinterpret_cast<Rml::TextureHandle>(texture.release()));
+    }
+#endif
+#if BBLITE_HAS_IMAGE_DECODER || BBLITE_UI_INLINE_SVG
+    if (parsed_key.invalid_mask)
+        return {};
+    const auto& mask_tint = parsed_key.mask_tint;
+    const Rml::String& resolved_source = parsed_key.resolved_source;
+#if BBLITE_HAS_IMAGE_DECODER
+    const auto raster_texture_owned = [&](std::vector<std::uint8_t>&& pixels) {
+        if (texture_dimensions.x <= 0 || texture_dimensions.y <= 0 || pixels.empty())
+            return Rml::TextureHandle{};
+        const UiCpuProfile::Timer timer(cpu, cpu.sample.texture_ms);
+        auto rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+        const auto handle = make_texture_handle(std::move(rgba), texture_dimensions);
+        if (handle) {
+            auto& texture = *reinterpret_cast<Texture*>(handle);
+            texture.nearest = parsed_key.nearest_texture;
+            texture.raster_image = true;
+            texture.transform_layer = parsed_key.transform_layer;
+        }
+        return track_live(handle);
+    };
+#endif
+#if BBLITE_HAS_BROWSER_FILE && BBLITE_HAS_IMAGE_DECODER
+    if (js::is_object_url(resolved_source)) {
+        const auto it = blob_images.find(resolved_source);
+        if (it == blob_images.end())
+            return {};
+        const auto bitmap = it->second.lock();
+        if (!bitmap)
+            return {};
+        texture_dimensions = {bitmap->width, bitmap->height};
+        std::vector<std::uint8_t> copy(bitmap->pixels.begin(), bitmap->pixels.end());
+        return raster_texture_owned(std::move(copy));
+    }
+#endif
+    std::vector<Rml::byte> encoded;
+    Rml::String extension;
+    if (!read_ui_texture_encoded(resolved_source, source, encoded, extension))
+        return {};
+#if BBLITE_UI_INLINE_SVG
+    if (js::string_lower(extension) == "svg") {
+        const Rml::TextureHandle handle = svg_texture(texture_dimensions, encoded, mask_tint);
+        if (handle && parsed_key.nearest_texture)
+            reinterpret_cast<Texture*>(handle)->nearest = true;
+        return track_live(handle);
+    }
+#endif
+#if BBLITE_HAS_IMAGE_DECODER
+#if BBLITE_WORKERS
+    // An image whose header declares its size decodes on a native worker meanwhile: layout
+    // needs the size only, and the first draw takes the pixels.
+    if (!detail::on_native_worker) {
+        if (const auto size = try_parse_image_dimensions(encoded)) {
+            texture_dimensions = {size->first, size->second};
+            auto texture = std::make_unique<Texture>();
+            texture->id = next_texture_id++;
+            texture->width = static_cast<std::uint32_t>(size->first);
+            texture->height = static_cast<std::uint32_t>(size->second);
+            texture->nearest = parsed_key.nearest_texture;
+            texture->raster_image = true;
+            texture->transform_layer = parsed_key.transform_layer;
+            auto decode = std::make_shared<UiTextureDecode>(std::move(encoded),
+                                                            std::move(extension), mask_tint);
+            NativeWorkers::instance().submit(decode);
+            texture->decode = std::move(decode);
+            if (cpu.enabled) {
+                ++cpu.sample.textures;
+                cpu.sample.texture_bytes +=
+                    static_cast<std::uint64_t>(texture->width) * texture->height * 4;
+            }
+            return track_live(reinterpret_cast<Rml::TextureHandle>(texture.release()));
+        }
+    }
+#endif
+    std::vector<std::uint8_t> pixels;
+    if (!decode_ui_raster_pixels(encoded, extension, mask_tint, texture_dimensions, pixels))
+        return {};
+    return raster_texture_owned(std::move(pixels));
 #else
     throw std::runtime_error("This scene was built without raster image decoding: " + source);
 #endif
@@ -925,7 +1444,8 @@ void UiSvgRootElement::OnRender() {
     // A transform hint on an ancestor composites its children from local
     // texels. The SVG's own viewport and hit-test transform stay unchanged.
     if (active_ui_runtime && active_ui_runtime->context == GetContext() && GetTransformMatrix() &&
-        !HasAttribute("src") && !GetComputedValues().transform() && !ui_transform_layer(*this)) {
+        !HasAttribute("src") && !GetComputedValues().has_local_transform() &&
+        !ui_transform_layer(*this)) {
         for (auto* parent = GetParentNode(); parent; parent = parent->GetParentNode()) {
             if (ui_transform_layer(*parent)) {
                 auto& recorder = active_ui_runtime->render_interface;
@@ -940,7 +1460,7 @@ void UiSvgRootElement::OnRender() {
                 return;
             }
             // An intervening transform rasterizes the child in another space.
-            if (parent->GetComputedValues().transform())
+            if (parent->GetComputedValues().has_local_transform())
                 break;
         }
     }
@@ -962,11 +1482,137 @@ const UiRenderTexture& UiRenderRecorder::Texture::svg_layer(std::uint64_t& next_
 UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewport) const {
     // The texture callback outlives the element. Keep its exact layout dimensions,
     // not the integer dimensions of the backing bitmap, for viewBox alignment.
-    return [effects = filters, viewport, phase = raster_phase](
-               lunasvg::Document& document, int width, int height, float density) {
+    std::weak_ptr<UiSvgRasterCache> cache_ref;
+    std::shared_ptr<const std::string> cache_source;
+    constexpr std::size_t max_svg_cache_source_bytes = 64u * 1024u;
+    const bool filters_cacheable =
+        !filters ||
+        std::none_of(filters->begin(), filters->end(),
+                     [](const UiSvgFilterLayer& layer) { return static_cast<bool>(layer.image); });
+    if (filters_cacheable && !HasAttribute("src") && raster_source && !raster_source->empty() &&
+        raster_source->size() <= max_svg_cache_source_bytes && active_ui_runtime &&
+        active_ui_runtime->context == GetContext()) {
+        cache_ref = active_ui_runtime->render_interface.svg_raster_cache;
+        // Include root SVG attributes (viewBox, preserveAspectRatio, width/height, presentation)
+        // that ElementSVG::EnsureSourceLoaded serializes into the <svg> wrapper, excluding
+        // DOM identity/layout/data attributes that do not affect LunaSVG rasterization.
+        std::vector<std::pair<std::string_view, std::string>> attrs;
+        const auto& raw_attrs = GetAttributes();
+        attrs.reserve(raw_attrs.size());
+        for (const auto& [name, variant] : raw_attrs) {
+            if (name == "rmlui-svgdata-id" || name == "src" || name == "id" || name == "class" ||
+                name == "style" || name == "hidden" || name == "tabindex" || name == "role" ||
+                name == "pointer-events" || name.starts_with("data-") || name.starts_with("aria-"))
+                continue;
+            attrs.emplace_back(name, variant.Get<Rml::String>());
+        }
+        std::sort(attrs.begin(), attrs.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::string full_source;
+        full_source.reserve(raster_source->size() + attrs.size() * 24u + 32u);
+        for (const auto& [name, value] : attrs) {
+            full_source.append(name);
+            full_source.push_back('=');
+            full_source.append(value);
+            full_source.push_back('\0');
+        }
+        full_source.push_back(filters ? '\2' : '\1');
+        if (filters) {
+            const auto append_u32 = [&](std::uint32_t v) {
+                const char bytes[4] = {
+                    static_cast<char>(v & 0xffu),
+                    static_cast<char>((v >> 8u) & 0xffu),
+                    static_cast<char>((v >> 16u) & 0xffu),
+                    static_cast<char>((v >> 24u) & 0xffu),
+                };
+                full_source.append(bytes, 4);
+            };
+            const auto append_f32 = [&](float v) {
+                append_u32(std::bit_cast<std::uint32_t>(v == 0.0f ? 0.0f : v));
+            };
+            append_u32(static_cast<std::uint32_t>(filters->size()));
+            for (const UiSvgFilterLayer& layer : *filters) {
+                append_f32(layer.opacity);
+                append_u32(static_cast<std::uint32_t>(layer.shadows.size()));
+                for (const UiSvgDropShadow& shadow : layer.shadows) {
+                    append_f32(shadow.dx);
+                    append_f32(shadow.dy);
+                    append_f32(shadow.sigma);
+                    full_source.append(reinterpret_cast<const char*>(shadow.bgra.data()), 4);
+                }
+            }
+            full_source.push_back('\1');
+        }
+        full_source.append(*raster_source);
+        cache_source = std::make_shared<const std::string>(std::move(full_source));
+    }
+    return [effects = filters, viewport, phase = raster_phase, source = std::move(cache_source),
+            cache_ref = std::move(cache_ref)](lunasvg::Document& document, int width, int height,
+                                              float density) {
         if (!(document.width() > 0 && document.height() > 0))
             return lunasvg::Bitmap{};
+        const auto float_bits = [](float v) noexcept -> std::uint32_t {
+            return std::bit_cast<std::uint32_t>(v == 0.0f ? 0.0f : v);
+        };
+        const auto copy_rows = [](std::uint8_t* dst, std::size_t dst_stride,
+                                  const std::uint8_t* src, std::size_t src_stride,
+                                  std::size_t row_bytes, int rows) noexcept {
+            if (dst_stride == row_bytes && src_stride == row_bytes) {
+                std::memcpy(dst, src, row_bytes * static_cast<std::size_t>(rows));
+            } else {
+                for (int y = 0; y < rows; ++y) {
+                    std::memcpy(dst + static_cast<std::size_t>(y) * dst_stride,
+                                src + static_cast<std::size_t>(y) * src_stride, row_bytes);
+                }
+            }
+        };
+        constexpr std::size_t max_svg_raster_entry_bytes = 4u * 1024u * 1024u;
+        const bool size_cacheable =
+            width > 0 && height > 0 &&
+            static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ull <=
+                max_svg_raster_entry_bytes;
+        std::shared_ptr<UiSvgRasterCache> cache = size_cacheable ? cache_ref.lock() : nullptr;
+        UiSvgRasterCacheKey cache_key;
+        const auto svg_timer_start =
+            active_ui_runtime && active_ui_runtime->render_interface.cpu.enabled
+                ? active_ui_runtime->render_interface.cpu.now()
+                : 0.0;
+        const auto record_svg_time = [&](bool hit) {
+            if (active_ui_runtime && active_ui_runtime->render_interface.cpu.enabled) {
+                auto& cpu = active_ui_runtime->render_interface.cpu;
+                cpu.sample.svg_raster_ms += cpu.now() - svg_timer_start;
+                if (hit)
+                    ++cpu.sample.svg_hits;
+                else
+                    ++cpu.sample.svg_misses;
+            }
+        };
+        if (cache && source) {
+            const bool uses_phase = phase.scale > 1;
+            cache_key = UiSvgRasterCacheKey{
+                *source,
+                width,
+                height,
+                float_bits(density),
+                float_bits(viewport.x),
+                float_bits(viewport.y),
+                uses_phase ? float_bits(phase.scale) : 0u,
+                uses_phase ? float_bits(phase.offset.x) : 0u,
+                uses_phase ? float_bits(phase.offset.y) : 0u,
+            };
+            if (const auto* hit = cache->find(cache_key)) {
+                lunasvg::Bitmap copy(hit->width, hit->height);
+                if (!copy.isNull()) {
+                    const std::size_t row_bytes = static_cast<std::size_t>(hit->width) * 4;
+                    copy_rows(copy.data(), static_cast<std::size_t>(copy.stride()),
+                              hit->bgra.data(), row_bytes, row_bytes, hit->height);
+                    record_svg_time(true);
+                    return copy;
+                }
+            }
+        }
         const auto scale = svg_coverage::viewport_matrix(document, viewport.x, viewport.y, density);
+        lunasvg::Bitmap bitmap;
         if (phase.scale > 1) {
             const auto bitmap_scale =
                 lunasvg::Matrix(phase.scale, 0, 0, phase.scale, phase.offset.x, phase.offset.y) *
@@ -974,8 +1620,8 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
             const auto extent = [&](int size, float offset) {
                 return static_cast<int>(std::ceil(offset + phase.scale * size));
             };
-            auto bitmap = svg_coverage::render(document, extent(width, phase.offset.x),
-                                               extent(height, phase.offset.y), bitmap_scale, true);
+            bitmap = svg_coverage::render(document, extent(width, phase.offset.x),
+                                          extent(height, phase.offset.y), bitmap_scale, true);
             if (!bitmap.isNull()) {
                 auto bounds = document.boundingBox();
                 bounds.transform(bitmap_scale);
@@ -983,10 +1629,24 @@ UiSvgRootElement::Rasterizer UiSvgRootElement::GetRasterizer(Rml::Vector2f viewp
                     bitmap, bounds,
                     {phase.offset.x, phase.offset.y, phase.scale * width, phase.scale * height});
             }
-            return bitmap;
+        } else {
+            bitmap = effects ? svg_coverage::filtered(document, width, height, scale, *effects)
+                             : svg_coverage::render(document, width, height, scale);
         }
-        return effects ? svg_coverage::filtered(document, width, height, scale, *effects)
-                       : svg_coverage::render(document, width, height, scale);
+        if (cache && source && !bitmap.isNull() && bitmap.width() > 0 && bitmap.height() > 0) {
+            const std::size_t row_bytes = static_cast<std::size_t>(bitmap.width()) * 4;
+            const std::size_t pixel_bytes = row_bytes * static_cast<std::size_t>(bitmap.height());
+            const std::size_t total_bytes = pixel_bytes + cache_key.source.size();
+            if (pixel_bytes <= max_svg_raster_entry_bytes) {
+                UiCachedSvgBitmap entry{bitmap.width(), bitmap.height(),
+                                        std::vector<std::uint8_t>(pixel_bytes)};
+                copy_rows(entry.bgra.data(), row_bytes, bitmap.data(),
+                          static_cast<std::size_t>(bitmap.stride()), row_bytes, bitmap.height());
+                cache->put(std::move(cache_key), std::move(entry), total_bytes);
+            }
+        }
+        record_svg_time(false);
+        return bitmap;
     };
 }
 
@@ -1031,22 +1691,29 @@ UiRenderRecorder::svg_texture(Rml::Vector2i& texture_dimensions,
 }
 #endif
 
+Rml::TextureHandle
+UiRenderRecorder::make_texture_handle(std::shared_ptr<const std::vector<std::uint8_t>> rgba,
+                                      Rml::Vector2i dimensions) {
+    if (cpu.enabled) {
+        ++cpu.sample.textures;
+        cpu.sample.texture_bytes += rgba->size();
+    }
+    auto texture = std::make_unique<Texture>();
+    texture->id = next_texture_id++;
+    texture->width = static_cast<std::uint32_t>(dimensions.x);
+    texture->height = static_cast<std::uint32_t>(dimensions.y);
+    texture->rgba = std::move(rgba);
+    return reinterpret_cast<Rml::TextureHandle>(texture.release());
+}
+
 Rml::TextureHandle UiRenderRecorder::GenerateTexture(Rml::Span<const Rml::byte> source,
                                                      Rml::Vector2i source_dimensions) {
     if (source_dimensions.x <= 0 || source_dimensions.y <= 0 || source.empty()) {
         return {};
     }
     const UiCpuProfile::Timer timer(cpu, cpu.sample.texture_ms);
-    if (cpu.enabled) {
-        ++cpu.sample.textures;
-        cpu.sample.texture_bytes += source.size();
-    }
-    auto texture = std::make_unique<Texture>();
-    texture->id = next_texture_id++;
-    texture->width = static_cast<std::uint32_t>(source_dimensions.x);
-    texture->height = static_cast<std::uint32_t>(source_dimensions.y);
-    texture->rgba = std::make_shared<const std::vector<std::uint8_t>>(source.begin(), source.end());
-    return reinterpret_cast<Rml::TextureHandle>(texture.release());
+    auto rgba = std::make_shared<const std::vector<std::uint8_t>>(source.begin(), source.end());
+    return make_texture_handle(std::move(rgba), source_dimensions);
 }
 
 Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
@@ -1059,21 +1726,173 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
     if (region.Width() <= 0 || region.Height() <= 0)
         return {};
     const auto& layer = layers.back();
-    const auto pixels = snapshot_ui_layer(frame, layer.checkpoint, layer.id, region.Left(),
-                                          region.Top(), static_cast<std::uint32_t>(region.Width()),
-                                          static_cast<std::uint32_t>(region.Height()));
-    const auto texture = GenerateTexture(pixels, region.Size());
+    const auto& cp = layer.checkpoint;
+    const auto width = static_cast<std::uint32_t>(region.Width());
+    const auto height = static_cast<std::uint32_t>(region.Height());
+    const std::uint32_t base_layer = layer.id;
+
+    // Build a bit-exact rebased key over the post-checkpoint recorded slice (refusing textured
+    // draws or external backdrops). RmlUi generates box-shadow layers at origin (0,0).
+    bool cacheable = static_cast<std::uint64_t>(width) * height <= 1024u * 1024u;
+    std::string cache_key;
+    if (cacheable) {
+        const auto append_raw = [&](const auto& value) {
+            cache_key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+        };
+        const std::size_t v_count = frame.vertices.size() - cp.vertices;
+        const std::size_t i_count = frame.indices.size() - cp.indices;
+        const std::size_t d_count = frame.draws.size() - cp.draws;
+        const std::size_t c_count = frame.composites.size() - cp.composites;
+        const std::size_t o_count = frame.operations.size() - cp.operations;
+        const int origin_x = region.Left();
+        const int origin_y = region.Top();
+        const float origin_xf = static_cast<float>(origin_x);
+        const float origin_yf = static_cast<float>(origin_y);
+        cache_key.reserve(64 + v_count * 20 + i_count * 4 + d_count * 32 + c_count * 128 +
+                          o_count * 12);
+        append_raw(width);
+        append_raw(height);
+        append_raw(v_count);
+        append_raw(i_count);
+        append_raw(d_count);
+        append_raw(c_count);
+        append_raw(o_count);
+        for (std::size_t i = cp.draws; i < frame.draws.size() && cacheable; ++i) {
+            const auto& d = frame.draws[i];
+            if (d.texture_id != 0 || d.layer < base_layer || d.first_index < cp.indices) {
+                cacheable = false;
+                break;
+            }
+            const auto rel_first = static_cast<std::uint32_t>(d.first_index - cp.indices);
+            const auto rel_layer = d.layer - base_layer;
+            const int rel_scissor_x = d.scissor_x - origin_x;
+            const int rel_scissor_y = d.scissor_y - origin_y;
+            append_raw(rel_first);
+            append_raw(d.index_count);
+            append_raw(rel_scissor_x);
+            append_raw(rel_scissor_y);
+            append_raw(d.scissor_width);
+            append_raw(d.scissor_height);
+            append_raw(d.nearest_sampling);
+            append_raw(rel_layer);
+        }
+        for (std::size_t i = cp.operations; i < frame.operations.size() && cacheable; ++i) {
+            const auto& op = frame.operations[i];
+            if (op.before_draw < cp.draws || op.kind == UiRenderOperation::Kind::Backdrop) {
+                cacheable = false;
+                break;
+            }
+            const auto rel_before = static_cast<std::uint32_t>(op.before_draw - cp.draws);
+            std::uint32_t rel_index = 0;
+            if (op.kind == UiRenderOperation::Kind::ResetLayer) {
+                if (op.index < base_layer) {
+                    cacheable = false;
+                    break;
+                }
+                rel_index = op.index - base_layer;
+            } else {
+                if (op.index < cp.composites) {
+                    cacheable = false;
+                    break;
+                }
+                rel_index = static_cast<std::uint32_t>(op.index - cp.composites);
+            }
+            append_raw(op.kind);
+            append_raw(rel_before);
+            append_raw(rel_index);
+        }
+        for (std::size_t i = cp.composites; i < frame.composites.size() && cacheable; ++i) {
+            const auto& c = frame.composites[i];
+            if (c.source < base_layer || c.destination < base_layer || c.first_index < cp.indices) {
+                cacheable = false;
+                break;
+            }
+            const auto rel_src = c.source - base_layer;
+            const auto rel_dst = c.destination - base_layer;
+            const auto rel_first = static_cast<std::uint32_t>(c.first_index - cp.indices);
+            const int rel_left = c.left - origin_x;
+            const int rel_top = c.top - origin_y;
+            append_raw(rel_src);
+            append_raw(rel_dst);
+            append_raw(rel_first);
+            append_raw(c.index_count);
+            append_raw(rel_left);
+            append_raw(rel_top);
+            append_raw(c.width);
+            append_raw(c.height);
+            append_raw(c.blend);
+            const std::size_t f_count = c.filters.size();
+            append_raw(f_count);
+            for (const UiFilter& f : c.filters) {
+                append_raw(f.kind);
+                append_raw(f.matrix);
+                append_raw(f.offset);
+                append_raw(f.color);
+                append_raw(f.sigma);
+                append_raw(f.offset_x);
+                append_raw(f.offset_y);
+            }
+        }
+        for (std::size_t i = cp.vertices; i < frame.vertices.size() && cacheable; ++i) {
+            const auto& v = frame.vertices[i];
+            const float rel_x = v.x - origin_xf;
+            const float rel_y = v.y - origin_yf;
+            append_raw(rel_x);
+            append_raw(rel_y);
+            append_raw(v.red);
+            append_raw(v.green);
+            append_raw(v.blue);
+            append_raw(v.alpha);
+            append_raw(v.u);
+            append_raw(v.v);
+        }
+        for (std::size_t i = cp.indices; i < frame.indices.size() && cacheable; ++i) {
+            const std::uint32_t idx = frame.indices[i];
+            if (idx < cp.vertices) {
+                cacheable = false;
+                break;
+            }
+            const auto rel_idx = static_cast<std::uint32_t>(idx - cp.vertices);
+            append_raw(rel_idx);
+        }
+    }
+
+    std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+    if (cacheable) {
+        if (const auto* hit = saved_layer_cache.find(cache_key))
+            rgba = *hit;
+    }
+    if (!rgba) {
+        auto pixels = snapshot_ui_layer(frame, cp, layer.id, region.Left(), region.Top(), width,
+                                        height, &snapshot_scratch);
+        rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
+        if (cacheable) {
+            const std::size_t entry_bytes = rgba->size();
+            saved_layer_cache.put(std::move(cache_key), rgba, entry_bytes);
+        }
+    }
     // The saved texture now owns these draws. Do not submit them again or
     // retain references to scratch textures in the completed GPU frame.
     layer.checkpoint.restore(frame);
-    return texture;
+    return make_texture_handle(std::move(rgba),
+                               Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
 }
 
 void UiRenderRecorder::ReleaseTexture(Rml::TextureHandle handle) {
     const UiCpuProfile::Timer timer(cpu, cpu.sample.release_texture_ms);
     if (cpu.enabled)
         ++cpu.sample.released_textures;
-    delete reinterpret_cast<Texture*>(handle);
+    auto* texture = reinterpret_cast<Texture*>(handle);
+    if (texture && !texture->source_key.empty()) {
+        if (const auto it = live_texture_sources.find(texture->source_key);
+            it != live_texture_sources.end()) {
+            if (it->second <= 1)
+                live_texture_sources.erase(it);
+            else
+                --it->second;
+        }
+    }
+    delete texture;
 }
 
 Rml::CompiledShaderHandle UiRenderRecorder::CompileShader(const Rml::String& name,
@@ -1139,9 +1958,23 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
         static_cast<std::uint32_t>(std::clamp(std::ceil(std::abs(extent.x)), 1.0f, 4096.0f));
     const std::uint32_t height =
         static_cast<std::uint32_t>(std::clamp(std::ceil(std::abs(extent.y)), 1.0f, 4096.0f));
+    const float linear_len2 = shader.function == GradientFunction::linear
+                                  ? shader.v.x * shader.v.x + shader.v.y * shader.v.y
+                                  : 0.0f;
+    const bool vertical_linear =
+        shader.function == GradientFunction::linear &&
+        (linear_len2 <= 1e-7f || std::abs(shader.v.x) * extent.x <= 1e-5f * linear_len2);
+    const bool horizontal_linear = !vertical_linear &&
+                                   shader.function == GradientFunction::linear &&
+                                   std::abs(shader.v.y) * extent.y <= 1e-5f * linear_len2;
+    // Axis-aligned linear gradients are constant along the perpendicular axis;
+    // UI samplers use clamp-to-edge on both axes, so a 1xH or Wx1 texture is
+    // bit-identical to WxH while avoiding millions of redundant pixel writes.
+    const std::uint32_t tex_width = vertical_linear ? 1u : width;
+    const std::uint32_t tex_height = horizontal_linear ? 1u : height;
 
     if (!shader.texture || shader.minimum != minimum || shader.extent != extent ||
-        shader.dimensions.x != int(width) || shader.dimensions.y != int(height)) {
+        shader.dimensions.x != int(tex_width) || shader.dimensions.y != int(tex_height)) {
         release_gradient_texture(shader);
         // A live gradient can share its immutable pixels at any size. The size limit
         // controls retention after the last shader releases the texture.
@@ -1156,42 +1989,91 @@ void UiRenderRecorder::RenderShader(Rml::CompiledShaderHandle shader_handle,
         append_bytes(shader.v);
         append_bytes(minimum);
         append_bytes(extent);
-        append_bytes(width);
-        append_bytes(height);
+        append_bytes(tex_width);
+        append_bytes(tex_height);
         for (const GradientStop& stop : shader.stops) {
             append_bytes(stop.position);
             append_bytes(stop.color);
         }
         auto& cached = cached_gradient_textures[cache_key];
-        if (!cached.texture) {
+        if (cached.texture) {
+            if (cached.ref_count == 0) {
+                gradient_texture_lru.erase(cached.lru_it);
+                cached_gradient_lru_bytes -= cached.bytes;
+            }
+            ++cached.ref_count;
+        } else {
             const UiCpuProfile::Timer timer(cpu, cpu.sample.gradient_ms);
             if (cpu.enabled)
                 ++cpu.sample.gradients;
-            std::vector<Rml::byte> pixels(static_cast<std::size_t>(width) * height * 4);
-            for (std::uint32_t y = 0; y < height; ++y) {
-                for (std::uint32_t x = 0; x < width; ++x) {
-                    const Rml::Vector2f coordinate{
-                        minimum.x +
-                            (static_cast<float>(x) + 0.5f) * extent.x / static_cast<float>(width),
-                        minimum.y +
-                            (static_cast<float>(y) + 0.5f) * extent.y / static_cast<float>(height)};
-                    const Rml::ColourbPremultiplied color = sample_gradient(shader, coordinate);
-                    const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4;
-                    pixels[offset] = color.red;
-                    pixels[offset + 1] = color.green;
-                    pixels[offset + 2] = color.blue;
-                    pixels[offset + 3] = color.alpha;
+            std::vector<Rml::byte> pixels(static_cast<std::size_t>(tex_width) * tex_height * 4);
+            const auto write_rgba = [](Rml::byte* dst, Rml::ColourbPremultiplied c) noexcept {
+                dst[0] = c.red;
+                dst[1] = c.green;
+                dst[2] = c.blue;
+                dst[3] = c.alpha;
+            };
+            const auto coord_x_at = [&](std::uint32_t x) noexcept {
+                return minimum.x +
+                       (static_cast<float>(x) + 0.5f) * extent.x / static_cast<float>(width);
+            };
+            const auto coord_y_at = [&](std::uint32_t y) noexcept {
+                return minimum.y +
+                       (static_cast<float>(y) + 0.5f) * extent.y / static_cast<float>(height);
+            };
+            if (vertical_linear) {
+                const float mid_x = minimum.x + 0.5f * extent.x;
+                for (std::uint32_t y = 0; y < height; ++y) {
+                    const Rml::ColourbPremultiplied color =
+                        sample_gradient(shader, Rml::Vector2f{mid_x, coord_y_at(y)});
+                    write_rgba(pixels.data() + static_cast<std::size_t>(y) * 4, color);
                 }
+            } else if (horizontal_linear) {
+                const float mid_y = minimum.y + 0.5f * extent.y;
+                for (std::uint32_t x = 0; x < width; ++x) {
+                    const Rml::ColourbPremultiplied color =
+                        sample_gradient(shader, Rml::Vector2f{coord_x_at(x), mid_y});
+                    write_rgba(pixels.data() + static_cast<std::size_t>(x) * 4, color);
+                }
+            } else {
+                std::vector<float> coords_x(width);
+                for (std::uint32_t x = 0; x < width; ++x)
+                    coords_x[x] = coord_x_at(x);
+                // Each pixel depends on its own coordinate only, so bands of rows bake
+                // apart. A band is large enough to be worth handing to another thread.
+                constexpr std::size_t band_pixels = 32768;
+                const std::uint32_t band_rows =
+                    static_cast<std::uint32_t>(std::max<std::size_t>(1, band_pixels / width));
+                const std::uint32_t band_count = (height + band_rows - 1) / band_rows;
+                Rml::byte* const texels = pixels.data();
+                run_ui_native_batch(band_count, [&](std::size_t band) {
+                    const std::uint32_t first = static_cast<std::uint32_t>(band) * band_rows;
+                    const std::uint32_t last = std::min(height, first + band_rows);
+                    for (std::uint32_t y = first; y < last; ++y) {
+                        const float coord_y = coord_y_at(y);
+                        Rml::byte* row = texels + static_cast<std::size_t>(y) * width * 4;
+                        for (std::uint32_t x = 0; x < width; ++x) {
+                            const Rml::ColourbPremultiplied color =
+                                sample_gradient(shader, Rml::Vector2f{coords_x[x], coord_y});
+                            write_rgba(row + static_cast<std::size_t>(x) * 4, color);
+                        }
+                    }
+                });
             }
-            cached.texture = GenerateTexture(
-                pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
+            cached.bytes = pixels.size();
+            {
+                const UiCpuProfile::Timer texture_timer(cpu, cpu.sample.texture_ms);
+                cached.texture = make_texture_handle(
+                    std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels)),
+                    Rml::Vector2i{static_cast<int>(tex_width), static_cast<int>(tex_height)});
+            }
+            cached.ref_count = 1;
         }
-        ++cached.ref_count;
         shader.texture = cached.texture;
         shader.cache_key = std::move(cache_key);
         shader.minimum = minimum;
         shader.extent = extent;
-        shader.dimensions = {static_cast<int>(width), static_cast<int>(height)};
+        shader.dimensions = {static_cast<int>(tex_width), static_cast<int>(tex_height)};
     }
 
     Geometry geometry = source;
@@ -1210,11 +2092,28 @@ void UiRenderRecorder::release_gradient_texture(GradientShader& shader) {
     const auto found = cached_gradient_textures.find(shader.cache_key);
     if (found == cached_gradient_textures.end() || found->second.ref_count == 0)
         throw std::logic_error("Releasing an unowned UI gradient texture.");
-    const auto pixels = static_cast<std::uint64_t>(shader.dimensions.x) * shader.dimensions.y;
-    if (--found->second.ref_count == 0 &&
-        (pixels > 65536u || cached_gradient_textures.size() > 64)) {
-        ReleaseTexture(found->second.texture);
-        cached_gradient_textures.erase(found);
+    if (--found->second.ref_count == 0) {
+        if (found->second.bytes > max_cached_gradient_bytes) {
+            ReleaseTexture(found->second.texture);
+            cached_gradient_textures.erase(found);
+        } else {
+            gradient_texture_lru.push_front(found->first);
+            found->second.lru_it = gradient_texture_lru.begin();
+            cached_gradient_lru_bytes += found->second.bytes;
+            while (!gradient_texture_lru.empty() &&
+                   (gradient_texture_lru.size() > max_cached_gradient_entries ||
+                    cached_gradient_lru_bytes > max_cached_gradient_bytes)) {
+                const std::string evict_key = std::move(gradient_texture_lru.back());
+                gradient_texture_lru.pop_back();
+                const auto victim = cached_gradient_textures.find(evict_key);
+                if (victim != cached_gradient_textures.end()) {
+                    cached_gradient_lru_bytes -= victim->second.bytes;
+                    if (victim->second.texture)
+                        ReleaseTexture(victim->second.texture);
+                    cached_gradient_textures.erase(victim);
+                }
+            }
+        }
     }
     shader.cache_key.clear();
     shader.texture = {};
@@ -1279,7 +2178,12 @@ Rml::ColourbPremultiplied UiRenderRecorder::sample_gradient(const GradientShader
         if (std::abs(end - begin) > 1e-7f) {
             factor = std::clamp((amount - begin) / (end - begin), 0.0f, 1.0f);
         }
-        color = Rml::Math::RoundedLerp(factor, color, shader.stops[index].color);
+        // A factor of 0 keeps the color and a factor of 1 takes the stop's, as the rounded
+        // interpolation of bytes returns them; a NaN factor is neither.
+        if (factor >= 1.0f)
+            color = shader.stops[index].color;
+        else if (!(factor <= 0.0f))
+            color = Rml::Math::RoundedLerp(factor, color, shader.stops[index].color);
     }
     return color;
 }
@@ -1312,6 +2216,7 @@ bool UiRenderRecorder::occluded(float min_x, float min_y, float max_x, float max
 
 const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t width,
                                          std::uint32_t height) {
+    runtime.flush_deferred_paint();
     auto& cpu = runtime.render_interface.cpu;
     const double started = cpu.now();
     runtime.render_interface.begin_frame(
@@ -1320,7 +2225,13 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
         runtime.render_interface.paint_letterbox(runtime.canvas_background());
     runtime.render_interface.occlude_until_painted(runtime.engine_canvas_occluders(width, height));
     runtime.canvas_render_ms = 0;
-    runtime.context->Render();
+    {
+        struct ClearPredecodedAfterRender {
+            UiRenderRecorder& recorder;
+            ~ClearPredecodedAfterRender() { recorder.clear_predecoded_textures(); }
+        } clear_predecoded{runtime.render_interface};
+        runtime.context->Render();
+    }
     const double canvases_finished = started + runtime.canvas_render_ms;
     const double render_finished = cpu.now();
     if (const char* trace_mode = std::getenv("BBLITE_UI_STYLE_TRACE");
@@ -1442,18 +2353,21 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
                          "released_geometry=%u release_geometry_ms=%.3f textures=%u "
                          "texture_bytes=%llu texture_ms=%.3f released_textures=%u "
                          "release_texture_ms=%.3f masks=%u mask_ms=%.3f snapshots=%u "
-                         "snapshot_ms=%.3f gradients=%u gradient_ms=%.3f draw_ms=%.3f\n",
+                         "snapshot_ms=%.3f gradients=%u gradient_ms=%.3f draw_ms=%.3f "
+                         "svg_hits=%u svg_misses=%u svg_ms=%.3f\n",
                          static_cast<unsigned long long>(cpu.frame), sample.compile_ms,
                          static_cast<unsigned long long>(sample.compiled_bytes),
                          sample.released_geometry, sample.release_geometry_ms, sample.textures,
                          static_cast<unsigned long long>(sample.texture_bytes), sample.texture_ms,
                          sample.released_textures, sample.release_texture_ms, sample.masks,
                          sample.mask_ms, sample.snapshots, sample.snapshot_ms, sample.gradients,
-                         sample.gradient_ms, sample.draw_ms);
+                         sample.gradient_ms, sample.draw_ms, sample.svg_hits, sample.svg_misses,
+                         sample.svg_raster_ms);
         }
         cpu.sample = {};
         ++cpu.frame;
     }
+    runtime.render_interface.finish_frame();
     return runtime.render_interface.frame;
 }
 

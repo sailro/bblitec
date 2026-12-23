@@ -92,6 +92,8 @@ struct RenderDrawCommand {
 };
 struct RenderDrawList {
     std::vector<RenderDrawCommand> commands;
+    // The generated list's pre-visibility bindings, which a geometry task filters with its draws.
+    std::vector<RenderDrawCommand> binding_updates;
 };
 struct RenderDrawLists {
     std::vector<unsigned> items;

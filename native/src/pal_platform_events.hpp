@@ -422,6 +422,10 @@ public:
                code == device_loss_entry;
     }
 
+    [[nodiscard]] bool has_pending(const Engine& engine) const noexcept {
+        return engine.input_replay_next_frame < entries_.size();
+    }
+
     void dispatch(long frame, SDL_Window* window, Engine& engine) {
 #if BBLITE_WORKERS
         if (OffscreenRun::current())
@@ -483,9 +487,14 @@ private:
         if (is_document_entry(code))
             return DocumentEntry{std::string(code)};
         const auto action = code.substr(0, code.find('@'));
-        if (action == "UiWheelUp" || action == "UiWheelDown")
-            return UiWheel{action == "UiWheelUp" ? 1.f : -1.f,
-                           pointer_position(code.substr(action.size()), "@")};
+        if (action == "UiWheelUp" || action == "UiWheelDown") {
+            const auto pos = pointer_position(code.substr(action.size()), "@");
+            return UiWheel{
+                action == "UiWheelUp" ? 1.f : -1.f,
+                pos ? std::optional<std::pair<float, float>>{std::pair{
+                          static_cast<float>(pos->first), static_cast<float>(pos->second)}}
+                    : std::nullopt};
+        }
         if (code.starts_with("UiText@")) {
             const std::string_view hex = code.substr(7);
             if (hex.size() % 2 != 0)
@@ -1054,6 +1063,7 @@ inline bool update_engine_canvas_metrics(Engine& engine, int width, int height,
 inline bool sync_engine_canvas_extent(SDL_Window* window, Engine& engine) {
     if (const auto* offscreen = OffscreenRun::current()) {
         // The pin's render loop resizes each surface at the head of every frame.
+        bbl::ensure_canvas_box(engine);
         if (engine.update_surface_layout)
             engine.update_surface_layout(engine);
         else if (engine.resize_surface)

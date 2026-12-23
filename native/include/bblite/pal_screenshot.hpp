@@ -62,6 +62,11 @@ inline ScreenshotRequest capture_screenshot(Engine& engine) {
     return request;
 }
 
+/** Whether any `captureScreenshot` request is queued for the next rendered frame. */
+inline bool has_pending_screenshot_requests(const Engine& engine) noexcept {
+    return engine.screenshot_captures && !engine.screenshot_captures->queue.empty();
+}
+
 /** `service`'s take: the requests this frame's copy settles, leaving the queue empty. */
 inline std::vector<ScreenshotRequest> take_screenshot_requests(Engine& engine) {
     if (!engine.screenshot_captures)

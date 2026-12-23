@@ -46,21 +46,21 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0001-css-properties-and-values.patch",
-      "purpose": "CSS property definitions, mix-blend-mode keywords, intrinsic width keywords, IDs, units, value parsers, font shorthand, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
+      "purpose": "CSS property definitions, mix-blend-mode keywords, intrinsic width keywords, IDs, units, value parsers, font shorthand, CSS-wide keywords, percentage math, portable number parsing and computed-value storage including inline-size containment and individual scale",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0002-css-selectors-and-cascade.patch",
-      "purpose": "Element paint and positioned overflow metadata, stylesheet parsing, functional selectors, :has() subject indexing, !important cascade, CSS-wide keyword resolution, style-attribute updates, intrinsic width keywords, variable substitution defaults, unit and shorthand invalidation, zoom-independent scrollbar theme dimensions, computed paint change detection",
+      "purpose": "Element paint and positioned overflow metadata, stylesheet parsing, functional selectors, attribute, child-list and :has() subject indexing, pending style updates, property-set lookup, !important cascade, CSS-wide keyword resolution, style-attribute updates, intrinsic width keywords, variable substitution defaults, unit and shorthand invalidation, zoom-independent scrollbar theme dimensions, computed paint change detection",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
-      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: intrinsic widths, shrink-to-fit, auto margins, positioned overflow, outline geometry and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing, spacing and insets, fractional text widths, inline kerning and layout-unit line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with fractional track remainders, subgrid gutter contributions and spanning growth limits",
+      "purpose": "Block, balanced columns, inline, replaced, flex and grid formatting: pass-local text lines, flex height probes, height-independent sizing, intrinsic widths, shrink-to-fit, auto margins, positioned overflow, outline geometry and scrollbar negotiation, fixed containing blocks and will-change hints, adjoining block margins, button flow centering and baselines, fractional box sizing, spacing and insets, fractional text widths, inline kerning and layout-unit line boxes, collapsible white space, containment, aspect-ratio, positioned flex children, flex alignment with fractional centering and overflow, intrinsic sizing and CSS grid layout with fractional track remainders, subgrid gutter contributions and spanning growth limits",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -74,21 +74,21 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
-      "purpose": "DOM elements, shared paint reduction, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, batched local client-box projection, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, outline clip ownership, select option ownership, focused button activation, canceled and detached press cleanup, inherited language selectors, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter, buttons, paging and thumb travel), container queries, images (object-fit), single-line input sizing, fallback glyph baselines and fractional editor lines, range steps and keyboard paging, and form/search controls",
+      "purpose": "DOM elements, pending subtree updates, scoped sibling invalidation, shared paint reduction, scale-relative paint origins and retained geometry through viewport changes for containment, transform hints, scrollers and animated layers, separate paint and input matrices, individual scale composition, batched local client-box projection with computed transform flags, fractional inset positioning and relative offset reset, containing block and scroll range invalidation, static-position restoration, projected overflow clips and rounded box hit testing, outline clip ownership, select option ownership, focused button activation, canceled and detached press cleanup, inherited language selectors, scoped :has() and column layout invalidation, display-aware transitions and scrolling (programmatic offsets, overscroll axes, scrollbar-gutter, buttons, paging and thumb travel), container queries, images (object-fit), single-line input sizing, fallback glyph baselines and fractional editor lines, range steps and keyboard paging, and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0006-backgrounds-borders-and-effects.patch",
-      "purpose": "Backgrounds, local paint and transformed clip offsets, gradient tiles under borders, column rules, borders (dashed/double/image/percentage radii), contained image alignment, sized/repeating decorators, decorator-owned background fill, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply and difference blending and premultiplied colour rounding",
+      "purpose": "Backgrounds, effect invalidation, local paint and transformed clip offsets, gradient tiles under borders, column rules, borders (dashed/double/image/percentage radii), contained image alignment, sized/repeating decorators, decorator-owned background fill, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply and difference blending and premultiplied colour rounding",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/mikke89/RmlUi/pull/962" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0007-fonts-and-text.patch",
-      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, bitmap strike selection, retained glyph origins, paint-matrix rasterization, local device-scale baselines, per-line shadow offsets and fractional shadow kernels, text wrapping/clamping and core CMake wiring",
+      "purpose": "Line cache invalidation, zero-size font diagnostics, fractional font sizes/advances/letter-spacing, on-demand kerning, owning bounded font-face caches, bitmap strike selection, retained glyph origins, paint-matrix rasterization, local device-scale baselines, per-line shadow offsets and fractional shadow kernels, text wrapping/clamping and core CMake wiring",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -103,6 +103,13 @@
       "library": "rmlui",
       "file": "native/patches/rmlui/0009-inline-svg-rasterizer.patch",
       "purpose": "Inline SVG scale-relative paint origin and rasterization callback with fractional viewport, CSS pixel density and retained filter inputs",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["all"]
+    },
+    {
+      "library": "rmlui",
+      "file": "native/patches/rmlui/0010-appended-style-sheet-relink.patch",
+      "purpose": "Appended style sheets: a container that repeats the document's media blocks and appends to them extends the compiled style sheet in place, keeps the cached element definitions of unchanged node sets, and keeps the layout cache until an element already styled takes another definition",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -231,6 +238,48 @@
     },
     {
       "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-sampler-table-cache.patch",
+      "purpose": "Per-command-buffer D3D12 sampler descriptor table deduplication cache and batched CopyDescriptors",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-view-table-cache.patch",
+      "purpose": "Per-command-buffer D3D12 read-only view descriptor table deduplication cache across graphics and read-only compute stages",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-resource-tracking-hash.patch",
+      "purpose": "Per-command-buffer epoch-stamped pointer hash sets and exponential array growth for O(1) D3D12 resource tracking",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-graphics-root-signature-cache.patch",
+      "purpose": "Shared D3D12GraphicsRootSignature cache on D3D12Renderer and preserved root bindings and topology across compatible pipeline switches",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-persistent-uniform-buffers.patch",
+      "purpose": "256 KiB persistently-mapped D3D12 pooled upload uniform buffers without per-acquire Map or per-submit Unmap calls",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-batched-render-pass-barriers.patch",
+      "purpose": "Batched D3D12 ResourceBarrier calls in D3D12_BeginRenderPass and D3D12_EndRenderPass with duplicate-subresource safety",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-storage-array.patch",
       "purpose": "Opt-in whole-array D3D12 compute storage views with matching barriers",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/libsdl-org/SDL/pull/15170" },
@@ -296,6 +345,55 @@
       "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/metal-threadgroup-memory.patch",
       "purpose": "Typed dynamic Metal threadgroup-memory lengths copied per compute pipeline and bound for direct and indirect dispatch",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-barrier-hygiene.patch",
+      "purpose": "D3D12 UAV barriers only on same-state UNORDERED_ACCESS syncs, skip redundant compute read-to-read transitions, and batch compute and copy pass ResourceBarrier calls",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-discard-resource.patch",
+      "purpose": "D3D12 DiscardResource hints on tile-based (TBDR) renderers for LOADOP_DONT_CARE, STOREOP_DONT_CARE, and post-resolve transient MSAA STOREOP_RESOLVE targets in legal RENDER_TARGET and DEPTH_WRITE states",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-lazy-barriers.patch",
+      "purpose": "Per-command-buffer lazy D3D12 resource state tracking with O(dirty) submit restoration, ALL_SUBRESOURCES reconciliation, stencil plane tracking, active-target-safe lazy read transitions, and swapchain exclusion",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-command-buffer-fence-ref.patch",
+      "purpose": "Submitted D3D12 command buffers hold their own in-flight fence reference, so a fence the caller of SubmitAndAcquireFence releases is not pooled and reset before they are cleaned",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/vulkan-command-buffer-fence-ref.patch",
+      "purpose": "Submitted Vulkan command buffers hold their own in-flight fence reference, so a fence the caller of SubmitAndAcquireFence releases is not pooled and reset before they are cleaned",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-placed-resource-heaps.patch",
+      "purpose": "D3D12 GPU buffers and single-sample textures of at most 4 MiB placed in per-class heap slabs instead of committed one by one, with new placed render and depth targets discarded ahead of the next submission",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-wait-fences-unlocked.patch",
+      "purpose": "D3D12 fence waits sleep on a pooled event of each wait without the submit lock, holding a reference on their fences, so a wait stalls no submission, concurrent waits on a fence all wake, a failed wait leaves no lock held, and a query agrees with a wait on a removed device",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg", "trimmed"]
     },

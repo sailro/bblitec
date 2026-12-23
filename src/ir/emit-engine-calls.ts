@@ -31,11 +31,13 @@ import {
     engineCreationCpp,
     engineOperation,
     engineOptionsCpp,
+    eventCallbackCpp,
     postProcessUniformsUpdateCpp,
     realmEngineCreationCpp,
     realmEngineStartCpp,
     requiredLimitsCpp,
     SPLAT_DATA_UPDATE,
+    typedArrayElementCpp,
     type EngineCreationOptions,
 } from "../engine-operations.js";
 import { editGizmoDisposePointerCpp } from "../gizmo-shapes.js";
@@ -71,6 +73,7 @@ import {
     eventRecordCpp,
     recordEventCpp,
 } from "./event-records.js";
+import { heldTyped } from "./intrinsics.js";
 import type { IrExpression, IrFunction } from "./model.js";
 import { refuse } from "./refusal.js";
 
@@ -81,15 +84,19 @@ export function emitEngineCall(
     args: readonly EngineOperand[],
     node: ts.Node,
     expression: IrExpression,
+    factoredInit?: string,
 ): EngineSpelled | undefined {
     const operation = engineOperation(name);
     if (!operation) return undefined;
-    if (args.length < operation.required)
+    const isFactored =
+        factoredInit !== undefined &&
+        options.preparedCalls.get(expression)?.factored !== undefined;
+    if (!isFactored && args.length < operation.required)
         refuse(
             node,
             `${name} takes at least ${operation.required} argument(s).`,
         );
-    if (args.length > operation.parameters.length)
+    if (!isFactored && args.length > operation.parameters.length)
         refuse(
             node,
             `${name} takes at most ${operation.parameters.length} argument(s).`,
@@ -272,6 +279,19 @@ export function emitEngineCall(
             ? cpp
             : runtimeMeshCreationCpp(requireEngine(), profile, cpp);
     const preparedEntry = options.preparedCalls.get(expression);
+    if (factoredInit !== undefined && preparedEntry?.factored) {
+        const created = profiled(
+            spelledCall(
+                preparedEntry.factored.create(
+                    preparedEntry.engineless ? "" : requireEngine(),
+                ),
+            ),
+        );
+        return {
+            cpp: `${factoredInit}(${created})`,
+            ...result,
+        };
+    }
     const spell = preparedEntry?.spell ?? operation.spellOperands;
     if (spell)
         return {
@@ -390,8 +410,30 @@ export function emitEngineCall(
             if (operand.nativeCallback) {
                 if (parameter.kind === "callback")
                     return operand.nativeCallback({ params: [], args: [] });
-                if (parameter.kind === "event-callback")
-                    return `bbl::ir::native_event_callback<${parameter.event}>(${operand.nativeCallback({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }] })}, [](const ${parameter.event}& record) { return ${parameter.value("record")}; })`;
+                if (parameter.kind === "event-callback") {
+                    const eventType = eventCallbackCpp(parameter);
+                    if (parameter.typedElement)
+                        return operand.nativeCallback({
+                            params: [
+                                {
+                                    type: `const ${eventType}&`,
+                                    name: "event",
+                                },
+                            ],
+                            args: [
+                                {
+                                    cpp: "event",
+                                    held: heldTyped(
+                                        typedArrayElementCpp(
+                                            parameter.typedElement,
+                                        ),
+                                    ),
+                                    boxed: parameter.value("event"),
+                                },
+                            ],
+                        });
+                    return `bbl::ir::native_event_callback<${eventType}>(${operand.nativeCallback({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }] })}, [](const ${eventType}& record) { return ${parameter.value("record")}; })`;
+                }
                 return operand.nativeCallback({
                     params: [{ type: "double", name: "arg0" }],
                     args: [{ cpp: "arg0", held: "number" }],
@@ -403,8 +445,10 @@ export function emitEngineCall(
                 return `bbl::ir::void_callback(${callbackCpp})`;
             // The function value the runtime calls with each event
             // record, as the program's value.
-            if (parameter.kind === "event-callback")
-                return `bbl::ir::event_callback<${parameter.event}>(${callbackCpp}, [](const ${parameter.event}& record) { return ${parameter.value("record")}; })`;
+            if (parameter.kind === "event-callback") {
+                const eventType = eventCallbackCpp(parameter);
+                return `bbl::ir::event_callback<${eventType}>(${callbackCpp}, [](const ${eventType}& record) { return ${parameter.value("record")}; })`;
+            }
             // The function value the runtime calls each frame with its delta.
             return `bbl::ir::frame_callback(${callbackCpp})`;
         }
@@ -576,6 +620,27 @@ export function emitEngineRenderTargetColorTexture(
         cpp: `bbl::StoredTexture{bbl::retained_render_texture(${requireEngineCpp(options.engine, node)}, bbl::render_target_texture(${rtCpp}))}`,
         handle: "texture",
     };
+}
+
+/** Spells the shared post-creation statements of a factored prepared call. */
+export function emitEngineFactoredPostCreate(
+    options: EngineEmissionOptions,
+    name: string,
+    args: readonly EngineOperand[],
+    node: ts.Node,
+    expression: IrExpression,
+    target: string,
+): string | undefined {
+    const preparedEntry = options.preparedCalls.get(expression);
+    if (!preparedEntry?.factored) return undefined;
+    const engine = preparedEntry.engineless
+        ? ""
+        : requireEngineCpp(options.engine, node);
+    return preparedEntry.factored.postCreate(
+        engine,
+        target,
+        args.map((operand) => spelledField(operand, name)),
+    );
 }
 
 /** Spells a statement method call on an engine handle (`EngineEmission.method`). */

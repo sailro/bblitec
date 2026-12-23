@@ -57,6 +57,34 @@ namespace bbl::ir {
 #define BBLITE_IR_ENGINE_INLINE inline
 #endif
 
+namespace detail {
+[[nodiscard]] inline WeakEngine& reads_engine() {
+    // Each realm's thread runs its own engine, cleared on RealmScope teardown.
+    struct Slot {
+        WeakEngine engine;
+    };
+    return js::realm_scratch<Slot>().engine;
+}
+} // namespace detail
+} // namespace bbl::ir
+
+namespace bbl {
+[[nodiscard]] inline MeshName engine_object_lease(const MeshHandle& mesh) {
+    Engine* engine = ir::detail::reads_engine().try_get();
+    return engine ? find_mesh_name(*engine, mesh) : MeshName{};
+}
+
+[[nodiscard]] inline std::optional<std::weak_ptr<const void>>
+engine_object_weak_identity(const MeshHandle& mesh) {
+    Engine* engine = ir::detail::reads_engine().try_get();
+    if (!engine || !mesh_handle_current(*engine, mesh))
+        return std::nullopt;
+    return mesh_weak_identity(*engine, mesh);
+}
+} // namespace bbl
+
+namespace bbl::ir {
+
 /**
  * A pick's `pickedMesh` as a program value: the mesh or splat mesh it hit,
  * null for a miss and for a billboard sprite (the pin hangs that on
@@ -112,7 +140,7 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
     const Value filter = get(options, "filter");
     if (!is_nullish(filter)) {
         result.filter = [filter](MeshHandle mesh) {
-            return truthy(call(filter, Value(), Array<Value>{box_engine(mesh)}));
+            return truthy(call(filter, Value(), Args{box_engine(mesh)}));
         };
     }
     const Value ignore = get(options, "ignore");
@@ -162,8 +190,7 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
                 item.type = to_string(get(entry, "type"));
                 item.vertex = truthy(get(entry, "vertex"));
                 item.data = [entry](MeshHandle mesh) -> std::optional<std::vector<std::uint8_t>> {
-                    const Value data =
-                        call(get(entry, "data"), entry, Array<Value>{box_engine(mesh)});
+                    const Value data = call(get(entry, "data"), entry, Args{box_engine(mesh)});
                     if (is_nullish(data))
                         return std::nullopt;
                     const auto copy = [](const auto& view) {
@@ -227,7 +254,6 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
 }
 
 namespace detail {
-[[nodiscard]] inline WeakEngine& reads_engine();
 
 /**
  * Widens a DOM event target (`DomEventTargetValue`) referencing an element,
@@ -292,7 +318,7 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
     if (!object)
         return unbox_engine<SpriteAtlasHandle>(value, "a sprite-atlas");
     auto& made = engine_ir_table<js::WeakMap<SpriteAtlasHandle>>(engine);
-    const js::WeakIdentity key(*object);
+    const js::WeakIdentity key = object->weak_identity();
     if (const auto found = made.get(key))
         return *found;
     struct Caches {
@@ -384,32 +410,116 @@ inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
 #endif
 
 /** A uniform's value held natively (a number, a typed array): as it is (`set_shader_uniform`). */
-template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value; }
+template <class T>
+[[nodiscard]] const T& uniform_lanes(
+#if defined(__clang__)
+    const T& value [[clang::lifetimebound]]
+#else
+    const T& value
+#endif
+    ) noexcept {
+    return value;
+}
+
+/** Stack-backed or borrowed lane view for dynamic `set_shader_uniform` calls (inline up to mat4x4). */
+struct UniformLanes {
+    static constexpr std::size_t inline_capacity = 16;
+    enum class Storage : std::uint8_t { scalar, borrowed_f32, inline_f32, heap_f32 };
+    Storage storage = Storage::inline_f32;
+    std::size_t count = 0;
+    union {
+        double scalar_value;
+        const float* borrowed_ptr;
+    };
+    std::array<float, inline_capacity> inline_f32{};
+    std::vector<float> heap_f32;
+
+    UniformLanes() noexcept : borrowed_ptr(nullptr) {}
+    UniformLanes(const UniformLanes&) = delete;
+    UniformLanes& operator=(const UniformLanes&) = delete;
+    UniformLanes(UniformLanes&&) noexcept = default;
+    UniformLanes& operator=(UniformLanes&&) noexcept = default;
+
+    [[nodiscard]] static UniformLanes make_scalar(double value) noexcept {
+        return UniformLanes(Storage::scalar, value);
+    }
+    [[nodiscard]] static UniformLanes make_borrowed_f32(const float* data,
+                                                        std::size_t len) noexcept {
+        return UniformLanes(Storage::borrowed_f32, data, len);
+    }
+
+private:
+    UniformLanes(Storage kind, double value) noexcept
+        : storage(kind), count(1u), scalar_value(value) {}
+    UniformLanes(Storage kind, const float* data, std::size_t len) noexcept
+        : storage(kind), count(len), borrowed_ptr(data) {}
+
+public:
+    [[nodiscard]] float* allocate_f32(std::size_t len) {
+        count = len;
+        if (len <= inline_capacity) {
+            storage = Storage::inline_f32;
+            return inline_f32.data();
+        }
+        storage = Storage::heap_f32;
+        heap_f32.resize(len);
+        return heap_f32.data();
+    }
+    [[nodiscard]] bool is_scalar() const noexcept { return storage == Storage::scalar; }
+    [[nodiscard]] double scalar() const noexcept { return scalar_value; }
+    [[nodiscard]] const float* f32_data() const noexcept {
+        if (storage == Storage::borrowed_f32)
+            return borrowed_ptr;
+        return storage == Storage::heap_f32 ? heap_f32.data() : inline_f32.data();
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return count; }
+};
 
 /**
  * A uniform's value held dynamically: a number, or a list of numbers, as
  * `set_shader_uniform` reads lanes (its size and indices), each ToNumber.
+ * Returned view may borrow `value`'s contiguous f32 storage for the duration
+ * of the enclosing `set_shader_uniform` call.
  */
-[[nodiscard]] inline std::vector<double> uniform_lanes(const Value& value) {
+[[nodiscard]] inline UniformLanes uniform_lanes(
+#if defined(__clang__)
+    const Value& value [[clang::lifetimebound]]
+#else
+    const Value& value
+#endif
+) {
+    if (const auto* number = value.get_if<double>())
+        return UniformLanes::make_scalar(*number);
     if (const auto* values = value.get_if<Array<Value>>()) {
-        std::vector<double> lanes;
-        lanes.reserve(values->size());
-        for (const Value& lane : *values)
-            lanes.push_back(to_number(lane));
+        UniformLanes lanes;
+        const std::size_t len = values->size();
+        float* dst = lanes.allocate_f32(len);
+        for (std::size_t i = 0; i < len; ++i)
+            dst[i] = js::fround_f32(to_number((*values)[i]));
         return lanes;
     }
     if (const auto* ref = value.get_if<ObjectRef>()) {
         if (const auto* typed = detail::typed_numbers_of((*ref)->internal)) {
+            if (const auto* f32 = std::get_if<js::F32Array>(typed)) {
+                if (f32->owns_elements())
+                    return UniformLanes::make_borrowed_f32(f32->data(), f32->size());
+                const std::size_t len = f32->size();
+                UniformLanes lanes;
+                float* dst = lanes.allocate_f32(len);
+                if (const std::uint8_t* bytes = f32->view_bytes())
+                    std::memcpy(dst, bytes, len * sizeof(float));
+                return lanes;
+            }
             const std::size_t len = detail::typed_length(*typed);
-            std::vector<double> lanes;
-            lanes.reserve(len);
-            for (std::size_t i = 0; i < len; ++i)
-                lanes.push_back(to_number(detail::typed_element(*typed, static_cast<double>(i))));
+            UniformLanes lanes;
+            float* dst = lanes.allocate_f32(len);
+            detail::visit_typed_numbers(*typed, [&](const auto& arr) {
+                for (std::size_t i = 0; i < len; ++i)
+                    dst[i] = js::fround_f32(static_cast<double>(arr.load(i)));
+            });
             return lanes;
         }
     }
-    if (value.is<double>())
-        return {to_number(value)};
     throw Unsupported("A uniform's value other than a number or a list of numbers is not set.");
 }
 
@@ -548,32 +658,33 @@ template <auto Read, auto Write>
     const WeakEngine weak_engine{engine};
     Value lane = make_literal();
     for (std::size_t axis = 0; axis < count; ++axis)
-        define_accessor(lane, axes[axis],
-                        Value(Function(js::make_closure(
-                            Environment{weak_engine, node, axis},
-                            [](auto& environment, Value, Array<Value>) -> Value {
-                                const auto& [owner, at, index] = environment;
-                                return Value(lane_component(Read(*owner, at), index));
-                            }))),
-                        Value(Function(js::make_closure(
-                            Environment{weak_engine, node, axis},
-                            [](auto& environment, Value, Array<Value> arguments) -> Value {
-                                const auto& [owner, at, index] = environment;
-                                Write(*owner, at, index,
-                                      static_cast<Component>(to_number(argument(arguments, 0))));
-                                return Value();
-                            }))));
+        define_accessor(
+            lane, axes[axis],
+            Value(Function(js::make_closure(Environment{weak_engine, node, axis},
+                                            [](auto& environment, Value, Args) -> Value {
+                                                const auto& [owner, at, index] = environment;
+                                                return Value(
+                                                    lane_component(Read(*owner, at), index));
+                                            }))),
+            Value(Function(js::make_closure(Environment{weak_engine, node, axis},
+                                            [](auto& environment, Value, Args arguments) -> Value {
+                                                const auto& [owner, at, index] = environment;
+                                                Write(*owner, at, index,
+                                                      static_cast<Component>(
+                                                          to_number(argument(arguments, 0))));
+                                                return Value();
+                                            }))));
     detail::add_property(
         **lane.get_if<ObjectRef>(), "set",
-        Value(Function(js::make_closure(
-            std::tuple<WeakEngine, SceneNodeHandle>{weak_engine, node},
-            [](auto& environment, Value self, Array<Value> arguments) -> Value {
-                const auto& [owner, at] = environment;
-                for (std::size_t axis = 0; axis < count; ++axis)
-                    Write(*owner, at, axis,
-                          static_cast<Component>(to_number(argument(arguments, axis))));
-                return self;
-            }))),
+        Value(Function(js::make_closure(std::tuple<WeakEngine, SceneNodeHandle>{weak_engine, node},
+                                        [](auto& environment, Value self, Args arguments) -> Value {
+                                            const auto& [owner, at] = environment;
+                                            for (std::size_t axis = 0; axis < count; ++axis)
+                                                Write(*owner, at, axis,
+                                                      static_cast<Component>(
+                                                          to_number(argument(arguments, axis))));
+                                            return self;
+                                        }))),
         false, nullptr);
     return lane;
 }
@@ -619,14 +730,6 @@ scene_node_lane(Engine& engine, const SceneNodeHandle& node, std::string_view ke
 }
 
 namespace detail {
-
-[[nodiscard]] inline WeakEngine& reads_engine() {
-    // Each realm's thread runs its own engine, cleared on RealmScope teardown.
-    struct Slot {
-        WeakEngine engine;
-    };
-    return js::realm_scratch<Slot>().engine;
-}
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 scene_node_name(Engine& engine, const SceneNodeHandle& node);
@@ -924,7 +1027,7 @@ inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle ma
                                                std::initializer_list<PluginSamplerNames> samplers) {
     const Value out = make_array({});
     MethodCache method;
-    static_cast<void>(call_method(plugin, "bindTextures", method, Array<Value>{out}));
+    static_cast<void>(call_method(plugin, "bindTextures", method, Args{out}));
     PropertyCache length;
     if (to_number(get(out, "length", length)) != static_cast<double>(samplers.size()))
         throw js::NamedError("TypeError", "A material plugin binds another count of textures than "
@@ -990,7 +1093,7 @@ pointer_dispatcher(Engine& engine, const Value& canvas) {
     const auto* object = canvas.get_if<ObjectRef>();
     if (!object)
         return engine.canvas_pointer_dispatcher.lock();
-    if (const auto found = proxy_pointer_dispatchers(engine).get(js::WeakIdentity(*object)))
+    if (const auto found = proxy_pointer_dispatchers(engine).get(object->weak_identity()))
         return *found;
     return nullptr;
 }
@@ -1029,7 +1132,7 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
                     Array<Value>{Value(std::string(events[index])), registered[index]}));
             }
         }));
-    proxy_pointer_dispatchers(engine).set(js::WeakIdentity(*object), dispatcher);
+    proxy_pointer_dispatchers(engine).set(object->weak_identity(), dispatcher);
     return dispatcher;
 }
 
@@ -1038,7 +1141,7 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
     static const Shape& shape = Shape::literal({"includes"});
     const WeakEngine owner{engine};
     return make_object(
-        shape, {native_function([owner, drag](Array<Value> arguments) {
+        shape, {native_function([owner, drag](Args arguments) {
             const auto* object = arguments.empty() ? nullptr : arguments[0].get_if<EngineObject>();
             const auto* mesh = object ? object->get_if<MeshHandle>() : nullptr;
             return Value(mesh != nullptr && pointer_drag_has_collider(*owner, drag, *mesh));
@@ -1308,20 +1411,20 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
 #if BBLITE_HAS_AUDIO
     static const Shape& shape = Shape::literal({"setSinkId"});
     return make_object(
-        shape, {Value(Function(js::make_closure(
-                   std::tuple<>{}, [](auto&, Value self, Array<Value> args) -> Value {
-                       if (const auto* obj = self.get_if<EngineObject>()) {
-                           if (const auto* ctx = obj->get_if<pal::AudioContextHandle>()) {
-                               try {
-                                   pal::audio_set_sink_id(*ctx, to_string(argument(args, 0)));
-                                   return promise_resolve(Value());
-                               } catch (...) {
-                                   return promise_reject(caught(std::current_exception()));
-                               }
-                           }
-                       }
-                       return promise_resolve(Value());
-                   })))});
+        shape,
+        {Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value self, Args args) -> Value {
+            if (const auto* obj = self.get_if<EngineObject>()) {
+                if (const auto* ctx = obj->get_if<pal::AudioContextHandle>()) {
+                    try {
+                        pal::audio_set_sink_id(*ctx, to_string(argument(args, 0)));
+                        return promise_resolve(Value());
+                    } catch (...) {
+                        return promise_reject(caught(std::current_exception()));
+                    }
+                }
+            }
+            return promise_resolve(Value());
+        })))});
 #else
     return make_literal();
 #endif
@@ -1333,10 +1436,10 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
     static const Shape& device_shape = Shape::literal({"deviceId", "kind", "label", "groupId"});
     static const Shape& md_shape =
         Shape::literal({"enumerateDevices", "addEventListener", "removeEventListener"});
-    const auto noop = Value(Function(js::make_closure(
-        std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(); })));
+    const auto noop = Value(Function(
+        js::make_closure(std::tuple<>{}, [](auto&, Value, Args) -> Value { return Value(); })));
     const auto enumerate =
-        Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value {
+        Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Args) -> Value {
             Array<Value> list;
             for (const auto& info : pal::audio_enumerate_output_devices()) {
                 list.push_back(make_object(

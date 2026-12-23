@@ -2634,7 +2634,7 @@ export function mapShaderModule(
 }
 
 /** Whether any sub-expression, the expression itself included, satisfies `test`. */
-function expressionSome(
+export function expressionSome(
     expression: ShaderExpression,
     test: (expression: ShaderExpression) => boolean,
 ): boolean {
@@ -2666,7 +2666,7 @@ function expressionSome(
 }
 
 /** Every statement, nested bodies included, in source order. */
-function forEachShaderStatement(
+export function forEachShaderStatement(
     statements: readonly ShaderStatement[],
     visit: (statement: ShaderStatement) => void,
 ): void {
@@ -2704,8 +2704,78 @@ function forEachShaderStatement(
     }
 }
 
+/** Whether any statement, nested bodies included, satisfies `test`. */
+export function statementsSome(
+    statements: readonly ShaderStatement[],
+    test: (statement: ShaderStatement) => boolean,
+): boolean {
+    let found = false;
+    forEachShaderStatement(statements, (statement) => {
+        found ||= test(statement);
+    });
+    return found;
+}
+
+/** The name a path, or a member, index, `*` or `&` of one, starts at. */
+export function rootPathName(expression: ShaderExpression): string | undefined {
+    switch (expression.kind) {
+        case "path":
+            return expression.parts[0];
+        case "member":
+        case "index":
+            return rootPathName(expression.expression);
+        case "unary":
+            return expression.operator === "*" || expression.operator === "&"
+                ? rootPathName(expression.operand)
+                : undefined;
+        default:
+            return undefined;
+    }
+}
+
+/** Every name the statements declare, nested scopes and `for` initializers included. */
+export function declaredLocalNames(
+    statements: readonly ShaderStatement[],
+): Set<string> {
+    const names = new Set<string>();
+    forEachShaderStatement(statements, (statement) => {
+        if (
+            statement.kind === "let" ||
+            statement.kind === "const" ||
+            statement.kind === "var"
+        )
+            names.add(statement.name);
+    });
+    return names;
+}
+
+/** The names the statements can change the meaning of: declared, assigned or incremented, at any depth. */
+export function writtenNames(
+    statements: readonly ShaderStatement[],
+): Set<string> {
+    const names = new Set<string>();
+    forEachShaderStatement(statements, (statement) => {
+        if (
+            statement.kind === "let" ||
+            statement.kind === "const" ||
+            statement.kind === "var"
+        )
+            names.add(statement.name);
+        else if (
+            statement.kind === "assign" ||
+            statement.kind === "increment"
+        ) {
+            const root = rootPathName(statement.target);
+            if (root !== undefined) names.add(root);
+        }
+    });
+    return names;
+}
+
 /** The expressions one statement states directly (not its nested bodies). */
-function statementExpressions(statement: ShaderStatement): ShaderExpression[] {
+export function statementExpressions(
+    statement: ShaderStatement,
+): ShaderExpression[] {
     switch (statement.kind) {
         case "assign":
             return [statement.target, statement.value];
@@ -2749,13 +2819,11 @@ export function statementSome(
     statement: ShaderStatement,
     test: (expression: ShaderExpression) => boolean,
 ): boolean {
-    let found = false;
-    forEachShaderStatement([statement], (nested) => {
-        found ||= statementExpressions(nested).some((expression) =>
+    return statementsSome([statement], (nested) =>
+        statementExpressions(nested).some((expression) =>
             expressionSome(expression, test),
-        );
-    });
-    return found;
+        ),
+    );
 }
 
 /**
@@ -3182,3 +3250,27 @@ const instanceColorAttribute: {
     location: number;
     type: ShaderType;
 } = { name: "instanceColor", location: 20, type: "vec4<f32>" };
+
+/**
+ * Every instance lane with the thin-instance record its value is one part
+ * of: a matrix column, or the colour.
+ */
+export const shaderInstanceLanes: ReadonlyArray<{
+    name: string;
+    location: number;
+    record: "matrix" | "color";
+    column: number;
+}> = [
+    ...instanceAttributes.map(({ name, location }, column) => ({
+        name,
+        location,
+        record: "matrix" as const,
+        column,
+    })),
+    {
+        name: instanceColorAttribute.name,
+        location: instanceColorAttribute.location,
+        record: "color",
+        column: 0,
+    },
+];

@@ -13,6 +13,10 @@ public:
 
     explicit FixtureWindowFrameClock(bool = false, bool = false) {}
     bool available() const { return enabled; }
+    void set_notifier(std::function<void()>) {}
+    // The fixture clock synthesizes ticks on demand in take_latest(); reporting
+    // false here preserves its 1 ms wait cadence without busy-spinning.
+    bool has_latest() const { return false; }
     std::optional<Clock::time_point> take_latest() {
         if (!enabled)
             return std::nullopt;

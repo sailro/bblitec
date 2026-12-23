@@ -64,6 +64,15 @@ struct ContinuationContext {
     virtual void leave() noexcept = 0;
 };
 
+/** Independent FIFO ordering lanes for ordered native completions. */
+enum class CompletionLane : std::uint8_t {
+    Default = 0,
+    Gltf = 1,
+    Texture = 2,
+};
+
+inline constexpr std::size_t completion_lane_count = 3;
+
 /** One realm's scheduler. It has no dependency on Engine, SDL or a GPU. */
 class EventLoop {
 public:
@@ -107,6 +116,14 @@ public:
             return animation_completed_serial_.load(std::memory_order_acquire) >= serial;
         }
 
+        void set_animation_frame_notifier(std::function<void()> notifier) {
+            auto holder = notifier
+                              ? std::make_shared<const std::function<void()>>(std::move(notifier))
+                              : nullptr;
+            std::lock_guard lock(mutex_);
+            animation_frame_notifier_ = std::move(holder);
+        }
+
         bool post(std::unique_ptr<ExternalEvent> event) {
             if (!event)
                 throw std::invalid_argument("Cannot post an empty event.");
@@ -120,15 +137,33 @@ public:
             return true;
         }
 
+        /** Post a high-priority native wake (e.g. SetupSignal) ahead of queued tasks/ticks. */
+        bool post_priority(std::unique_ptr<ExternalEvent> event) {
+            if (!event)
+                throw std::invalid_argument("Cannot post an empty event.");
+            {
+                std::lock_guard lock(mutex_);
+                if (closed_ || terminated_.load(std::memory_order_relaxed))
+                    return false;
+                priority_tasks_.emplace_back(std::move(event));
+            }
+            wake_.notify_one();
+            return true;
+        }
+
         void terminate() noexcept {
             // The owner clears callback storage. Destroying it here could
             // release non-atomic JS identities on the requesting thread.
+            std::shared_ptr<const std::function<void()>> notifier;
             {
                 std::lock_guard lock(mutex_);
                 terminated_.store(true, std::memory_order_relaxed);
                 cancel_animation_frames();
+                notifier = animation_frame_notifier_;
             }
             wake_.notify_one();
+            if (notifier)
+                (*notifier)();
         }
 
         bool terminated() const noexcept { return terminated_.load(std::memory_order_relaxed); }
@@ -139,6 +174,7 @@ public:
         using QueuedTask = std::variant<Task, std::unique_ptr<ExternalEvent>, AnimationTick>;
         std::mutex mutex_;
         std::condition_variable wake_;
+        std::deque<QueuedTask> priority_tasks_;
         std::deque<QueuedTask> tasks_;
         std::atomic<bool> terminated_{false};
         bool closed_ = false;
@@ -147,6 +183,7 @@ public:
         std::optional<Clock::time_point> animation_timestamp_;
         std::uint64_t animation_serial_ = 0, animation_active_serial_ = 0;
         std::atomic<std::uint64_t> animation_completed_serial_ = 0;
+        std::shared_ptr<const std::function<void()>> animation_frame_notifier_;
 
         // Called under mutex_. An active callback may still submit work while closing.
         void cancel_animation_frames() noexcept {
@@ -155,10 +192,17 @@ public:
         }
 
         void finish_animation_frame(std::uint64_t serial) noexcept {
-            std::lock_guard lock(mutex_);
-            animation_active_serial_ = 0;
-            animation_completed_serial_.store(closed_ || terminated() ? animation_serial_ : serial,
-                                              std::memory_order_release);
+            std::shared_ptr<const std::function<void()>> notifier;
+            {
+                std::lock_guard lock(mutex_);
+                animation_active_serial_ = 0;
+                animation_completed_serial_.store(closed_ || terminated() ? animation_serial_
+                                                                          : serial,
+                                                  std::memory_order_release);
+                notifier = animation_frame_notifier_;
+            }
+            if (notifier)
+                (*notifier)();
         }
     };
 
@@ -299,23 +343,29 @@ public:
         cleanups_.push_back(std::move(cleanup));
     }
 
-    std::uint64_t register_completion(EventHandler handler, Task cancel = {}) {
+    std::uint64_t register_completion(EventHandler handler, Task cancel = {},
+                                      bool keep_alive = false) {
         require_owner();
         checkpoint();
         const auto id = next_completion_++;
         if (!id)
             throw std::overflow_error("Native completion identifiers exhausted.");
-        completions_.emplace(id, NativeCompletion{std::move(handler), std::move(cancel)});
+        completions_.emplace(
+            id, NativeCompletion{std::move(handler), std::move(cancel), false, keep_alive, {}});
+        if (keep_alive)
+            ++pending_async_completions_;
         return id;
     }
-    /** A completion handled only after every earlier ordered completion: native work started in
-     * one order settles in it, each handler in its own task. That order does not depend on how
-     * long each job takes, so it is the same in every run; a slow job therefore delays the
-     * settlements started after it, whose order relative to it is observable. */
-    std::uint64_t register_ordered_completion(EventHandler handler, Task cancel = {}) {
-        const auto id = register_completion(std::move(handler), std::move(cancel));
-        completions_.at(id).ordered = true;
-        ordered_completions_.push_back(id);
+    /** A completion handled only after every earlier ordered completion in the same lane:
+     * native work started in one order settles in it, each handler in its own task. Independent
+     * lanes (e.g. glTF vs file textures) drain without head-of-line blocking each other. */
+    std::uint64_t register_ordered_completion(EventHandler handler, Task cancel = {},
+                                              CompletionLane lane = CompletionLane::Default) {
+        const auto id = register_completion(std::move(handler), std::move(cancel), true);
+        auto& entry = completions_.at(id);
+        entry.ordered = true;
+        entry.lane = lane;
+        ordered_completions_[static_cast<std::size_t>(lane)].push_back(id);
         return id;
     }
     void cancel_completion(std::uint64_t id) {
@@ -323,9 +373,17 @@ public:
         const auto found = completions_.find(id);
         if (found == completions_.end())
             return;
-        if (found->second.cancel)
-            found->second.cancel();
+        auto cancel = std::move(found->second.cancel);
+        const bool keep_alive = found->second.keep_alive;
         completions_.erase(found);
+        if (keep_alive)
+            --pending_async_completions_;
+        if (cancel)
+            cancel();
+    }
+    [[nodiscard]] bool has_pending_work() const {
+        require_owner();
+        return !timers_.empty() || pending_async_completions_ > 0;
     }
 
     /** A native event invokes each source listener with its own cleanup checkpoint. */
@@ -348,6 +406,13 @@ public:
         std::lock_guard lock(inbox_->mutex_);
         if (!inbox_->closed_ && !inbox_->terminated())
             inbox_->tasks_.emplace_back(std::move(task));
+    }
+
+    /** Queue any already-due timers first, then post `task` behind them. */
+    void post_after_timers(Task task) {
+        require_owner();
+        queue_due_timers();
+        post(std::move(task));
     }
 
     void queue_microtask(Task task) {
@@ -463,14 +528,20 @@ public:
     void close() {
         require_owner();
         std::deque<Inbox::QueuedTask> discarded;
+        std::deque<Inbox::QueuedTask> discarded_priority;
+        std::shared_ptr<const std::function<void()>> notifier;
         {
             std::lock_guard lock(inbox_->mutex_);
             inbox_->closed_ = true;
             inbox_->animation_requested_ = false;
             inbox_->animation_timestamp_.reset();
             inbox_->cancel_animation_frames();
+            notifier = inbox_->animation_frame_notifier_;
             discarded.swap(inbox_->tasks_);
+            discarded_priority.swap(inbox_->priority_tasks_);
         }
+        if (notifier)
+            (*notifier)();
         timers_.clear();
         animation_callbacks_.clear();
         idle_requests_.clear();
@@ -508,7 +579,7 @@ private:
         try {
             if (initialize)
                 turn(std::move(initialize));
-            while (dispatch_one(!while_pending || !timers_.empty())) {
+            while (dispatch_one(!while_pending || has_pending_work())) {
             }
         } catch (const WorkerTerminated&) {
             // Termination is not reported as an application error.
@@ -727,7 +798,9 @@ private:
                 completion.cancel();
         }
         completions_.clear();
-        ordered_completions_.clear();
+        for (auto& queue : ordered_completions_)
+            queue.clear();
+        pending_async_completions_ = 0;
         // A promise's frame unregisters itself in its destructor. Every
         // suspended activation is released by this realm's owning thread.
         while (!continuations_.empty()) {
@@ -818,28 +891,39 @@ private:
             }
         }
     }
-    /** The oldest pending ordered completion, once its event has arrived; the next one that has
-     * also arrived gets its own task. */
-    void deliver_ordered_completion() {
-        const auto front = [this]() -> NativeCompletion* {
-            while (!ordered_completions_.empty()) {
-                const auto found = completions_.find(ordered_completions_.front());
+    /** Drain every ready ordered completion at the head of `lane`, each in its own task turn. */
+    void deliver_ordered_completion(CompletionLane lane) {
+        const auto lane_index = static_cast<std::size_t>(lane);
+        if (delivering_ordered_[lane_index])
+            return;
+        delivering_ordered_[lane_index] = true;
+        struct Reset {
+            bool& value;
+            ~Reset() { value = false; }
+        } reset{delivering_ordered_[lane_index]};
+        auto& queue = ordered_completions_[lane_index];
+        const auto front = [this, &queue]() -> NativeCompletion* {
+            while (!queue.empty()) {
+                const auto found = completions_.find(queue.front());
                 if (found != completions_.end())
                     return &found->second;
-                ordered_completions_.pop_front(); // Cancelled.
+                queue.pop_front(); // Cancelled.
             }
             return nullptr;
         };
-        NativeCompletion* next = front();
-        if (!next || !next->arrived)
-            return;
-        auto handler = std::move(next->handler);
-        auto event = std::move(next->arrived);
-        completions_.erase(ordered_completions_.front());
-        ordered_completions_.pop_front();
-        if (const NativeCompletion* following = front(); following && following->arrived)
-            post([this] { deliver_ordered_completion(); });
-        handler(std::move(event));
+        while (!closed() && !aborting()) {
+            NativeCompletion* next = front();
+            if (!next || !next->arrived)
+                break;
+            auto handler = std::move(next->handler);
+            auto event = std::move(next->arrived);
+            const bool keep_alive = next->keep_alive;
+            completions_.erase(queue.front());
+            queue.pop_front();
+            if (keep_alive)
+                --pending_async_completions_;
+            turn([&] { handler(std::move(event)); });
+        }
     }
     void queue_due_timers() {
         const auto now = Clock::now();
@@ -927,14 +1011,17 @@ private:
             std::unique_lock lock(inbox_->mutex_);
             if (inbox_->closed_)
                 return false;
-            while (inbox_->tasks_.empty() && !inbox_->closed_ && !inbox_->terminated()) {
+            const auto has_tasks = [&] {
+                return !inbox_->priority_tasks_.empty() || !inbox_->tasks_.empty();
+            };
+            while (!has_tasks() && !inbox_->closed_ && !inbox_->terminated()) {
                 start_idle_period();
-                if (!inbox_->tasks_.empty())
+                if (has_tasks())
                     break;
                 if (!wait)
                     return false;
                 const auto ready = [&] {
-                    return !inbox_->tasks_.empty() || inbox_->closed_ || inbox_->terminated();
+                    return has_tasks() || inbox_->closed_ || inbox_->terminated();
                 };
                 if (deadlines_.empty())
                     inbox_->wake_.wait(lock, ready);
@@ -947,8 +1034,13 @@ private:
             checkpoint();
             if (inbox_->closed_)
                 return false;
-            task = std::move(inbox_->tasks_.front());
-            inbox_->tasks_.pop_front();
+            if (!inbox_->priority_tasks_.empty()) {
+                task = std::move(inbox_->priority_tasks_.front());
+                inbox_->priority_tasks_.pop_front();
+            } else {
+                task = std::move(inbox_->tasks_.front());
+                inbox_->tasks_.pop_front();
+            }
         }
         if (auto* callback = std::get_if<Task>(&task)) {
             turn(std::move(*callback));
@@ -957,26 +1049,30 @@ private:
         } else {
             // Keep the move-only packet on this stack; callbacks are invoked
             // synchronously by turn and cannot retain this native reference.
-            turn([&] {
-                auto& event = std::get<std::unique_ptr<ExternalEvent>>(task);
-                if (const auto* completion = dynamic_cast<const CompletionEvent*>(event.get())) {
-                    const auto found = completions_.find(completion->completion);
-                    if (found == completions_.end())
-                        return;
-                    if (found->second.ordered) {
-                        found->second.arrived = std::move(event);
-                        deliver_ordered_completion();
-                        return;
-                    }
-                    auto handler = std::move(found->second.handler);
-                    completions_.erase(found);
-                    handler(std::move(event));
-                    return;
+            auto& event = std::get<std::unique_ptr<ExternalEvent>>(task);
+            if (const auto* completion = dynamic_cast<const CompletionEvent*>(event.get())) {
+                const auto found = completions_.find(completion->completion);
+                if (found == completions_.end())
+                    return true;
+                if (found->second.ordered) {
+                    const CompletionLane lane = found->second.lane;
+                    found->second.arrived = std::move(event);
+                    deliver_ordered_completion(lane);
+                    return true;
                 }
+                auto handler = std::move(found->second.handler);
+                const bool keep_alive = found->second.keep_alive;
+                completions_.erase(found);
+                if (keep_alive)
+                    --pending_async_completions_;
+                turn([&] { handler(std::move(event)); });
+                return true;
+            }
+            turn([&] {
                 if (!event_handler_)
                     throw std::logic_error("No receiver for external event.");
                 const auto handler = event_handler_;
-                handler(std::move(std::get<std::unique_ptr<ExternalEvent>>(task)));
+                handler(std::move(event));
             });
         }
         return true;
@@ -1014,6 +1110,7 @@ private:
     std::optional<Clock::duration> frame_interval_;
     unsigned timer_nesting_ = 0;
     bool draining_microtasks_ = false;
+    std::array<bool, completion_lane_count> delivering_ordered_{};
     bool discarding_ = false;
     bool closing_ = false;
     bool active_ = false;
@@ -1029,11 +1126,14 @@ private:
         EventHandler handler;
         Task cancel;
         bool ordered = false;
+        bool keep_alive = false;
         /** An ordered completion's event, held until the earlier ones are handled. */
         std::unique_ptr<ExternalEvent> arrived{};
+        CompletionLane lane = CompletionLane::Default;
     };
     std::map<std::uint64_t, NativeCompletion> completions_;
-    std::deque<std::uint64_t> ordered_completions_;
+    std::array<std::deque<std::uint64_t>, completion_lane_count> ordered_completions_{};
+    std::size_t pending_async_completions_ = 0;
 };
 
 /** Dispatch a listener snapshot through the realm's callback/error checkpoint. */

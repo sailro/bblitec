@@ -399,6 +399,29 @@ int main() {
         measured(card, 176, "padding around the minimum width");
         measured(stack, 160, "the stack keeps its allocated width");
         measured(highlight, 174, "the highlighted row still overhangs");
+
+        // A flex item's intrinsic and final lines can have different constraints.
+        // Each insertion, text change and resize must use the current ones.
+        const auto line_height = [&](UiElementHandle item) {
+            update();
+            return element(item)->GetBox().GetSize(Rml::BoxArea::Content).y;
+        };
+        for (int i = 0; i < 3; ++i) {
+            const auto item =
+                make("width:65.5px;font-size:12px;font-family:Segoe UI;line-height:16px;"
+                     "white-space:pre-wrap;flex:none;");
+            ui_set_text(engine, item, "word word word word\nnext");
+            ui_append_child(engine, stack, item);
+            const float narrow = line_height(item);
+            assert(narrow >= 48);
+            ui_set_style_property(engine, item, "width", "159.5px");
+            assert(line_height(item) == 32);
+            ui_set_text(engine, item, "word");
+            assert(line_height(item) == 16);
+            ui_set_style_property(engine, item, "line-height", "19px");
+            assert(line_height(item) == 19);
+            ui_remove(engine, item);
+        }
         ui_remove(engine, anchor);
 
         // Without automatic minimums the items share the measured width.
@@ -575,6 +598,60 @@ int main() {
         check(71, 11);
         ui_set_style_property(engine, marker, "align-self", "flex-end");
         check(124, 11);
+    }
+    {
+        // The parent probes auto heights before placement. Only the settled
+        // boxes of these ordinary nested flex items should reach OnLayout.
+        class Probe final : public Rml::Element {
+        public:
+            using Rml::Element::Element;
+            void OnLayout() override { ++layouts; }
+            int layouts = 0;
+        };
+        Engine engine;
+        Rml::ElementInstancerGeneric<Probe> instancer;
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        Rml::Factory::RegisterElementInstancer("probe", &instancer);
+        auto* document = runtime.context->CreateDocument();
+        // Fix the document width so it does not also request a max-content layout.
+        document->SetProperty("width", "640px");
+        document->SetInnerRML(
+            "<div style='display:flex;flex-direction:column;width:160px;height:180px'>"
+            "<probe id='row' style='display:flex;align-items:start;flex:none'>"
+            "<probe id='column' style='display:flex;flex-direction:column;width:90px;flex:none'>"
+            "<probe id='content' style='display:block;flex:none'>"
+            "<div id='item' style='display:block;height:20px;'/></probe>"
+            "<div style='height:12px;flex:none'/>"
+            "</probe></probe></div>");
+        document->Show();
+        runtime.context->Update();
+        auto* row = static_cast<Probe*>(document->GetElementById("row"));
+        auto* column = static_cast<Probe*>(document->GetElementById("column"));
+        auto* content = static_cast<Probe*>(document->GetElementById("content"));
+        auto* item = document->GetElementById("item");
+        assert(row && column && content && item);
+        for (const int height : {25, 30, 20}) {
+            row->layouts = column->layouts = content->layouts = 0;
+            item->SetProperty("height", std::to_string(height) + "px");
+            runtime.context->Update();
+            assert(row->GetClientHeight() == height + 12);
+            assert(column->GetClientHeight() == height + 12);
+            assert(row->layouts == 1 && column->layouts == 1);
+            // The block's natural height needs one probe and one final layout,
+            // not a new probe for each containing height of the column.
+            assert(content->layouts == 2);
+        }
+        // A definite final height can change a descendant percentage. The
+        // provisional measurement must not replace the final arrangement.
+        column->SetProperty("height", "100px");
+        content->SetProperty("height", "50%");
+        item->SetProperty("height", "100%");
+        runtime.context->Update();
+        assert(row->GetClientHeight() == 100 && item->GetClientHeight() == 50);
+        column->SetProperty("height", "80px");
+        runtime.context->Update();
+        assert(row->GetClientHeight() == 80 && item->GetClientHeight() == 40);
+        document->Close();
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

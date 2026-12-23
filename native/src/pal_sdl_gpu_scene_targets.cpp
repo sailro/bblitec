@@ -3,9 +3,12 @@
 // pal_dawn_scene_targets.cpp.
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_canvas_targets.hpp"
+#include "pal_gpu_shadows.hpp"
 #include "pal_gpu_surface.hpp"
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
+#include "pal_pass_camera.hpp"
+#include <bblite/features/csm_static_cache.hpp>
 #include <bblite/features/geometry_velocity.hpp>
 #include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
@@ -37,64 +40,49 @@ void create_depth(GpuState& state, std::uint32_t width, std::uint32_t height) {
     if (state.depth && state.depth_width == width && state.depth_height == height)
         return;
     release_sized_texture(state, state.depth, state.depth_width, state.depth_height);
-    SDL_GPUTextureCreateInfo info{};
-    info.type = SDL_GPU_TEXTURETYPE_2D;
-    info.format = state.depth_format;
-    info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-    info.usage |= state.sample_count == SDL_GPU_SAMPLECOUNT_1
-                      ? SDL_GPU_TEXTUREUSAGE_SAMPLER
-                      : SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
+    usage |= state.sample_count == SDL_GPU_SAMPLECOUNT_1
+                 ? SDL_GPU_TEXTUREUSAGE_SAMPLER
+                 : SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
 #endif
-    info.width = width;
-    info.height = height;
-    info.layer_count_or_depth = 1;
-    info.num_levels = 1;
-    info.sample_count = state.sample_count;
-    state.depth = SDL_CreateGPUTexture(state.device, &info);
-    if (!state.depth)
-        gpu_error("SDL_CreateGPUTexture depth");
+    state.depth = create_frame_texture(
+        state.device, state.depth_format, state.sample_count, width, height, usage, 1, false, 1,
+        SdlOptimizedClear{std::nullopt, upstream::pinned_depth_clear});
     state.depth_width = width;
     state.depth_height = height;
 }
 
 void create_msaa_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
-                       std::uint32_t height) {
+                       std::uint32_t height, const SdlOptimizedClear& optimized_clear) {
     if (state.sample_count == SDL_GPU_SAMPLECOUNT_1)
         return;
     if (state.msaa_color && state.msaa_color_width == width && state.msaa_color_height == height) {
         return;
     }
     release_sized_texture(state, state.msaa_color, state.msaa_color_width, state.msaa_color_height);
-    SDL_GPUTextureCreateInfo info{};
-    info.type = SDL_GPU_TEXTURETYPE_2D;
-    info.format = format;
     // GRAPHICS_STORAGE_READ is what lets the final pass process each
     // sample instead of the resolved pixel. Stock SDL rejects a
     // multisample texture carrying any read usage; libsdl-org/SDL#15838
     // relaxes that to COMPUTE_STORAGE_WRITE only and gives D3D12 a
     // TEXTURE2DMS shader-resource view.
-    info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
-    info.width = width;
-    info.height = height;
-    info.layer_count_or_depth = 1;
-    info.num_levels = 1;
-    info.sample_count = state.sample_count;
-    state.msaa_color = SDL_CreateGPUTexture(state.device, &info);
-    if (!state.msaa_color)
-        gpu_error("SDL_CreateGPUTexture MSAA color");
+    state.msaa_color = create_frame_texture(state.device, format, state.sample_count, width, height,
+                                            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                                                SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ,
+                                            1, false, 1, optimized_clear);
     state.msaa_color_width = width;
     state.msaa_color_height = height;
 }
 
 void create_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
-                  std::uint32_t height, bool canvas) {
+                  std::uint32_t height, bool canvas, const SdlOptimizedClear& optimized_clear) {
     if (state.color && state.color_width == width && state.color_height == height)
         return;
     release_sized_texture(state, state.color, state.color_width, state.color_height);
-    state.color = create_frame_texture(
-        state.device, format, SDL_GPU_SAMPLECOUNT_1, width, height,
-        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, canvas);
+    state.color =
+        create_frame_texture(state.device, format, SDL_GPU_SAMPLECOUNT_1, width, height,
+                             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1,
+                             canvas, 1, optimized_clear);
     state.color_width = width;
     state.color_height = height;
 }
@@ -149,10 +137,8 @@ void create_transmission_color(GpuState& state) {
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER
-void encode_metal_depth_copy(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth,
-                             SDL_GPUTexture* depth_copy) {
-    if (!state.depth_copy_pipeline) {
-        constexpr const char* source = R"msl(
+OwnedSdlPipeline build_metal_depth_copy_pipeline(SDL_GPUDevice* device) {
+    constexpr const char* source = R"msl(
 #include <metal_stdlib>
 using namespace metal;
 vertex float4 copy_vs(uint i [[vertex_id]]) {
@@ -162,34 +148,39 @@ fragment float copy_fs(float4 p [[position]], depth2d<float> t [[texture(0)]]) {
     return t.read(uint2(p.xy));
 }
 )msl";
-        SDL_GPUShaderCreateInfo shader{};
-        shader.code = reinterpret_cast<const Uint8*>(source);
-        shader.code_size = std::strlen(source);
-        shader.format = SDL_GPU_SHADERFORMAT_MSL;
-        shader.entrypoint = "copy_vs";
-        shader.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-        OwnedSdlShader vertex{SDL_CreateGPUShader(state.device, &shader), {state.device}};
-        if (!vertex)
-            gpu_error("SDL_CreateGPUShader depth copy vertex");
-        shader.entrypoint = "copy_fs";
-        shader.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-        shader.num_samplers = 1;
-        OwnedSdlShader fragment{SDL_CreateGPUShader(state.device, &shader), {state.device}};
-        if (!fragment)
-            gpu_error("SDL_CreateGPUShader depth copy fragment");
-        SDL_GPUColorTargetDescription color{};
-        color.format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-        SDL_GPUGraphicsPipelineCreateInfo pipeline{};
-        pipeline.vertex_shader = vertex.get();
-        pipeline.fragment_shader = fragment.get();
-        pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-        pipeline.target_info.num_color_targets = 1;
-        pipeline.target_info.color_target_descriptions = &color;
-        state.depth_copy_pipeline = OwnedSdlPipeline{
-            create_sdl_gpu_graphics_pipeline(state.device, vertex, &pipeline), {state.device}};
-        if (!state.depth_copy_pipeline)
-            gpu_error("SDL_CreateGPUGraphicsPipeline depth copy");
-    }
+    SDL_GPUShaderCreateInfo shader{};
+    shader.code = reinterpret_cast<const Uint8*>(source);
+    shader.code_size = std::strlen(source);
+    shader.format = SDL_GPU_SHADERFORMAT_MSL;
+    shader.entrypoint = "copy_vs";
+    shader.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+    OwnedSdlShader vertex{SDL_CreateGPUShader(device, &shader), {device}};
+    if (!vertex)
+        gpu_error("SDL_CreateGPUShader depth copy vertex");
+    shader.entrypoint = "copy_fs";
+    shader.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    shader.num_samplers = 1;
+    OwnedSdlShader fragment{SDL_CreateGPUShader(device, &shader), {device}};
+    if (!fragment)
+        gpu_error("SDL_CreateGPUShader depth copy fragment");
+    SDL_GPUColorTargetDescription color{};
+    color.format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+    SDL_GPUGraphicsPipelineCreateInfo pipeline{};
+    pipeline.vertex_shader = vertex.get();
+    pipeline.fragment_shader = fragment.get();
+    pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipeline.target_info.num_color_targets = 1;
+    pipeline.target_info.color_target_descriptions = &color;
+    OwnedSdlPipeline built{create_sdl_gpu_graphics_pipeline(device, vertex, &pipeline), {device}};
+    if (!built)
+        gpu_error("SDL_CreateGPUGraphicsPipeline depth copy");
+    return built;
+}
+
+void encode_metal_depth_copy(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth,
+                             SDL_GPUTexture* depth_copy) {
+    if (!state.depth_copy_pipeline)
+        state.depth_copy_pipeline = build_metal_depth_copy_pipeline(state.device);
     SDL_GPUColorTargetInfo color{};
     color.texture = depth_copy;
     color.load_op = SDL_GPU_LOADOP_DONT_CARE;
@@ -270,9 +261,8 @@ void release_frame_graph_textures(GpuState& state, const Engine* preserve) {
         }
     }
     state.post_process_tasks.clear();
-    // The programs outlive no build: a rebuilt graph may target different
-    // formats, and every pass that borrowed one is being reset above.
-    state.post_process_programs.clear();
+    // `state.post_process_programs` keys `(module_index, format, samples, alpha_mode)`,
+    // so compiled pipelines survive frame-graph resizes and are cleared on device release.
     if (state.post_process_present) {
         SDL_ReleaseGPUTexture(state.device, state.post_process_present);
         state.post_process_present = nullptr;
@@ -330,6 +320,12 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
     // texture that exists: each generator's next frame must render.
     state.shadow_refresh.invalidate_rendered_maps();
 #endif
+#if BBLITE_CSM_STATIC_CACHE
+    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
+        if (generator.csm_cache)
+            upstream::csm_static_cache_invalidate_layers(*generator.csm_cache);
+    }
+#endif
     state.render_targets.resize(engine.render_targets.size());
     const auto canvas_resolves = canvas_resolve_targets(engine);
     for (std::size_t index = 0; index < target_plans.size(); ++index) {
@@ -375,6 +371,39 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
         engine.render_targets[index].attachment_allocation = target.allocation;
         const auto samples = task_sample_count(state, record.samples);
         const auto color_format = planned.color_format;
+        const auto optimized_clear_color = [&]() -> std::optional<SDL_FColor> {
+            if (record.shadow_map)
+                return SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
+            for (const FrameTaskRecord& task : engine.frame_tasks) {
+                if (!frame_task_executes(task))
+                    continue;
+#if BBLITE_HAS_EFFECT_TASK
+                if (task.kind == FrameTaskKind::effect && task.effect.clear &&
+                    task.effect.target.value == index) {
+                    const Color4& c = task.effect.clear_color;
+                    return SDL_FColor{c.r, c.g, c.b, c.a};
+                }
+#endif
+#if BBLITE_HAS_POST_PROCESS
+                if (task.kind == FrameTaskKind::post_process) {
+                    for (const PostProcessPassOptions& pass : task.post_process.passes) {
+                        if (pass.clear && pass.output_target.value == index)
+                            return SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
+                    }
+                }
+#endif
+                if (task.kind == FrameTaskKind::render && task.render.clear &&
+                    task.render.target.value == index && task.source_scene) {
+                    return resolved_render_task_clear_color(task, task.source_scene.get());
+                }
+                if (task.kind == FrameTaskKind::geometry && task.geometry.clear_target &&
+                    task.geometry.target.value == index) {
+                    const Color4& c = task.geometry.target_clear_color;
+                    return SDL_FColor{c.r, c.g, c.b, c.a};
+                }
+            }
+            return std::nullopt;
+        };
         if (record.has_color) {
             const std::uint32_t color_mips =
                 (record.mipmapped && samples == SDL_GPU_SAMPLECOUNT_1)
@@ -388,21 +417,26 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
                 // Its samples are Load()-ed through a storage binding.
                 color_usage |= SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
             }
+            const SdlOptimizedClear color_clear{optimized_clear_color(), std::nullopt};
             target.color = create_frame_texture(state.device, color_format, samples, target.width,
                                                 target.height, color_usage, 1,
-                                                canvas_resolves[index], color_mips);
+                                                canvas_resolves[index], color_mips, color_clear);
             target.sampled_color =
                 samples == SDL_GPU_SAMPLECOUNT_1
                     ? target.color
                     : create_frame_texture(state.device, color_format, SDL_GPU_SAMPLECOUNT_1,
                                            target.width, target.height,
                                            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                                               SDL_GPU_TEXTUREUSAGE_SAMPLER);
+                                               SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                           1, false, 1, color_clear);
         }
         if (record.has_depth) {
             // A shadow map states its own format: the pinned generator
             // creates `depth32float` where every other attachment takes the
             // device's own preferred sampled-depth format.
+            const SdlOptimizedClear depth_clear{std::nullopt, record.shadow_map
+                                                                  ? pass_depth_clear(true)
+                                                                  : upstream::pinned_depth_clear};
             target.depth = create_frame_texture(
                 state.device, target.depth_format, samples, target.width, target.height,
                 SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
@@ -414,7 +448,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
                 // One layer per cascade for a cascaded shadow map, one for
                 // every other attachment. `create_render_target` normalises
                 // it, so the record's own invariant is at least one.
-                record.depth_layers);
+                record.depth_layers, false, 1, depth_clear);
             if (record.sampled_depth && !record.shadow_map && !record.has_color &&
                 std::strcmp(SDL_GetGPUDeviceDriver(state.device), "metal") == 0) {
                 if (record.depth_layers != 1 || samples != SDL_GPU_SAMPLECOUNT_1) {
@@ -473,22 +507,27 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
         task.sampled_colors.reserve(record.geometry.attachments.size());
         for (const GeometryTextureDescription& description : record.geometry.attachments) {
             const SDL_GPUTextureFormat format = geometry_texture_format(description);
+            const SdlOptimizedClear geom_clear{geometry_clear_color(description.type),
+                                               std::nullopt};
             SDL_GPUTexture* color = create_frame_texture(
                 state.device, format, samples, width, height,
                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                    (samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0));
+                    (samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0),
+                1, false, 1, geom_clear);
             task.colors.push_back(color);
             task.sampled_colors.push_back(
                 samples == SDL_GPU_SAMPLECOUNT_1
                     ? color
                     : create_frame_texture(
                           state.device, format, SDL_GPU_SAMPLECOUNT_1, width, height,
-                          SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER));
+                          SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1,
+                          false, 1, geom_clear));
         }
         task.depth = create_frame_texture(
             state.device, state.depth_format, samples, width, height,
             SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
-                (geometry_depth_is_sampled(engine, index) ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0));
+                (geometry_depth_is_sampled(engine, index) ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0),
+            1, false, 1, SdlOptimizedClear{std::nullopt, upstream::pinned_depth_clear});
     }
     state.frame_graph_width = width;
     state.render_targets_version = engine.render_targets_version;
@@ -638,7 +677,7 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
             SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(),
                                             static_cast<Uint32>(storage.size()));
 #endif
-            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            SDL_BindGPUIndexBuffer(pass, &index_binding, mesh.index_element_size);
             SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
             encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                         mesh.indirect_args ? 0u : mesh.instance_count(),
@@ -692,7 +731,7 @@ void encode_grab_pass(SDL_GPUCommandBuffer* command, SDL_GPUGraphicsPipeline* pi
                       SDL_GPUTexture* storage) {
     SDL_GPUColorTargetInfo color{};
     color.texture = target;
-    color.load_op = SDL_GPU_LOADOP_CLEAR;
+    color.load_op = SDL_GPU_LOADOP_DONT_CARE;
     color.store_op = SDL_GPU_STOREOP_STORE;
     SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
@@ -708,6 +747,20 @@ void encode_grab_pass(SDL_GPUCommandBuffer* command, SDL_GPUGraphicsPipeline* pi
 #endif
 
 #if BBLITE_DEPTH_RESOLVE_TASK
+OwnedSdlPipeline build_depth_resolve_pipeline(SDL_GPUDevice* device,
+                                              SDL_GPUTextureFormat depth_format) {
+    const PinnedStage vertex =
+        load_pinned_stage(device, "depth-resolve.vert", SDL_GPU_SHADERSTAGE_VERTEX);
+    const PinnedStage fragment =
+        load_pinned_stage(device, "depth-resolve.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
+    // The pin's pipeline: no colour target, the target's depth written
+    // under `always`.
+    return OwnedSdlPipeline{
+        create_fullscreen_pipeline(device, vertex, fragment, depth_format,
+                                   "SDL_CreateGPUGraphicsPipeline depth resolve", true),
+        {device}};
+}
+
 void encode_depth_resolve(GpuState& state, const Engine& engine, SDL_GPUCommandBuffer* command,
                           const FrameTaskRecord& task) {
     const TargetUser user = task_target_user(task);
@@ -723,23 +776,14 @@ void encode_depth_resolve(GpuState& state, const Engine& engine, SDL_GPUCommandB
         std::find_if(state.depth_resolve_pipelines.begin(), state.depth_resolve_pipelines.end(),
                      [&](const auto& entry) { return entry.first == target.depth_format; });
     if (cached == state.depth_resolve_pipelines.end()) {
-        const PinnedStage vertex =
-            load_pinned_stage(state.device, "depth-resolve.vert", SDL_GPU_SHADERSTAGE_VERTEX);
-        const PinnedStage fragment =
-            load_pinned_stage(state.device, "depth-resolve.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
-        // The pin's pipeline: no colour target, the target's depth written
-        // under `always`.
-        OwnedSdlPipeline pipeline{
-            create_fullscreen_pipeline(state.device, vertex, fragment, target.depth_format,
-                                       "SDL_CreateGPUGraphicsPipeline depth resolve", true),
-            {state.device}};
-        state.depth_resolve_pipelines.emplace_back(target.depth_format, std::move(pipeline));
+        state.depth_resolve_pipelines.emplace_back(
+            target.depth_format, build_depth_resolve_pipeline(state.device, target.depth_format));
         cached = std::prev(state.depth_resolve_pipelines.end());
     }
     SDL_GPUDepthStencilTargetInfo depth{};
     depth.texture = target.depth;
     depth.clear_depth = upstream::depth_resolve_clear_depth;
-    depth.load_op = SDL_GPU_LOADOP_CLEAR;
+    depth.load_op = SDL_GPU_LOADOP_DONT_CARE;
     depth.store_op = SDL_GPU_STOREOP_STORE;
     depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
     depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
@@ -839,6 +883,83 @@ static GpuState::TaskTransmission& prepare_task_transmission(GpuState& state, co
         record.transmission_depth_allocation = depth ? ++state.render_target_allocations : 0;
     }
     return grab;
+}
+
+void prepare_task_transmission_pipeline_jobs(GpuState& state, const Engine& engine,
+                                             std::vector<std::function<void()>>& jobs,
+                                             bool include_disabled) {
+    bool need_color_single = false;
+    bool need_color_msaa = false;
+    bool need_depth_single = false;
+    bool need_depth_msaa = false;
+    for (const FrameTaskRecord& task : engine.frame_tasks) {
+        if (task.disposed || task.slot_retired || task.kind != FrameTaskKind::render ||
+            (!include_disabled && !frame_task_executes(task)) || !task.transmission)
+            continue;
+        if (task.render.target.value >= engine.render_targets.size() ||
+            task.render.target.value >= state.render_targets.size() ||
+            engine.render_targets[task.render.target.value].retired)
+            continue;
+        const pal::TargetUser user = pal::task_target_user(task);
+        const bool multisampled =
+            target_sample_count(state, pal::resolve_render_target(engine, task.render.target,
+                                                                  user)) != SDL_GPU_SAMPLECOUNT_1;
+        (multisampled ? need_color_msaa : need_color_single) = true;
+        if (task.transmission->grab_depth.value_or(false))
+            (multisampled ? need_depth_msaa : need_depth_single) = true;
+    }
+    if (need_color_single && !state.task_grab_pipeline) {
+        jobs.emplace_back([&state] {
+            state.task_grab_pipeline = task_grab_pipeline(
+                state, "transmission-grab-single", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                "SDL_CreateGPUGraphicsPipeline render-task transmission grab");
+        });
+    }
+    if (need_color_msaa && !state.task_grab_msaa_pipeline) {
+        jobs.emplace_back([&state] {
+            state.task_grab_msaa_pipeline = task_grab_pipeline(
+                state, "transmission-grab", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                "SDL_CreateGPUGraphicsPipeline render-task transmission grab");
+        });
+    }
+    if (need_depth_single && !state.task_depth_grab_pipeline) {
+        jobs.emplace_back([&state] {
+            state.task_depth_grab_pipeline = task_grab_pipeline(
+                state, "transmission-depth-grab-single", SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+                "SDL_CreateGPUGraphicsPipeline render-task depth grab");
+        });
+    }
+    if (need_depth_msaa && !state.task_depth_grab_msaa_pipeline) {
+        jobs.emplace_back([&state] {
+            state.task_depth_grab_msaa_pipeline = task_grab_pipeline(
+                state, "transmission-depth-grab", SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+                "SDL_CreateGPUGraphicsPipeline render-task depth grab");
+        });
+    }
+}
+
+void prewarm_task_transmissions(GpuState& state, const Engine& engine) {
+    for (std::uint32_t index = 0; index < engine.frame_tasks.size(); ++index) {
+        const FrameTaskRecord& task = engine.frame_tasks[index];
+        if (task.disposed || task.slot_retired || task.kind != FrameTaskKind::render ||
+            !frame_task_executes(task) || !task.transmission)
+            continue;
+        if (task.render.target.value >= engine.render_targets.size() ||
+            task.render.target.value >= state.render_targets.size() ||
+            engine.render_targets[task.render.target.value].retired)
+            continue;
+        // What `prepare_task_transmission` refuses, and a depth another owner or a
+        // geometry task supplies at the grab, stay the first frame's.
+        if (pal::resolve_render_target(engine, task.render.target, pal::task_target_user(task))
+                .swapchain)
+            continue;
+        if (task.transmission->grab_depth.value_or(false) &&
+            (transmission_uses_geometry_depth(task) ||
+             render_task_depth_target(task.render) != task.render.target))
+            continue;
+        static_cast<void>(
+            prepare_task_transmission(state, engine, TaskHandle{index, task.generation}));
+    }
 }
 
 void encode_task_transmission_grab(GpuState& state, const Engine& engine,

@@ -466,7 +466,7 @@ export function isRecordEventFamily(
 // SDL dispatches individual samples. Only a trusted move contains a
 // sample. The sample itself has an empty list; constructors read their init.
 const emptySamplesCpp =
-    "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) { return bbl::ir::make_array({}); })))";
+    "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) { return bbl::ir::make_array({}); })))";
 
 function pointerSamplesCpp(): string {
     const fields = [
@@ -493,7 +493,7 @@ function pointerSamplesCpp(): string {
         if (!event.dom || !event.dom->trusted || event.dom->type != "pointermove") return ${emptySamplesCpp};
         auto saved = std::make_tuple(event, bbl::ir::event_target_value(${domEventTargetCpp("event", "target")}), bbl::ir::Value{});
         return bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::move(saved),
-            [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) {
+            [](auto& env, bbl::ir::Value, bbl::ir::Args) {
                 auto& sample = std::get<2>(env);
                 if (bbl::ir::is_nullish(sample)) {
                     const auto& event = std::get<0>(env);
@@ -598,7 +598,7 @@ export function eventRecordCpp(
                 ? "bbl::ir::Value(flags.is_default_prevented())"
                 : `bbl::ir::event_target_value(${domEventTargetCpp("flags", "currentTarget")})`;
         getters.push(
-            `bbl::ir::define_accessor(record, "${name}", bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::PlatformEventFlags>{event}, [](auto& env, bbl::ir::Value, bbl::js::Array<bbl::ir::Value>) { const auto& flags = std::get<0>(env); return ${read}; }))), {});`,
+            `bbl::ir::define_accessor(record, "${name}", bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::PlatformEventFlags>{event}, [](auto& env, bbl::ir::Value, bbl::ir::Args) { const auto& flags = std::get<0>(env); return ${read}; }))), {});`,
         );
         return false;
     });

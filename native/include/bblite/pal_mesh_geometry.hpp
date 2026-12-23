@@ -38,8 +38,11 @@ inline void write_mesh_geometry_bytes(MeshIndexBuffer buffer, double destination
     if (destination > uploaded->size() || count > uploaded->size() - destination ||
         source > values.size() || count > values.size() - source)
         throw std::runtime_error("Mesh index upload exceeds represented buffer storage.");
-    for (std::size_t index = 0; index < count; ++index)
-        (*uploaded)[destination + index] = values.load(source + index);
+    if (count > 0) {
+        const std::uint8_t* src = typed_array_raw_bytes(values) + source * sizeof(std::uint32_t);
+        std::memcpy(uploaded->data() + destination, src, count * sizeof(std::uint32_t));
+        buffer.geometry->dirty_indices.mark_range(destination, destination + count);
+    }
     ++buffer.geometry->index_version;
 }
 

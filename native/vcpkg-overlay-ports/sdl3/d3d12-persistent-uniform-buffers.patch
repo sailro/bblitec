@@ -1,0 +1,166 @@
+Size D3D12 pooled upload uniform buffers to 256 KiB, drop the unused staging CBV
+view creation (uniform slots bind via root CBV descriptors and D3D12 rejects CBV
+views larger than 64 KiB), and keep pooled uniform buffers persistently mapped
+across acquisitions and submits (unmapping once in DestroyBuffer), eliminating
+per-acquire Map, rollover Unmap, and per-submit Unmap overhead.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 1e9c583..eeb3ed4 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -133,6 +133,7 @@
+ #define TRACKED_GRAPHICS_PIPELINE_SET_SIZE    512
+ #define TRACKED_COMPUTE_PIPELINE_SET_SIZE     256
+ #define STAGING_HEAP_DESCRIPTOR_COUNT         1024
++#define D3D12_UNIFORM_BUFFER_SIZE             (256 * 1024)
+ 
+ #define SDL_GPU_SHADERSTAGE_COMPUTE (SDL_GPUShaderStage)2
+ 
+@@ -3995,7 +3996,6 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
+     ID3D12Resource *handle;
+     D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc;
+     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
+-    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
+     D3D12_HEAP_PROPERTIES heapProperties;
+     D3D12_RESOURCE_DESC desc;
+     D3D12_HEAP_FLAGS heapFlags = (D3D12_HEAP_FLAGS)0;
+@@ -4136,22 +4136,6 @@ static D3D12Buffer *D3D12_INTERNAL_CreateBuffer(
+             buffer->srvDescriptor.cpuHandle);
+     }
+ 
+-    // FIXME: we may not need a CBV since we use root descriptors
+-    if (type == D3D12_BUFFER_TYPE_UNIFORM) {
+-        D3D12_INTERNAL_AssignStagingDescriptorHandle(
+-            renderer,
+-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+-            &buffer->cbvDescriptor);
+-
+-        cbvDesc.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(handle);
+-        cbvDesc.SizeInBytes = size;
+-
+-        // Create CBV
+-        ID3D12Device_CreateConstantBufferView(
+-            renderer->device,
+-            &cbvDesc,
+-            buffer->cbvDescriptor.cpuHandle);
+-    }
+ 
+     buffer->virtualAddress = 0;
+     if (type == D3D12_BUFFER_TYPE_GPU || type == D3D12_BUFFER_TYPE_UNIFORM) {
+@@ -4842,10 +4826,11 @@ static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
+         uniformBuffer->buffer = D3D12_INTERNAL_CreateBuffer(
+             renderer,
+             0,
+-            UNIFORM_BUFFER_SIZE,
++            D3D12_UNIFORM_BUFFER_SIZE,
+             D3D12_BUFFER_TYPE_UNIFORM,
+             NULL);
+         if (!uniformBuffer->buffer) {
++            SDL_free(uniformBuffer);
+             SDL_UnlockMutex(renderer->acquireUniformBufferLock);
+             return NULL;
+         }
+@@ -4856,12 +4841,19 @@ static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
+     uniformBuffer->drawOffset = 0;
+     uniformBuffer->writeOffset = 0;
+ 
+-    HRESULT res = ID3D12Resource_Map(
+-        uniformBuffer->buffer->handle,
+-        0,
+-        NULL,
+-        (void **)&uniformBuffer->buffer->mapPointer);
+-    CHECK_D3D12_ERROR_AND_RETURN("Failed to map buffer pool!", NULL);
++    if (uniformBuffer->buffer->mapPointer == NULL) {
++        D3D12_RANGE readRange = { 0, 0 };
++        HRESULT res = ID3D12Resource_Map(
++            uniformBuffer->buffer->handle,
++            0,
++            &readRange,
++            (void **)&uniformBuffer->buffer->mapPointer);
++        if (FAILED(res)) {
++            D3D12_INTERNAL_DestroyBuffer(uniformBuffer->buffer);
++            SDL_free(uniformBuffer);
++            CHECK_D3D12_ERROR_AND_RETURN("Failed to map buffer pool!", NULL);
++        }
++    }
+ 
+     D3D12_INTERNAL_TrackUniformBuffer(commandBuffer, uniformBuffer);
+ 
+@@ -4872,6 +4864,9 @@ static void D3D12_INTERNAL_ReturnUniformBufferToPool(
+     D3D12Renderer *renderer,
+     D3D12UniformBuffer *uniformBuffer)
+ {
++    uniformBuffer->drawOffset = 0;
++    uniformBuffer->writeOffset = 0;
++
+     if (renderer->uniformBufferPoolCount >= renderer->uniformBufferPoolCapacity) {
+         renderer->uniformBufferPoolCapacity *= 2;
+         renderer->uniformBufferPool = (D3D12UniformBuffer **)SDL_realloc(
+@@ -4893,6 +4888,11 @@ static void D3D12_INTERNAL_PushUniformData(
+     D3D12UniformBuffer *uniformBuffer;
+     Uint32 blockSize;
+ 
++    if (length > D3D12_UNIFORM_BUFFER_SIZE) {
++        SDL_LogError(SDL_LOG_CATEGORY_GPU, "Uniform push size exceeds D3D12 uniform buffer capacity!");
++        return;
++    }
++
+     if (shaderStage == SDL_GPU_SHADERSTAGE_VERTEX) {
+         if (commandBuffer->vertexUniformBuffers[slotIndex] == NULL) {
+             commandBuffer->vertexUniformBuffers[slotIndex] = D3D12_INTERNAL_AcquireUniformBufferFromPool(
+@@ -4916,20 +4916,21 @@ static void D3D12_INTERNAL_PushUniformData(
+         return;
+     }
+ 
++    if (!uniformBuffer) {
++        return;
++    }
++
+     blockSize =
+         D3D12_INTERNAL_Align(
+             length,
+             256);
+ 
+     // If there is no more room, acquire a new uniform buffer
+-    if (uniformBuffer->writeOffset + blockSize >= UNIFORM_BUFFER_SIZE) {
+-        ID3D12Resource_Unmap(
+-            uniformBuffer->buffer->handle,
+-            0,
+-            NULL);
+-        uniformBuffer->buffer->mapPointer = NULL;
+-
++    if (uniformBuffer->writeOffset + blockSize > D3D12_UNIFORM_BUFFER_SIZE) {
+         uniformBuffer = D3D12_INTERNAL_AcquireUniformBufferFromPool(commandBuffer);
++        if (!uniformBuffer) {
++            return;
++        }
+ 
+         uniformBuffer->drawOffset = 0;
+         uniformBuffer->writeOffset = 0;
+@@ -8573,27 +8574,6 @@ static bool D3D12_Submit(
+ 
+     SDL_LockMutex(renderer->submitLock);
+ 
+-    // Unmap uniform buffers
+-    for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
+-        if (d3d12CommandBuffer->vertexUniformBuffers[i] != NULL) {
+-            ID3D12Resource_Unmap(
+-                d3d12CommandBuffer->vertexUniformBuffers[i]->buffer->handle,
+-                0,
+-                NULL);
+-            d3d12CommandBuffer->vertexUniformBuffers[i]->buffer->mapPointer = NULL;
+-        }
+-
+-        if (d3d12CommandBuffer->fragmentUniformBuffers[i] != NULL) {
+-            ID3D12Resource_Unmap(
+-                d3d12CommandBuffer->fragmentUniformBuffers[i]->buffer->handle,
+-                0,
+-                NULL);
+-            d3d12CommandBuffer->fragmentUniformBuffers[i]->buffer->mapPointer = NULL;
+-        }
+-
+-        // TODO: compute uniforms
+-    }
+-
+     // Transition present textures to present mode
+     for (Uint32 i = 0; i < d3d12CommandBuffer->presentDataCount; i += 1) {
+         Uint32 swapchainIndex = d3d12CommandBuffer->presentDatas[i].swapchainImageIndex;

@@ -10,18 +10,17 @@ std::vector<std::uint8_t> gltf_ibl_brdf_lut() {
 
 /** prepare_gltf's read of that table, for a plan that loads an IBL environment. */
 export function gltfIblPreparationCpp(): string {
-    return `    if (!required(required(mesh_plan, "ibl").as_object(), "textures").as_array().empty())
+    return `    if (required(required(mesh_plan, "ibl"), "textures").array_size() != 0)
         file.brdf_lut = GltfLoadPromise<std::vector<std::uint8_t>>::settle(gltf_ibl_brdf_lut);`;
 }
 
 /** Storage and ordered scene writes for the executed EXT_lights_image_based feature. */
 export function gltfIblLoadingCpp(): string {
     return `
-    const auto& ibl_plan = required(mesh_plan, "ibl").as_object();
+    const ts::JsonValue& ibl_plan = required(mesh_plan, "ibl");
     struct IblTextureResource { EnvironmentState environment; std::uint64_t identity; };
     std::vector<IblTextureResource> ibl_textures;
-    for (const auto& value : required(ibl_plan, "textures").as_array()) {
-        const auto& prepared = value.as_object();
+    required(ibl_plan, "textures").for_each_element([&](const ts::JsonValue& prepared) {
         EnvironmentState environment;
         environment.has_irradiance = true;
         const auto& harmonics = accessors.at(unsigned_value(required(prepared, "harmonics")));
@@ -35,7 +34,9 @@ export function gltfIblLoadingCpp(): string {
         }
         environment.specular_width = static_cast<std::uint32_t>(unsigned_value(required(prepared, "width")));
         environment.specular_mip_count = static_cast<std::uint32_t>(unsigned_value(required(prepared, "mipCount")));
-        const auto& faces = required(prepared, "faces").as_array();
+        // image_data reads the faces as the document's own image list.
+        const ts::JsonValue face_list = required(prepared, "faces");
+        const auto& faces = face_list.as_array();
         if (!environment.specular_width || !environment.specular_mip_count || faces.size() != static_cast<std::size_t>(environment.specular_mip_count) * 6)
             throw std::runtime_error("Invalid glTF IBL cube storage.");
         for (std::size_t index = 0; index < faces.size(); ++index)
@@ -46,13 +47,13 @@ export function gltfIblLoadingCpp(): string {
         environment.brdf_lut.bytes = take_prepared(&file.brdf_lut, gltf_ibl_brdf_lut);
         environment.brdf_lut_rgba16f = true;
         ibl_textures.push_back({std::move(environment), next_scene_uniform_object_identity()});
-    }
-    const auto& ibl_setup = required(ibl_plan, "setup").as_array();
-    if (!ibl_setup.empty()) {
+    });
+    const ts::JsonValue ibl_setup = required(ibl_plan, "setup");
+    if (ibl_setup.array_size() != 0) {
         ibl_scene_setup = [textures = std::move(ibl_textures), writes = ibl_setup](Scene& scene) {
-            for (const auto& value : writes) {
-                const auto& write = value.as_object();
-                const auto& kind = required(write, "kind").as_string();
+            writes.for_each_element([&](const ts::JsonValue& write) {
+                const ts::JsonValue kind_value = required(write, "kind");
+                const std::string_view kind = kind_value.as_string_view();
                 if (kind == "textures") {
                     const auto index = unsigned_value(required(write, "index"));
                     const auto& resource = textures.at(index);
@@ -78,7 +79,7 @@ export function gltfIblLoadingCpp(): string {
                     else if (kind == "contrast") scene.environment.contrast = number;
                     else throw std::runtime_error("Invalid glTF IBL scene write.");
                 }
-            }
+            });
         };
     }
 `;

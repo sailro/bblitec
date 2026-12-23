@@ -588,6 +588,19 @@ endif()
 if("platform:compression" IN_LIST BBLITE_RUNTIME_FEATURES)
     find_package(ZLIB REQUIRED)
     target_link_libraries(bblite_features INTERFACE ZLIB::ZLIB)
+    find_package(libdeflate CONFIG REQUIRED)
+    if(TARGET libdeflate::libdeflate_shared)
+        target_link_libraries(bblite_features INTERFACE libdeflate::libdeflate_shared)
+    elseif(TARGET libdeflate::libdeflate_static)
+        target_link_libraries(bblite_features INTERFACE libdeflate::libdeflate_static)
+    elseif(TARGET libdeflate::libdeflate)
+        target_link_libraries(bblite_features INTERFACE libdeflate::libdeflate)
+    else()
+        message(FATAL_ERROR "libdeflate package found but exported no known libdeflate:: target.")
+    endif()
+    target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_LIBDEFLATE=1)
+else()
+    target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_LIBDEFLATE=0)
 endif()
 
 if("platform:meshopt" IN_LIST BBLITE_RUNTIME_FEATURES)
@@ -856,6 +869,11 @@ if(
 )
     find_package(nlohmann_json CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE nlohmann_json::nlohmann_json)
+    find_package(yyjson CONFIG REQUIRED)
+    target_link_libraries(bblite_features INTERFACE yyjson::yyjson)
+    target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_YYJSON=1)
+else()
+    target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_YYJSON=0)
 endif()
 
 if(IOS)
@@ -958,6 +976,28 @@ if(BBLITE_MINSIZE)
         target_compile_options(bblite_core INTERFACE -Os -ffunction-sections -fdata-sections
         )
         target_link_options(bblite_native PRIVATE -Wl,--gc-sections)
+    endif()
+elseif(MSVC)
+    # Speed builds keep each function and datum in its own section, so the
+    # linker drops what nothing reaches. It folds nothing: identical
+    # read-only data would share one address, and the one-byte type tags
+    # (engine_object_tag, BaseEventRef::type_tag, a closure's tag) are
+    # identities by address. /DEBUG changes both defaults unless they are
+    # stated, also when the LINK environment variable supplies it; dropping
+    # excludes incremental linking.
+    target_compile_options(bblite_core INTERFACE /Gy /Gw)
+    target_link_options(
+        bblite_native
+        PRIVATE "$<$<CONFIG:Release,RelWithDebInfo>:/OPT:REF;/OPT:NOICF;/INCREMENTAL:NO>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+       CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        # SSE4.1 rounds in one instruction (roundsd) with the results of the
+        # CRT calls it replaces. x64 only, and nothing wider: FMA, AVX2 and
+        # fast-math change results or the processors the build runs on.
+        target_compile_options(
+            bblite_core INTERFACE "$<$<CONFIG:Release,RelWithDebInfo>:/clang:-msse4.1>"
+        )
     endif()
 endif()
 if(MSVC)

@@ -423,8 +423,8 @@ void record_cloud_pick_draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pa
 
 #if (BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_PICKING)
 namespace {
-// The candidate's interleaved stream and 32-bit indices, drawn once per
-// instance it covers, under whichever pick program is bound.
+// The candidate's interleaved stream and indices, drawn once per instance
+// it covers, under whichever pick program is bound.
 void draw_pick_candidate(SDL_GPURenderPass* pass, const GpuMesh& gpu,
                          const PickMeshCandidate& candidate) {
     SDL_GPUBufferBinding vertex_binding{};
@@ -432,7 +432,7 @@ void draw_pick_candidate(SDL_GPURenderPass* pass, const GpuMesh& gpu,
     SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
     SDL_GPUBufferBinding index_binding{};
     index_binding.buffer = gpu.indices;
-    SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+    SDL_BindGPUIndexBuffer(pass, &index_binding, gpu.index_element_size);
     count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass, gpu.index_count,
                    pick_candidate_instances(candidate), 0, 0, 0);
 }
@@ -552,8 +552,12 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
 #if BBLITE_HAS_SPLATS
     // Source updateData writes its existing textures immediately;
     // submit those copies before opening the pick command buffer.
-    for (SplatPass& splat : state.splat_passes) {
-        sync_splat_data(state.device, handle_at(engine.splat_meshes, splat.mesh), splat);
+    {
+        GpuBufferUploadBatch splat_uploads(state.device);
+        for (SplatPass& splat : state.splat_passes) {
+            sync_splat_data(handle_at(engine.splat_meshes, splat.mesh), splat, splat_uploads);
+        }
+        splat_uploads.submit();
     }
 #endif
 
@@ -597,7 +601,7 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
 #endif
 #if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON
         if (record.skinned)
-            write_pinned_bone_texture(state, gpu, record);
+            write_pinned_bone_texture(state, gpu, record, pose_uploads);
 #endif
     }
     // Queue uploads before recording the pick so SDL buffer cycling

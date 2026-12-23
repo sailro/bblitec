@@ -37,9 +37,15 @@ const GltfContainerProfile& gltf_container_profile(const std::string& path) {
     static const std::vector<GltfContainerProfile> profiles{
 ${rows}
     };
-    for (const GltfContainerProfile& profile : profiles) {
-        if (profile.path == path) return profile;
-    }
+    static const std::unordered_map<std::string_view, std::size_t> by_path = [] {
+        std::unordered_map<std::string_view, std::size_t> index;
+        index.reserve(profiles.size());
+        for (std::size_t i = 0; i < profiles.size(); ++i)
+            index.emplace(profiles[i].path, i);
+        return index;
+    }();
+    if (const auto found = by_path.find(path); found != by_path.end())
+        return profiles[found->second];
     throw std::runtime_error("A glTF load names no generated container profile.");
 }
 `;

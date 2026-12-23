@@ -67,15 +67,15 @@ int main() {
         color(direct, 255, 0, 0);
         color(nested, 17, 17, 17);
         color(root, 0, 0, 255);
-        assert(runtime.style_selectors.matches(runtime.projected_elements.at(direct.value).element,
-                                               0));
-        assert(!runtime.style_selectors.matches(runtime.projected_elements.at(nested.value).element,
-                                                0));
+        assert(runtime.style_rule_selectors.at(0)->matches(
+            runtime.projected_elements.at(direct.value).element, 0));
+        assert(!runtime.style_rule_selectors.at(0)->matches(
+            runtime.projected_elements.at(nested.value).element, 0));
         ui_remove(engine, direct);
         ui_append_to_root(engine, direct);
         color(direct, 0, 0, 255);
-        assert(!runtime.style_selectors.matches(runtime.projected_elements.at(direct.value).element,
-                                                0));
+        assert(!runtime.style_rule_selectors.at(0)->matches(
+            runtime.projected_elements.at(direct.value).element, 0));
         ui_remove(engine, direct);
         ui_append_child(engine, alternate, direct);
         color(direct, 0, 255, 0);
@@ -138,6 +138,49 @@ int main() {
                 target->GetProperty(Rml::PropertyId::BackgroundColor)->Get<Rml::Colourb>();
             assert(color.red == (active ? 0xaa : 0));
         };
+        // Index only a required attribute. The rest of the compound and the
+        // originating element of a pseudo-element still participate in matching.
+        sheet("[data-flag][data-level=high], [data-flag]::before");
+        auto* before = box->AppendChild(document->CreateElement("span"));
+        before->SetPseudoElement(Rml::Element::PseudoElement::Before);
+        const auto check_flag = [&](bool active, bool high) {
+            check("box", high);
+            const auto color =
+                before->GetProperty(Rml::PropertyId::BackgroundColor)->Get<Rml::Colourb>();
+            assert(color.red == (active ? 0xaa : 0));
+        };
+        check_flag(false, false);
+        box->SetAttribute("data-flag", "");
+        check_flag(true, false);
+        box->SetAttribute("data-level", "high");
+        check_flag(true, true);
+        box->SetAttribute("data-level", "low");
+        check_flag(true, false);
+        box->RemoveAttribute("data-flag");
+        check_flag(false, false);
+        box->RemoveChild(before);
+        // Child-list changes can affect a nested positional predicate, a following
+        // sibling's descendants, or the parent's own :empty match and its siblings.
+        sheet("#box:not(:first-child) #leaf");
+        check("leaf", false);
+        auto* first = row->InsertBefore(document->CreateElement("div"), box);
+        check("leaf", true);
+        sheet(".marker + #box #leaf, #box:nth-last-child(2)");
+        check("leaf", false);
+        first->SetClass("marker", true);
+        check("leaf", true);
+        auto* tail = row->AppendChild(document->CreateElement("div"));
+        check("box", true);
+        row->RemoveChild(tail);
+        check("box", false);
+        row->RemoveChild(first);
+        check("leaf", false);
+        sheet("#row:empty + #next #other");
+        check("other", false);
+        auto content = row->RemoveChild(box);
+        check("other", true);
+        row->AppendChild(std::move(content));
+        check("other", false);
         // A changed leaf can affect the subject, its descendants and its following siblings.
         sheet("div.group#row:has(> #box > .chosen), .group:has(.chosen) #box, "
               ".group:has(> #box > .chosen) + #next #other, .group:has(.chosen) ~ #last");

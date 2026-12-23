@@ -147,10 +147,11 @@ SDL_GPUTexture* screen_space_binding_texture(GpuState& state, const Engine& engi
                                                                    : target.sampled_color;
 }
 
-SDL_GPURenderPass* begin_screen_space_pass(SDL_GPUCommandBuffer* command, SDL_GPUTexture* target) {
+SDL_GPURenderPass* begin_screen_space_pass(SDL_GPUCommandBuffer* command, SDL_GPUTexture* target,
+                                           bool clear) {
     SDL_GPUColorTargetInfo color{};
     color.texture = target;
-    color.load_op = SDL_GPU_LOADOP_CLEAR;
+    color.load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
     color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
     color.store_op = SDL_GPU_STOREOP_STORE;
     return SDL_BeginGPURenderPass(command, &color, 1, nullptr);
@@ -175,7 +176,7 @@ void record_screen_space_stage(GpuState& state, const Engine& engine,
     const GpuRenderTarget& target = pal::resolve_gpu_target(
         engine, state.render_targets, pal::screen_space_target(task, pass.target),
         pal::TargetUser{"Screen-space task", task.name});
-    SdlRenderPass encoded{begin_screen_space_pass(command, target.color)};
+    SdlRenderPass encoded{begin_screen_space_pass(command, target.color, false)};
     SDL_BindGPUGraphicsPipeline(encoded, program.pipeline.get());
     std::array<SDL_GPUTextureSamplerBinding, max_post_process_textures> bindings{};
     for (std::size_t slot = 0; slot < program.fragment_bindings.size(); ++slot) {

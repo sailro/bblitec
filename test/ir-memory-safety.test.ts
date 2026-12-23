@@ -54,7 +54,8 @@ console.log(bump(dyn), items.length);
     const { cpp } = compileIrSource(source, { fileName: "realm-globals.ts" });
     assert.match(cpp, /thread_local bbl::ir::Binding<double> \w+_count;/);
     assert.match(cpp, /bbl::js::realm_scratch<Slot>\(\)\.value/);
-    assert.match(cpp, /thread_local bbl::ir::PropertyCache cache_\d+;/);
+    assert.match(cpp, /bbl::ir::SiteCaches<caches_\w+_sites, \d+, \d+>/);
+    assert.match(cpp, /caches_\w+::reset\(\);/);
     assert.match(cpp, /bbl::ir::on_realm_exit\(\[\] \{/);
 });
 

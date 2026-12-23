@@ -1,0 +1,358 @@
+Extend a document's compiled style sheet in place when its new style sheet container appends sheets to the current one: elements whose rules are unchanged find the same definition again, and the layout cache stays until an element already styled takes another definition.
+
+diff --git a/Include/RmlUi/Core/Element.h b/Include/RmlUi/Core/Element.h
+index 01e7b4a..2d70bfa 100644
+--- a/Include/RmlUi/Core/Element.h
++++ b/Include/RmlUi/Core/Element.h
+@@ -803,6 +803,8 @@ private:
+ 
+ 	OwnedElementList children;
+ 	int num_non_dom_children;
++	// The count of style sheet extensions of the owner document at the last definition lookup of this element.
++	uint32_t style_sheet_extensions_seen = 0;
+ 
+ 	// Defines which box area to use for clipping; this is usually padding, but may be content.
+ 	BoxArea clip_area;
+diff --git a/Include/RmlUi/Core/ElementDocument.h b/Include/RmlUi/Core/ElementDocument.h
+index 7819eaf..663e2d3 100644
+--- a/Include/RmlUi/Core/ElementDocument.h
++++ b/Include/RmlUi/Core/ElementDocument.h
+@@ -166,6 +166,9 @@ private:
+ 
+ 	SharedPtr<StyleSheetContainer> style_sheet_container;
+ 
++	// Counts the times the compiled style sheet was extended in place, which keeps the layout cache.
++	uint32_t style_sheet_extensions = 0;
++
+ 	Context* context;
+ 
+ 	bool modal;
+diff --git a/Include/RmlUi/Core/StyleSheet.h b/Include/RmlUi/Core/StyleSheet.h
+index 02ec500..59941dd 100644
+--- a/Include/RmlUi/Core/StyleSheet.h
++++ b/Include/RmlUi/Core/StyleSheet.h
+@@ -32,7 +32,8 @@ public:
+ 	/// Combines this style sheet with another one, producing a new sheet.
+ 	UniquePtr<StyleSheet> CombineStyleSheet(const StyleSheet& sheet) const;
+ 	/// Merges another style sheet into this.
+-	void MergeStyleSheet(const StyleSheet& sheet);
++	/// @param[out] changed_nodes When given, receives every style node of this sheet the merge declares properties on.
++	void MergeStyleSheet(const StyleSheet& sheet, Vector<const StyleSheetNode*>* changed_nodes = nullptr);
+ 
+ 	/// Builds the node index for a combined style sheet.
+ 	void BuildNodeIndex();
+@@ -67,6 +68,10 @@ public:
+ private:
+ 	StyleSheet();
+ 
++	// Merges style sheets appended to this compiled sheet, in order, and builds its node index again. Its style nodes keep their
++	// addresses: the element definitions cached for node sets the merge declares nothing on stay valid, the others are dropped.
++	void MergeAppendedStyleSheets(const Vector<const StyleSheet*>& sheets);
++
+ 	// Root level node, attributes from special nodes like "body" get added to this node
+ 	UniquePtr<StyleSheetNode> root;
+ 	friend class StyleSheetNode;
+diff --git a/Include/RmlUi/Core/StyleSheetContainer.h b/Include/RmlUi/Core/StyleSheetContainer.h
+index 262bd1e..3d61c72 100644
+--- a/Include/RmlUi/Core/StyleSheetContainer.h
++++ b/Include/RmlUi/Core/StyleSheetContainer.h
+@@ -27,6 +27,15 @@ public:
+ 	/// @warning This operation invalidates all references to the previously compiled style sheet.
+ 	bool UpdateCompiledStyleSheet(const Context* context);
+ 
++	/// Takes over the compiled style sheet of a container whose media blocks this one repeats and appends to, merging only the
++	/// appended blocks into it. The style nodes compiled for 'previous' and the element definitions cached for them stay valid, so
++	/// an element whose rules are unchanged finds the same definition again.
++	/// @param[in] previous The container compiled last; left without a compiled style sheet on success.
++	/// @param[in] context The current context used for evaluating media query parameters against.
++	/// @returns False, changing nothing, when this container is compiled, does not start with the blocks of 'previous', evaluates
++	/// their media queries differently, appends named decorators or sprite sheets, or 'previous' compiled fewer than two blocks.
++	bool ExtendCompiledStyleSheet(StyleSheetContainer& previous, const Context* context);
++
+ 	/// Returns the previously compiled style sheet.
+ 	StyleSheet* GetCompiledStyleSheet();
+ 
+@@ -40,6 +49,9 @@ public:
+ 	void SetUserAgentOrigin();
+ 
+ private:
++	// Returns the indices of the media blocks whose media queries match the current state of the context, in order.
++	Vector<int> GetActiveMediaBlockIndices(const Context* context) const;
++
+ 	MediaBlockList media_blocks;
+ 
+ 	StyleSheet* compiled_style_sheet = nullptr;
+diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
+index cac9397..67667a9 100644
+--- a/Source/Core/Element.cpp
++++ b/Source/Core/Element.cpp
+@@ -3108,7 +3108,15 @@ void Element::UpdateDefinition()
+ 		dirty_child_definitions = true;
+ 		dirty_child_def_tail_only = false;
+ 
+-		GetStyle()->UpdateDefinition();
++		const bool changed = GetStyle()->UpdateDefinition();
++		if (owner_document)
++		{
++			// An element already styled that leaves the definition it had before the style sheet was extended was laid out
++			// with it: the layout cache goes, as with a rebuilt style sheet.
++			if (changed && !computed_values_are_default_initialized && style_sheet_extensions_seen != owner_document->style_sheet_extensions)
++				++owner_document->full_layout_epoch;
++			style_sheet_extensions_seen = owner_document->style_sheet_extensions;
++		}
+ 	}
+ 
+ 	if (dirty_child_definitions)
+diff --git a/Source/Core/ElementDocument.cpp b/Source/Core/ElementDocument.cpp
+index 7ee4229..121dbb6 100644
+--- a/Source/Core/ElementDocument.cpp
++++ b/Source/Core/ElementDocument.cpp
+@@ -281,9 +281,21 @@ void ElementDocument::SetStyleSheetContainer(SharedPtr<StyleSheetContainer> _sty
+ 	if (style_sheet_container == _style_sheet_container)
+ 		return;
+ 
++	// A container appending style sheets to the one this document alone holds extends its compiled sheet. Every element then
++	// looks up its definition again: unchanged rules give the same definition, which keeps its properties. The layout cache
++	// stays too, until an element already styled takes another definition (Element::UpdateDefinition).
++	const bool extended = context && style_sheet_container && _style_sheet_container && style_sheet_container.use_count() == 1 &&
++		_style_sheet_container->ExtendCompiledStyleSheet(*style_sheet_container, context);
++
+ 	style_sheet_container = std::move(_style_sheet_container);
+ 
+-	DirtyMediaQueries();
++	if (extended)
++	{
++		++style_sheet_extensions;
++		DirtyDefinition(Element::DirtyNodes::Self);
++	}
++	else
++		DirtyMediaQueries();
+ }
+ 
+ void ElementDocument::ReloadStyleSheet()
+diff --git a/Source/Core/ElementStyle.cpp b/Source/Core/ElementStyle.cpp
+index 0d49bcd..d8ab93f 100644
+--- a/Source/Core/ElementStyle.cpp
++++ b/Source/Core/ElementStyle.cpp
+@@ -619,7 +619,7 @@ void ElementStyle::ApplyInlineChange(const PropertyIdSet& changed, const Functio
+ 	}
+ }
+ 
+-void ElementStyle::UpdateDefinition()
++bool ElementStyle::UpdateDefinition()
+ {
+ 	RMLUI_ZoneScoped;
+ 
+@@ -690,7 +690,10 @@ void ElementStyle::UpdateDefinition()
+ 		DirtyProperties(changed_properties);
+ 		dirty_variables.insert(std::make_move_iterator(changed_variables.begin()), std::make_move_iterator(changed_variables.end()));
+ 		dirty_var_shorthands.insert(changed_shorthands.begin(), changed_shorthands.end());
++		return true;
+ 	}
++
++	return false;
+ }
+ 
+ bool ElementStyle::SetPseudoClass(const String& pseudo_class, bool activate, bool override_class)
+diff --git a/Source/Core/ElementStyle.h b/Source/Core/ElementStyle.h
+index f9458ba..8c27e9a 100644
+--- a/Source/Core/ElementStyle.h
++++ b/Source/Core/ElementStyle.h
+@@ -27,7 +27,8 @@ public:
+ 	ElementStyle(Element* element);
+ 
+ 	/// Update this definition if required
+-	void UpdateDefinition();
++	/// @return True if the element took another definition.
++	bool UpdateDefinition();
+ 
+ 	/// Sets or removes a pseudo-class on the element.
+ 	/// @param[in] pseudo_class The pseudo class to activate or deactivate.
+diff --git a/Source/Core/StyleSheet.cpp b/Source/Core/StyleSheet.cpp
+index f375210..950698c 100644
+--- a/Source/Core/StyleSheet.cpp
++++ b/Source/Core/StyleSheet.cpp
+@@ -8,6 +8,7 @@
+ #include "ElementStyle.h"
+ #include "StyleSheetNode.h"
+ #include <algorithm>
++#include <iterator>
+ 
+ namespace Rml {
+ 
+@@ -36,11 +37,11 @@ UniquePtr<StyleSheet> StyleSheet::CombineStyleSheet(const StyleSheet& other_shee
+ 	return new_sheet;
+ }
+ 
+-void StyleSheet::MergeStyleSheet(const StyleSheet& other_sheet)
++void StyleSheet::MergeStyleSheet(const StyleSheet& other_sheet, Vector<const StyleSheetNode*>* changed_nodes)
+ {
+ 	RMLUI_ZoneScoped;
+ 
+-	root->MergeHierarchy(other_sheet.root.get(), specificity_offset);
++	root->MergeHierarchy(other_sheet.root.get(), specificity_offset, changed_nodes);
+ 	specificity_offset += other_sheet.specificity_offset;
+ 
+ 	// Any matching @keyframe names are overridden as per CSS rules
+@@ -62,6 +63,26 @@ void StyleSheet::MergeStyleSheet(const StyleSheet& other_sheet)
+ 	spritesheet_list.Merge(other_sheet.spritesheet_list);
+ }
+ 
++void StyleSheet::MergeAppendedStyleSheets(const Vector<const StyleSheet*>& sheets)
++{
++	RMLUI_ZoneScoped;
++
++	StyleSheetIndex::NodeList changed_nodes;
++	for (const StyleSheet* sheet : sheets)
++		MergeStyleSheet(*sheet, &changed_nodes);
++	BuildNodeIndex();
++
++	// An element definition copies the properties of its nodes, so the ones of a node set holding a changed node are stale. An
++	// element matching such a node, or a node that just received its first properties, then looks up a node set without a definition.
++	std::sort(changed_nodes.begin(), changed_nodes.end());
++	for (auto it = node_cache.begin(); it != node_cache.end();)
++	{
++		const bool stale = std::any_of(it->first.begin(), it->first.end(),
++			[&changed_nodes](const StyleSheetNode* node) { return std::binary_search(changed_nodes.begin(), changed_nodes.end(), node); });
++		it = stale ? node_cache.erase(it) : std::next(it);
++	}
++}
++
+ void StyleSheet::BuildNodeIndex()
+ {
+ 	RMLUI_ZoneScoped;
+diff --git a/Source/Core/StyleSheetContainer.cpp b/Source/Core/StyleSheetContainer.cpp
+index 307b6d4..60c0dd3 100644
+--- a/Source/Core/StyleSheetContainer.cpp
++++ b/Source/Core/StyleSheetContainer.cpp
+@@ -8,6 +8,7 @@
+ #include "ComputeProperty.h"
+ #include "StyleSheetNode.h"
+ #include "StyleSheetParser.h"
++#include <algorithm>
+ 
+ namespace Rml {
+ 
+@@ -22,10 +23,8 @@ bool StyleSheetContainer::LoadStyleSheetContainer(Stream* stream, int begin_line
+ 	return result;
+ }
+ 
+-bool StyleSheetContainer::UpdateCompiledStyleSheet(const Context* context)
++Vector<int> StyleSheetContainer::GetActiveMediaBlockIndices(const Context* context) const
+ {
+-	RMLUI_ZoneScoped;
+-
+ 	const float dp_ratio = context->GetDensityIndependentPixelRatio();
+ 	const Vector2i vp_dimensions_i(context->GetDimensions());
+ 	const Vector2f vp_dimensions(vp_dimensions_i);
+@@ -121,6 +120,15 @@ bool StyleSheetContainer::UpdateCompiledStyleSheet(const Context* context)
+ 			new_active_media_block_indices.push_back(media_block_index);
+ 	}
+ 
++	return new_active_media_block_indices;
++}
++
++bool StyleSheetContainer::UpdateCompiledStyleSheet(const Context* context)
++{
++	RMLUI_ZoneScoped;
++
++	Vector<int> new_active_media_block_indices = GetActiveMediaBlockIndices(context);
++
+ 	const bool style_sheet_changed = (new_active_media_block_indices != active_media_block_indices || !compiled_style_sheet);
+ 
+ 	if (style_sheet_changed)
+@@ -156,6 +164,52 @@ bool StyleSheetContainer::UpdateCompiledStyleSheet(const Context* context)
+ 	return style_sheet_changed;
+ }
+ 
++bool StyleSheetContainer::ExtendCompiledStyleSheet(StyleSheetContainer& previous, const Context* context)
++{
++	RMLUI_ZoneScoped;
++
++	// Only a sheet combined from several blocks belongs to its container: a single active block compiles to its own, shared sheet.
++	const size_t num_shared_blocks = previous.media_blocks.size();
++	if (compiled_style_sheet || !previous.combined_compiled_style_sheet || previous.active_media_block_indices.size() < 2 ||
++		num_shared_blocks > media_blocks.size())
++		return false;
++
++	// A block is copied whole from the parsed container that owns its sheet, so the same sheet means the same media query.
++	for (size_t i = 0; i < num_shared_blocks; i++)
++	{
++		if (media_blocks[i].stylesheet != previous.media_blocks[i].stylesheet)
++			return false;
++	}
++
++	Vector<int> new_active_media_block_indices = GetActiveMediaBlockIndices(context);
++	const auto appended_begin =
++		std::lower_bound(new_active_media_block_indices.begin(), new_active_media_block_indices.end(), (int)num_shared_blocks);
++	if (!std::equal(new_active_media_block_indices.begin(), appended_begin, previous.active_media_block_indices.begin(),
++			previous.active_media_block_indices.end()))
++		return false;
++
++	Vector<const StyleSheet*> appended_sheets;
++	for (auto it = appended_begin; it != new_active_media_block_indices.end(); ++it)
++	{
++		const StyleSheet* sheet = media_blocks[*it].stylesheet.get();
++		// Decorator instances and element images keep what they resolved from these; only a new compiled sheet refreshes them.
++		if (!sheet->named_decorator_map.empty() || sheet->spritesheet_list.NumSpriteSheets() > 0)
++			return false;
++		appended_sheets.push_back(sheet);
++	}
++
++	combined_compiled_style_sheet = std::move(previous.combined_compiled_style_sheet);
++	compiled_style_sheet = combined_compiled_style_sheet.get();
++	active_media_block_indices = std::move(new_active_media_block_indices);
++	previous.compiled_style_sheet = nullptr;
++	previous.active_media_block_indices.clear();
++
++	if (!appended_sheets.empty())
++		compiled_style_sheet->MergeAppendedStyleSheets(appended_sheets);
++
++	return true;
++}
++
+ StyleSheet* StyleSheetContainer::GetCompiledStyleSheet()
+ {
+ 	return compiled_style_sheet;
+diff --git a/Source/Core/StyleSheetNode.cpp b/Source/Core/StyleSheetNode.cpp
+index e2c4708..79f20d2 100644
+--- a/Source/Core/StyleSheetNode.cpp
++++ b/Source/Core/StyleSheetNode.cpp
+@@ -77,10 +77,13 @@ StyleSheetNode* StyleSheetNode::GetOrCreateChildNode(CompoundSelector&& other)
+ 	return result;
+ }
+ 
+-void StyleSheetNode::MergeHierarchy(StyleSheetNode* node, int specificity_offset)
++void StyleSheetNode::MergeHierarchy(StyleSheetNode* node, int specificity_offset, Vector<const StyleSheetNode*>* changed_nodes)
+ {
+ 	RMLUI_ZoneScoped;
+ 
++	if (changed_nodes && !(node->properties.Empty() && node->user_agent_properties.Empty()))
++		changed_nodes->push_back(this);
++
+ 	// Merge the other node's properties into ours.
+ 	properties.Merge(node->properties, specificity_offset);
+ 	user_agent_properties.Merge(node->user_agent_properties, specificity_offset);
+@@ -88,7 +91,7 @@ void StyleSheetNode::MergeHierarchy(StyleSheetNode* node, int specificity_offset
+ 	for (const auto& other_child : node->children)
+ 	{
+ 		StyleSheetNode* local_node = GetOrCreateChildNode(other_child->selector);
+-		local_node->MergeHierarchy(other_child.get(), specificity_offset);
++		local_node->MergeHierarchy(other_child.get(), specificity_offset, changed_nodes);
+ 	}
+ }
+ 
+diff --git a/Source/Core/StyleSheetNode.h b/Source/Core/StyleSheetNode.h
+index dcc9210..6c301af 100644
+--- a/Source/Core/StyleSheetNode.h
++++ b/Source/Core/StyleSheetNode.h
+@@ -27,7 +27,8 @@ public:
+ 	StyleSheetNode* GetOrCreateChildNode(CompoundSelector&& other);
+ 
+ 	/// Merges an entire tree hierarchy into our hierarchy.
+-	void MergeHierarchy(StyleSheetNode* node, int specificity_offset = 0);
++	/// @param[out] changed_nodes When given, receives every node of our hierarchy the merge declares properties on.
++	void MergeHierarchy(StyleSheetNode* node, int specificity_offset = 0, Vector<const StyleSheetNode*>* changed_nodes = nullptr);
+ 	/// Copy this node including all descendent nodes.
+ 	UniquePtr<StyleSheetNode> DeepCopy(StyleSheetNode* parent = nullptr) const;
+ 	/// Builds up a style sheet's index recursively.

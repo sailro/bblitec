@@ -1,9 +1,11 @@
 // Where an SDL_GPU renderer's frames land.
 #pragma once
 #include <bblite/features/gpu_retirement.hpp>
+#include <bblite/features/gpu_task_timing.hpp>
 #include <bblite/features/offscreen_surfaces.hpp>
 #include <bblite/features/workers.hpp>
 
+#include <bblite/pal_gpu_task_timing.hpp>
 #include <bblite/pal_offscreen.hpp>
 #include <bblite/runtime.hpp>
 
@@ -108,16 +110,58 @@ public:
     }
 
     /** Submit the frame: the window presents its swapchain, the endpoint publishes its image. */
-    bool submit(SdlGpuCommand& command, [[maybe_unused]] OffscreenRun* offscreen) {
+    bool submit(SdlGpuCommand& command, [[maybe_unused]] OffscreenRun* offscreen,
+                OwnedSdlFence* out_fence = nullptr, [[maybe_unused]] bool opaque = false) {
 #if BBLITE_OFFSCREEN_SURFACES
         if (offscreen) {
             if (!images_)
                 throw std::logic_error("An endpoint frame publishes before its run opened.");
-            images_->publish(command, *offscreen);
+            images_->publish(command, *offscreen, out_fence, opaque);
             return true;
         }
 #endif
+        if (out_fence) {
+            out_fence->reset(command.submit_with_fence());
+            return static_cast<bool>(*out_fence);
+        }
         return command.submit();
+    }
+
+    /**
+     * Resolve pending GPU timestamps directly into `command` before submitting
+     * once (with a single shared fence when any timestamp readback was queued),
+     * avoiding separate resolve command buffers and extra queue submissions.
+     */
+    bool resolve_timestamps_and_submit(Engine& engine, SDL_GPUDevice* device,
+                                       SdlGpuCommand& command, OffscreenRun* offscreen,
+                                       bool& timestamps_resolved, bool opaque = false) {
+        timestamps_resolved = false;
+#if BBLITE_GPU_TASK_TIMING && BBLITE_OFFSCREEN_SURFACES
+        SdlOffscreenDevice* shared =
+            engine.gpu_task_timing
+                ? dynamic_cast<SdlOffscreenDevice*>(engine.gpu_task_timing->device.get())
+                : nullptr;
+        if (shared && shared->device == device) {
+            auto fence =
+                std::make_shared<OwnedSdlFence>(nullptr, OwnedSdlFence::deleter_type{device});
+            shared->active_timestamp_command = command;
+            shared->active_timestamp_fence = fence;
+            auto reset_active = js::finally([shared] {
+                shared->active_timestamp_command = nullptr;
+                shared->active_timestamp_fence.reset();
+            });
+            finish_gpu_task_timing_frame(engine);
+            resolve_gpu_frame_timer(engine);
+            reset_active.run();
+            timestamps_resolved = true;
+            if (fence.use_count() > 1)
+                return submit(command, offscreen, fence.get(), opaque);
+        }
+#else
+        (void)engine;
+        (void)device;
+#endif
+        return submit(command, offscreen, nullptr, opaque);
     }
 
 private:

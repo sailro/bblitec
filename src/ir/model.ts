@@ -846,6 +846,8 @@ export interface IrNativeStruct {
     readonly id: number;
     /** What a reference to none is: the one absent value its places may hold. */
     readonly absent: "none" | "null" | "undefined";
+    /** Whether every layout in this struct group is an object literal (never a class). */
+    readonly literalOnly?: true;
     readonly fields: readonly {
         readonly name: string;
         readonly representation: IrRepresentation;
@@ -888,8 +890,22 @@ export interface IrStorage {
     sealedMethod(call: IrExpression): boolean;
     /** Whether `fn` is only invoked via closed-set method dispatch (parameters/return need not box). */
     closedMethodOnly(fn: IrFunction): boolean;
+    /** Whether `fn` is proven never invoked dynamically (direct/closed calls only, even if boxed as a value). */
+    neverCalledDynamically(fn: IrFunction): boolean;
+    /** Whether `fn` is reachable at run time (direct/closed calls from entry, or potentially invoked dynamically). */
+    reachable(fn: IrFunction): boolean;
     /** Whether `fn` is a literal-field closure target of a closed-set method call (emits tagged closure). */
     closedMethodClosure(fn: IrFunction): boolean;
+    /** Speculative guarded closure targets for an open method call site (always keeps dynamic fallback). */
+    speculativeMethodTargets(
+        call: IrExpression,
+    ): readonly IrClosedMethodTarget[] | undefined;
+    /** Speculative guarded closure targets for a call of a function value (always keeps dynamic fallback). */
+    speculativeValueTargets(
+        call: IrExpression,
+    ): readonly IrClosedMethodTarget[] | undefined;
+    /** Whether `fn` is a closure target of a speculative guarded call (emits tagged closure, keeps dynamic wrapper). */
+    speculativeClosure(fn: IrFunction): boolean;
     /**
      * The creation-site layouts whose objects can be the value, in id
      * order. Objects are shaped at run time and read through their shape;

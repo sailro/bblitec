@@ -6,6 +6,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     engineCallName,
+    type IrBlock,
     type IrExpression,
     type IrFunction,
     type IrLayout,
@@ -15,7 +16,7 @@ import {
     type IrStored,
     unview,
 } from "./model.js";
-import { walker, walkFunction } from "./walk.js";
+import { walkFunction } from "./walk.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import {
     isHandleKind,
@@ -25,6 +26,11 @@ import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.j
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import {
+    isProvenOptionalPrimitive,
+    type ProvenOptionalPrimitiveContext,
+} from "./storage-native-fields.js";
+import {
+    ELEMENT_CALLBACKS,
     absentOf,
     calledFunction,
     constantIndex,
@@ -51,18 +57,6 @@ import {
     type NativeField,
     type NativeGroups,
 } from "./storage-types.js";
-
-/** The array methods whose callback's first parameter is called with each element. */
-const ELEMENT_CALLBACKS: readonly string[] = [
-    "Array.prototype.map",
-    "Array.prototype.forEach",
-    "Array.prototype.filter",
-    "Array.prototype.some",
-    "Array.prototype.every",
-    "Array.prototype.find",
-    "Array.prototype.findIndex",
-    "Array.prototype.flatMap",
-];
 
 /**
  * The native object an engine operation's value is, where its operation
@@ -98,7 +92,13 @@ export function placeRepresentation(
     // also admits both: an optional reference. Another native value
     // admitting both is an optional of an optional: none undefined, an
     // inner none null.
-    if (native.kind === "struct")
+    if (native.kind === "struct") {
+        if (absent === "both" && native.absent === "none")
+            return {
+                kind: "optional",
+                value: { kind: "optional", value: native, absent: "null" },
+                absent: "undefined",
+            };
         return absent === "both" || native.absent !== absent
             ? {
                   kind: "optional",
@@ -106,6 +106,7 @@ export function placeRepresentation(
                   absent: absent === "both" ? "undefined" : absent,
               }
             : native;
+    }
     return absent === "both"
         ? {
               kind: "optional",
@@ -262,7 +263,7 @@ export function createRepresentationResolver(
                 callee.kind === "intrinsic" && callee.receiver
                     ? callee.name === "Set.prototype.forEach"
                         ? setMemberType(checker, callee.receiver.type)
-                        : ELEMENT_CALLBACKS.includes(callee.name)
+                        : ELEMENT_CALLBACKS.has(callee.name)
                           ? arrayElementType(checker, callee.receiver.type)
                           : undefined
                     : undefined;
@@ -346,10 +347,11 @@ export function createRepresentationResolver(
         if (distinctRoots.size === 1 && prims.length === 0) {
             const [root] = distinctRoots;
             const groupRep = groupRepresentationFn(root!);
-            const absent =
-                uncheckedNonNullLocal && groupRep.kind !== "struct"
-                    ? "undefined"
-                    : absentOf(type);
+            const absent = uncheckedNonNullLocal
+                ? absentOf(type) === "null" || absentOf(type) === "both"
+                    ? "both"
+                    : "undefined"
+                : absentOf(type);
             return placeRepresentation(groupRep, absent);
         }
         // `JsonValue` natively carries JS primitives/null/undefined; never wrap
@@ -388,10 +390,11 @@ export function createRepresentationResolver(
         if (activeRoots.size === 1 && prims.length === 0) {
             const [root] = activeRoots;
             const groupRep = groupRepresentationFn(root!);
-            const singleAbsent =
-                uncheckedNonNullLocal && groupRep.kind !== "struct"
-                    ? "undefined"
-                    : absentOf(type);
+            const singleAbsent = uncheckedNonNullLocal
+                ? absentOf(type) === "null" || absentOf(type) === "both"
+                    ? "both"
+                    : "undefined"
+                : absentOf(type);
             return placeRepresentation(groupRep, singleAbsent);
         }
         if (activeRoots.size + prims.length >= 2) {
@@ -413,7 +416,8 @@ export function createRepresentationResolver(
         object: IrExpression,
         name: string,
     ): NativeField | undefined => {
-        const struct = representation(object);
+        let struct = representation(object);
+        while (struct.kind === "optional") struct = struct.value;
         if (struct.kind !== "struct") return undefined;
         if (!structFieldsById) {
             structFieldsById = new Map();
@@ -444,16 +448,149 @@ export function createRepresentationResolver(
 
     const representationCache = new Map<IrStored, IrRepresentation>();
     const uncheckedCache = new Map<IrExpression, boolean>();
+    const undefinedCache = new Map<IrExpression, boolean>();
     const resultUnchecked = new Map<IrFunction, boolean>();
+    const resultUndefined = new Map<IrFunction, boolean>();
     const resultDynamicHandle = new Map<IrFunction, boolean>();
+    const provenOptionalReturns = new Map<IrFunction, boolean>();
+    const provenOptionalVisiting = new Set<IrFunction>();
     // Expressions enclosing a back edge must not cache its provisional answer.
     let recursiveRead = 0;
+    let provenOptionalCycle = 0;
     const clearRepresentationMemo = (): void => {
         representationCache.clear();
         uncheckedCache.clear();
+        undefinedCache.clear();
         // Return summaries depend on the same captured locals and fields.
         resultUnchecked.clear();
+        resultUndefined.clear();
         resultDynamicHandle.clear();
+        provenOptionalReturns.clear();
+    };
+
+    const isSinglePrimitive = (
+        rep: IrRepresentation,
+    ): rep is { readonly kind: "number" | "string" | "boolean" | "bigint" } =>
+        rep.kind === "number" ||
+        rep.kind === "string" ||
+        rep.kind === "boolean" ||
+        rep.kind === "bigint";
+
+    let cachedProvenCtx: ProvenOptionalPrimitiveContext | undefined;
+    const getProvenCtx = (): ProvenOptionalPrimitiveContext | undefined =>
+        cachedProvenCtx;
+
+    const functionReturnsCache = new WeakMap<
+        IrFunction,
+        readonly (IrExpression | undefined)[]
+    >();
+    const collectReturnValues = (
+        block: IrBlock,
+        out: (IrExpression | undefined)[],
+    ): void => {
+        for (const stmt of block.statements) {
+            switch (stmt.kind) {
+                case "return":
+                    out.push(stmt.value);
+                    break;
+                case "block":
+                case "labeled":
+                case "loop":
+                case "for-of":
+                case "for-in":
+                    collectReturnValues(stmt.body, out);
+                    break;
+                case "if":
+                    collectReturnValues(stmt.then, out);
+                    if (stmt.otherwise)
+                        collectReturnValues(stmt.otherwise, out);
+                    break;
+                case "switch":
+                    for (const clause of stmt.cases)
+                        collectReturnValues(clause.body, out);
+                    break;
+                case "try":
+                    collectReturnValues(stmt.body, out);
+                    if (stmt.handler) collectReturnValues(stmt.handler, out);
+                    if (stmt.finalizer)
+                        collectReturnValues(stmt.finalizer, out);
+                    break;
+                default:
+                    break;
+            }
+        }
+    };
+    const functionReturns = (
+        fn: IrFunction,
+    ): readonly (IrExpression | undefined)[] => {
+        let returns = functionReturnsCache.get(fn);
+        if (!returns) {
+            const collected: (IrExpression | undefined)[] = [];
+            collectReturnValues(fn.body, collected);
+            functionReturnsCache.set(fn, (returns = collected));
+        }
+        return returns;
+    };
+
+    const isProvenUndefinedOrPrim = (
+        value: IrExpression,
+        valueRep: IrRepresentation,
+        primKind: "number" | "string" | "boolean" | "bigint",
+    ): boolean => {
+        const raw = unview(value);
+        if (raw.kind === "constant" && raw.value === undefined) return true;
+        if (valueRep.kind === primKind) return true;
+        if (
+            valueRep.kind === "optional" &&
+            valueRep.absent === "undefined" &&
+            valueRep.value.kind === primKind
+        )
+            return true;
+        const provenCtx = getProvenCtx();
+        return (
+            valueRep.kind === "dynamic" &&
+            provenCtx !== undefined &&
+            isProvenOptionalPrimitive(provenCtx, raw, primKind)
+        );
+    };
+
+    const returnsProvenOptionalPrimitive = (
+        fn: IrFunction,
+        primKind: "number" | "string" | "boolean" | "bigint",
+    ): boolean => {
+        if (fn.async || fn.generator) return false;
+        const cached = provenOptionalReturns.get(fn);
+        if (cached !== undefined) return cached;
+        if (provenOptionalVisiting.has(fn)) {
+            recursiveRead++;
+            provenOptionalCycle++;
+            return false;
+        }
+        const root = provenOptionalVisiting.size === 0;
+        provenOptionalVisiting.add(fn);
+        const before = recursiveRead;
+        const beforeCycle = provenOptionalCycle;
+        let ok = true;
+        for (const retVal of functionReturns(fn)) {
+            if (!retVal) continue;
+            if (
+                !isProvenUndefinedOrPrim(
+                    retVal,
+                    representation(retVal),
+                    primKind,
+                )
+            ) {
+                ok = false;
+                break;
+            }
+        }
+        provenOptionalVisiting.delete(fn);
+        if (
+            recursiveRead - before === provenOptionalCycle - beforeCycle &&
+            (beforeCycle === provenOptionalCycle || root)
+        )
+            provenOptionalReturns.set(fn, ok);
+        return ok;
     };
 
     const representation = (value: IrStored): IrRepresentation => {
@@ -477,20 +614,15 @@ export function createRepresentationResolver(
                 (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !==
                 0;
         if (voidOnly) {
-            walkFunction(
-                fn,
-                () => {},
-                (statement) => {
-                    if (
-                        statement.kind === "return" &&
-                        statement.value !== undefined
-                    ) {
-                        const r = unview(statement.value);
-                        if (!(r.kind === "constant" && r.value === undefined))
-                            voidOnly = false;
+            for (const retVal of functionReturns(fn)) {
+                if (retVal !== undefined) {
+                    const r = unview(retVal);
+                    if (!(r.kind === "constant" && r.value === undefined)) {
+                        voidOnly = false;
+                        break;
                     }
-                },
-            );
+                }
+            }
         }
         voidReturnOnlyCache.set(fn, voidOnly);
         return voidOnly;
@@ -527,11 +659,21 @@ export function createRepresentationResolver(
                                 storedNode(value),
                                 value.returnType,
                             )) ||
-                        ((unboxed(result) && returnsUnchecked(value)) ||
-                        (result.kind === "handle" &&
-                            returnsDynamicHandle(value))
-                            ? { kind: "dynamic" }
-                            : result),
+                        (unboxed(result) && returnsUnchecked(value)
+                            ? !value.async &&
+                              !value.generator &&
+                              isSinglePrimitive(result) &&
+                              returnsProvenOptionalPrimitive(value, result.kind)
+                                ? {
+                                      kind: "optional",
+                                      absent: "undefined",
+                                      value: result,
+                                  }
+                                : { kind: "dynamic" }
+                            : result.kind === "handle" &&
+                                returnsDynamicHandle(value)
+                              ? { kind: "dynamic" }
+                              : result),
                 absent: "none",
             };
         }
@@ -541,25 +683,53 @@ export function createRepresentationResolver(
         if ("kind" in value && value.kind === "logical" && tested.has(value))
             return { kind: "boolean" };
         // An allocation storage holds natively.
-        const valueLocal = !("kind" in value)
-            ? value
-            : value.kind === "local"
-              ? value.local
-              : undefined;
-        const nativeUnchecked =
-            (valueLocal !== undefined &&
-                unchecked.has(valueLocal) &&
-                absentOf(valueLocal.type) === "none") ||
-            ("kind" in value &&
-                value.kind === "element" &&
-                absentOf(value.type) === "none" &&
-                mayBeUnchecked(value));
-        const native = nativeRepresentation(
-            storedNode(value),
-            value.type,
-            nativeUnchecked,
-        );
-        if (native) return native;
+        const place =
+            nativeState && groupRepresentationFn
+                ? storedNode(value)
+                : undefined;
+        if (place && place.values.length > 0) {
+            const valueLocal = !("kind" in value)
+                ? value
+                : value.kind === "local"
+                  ? value.local
+                  : undefined;
+            const isUncheckedDictionaryProperty = (
+                expr: IrExpression,
+            ): boolean => {
+                if (
+                    expr.kind !== "property" ||
+                    (absentOf(expr.type) !== "none" &&
+                        absentOf(expr.type) !== "null")
+                )
+                    return false;
+                let obj = representation(expr.object);
+                while (obj.kind === "optional") obj = obj.value;
+                return obj.kind === "typed-dictionary";
+            };
+            const nativeUnchecked =
+                (valueLocal !== undefined &&
+                    unchecked.has(valueLocal) &&
+                    (absentOf(valueLocal.type) === "none" ||
+                        absentOf(valueLocal.type) === "null")) ||
+                ("kind" in value &&
+                    (((value.kind === "element" ||
+                        value.kind === "assign" ||
+                        value.kind === "conditional" ||
+                        value.kind === "logical" ||
+                        value.kind === "sequence") &&
+                        (absentOf(value.type) === "none" ||
+                            absentOf(value.type) === "null") &&
+                        (absentOf(value.type) === "null"
+                            ? mayBeUndefined(value)
+                            : mayBeUnchecked(value))) ||
+                        isUncheckedDictionaryProperty(value)));
+            const native = nativeRepresentation(
+                place,
+                value.type,
+                nativeUnchecked,
+            );
+            if (native) return native;
+        }
         // A map or dictionary entry a `for...of` gives (`entryLoops`).
         const entryLocal = !("kind" in value)
             ? value
@@ -588,16 +758,29 @@ export function createRepresentationResolver(
         if (!("kind" in value))
             return unchecked.has(value)
                 ? { kind: "dynamic" }
-                : produced(value.type, producedLocals.get(value));
+                : (promotedOptional.get(value) ??
+                      produced(value.type, producedLocals.get(value)));
         // A view (`!`, `as`) has no run-time effect: it holds its value as
         // the value is held. A primitive the program asserts present
         // (`buf[i]!`) is held unboxed, checked when it is read.
         if (value.kind === "view") {
             const inner = representation(value.value);
-            if (inner.kind !== "dynamic" || !ts.isNonNullExpression(value.node))
-                return inner;
-            const checked = representationOf(checker, value.type, bakedVideos);
-            return unboxed(checked) ? checked : inner;
+            if (ts.isNonNullExpression(value.node)) {
+                if (inner.kind === "optional") {
+                    let present: IrRepresentation = inner;
+                    while (present.kind === "optional") present = present.value;
+                    return present;
+                }
+                if (inner.kind === "dynamic") {
+                    const checked = representationOf(
+                        checker,
+                        value.type,
+                        bakedVideos,
+                    );
+                    return unboxed(checked) ? checked : inner;
+                }
+            }
+            return inner;
         }
         // A frame-graph context's graph is natively the context itself.
         if (
@@ -660,6 +843,10 @@ export function createRepresentationResolver(
             value.callee.name === "getComputedStyle"
         )
             return { kind: "dynamic" };
+        if (value.kind === "local") {
+            const promoted = promotedOptional.get(value.local);
+            if (promoted) return promoted;
+        }
         const checked = produced(
             value.type,
             value.kind === "local"
@@ -672,12 +859,31 @@ export function createRepresentationResolver(
         // is held dynamically so unboxing never throws on the absent branch. A
         // number read whose consumer takes undefined as NaN is held as a number,
         // its undefined NaN (`IrStorage.lenient`).
-        return (unboxed(checked) &&
+        if (
+            unboxed(checked) &&
             mayBeUnchecked(value) &&
-            !(checked.kind === "number" && lenient(value))) ||
-            (checked.kind === "handle" &&
-                checked.absent === "none" &&
-                handleMayBeAbsent(value))
+            !(checked.kind === "number" && lenient(value))
+        ) {
+            if (
+                value.kind === "call" &&
+                !value.optional &&
+                value.callee.kind === "function" &&
+                isSinglePrimitive(checked)
+            ) {
+                const fnRep = representation(value.callee.function);
+                if (
+                    fnRep.kind === "function" &&
+                    fnRep.result.kind === "optional" &&
+                    fnRep.result.absent === "undefined" &&
+                    fnRep.result.value.kind === checked.kind
+                )
+                    return fnRep.result;
+            }
+            return { kind: "dynamic" };
+        }
+        return checked.kind === "handle" &&
+            checked.absent === "none" &&
+            handleMayBeAbsent(value)
             ? { kind: "dynamic" }
             : checked;
     };
@@ -732,24 +938,82 @@ export function createRepresentationResolver(
      */
     const handleMayBeAbsent = (value: IrExpression): boolean => {
         if (value.kind === "local") return unchecked.has(value.local);
-        if (value.kind === "element") return mayBeUnchecked(value);
-        if (value.kind === "property") {
-            const owner = unview(value.object);
-            const ownerIsEngine =
-                ["handle", "resource"].includes(
-                    representation(value.object).kind,
-                ) ||
-                (!(owner.kind === "local" && unchecked.has(owner.local)) &&
-                    ["handle", "resource"].includes(
-                        representationOf(
-                            checker,
-                            value.object.type,
-                            bakedVideos,
-                        ).kind,
-                    ));
-            return uncheckedFields.has(value.name) && !ownerIsEngine;
+        if (value.kind === "element") {
+            if (!mayBeUnchecked(value)) return false;
+            const names = namedMembers(value);
+            return (
+                names === undefined ||
+                [...names].some((name) => memberMayBeAbsent(value, name))
+            );
         }
+        if (value.kind === "property")
+            return memberMayBeAbsent(value, value.name);
         return isNullishHandleFallback(value);
+    };
+
+    /** Whether the member `name` an engine handle is read from holds one a store gave dynamic. */
+    const memberMayBeAbsent = (
+        read: IrExpression & { kind: "property" | "element" },
+        name: string,
+    ): boolean => {
+        const owner = unview(read.object);
+        const ownerIsEngine =
+            ["handle", "resource"].includes(representation(read.object).kind) ||
+            (!(owner.kind === "local" && unchecked.has(owner.local)) &&
+                ["handle", "resource"].includes(
+                    representationOf(checker, read.object.type, bakedVideos)
+                        .kind,
+                ));
+        return uncheckedFields.has(name) && !ownerIsEngine;
+    };
+
+    /**
+     * The members an element read names: its key a string literal or a
+     * union of them, each a property its object's type declares present
+     * (`groups[state]`, `state` a key of `Record<State, T>`). The read is
+     * then the property read by name (`groups.walk`), its engine object
+     * unboxed checked; undefined at another key (an index, a string), which
+     * may name no member.
+     */
+    const namedMembers = (
+        read: IrExpression & { kind: "element" },
+    ): ReadonlySet<string> | undefined => {
+        const names = stringLiteralValues(read.index.type);
+        if (!names || names.size === 0) return undefined;
+        const owner = checker.getNonNullableType(read.object.type);
+        for (const name of names) {
+            const member = checker.getPropertyOfType(owner, name);
+            if (!member || (member.flags & ts.SymbolFlags.Optional) !== 0)
+                return undefined;
+        }
+        return names;
+    };
+
+    /** Whether a store of `value` in an engine handle's local is an unchecked element read that may name no member. */
+    const storesAbsentElement = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "element" &&
+            mayBeUnchecked(value) &&
+            namedMembers(read) === undefined
+        );
+    };
+
+    const mayFallThrough = (block: IrBlock): boolean => {
+        for (const statement of block.statements) {
+            if (statement.kind === "return" || statement.kind === "throw")
+                return false;
+            if (
+                statement.kind === "if" &&
+                statement.otherwise &&
+                !mayFallThrough(statement.then) &&
+                !mayFallThrough(statement.otherwise)
+            )
+                return false;
+            if (statement.kind === "block" && !mayFallThrough(statement.body))
+                return false;
+        }
+        return true;
     };
 
     // A later return can make a whole cycle positive. A negative that
@@ -758,6 +1022,7 @@ export function createRepresentationResolver(
     const summarizeReturns = (
         cache: Map<IrFunction, boolean>,
         test: (value: IrExpression) => boolean,
+        includeImplicitUndefined = false,
     ) => {
         const visited = new Set<IrFunction>();
         return (fn: IrFunction): boolean => {
@@ -770,18 +1035,17 @@ export function createRepresentationResolver(
             const root = visited.size === 0;
             visited.add(fn);
             const before = recursiveRead;
-            let found = false;
-            walker(
-                () => undefined,
-                (statement) => {
-                    if (
-                        !found &&
-                        statement.kind === "return" &&
-                        statement.value
-                    )
-                        found = test(statement.value);
-                },
-            ).block(fn.body);
+            let found =
+                includeImplicitUndefined &&
+                !fn.async &&
+                !fn.generator &&
+                mayFallThrough(fn.body);
+            if (!found)
+                for (const retVal of functionReturns(fn)) {
+                    if (retVal) found = test(retVal);
+                    else if (includeImplicitUndefined) found = true;
+                    if (found) break;
+                }
             if (root) visited.clear();
             if (found || before === recursiveRead || root) cache.set(fn, found);
             return found;
@@ -789,6 +1053,11 @@ export function createRepresentationResolver(
     };
     const returnsUnchecked = summarizeReturns(resultUnchecked, (value) =>
         mayBeUnchecked(value),
+    );
+    const returnsUndefined = summarizeReturns(
+        resultUndefined,
+        (value) => mayBeUndefined(value),
+        true,
     );
     const returnsDynamicHandle = summarizeReturns(
         resultDynamicHandle,
@@ -835,6 +1104,145 @@ export function createRepresentationResolver(
         return result;
     };
 
+    const isGuaranteedPresentProperty = (
+        value: IrExpression & { readonly kind: "property" },
+    ): boolean => {
+        // A string's, array's, or typed array's length, a buffer/view's
+        // byte metrics, and a Map/Set's size are always numbers — even
+        // when the container itself is held dynamically.
+        const objectRep = representation(value.object);
+        const object = objectRep.kind;
+        const objectType = value.object.type;
+        const hasGuaranteedMembers = (
+            predicate: (member: ts.Type) => boolean,
+        ): boolean => {
+            if (absentOf(objectType) !== "none") return false;
+            const members = objectType.isUnion()
+                ? objectType.types
+                : [objectType];
+            return members.length > 0 && members.every(predicate);
+        };
+        if (
+            value.name === "length" &&
+            (object === "string" ||
+                object === "array" ||
+                object === "typed-array" ||
+                object === "typed-numbers" ||
+                hasGuaranteedMembers((member) => {
+                    if ((member.flags & ts.TypeFlags.StringLike) !== 0)
+                        return true;
+                    if (
+                        checker.isArrayType(member) ||
+                        checker.isTupleType(member)
+                    )
+                        return true;
+                    const lib = libraryName(member);
+                    return (
+                        lib === "Array" ||
+                        lib === "ReadonlyArray" ||
+                        (lib !== undefined &&
+                            typedArrayClassElementCpp(lib) !== undefined)
+                    );
+                }))
+        )
+            return true;
+        if (
+            (value.name === "byteLength" || value.name === "byteOffset") &&
+            hasGuaranteedMembers((member) => {
+                const lib = libraryName(member);
+                return (
+                    lib === "ArrayBuffer" ||
+                    lib === "SharedArrayBuffer" ||
+                    lib === "DataView" ||
+                    (lib !== undefined &&
+                        typedArrayClassElementCpp(lib) !== undefined)
+                );
+            })
+        )
+            return true;
+        if (
+            value.name === "size" &&
+            ((objectRep.kind === "typed-map" && !objectRep.weak) ||
+                object === "typed-set" ||
+                hasGuaranteedMembers((member) => {
+                    const lib = libraryName(member);
+                    return (
+                        lib === "Map" ||
+                        lib === "ReadonlyMap" ||
+                        lib === "Set" ||
+                        lib === "ReadonlySet"
+                    );
+                }))
+        )
+            return true;
+        // Non-DOM engine handle scalar properties (`camera.radius`,
+        // `light.intensity`, `mesh.visibility`) and their vector lanes
+        // (`camera.target.x`, `mesh.position.y`) are native C++ fields.
+        const valueRepKind = representationOf(
+            checker,
+            value.type,
+            bakedVideos,
+        ).kind;
+        if (
+            (valueRepKind === "number" || valueRepKind === "boolean") &&
+            ((objectRep.kind === "handle" &&
+                objectRep.handle !== "ui-element") ||
+                objectRep.kind === "resource")
+        ) {
+            const prop = objectType.getProperty(value.name);
+            if (prop && (prop.flags & ts.SymbolFlags.Optional) === 0)
+                return true;
+        }
+        if (
+            valueRepKind === "number" &&
+            value.object.kind === "property" &&
+            ["x", "y", "z", "w", "r", "g", "b", "a"].includes(value.name)
+        ) {
+            const ownerRep = representation(value.object.object);
+            if (
+                (ownerRep.kind === "handle" &&
+                    ownerRep.handle !== "ui-element") ||
+                ownerRep.kind === "resource"
+            ) {
+                const prop = value.object.type.getProperty(value.name);
+                if (prop && (prop.flags & ts.SymbolFlags.Optional) === 0)
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    const getStructFieldsById = () => {
+        if (!structFieldsById && nativeState) {
+            structFieldsById = new Map();
+            for (const [layout, structSlots] of nativeState.structFields)
+                structFieldsById.set(
+                    layout.id,
+                    new Map(structSlots.map((each) => [each.name, each])),
+                );
+        }
+        return structFieldsById;
+    };
+
+    const mayRepBeUndefined = (rep: IrRepresentation): boolean =>
+        rep.kind === "dynamic" ||
+        rep.kind === "void" ||
+        (rep.kind === "optional" && rep.absent !== "null") ||
+        (rep.kind === "variant" &&
+            (rep.absent === "undefined" || rep.absent === "both"));
+
+    const mayFieldBeUndefined = (field: NativeField | undefined): boolean => {
+        if (!field || field.kind === "value") return true;
+        if (field.kind === "held")
+            return mayRepBeUndefined(field.representation);
+        if (!groupRepresentationFn) return true;
+        const rep = groupRepresentationFn(field.group);
+        return (
+            mayRepBeUndefined(rep) ||
+            (rep.kind === "struct" && rep.absent === "undefined")
+        );
+    };
+
     const computeMayBeUnchecked = (value: IrExpression): boolean => {
         // What a part passes on: a value that may be unchecked, whatever its
         // type (`last && same(last)` returns an absent `last`), or one held
@@ -848,10 +1256,33 @@ export function createRepresentationResolver(
             // holds no number, whatever the type it is given.
             case "constant":
                 return value.value === null || value.value === undefined;
+            // A type assertion passes on what it views, except one to an
+            // engine object: `entities[0] as SceneNode` names the handle a
+            // native operation takes, unboxed checked as the asserted type.
+            case "view": {
+                if (ts.isNonNullExpression(value.node)) return false;
+                const asserted = representationOf(
+                    checker,
+                    value.type,
+                    bakedVideos,
+                );
+                if (
+                    (asserted.kind === "handle" ||
+                        asserted.kind === "resource") &&
+                    asserted.absent === "none"
+                )
+                    return false;
+                return (
+                    forced(value.value) ||
+                    mayRepBeUndefined(representation(value.value))
+                );
+            }
             // A native struct's field a key its type names is present, as is
             // a tuple's at a constant index and a map entry's key and value.
             case "element": {
-                const object = representation(value.object).kind;
+                let objRep = representation(value.object);
+                while (objRep.kind === "optional") objRep = objRep.value;
+                const object = objRep.kind;
                 if (object === "map-entry") return false;
                 if (object !== "struct") return true;
                 const index = constantIndex(value.index);
@@ -878,138 +1309,15 @@ export function createRepresentationResolver(
                     objVariant.members.every((m) => m.kind === "struct") &&
                     nativeState
                 ) {
-                    if (!structFieldsById) {
-                        structFieldsById = new Map();
-                        for (const [
-                            layout,
-                            structSlots,
-                        ] of nativeState.structFields)
-                            structFieldsById.set(
-                                layout.id,
-                                new Map(
-                                    structSlots.map((each) => [
-                                        each.name,
-                                        each,
-                                    ]),
-                                ),
-                            );
-                    }
+                    const fieldsById = getStructFieldsById();
                     const fieldsMatch = objVariant.members.every((m) => {
                         if (m.kind !== "struct") return false;
-                        const f = structFieldsById!.get(m.id)?.get(value.name);
+                        const f = fieldsById?.get(m.id)?.get(value.name);
                         return f !== undefined && f.kind !== "value";
                     });
                     if (fieldsMatch) return false;
                 }
-                // A string's, array's, or typed array's length, a buffer/view's
-                // byte metrics, and a Map/Set's size are always numbers — even
-                // when the container itself is held dynamically.
-                const objectRep = representation(value.object);
-                const object = objectRep.kind;
-                const objectType = value.object.type;
-                const hasGuaranteedMembers = (
-                    predicate: (member: ts.Type) => boolean,
-                ): boolean => {
-                    if (absentOf(objectType) !== "none") return false;
-                    const members = objectType.isUnion()
-                        ? objectType.types
-                        : [objectType];
-                    return members.length > 0 && members.every(predicate);
-                };
-                if (
-                    value.name === "length" &&
-                    (object === "string" ||
-                        object === "array" ||
-                        object === "typed-array" ||
-                        object === "typed-numbers" ||
-                        hasGuaranteedMembers((member) => {
-                            if ((member.flags & ts.TypeFlags.StringLike) !== 0)
-                                return true;
-                            if (
-                                checker.isArrayType(member) ||
-                                checker.isTupleType(member)
-                            )
-                                return true;
-                            const lib = libraryName(member);
-                            return (
-                                lib === "Array" ||
-                                lib === "ReadonlyArray" ||
-                                (lib !== undefined &&
-                                    typedArrayClassElementCpp(lib) !==
-                                        undefined)
-                            );
-                        }))
-                )
-                    return false;
-                if (
-                    (value.name === "byteLength" ||
-                        value.name === "byteOffset") &&
-                    hasGuaranteedMembers((member) => {
-                        const lib = libraryName(member);
-                        return (
-                            lib === "ArrayBuffer" ||
-                            lib === "SharedArrayBuffer" ||
-                            lib === "DataView" ||
-                            (lib !== undefined &&
-                                typedArrayClassElementCpp(lib) !== undefined)
-                        );
-                    })
-                )
-                    return false;
-                if (
-                    value.name === "size" &&
-                    ((objectRep.kind === "typed-map" && !objectRep.weak) ||
-                        object === "typed-set" ||
-                        hasGuaranteedMembers((member) => {
-                            const lib = libraryName(member);
-                            return (
-                                lib === "Map" ||
-                                lib === "ReadonlyMap" ||
-                                lib === "Set" ||
-                                lib === "ReadonlySet"
-                            );
-                        }))
-                )
-                    return false;
-                // Non-DOM engine handle scalar properties (`camera.radius`,
-                // `light.intensity`, `mesh.visibility`) and their vector lanes
-                // (`camera.target.x`, `mesh.position.y`) are native C++ fields.
-                const valueRepKind = representationOf(
-                    checker,
-                    value.type,
-                    bakedVideos,
-                ).kind;
-                if (
-                    (valueRepKind === "number" || valueRepKind === "boolean") &&
-                    ((objectRep.kind === "handle" &&
-                        objectRep.handle !== "ui-element") ||
-                        objectRep.kind === "resource")
-                ) {
-                    const prop = objectType.getProperty(value.name);
-                    if (prop && (prop.flags & ts.SymbolFlags.Optional) === 0)
-                        return false;
-                }
-                if (
-                    valueRepKind === "number" &&
-                    value.object.kind === "property" &&
-                    ["x", "y", "z", "w", "r", "g", "b", "a"].includes(
-                        value.name,
-                    )
-                ) {
-                    const ownerRep = representation(value.object.object);
-                    if (
-                        (ownerRep.kind === "handle" &&
-                            ownerRep.handle !== "ui-element") ||
-                        ownerRep.kind === "resource"
-                    ) {
-                        const prop = value.object.type.getProperty(value.name);
-                        if (
-                            prop &&
-                            (prop.flags & ts.SymbolFlags.Optional) === 0
-                        )
-                            return false;
-                    }
-                }
+                if (isGuaranteedPresentProperty(value)) return false;
                 return true;
             }
             case "call":
@@ -1030,7 +1338,10 @@ export function createRepresentationResolver(
                             return true;
                 return false;
             case "local":
-                return unchecked.has(value.local);
+                return (
+                    unchecked.has(value.local) ||
+                    promotedOptional.has(value.local)
+                );
             // `a && b` gives an absent `a`. `a ?? b` and `a || b` give `b`
             // in its place: the checker types the result as `a`'s type
             // where it deems `a` never absent, which an unchecked read of
@@ -1049,13 +1360,161 @@ export function createRepresentationResolver(
             case "conditional":
                 return forced(value.then) || forced(value.otherwise);
             case "assign":
-                return value.operator === undefined && forced(value.value);
+                if (
+                    value.operator === undefined ||
+                    value.operator === "??" ||
+                    value.operator === "||"
+                )
+                    return forced(value.value);
+                if (value.operator === "&&")
+                    return (
+                        value.target.kind === "element" ||
+                        value.target.kind === "property" ||
+                        ((value.target.kind === "local" ||
+                            value.target.kind === "static") &&
+                            (unchecked.has(value.target.local) ||
+                                promotedOptional.has(value.target.local))) ||
+                        forced(value.value)
+                    );
+                return false;
             case "sequence": {
                 const last = value.expressions.at(-1);
                 return last !== undefined && forced(last);
             }
             default:
                 return false;
+        }
+    };
+
+    /**
+     * Companion to `mayBeUnchecked` for `optional<null, T>` locals:
+     * `std::optional<T>` with `absent: "null"` cannot distinguish `undefined`
+     * from `null`, so a store is safe only when it can never produce `undefined`
+     * (constant `null` and `optional<null, T>` values are allowed).
+     */
+    const mayBeUndefined = (value: IrExpression): boolean => {
+        const cached = undefinedCache.get(value);
+        if (cached !== undefined) return cached;
+        const before = recursiveRead;
+        const result = computeMayBeUndefined(value);
+        if (before === recursiveRead) undefinedCache.set(value, result);
+        return result;
+    };
+
+    const computeMayBeUndefined = (value: IrExpression): boolean => {
+        switch (value.kind) {
+            case "constant":
+                return value.value === undefined;
+            case "view":
+                return (
+                    !ts.isNonNullExpression(value.node) &&
+                    mayBeUndefined(value.value)
+                );
+            case "element": {
+                let objectRep = representation(value.object);
+                while (objectRep.kind === "optional")
+                    objectRep = objectRep.value;
+                if (objectRep.kind === "map-entry") {
+                    const index = constantIndex(value.index);
+                    if (index === 0) return mayRepBeUndefined(objectRep.key);
+                    if (index === 1) return mayRepBeUndefined(objectRep.value);
+                    return true;
+                }
+                if (objectRep.kind !== "struct") return true;
+                const index = constantIndex(value.index);
+                if (index !== undefined) {
+                    const field = nativeField(value.object, String(index));
+                    if (field) return mayFieldBeUndefined(field);
+                }
+                const keys = stringLiteralValues(value.index.type);
+                if (!keys || keys.size === 0) return true;
+                return [...keys].some((key) =>
+                    mayFieldBeUndefined(nativeField(value.object, key)),
+                );
+            }
+            case "optional-chain":
+                return true;
+            case "property": {
+                const field = nativeField(value.object, value.name);
+                if (field) return mayFieldBeUndefined(field);
+                const objVariant = representation(value.object);
+                if (
+                    objVariant.kind === "variant" &&
+                    objVariant.absent === "none" &&
+                    objVariant.members.length > 0 &&
+                    objVariant.members.every((m) => m.kind === "struct") &&
+                    nativeState
+                ) {
+                    const fieldsById = getStructFieldsById();
+                    const fieldsMatch = objVariant.members.every((m) => {
+                        if (m.kind !== "struct") return false;
+                        const f = fieldsById?.get(m.id)?.get(value.name);
+                        return !mayFieldBeUndefined(f);
+                    });
+                    if (fieldsMatch) return false;
+                }
+                if (isGuaranteedPresentProperty(value)) return false;
+                return true;
+            }
+            case "call":
+                if (value.optional) return true;
+                if (value.callee.kind === "function")
+                    return returnsUndefined(value.callee.function);
+                if (value.callee.kind === "value")
+                    for (const target of storedNode(value.callee.value)
+                        ?.values ?? [])
+                        if (
+                            isFunction(target) &&
+                            !target.async &&
+                            !target.generator &&
+                            returnsUndefined(target)
+                        )
+                            return true;
+                return mayRepBeUndefined(representation(value));
+            case "local":
+                return (
+                    unchecked.has(value.local) ||
+                    uninitializedLocals.has(value.local) ||
+                    mayRepBeUndefined(representation(value.local))
+                );
+            case "logical":
+                return value.operator === "&&"
+                    ? mayBeUndefined(value.left) || mayBeUndefined(value.right)
+                    : mayBeUndefined(value.right);
+            case "conditional":
+                return (
+                    mayBeUndefined(value.then) ||
+                    mayBeUndefined(value.otherwise)
+                );
+            case "assign":
+                if (
+                    value.operator === undefined ||
+                    value.operator === "??" ||
+                    value.operator === "||"
+                )
+                    return mayBeUndefined(value.value);
+                if (value.operator === "&&") return true;
+                return false;
+            case "sequence": {
+                const last = value.expressions.at(-1);
+                return last !== undefined && mayBeUndefined(last);
+            }
+            case "unary":
+                return value.operator === "void";
+            case "binary":
+            case "template":
+            case "object":
+            case "object-members":
+            case "array":
+            case "new":
+            case "new-intrinsic":
+            case "closure":
+            case "class":
+            case "regexp":
+            case "update":
+                return false;
+            default:
+                return mayRepBeUndefined(representation(value));
         }
     };
 
@@ -1083,6 +1542,18 @@ export function createRepresentationResolver(
 
     // The locals an unchecked value may be stored in, to a fixed point.
     const unchecked = new Set<IrLocal>();
+    // Locals promoted from an unboxed primitive `P` to `optional<undefined, P>`
+    // when all their stores are proven `P | undefined` (never `null` or dynamic).
+    const promotedOptional = new Map<
+        IrLocal,
+        {
+            readonly kind: "optional";
+            readonly absent: "undefined";
+            readonly value: {
+                readonly kind: "number" | "string" | "boolean" | "bigint";
+            };
+        }
+    >();
     const stores: [IrLocal, IrExpression][] = [];
     // Follow the same field stores as producedSlot, including assignments
     // after construction. A dynamic handle makes reads of that name dynamic.
@@ -1094,6 +1565,11 @@ export function createRepresentationResolver(
                 if (value) fieldStores.push([name, value]);
     // The locals a compound store or an update writes besides.
     const rewritten = new Set<IrLocal>();
+    // Locals declared without an initializer start as `undefined`, which
+    // `optional<null, T>` cannot distinguish from `null`.
+    const uninitializedLocals = new Set<IrLocal>();
+    const logicalAssignStores: [IrLocal, IrExpression][] = [];
+    const compoundAssignStores: [IrLocal, string, IrExpression][] = [];
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -1129,26 +1605,143 @@ export function createRepresentationResolver(
                             expression.target.local,
                             expression.value,
                         ]);
-                    else rewritten.add(expression.target.local);
+                    else {
+                        rewritten.add(expression.target.local);
+                        if (
+                            expression.kind === "assign" &&
+                            (expression.operator === "&&" ||
+                                expression.operator === "||" ||
+                                expression.operator === "??")
+                        )
+                            logicalAssignStores.push([
+                                expression.target.local,
+                                expression.value,
+                            ]);
+                        else if (
+                            expression.kind === "assign" &&
+                            expression.operator !== undefined
+                        )
+                            compoundAssignStores.push([
+                                expression.target.local,
+                                expression.operator,
+                                expression.value,
+                            ]);
+                    }
                 }
             },
             (statement) => {
-                if (statement.kind === "declare" && statement.initializer)
-                    stores.push([statement.local, statement.initializer]);
+                if (statement.kind === "declare") {
+                    if (statement.initializer)
+                        stores.push([statement.local, statement.initializer]);
+                    else uninitializedLocals.add(statement.local);
+                }
             },
         );
     // Decided once before the native allocations, which read it, and
     // again after, where a native struct's field read is no unchecked one.
     const decideUnchecked = (): void => {
         unchecked.clear();
+        promotedOptional.clear();
         uncheckedFields.clear();
-        clearRepresentationMemo();
+        for (const local of uninitializedLocals) {
+            const held = produced(local.type, producedLocals.get(local));
+            if (
+                (held.kind === "optional" &&
+                    held.absent === "null" &&
+                    unboxed(held.value)) ||
+                (!unboxed(held) &&
+                    held.kind !== "handle" &&
+                    absentOf(local.type) === "null")
+            )
+                unchecked.add(local);
+        }
+        const isNarrowedPresent = (expr: IrExpression): boolean => {
+            if (expr.kind === "view" && ts.isNonNullExpression(expr.node))
+                return true;
+            if (absentOf(expr.type) !== "none") return false;
+            const raw = unview(expr);
+            if (raw.kind === "local")
+                return absentOf(raw.local.type) !== "none";
+            if (raw.kind === "property") {
+                const ownerLayouts = storedNode(raw.object)?.values.filter(
+                    isLayout,
+                );
+                if (
+                    ownerLayouts &&
+                    ownerLayouts.length > 0 &&
+                    ownerLayouts.some((layout) => {
+                        const f = layout.fields.find(
+                            (each) => each.name === raw.name,
+                        );
+                        return !f || absentOf(f.type) !== "none";
+                    })
+                )
+                    return true;
+            }
+            return false;
+        };
+        const provenCtx = getProvenCtx();
         for (let changed = true; changed;) {
+            clearRepresentationMemo();
             changed = false;
+            const demote = (local: IrLocal): void => {
+                promotedOptional.delete(local);
+                unchecked.add(local);
+                changed = true;
+            };
+            const promote = (
+                local: IrLocal,
+                primKind: "number" | "string" | "boolean" | "bigint",
+            ): void => {
+                if (promotedOptional.has(local)) return;
+                promotedOptional.set(local, {
+                    kind: "optional",
+                    absent: "undefined",
+                    value: { kind: primKind },
+                });
+                changed = true;
+            };
             for (const [local, value] of stores) {
                 if (unchecked.has(local)) continue;
                 const held = produced(local.type, producedLocals.get(local));
-                // An unboxed local holds an unchecked value dynamic; any other but
+                const valueRep = representation(value);
+                if (unboxed(held)) {
+                    const primKind = held.kind as
+                        "number" | "string" | "boolean" | "bigint";
+                    if (promotedOptional.has(local)) {
+                        if (!isProvenUndefinedOrPrim(value, valueRep, primKind))
+                            demote(local);
+                        continue;
+                    }
+                    const raw = unview(value);
+                    if (raw.kind === "constant" && raw.value === undefined) {
+                        promote(local, primKind);
+                    } else if (
+                        valueRep.kind === "optional" &&
+                        valueRep.absent === "undefined" &&
+                        unboxed(valueRep.value) &&
+                        !isNarrowedPresent(value)
+                    ) {
+                        if (valueRep.value.kind === primKind)
+                            promote(local, primKind);
+                        else demote(local);
+                    } else if (
+                        valueRep.kind === "dynamic" &&
+                        unboxed(
+                            representationOf(checker, value.type, bakedVideos),
+                        )
+                    ) {
+                        if (
+                            provenCtx !== undefined &&
+                            isProvenOptionalPrimitive(provenCtx, raw, primKind)
+                        )
+                            promote(local, primKind);
+                        else demote(local);
+                    }
+                    continue;
+                }
+                // An unboxed local holds an unchecked value dynamic (or
+                // optional<undefined, P> when proven above); any other but
                 // an engine handle (a Value either way) passes its absence on
                 // (`last && same(last)` with `last = data[data.length - 1]`).
                 // A handle local given another engine object, which a cast
@@ -1156,32 +1749,28 @@ export function createRepresentationResolver(
                 // object a cast names one (`{ ... } as unknown as
                 // HTMLCanvasElement`, a proxy), holds it dynamic.
                 if (
-                    unboxed(held)
-                        ? representation(value).kind === "dynamic" &&
-                          unboxed(
-                              representationOf(
-                                  checker,
-                                  value.type,
-                                  bakedVideos,
-                              ),
-                          )
-                        : held.kind === "handle"
-                          ? otherEngineObject(representation(local), value) ||
-                            isPublishedGeometryTexture(value) ||
-                            ((held.handle === "render-target" ||
-                                (held.handle === "ui-element" &&
-                                    libraryName(local.type) ===
-                                        "CSSStyleDeclaration")) &&
-                                representation(value).kind === "dynamic") ||
-                            ["object", "object-members", "array"].includes(
-                                unview(value).kind,
-                            ) ||
-                            (unview(value).kind === "element" &&
-                                mayBeUnchecked(value)) ||
-                            (held.absent === "none" &&
-                                isNullishHandleFallback(value))
+                    held.kind === "handle"
+                        ? otherEngineObject(representation(local), value) ||
+                          isPublishedGeometryTexture(value) ||
+                          ((held.handle === "render-target" ||
+                              (held.handle === "ui-element" &&
+                                  libraryName(local.type) ===
+                                      "CSSStyleDeclaration")) &&
+                              representation(value).kind === "dynamic") ||
+                          ["object", "object-members", "array"].includes(
+                              unview(value).kind,
+                          ) ||
+                          storesAbsentElement(value) ||
+                          (held.absent === "none" &&
+                              isNullishHandleFallback(value))
+                        : held.kind === "optional" &&
+                            held.absent === "null" &&
+                            unboxed(held.value)
+                          ? mayBeUndefined(value)
                           : // A primitive that may be undefined holds an
-                            // unchecked undefined as none.
+                            // unchecked undefined as none. For a `T | null`
+                            // non-unboxed local, `null` is already valid; only
+                            // a possible `undefined` widens it to `both`.
                             !(
                                 (held.kind === "optional" &&
                                     held.absent === "undefined" &&
@@ -1190,12 +1779,76 @@ export function createRepresentationResolver(
                                     (held.absent === "undefined" ||
                                         held.absent === "both") &&
                                     held.members.every(unboxed))
-                            ) && mayBeUnchecked(value)
+                            ) &&
+                            (absentOf(local.type) === "null"
+                                ? mayBeUndefined(value)
+                                : mayBeUnchecked(value))
                 ) {
-                    unchecked.add(local);
-                    clearRepresentationMemo();
-                    changed = true;
+                    demote(local);
                 }
+            }
+            for (const [local, value] of logicalAssignStores) {
+                if (unchecked.has(local)) continue;
+                const held = produced(local.type, producedLocals.get(local));
+                if (promotedOptional.has(local) && unboxed(held)) {
+                    const primKind = held.kind as
+                        "number" | "string" | "boolean" | "bigint";
+                    if (
+                        !isProvenUndefinedOrPrim(
+                            value,
+                            representation(value),
+                            primKind,
+                        )
+                    )
+                        demote(local);
+                    continue;
+                }
+                if (
+                    held.kind === "optional" &&
+                    held.absent === "null" &&
+                    unboxed(held.value) &&
+                    mayBeUndefined(value)
+                ) {
+                    demote(local);
+                } else if (
+                    !unboxed(held) &&
+                    held.kind !== "handle" &&
+                    !(
+                        (held.kind === "optional" &&
+                            held.absent === "undefined" &&
+                            unboxed(held.value)) ||
+                        (held.kind === "variant" &&
+                            (held.absent === "undefined" ||
+                                held.absent === "both") &&
+                            held.members.every(unboxed))
+                    ) &&
+                    (absentOf(local.type) === "null"
+                        ? mayBeUndefined(value)
+                        : mayBeUnchecked(value))
+                ) {
+                    demote(local);
+                }
+            }
+            for (const [local, op, value] of compoundAssignStores) {
+                if (unchecked.has(local) || !promotedOptional.has(local))
+                    continue;
+                const held = produced(local.type, producedLocals.get(local));
+                if (!unboxed(held)) continue;
+                const rhsRep = representation(value);
+                if (
+                    held.kind === "string" &&
+                    op === "+" &&
+                    rhsRep.kind === "string"
+                )
+                    continue;
+                if (
+                    held.kind === "number" &&
+                    (op === "+"
+                        ? isProvenUndefinedOrPrim(value, rhsRep, "number")
+                        : rhsRep.kind !== "dynamic" && rhsRep.kind !== "bigint")
+                )
+                    continue;
+                demote(local);
             }
             for (const [name, value] of fieldStores)
                 if (
@@ -1205,7 +1858,6 @@ export function createRepresentationResolver(
                     representation(value).kind === "dynamic"
                 ) {
                     uncheckedFields.add(name);
-                    clearRepresentationMemo();
                     changed = true;
                 }
         }
@@ -1259,6 +1911,23 @@ export function createRepresentationResolver(
             nativeState = natives;
             groupRepresentationFn = groupRepresentation;
             structFieldsById = undefined;
+            cachedProvenCtx = {
+                checker,
+                bakedVideos,
+                nodes,
+                untrackedPlaces: natives.untrackedPlaces,
+                variantPlaces: natives.variantPlaces,
+                holds: (expr) => nodes.get(expr)?.values ?? [],
+                groups: natives.groups,
+                elements: natives.elements,
+                tuples: natives.tuples,
+                representation,
+                isNeverSetField: (prop) => {
+                    const field = nativeField(prop.object, prop.name);
+                    return field?.kind === "value" && field.neverSet === true;
+                },
+            };
+            clearRepresentationMemo();
         },
         decideUnchecked,
     };

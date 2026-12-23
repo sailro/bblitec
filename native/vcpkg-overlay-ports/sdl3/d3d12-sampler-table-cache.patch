@@ -1,0 +1,394 @@
+Deduplicate D3D12 GPU sampler descriptor tables per command buffer heap epoch
+and batch non-null descriptor copies via ID3D12Device::CopyDescriptors, so
+repeated sampler bindings reuse existing sampler-heap tables instead of
+overflowing the 2048-entry sampler heap mid-frame.
+
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -121,6 +121,9 @@
+ // TODO: do these need to be tuned?
+ #define VIEW_GPU_DESCRIPTOR_COUNT             65536
+ #define SAMPLER_GPU_DESCRIPTOR_COUNT          2048
++#define SAMPLER_TABLE_CACHE_SIZE              256
++#define SAMPLER_TABLE_CACHE_MASK              (SAMPLER_TABLE_CACHE_SIZE - 1)
++#define SAMPLER_TABLE_CACHE_MAX_PROBES        16
+ #define STAGING_HEAP_DESCRIPTOR_COUNT         1024
+ 
+ #define SDL_GPU_SHADERSTAGE_COMPUTE (SDL_GPUShaderStage)2
+@@ -987,6 +990,15 @@ struct D3D12Renderer
+     SDL_Mutex *disposeLock;
+ };
+ 
++typedef struct D3D12SamplerTableCacheEntry
++{
++    Uint32 epoch;
++    Uint32 count;
++    Uint64 hash;
++    D3D12_CPU_DESCRIPTOR_HANDLE handles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
++    D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle;
++} D3D12SamplerTableCacheEntry;
++
+ struct D3D12CommandBuffer
+ {
+     // reserved for SDL_gpu
+@@ -1014,6 +1026,10 @@ struct D3D12CommandBuffer
+     // Set at acquire time
+     D3D12DescriptorHeap *gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER + 1];
+ 
++    // Per-heap-epoch deduplication cache for GPU sampler descriptor tables
++    Uint32 samplerTableCacheEpoch;
++    D3D12SamplerTableCacheEntry samplerTableCache[SAMPLER_TABLE_CACHE_SIZE];
++
+     D3D12DescriptorHeap **usedDescriptorHeaps;
+     Uint32 usedDescriptorHeapCount;
+     Uint32 usedDescriptorHeapCapacity;
+@@ -5013,6 +5029,77 @@ static void D3D12_PushFragmentUniformData(
+         length);
+ }
+ 
++static void D3D12_INTERNAL_InvalidateSamplerTableCache(
++    D3D12CommandBuffer *commandBuffer)
++{
++    commandBuffer->samplerTableCacheEpoch += 1;
++    if (commandBuffer->samplerTableCacheEpoch == 0) {
++        SDL_zeroa(commandBuffer->samplerTableCache);
++        commandBuffer->samplerTableCacheEpoch = 1;
++    }
++}
++
++static bool D3D12_INTERNAL_HashSamplerHandles(
++    const D3D12_CPU_DESCRIPTOR_HANDLE *handles,
++    Uint32 count,
++    Uint64 *outHash)
++{
++    Uint64 hash = 14695981039346656037ULL ^ (Uint64)count;
++    for (Uint32 i = 0; i < count; i += 1) {
++        Uint64 ptr = (Uint64)handles[i].ptr;
++        if (ptr == 0) {
++            return false;
++        }
++        hash ^= ptr;
++        hash *= 1099511628211ULL;
++    }
++    hash ^= hash >> 33;
++    hash *= 0xff51afd7ed558ccdULL;
++    hash ^= hash >> 33;
++    *outHash = hash;
++    return true;
++}
++
++static bool D3D12_INTERNAL_LookupSamplerTable(
++    const D3D12CommandBuffer *commandBuffer,
++    const D3D12_CPU_DESCRIPTOR_HANDLE *handles,
++    Uint32 count,
++    D3D12_GPU_DESCRIPTOR_HANDLE *outGpuHandle)
++{
++    Uint64 hash;
++    Uint32 epoch = commandBuffer->samplerTableCacheEpoch;
++
++    if (commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER] == NULL ||
++        epoch == 0 ||
++        count == 0 ||
++        count > MAX_TEXTURE_SAMPLERS_PER_STAGE) {
++        return false;
++    }
++
++    if (!D3D12_INTERNAL_HashSamplerHandles(handles, count, &hash)) {
++        return false;
++    }
++
++    Uint32 startSlot = (Uint32)(hash & SAMPLER_TABLE_CACHE_MASK);
++    for (Uint32 probe = 0; probe < SAMPLER_TABLE_CACHE_MAX_PROBES; probe += 1) {
++        const D3D12SamplerTableCacheEntry *entry =
++            &commandBuffer->samplerTableCache[(startSlot + probe) & SAMPLER_TABLE_CACHE_MASK];
++        if (entry->epoch != epoch) {
++            return false;
++        }
++        if (entry->hash == hash &&
++            entry->count == count &&
++            SDL_memcmp(entry->handles, handles, count * sizeof(D3D12_CPU_DESCRIPTOR_HANDLE)) == 0) {
++            if (outGpuHandle != NULL) {
++                *outGpuHandle = entry->gpuHandle;
++            }
++            return true;
++        }
++    }
++
++    return false;
++}
++
+ static void D3D12_INTERNAL_SetGPUDescriptorHeaps(D3D12CommandBuffer *commandBuffer)
+ {
+     ID3D12DescriptorHeap *heaps[2];
+@@ -5034,6 +5121,7 @@ static void D3D12_INTERNAL_SetGPUDescriptorHeaps(D3D12CommandBuffer *commandBuff
+         heaps);
+ 
+     /* Changing either heap invalidates all graphics and compute tables. */
++    D3D12_INTERNAL_InvalidateSamplerTableCache(commandBuffer);
+     commandBuffer->needVertexSamplerBind = true;
+     commandBuffer->needVertexStorageTextureBind = true;
+     commandBuffer->needVertexStorageBufferBind = true;
+@@ -5064,7 +5152,7 @@ static void D3D12_INTERNAL_ReserveGPUDescriptors(
+ static void D3D12_INTERNAL_WriteGPUDescriptors(
+     D3D12CommandBuffer *commandBuffer,
+     D3D12_DESCRIPTOR_HEAP_TYPE heapType,
+-    D3D12_CPU_DESCRIPTOR_HANDLE *resourceDescriptorHandles,
++    const D3D12_CPU_DESCRIPTOR_HANDLE *resourceDescriptorHandles,
+     Uint32 resourceHandleCount,
+     D3D12_GPU_DESCRIPTOR_HANDLE *gpuBaseDescriptor)
+ {
+@@ -5076,6 +5164,30 @@ static void D3D12_INTERNAL_WriteGPUDescriptors(
+     gpuHeapCpuHandle.ptr = heap->descriptorHeapCPUStart.ptr + (heap->currentDescriptorIndex * heap->descriptorSize);
+     gpuBaseDescriptor->ptr = heap->descriptorHeapGPUStart.ptr + (heap->currentDescriptorIndex * heap->descriptorSize);
+ 
++    if (resourceHandleCount > 1) {
++        bool allValid = true;
++        for (Uint32 i = 0; i < resourceHandleCount; i += 1) {
++            if (resourceDescriptorHandles[i].ptr == 0) {
++                allValid = false;
++                break;
++            }
++        }
++        if (allValid) {
++            UINT destRangeSize = (UINT)resourceHandleCount;
++            ID3D12Device_CopyDescriptors(
++                commandBuffer->renderer->device,
++                1,
++                &gpuHeapCpuHandle,
++                &destRangeSize,
++                (UINT)resourceHandleCount,
++                resourceDescriptorHandles,
++                NULL,
++                heapType);
++            heap->currentDescriptorIndex += resourceHandleCount;
++            return;
++        }
++    }
++
+     for (Uint32 i = 0; i < resourceHandleCount; i += 1) {
+         // This will crash the driver if it gets a null handle! Cool!
+         if (resourceDescriptorHandles[i].ptr != 0)
+@@ -5093,19 +5205,97 @@ static void D3D12_INTERNAL_WriteGPUDescriptors(
+     }
+ }
+ 
++static void D3D12_INTERNAL_GetOrWriteSamplerTable(
++    D3D12CommandBuffer *commandBuffer,
++    const D3D12_CPU_DESCRIPTOR_HANDLE *handles,
++    Uint32 count,
++    D3D12_GPU_DESCRIPTOR_HANDLE *outGpuHandle)
++{
++    Uint64 hash;
++    Uint32 epoch = commandBuffer->samplerTableCacheEpoch;
++
++    if (commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER] == NULL ||
++        epoch == 0 ||
++        count == 0 ||
++        count > MAX_TEXTURE_SAMPLERS_PER_STAGE ||
++        !D3D12_INTERNAL_HashSamplerHandles(handles, count, &hash)) {
++        D3D12_INTERNAL_WriteGPUDescriptors(
++            commandBuffer,
++            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
++            handles,
++            count,
++            outGpuHandle);
++        return;
++    }
++
++    Uint32 startSlot = (Uint32)(hash & SAMPLER_TABLE_CACHE_MASK);
++    Uint32 targetSlot = startSlot;
++    for (Uint32 probe = 0; probe < SAMPLER_TABLE_CACHE_MAX_PROBES; probe += 1) {
++        Uint32 slot = (startSlot + probe) & SAMPLER_TABLE_CACHE_MASK;
++        D3D12SamplerTableCacheEntry *entry = &commandBuffer->samplerTableCache[slot];
++        if (entry->epoch != epoch) {
++            targetSlot = slot;
++            break;
++        }
++        if (entry->hash == hash &&
++            entry->count == count &&
++            SDL_memcmp(entry->handles, handles, count * sizeof(D3D12_CPU_DESCRIPTOR_HANDLE)) == 0) {
++            *outGpuHandle = entry->gpuHandle;
++            return;
++        }
++    }
++
++    D3D12_INTERNAL_WriteGPUDescriptors(
++        commandBuffer,
++        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
++        handles,
++        count,
++        outGpuHandle);
++
++    D3D12SamplerTableCacheEntry *dst = &commandBuffer->samplerTableCache[targetSlot];
++    dst->epoch = epoch;
++    dst->count = count;
++    dst->hash = hash;
++    SDL_memcpy(dst->handles, handles, count * sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
++    dst->gpuHandle = *outGpuHandle;
++}
++
+ static void D3D12_INTERNAL_BindGraphicsResources(
+     D3D12CommandBuffer *commandBuffer)
+ {
+     D3D12GraphicsPipeline *graphicsPipeline = commandBuffer->currentGraphicsPipeline;
++    Uint32 vertexSamplerViewCount = commandBuffer->needVertexSamplerBind ? graphicsPipeline->header.num_vertex_samplers : 0;
++    Uint32 fragmentSamplerViewCount = commandBuffer->needFragmentSamplerBind ? graphicsPipeline->header.num_fragment_samplers : 0;
++    D3D12_GPU_DESCRIPTOR_HANDLE vertexSamplerGpuHandle = { 0 };
++    D3D12_GPU_DESCRIPTOR_HANDLE fragmentSamplerGpuHandle = { 0 };
++    bool vertexSamplerHit = vertexSamplerViewCount > 0 &&
++        D3D12_INTERNAL_LookupSamplerTable(
++            commandBuffer,
++            commandBuffer->vertexSamplerDescriptorHandles,
++            vertexSamplerViewCount,
++            &vertexSamplerGpuHandle);
++    bool fragmentSamplerHit = fragmentSamplerViewCount > 0 &&
++        D3D12_INTERNAL_LookupSamplerTable(
++            commandBuffer,
++            commandBuffer->fragmentSamplerDescriptorHandles,
++            fragmentSamplerViewCount,
++            &fragmentSamplerGpuHandle);
+     Uint32 samplerCount =
+-        (commandBuffer->needVertexSamplerBind ? graphicsPipeline->header.num_vertex_samplers : 0) +
+-        (commandBuffer->needFragmentSamplerBind ? graphicsPipeline->header.num_fragment_samplers : 0);
+-    Uint32 viewCount = samplerCount +
++        (vertexSamplerHit ? 0 : vertexSamplerViewCount) +
++        (fragmentSamplerHit ? 0 : fragmentSamplerViewCount);
++    Uint32 viewCount =
++        vertexSamplerViewCount +
++        fragmentSamplerViewCount +
+         (commandBuffer->needVertexStorageTextureBind ? graphicsPipeline->header.num_vertex_storage_textures : 0) +
+         (commandBuffer->needVertexStorageBufferBind ? graphicsPipeline->header.num_vertex_storage_buffers : 0) +
+         (commandBuffer->needFragmentStorageTextureBind ? graphicsPipeline->header.num_fragment_storage_textures : 0) +
+         (commandBuffer->needFragmentStorageBufferBind ? graphicsPipeline->header.num_fragment_storage_buffers : 0);
++    Uint32 epochBeforeReserve = commandBuffer->samplerTableCacheEpoch;
+     D3D12_INTERNAL_ReserveGPUDescriptors(commandBuffer, viewCount, samplerCount);
++    if (commandBuffer->samplerTableCacheEpoch != epochBeforeReserve) {
++        vertexSamplerHit = false;
++        fragmentSamplerHit = false;
++    }
+ 
+     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+     D3D12_GPU_DESCRIPTOR_HANDLE gpuDescriptorHandle;
+@@ -5129,17 +5319,16 @@ static void D3D12_INTERNAL_BindGraphicsResources(
+ 
+     if (commandBuffer->needVertexSamplerBind) {
+         if (graphicsPipeline->header.num_vertex_samplers > 0) {
+-            for (Uint32 i = 0; i < graphicsPipeline->header.num_vertex_samplers; i += 1) {
+-                cpuHandles[i] = commandBuffer->vertexSamplerDescriptorHandles[i];
++            if (vertexSamplerHit) {
++                gpuDescriptorHandle = vertexSamplerGpuHandle;
++            } else {
++                D3D12_INTERNAL_GetOrWriteSamplerTable(
++                    commandBuffer,
++                    commandBuffer->vertexSamplerDescriptorHandles,
++                    graphicsPipeline->header.num_vertex_samplers,
++                    &gpuDescriptorHandle);
+             }
+ 
+-            D3D12_INTERNAL_WriteGPUDescriptors(
+-                commandBuffer,
+-                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+-                cpuHandles,
+-                graphicsPipeline->header.num_vertex_samplers,
+-                &gpuDescriptorHandle);
+-
+             ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
+                 commandBuffer->graphicsCommandList,
+                 graphicsPipeline->rootSignature->vertexSamplerRootIndex,
+@@ -5220,17 +5409,16 @@ static void D3D12_INTERNAL_BindGraphicsResources(
+ 
+     if (commandBuffer->needFragmentSamplerBind) {
+         if (graphicsPipeline->header.num_fragment_samplers > 0) {
+-            for (Uint32 i = 0; i < graphicsPipeline->header.num_fragment_samplers; i += 1) {
+-                cpuHandles[i] = commandBuffer->fragmentSamplerDescriptorHandles[i];
++            if (fragmentSamplerHit) {
++                gpuDescriptorHandle = fragmentSamplerGpuHandle;
++            } else {
++                D3D12_INTERNAL_GetOrWriteSamplerTable(
++                    commandBuffer,
++                    commandBuffer->fragmentSamplerDescriptorHandles,
++                    graphicsPipeline->header.num_fragment_samplers,
++                    &gpuDescriptorHandle);
+             }
+ 
+-            D3D12_INTERNAL_WriteGPUDescriptors(
+-                commandBuffer,
+-                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+-                cpuHandles,
+-                graphicsPipeline->header.num_fragment_samplers,
+-                &gpuDescriptorHandle);
+-
+             ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
+                 commandBuffer->graphicsCommandList,
+                 graphicsPipeline->rootSignature->fragmentSamplerRootIndex,
+@@ -5700,13 +5888,25 @@ static void D3D12_INTERNAL_BindComputeResources(
+     D3D12CommandBuffer *commandBuffer)
+ {
+     D3D12ComputePipeline *computePipeline = commandBuffer->currentComputePipeline;
+-    Uint32 samplerCount = commandBuffer->needComputeSamplerBind ? computePipeline->header.numSamplers : 0;
+-    Uint32 viewCount = samplerCount +
++    Uint32 computeSamplerViewCount = commandBuffer->needComputeSamplerBind ? computePipeline->header.numSamplers : 0;
++    D3D12_GPU_DESCRIPTOR_HANDLE computeSamplerGpuHandle = { 0 };
++    bool computeSamplerHit = computeSamplerViewCount > 0 &&
++        D3D12_INTERNAL_LookupSamplerTable(
++            commandBuffer,
++            commandBuffer->computeSamplerDescriptorHandles,
++            computeSamplerViewCount,
++            &computeSamplerGpuHandle);
++    Uint32 samplerCount = computeSamplerHit ? 0 : computeSamplerViewCount;
++    Uint32 viewCount = computeSamplerViewCount +
+         (commandBuffer->needComputeReadOnlyStorageTextureBind ? computePipeline->header.numReadonlyStorageTextures : 0) +
+         (commandBuffer->needComputeReadOnlyStorageBufferBind ? computePipeline->header.numReadonlyStorageBuffers : 0) +
+         (commandBuffer->needComputeReadWriteStorageBind ?
+             computePipeline->header.numReadWriteStorageTextures + computePipeline->header.numReadWriteStorageBuffers : 0);
++    Uint32 epochBeforeReserve = commandBuffer->samplerTableCacheEpoch;
+     D3D12_INTERNAL_ReserveGPUDescriptors(commandBuffer, viewCount, samplerCount);
++    if (commandBuffer->samplerTableCacheEpoch != epochBeforeReserve) {
++        computeSamplerHit = false;
++    }
+ 
+     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+     D3D12_GPU_DESCRIPTOR_HANDLE gpuDescriptorHandle;
+@@ -5752,17 +5952,16 @@ static void D3D12_INTERNAL_BindComputeResources(
+ 
+     if (commandBuffer->needComputeSamplerBind) {
+         if (computePipeline->header.numSamplers > 0) {
+-            for (Uint32 i = 0; i < computePipeline->header.numSamplers; i += 1) {
+-                cpuHandles[i] = commandBuffer->computeSamplerDescriptorHandles[i];
++            if (computeSamplerHit) {
++                gpuDescriptorHandle = computeSamplerGpuHandle;
++            } else {
++                D3D12_INTERNAL_GetOrWriteSamplerTable(
++                    commandBuffer,
++                    commandBuffer->computeSamplerDescriptorHandles,
++                    computePipeline->header.numSamplers,
++                    &gpuDescriptorHandle);
+             }
+ 
+-            D3D12_INTERNAL_WriteGPUDescriptors(
+-                commandBuffer,
+-                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+-                cpuHandles,
+-                computePipeline->header.numSamplers,
+-                &gpuDescriptorHandle);
+-
+             ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+                 commandBuffer->graphicsCommandList,
+                 computePipeline->rootSignature->samplerRootIndex,
+@@ -7584,6 +7783,7 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
+     SDL_zeroa(commandBuffer->computeReadWriteStorageTextureSubresources);
+     SDL_zeroa(commandBuffer->computeReadWriteStorageBuffers);
+     SDL_zeroa(commandBuffer->computeUniformBuffers);
++    D3D12_INTERNAL_InvalidateSamplerTableCache(commandBuffer);
+ 
+     commandBuffer->autoReleaseFence = true;
+ 
+@@ -7906,6 +8106,7 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+ 
+     commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV] = NULL;
+     commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER] = NULL;
++    D3D12_INTERNAL_InvalidateSamplerTableCache(commandBuffer);
+ 
+     // Uniform buffers are now available
+     SDL_LockMutex(renderer->acquireUniformBufferLock);

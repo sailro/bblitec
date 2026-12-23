@@ -1,8 +1,12 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
+#include <string_view>
+#include <type_traits>
 
 namespace bbl {
 
@@ -51,6 +55,37 @@ namespace bbl {
                              std::uint64_t{bytes[size - 1]});
     }
     return hash;
+}
+
+/** The hash 64-bit FNV-1a starts from. */
+inline constexpr std::uint64_t fnv1a_64_basis = 0xcbf29ce484222325ull;
+
+/** One step of 64-bit FNV-1a: `value` joins `hash`, then the prime multiplies. */
+[[nodiscard]] constexpr std::uint64_t fnv1a_64_step(std::uint64_t hash,
+                                                    std::uint64_t value) noexcept {
+    return (hash ^ value) * 0x100000001b3ull;
+}
+
+/** 64-bit FNV-1a over `bytes`, continuing from `hash`. */
+[[nodiscard]] constexpr std::uint64_t fnv1a_64(std::span<const std::uint8_t> bytes,
+                                               std::uint64_t hash = fnv1a_64_basis) noexcept {
+    for (const std::uint8_t byte : bytes)
+        hash = fnv1a_64_step(hash, byte);
+    return hash;
+}
+
+/** 64-bit FNV-1a over the bytes of `text`, continuing from `hash`. */
+[[nodiscard]] constexpr std::uint64_t fnv1a_64(std::string_view text,
+                                               std::uint64_t hash = fnv1a_64_basis) noexcept {
+    for (const char ch : text)
+        hash = fnv1a_64_step(hash, static_cast<unsigned char>(ch));
+    return hash;
+}
+
+/** Folds `value` into the running hash `seed` (the golden-ratio combine). */
+template <std::unsigned_integral Seed>
+constexpr void hash_combine(Seed& seed, std::type_identity_t<Seed> value) noexcept {
+    seed ^= value + static_cast<Seed>(0x9e3779b97f4a7c15ull) + (seed << 6) + (seed >> 2);
 }
 
 } // namespace bbl

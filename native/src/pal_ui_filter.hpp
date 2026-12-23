@@ -81,12 +81,36 @@ enum class UiFilterSurface : std::size_t {
     BlurSecond,
     Count
 };
+/** Round a transient UI backing texture extent up to a coarse pool bucket. */
+inline std::uint32_t ui_backing_bucket(std::uint32_t dim) noexcept {
+    if (dim == 0u)
+        return 0u;
+    if (dim <= 16u)
+        return 16u;
+    if (dim <= 32u)
+        return 32u;
+    if (dim <= 64u)
+        return 64u;
+    if (dim <= 256u)
+        return (dim + 31u) & ~31u;
+    return (dim + 63u) & ~63u;
+}
+
+inline std::uint32_t ui_backing_extent(std::uint32_t dim, bool bucket) noexcept {
+    return bucket ? ui_backing_bucket(dim) : dim;
+}
+
+inline float ui_backing_uv_scale(std::uint32_t logical, std::uint32_t backing) noexcept {
+    return backing ? static_cast<float>(logical) / static_cast<float>(backing) : 1.0f;
+}
+
 struct UiFilterUniforms {
     std::array<float, 16> rows{};
     std::array<float, 4> offset{}, parameters{}, color{};
     std::array<float, 20> weights{};
+    std::array<float, 4> uv_scale{1.0f, 1.0f, 1.0f, 1.0f};
 };
-static_assert(sizeof(UiFilterUniforms) == 192);
+static_assert(sizeof(UiFilterUniforms) == 208);
 struct UiFilterDraw {
     UiFilterSurface output, input, secondary;
     std::uint32_t width = 0, height = 0;

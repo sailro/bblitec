@@ -1,0 +1,327 @@
+Wait for D3D12 fences without the submit lock, on an event of each wait.
+D3D12_WaitForFences held renderer->submitLock across WaitForMultipleObjects,
+so every submission and every other wait on the device stalled until the
+waited fences completed, and it returned with the lock still held when
+SetEventOnCompletion failed. It also waited on the one auto-reset event of
+each fence: two concurrent waits on a fence would wake only one of them, and
+a wait for any fence left the signal of the other fences for the next wait on
+them. D3D12_INTERNAL_BlockOnFences now sleeps with no lock held, on an event
+taken from a pool of the renderer that every fence not yet completed sets,
+until the fences themselves report completion: an event still signaled when
+it is taken only costs one more turn of that loop. D3D12_WaitForFences holds
+a reference on each fence while it sleeps, so a fence released meanwhile is
+not pooled and reset under the wait, and takes the submit lock only to clean
+the completed command buffers afterwards. D3D12_Wait blocks through the same
+function with the submit lock held, and now releases the lock and its fence
+when the wait fails. D3D12Fence has no event of its own any more.
+D3D12_QueryFence reports completion as the wait sees it, so a fence that a
+removed device completed with UINT64_MAX, and that a wait returned for, is
+not queried as pending forever.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index be3776a..2f8d139 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -781,7 +781,6 @@ typedef struct D3D12TextureDownload D3D12TextureDownload;
+ typedef struct D3D12Fence
+ {
+     ID3D12Fence *handle;
+-    HANDLE event; // used for blocking
+     SDL_AtomicInt referenceCount;
+ } D3D12Fence;
+ 
+@@ -1062,6 +1061,11 @@ struct D3D12Renderer
+     Uint32 availableFenceCount;
+     Uint32 availableFenceCapacity;
+ 
++    // The events blocking fence waits sleep on, one per wait (guarded by fenceLock)
++    HANDLE *availableWaitEvents;
++    Uint32 availableWaitEventCount;
++    Uint32 waitEventCount;
++
+     D3D12StagingDescriptorPool *stagingDescriptorPools[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES];
+     D3D12GPUDescriptorHeapPool gpuDescriptorHeapPools[2];
+ 
+@@ -1803,12 +1807,21 @@ static void D3D12_ReleaseFence(
+     }
+ }
+ 
++/* A removed device completes its fences with UINT64_MAX and signals their
++ * events, which ends the waits on them: a fence a wait returned for is
++ * completed for a query too.
++ */
++static bool D3D12_INTERNAL_FenceCompleted(
++    D3D12Fence *fence)
++{
++    return ID3D12Fence_GetCompletedValue(fence->handle) >= D3D12_FENCE_SIGNAL_VALUE;
++}
++
+ static bool D3D12_QueryFence(
+     SDL_GPURenderer *driverData,
+     SDL_GPUFence *fence)
+ {
+-    D3D12Fence *d3d12Fence = (D3D12Fence *)fence;
+-    return ID3D12Fence_GetCompletedValue(d3d12Fence->handle) == D3D12_FENCE_SIGNAL_VALUE;
++    return D3D12_INTERNAL_FenceCompleted((D3D12Fence *)fence);
+ }
+ 
+ static void D3D12_INTERNAL_DestroyDescriptorHeap(D3D12DescriptorHeap *descriptorHeap)
+@@ -1869,9 +1882,6 @@ static void D3D12_INTERNAL_DestroyFence(D3D12Fence *fence)
+     if (fence->handle) {
+         ID3D12Fence_Release(fence->handle);
+     }
+-    if (fence->event) {
+-        CloseHandle(fence->event);
+-    }
+     SDL_free(fence);
+ }
+ 
+@@ -1924,6 +1934,14 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
+         }
+     }
+ 
++    // Release the fence wait events, after the fences that may still signal them
++    for (Uint32 i = 0; i < renderer->availableWaitEventCount; i += 1) {
++        CloseHandle(renderer->availableWaitEvents[i]);
++    }
++    SDL_free(renderer->availableWaitEvents);
++    renderer->availableWaitEvents = NULL;
++    renderer->availableWaitEventCount = 0;
++
+     // Release cached graphics root signatures
+     for (Uint32 i = 0; i < renderer->graphicsRootSignatureCacheCount; i += 1) {
+         D3D12_INTERNAL_DestroyGraphicsRootSignature(
+@@ -9496,7 +9514,6 @@ static D3D12Fence *D3D12_INTERNAL_AcquireFence(
+             return NULL;
+         }
+         fence->handle = handle;
+-        fence->event = CreateEvent(NULL, FALSE, FALSE, NULL);
+         SDL_SetAtomicInt(&fence->referenceCount, 0);
+     } else {
+         fence = renderer->availableFences[renderer->availableFenceCount - 1];
+@@ -10501,15 +10518,126 @@ static bool D3D12_Cancel(
+     return result;
+ }
+ 
++static bool D3D12_INTERNAL_FencesCompleted(
++    bool waitAll,
++    SDL_GPUFence *const *fences,
++    Uint32 numFences)
++{
++    for (Uint32 i = 0; i < numFences; i += 1) {
++        if (D3D12_INTERNAL_FenceCompleted((D3D12Fence *)fences[i]) != waitAll) {
++            return !waitAll;
++        }
++    }
++    return waitAll;
++}
++
++static HANDLE D3D12_INTERNAL_AcquireWaitEvent(
++    D3D12Renderer *renderer)
++{
++    HANDLE event = NULL;
++
++    SDL_LockMutex(renderer->fenceLock);
++
++    if (renderer->availableWaitEventCount > 0) {
++        renderer->availableWaitEventCount -= 1;
++        event = renderer->availableWaitEvents[renderer->availableWaitEventCount];
++    } else {
++        // The pool has room for every event created, so returning one to it cannot fail
++        HANDLE *events = (HANDLE *)SDL_realloc(
++            renderer->availableWaitEvents,
++            sizeof(HANDLE) * (renderer->waitEventCount + 1));
++        if (events != NULL) {
++            renderer->availableWaitEvents = events;
++            event = CreateEvent(NULL, FALSE, FALSE, NULL);
++            if (event != NULL) {
++                renderer->waitEventCount += 1;
++            }
++        }
++    }
++
++    SDL_UnlockMutex(renderer->fenceLock);
++
++    if (event == NULL) {
++        SET_STRING_ERROR_AND_RETURN("Failed to create fence wait event", NULL);
++    }
++    return event;
++}
++
++static void D3D12_INTERNAL_ReleaseWaitEvent(
++    D3D12Renderer *renderer,
++    HANDLE event)
++{
++    SDL_LockMutex(renderer->fenceLock);
++    renderer->availableWaitEvents[renderer->availableWaitEventCount] = event;
++    renderer->availableWaitEventCount += 1;
++    SDL_UnlockMutex(renderer->fenceLock);
++}
++
++/* Blocks until all, or any, of the fences have completed, taking no lock while
++ * it sleeps. The caller holds a reference on each fence.
++ *
++ * Each wait sleeps on an event of its own. One event per fence would wake
++ * only one of two waits on that fence, and would keep, for the next wait, the
++ * signal of a fence that a wait for any fence returned without.
++ *
++ * The event returns to the pool rather than being closed, because a fence
++ * that has not completed still signals it. An event can therefore be signaled
++ * when a wait takes it, so a wait trusts the fences, not the event: it sleeps
++ * again until they have completed.
++ */
++static bool D3D12_INTERNAL_BlockOnFences(
++    D3D12Renderer *renderer,
++    bool waitAll,
++    SDL_GPUFence *const *fences,
++    Uint32 numFences)
++{
++    HANDLE event;
++    HRESULT res = S_OK;
++    bool waitFailed = false;
++
++    if (numFences == 0 || D3D12_INTERNAL_FencesCompleted(waitAll, fences, numFences)) {
++        return true;
++    }
++
++    event = D3D12_INTERNAL_AcquireWaitEvent(renderer);
++    if (event == NULL) {
++        return false;
++    }
++
++    for (Uint32 i = 0; i < numFences && SUCCEEDED(res); i += 1) {
++        D3D12Fence *fence = (D3D12Fence *)fences[i];
++
++        if (!D3D12_INTERNAL_FenceCompleted(fence)) {
++            res = ID3D12Fence_SetEventOnCompletion(
++                fence->handle,
++                D3D12_FENCE_SIGNAL_VALUE,
++                event);
++        }
++    }
++
++    // A fence that completed before its event was set is seen here, before the first sleep
++    while (SUCCEEDED(res) && !waitFailed && !D3D12_INTERNAL_FencesCompleted(waitAll, fences, numFences)) {
++        waitFailed = WaitForSingleObject(event, INFINITE) == WAIT_FAILED;
++    }
++
++    D3D12_INTERNAL_ReleaseWaitEvent(renderer, event);
++
++    CHECK_D3D12_ERROR_AND_RETURN("Setting fence event failed", false);
++    if (waitFailed) {
++        SET_STRING_ERROR_AND_RETURN("Wait failed", false); // TODO: is there a better way to report this?
++    }
++    return true;
++}
++
+ static bool D3D12_Wait(
+     SDL_GPURenderer *driverData)
+ {
+     D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+-    D3D12Fence *fence = D3D12_INTERNAL_AcquireFence(renderer);
++    SDL_GPUFence *fence = (SDL_GPUFence *)D3D12_INTERNAL_AcquireFence(renderer);
+     if (!fence) {
+         return false;
+     }
+-    HRESULT res;
++    bool idle = true;
+ 
+     SDL_LockMutex(renderer->submitLock);
+ 
+@@ -10520,28 +10648,21 @@ static bool D3D12_Wait(
+         // Insert a signal into the end of the command queue...
+         ID3D12CommandQueue_Signal(
+             renderer->commandQueue,
+-            fence->handle,
++            ((D3D12Fence *)fence)->handle,
+             D3D12_FENCE_SIGNAL_VALUE);
+ 
+-        // ...and then block on it.
+-        if (ID3D12Fence_GetCompletedValue(fence->handle) != D3D12_FENCE_SIGNAL_VALUE) {
+-            res = ID3D12Fence_SetEventOnCompletion(
+-                fence->handle,
+-                D3D12_FENCE_SIGNAL_VALUE,
+-                fence->event);
+-            CHECK_D3D12_ERROR_AND_RETURN("Setting fence event failed", false);
+-
+-            DWORD waitResult = WaitForSingleObject(fence->event, INFINITE);
+-            if (waitResult == WAIT_FAILED) {
+-                SDL_UnlockMutex(renderer->submitLock);
+-                SET_STRING_ERROR_AND_RETURN("Wait failed", false); // TODO: is there a better way to report this?
+-            }
+-        }
++        // ...and then block on it, with the submit lock held: nothing is submitted behind the signal.
++        idle = D3D12_INTERNAL_BlockOnFences(renderer, true, &fence, 1);
+     }
+ 
+     D3D12_ReleaseFence(
+         (SDL_GPURenderer *)renderer,
+-        (SDL_GPUFence *)fence);
++        fence);
++
++    if (!idle) {
++        SDL_UnlockMutex(renderer->submitLock);
++        return false;
++    }
+ 
+     // Clean up
+     for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+@@ -10569,36 +10690,28 @@ static bool D3D12_WaitForFences(
+     Uint32 numFences)
+ {
+     D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+-    D3D12Fence *fence;
+-    HANDLE *events = SDL_stack_alloc(HANDLE, numFences);
+-    HRESULT res;
+-
+-    SDL_LockMutex(renderer->submitLock);
++    bool result;
+ 
++    /* The wait holds its own reference on each fence: a fence whose other
++     * references are released meanwhile stays out of the pool, where the next
++     * submission would reset it under the wait.
++     */
+     for (Uint32 i = 0; i < numFences; i += 1) {
+-        fence = (D3D12Fence *)fences[i];
++        (void)SDL_AtomicIncRef(&((D3D12Fence *)fences[i])->referenceCount);
++    }
+ 
+-        res = ID3D12Fence_SetEventOnCompletion(
+-            fence->handle,
+-            D3D12_FENCE_SIGNAL_VALUE,
+-            fence->event);
+-        CHECK_D3D12_ERROR_AND_RETURN("Setting fence event failed", false);
++    // The submit lock is not held here: submissions and other waits go on while this one sleeps
++    result = D3D12_INTERNAL_BlockOnFences(renderer, waitAll, fences, numFences);
+ 
+-        events[i] = fence->event;
++    for (Uint32 i = 0; i < numFences; i += 1) {
++        D3D12_ReleaseFence(driverData, fences[i]);
+     }
+ 
+-    DWORD waitResult = WaitForMultipleObjects(
+-        numFences,
+-        events,
+-        waitAll,
+-        INFINITE);
+-
+-    if (waitResult == WAIT_FAILED) {
+-        SDL_UnlockMutex(renderer->submitLock);
+-        SET_STRING_ERROR_AND_RETURN("Wait failed", false); // TODO: is there a better way to report this?
++    if (!result) {
++        return false;
+     }
+ 
+-    bool result = true;
++    SDL_LockMutex(renderer->submitLock);
+ 
+     // Check for cleanups
+     for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+@@ -10615,8 +10728,6 @@ static bool D3D12_WaitForFences(
+ 
+     D3D12_INTERNAL_PerformPendingDestroys(renderer);
+ 
+-    SDL_stack_free(events);
+-
+     SDL_UnlockMutex(renderer->submitLock);
+ 
+     return result;
