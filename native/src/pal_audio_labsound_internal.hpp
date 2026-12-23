@@ -172,6 +172,8 @@ struct AudioBufferRecord {
 
 struct DecodedAudio {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
+    // Declared before `bus` so channel storage outlives the non-owning AudioBus view.
+    std::vector<std::vector<float>> channels;
     std::unique_ptr<lab::AudioBus> bus;
 #endif
 };

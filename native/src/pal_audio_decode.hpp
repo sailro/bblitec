@@ -10,12 +10,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
-#include <limits>
-#include <memory>
 #include <vector>
-#include <LabSound/core/AudioBus.h>
 #include <libnyquist/Decoders.h>
 
 namespace bbl::pal {
@@ -46,8 +45,14 @@ inline std::string_view audio_container_extension(std::span<const std::uint8_t> 
     return {};
 }
 
+/** Planar PCM decoded from an encoded container at its native sample rate. */
+struct DecodedAudioPcm {
+    std::vector<std::vector<float>> channels;
+    float sample_rate = 0.0f;
+};
+
 /** Select a container decoder without constructing libnyquist's global registry. */
-inline std::unique_ptr<lab::AudioBus> decode_audio_bus(const std::vector<std::uint8_t>& bytes,
+inline std::optional<DecodedAudioPcm> decode_audio_pcm(const std::vector<std::uint8_t>& bytes,
                                                        std::string_view extension) {
     (void)bytes;
     (void)extension;
@@ -101,15 +106,17 @@ inline std::unique_ptr<lab::AudioBus> decode_audio_bus(const std::vector<std::ui
     const auto frames = pcm.samples.size() / channels;
     if (frames == 0 || frames > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         return {};
-    auto bus = std::make_unique<lab::AudioBus>(pcm.channelCount, static_cast<int>(frames));
-    bus->setSampleRate(static_cast<float>(pcm.sampleRate));
+    DecodedAudioPcm out;
+    out.sample_rate = static_cast<float>(pcm.sampleRate);
+    out.channels.resize(channels);
     for (std::size_t channel = 0; channel < channels; ++channel) {
-        auto* destination = bus->channel(static_cast<int>(channel))->mutableData();
+        auto& destination = out.channels[channel];
+        destination.resize(frames);
         for (std::size_t frame = 0; frame < frames; ++frame) {
             destination[frame] = pcm.samples[frame * channels + channel];
         }
     }
-    return bus;
+    return out;
 }
 
 } // namespace bbl::pal
