@@ -17946,12 +17946,16 @@ class ProgramEmitter {
                 let optional = optionalOf(present.held);
                 optional;
                 optional = optionalOf(present.held)
-            )
+            ) {
+                const deref = `(*${present.cpp})`;
+                if (this.unchanging.has(present.cpp))
+                    this.unchanging.add(deref);
                 present = {
                     ...present,
-                    cpp: `(*${present.cpp})`,
+                    cpp: deref,
                     held: optional.value,
                 };
+            }
             return present;
         };
         const object = (

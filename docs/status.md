@@ -244,7 +244,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 273 | <img src="images/scenes/scene273.png" alt="Scene 273 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Runtime Material Family |
 | 274 | <img src="images/scenes/scene274.png" alt="Scene 274 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Alpha to Coverage |
 | 275 | <img src="images/scenes/scene275.png" alt="Scene 275 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Text Alpha-to-Coverage |
-| 276 | <img src="images/scenes/scene276.png" alt="Scene 276 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Sprite Sheet Particles |
+| 276 | <img src="images/scenes/scene276.png" alt="Scene 276 rendering" width="160"> | pixel‑perfect | 0.000/0.000 | NPE Sprite Sheet Particles |
 | 277 | <img src="images/scenes/scene277.png" alt="Scene 277 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Attractor Update |
 | 278 | <img src="images/scenes/scene278.png" alt="Scene 278 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Line System |
 | 279 | <img src="images/scenes/scene279.png" alt="Scene 279 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Line System Update |
