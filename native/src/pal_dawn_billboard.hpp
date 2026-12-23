@@ -24,6 +24,7 @@
 #include <array>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -89,6 +90,9 @@ struct DawnBillboardResources {
     // Bound beside the system uniforms for a custom-shader system, and
     // null for a plain one, which is the pin's own nullable fx attachment.
     WGPUBuffer fx_uniforms = nullptr;
+    // Bound beside the system uniforms for a particle-shader billboard
+    // (`particle: R` at group 1 binding 3), null for plain/custom billboards.
+    WGPUBuffer particle_uniforms = nullptr;
     // The custom shader's own clock: seconds since this system's first
     // frame, which the pin accumulates inside its fx attachment.
     // Mirrors the JavaScript `number` accumulator until the f32 UBO write.
@@ -200,7 +204,8 @@ inline WGPUBuffer create_dawn_billboard_instances(WGPUDevice device, std::uint32
 inline DawnBillboardPass
 create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPassSource& system,
                            const std::vector<std::uint8_t>& texels, WGPUTextureFormat target_format,
-                           WGPUTextureFormat depth_format, std::uint32_t sample_count) {
+                           WGPUTextureFormat depth_format, std::uint32_t sample_count,
+                           std::optional<DepthCompare> depth_compare = std::nullopt) {
     DawnBillboardPass pass{device};
     pass.system = system.system;
 
@@ -279,7 +284,8 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     // The depth pairing comes with the plan: writes iff cutout.
     WGPUDepthStencilState depth_state = WGPU_DEPTH_STENCIL_STATE_INIT;
     depth_state.format = depth_format;
-    depth_state.depthCompare = dawn_depth_compare(upstream::pinned_depth_compare);
+    depth_state.depthCompare =
+        dawn_depth_compare(depth_compare.value_or(upstream::pinned_depth_compare));
     depth_state.depthWriteEnabled =
         plan.cutout_writes_depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
 
@@ -357,6 +363,22 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
                 dawn_error("wgpuDeviceCreateBuffer billboard fx");
             }
         }
+        const auto system_layout = dawn_reflected_layout(stages, 1);
+        const bool uses_particle_ubo = std::any_of(
+            system_layout.begin(), system_layout.end(),
+            [](const DawnReflectedLayoutEntry& entry) { return entry.name == "particle"; });
+        if (uses_particle_ubo) {
+            constexpr std::array<float, 8> default_particle_ubo{1.0f, 1.0f, 1.0f, 1.0f,
+                                                                0.0f, 0.0f, 0.0f, 0.0f};
+            uniform_descriptor.size = default_particle_ubo.size() * sizeof(float);
+            pass.particle_uniforms = wgpuDeviceCreateBuffer(device, &uniform_descriptor);
+            if (!pass.particle_uniforms) {
+                dawn_error("wgpuDeviceCreateBuffer billboard particle");
+            }
+            DawnGpuDevice{queue}.write_buffer(pass.particle_uniforms, 0,
+                                              default_particle_ubo.data(),
+                                              default_particle_ubo.size() * sizeof(float));
+        }
     }
 
     // rgba8unorm: `loadTexture2D` leaves srgb off, so the atlas texels reach
@@ -381,6 +403,9 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         } else if (name == "fx" && pass.fx_uniforms) {
             entry.buffer = pass.fx_uniforms;
             entry.size = upstream::sprite_fx_ubo_bytes;
+        } else if (name == "particle" && pass.particle_uniforms) {
+            entry.buffer = pass.particle_uniforms;
+            entry.size = 8u * sizeof(float);
         } else if (name == "atlasTex") {
             entry.textureView = pass.atlas_view;
         } else if (name == "atlasSamp") {
@@ -432,6 +457,19 @@ inline void upload_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const
     upstream::build_billboard_system_ubo(system, system_ubo);
     DawnGpuDevice{queue}.write_buffer(pass.system_uniforms, 0, system_ubo.data(),
                                       system_ubo.size() * sizeof(float));
+
+    if (pass.particle_uniforms) {
+        const std::array<float, 8> particle_ubo{system.texture_mask.r,
+                                                system.texture_mask.g,
+                                                system.texture_mask.b,
+                                                system.texture_mask.a,
+                                                system.translation_pivot.x,
+                                                -system.translation_pivot.y,
+                                                0.0f,
+                                                0.0f};
+        DawnGpuDevice{queue}.write_buffer(pass.particle_uniforms, 0, particle_ubo.data(),
+                                          particle_ubo.size() * sizeof(float));
+    }
 
     // The pin advances the clock in `_update`, before and regardless of
     // whether the sorted instance data moved.
@@ -498,6 +536,8 @@ inline void record_dawn_billboard_pass(WGPURenderPassEncoder encoder, Engine& en
 
 inline void release_dawn_billboard_resources([[maybe_unused]] WGPUDevice device,
                                              DawnBillboardResources& pass) noexcept {
+    if (pass.particle_uniforms)
+        wgpuBufferRelease(pass.particle_uniforms);
     if (pass.fx_uniforms)
         wgpuBufferRelease(pass.fx_uniforms);
     release_dawn_extra_textures(pass.extras);

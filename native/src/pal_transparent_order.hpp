@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
@@ -63,9 +64,11 @@ public:
                 continue;
             upstream::refresh_billboard_world_center(system);
             // The source's drawSystem rejects these bindings before issuing a draw.
-            if (!system.visible || system.count == 0 || system.drawable_count == 0)
+            if (!system.visible || !system.has_drawable)
                 continue;
-            add(index, TransparentDrawKind::billboard, &system.world_center, system.order);
+            const std::array<double, 3>* center =
+                system.sort_distance.has_value() ? nullptr : &system.world_center;
+            add(index, TransparentDrawKind::billboard, center, system.order, system.sort_distance);
         }
     }
 #endif
@@ -128,9 +131,11 @@ private:
     static unsigned family(TransparentDrawKind kind) { return 1u << static_cast<unsigned>(kind); }
 
     void add(std::size_t index, TransparentDrawKind kind, const std::array<double, 3>* center,
-             double order) {
+             double order, std::optional<double> fixed_distance = std::nullopt) {
         draws_.push_back(
-            {index, kind, camera_ ? upstream::transparent_sort_distance(center, view_) : 0, order});
+            {index, kind,
+             camera_ ? upstream::transparent_sort_distance(center, view_, fixed_distance) : 0,
+             order});
         families_ |= family(kind);
     }
 

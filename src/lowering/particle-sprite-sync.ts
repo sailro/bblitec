@@ -3,7 +3,10 @@ import { doubleLiteral } from "../cpp-literals.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { lowerTupleComponents } from "./pinned-function-lowerer.js";
-import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
+import {
+    PinnedNumericLowerer,
+    type PinnedBinding,
+} from "./pinned-numeric-lowerer.js";
 
 import { spriteFramesBinding } from "./pinned-sprite-storage.js";
 
@@ -84,6 +87,19 @@ export function particleBillboardSync(context: LoweringContext): string {
         ]),
         statement(statement, lowerer, indent) {
             if (
+                ts.isExpressionStatement(statement) &&
+                context.expressionMatchesShape(
+                    statement.expression,
+                    "(billboard._customShader as ParticleShader | undefined)?._captureDirections?.()",
+                )
+            ) {
+                return [
+                    `${indent}if constexpr (!std::is_same_v<std::decay_t<CaptureDirections>, std::nullptr_t>) {`,
+                    `${indent}    capture_directions();`,
+                    `${indent}}`,
+                ];
+            }
+            if (
                 !ts.isVariableStatement(statement) ||
                 statement.declarationList.declarations.length !== 1
             )
@@ -147,10 +163,170 @@ export function particleBillboardSync(context: LoweringContext): string {
         },
     });
     return `// ${context.provenance(path, "syncParticleBillboard")}
-template<class Cells>
+template<class Cells, class CaptureDirections = std::nullptr_t>
 void sync_particle_billboard(Engine& engine, BillboardSystemHandle billboard,
-    double alive_count, const ParticleRenderColumns& columns, const Cells& cells, bool has_cells) {
+    double alive_count, const ParticleRenderColumns& columns, const Cells& cells, bool has_cells,
+    CaptureDirections&& capture_directions = nullptr) {
 ${body}
+}`;
+}
+
+const GPU_DEPTH_COMPARE: Readonly<Record<string, string>> = {
+    never: "never",
+    less: "less",
+    equal: "equal",
+    "less-equal": "less_equal",
+    greater: "greater",
+    "not-equal": "not_equal",
+    "greater-equal": "greater_equal",
+    always: "always",
+};
+
+/**
+ * Lower `createParticleBillboard`'s rendering-group order, visibility,
+ * fixed `_sortDistance`, and `_depthCompare` directly from
+ * `src/particle/particle-billboard.ts`.
+ */
+export function particleBillboardPresentation(
+    context: LoweringContext,
+): string {
+    const path = "src/particle/particle-billboard.ts";
+    const { file, declaration } = context.functionDeclaration(
+        path,
+        "createParticleBillboard",
+    );
+    context.assertExpressionShape(
+        context.variableInitializer(declaration, "group"),
+        "system._renderingGroupId",
+        "particle billboard rendering group",
+    );
+    const systemOptions = context.callExpression(
+        declaration,
+        "createFacingBillboardSystem",
+    ).arguments[1];
+    if (!systemOptions || !ts.isObjectLiteralExpression(systemOptions)) {
+        context.contractError(
+            declaration,
+            "createParticleBillboard's system options changed.",
+        );
+    }
+    const lowerer = new PinnedNumericLowerer(file, {
+        bindings: new Map<string, PinnedBinding>([
+            ["group", { cpp: "group", type: "scalar" }],
+            [
+                "system._creationOrder",
+                { cpp: "creation_order", type: "scalar" },
+            ],
+        ]),
+        calls: new Map([
+            [
+                "Number.isInteger",
+                ([value]) =>
+                    `([](double v) { return std::isfinite(v) && std::trunc(v) == v; }(${value}))`,
+            ],
+        ]),
+        callShapes: new Map([["Number.isInteger", "bool"]]),
+        expression(expr, numeric) {
+            if (
+                ts.isBinaryExpression(expr) &&
+                expr.operatorToken.kind === ts.SyntaxKind.AsteriskAsteriskToken
+            ) {
+                return `std::pow(${numeric.expression(expr.left)}, ${numeric.expression(expr.right)})`;
+            }
+            return undefined;
+        },
+    });
+    const orderCpp = lowerer.expression(
+        context.propertyInitializer(systemOptions, "order"),
+    );
+    const visibleCpp = lowerer.expression(
+        context.propertyInitializer(systemOptions, "visible"),
+    );
+    const sortDistanceAssignments = context.findNodes(
+        declaration,
+        (node): node is ts.BinaryExpression =>
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isPropertyAccessExpression(node.left) &&
+            node.left.name.text === "_sortDistance",
+    );
+    if (sortDistanceAssignments.length !== 1) {
+        context.contractError(
+            declaration,
+            "Expected createParticleBillboard to assign billboard._sortDistance once.",
+        );
+    }
+    const sortDistanceCpp = lowerer.expression(
+        sortDistanceAssignments[0]!.right,
+    );
+    const depthCompareIfs = context.findNodes(
+        declaration,
+        (node): node is ts.IfStatement =>
+            ts.isIfStatement(node) &&
+            !node.elseStatement &&
+            context.hasNode(
+                node.thenStatement,
+                (child) =>
+                    ts.isBinaryExpression(child) &&
+                    child.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    ts.isPropertyAccessExpression(child.left) &&
+                    child.left.name.text === "_depthCompare",
+            ),
+    );
+    if (depthCompareIfs.length !== 1) {
+        context.contractError(
+            declaration,
+            "Expected createParticleBillboard to conditionally assign billboard._depthCompare once.",
+        );
+    }
+    const depthIf = depthCompareIfs[0]!;
+    const depthAssignments = context.findNodes(
+        depthIf.thenStatement,
+        (node): node is ts.BinaryExpression =>
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isPropertyAccessExpression(node.left) &&
+            node.left.name.text === "_depthCompare",
+    );
+    if (depthAssignments.length !== 1) {
+        context.contractError(
+            depthIf,
+            "Expected one _depthCompare assignment inside createParticleBillboard.",
+        );
+    }
+    const depthCompareName = context.stringValue(
+        depthAssignments[0]!.right,
+        file,
+    );
+    const depthCompareEnum = GPU_DEPTH_COMPARE[depthCompareName];
+    if (!depthCompareEnum) {
+        context.contractError(
+            depthAssignments[0]!,
+            `Unsupported particle billboard _depthCompare '${depthCompareName}'.`,
+        );
+    }
+    const depthCondCpp = lowerer.expression(depthIf.expression);
+    context.expectShapeCount(
+        declaration,
+        "attachParticleShader(billboard, system)",
+        "createParticleBillboard particle shader attachment",
+    );
+    const provenance = context.provenance(path, "createParticleBillboard");
+    return `// ${provenance}
+inline double particle_billboard_order(double group, double creation_order) {
+    return ${orderCpp};
+}
+inline bool particle_billboard_visible(double group) {
+    return ${visibleCpp};
+}
+inline double particle_billboard_sort_distance(double group) {
+    return ${sortDistanceCpp};
+}
+inline std::optional<DepthCompare> particle_billboard_depth_compare(double group) {
+    if (${depthCondCpp}) {
+        return DepthCompare::${depthCompareEnum};
+    }
+    return std::nullopt;
 }`;
 }
 

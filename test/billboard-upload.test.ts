@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -167,6 +168,16 @@ test(
                     assert(staged[16] == static_cast<float>(5000001.3 - 5000000.0));
                 }
             }
+            // Fixed _sortDistance skips per-sprite depth sorting and keeps buffer order.
+            system.depth_mode = bbl::BillboardDepthMode::transparent;
+            system.sort_distance = std::numeric_limits<double>::infinity();
+            {
+                std::array<float, 16> reversed_view{};
+                reversed_view[10] = -1;
+                bbl::upstream::billboard_upload_instances(system, true, reversed_view, staged, bbl::Vec3d{});
+                assert(staged[0] == system.instance_data[0] && staged[16] == system.instance_data[16]);
+            }
+            system.sort_distance.reset();
             // A zero offset uploads the lanes as stored.
             system.depth_mode = bbl::BillboardDepthMode::cutout;
             bbl::upstream::billboard_upload_instances(system, true, view, staged, bbl::Vec3d{});
@@ -383,3 +394,24 @@ test(
         execFileSync(executable, { stdio: "pipe" });
     },
 );
+
+test("billboard lowerer sources particle shader variants from particle-shader.ts", () => {
+    const billboards = new BillboardLowerer(new LoweringContext());
+    const multiplyFacing = billboards.particleMultiplyModule("facing");
+    assert.equal(multiplyFacing, billboards.particleModule(7, true));
+    assert.match(multiplyFacing, /var<uniform>particle:R;/);
+    assert.match(multiplyFacing, /sourceAlpha/);
+    assert.doesNotMatch(multiplyFacing, /var<storage, read> dirs:/);
+    assert.throws(
+        () => billboards.particleMultiplyModule("axis-locked"),
+        /camera-facing/,
+    );
+    const ordinaryY = billboards.particleModule(2, false);
+    assert.match(ordinaryY, /axisBasis/);
+    assert.doesNotMatch(ordinaryY, /var<storage, read> dirs:/);
+    for (const mode of [0, 8, 9]) {
+        const directed = billboards.particleModule(mode, false);
+        assert.match(directed, /var<storage, read> dirs: array<vec4f>;/);
+        assert.match(directed, /@builtin\(instance_index\) iid: u32/);
+    }
+});

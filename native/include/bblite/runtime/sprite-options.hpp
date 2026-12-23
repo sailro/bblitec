@@ -115,10 +115,20 @@ struct BillboardSystemOptions {
     std::vector<std::string> custom_texture_names;
     // particle-billboard-renderable.ts: the mode-4 wrapper's SECOND pass.
     // The pin builds it as `{...system, blendMode: createParticleBlend(2),
-    // _customShader: undefined}` when the renderable is built; here the
+    // _customShader: addShader}` when the renderable is built; here the
     // generated builder fills it by name, so no backend resolves a blend of
     // its own. Read only when `blend.particle_passes == 2`.
     SpriteBlendDescriptor add_pass_blend{};
+    // billboard-sprite.ts `_sortDistance`: fixed transparent sort depth;
+    // when set, the system sorts at this distance and uploads in buffer order.
+    std::optional<double> sort_distance{};
+    // billboard-sprite.ts `_depthCompare`: depth test override (e.g. `always`
+    // for particle rendering groups above 0).
+    std::optional<DepthCompare> depth_compare{};
+    // particle-shader.ts: texture mask and translation pivot copied onto
+    // particle billboards for the particle shader's `particle` UBO.
+    Color4 texture_mask{1.0f, 1.0f, 1.0f, 1.0f};
+    Vec2 translation_pivot{0.0f, 0.0f};
 };
 
 /** addBillboardSpriteIndex's props; a `has_` flag marks what was named. */

@@ -141,7 +141,15 @@ struct BillboardSystemRecord {
     double order = 0;
     std::array<double, 3> world_center{};
     double center_version = -1;
-    double drawable_count = 0;
+    bool has_drawable = false;
+    // billboard-sprite.ts `_sortDistance`: fixed transparent sort depth;
+    // absent on plain systems, which compute `_worldCenter` per frame.
+    std::optional<double> sort_distance{};
+    // billboard-sprite.ts `_depthCompare`: depth test override, absent on plain systems.
+    std::optional<DepthCompare> depth_compare{};
+    // particle-shader.ts: texture mask and translation pivot for the particle shader UBO.
+    Color4 texture_mask{1.0f, 1.0f, 1.0f, 1.0f};
+    Vec2 translation_pivot{0.0f, 0.0f};
     // Zero for a facing system: the facing basis reads the camera instead.
     Vec3 axis{};
     float alpha_cutoff = 0.0f;

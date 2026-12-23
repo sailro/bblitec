@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -55,6 +56,7 @@ struct BillboardPipelineKey {
     SDL_GPUTextureFormat target_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1;
+    std::optional<DepthCompare> depth_compare{};
 
     static bool same_blend(const SpriteBlendDescriptor& a,
                            const SpriteBlendDescriptor& b) noexcept {
@@ -72,7 +74,7 @@ struct BillboardPipelineKey {
                particle_passes == other.particle_passes && same_blend(blend, other.blend) &&
                same_blend(add_pass_blend, other.add_pass_blend) &&
                target_format == other.target_format && depth_format == other.depth_format &&
-               sample_count == other.sample_count;
+               sample_count == other.sample_count && depth_compare == other.depth_compare;
     }
 };
 
@@ -94,7 +96,8 @@ struct BillboardPipelineEntry {
 make_billboard_pipeline_key(const BillboardDrawPlan& plan, const SpriteBlendDescriptor& blend,
                             const SpriteBlendDescriptor& add_pass_blend,
                             SDL_GPUTextureFormat target_format, SDL_GPUTextureFormat depth_format,
-                            SDL_GPUSampleCount sample_count) {
+                            SDL_GPUSampleCount sample_count,
+                            std::optional<DepthCompare> depth_compare = std::nullopt) {
     return BillboardPipelineKey{
         plan.program_stem,
         plan.cutout_writes_depth,
@@ -105,14 +108,16 @@ make_billboard_pipeline_key(const BillboardDrawPlan& plan, const SpriteBlendDesc
         target_format,
         depth_format,
         sample_count,
+        depth_compare,
     };
 }
 
 [[nodiscard]] inline BillboardPipelineKey
 make_billboard_pipeline_key(const BillboardPassSource& system, SDL_GPUTextureFormat target_format,
-                            SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count) {
+                            SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count,
+                            std::optional<DepthCompare> depth_compare = std::nullopt) {
     return make_billboard_pipeline_key(system.plan, system.blend, system.add_pass_blend,
-                                       target_format, depth_format, sample_count);
+                                       target_format, depth_format, sample_count, depth_compare);
 }
 
 [[nodiscard]] inline std::shared_ptr<const BillboardPipelineEntry> find_cached_billboard_pipeline(
@@ -246,7 +251,8 @@ create_billboard_pipeline_entry(SDL_GPUDevice* device, BillboardPipelineKey key)
     // consistent winding to cull against.
     info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     // The depth pairing comes with the plan: writes iff cutout.
-    info.depth_stencil_state.compare_op = gpu_depth_compare(upstream::pinned_depth_compare);
+    info.depth_stencil_state.compare_op =
+        gpu_depth_compare(key.depth_compare.value_or(upstream::pinned_depth_compare));
     info.depth_stencil_state.enable_depth_test = true;
     info.depth_stencil_state.enable_depth_write = key.cutout_writes_depth;
     // The plan resolves a2c as the pin does, never at one sample: there the
@@ -302,7 +308,8 @@ inline BillboardPass create_billboard_pass(
     SDL_GPUDevice* device, const BillboardPassSource& system,
     const std::vector<std::uint8_t>& texels, SDL_GPUTextureFormat target_format,
     SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count,
-    std::vector<std::shared_ptr<const BillboardPipelineEntry>>* pipeline_cache = nullptr) {
+    std::vector<std::shared_ptr<const BillboardPipelineEntry>>* pipeline_cache = nullptr,
+    std::optional<DepthCompare> depth_compare = std::nullopt) {
     BillboardPass pass{device};
     pass.system = system.system;
 
@@ -313,8 +320,8 @@ inline BillboardPass create_billboard_pass(
     // The program ladder and the pass rules, decided once for both
     // backends (`billboard_draw_plan`, pal_gpu_shared.cpp); this side
     // keeps only its API mechanics.
-    BillboardPipelineKey key =
-        make_billboard_pipeline_key(system, target_format, depth_format, sample_count);
+    BillboardPipelineKey key = make_billboard_pipeline_key(system, target_format, depth_format,
+                                                           sample_count, depth_compare);
     std::shared_ptr<const BillboardPipelineEntry> compiled =
         pipeline_cache ? find_cached_billboard_pipeline(*pipeline_cache, key) : nullptr;
     if (!compiled) {
@@ -360,9 +367,23 @@ inline void sync_billboard_passes(
         passes, scene.state->billboard_renderables, [&](BillboardSystemHandle handle) {
             const BillboardPassSource source =
                 billboard_pass_source(engine, handle, gpu_sample_count_value(sample_count));
-            return create_billboard_pass(device, source,
-                                         *handle_at(engine.sprite_atlases, source.atlas).rgba,
-                                         target_format, depth_format, sample_count, pipeline_cache);
+            const auto depth_compare = handle_at(engine.billboard_systems, handle).depth_compare;
+            const auto& texels = *handle_at(engine.sprite_atlases, source.atlas).rgba;
+            const auto build = [&](auto* dev) {
+                if constexpr (requires {
+                                  create_billboard_pass(dev, source, texels, target_format,
+                                                        depth_format, sample_count, pipeline_cache,
+                                                        depth_compare);
+                              }) {
+                    return create_billboard_pass(dev, source, texels, target_format, depth_format,
+                                                 sample_count, pipeline_cache, depth_compare);
+                } else {
+                    (void)depth_compare;
+                    return create_billboard_pass(dev, source, texels, target_format, depth_format,
+                                                 sample_count, pipeline_cache);
+                }
+            };
+            return build(device);
         });
     renderable_version = scene.state->renderable_version;
 }
@@ -437,6 +458,14 @@ inline void record_billboard_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPa
         upstream::build_sprite_fx_ubo(static_cast<float>(pass.elapsed_ms / 1000.0),
                                       system.shader_params, fx);
     }
+    const std::array<float, 8> particle_ubo{system.texture_mask.r,
+                                            system.texture_mask.g,
+                                            system.texture_mask.b,
+                                            system.texture_mask.a,
+                                            system.translation_pivot.x,
+                                            -system.translation_pivot.y,
+                                            0.0f,
+                                            0.0f};
     const auto blocks = [&](const std::string& name, std::size_t) -> PinnedStageBlock {
         if (name == "scene")
             return {&scene_block, sizeof(scene_block)};
@@ -444,6 +473,8 @@ inline void record_billboard_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPa
             return {system_ubo.data(), system_ubo.size() * sizeof(float)};
         if (name == "fx" && system.custom_shader)
             return {fx.data(), fx.size() * sizeof(float)};
+        if (name == "particle")
+            return {particle_ubo.data(), particle_ubo.size() * sizeof(float)};
         return {};
     };
     push_stage_uniforms(command, pass.compiled->vertex_slots, false, "billboard vertex stage",

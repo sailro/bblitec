@@ -34,6 +34,7 @@ import {
 import type { CompileAsset, PixelsTextureSource } from "../compiler/types.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
+    particleBillboardPresentation,
     particleBillboardSync,
     particleRenderColumns,
     particleRenderColumnsDeclaration,
@@ -753,11 +754,11 @@ export class NodeParticleLowerer {
                 "createParticleBillboard's system options changed.",
             );
         }
-        if (systemOptions.properties.length !== 2) {
+        if (systemOptions.properties.length !== 4) {
             this.context.contractError(
                 systemOptions,
                 "createParticleBillboard names " +
-                    `${systemOptions.properties.length} system options; two ` +
+                    `${systemOptions.properties.length} system options; four ` +
                     "are lowered.",
             );
         }
@@ -771,6 +772,9 @@ export class NodeParticleLowerer {
             "blendForMode(system.blendMode)",
             "particle billboard blend",
         );
+        // Validate order, visible, _sortDistance, _depthCompare, and attachParticleShader
+        // through the shared single owner in particle-sprite-sync.ts.
+        particleBillboardPresentation(this.context);
     }
 
     // -----------------------------------------------------------------
@@ -798,6 +802,12 @@ export class NodeParticleLowerer {
         const registeredSystems = expandedSystems(registrations);
         const isRegistered = (entry: NodeParticleSystemEmit): boolean =>
             registeredSystems.has(nodeParticleKey(entry.bake));
+        // Which halves of the family this scene reaches. The two render
+        // targets are exclusive per system, so a system a pure-2D binding
+        // took draws no billboard — and a scene of nothing but bridges
+        // compiles no billboard code at all.
+        const usesBillboard = (entry: NodeParticleSystemEmit): boolean =>
+            isRegistered(entry) || !hooked.has(nodeParticleKey(entry.bake));
         for (const entry of systems) {
             if (
                 entry.continuation &&
@@ -811,6 +821,7 @@ export class NodeParticleLowerer {
             this.assertBakeable(
                 entry,
                 isRegistered(entry) || hooked.has(nodeParticleKey(entry.bake)),
+                usesBillboard(entry),
                 refusalSite,
             );
         }
@@ -889,12 +900,6 @@ export class NodeParticleLowerer {
                 ? this.frozenSectionCpp(systems, sprite2d, lowered)
                 : undefined;
         if (retained) this.assertLiveRules();
-        // Which halves of the family this scene reaches. The two render
-        // targets are exclusive per system, so a system a pure-2D binding
-        // took draws no billboard — and a scene of nothing but bridges
-        // compiles no billboard code at all.
-        const usesBillboard = (entry: NodeParticleSystemEmit): boolean =>
-            isRegistered(entry) || !hooked.has(nodeParticleKey(entry.bake));
         const billboard = systems.some(usesBillboard);
         const provenance = this.context.provenance(
             billboardModule,
@@ -988,9 +993,11 @@ ${
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 ${frozen ? "#include <string_view>\n" : ""}\
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -999,7 +1006,7 @@ namespace {
 
 ${particleRenderColumnsDeclaration()}
 
-${billboard ? particleBillboardSync(this.context) : ""}
+${billboard ? `${particleBillboardPresentation(this.context)}\n\n${particleBillboardSync(this.context)}` : ""}
 
 ${sprite2d.length > 0 ? particleSpriteSync(this.context) : ""}
 
@@ -1021,6 +1028,10 @@ struct BakedSystem {
     ParticleRenderColumns render_columns{};
     std::span<const std::int32_t> cells{};
     bool has_cells{};
+    double rendering_group_id{};
+    double creation_order{};
+    Color4 texture_mask{1.0f, 1.0f, 1.0f, 1.0f};
+    Vec2 translation_pivot{0.0f, 0.0f};
 };
 
 ${
@@ -1314,7 +1325,10 @@ ${
         .capacity = system.capacity,
         .blend = blend,
         .opacity = 1.0f,
-        .visible = true,
+        .visible = particle_billboard_visible(system.rendering_group_id),
+        .order = particle_billboard_order(
+            system.rendering_group_id, system.creation_order),
+        .has_order = true,
         .alpha_cutoff = 0.0f,
         .has_alpha_cutoff = false,
         .custom_shader = false,
@@ -1325,19 +1339,23 @@ ${
                       "",
                       "        // The mode-4 wrapper's second pass, built where the",
                       "        // pin builds it: createParticleBlend(2) over the same",
-                      "        // instances, with no custom shader. Read only when",
-                      "        // the blend carries two passes.",
+                      "        // instances, with the ordinary particle shader.",
+                      "        // Read only when the blend carries two passes.",
                       "        .add_pass_blend = blend.particle_passes == 2",
                       "            ? create_particle_blend(2)",
-                      "            : SpriteBlendDescriptor{}};",
+                      "            : SpriteBlendDescriptor{},",
                   ].join("\n")
                 : [
                       "",
                       "        // The three-arm mapping never builds a two-pass",
                       "        // blend, so the second pass stays empty.",
-                      "        .add_pass_blend = SpriteBlendDescriptor{}};",
+                      "        .add_pass_blend = SpriteBlendDescriptor{},",
                   ].join("\n")
         }
+        .sort_distance = particle_billboard_sort_distance(system.rendering_group_id),
+        .depth_compare = particle_billboard_depth_compare(system.rendering_group_id),
+        .texture_mask = system.texture_mask,
+        .translation_pivot = system.translation_pivot};
     return create_billboard_system(
         engine,
         atlas,
@@ -1745,8 +1763,11 @@ void write_node_particle_column(int set, int system, const char* column, double 
             "the native registrar restates a per-system body",
             [
                 "if statement",
+                "if statement",
                 "variable statement",
-                "expression statement",
+                "variable statement",
+                "if statement",
+                "if statement",
                 "if statement",
                 "if statement",
                 "if statement",
@@ -1754,13 +1775,37 @@ void write_node_particle_column(int set, int system, const char* column, double 
                 "expression statement",
             ],
         );
-        const [disposedGuard, , attach, list, add, start, tickDecl, frame] =
-            loop.statement.statements;
+        const [
+            sceneDisposedBefore,
+            disposedGuard,
+            billboardDecl,
+            attachDecl,
+            attachIf,
+            sceneDisposedAfter,
+            list,
+            add,
+            start,
+            tickDecl,
+            frame,
+        ] = loop.statement.statements;
         this.context.assertStatementShapes(
             loop,
-            [disposedGuard!],
-            "if (system._disposed) { continue; }",
-            "particle scene disposed skip",
+            [sceneDisposedBefore!, disposedGuard!],
+            `if (scene._z) { return; }
+             if (system._disposed) { continue; }`,
+            "particle scene disposed guards",
+        );
+        this.context.assertStatementShapes(
+            loop,
+            [billboardDecl!, attachDecl!, attachIf!, sceneDisposedAfter!],
+            `let billboard: FacingBillboardSpriteSystem | undefined;
+             const attach = (): void => {
+                 billboard = createParticleBillboard(system);
+                 (system._registerBillboard ?? addBillboardSystemToScene)(scene, billboard);
+             };
+             if (system.texture) { attach(); }
+             if (scene._z) { return; }`,
+            "particle scene billboard attachment",
         );
         // The scene's particle discovery list is read only by
         // getParticleSystems, which has no compiler route.
@@ -1782,16 +1827,6 @@ void write_node_particle_column(int set, int system, const char* column, double 
             loop.expression,
             "set.systems",
             "particle scene system order",
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(loop, "billboard"),
-            "createParticleBillboard(system)",
-            "particle scene billboard creation",
-        );
-        this.context.assertExpressionShape(
-            (attach as ts.ExpressionStatement).expression,
-            "(system._registerBillboard ?? addBillboardSystemToScene)(scene, billboard)",
-            "particle scene attachment",
         );
         const autoStart = start as ts.IfStatement;
         if (!ts.isBlock(autoStart.thenStatement) || autoStart.elseStatement) {
@@ -1822,14 +1857,19 @@ void write_node_particle_column(int set, int system, const char* column, double 
         this.context.assertExpressionShape(
             tickInit,
             `(deltaMs: number): void => {
-                if (!system._disposed) {
-                    const ratio = deltaMs > 0 ? deltaMs / FRAME_MS : 1;
-                    animateParticleSystem(system, ratio);
+                if (!billboard && system.texture && !system._disposed) {
+                    attach();
                 }
-                if (system._started && !system._disposed) {
-                    syncParticleBillboard(system, billboard);
-                } else {
-                    clearBillboardSprites(billboard);
+                if (billboard) {
+                    if (!system._disposed) {
+                        const ratio = deltaMs > 0 ? deltaMs / FRAME_MS : 1;
+                        animateParticleSystem(system, ratio);
+                    }
+                    if (system._started && !system._disposed) {
+                        syncParticleBillboard(system, billboard);
+                    } else {
+                        clearBillboardSprites(billboard);
+                    }
                 }
                 if (system._disposed) {
                     queueMicrotask(() => {
@@ -1842,9 +1882,11 @@ void write_node_particle_column(int set, int system, const char* column, double 
                         const systems = scene._particleSystems;
                         const systemIndex = systems ? systems.indexOf(system) : -1;
                         if (systemIndex >= 0) {
-                            systems.splice(systemIndex, 1);
+                            systems!.splice(systemIndex, 1);
                         }
-                        removeBillboardSystemFromScene(scene, billboard);
+                        if (billboard) {
+                            removeBillboardSystemFromScene(scene, billboard);
+                        }
                     });
                 }
             }`,
@@ -1940,10 +1982,12 @@ ${
 void register_node_particle_set(Engine& engine, Scene& scene, int request) {
     for (const RegisteredSystem& entry : registered_systems) {
         if (entry.request != request) continue;
+        if (scene.state->disposed) return;
         const auto& system = native_particle_system(entry.set_index, entry.system_index);
         if (system.disposed()) continue;
         const BillboardSystemHandle billboard = create_node_particle_billboard(engine, entry.set_index, entry.system_index);
         add_billboard_system(scene, billboard);
+        if (scene.state->disposed) return;
         if (entry.auto_start) system.start();
         scene.before_render.push_back([&engine, billboard, system = &system](double delta_ms) {
             if (!system->disposed()) {
@@ -2248,6 +2292,7 @@ double node_particle_2d_alive(int request, int bridge) {
     private assertBakeable(
         entry: NodeParticleSystemEmit,
         perFrameStep: boolean,
+        usesBillboard: boolean,
         refusalSite: string,
     ): void {
         // A registered system carries the pin's own per-frame callback,
@@ -2283,6 +2328,47 @@ double node_particle_2d_alive(int request, int bridge) {
                 "A node-particle texture block asked for a flipped upload; " +
                     `the reached atlas path uploads unflipped.${refusalSite}`,
             );
+        }
+        if (usesBillboard) {
+            if (entry.bake.isBillboardBased === false) {
+                throw new Error(
+                    "A node-particle billboard system with isBillboardBased = false " +
+                        "requires direction-aligned particle shader support, which is " +
+                        `not lowered.${refusalSite}`,
+                );
+            }
+            const mode = entry.bake.billboardMode;
+            if (mode === 2 || mode === 8 || mode === 9) {
+                throw new Error(
+                    `A node-particle billboard system with billboardMode = ${mode} ` +
+                        "requires specialized particle shader support, which is not " +
+                        `lowered.${refusalSite}`,
+                );
+            }
+            const usesParticleUbo =
+                entry.exactBlend && entry.bake.blendMode === 3;
+            if (!usesParticleUbo) {
+                const mask = entry.bake.textureMask;
+                if (
+                    mask &&
+                    (mask[0] !== 1 ||
+                        mask[1] !== 1 ||
+                        mask[2] !== 1 ||
+                        mask[3] !== 1)
+                ) {
+                    throw new Error(
+                        "A non-Multiply node-particle billboard system with a custom " +
+                            `textureMask is not lowered.${refusalSite}`,
+                    );
+                }
+                const pivot = entry.bake.translationPivot;
+                if (pivot && (pivot[0] !== 0 || pivot[1] !== 0)) {
+                    throw new Error(
+                        "A non-Multiply node-particle billboard system with a non-zero " +
+                            `translationPivot is not lowered.${refusalSite}`,
+                    );
+                }
+            }
         }
     }
 }
@@ -2435,10 +2521,17 @@ function bakedSystemRowCpp(
         sheet && sheet.cellWidth > 0 ? sheet.cellWidth : bake.texture!.width;
     const cellHeight =
         sheet && sheet.cellHeight > 0 ? sheet.cellHeight : bake.texture!.height;
+    const group = bake.renderingGroupId ?? 0;
+    const creationOrder = bake.creationOrder ?? index;
+    const mask = bake.textureMask ?? [1, 1, 1, 1];
+    const pivot = bake.translationPivot ?? [0, 0];
     return (
         `    {${bake.set}, ${bake.system}, ${bake.capacity}, ` +
         `${bake.blendMode}, ${entry.exactBlend}, ` +
         `${JSON.stringify(textureAsset)}, ` +
-        `${cellWidth}, ${cellHeight}, ${bake.alive}, render_columns_${index}, sprite_cells_${index}, ${bake.frames !== null}},`
+        `${cellWidth}, ${cellHeight}, ${bake.alive}, render_columns_${index}, sprite_cells_${index}, ${bake.frames !== null}, ` +
+        `${doubleLiteral(group)}, ${doubleLiteral(creationOrder)}, ` +
+        `Color4{${bakedFloatLiteral(mask[0])}, ${bakedFloatLiteral(mask[1])}, ${bakedFloatLiteral(mask[2])}, ${bakedFloatLiteral(mask[3])}}, ` +
+        `Vec2{${bakedFloatLiteral(pivot[0])}, ${bakedFloatLiteral(pivot[1])}}},`
     );
 }

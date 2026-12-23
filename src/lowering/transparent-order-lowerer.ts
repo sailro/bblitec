@@ -25,10 +25,18 @@ export function transparentOrderHeader(context: LoweringContext): string {
         comparator.file,
         comparator.declaration.body!.statements,
         {
-            calls: new Map(),
+            calls: new Map([
+                [
+                    "compareBindingOrder",
+                    ([left, right]) =>
+                        `compare_binding_order(${left}, ${right})`,
+                ],
+            ]),
             returnValue: (expression, lowerer) =>
                 lowerer.expression(expression!),
-            bindings: new Map([
+            bindings: new Map<string, PinnedBinding>([
+                ["a", { cpp: "a", type: "opaque" }],
+                ["b", { cpp: "b", type: "opaque" }],
                 ["a._sortDistance", scalar("a.distance")],
                 ["b._sortDistance", scalar("b.distance")],
                 ["a.renderable.order", scalar("a.order")],
@@ -76,23 +84,35 @@ export function transparentOrderHeader(context: LoweringContext): string {
                 },
             ],
             ["v", { cpp: "view", type: "f64-buffer" }],
+            [
+                "renderable._sortDistance",
+                {
+                    cpp: "(*fixed_distance)",
+                    type: "scalar",
+                    nullish: "!fixed_distance.has_value()",
+                },
+            ],
         ]),
     }).expression(assignments[0]!.right);
     return `#pragma once
 #include <bblite/js_data.hpp>
 #include <array>
+#include <optional>
 
 namespace bbl::upstream {
-// ${context.provenance(TASK, "compareTransparentBindings, sortTransparentBindings")}
-template<class Binding> inline double compare_transparent_order(const Binding& a, const Binding& b) {
-${compare}
-}
 // ${context.provenance(TASK, "compareBindingOrder")}
 template<class Left, class Right> inline double compare_binding_order(const Left& a, const Right& b) {
 ${compareOrder}
 }
-/** \`_sortDistance\` from a renderable's \`_worldCenter\`; \`center\` is null where it has none. */
-template<class View> inline double transparent_sort_distance(const std::array<double, 3>* center, const View& view) {
+// ${context.provenance(TASK, "compareTransparentBindings, sortTransparentBindings")}
+template<class Binding> inline double compare_transparent_order(const Binding& a, const Binding& b) {
+${compare}
+}
+/** \`_sortDistance\` from a renderable's \`_worldCenter\`, falling back to its fixed \`_sortDistance\` or 0. */
+template<class View> inline double transparent_sort_distance(
+    const std::array<double, 3>* center,
+    const View& view,
+    std::optional<double> fixed_distance = std::nullopt) {
     return ${distance};
 }
 } // namespace bbl::upstream

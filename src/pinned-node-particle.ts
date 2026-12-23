@@ -358,6 +358,13 @@ export interface NodeParticleSystemBake {
     capacity: number;
     /** The pin's numeric `system.blendMode`; `blendForMode` maps it. */
     blendMode: number;
+    /** SystemBlock render settings copied onto the particle system. */
+    billboardMode?: number;
+    isBillboardBased?: boolean;
+    renderingGroupId?: number;
+    creationOrder?: number;
+    translationPivot?: readonly [number, number];
+    textureMask?: readonly [number, number, number, number];
     /**
      * `system.updateSpeed` after the scene's own steps, and whether one more
      * `animateParticleSystem(system, 1)` left every column it reads
@@ -634,7 +641,7 @@ function buildCalls(sets: readonly NodeParticleSetRequest[]): string {
                 ...(set.camera
                     ? []
                     : [
-                          `    if ([...graphs[${index}].blocks.values()].some((b) => b.className === "UpdateFlowMapBlock")) { throw new Error("A flow-map node-particle build reads the scene's camera; this scene's camera is not a static arc-rotate construction."); }`,
+                          `    if ([...graphs[${index}].blocks.values()].some((b) => b.className === "UpdateFlowMapBlock" || b.className === "AlignAngleBlock" || (b.className === "ParticleInputBlock" && b.serialized?.systemSource === 4))) { throw new Error("A camera-dependent node-particle build (UpdateFlowMapBlock, AlignAngleBlock, or SYS_CAMERA_POSITION) reads the scene's camera through getNpeSceneSource; this scene's camera is not a static arc-rotate construction."); }`,
                       ]),
                 `    visits[${index}] = [];`,
                 `    graphs[${index}].blocks = recordVisits(graphs[${index}].blocks, visits[${index}]);`,
@@ -871,6 +878,12 @@ ${stepProgram(request.steps)}
             system: index,
             capacity: buffer.capacity,
             blendMode: system.blendMode,
+            billboardMode: system._billboardMode,
+            isBillboardBased: system._isBillboardBased,
+            renderingGroupId: system._renderingGroupId,
+            creationOrder: system._creationOrder,
+            translationPivot: [system._translationPivot.x, system._translationPivot.y],
+            textureMask: [system._textureMask.r, system._textureMask.g, system._textureMask.b, system._textureMask.a],
             updateSpeed: system.updateSpeed,
             stepIsIdentity: false,
             texture: system.texture
@@ -973,6 +986,11 @@ ${stepProgram(request.steps)}
                     updateSpeed: scalars.updateSpeed,
                     blendMode: scalars.blendMode,
                     targetStopDuration: scalars.targetStopDuration,
+                    billboardMode: scalars._billboardMode,
+                    isBillboardBased: scalars._isBillboardBased,
+                    renderingGroupId: scalars._renderingGroupId,
+                    translationPivot: [system._translationPivot.x, system._translationPivot.y],
+                    textureMask: [system._textureMask.r, system._textureMask.g, system._textureMask.b, system._textureMask.a],
                     updateSteps: system.updateSteps.length,
                     slots,
                     hooks,
@@ -1101,8 +1119,8 @@ export async function bakeNodeParticles(
         await cachedJsonBake<NodeParticleBake>(
             {
                 kind: "node-particle",
-                // 2: the bake reports live systems beside the frozen ones.
-                version: "2",
+                // 3: the bake carries SystemBlock render settings and creationOrder.
+                version: "3",
                 module: moduleIdentity(import.meta.url),
                 browser: true,
                 buildConditions: true,

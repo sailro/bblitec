@@ -36,8 +36,8 @@ namespace bbl::changed_center {
 ${billboardOrderHelpers(
     doctoredContext(
         "src/sprite/billboard-renderable.ts",
-        "center[2] = (minZ + maxZ) * 0.5",
-        "center[2] = (minZ + maxZ) * 0.25",
+        "center[2] = hasDrawable ? (minZ + maxZ) * 0.5 : 0",
+        "center[2] = hasDrawable ? (minZ + maxZ) * 0.25 : 0",
     ),
 )}
 }`,
@@ -97,7 +97,7 @@ test("billboard centers and mixed transparent draws preserve source distance and
             std::vector<Pass> passes{{{0}}};
             bbl::CameraRecord camera;
             auto order=merged(meshes,engine,passes,&camera,view);
-            assert(system.world_center[2]==10 && system.drawable_count==2);
+            assert(system.world_center[2]==10 && system.has_drawable);
             assert(order.size()==3 && order[0].kind==Kind::mesh && order[0].index==1);
             assert(order[1].kind==Kind::mesh && order[1].index==0 && order[2].kind==Kind::billboard);
             system.order=150;
@@ -125,9 +125,42 @@ test("billboard centers and mixed transparent draws preserve source distance and
             assert(camera_required);
             const auto single=bbl::pal::BorrowedDrawList{meshes.commands[0]};
             assert(single.commands.size()==1 && single.commands.data()==&meshes.commands[0]);
-            system.count=0; ++system.instance_version;
+            // Fixed _sortDistance (+Infinity / -Infinity): skips world_center, sorts
+            // group 0 (+Infinity) before transparent meshes and higher groups (-Infinity)
+            // after them, with equal-infinity NaN tie-breaking via compare_binding_order.
+            system.sort_distance = std::numeric_limits<double>::infinity();
+            system.world_center = {99, 99, 99};
+            system.order = 200.0 + 0.0 * std::pow(2.0, -32.0);
+            ++system.instance_version;
             bbl::upstream::refresh_billboard_world_center(system);
-            assert(system.world_center[2]==0 && system.drawable_count==0);
+            assert(system.has_drawable && system.world_center[2] == 99);
+            assert(bbl::upstream::transparent_sort_distance(nullptr, view, system.sort_distance) ==
+                   std::numeric_limits<double>::infinity());
+            assert(bbl::upstream::transparent_sort_distance(nullptr, view) == 0.0);
+            const auto base_system = system;
+            engine.billboard_systems.push_back(base_system);
+            engine.billboard_systems[1].order = 200.0 + 1.0 * std::pow(2.0, -32.0);
+            engine.billboard_systems.push_back(base_system);
+            engine.billboard_systems[2].sort_distance = -std::numeric_limits<double>::infinity();
+            engine.billboard_systems[2].order = 201.0;
+            engine.billboard_systems.push_back(base_system);
+            engine.billboard_systems[3].sort_distance = -std::numeric_limits<double>::infinity();
+            engine.billboard_systems[3].order = 202.0;
+            std::vector<Pass> grouped{{{3}}, {{1}}, {{2}}, {{0}}};
+            order = merged(meshes, engine, grouped, &camera, view);
+            assert(order.size() == 6);
+            // Group 0 (+Inf) in ascending creation order, then meshes (20 then 10), then groups 1 & 2 (-Inf).
+            assert(order[0].kind == Kind::billboard && order[0].index == 3);
+            assert(order[1].kind == Kind::billboard && order[1].index == 1);
+            assert(order[2].kind == Kind::mesh && order[2].index == 1);
+            assert(order[3].kind == Kind::mesh && order[3].index == 0);
+            assert(order[4].kind == Kind::billboard && order[4].index == 2);
+            assert(order[5].kind == Kind::billboard && order[5].index == 0);
+            auto& first_system = engine.billboard_systems[0];
+            first_system.sort_distance.reset();
+            first_system.count=0; ++first_system.instance_version;
+            bbl::upstream::refresh_billboard_world_center(first_system);
+            assert(first_system.world_center[2]==0 && !first_system.has_drawable);
             order=merged(meshes,engine,passes,nullptr,view);
             assert(order.size()==2 && order[0].index==0);
             bbl::BillboardSystemOptions options{};
