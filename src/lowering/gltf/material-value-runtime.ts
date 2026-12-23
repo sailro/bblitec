@@ -32,7 +32,7 @@ public:
     GltfPbrValue(const char* value) : value_(std::string{value}) {}
     GltfPbrValue(std::string value) : value_(std::move(value)) {}
     GltfPbrValue(GltfMaterialImage value) : value_(value ? Storage{std::move(value)} : Storage{nullptr}) {}
-    GltfPbrValue(const ts::JsonValue& value);
+    GltfPbrValue(ts::JsonValue value);
     GltfPbrValue(const std::optional<ts::JsonValue>& value);
     GltfPbrValue(const std::vector<double>& value);
     GltfPbrValue(std::shared_ptr<std::vector<double>> value) : value_(value ? Storage{std::move(value)} : Storage{nullptr}) {}
@@ -74,12 +74,12 @@ struct GltfPbrObject {
     std::map<std::string, GltfPbrValue, std::less<>> fields;
     std::optional<GltfMaterialTexture> texture;
 };
-GltfPbrValue::GltfPbrValue(const ts::JsonValue& value) {
+GltfPbrValue::GltfPbrValue(ts::JsonValue value) {
     if (value.is_null()) value_ = nullptr;
     else if (value.is_number()) value_ = value.as_number();
     else if (value.is_boolean()) value_ = value.as_boolean();
     else if (value.is_string()) value_ = std::string(value.as_string_view());
-    else value_ = std::make_shared<const ts::JsonValue>(value);
+    else value_ = std::make_shared<const ts::JsonValue>(std::move(value));
 }
 GltfPbrValue::GltfPbrValue(const std::optional<ts::JsonValue>& value) {
     if (value) *this = GltfPbrValue{*value};
@@ -171,7 +171,7 @@ GltfPbrValue GltfPbrValue::get(std::string_view key, bool optional) const {
         return GltfPbrValue{double(size())};
     if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_)) {
         if ((*source)->is_object()) {
-            if (const auto found = (*source)->member(key)) return GltfPbrValue{*found};
+            if (auto found = (*source)->member(key)) return GltfPbrValue{std::move(*found)};
         }
         return {};
     }

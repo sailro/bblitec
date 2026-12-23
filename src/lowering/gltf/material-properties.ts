@@ -1,10 +1,4 @@
 import ts from "typescript";
-import {
-    asObject,
-    asRecords,
-    asStrings,
-    type JsonObject,
-} from "../../json-fields.js";
 import { LoweringContext } from "../context.js";
 import { moduleCppStem } from "../../cpp-literals.js";
 import {
@@ -19,61 +13,9 @@ import { lowerGltfExtensionImages } from "./extension-images.js";
 import { lowerGltfOrmComposition } from "./orm-composition.js";
 import { lowerPbrSceneHookRegistry } from "../pbr-scene-hooks.js";
 
-const SPEC_GLOSS_EXTENSION = "KHR_materials_pbrSpecularGlossiness";
-
 /** Shared refusal for spec-gloss materials that repack a UV0 AO-only texture. */
 export const SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED =
     "glTF spec-gloss AO-only occlusion repacking is unsupported.";
-
-/**
- * Refuses glTF documents that trigger `gltf-ext-spec-gloss.ts`'s AO-only UV0
- * occlusion repacking (`!specGloss && !occlusionTexCoord && occlusionImage`),
- * naming `label` before packaging reaches `materialSubjects`.
- */
-export function assertNoUnsupportedSpecGlossOcclusion(
-    document: JsonObject,
-    label?: string,
-): void {
-    if (!asStrings(document["extensionsUsed"]).includes(SPEC_GLOSS_EXTENSION))
-        return;
-    const textures = Array.isArray(document["textures"])
-        ? document["textures"]
-        : [];
-    const hasImage = (slot: unknown): boolean => {
-        const info = asObject(slot);
-        if (!info || typeof info["index"] !== "number") return false;
-        const texture = asObject(textures[info["index"]]);
-        if (!texture) return false;
-        const extensions = asObject(texture["extensions"]);
-        const source =
-            asObject(extensions?.["EXT_texture_webp"])?.["source"] ??
-            asObject(extensions?.["KHR_texture_basisu"])?.["source"] ??
-            texture["source"];
-        return typeof source === "number";
-    };
-    for (const material of asRecords(document["materials"])) {
-        const sg = asObject(
-            asObject(material["extensions"])?.[SPEC_GLOSS_EXTENSION],
-        );
-        if (!sg) continue;
-        const occlusion = asObject(material["occlusionTexture"]);
-        const occlusionTexCoord =
-            typeof occlusion?.["texCoord"] === "number"
-                ? occlusion["texCoord"]
-                : 0;
-        if (
-            !hasImage(sg["specularGlossinessTexture"]) &&
-            occlusionTexCoord === 0 &&
-            hasImage(occlusion)
-        ) {
-            throw new Error(
-                label
-                    ? `${label}: ${SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED}`
-                    : SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED,
-            );
-        }
-    }
-}
 
 const setters = [
     ["set-clearcoat", "setPbrClearCoat"],

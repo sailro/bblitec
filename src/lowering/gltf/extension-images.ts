@@ -75,8 +75,8 @@ export function lowerGltfExtensionImages(
                     "Variant image environment",
                 );
                 return [
-                    `${indent}return [&json, &imageCache, resolve_image](const std::optional<ts::JsonValue>& info) {
-                    return make_gltf_image_fetcher(json, imageCache, resolve_image)(info);
+                    `${indent}return [&textures, &imageCache, resolve_image](const std::optional<ts::JsonValue>& info) {
+                    return make_gltf_image_fetcher(textures, imageCache, resolve_image)(info);
                 };`,
                 ];
             },
@@ -98,8 +98,8 @@ export function lowerGltfExtensionImages(
                 "Expected lazy extension image fetcher declaration.",
             );
         setup = `    auto cache = std::make_shared<GltfMaterialImageCache>();
-    return [&json, cache = std::move(cache), resolve_image](const std::optional<ts::JsonValue>& info) {
-        return make_gltf_image_fetcher(json, *cache, resolve_image)(info);
+    return [&textures, cache = std::move(cache), resolve_image](const std::optional<ts::JsonValue>& info) {
+        return make_gltf_image_fetcher(textures, *cache, resolve_image)(info);
     };`;
     }
     const variables = context.findNodes(
@@ -293,7 +293,7 @@ export function lowerGltfExtensionImages(
     return `${variant ? "" : "using GltfImageFetcher = std::function<GltfMaterialImagePromise(const std::optional<ts::JsonValue>&)>;"}
 // ${context.provenance(module, owner)}
 template<class ResolveImage> GltfImageFetcher make_${prefix}_image_fetcher(
-    const ts::JsonValue& json, ${variant ? "GltfMaterialImageCache& imageCache, " : ""}ResolveImage resolve_image) {
+    const JsonArray& textures, ${variant ? "GltfMaterialImageCache& imageCache, " : ""}ResolveImage resolve_image) {
 ${setup}
 }
 // ${context.provenance(module, owner)}

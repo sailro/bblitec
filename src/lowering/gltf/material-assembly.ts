@@ -46,7 +46,6 @@ export function lowerGltfMaterialAssembly(context: LoweringContext): string {
             declaration,
             "Expected the five core material inputs.",
         );
-    objects.set(parameters[0]!, "json");
     bindings.set(parameters[2]!, { cpp: "material_index", type: "index" });
     const jsonPath = (expression: ts.Expression): string | undefined => {
         const keys: string[] = [];
@@ -243,7 +242,7 @@ export function lowerGltfMaterialAssembly(context: LoweringContext): string {
                     statement,
                 );
                 return [
-                    `${indent}const std::optional<ts::JsonValue> ${name} = gltf_material_at(json, ${lowerer.expression(initializer.argumentExpression)});`,
+                    `${indent}const std::optional<ts::JsonValue> ${name} = gltf_material_at(materials, ${lowerer.expression(initializer.argumentExpression)});`,
                 ];
             }
             if (
@@ -279,7 +278,7 @@ export function lowerGltfMaterialAssembly(context: LoweringContext): string {
                 );
                 imageFetchers.add(name);
                 return [
-                    `${indent}const auto ${name} = make_gltf_image_fetcher(json, image_cache, resolve_image);`,
+                    `${indent}const auto ${name} = make_gltf_image_fetcher(textures, image_cache, resolve_image);`,
                 ];
             }
             return undefined;
@@ -377,7 +376,7 @@ export function lowerGltfMaterialAssembly(context: LoweringContext): string {
                     `getTextureImageIndex(json.textures[${texture.text}.index])`,
                     "Material image source selection",
                 );
-                return 'texture_image_index(gltf_array_at(json, "textures", gltf_checked_index(gltf_json_number(gltf_json_path(*texture_info, {"index"})))))';
+                return 'texture_image_index(textures.at(gltf_checked_index(gltf_json_number(gltf_json_path(*texture_info, {"index"})))))';
             }
             if (
                 ts.isBinaryExpression(node) &&
@@ -444,11 +443,9 @@ using GltfMaterialImageCache = std::unordered_map<std::size_t, GltfMaterialImage
 struct GltfCoreMaterial {
 ${[...fields].map(([name, type]) => `    ${type} ${name}{};`).join("\n")}
 };
-std::optional<ts::JsonValue> gltf_material_at(const ts::JsonValue& json, std::size_t index) {
-    const auto materials = optional(json, "materials");
-    if (!materials || materials->is_null() || index >= materials->array_size()) return std::nullopt;
-    auto value = materials->array_at(index);
-    return value.is_null() ? std::nullopt : std::optional<ts::JsonValue>{std::move(value)};
+std::optional<ts::JsonValue> gltf_material_at(const JsonArray& materials, std::size_t index) {
+    if (index >= materials.size() || materials[index].is_null()) return std::nullopt;
+    return materials[index];
 }
 ts::JsonValue gltf_material_object(const std::optional<ts::JsonValue>& value) {
     if (!value || value->is_null()) return ts::JsonValue(ts::JsonValue::Storage{ts::JsonValue::Object{}});
@@ -466,14 +463,14 @@ GltfMaterialImagePromise gltf_cached_material_image(GltfMaterialImageCache& cach
 }
 // ${context.provenance(module, "makeImageFetcher")}
 template <typename ResolveImage>
-auto make_gltf_image_fetcher(const ts::JsonValue& json, GltfMaterialImageCache& image_cache, ResolveImage& resolve_image) {
+auto make_gltf_image_fetcher(const JsonArray& textures, GltfMaterialImageCache& image_cache, ResolveImage& resolve_image) {
     return [&](const std::optional<ts::JsonValue>& texture_info) -> GltfMaterialImagePromise {
 ${fetchBody}
     };
 }
 // ${context.provenance(module, "assembleMaterial")}
 template <typename ResolveImage>
-GltfCoreMaterial assemble_gltf_material(const ts::JsonValue& json, std::size_t material_index,
+GltfCoreMaterial assemble_gltf_material(const JsonArray& materials, const JsonArray& textures, std::size_t material_index,
     GltfMaterialImageCache& image_cache, ResolveImage& resolve_image) {
 ${body}
 }`;

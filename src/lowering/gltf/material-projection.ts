@@ -517,21 +517,20 @@ GltfMaterialImage gltf_document_image(const JsonArray& images, std::size_t index
  * candidate; one that fails to assemble composes nothing ahead.
  */
 std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(
-    const ts::JsonValue& document,
+    const JsonArray& materials,
+    const JsonArray& textures,
     const JsonArray& images,
     std::vector<GltfLoadPromise<GltfCoreMaterial>>* assembled_out = nullptr) {
     std::set<std::pair<std::size_t, std::size_t>> pairs;
     GltfMaterialImageCache image_cache;
     const auto resolve_image = [&](std::size_t index) { return gltf_document_image(images, index); };
-    const auto materials_value = optional(document, "materials");
-    const std::size_t material_count = materials_value && !materials_value->is_null() ? materials_value->array_size() : 0;
     if (assembled_out) {
         assembled_out->clear();
-        assembled_out->reserve(material_count);
+        assembled_out->reserve(materials.size());
     }
-    for (std::size_t material = 0; material < material_count; ++material) {
+    for (std::size_t material = 0; material < materials.size(); ++material) {
         auto core = GltfLoadPromise<GltfCoreMaterial>::settle([&] {
-            return assemble_gltf_material(document, material, image_cache, resolve_image);
+            return assemble_gltf_material(materials, textures, material, image_cache, resolve_image);
         });
         if (core.fulfilled()) {
             const auto& mr = core.get()._metallicRoughnessImage;
@@ -617,7 +616,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
     context.base_color_definition = base_color_definition;
     context.base_color_module = base_color_module;
     const auto upload_texture = [&](GltfMaterialImage bitmap, bool encoded) {
-        return GltfMaterialTexture{std::move(bitmap), encoded, std::nullopt, std::nullopt, sampler_context->default_sampler};
+        return gltf_uploaded_texture(std::move(bitmap), encoded, sampler_context->default_sampler);
     };
     const auto decode = [&](const GltfMaterialImage& image) {
         if (image->decoded) return *image->decoded;
@@ -635,17 +634,11 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
     const auto wrap_texture = [&](GltfMaterialTexture texture, const GltfPbrValue& selected) {
         return wrap(gltf_wrap_material_texture(std::move(texture), selected.source()));
     };
-    const std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> upload_sampler_for = sampled_material
-        ? std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)>(
-              [sampler_context](const std::optional<ts::JsonValue>& info) { return sampler_context->resolve(info); })
-        : std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)>{};
+    const auto sampler_for = gltf_context_sampler_for(sampled_material ? sampler_context : nullptr);
     context.upload_image = [&](const GltfPbrValue& image, bool srgb, const GltfPbrValue& info) {
-        const auto upload = [&](GltfMaterialImage bitmap, bool encoded, GltfMaterialSampler sampler) {
-            return GltfMaterialTexture{std::move(bitmap), encoded, std::nullopt, std::nullopt, std::move(sampler)};
-        };
         return variant_material
-            ? gltf_variant_upload_image(image, srgb, info, upload_sampler_for, sampler_context->default_sampler, upload, wrap_texture)
-            : gltf_extension_upload_image(image, srgb, info, upload_sampler_for, sampler_context->default_sampler, upload, wrap_texture);
+            ? gltf_variant_upload_image(image, srgb, info, sampler_for, sampler_context->default_sampler, gltf_uploaded_texture, wrap_texture)
+            : gltf_extension_upload_image(image, srgb, info, sampler_for, sampler_context->default_sampler, gltf_uploaded_texture, wrap_texture);
     };
     const auto supplied_textures = [](const GltfPbrValue& layers) {
         GltfPbrTextures supplied;

@@ -70,18 +70,15 @@ std::size_t gltf_checked_index(double value) {
         throw std::runtime_error("Invalid glTF index.");
     return static_cast<std::size_t>(value);
 }
-JsonArray gltf_array_or_empty(const ts::JsonValue& object, std::string_view key) {
+JsonArray json_array(const ts::JsonValue& value) {
     JsonArray result;
-    const auto value = optional(object, key);
-    if (!value || value->is_null()) return result;
-    result.reserve(value->array_size());
-    value->for_each_element([&](const ts::JsonValue& element) { result.push_back(element); });
+    result.reserve(value.array_size());
+    value.for_each_element([&](auto&& element) { result.push_back(std::forward<decltype(element)>(element)); });
     return result;
 }
-ts::JsonValue gltf_array_at(const ts::JsonValue& object, std::string_view key, std::size_t index) {
+JsonArray gltf_array_or_empty(const ts::JsonValue& object, std::string_view key) {
     const auto value = optional(object, key);
-    if (!value || value->is_null()) throw std::out_of_range("glTF array is empty.");
-    return value->array_at(index);
+    return value && !value->is_null() ? json_array(*value) : JsonArray{};
 }
 // ${context.provenance(module, "getTextureImageIndex")}
 std::size_t texture_image_index(const ts::JsonValue& texture) {

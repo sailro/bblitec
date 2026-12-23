@@ -126,11 +126,11 @@ int main() {
     nlohmann::json cases; std::ifstream("cases.json") >> cases;
     const auto reject=[](auto operation) { bool rejected=false; try { operation(); } catch(const std::exception&) { rejected=true; } assert(rejected); };
     for(std::size_t row=0;row<cases.at("inputs").size();++row) {
-        const auto json=ts::JsonValue::from_native(cases.at("inputs")[row]);
-        const auto parents=build_gltf_parents(json);
+        const auto nodes=gltf_array_or_empty(ts::JsonValue::from_native(cases.at("inputs")[row]), "nodes");
+        const auto parents=build_gltf_parents(nodes);
         validate_gltf_parents(parents);
         assert(parents==cases.at("parents")[row].get<std::vector<int>>());
-        assert(changed_parents(json)==cases.at("changedParents")[row].get<std::vector<int>>());
+        assert(changed_parents(nodes)==cases.at("changedParents")[row].get<std::vector<int>>());
         for (std::size_t child=0;child<parents.size();++child) assert(find_gltf_parent(parents, double(child)) == parents[child]);
     }
     for(std::size_t row=0;row<cases.at("textures").size();++row) {
@@ -139,13 +139,13 @@ int main() {
         assert(changed_texture(texture)==cases.at("textureOutputs")[row][1].get<std::size_t>());
     }
     const auto emptyObject=ts::json_parse("{}");
-    assert(build_gltf_parents(emptyObject).empty());
+    assert(build_gltf_parents(gltf_array_or_empty(emptyObject, "nodes")).empty());
     const auto nullNodes=ts::json_parse(R"({"nodes":null})");
-    assert(build_gltf_parents(nullNodes).empty());
+    assert(build_gltf_parents(gltf_array_or_empty(nullNodes, "nodes")).empty());
     const auto cycle=ts::json_parse(R"({"nodes":[{"children":[1]},{"children":[0]}]})");
-    reject([&]{validate_gltf_parents(build_gltf_parents(cycle));});
+    reject([&]{validate_gltf_parents(build_gltf_parents(gltf_array_or_empty(cycle, "nodes")));});
     const auto invalid=ts::json_parse(R"({"nodes":[{"children":[2]}]})");
-    reject([&]{build_gltf_parents(invalid);});
+    reject([&]{build_gltf_parents(gltf_array_or_empty(invalid, "nodes"));});
     const auto malformed=ts::json_parse("[1,2,3]");
     reject([&]{gltf_matrix_from_json(&malformed);});
     reject([&]{gltf_matrix_from_json(nullptr);});

@@ -210,6 +210,7 @@ test(
             std::ifstream("cases.json") >> cases;
             for (const auto& row : cases) {
                 const auto json = ts::JsonValue::from_native(row.at("input"));
+                const auto materials = gltf_array_or_empty(json, "materials"), textures = gltf_array_or_empty(json, "textures");
                 ${contexts
                     .map(
                         (_context, variant) => `{
@@ -222,7 +223,7 @@ test(
                     };
                     for (std::size_t index = 0; index < row.at("indices").size(); ++index) {
                         const auto source_index = row.at("indices")[index].get<std::size_t>();
-                        const auto actual = assemble_gltf_material(json, source_index, cache, resolve_image);
+                        const auto actual = assemble_gltf_material(materials, textures, source_index, cache, resolve_image);
                         const auto& expected = row.at("outputs")[${variant}].at("materials")[index];
                         ${fields.map((field) => `assert(nlohmann::json(actual.${field}) == expected.at("${field}"));`).join("\n")}
                         ${images
@@ -234,7 +235,7 @@ test(
                                 assert(actual.${field} == cache.at(actual.${field}->index).get()); }`,
                             )
                             .join("\n")}
-                        assert(actual._rawMatDef == gltf_material_at(json, source_index));
+                        assert(actual._rawMatDef == gltf_material_at(materials, source_index));
                     }
                     assert(nlohmann::json(reads) == row.at("outputs")[${variant}].at("reads"));
                 }`,
@@ -600,6 +601,7 @@ test(
             nlohmann::json cases;
             std::ifstream("cases.json") >> cases;
             const auto json = ts::JsonValue::from_native(cases.at("input"));
+            const auto material_json = gltf_array_or_empty(json, "materials"), texture_json = gltf_array_or_empty(json, "textures");
             ${contexts
                 .map(
                     (_context, variant) => `{
@@ -611,7 +613,7 @@ test(
                 const auto& expected = cases.at("rows")[${variant}].at("expected");
                 Engine engine;
                 for (std::size_t index = 0; index < expected.size(); ++index) {
-                    const auto core = assemble_gltf_material(json, index, cache, resolve_image);
+                    const auto core = assemble_gltf_material(material_json, texture_json, index, cache, resolve_image);
                     const std::array built{gltf_default_pbr_textures(core), gltf_default_pbr_textures_ext(core)};
                     for (std::size_t path = 0; path < built.size(); ++path) {
                         const auto& textures = built[path];
@@ -631,7 +633,7 @@ test(
                     const auto count = engine.materials.size();
                     try {
                         const auto handle = load_material(engine, gltf_material_object(core._rawMatDef), core, {}, {}, {}, {},
-                            gltf_array_or_empty(json, "textures"), gltf_array_or_empty(json, "samplers"), GltfImageFetcher{}, false,
+                            texture_json, gltf_array_or_empty(json, "samplers"), GltfImageFetcher{}, false,
                             GltfPbrValue::array({}), true, true, true);
                         assert(!invalid && handle.value == count);
                     } catch (const std::runtime_error&) { assert(invalid && engine.materials.size() == count); continue; }

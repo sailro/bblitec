@@ -20,6 +20,7 @@ import {
     expressionSome,
     forEachShaderStatement,
     mapShaderExpression,
+    mapShaderStatements,
     reflectWgslModule,
     rootPathName,
     statementExpressions,
@@ -2914,83 +2915,33 @@ function readsName(expression: ShaderExpression, name: string): boolean {
     );
 }
 
+/** Whether `statement` binds the output index an atomic append yields. */
+function isAtomicAppend(statement: ShaderStatement): boolean {
+    return (
+        statement.kind === "let" &&
+        expressionSome(
+            statement.value,
+            (node) => node.kind === "call" && node.name === "atomicAdd",
+        )
+    );
+}
+
 /**
- * Rewrites every identifier reference in `statements` through `rename`.
- * Returns `undefined` when an unhandled statement kind (e.g. a loop) would
- * leave nested references unrenamed.
+ * Renames the free references to `from`. Returns `undefined` when the
+ * statements declare `to` themselves, which would capture a renamed reference.
  */
-function renameCullIdentifiers(
+function renameFreeName(
     statements: readonly ShaderStatement[],
-    rename: ReadonlyMap<string, string>,
-): ShaderStatement[] | undefined {
-    if (rename.size === 0) return [...statements];
-    const mapExpr = (expression: ShaderExpression): ShaderExpression =>
-        mapShaderExpression(expression, (node) => {
-            if (node.kind !== "path" || node.parts.length === 0) return node;
-            const mapped = rename.get(node.parts[0]!);
-            return mapped === undefined
-                ? node
-                : { kind: "path", parts: [mapped, ...node.parts.slice(1)] };
-        });
-    const mapList = (
-        list: readonly ShaderStatement[],
-    ): ShaderStatement[] | undefined => {
-        const out: ShaderStatement[] = [];
-        for (const item of list) {
-            const mapped = mapStmt(item);
-            if (!mapped) return undefined;
-            out.push(mapped);
-        }
-        return out;
-    };
-    const mapStmt = (
-        statement: ShaderStatement,
-    ): ShaderStatement | undefined => {
-        switch (statement.kind) {
-            case "let":
-            case "const":
-                return { ...statement, value: mapExpr(statement.value) };
-            case "var":
-                return statement.value
-                    ? { ...statement, value: mapExpr(statement.value) }
-                    : statement;
-            case "assign":
-                return {
-                    ...statement,
-                    target: mapExpr(statement.target),
-                    value: mapExpr(statement.value),
-                };
-            case "increment":
-                return { ...statement, target: mapExpr(statement.target) };
-            case "expression":
-                return { ...statement, value: mapExpr(statement.value) };
-            case "return":
-                return statement.value
-                    ? { ...statement, value: mapExpr(statement.value) }
-                    : statement;
-            case "block": {
-                const body = mapList(statement.statements);
-                return body ? { ...statement, statements: body } : undefined;
-            }
-            case "if": {
-                const thenArm = mapList(statement.statements);
-                const elseArm = statement.alternative
-                    ? mapList(statement.alternative)
-                    : undefined;
-                if (!thenArm || (statement.alternative && !elseArm))
-                    return undefined;
-                return {
-                    ...statement,
-                    condition: mapExpr(statement.condition),
-                    statements: thenArm,
-                    ...(elseArm ? { alternative: elseArm } : {}),
-                };
-            }
-            default:
-                return undefined;
-        }
-    };
-    return mapList(statements);
+    from: string,
+    to: string,
+): readonly ShaderStatement[] | undefined {
+    if (from === to) return statements;
+    if (declaredLocalNames(statements).has(to)) return undefined;
+    return mapShaderStatements(statements, (node, bound) =>
+        node.kind === "path" && node.parts[0] === from && !bound.has(from)
+            ? { ...node, parts: [to, ...node.parts.slice(1)] }
+            : node,
+    );
 }
 
 /**
@@ -3062,17 +3013,7 @@ function expandCullEntry(
     statements: readonly ShaderStatement[];
     inlinedHelper?: WgslFunctionDeclaration;
 } {
-    if (
-        statements.some(
-            (statement) =>
-                statement.kind === "let" &&
-                expressionSome(
-                    statement.value,
-                    (node) => node.kind === "call" && node.name === "atomicAdd",
-                ),
-        )
-    )
-        return { statements };
+    if (statements.some(isAtomicAppend)) return { statements };
 
     let callIndex = -1;
     let helperName: string | undefined;
@@ -3111,23 +3052,13 @@ function expandCullEntry(
 
     const helper = helperName ? helpers.get(helperName) : undefined;
     if (!helper || helper.parameters.length !== 1) return { statements };
-    const paramName = helper.parameters[0]!.name;
-    const helperBody =
-        paramName === instanceName
-            ? helper.statements
-            : renameCullIdentifiers(
-                  helper.statements,
-                  new Map([[paramName, instanceName]]),
-              );
-    if (!helperBody) return { statements };
-    const append = helperBody.findIndex(
-        (statement) =>
-            statement.kind === "let" &&
-            expressionSome(
-                statement.value,
-                (node) => node.kind === "call" && node.name === "atomicAdd",
-            ),
+    const helperBody = renameFreeName(
+        helper.statements,
+        helper.parameters[0]!.name,
+        instanceName,
     );
+    if (!helperBody) return { statements };
+    const append = helperBody.findIndex(isAtomicAppend);
     const output = helperBody[append];
     const finalReturn = helperBody.at(-1);
     if (
@@ -3145,13 +3076,9 @@ function expandCullEntry(
     const postHelper = helperBody.slice(append + 1, -1);
     if (statementsSome(postHelper, (s) => s.kind === "return"))
         return { statements };
-    const renamedTrailing =
-        boundOutput && boundOutput !== output.name
-            ? renameCullIdentifiers(
-                  trailing,
-                  new Map([[boundOutput, output.name]]),
-              )
-            : trailing;
+    const renamedTrailing = boundOutput
+        ? renameFreeName(trailing, boundOutput, output.name)
+        : trailing;
     if (!renamedTrailing) return { statements };
     return {
         statements: [
@@ -3168,7 +3095,7 @@ function expandCullEntry(
 /** Whether a post-append statement only mutates a local record alias (e.g. VAT source-slot tagging). */
 function mutatesOnlyAliases(
     statement: ShaderStatement,
-    aliases: ReadonlySet<string>,
+    aliases: ReadonlyMap<string, string>,
 ): boolean {
     if (
         statement.kind === "assign" &&
@@ -3257,14 +3184,7 @@ export function composeInstanceCull(
             instance.name,
         );
         const entryStatements = expanded.statements;
-        const append = entryStatements.findIndex(
-            (statement) =>
-                statement.kind === "let" &&
-                expressionSome(
-                    statement.value,
-                    (node) => node.kind === "call" && node.name === "atomicAdd",
-                ),
-        );
+        const append = entryStatements.findIndex(isAtomicAppend);
         const output = entryStatements[append];
         if (output?.kind !== "let") continue;
         // Track pre-append locals initialized from a source record (`var instance = srcMatrices[i]`).
@@ -3283,13 +3203,12 @@ export function composeInstanceCull(
                     statement.value.expression.parts[0]!,
                 );
         }
-        const aliasNames = new Set(aliases.keys());
         // Everything after the append has to be a copy of one record (directly or
         // via a pre-append alias) or a local-only transform of an aliased record.
         const copied = new Map<InstanceRecord, string>();
         const copies = entryStatements.slice(append + 1);
         const recognized = copies.every((copy) => {
-            if (mutatesOnlyAliases(copy, aliasNames)) return true;
+            if (mutatesOnlyAliases(copy, aliases)) return true;
             if (
                 copy.kind !== "assign" ||
                 copy.operator !== undefined ||

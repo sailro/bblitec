@@ -11,7 +11,6 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
         "buildParentMap",
     );
     const mapBindings = new Map<string, PinnedBinding>([
-        ["json", { cpp: "json", type: "opaque" }],
         ["parentMap", { cpp: "parents", type: "opaque" }],
         ["nodes", { cpp: "nodes", type: "opaque" }],
         [
@@ -39,8 +38,6 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
         calls: new Map(),
 
         expression(node, lowerer) {
-            if (context.expressionMatchesShape(node, "json.nodes ?? []"))
-                return 'gltf_array_or_empty(json, "nodes")';
             if (
                 ts.isPropertyAccessExpression(node) &&
                 node.name.text === "children" &&
@@ -78,15 +75,16 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
                     "new Map<number, number>()",
                     "glTF parent map allocation",
                 );
-                return [
-                    `${indent}const auto nodes_value = optional(json, "nodes");`,
-                    `${indent}std::vector<int> parents(nodes_value && !nodes_value->is_null() ? nodes_value->array_size() : 0, -1);`,
-                ];
+                return [`${indent}std::vector<int> parents(nodes.size(), -1);`];
             }
-            if (name === "nodes")
-                return [
-                    `${indent}const auto nodes = ${lowerer.expression(variable.initializer)};`,
-                ];
+            if (name === "nodes") {
+                context.assertExpressionShape(
+                    variable.initializer,
+                    "json.nodes ?? []",
+                    "glTF parent map node list",
+                );
+                return [];
+            }
             if (name === "children")
                 return [
                     `${indent}const auto children = ${lowerer.expression(variable.initializer)};`,
@@ -126,7 +124,7 @@ void set_gltf_parent(std::vector<int>& parents, double child, double parent) {
         throw std::runtime_error("Invalid glTF parent index.");
     parents.at(static_cast<std::size_t>(child)) = static_cast<int>(parent);
 }
-std::vector<int> build_gltf_parents(const ts::JsonValue& json) {
+std::vector<int> build_gltf_parents(const JsonArray& nodes) {
 ${mapBody}
 }
 double find_gltf_parent(const std::vector<int>& parents, double child_index) {

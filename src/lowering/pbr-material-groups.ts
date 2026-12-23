@@ -2140,64 +2140,14 @@ function lowerPbrRuntimeDispatch(context: LoweringContext): string {
         "moveRuntimeMeshToGroup(scene, builder, mesh);",
         "Runtime group membership move",
     );
-    const preBuiltDefer = lowerPinnedBody(b.file, [preBuiltBranch], {
-        bindings: new Map([
-            [
-                "scene._built",
-                { cpp: "scene.state->material_groups_built", type: "bool" },
-            ],
-            [
-                "scene._groups.get(builder)?.r",
-                {
-                    cpp: "[&] { const auto current = scene_material_group(scene, builder); return current && current->rebuild_ready; }()",
-                    type: "bool",
-                },
-            ],
-        ]),
-        calls: new Map(),
-        statement(node, _numeric, indent) {
-            if (ts.isVariableStatement(node)) return [];
-            if (ts.isExpressionStatement(node)) {
-                if (
-                    context.expressionMatchesShape(
-                        node.expression,
-                        "scene._meshDisposables.delete(mesh)",
-                    )
-                )
-                    return [];
-                if (
-                    context.expressionMatchesShape(
-                        node.expression,
-                        "retireMeshRenderable(scene, mesh, disposers)",
-                    )
-                )
-                    return [
-                        `${indent}std::erase_if(scene.state->material_outputs, [mesh](const auto& output) { return output->mesh == mesh; });`,
-                    ];
-                if (
-                    context.expressionMatchesShape(
-                        node.expression,
-                        "moveRuntimeMeshToGroup(scene, builder, mesh)",
-                    )
-                )
-                    return [
-                        `${indent}(void)move_runtime_mesh_to_group(scene, builder, mesh);`,
-                    ];
-            }
-            return undefined;
-        },
-        returnValue(expression) {
-            if (
-                !expression ||
-                !context.expressionMatchesShape(expression, "Promise.resolve()")
-            )
-                context.contractError(
-                    expression ?? preBuiltBranch,
-                    "Expected resolved pre-built deferral return.",
-                );
-            return "";
-        },
-    });
+    const preBuiltDefer = `    if (!scene.state->material_groups_built) {
+        const auto current = scene_material_group(scene, builder);
+        if (!current || !current->rebuild_ready) {
+            std::erase_if(scene.state->material_outputs, [mesh](const auto& output) { return output->mesh == mesh; });
+            (void)move_runtime_mesh_to_group(scene, builder, mesh);
+            return;
+        }
+    }`;
     // `hooks._n` is the full PBR group rebuild not yet dispatched: every PBR
     // request of one synchronous drain joins the first one's. The native drain
     // dispatches its whole batch at once, so that slot is "a full rebuild is

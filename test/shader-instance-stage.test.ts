@@ -885,8 +885,8 @@ fn compact(i: u32) -> u32 {
     }
 });
 
-test("refuses compact() helper expansion when identifier renaming encounters an unsupported loop statement", () => {
-    const compactWithLoop = `
+test("renames a compact() helper parameter through loops unless a helper local would capture it", () => {
+    const compactWithLoop = (counter: string) => `
 struct CullParams { planes: array<vec4<f32>, 6>, meshWorld: mat4x4<f32>, localSphere: vec4<f32>, count: u32, boundsPad: f32, vat: u32 };
 @group(0) @binding(0) var<storage, read> srcMatrices: array<mat4x4<f32>>;
 @group(0) @binding(1) var<storage, read_write> dstMatrices: array<mat4x4<f32>>;
@@ -894,7 +894,7 @@ struct CullParams { planes: array<vec4<f32>, 6>, meshWorld: mat4x4<f32>, localSp
 @group(0) @binding(3) var<uniform> params: CullParams;
 fn compact(idx: u32) -> u32 {
     var instance = srcMatrices[idx];
-    for (var k = 0u; k < 1u; k = k + 1u) {
+    for (var ${counter} = 0u; ${counter} < 1u; ${counter} = ${counter} + 1u) {
         instance[0][0] = instance[0][0] + f32(idx);
     }
     let outIndex = atomicAdd(&args[1], 1u);
@@ -907,16 +907,21 @@ fn compact(idx: u32) -> u32 {
     compact(i);
 }
 `;
-    const result = emitNativeInstanceStage(
-        lowerWgslShaderProgram(
-            source({ body: instanceWork + vertexWork, colors: false }),
-        ),
-        "",
-        true,
-        () => compactWithLoop,
-    );
-    assert.ok(
-        "refusal" in result,
-        "expected unrenamable loop inside renamed compact() helper to refuse",
-    );
+    const stage = (counter: string) =>
+        emitNativeInstanceStage(
+            lowerWgslShaderProgram(
+                source({ body: instanceWork + vertexWork, colors: false }),
+            ),
+            "",
+            true,
+            () => compactWithLoop(counter),
+        );
+    const renamed = stage("k");
+    if ("refusal" in renamed) assert.fail(`refused: ${renamed.refusal}`);
+    assert.doesNotMatch(renamed.compute, /fn compact\(|\bidx\b/);
+    assert.match(renamed.compute, /srcMatrices\[i\]/);
+    assert.match(renamed.compute, /f32\(i\)/);
+    // The entry's instance index is `i`: a helper loop over its own `i`
+    // would read that counter where the helper read its parameter.
+    assert.ok("refusal" in stage("i"));
 });

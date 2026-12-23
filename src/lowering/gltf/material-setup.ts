@@ -8,6 +8,28 @@ import { lowerGltfDefaultSampler } from "./sampler-mapping.js";
 import { gltfVariantMaterialSource } from "./material-variants.js";
 import { gltfBaseMaterialConstruction } from "./material-construction.js";
 
+/** The top-level `if` whose arm imports the per-texture sampler module. */
+function samplerImportGate(
+    context: LoweringContext,
+    declaration: ts.FunctionDeclaration,
+    message: string,
+): ts.IfStatement {
+    const gate = declaration.body!.statements.find(
+        (statement): statement is ts.IfStatement =>
+            ts.isIfStatement(statement) &&
+            context.hasNode(
+                statement.thenStatement,
+                (node) =>
+                    ts.isCallExpression(node) &&
+                    node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+                    node.arguments.length === 1 &&
+                    ts.isStringLiteralLike(node.arguments[0]!) &&
+                    node.arguments[0].text === "./gltf-sampler-desc.js",
+            ),
+    );
+    return gate ?? context.contractError(declaration, message);
+}
+
 /** Document-wide material path selection from the loader's upload setup. */
 export function lowerGltfMaterialSetup(
     context: LoweringContext,
@@ -35,47 +57,21 @@ export function lowerGltfMaterialSetup(
             declaration,
             "Expected material path initialization and guard.",
         );
-    const samplerGate = statements.find(
-        (statement) =>
-            ts.isIfStatement(statement) &&
-            context.findNodes(
-                statement.thenStatement,
-                (node): node is ts.CallExpression =>
-                    ts.isCallExpression(node) &&
-                    node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-                    node.arguments.length === 1 &&
-                    ts.isStringLiteralLike(node.arguments[0]!) &&
-                    node.arguments[0].text === "./gltf-sampler-desc.js",
-            ).length > 0,
+    const samplerGate = samplerImportGate(
+        context,
+        declaration,
+        "Expected sampled material path selection.",
     );
-    if (!samplerGate || !ts.isIfStatement(samplerGate))
-        context.contractError(
-            declaration,
-            "Expected sampled material path selection.",
-        );
     const variantModule = "src/loader-gltf/gltf-variants.ts";
     const { declaration: variantDeclaration } = context.functionDeclaration(
         variantModule,
         "loadVariantMaterials",
     );
-    const variantSamplerGate = variantDeclaration.body!.statements.find(
-        (statement) =>
-            ts.isIfStatement(statement) &&
-            context.findNodes(
-                statement.thenStatement,
-                (node): node is ts.CallExpression =>
-                    ts.isCallExpression(node) &&
-                    node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-                    node.arguments.length === 1 &&
-                    ts.isStringLiteralLike(node.arguments[0]!) &&
-                    node.arguments[0].text === "./gltf-sampler-desc.js",
-            ).length > 0,
+    const variantSamplerGate = samplerImportGate(
+        context,
+        variantDeclaration,
+        "Expected variant sampled material path selection.",
     );
-    if (!variantSamplerGate || !ts.isIfStatement(variantSamplerGate))
-        context.contractError(
-            variantDeclaration,
-            "Expected variant sampled material path selection.",
-        );
     const functions = [
         [
             "gltf_pbr_needs_extended",

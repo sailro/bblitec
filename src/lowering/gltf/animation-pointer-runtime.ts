@@ -90,12 +90,12 @@ export function gltfAnimationPointerRuntimeCpp(): string {
     return value;
 }
 GltfPbrValue gltf_pointer_material_value(const ts::JsonValue& value) {
-    const ts::JsonValue kind_value = gltf_pointer_field(value, "kind");
+    const ts::JsonValue kind_value = required(value, "kind");
     const std::string_view kind = kind_value.as_string_view();
     if (kind == "undefined") return {};
-    if (kind == "literal") return GltfPbrValue{gltf_pointer_field(value, "value")};
+    if (kind == "literal") return GltfPbrValue{required(value, "value")};
     if (kind == "number") {
-        const ts::JsonValue number = gltf_pointer_field(value, "value");
+        const ts::JsonValue number = required(value, "value");
         if (number.is_number()) return GltfPbrValue{number.as_number()};
         const std::string_view special = number.as_string_view();
         if (special == "-0") return GltfPbrValue{-0.0};
@@ -105,12 +105,12 @@ GltfPbrValue gltf_pointer_material_value(const ts::JsonValue& value) {
     }
     if (kind == "array") {
         auto result = GltfPbrValue::array({});
-        gltf_pointer_field(value, "values").for_each_element([&](const ts::JsonValue& item) { result.push(gltf_pointer_material_value(item)); });
+        required(value, "values").for_each_element([&](const ts::JsonValue& item) { result.push(gltf_pointer_material_value(item)); });
         return result;
     }
     if (kind == "object") {
         auto result = GltfPbrValue::object();
-        gltf_pointer_field(value, "fields").for_each_member([&](std::string_view key, const ts::JsonValue& item) {
+        required(value, "fields").for_each_member([&](std::string_view key, const ts::JsonValue& item) {
             result.set(key, gltf_pointer_material_value(item));
         });
         return result;
@@ -127,7 +127,7 @@ bool gltf_pointer_number_changed(const std::optional<double>& value, const std::
     return value && std::bit_cast<std::uint64_t>(*value) != std::bit_cast<std::uint64_t>(*previous);
 }
 void gltf_pointer_material_patch(GltfPbrValue props, const ts::JsonValue& value) {
-    const ts::JsonValue path = gltf_pointer_field(value, "path");
+    const ts::JsonValue path = required(value, "path");
     const std::size_t depth = path.array_size();
     if (depth == 0) throw std::runtime_error("Invalid source pointer material patch path.");
     for (std::size_t index = 0; index + 1 < depth; ++index) {
@@ -136,9 +136,9 @@ void gltf_pointer_material_patch(GltfPbrValue props, const ts::JsonValue& value)
     }
     const ts::JsonValue leaf = path.array_at(depth - 1);
     const std::string_view key = leaf.as_string_view();
-    const ts::JsonValue operation_value = gltf_pointer_field(value, "operation");
+    const ts::JsonValue operation_value = required(value, "operation");
     const std::string_view operation = operation_value.as_string_view();
-    if (operation == "set") props.set(key, gltf_pointer_material_value(gltf_pointer_field(value, "value")));
+    if (operation == "set") props.set(key, gltf_pointer_material_value(required(value, "value")));
     else if (operation == "clone") props.set(key, props.get(key).clone());
     else if (operation == "erase") props.erase(key);
     else throw std::runtime_error("Invalid source pointer material patch operation.");
@@ -255,16 +255,16 @@ struct GltfAnimationPointerLight {
     std::array<double, 9> observed{};
     std::array<std::optional<double>, 9> observed_source{};
     GltfAnimationPointerLight(const Engine& engine, LightHandle light, const ts::JsonValue& source) : handle(light) {
-        props.set("lightType", GltfPbrValue{gltf_pointer_field(source, "kind")});
-        props.set("intensity", GltfPbrValue{gltf_pointer_field(source, "intensity")});
+        props.set("lightType", GltfPbrValue{required(source, "kind")});
+        props.set("intensity", GltfPbrValue{required(source, "intensity")});
         for (const auto* key : {"diffuse", "specular"}) {
             auto color = GltfPbrValue::array({});
-            gltf_pointer_field(source, key).for_each_element([&](const ts::JsonValue& value) { color.push(GltfPbrValue{value.as_number()}); });
+            required(source, key).for_each_element([&](const ts::JsonValue& value) { color.push(GltfPbrValue{value.as_number()}); });
             props.set(key, color);
         }
         if (const auto range = source.member("range")) props.set("range", GltfPbrValue{*range});
-        if (const auto spot = source.member("spot")) props.set("angle", GltfPbrValue{gltf_pointer_field(*spot, "angle")});
-        if (gltf_pointer_field(source, "bumpVersion").as_boolean()) props.set("_bumpLightVersion", GltfPbrValue{true});
+        if (const auto spot = source.member("spot")) props.set("angle", GltfPbrValue{required(*spot, "angle")});
+        if (required(source, "bumpVersion").as_boolean()) props.set("_bumpLightVersion", GltfPbrValue{true});
         props.set("__nativeLight", GltfPbrValue{static_cast<double>(handle.value)});
         observe(${recordAt("engine.lights", "handle")});
     }
@@ -360,9 +360,9 @@ struct GltfAnimationPointerRuntime {
     }
     void initialize(const ts::JsonValue& states) {
         states.for_each_element([&](const ts::JsonValue& state) {
-            const auto index = gltf_checked_index(gltf_pointer_field(state, "index").as_number());
+            const auto index = gltf_checked_index(required(state, "index").as_number());
             const auto binding = material(index);
-            gltf_pointer_field(state, "patches").for_each_element([&](const ts::JsonValue& patch) {
+            required(state, "patches").for_each_element([&](const ts::JsonValue& patch) {
                 gltf_pointer_material_patch(binding->props, patch);
             });
             binding->publish(*engine);

@@ -65,12 +65,9 @@ export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
                 ts.isBinaryExpression(node) &&
                 node.operatorToken.kind ===
                     ts.SyntaxKind.QuestionQuestionToken &&
-                context.expressionMatchesShape(node.left, "json.nodes?.length")
+                context.expressionMatchesShape(node, "json.nodes?.length ?? 0")
             )
-                return (
-                    `(nodes_value && !nodes_value->is_null() ? ` +
-                    `static_cast<double>(gltf_nodes.size()) : ${lowerer.expression(node.right)})`
-                );
+                return "static_cast<double>(gltf_nodes.size())";
             const member = property(node, lowerer);
             if (member)
                 return `optional(${member.owner}, ${JSON.stringify(member.key)})`;
@@ -245,13 +242,7 @@ GltfRestNumbers<N> gltf_rest_numbers(std::optional<ts::JsonValue> source, Fallba
 }
 // ${context.provenance(module, "parseAnimationData")}
 template<class FindParent>
-std::vector<GltfNodeRest> gltf_animation_node_rest(const ts::JsonValue& document, FindParent find_parent) {
-    const auto nodes_value = optional(document, "nodes");
-    JsonArray gltf_nodes;
-    if (nodes_value && !nodes_value->is_null()) {
-        gltf_nodes.reserve(nodes_value->array_size());
-        nodes_value->for_each_element([&](const ts::JsonValue& item) { gltf_nodes.push_back(item); });
-    }
+std::vector<GltfNodeRest> gltf_animation_node_rest(const JsonArray& gltf_nodes, FindParent find_parent) {
 ${body}
     return nodes;
 }`;

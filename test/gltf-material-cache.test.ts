@@ -258,6 +258,7 @@ test("glTF material and extension image caches retain identities, null results a
                 ${lowerGltfExtensionImages(context)}
                 void check(const nlohmann::json& cases) {
                     const auto document = ts::JsonValue::from_native(cases.at("document"));
+                    const auto material_json = gltf_array_or_empty(document, "materials"), texture_json = gltf_array_or_empty(document, "textures");
                     const auto& expected = cases.at("rows")[${variant}];
                     std::vector<std::size_t> reads;
                     const auto resolve_image = [&](std::size_t index) -> GltfMaterialImage {
@@ -271,7 +272,7 @@ test("glTF material and extension image caches retain identities, null results a
                         const auto& request = cases.at("requests")[index];
                         const auto& wanted = expected.at("outputs")[index];
                         try {
-                            const auto core = assemble_gltf_material(document, request.is_null() ? std::numeric_limits<std::size_t>::max() : request.get<std::size_t>(), image_cache, resolve_image);
+                            const auto core = assemble_gltf_material(material_json, texture_json, request.is_null() ? std::numeric_limits<std::size_t>::max() : request.get<std::size_t>(), image_cache, resolve_image);
                             if (request == 0) core_image = core._baseColorImage;
                             assert(wanted.at("error") == "" && core._alphaMode == wanted.at("alpha").get<std::string>());
                         } catch (const std::runtime_error& error) { assert(wanted.at("error") == error.what()); }
@@ -279,7 +280,7 @@ test("glTF material and extension image caches retain identities, null results a
                     assert(nlohmann::json(reads) == expected.at("reads"));
                     for (const auto& row : expected.at("extensions")) {
                         reads.clear(); unsigned uploads = 0, wraps = 0;
-                        auto fetch = make_gltf_extension_image_fetcher(document, resolve_image);
+                        auto fetch = make_gltf_extension_image_fetcher(texture_json, resolve_image);
                         GltfTextureCache textures;
                         const auto cached = [&](GltfMaterialImage image, bool srgb) {
                             return gltf_cached_texture(textures, image, srgb, [&](GltfMaterialImage bitmap, bool encoded) {

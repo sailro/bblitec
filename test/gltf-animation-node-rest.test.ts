@@ -171,12 +171,12 @@ test("native animation rest nodes follow the complete pinned parser and changed 
         int main() {
             using namespace bbl;
             nlohmann::json cases; std::ifstream("cases.json") >> cases;
-            const auto document = ts::JsonValue::from_native(cases.at("input"));
+            const auto nodes = gltf_array_or_empty(ts::JsonValue::from_native(cases.at("input")), "nodes");
             ${contexts
                 .map(
                     (_context, variant) => `{
                 std::vector<double> reads;
-                const auto result = variant${variant}::gltf_animation_node_rest(document, [&](double index) {
+                const auto result = variant${variant}::gltf_animation_node_rest(nodes, [&](double index) {
                     reads.push_back(index); return index < cases.at("parents").size() ? cases.at("parents")[static_cast<std::size_t>(index)].get<double>() : -1.0;
                 });
                 auto actual = nlohmann::json::array();
@@ -192,10 +192,10 @@ test("native animation rest nodes follow the complete pinned parser and changed 
                 )
                 .join("\n")}
             for (const auto& input : {nlohmann::json::object(), nlohmann::json{{"nodes", nullptr}}, nlohmann::json{{"nodes", nlohmann::json::array()}}}) {
-                const auto empty = ts::JsonValue::from_native(input);
+                const auto empty = gltf_array_or_empty(ts::JsonValue::from_native(input), "nodes");
                 assert(variant0::gltf_animation_node_rest(empty, [](double) { assert(false); return -1.0; }).empty());
             }
-            const auto short_trs = ts::JsonValue::from_native(nlohmann::json{{"nodes", {{{"translation", {1, 2}}}}}});
+            const auto short_trs = gltf_array_or_empty(ts::JsonValue::from_native(nlohmann::json{{"nodes", {{{"translation", {1, 2}}}}}}), "nodes");
             bool refused = false;
             try { variant0::gltf_animation_node_rest(short_trs, [](double) { return -1.0; }); }
             catch (const std::out_of_range&) { refused = true; }
