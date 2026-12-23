@@ -785,7 +785,8 @@ index db670ef..78479cc 100644
 +	// Resolve relative offsets first: the static position of an absolute child can depend on them.
  	for (Element* child : relative_elements)
 +	{
- 		child->UpdateOffset();
+-		child->UpdateOffset();
++		child->SetOffset(child->relative_offset_base, child->offset_parent, child->offset_fixed);
 +		enclose(child);
 +	}
  
