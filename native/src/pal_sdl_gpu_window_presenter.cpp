@@ -27,7 +27,7 @@ namespace {
  * runs the wake callback: the presenter's host sleeps until that submission completes instead
  * of polling `SDL_QueryGPUFence`. D3D12 and Vulkan only: their `SDL_WaitForGPUFences` sleeps
  * without the device's submission lock (D3D12 by `d3d12-wait-fences-unlocked.patch`), while
- * `METAL_ReleaseFence` clears the command buffer another holder of the fence waits on.
+ * Metal has no separate unlocked fence-waiter path exercised here.
  */
 class SdlFenceWaiter {
 public:

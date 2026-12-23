@@ -124,3 +124,23 @@ index 66fc28b..4b97be6 100644
      SDL_LockMutex(renderer->submitLock);
      METAL_INTERNAL_CleanCommandBuffer(renderer, metalCommandBuffer, true);
      SDL_UnlockMutex(renderer->submitLock);
+@@ -4249,17 +4268,17 @@ static bool METAL_Wait(
+         MetalRenderer *renderer = (MetalRenderer *)driverData;
+         MetalCommandBuffer *commandBuffer;
+ 
++        SDL_LockMutex(renderer->submitLock);
++
+         /*
+          * Wait for all submitted command buffers to complete.
+          * Sort of equivalent to vkDeviceWaitIdle.
+          */
+         for (Uint32 i = 0; i < renderer->submittedCommandBufferCount; i += 1) {
+             SDL_GPUFence *opaqueFence = (SDL_GPUFence *)renderer->submittedCommandBuffers[i]->fence;
+             METAL_WaitForFences(driverData, true, &opaqueFence, 1);
+         }
+ 
+-        SDL_LockMutex(renderer->submitLock);
+-
+         for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+             commandBuffer = renderer->submittedCommandBuffers[i];
+             METAL_INTERNAL_CleanCommandBuffer(renderer, commandBuffer, false);

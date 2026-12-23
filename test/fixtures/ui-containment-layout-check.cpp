@@ -147,6 +147,49 @@ int main() {
                          test.name.data(), under_hit, wide_hit, test.under_hit, test.wide_hit);
         }
     }
+    // Stacking-context regression checks:
+    // 1. clip-path establishes a stacking context so its z-index:-1 child hits above its background.
+    // 2. A z-index:-1 child inside a non-stacking-context parent escapes behind a non-stacking-context grandparent.
+    {
+        Engine engine;
+        const auto clip_parent = ui_create_element(engine, "div");
+        ui_set_attribute(engine, clip_parent, "style",
+                         "position:absolute;left:10px;top:10px;width:80px;height:80px;"
+                         "background:white;clip-path:inset(0px);");
+        ui_append_to_root(engine, clip_parent);
+        const auto clip_neg = ui_create_element(engine, "div");
+        ui_set_attribute(engine, clip_neg, "style",
+                         "position:relative;z-index:-1;width:40px;height:40px;");
+        ui_append_child(engine, clip_parent, clip_neg);
+
+        const auto grandparent = ui_create_element(engine, "div");
+        ui_set_attribute(engine, grandparent, "style",
+                         "position:absolute;left:120px;top:10px;width:100px;height:100px;"
+                         "background:white;");
+        ui_append_to_root(engine, grandparent);
+        const auto small_parent = ui_create_element(engine, "div");
+        ui_set_attribute(engine, small_parent, "style", "width:20px;height:20px;");
+        ui_append_child(engine, grandparent, small_parent);
+        const auto large_neg = ui_create_element(engine, "div");
+        ui_set_attribute(engine, large_neg, "style",
+                         "position:relative;z-index:-1;width:80px;height:80px;");
+        ui_append_child(engine, small_parent, large_neg);
+
+        UiRmlRuntime runtime(engine, window, 640, 480);
+        update_ui_rml_runtime(runtime, 640, 480);
+        const auto clip_hit = ui_element_from_point(engine, 30.0, 30.0);
+        if (!clip_hit || clip_hit->kind != DomEventTargetKind::Element ||
+            clip_hit->element != clip_neg.value) {
+            ++failures;
+            std::fprintf(stderr, "clip-path stacking context failed to hit z-index:-1 child\n");
+        }
+        const auto escape_hit = ui_element_from_point(engine, 170.0, 60.0);
+        if (!escape_hit || escape_hit->kind != DomEventTargetKind::Element ||
+            escape_hit->element != grandparent.value) {
+            ++failures;
+            std::fprintf(stderr, "escaped z-index:-1 child hit above non-SC grandparent\n");
+        }
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
     return failures == 0 ? 0 : 1;

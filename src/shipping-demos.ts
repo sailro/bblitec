@@ -184,7 +184,6 @@ export function shippingConfigureArguments(
         `-DVCPKG_INSTALLED_DIR=${scene.installedDirectory}`,
         "-DBBLITE_MINSIZE=ON",
         "-DBBLITE_BACKEND=SDL_GPU",
-        "-DBBLITE_PCH=OFF",
         "-DBBLITE_VISUAL_CAPTURE=OFF",
         "-DBBLITE_AUDIO_CAPTURE=OFF",
         `-DBBLITE_GENERATED_DIR=${scene.output}`,

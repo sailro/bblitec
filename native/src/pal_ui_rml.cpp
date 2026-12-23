@@ -470,9 +470,11 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 Rml::Element* element = nullptr;
                 float z_index = 0.0f;
                 std::size_t order = 0;
+                bool effective_pe = true;
             };
             const auto walk = [&](const auto& self, Rml::Element* el, bool inherited_pe,
-                                  bool is_root) -> Rml::Element* {
+                                  bool is_root,
+                                  std::vector<HitCandidate>& escaped_negative) -> Rml::Element* {
                 const auto& style = el->GetComputedValues();
                 if (style.display() == Rml::Style::Display::None)
                     return nullptr;
@@ -500,15 +502,12 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                     }
                 }
                 const bool creates_stacking_context =
-                    is_root || style.z_index().type != Rml::Style::NumberAuto::Auto ||
-                    style.has_filter() || style.has_backdrop_filter() || style.has_mask_image() ||
-                    style.has_local_transform() || style.has_local_perspective() ||
-                    style.isolation() == Rml::Style::Isolation::Isolate ||
-                    style.mix_blend_mode() != Rml::Style::MixBlendMode::Normal ||
-                    contain != Rml::Style::Contain::None || style.group_opacity() < 1.f;
+                    is_root || ui_element_creates_stacking_context(*el);
+                std::vector<HitCandidate> local_negative;
+                auto& negative_sink = creates_stacking_context ? local_negative : escaped_negative;
                 const int count = el->GetNumChildren(false);
-                std::vector<HitCandidate> children;
                 if (count > 0) {
+                    std::vector<HitCandidate> children;
                     children.reserve(static_cast<std::size_t>(count));
                     for (int i = 0; i < count; ++i) {
                         Rml::Element* child = el->GetChild(i);
@@ -519,7 +518,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                              child->GetComputedValues().position() != Rml::Style::Position::Fixed))
                             continue;
                         children.push_back(
-                            {child, child->GetZIndex(), static_cast<std::size_t>(i)});
+                            {child, child->GetZIndex(), static_cast<std::size_t>(i), effective_pe});
                     }
                     std::stable_sort(children.begin(), children.end(),
                                      [](const HitCandidate& a, const HitCandidate& b) {
@@ -528,26 +527,36 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                                          return a.order > b.order;
                                      });
                     for (const auto& candidate : children) {
-                        if (!creates_stacking_context && candidate.z_index < 0.0f)
+                        if (candidate.z_index < 0.0f) {
+                            negative_sink.push_back(candidate);
                             continue;
-                        if (Rml::Element* hit = self(self, candidate.element, effective_pe, false))
+                        }
+                        if (Rml::Element* hit =
+                                self(self, candidate.element, effective_pe, false, negative_sink))
+                            return hit;
+                    }
+                }
+                if (creates_stacking_context && !local_negative.empty()) {
+                    std::stable_sort(local_negative.begin(), local_negative.end(),
+                                     [](const HitCandidate& a, const HitCandidate& b) {
+                                         return a.z_index > b.z_index;
+                                     });
+                    for (const auto& candidate : local_negative) {
+                        std::vector<HitCandidate> unused_negative;
+                        if (Rml::Element* hit =
+                                self(self, candidate.element, candidate.effective_pe, false,
+                                     unused_negative))
                             return hit;
                     }
                 }
                 if (effective_pe && style.visibility() == Rml::Style::Visibility::Visible &&
                     el->IsPointWithinElement(point))
                     return el;
-                if (!creates_stacking_context) {
-                    for (const auto& candidate : children) {
-                        if (candidate.z_index >= 0.0f)
-                            continue;
-                        if (Rml::Element* hit = self(self, candidate.element, effective_pe, false))
-                            return hit;
-                    }
-                }
                 return nullptr;
             };
-            Rml::Element* hit = document ? walk(walk, document, true, true) : nullptr;
+            std::vector<HitCandidate> root_negative;
+            Rml::Element* hit =
+                document ? walk(walk, document, true, true, root_negative) : nullptr;
             std::optional<DomEventTarget> found = DomEventTarget::document();
             if (!hit || hit == document || hit == document_body || hit == context->GetRootElement())
                 found = DomEventTarget::canvas();
@@ -1263,7 +1272,8 @@ void update_ui_rml_runtime_deferred_paint(UiRmlRuntime& runtime, std::uint32_t w
             runtime.context->UpdateStyles(false);
     } else if (defer_paint && !targeted_metric &&
                !runtime.custom_transform_origin_indices.empty() &&
-               (layout_changed || (inline_only && runtime.inline_touched_transform) ||
+               (layout_changed || focus_changed ||
+                (inline_only && runtime.inline_touched_transform) ||
                 runtime.deferred_paint_transform_origins)) {
         runtime.deferred_paint_transform_origins = false;
         if (runtime.sync_transform_origins())

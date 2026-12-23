@@ -2984,8 +2984,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool metric_read_only = snapshot && snapshot->metric_read_only;
                 const bool force_all_metrics = snapshot && snapshot->force_all_metrics;
                 const bool defer_paint =
-                    (snapshot && snapshot->defer_paint) ||
-                    (snapshot && snapshot->metric_target.value != invalid_handle);
+                    !hit_point && snapshot &&
+                    (snapshot->defer_paint || snapshot->metric_target.value != invalid_handle);
                 next_layout.metric_target = snapshot ? snapshot->metric_target : UiElementHandle{};
                 const auto metric_batch =
                     snapshot ? std::move(snapshot->metric_batch) : std::vector<UiElementHandle>{};
@@ -3808,15 +3808,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     // Only the completed frame may change the stationary hit.
                     if (must_record_ui) {
                         if (ui_hover_update_deferred) {
-                            set_ui_rml_metric_target(*ui, {}, false);
-                            update_ui_rml_runtime_deferred_paint(*ui, width, height, true, false);
-                            ui_hover_update_deferred = false;
-                            const auto previous_states = pointer_states;
-                            refresh_pointer_states(false);
-                            if (pointer_states != previous_states) {
+                            TakenDocument settled;
+                            {
                                 const std::lock_guard lock(services->mutex);
-                                services->pointer_states = pointer_states;
+                                settled.revision = services->completed;
                             }
+                            settled.width = width;
+                            settled.height = height;
+                            static_cast<void>(update_layout(std::move(settled)));
                         }
                         refresh_dom_mouse_hover(display);
                     }
