@@ -97,7 +97,7 @@ make_billboard_pipeline_key(const BillboardDrawPlan& plan, const SpriteBlendDesc
                             const SpriteBlendDescriptor& add_pass_blend,
                             SDL_GPUTextureFormat target_format, SDL_GPUTextureFormat depth_format,
                             SDL_GPUSampleCount sample_count,
-                            std::optional<DepthCompare> depth_compare = std::nullopt) {
+                            std::optional<DepthCompare> depth_compare) {
     return BillboardPipelineKey{
         plan.program_stem,
         plan.cutout_writes_depth,
@@ -114,10 +114,10 @@ make_billboard_pipeline_key(const BillboardDrawPlan& plan, const SpriteBlendDesc
 
 [[nodiscard]] inline BillboardPipelineKey
 make_billboard_pipeline_key(const BillboardPassSource& system, SDL_GPUTextureFormat target_format,
-                            SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count,
-                            std::optional<DepthCompare> depth_compare = std::nullopt) {
+                            SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count) {
     return make_billboard_pipeline_key(system.plan, system.blend, system.add_pass_blend,
-                                       target_format, depth_format, sample_count, depth_compare);
+                                       target_format, depth_format, sample_count,
+                                       system.depth_compare);
 }
 
 [[nodiscard]] inline std::shared_ptr<const BillboardPipelineEntry> find_cached_billboard_pipeline(
@@ -272,10 +272,10 @@ create_billboard_pipeline_entry(SDL_GPUDevice* device, BillboardPipelineKey key)
     fragment_shader.reset();
 
     if (key.particle_passes == 2) {
-        // The mode-4 second pass: the STOCK program, the Add blend the
-        // generated builder resolved, and everything else identical -- the
-        // pin builds it as a copy of the system with its custom shader
-        // cleared, over the same instance and index buffers.
+        // The mode-4 second pass: the ordinary particle program (`makeParticleWgsl(7, false)`),
+        // the Add blend the generated builder resolved, and everything else identical -- the
+        // pin builds it with `getParticleShaderVariants(system)[0]` over the same instance and
+        // index buffers.
         const SpriteBlendDescriptor& add = key.add_pass_blend;
         SDL_GPUColorTargetDescription add_target = target;
         add_target.blend_state.enable_blend = add.enabled;
@@ -284,9 +284,9 @@ create_billboard_pipeline_entry(SDL_GPUDevice* device, BillboardPipelineKey key)
         add_target.blend_state.src_alpha_blendfactor = sprite_blend_factor(add.alpha.src);
         add_target.blend_state.dst_alpha_blendfactor = sprite_blend_factor(add.alpha.dst);
         PinnedStage add_vertex =
-            load_pinned_stage(device, "billboard.vert", SDL_GPU_SHADERSTAGE_VERTEX);
+            load_pinned_stage(device, "billboard_particle.vert", SDL_GPU_SHADERSTAGE_VERTEX);
         PinnedStage add_fragment =
-            load_pinned_stage(device, "billboard.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
+            load_pinned_stage(device, "billboard_particle.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
         compiled->add_vertex_slots = std::move(add_vertex.slots);
         compiled->add_fragment_slots = std::move(add_fragment.slots);
         SDL_GPUGraphicsPipelineCreateInfo add_info = info;
@@ -308,8 +308,7 @@ inline BillboardPass create_billboard_pass(
     SDL_GPUDevice* device, const BillboardPassSource& system,
     const std::vector<std::uint8_t>& texels, SDL_GPUTextureFormat target_format,
     SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count,
-    std::vector<std::shared_ptr<const BillboardPipelineEntry>>* pipeline_cache = nullptr,
-    std::optional<DepthCompare> depth_compare = std::nullopt) {
+    std::vector<std::shared_ptr<const BillboardPipelineEntry>>* pipeline_cache = nullptr) {
     BillboardPass pass{device};
     pass.system = system.system;
 
@@ -320,8 +319,8 @@ inline BillboardPass create_billboard_pass(
     // The program ladder and the pass rules, decided once for both
     // backends (`billboard_draw_plan`, pal_gpu_shared.cpp); this side
     // keeps only its API mechanics.
-    BillboardPipelineKey key = make_billboard_pipeline_key(system, target_format, depth_format,
-                                                           sample_count, depth_compare);
+    BillboardPipelineKey key =
+        make_billboard_pipeline_key(system, target_format, depth_format, sample_count);
     std::shared_ptr<const BillboardPipelineEntry> compiled =
         pipeline_cache ? find_cached_billboard_pipeline(*pipeline_cache, key) : nullptr;
     if (!compiled) {
@@ -367,23 +366,9 @@ inline void sync_billboard_passes(
         passes, scene.state->billboard_renderables, [&](BillboardSystemHandle handle) {
             const BillboardPassSource source =
                 billboard_pass_source(engine, handle, gpu_sample_count_value(sample_count));
-            const auto depth_compare = handle_at(engine.billboard_systems, handle).depth_compare;
-            const auto& texels = *handle_at(engine.sprite_atlases, source.atlas).rgba;
-            const auto build = [&](auto* dev) {
-                if constexpr (requires {
-                                  create_billboard_pass(dev, source, texels, target_format,
-                                                        depth_format, sample_count, pipeline_cache,
-                                                        depth_compare);
-                              }) {
-                    return create_billboard_pass(dev, source, texels, target_format, depth_format,
-                                                 sample_count, pipeline_cache, depth_compare);
-                } else {
-                    (void)depth_compare;
-                    return create_billboard_pass(dev, source, texels, target_format, depth_format,
-                                                 sample_count, pipeline_cache);
-                }
-            };
-            return build(device);
+            return create_billboard_pass(device, source,
+                                         *handle_at(engine.sprite_atlases, source.atlas).rgba,
+                                         target_format, depth_format, sample_count, pipeline_cache);
         });
     renderable_version = scene.state->renderable_version;
 }

@@ -3258,7 +3258,7 @@ ${wgsl}`,
         context: LoweringContext,
         options: UpstreamEmitOptions,
         particlePrograms: {
-            plainBillboard: boolean;
+            billboardParticle: boolean;
             billboardMultiply: boolean;
             plainSprite: boolean;
             sprite2dMultiply: boolean;
@@ -3409,7 +3409,7 @@ ${wgsl}`,
         generated: { modulePath: string; symbolName: string }[],
         composedShaders: ComposedShader[],
         particlePrograms: {
-            plainBillboard: boolean;
+            billboardParticle: boolean;
             billboardMultiply: boolean;
             plainSprite: boolean;
             sprite2dMultiply: boolean;
@@ -3478,14 +3478,11 @@ ${wgsl}`,
                 "sprite:billboard-axis-locked",
             );
             const cutout = features.includes("sprite:billboard-cutout");
-            // The stock facing program, only where a plain system draws with
-            // it; the axis-locked and cutout arms where scene code reached
+            // The stock facing program, only where a plain billboard system draws
+            // with it; the axis-locked and cutout arms where scene code reached
             // them. A cutout system with alpha-to-coverage draws the
             // transparent arm, which the pin's composer also emits for it.
-            if (
-                options.plainBillboardSystem ||
-                particlePrograms.plainBillboard
-            ) {
+            if (options.plainBillboardSystem) {
                 pushBillboardProgram(
                     "billboard",
                     billboards.module("facing", "transparent"),
@@ -3537,19 +3534,26 @@ ${wgsl}`,
                     );
                 }
             }
-            // The particle family's Multiply program, whose module the pin
-            // writes itself. Mode 4 draws it and then the STOCK program over
-            // the same instances, which is why that mode also records a
-            // plain system.
+            // Particle billboard shaders from `particle-shader.ts#makeParticleWgsl`:
+            // ordinary particle blends and mode 4's second (Add) pass draw
+            // `billboard_particle` (`multiply = false`); Multiply and mode 4's
+            // primary pass draw `billboard_particle_multiply` (`multiply = true`).
+            const particleShader = {
+                modulePath: "src/particle/particle-shader.ts",
+                symbolName: "makeParticleWgsl",
+            };
+            if (particlePrograms.billboardParticle) {
+                pushBillboardProgram(
+                    "billboard_particle",
+                    billboards.particleFacingModule(false),
+                    particleShader,
+                );
+            }
             if (particlePrograms.billboardMultiply) {
                 pushBillboardProgram(
                     "billboard_particle_multiply",
                     billboards.particleMultiplyModule("facing"),
-                    {
-                        modulePath:
-                            "src/particle/particle-billboard-renderable.ts",
-                        symbolName: "makeMultiplyWgsl",
-                    },
+                    particleShader,
                 );
             }
             generated.push({
@@ -4906,13 +4910,13 @@ function nodeParticleProgramSet(
     sprite2d: readonly NodeParticleSprite2DEmit[],
     registrations: readonly NodeParticleRegistrationEmit[],
 ): {
-    plainBillboard: boolean;
+    billboardParticle: boolean;
     billboardMultiply: boolean;
     plainSprite: boolean;
     sprite2dMultiply: boolean;
 } {
     const result = {
-        plainBillboard: false,
+        billboardParticle: false,
         billboardMultiply: false,
         plainSprite: false,
         sprite2dMultiply: false,
@@ -4951,7 +4955,7 @@ function nodeParticleProgramSet(
             ? (passesByMode.get(system.bake.blendMode) ?? 0)
             : 0;
         if (passes >= 1) result.billboardMultiply = true;
-        if (passes !== 1) result.plainBillboard = true;
+        if (passes !== 1) result.billboardParticle = true;
     }
     return result;
 }

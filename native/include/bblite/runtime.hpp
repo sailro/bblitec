@@ -9152,6 +9152,8 @@ struct SceneState {
     /** The same, for the baked meshes this scene's registration reaches. */
     bool seeks_vat = false;
     std::vector<SceneDeferredBuilder> deferred_builders;
+    /** Late renderables queued after `source_built`, owned by a single flush builder in `deferred_builders`. */
+    std::weak_ptr<std::vector<std::function<bool(bool)>>> late_renderable_publishes;
     /**
      * buildScene's `_renderableVersion++`: advances each time the scene builds
      * and publishes what its deferred builders made (`add_deferred_scene_renderables`),
@@ -9422,17 +9424,87 @@ template <class Publish> void add_deferred_scene_renderables(Scene& scene, Publi
 }
 
 /** scene-renderable-collection.ts `_addSceneRenderable`: add-only membership is immediate;
- * attachment runs once, at build time. The family owns the typed members on the scene. */
+ * before `source_built` attachment runs in the scene's deferred builders, and after `source_built`
+ * it publishes through the native continuation queue, rechecking disposal and membership before
+ * advancing `renderable_version`. The family owns the typed members on the scene. */
 template <class Member, class Publish>
 bool add_scene_renderable(Scene& scene, std::unique_ptr<std::unordered_set<Member>>& members,
                           Member entity, Publish publish) {
+    if (scene.disposed)
+        throw std::runtime_error("addDeferredSceneRenderables after disposeScene requires the "
+                                 "pinned async late-cleanup lifecycle.");
     if (!members)
         members = std::make_unique<std::unordered_set<Member>>();
-    const auto [entry, added] = members->insert(std::move(entity));
+    const auto [entry, added] = members->insert(entity);
     if (!added)
         return false;
     try {
-        add_deferred_scene_renderables(scene, std::move(publish));
+        if (scene.state->source_built) {
+            if (!scene.engine)
+                throw std::runtime_error("Scene has no engine.");
+            struct PendingRenderable {
+                std::weak_ptr<SceneState> owner;
+                std::unique_ptr<std::unordered_set<Member>>* members_slot;
+                Member entity;
+                Publish publish;
+                bool done = false;
+
+                void run(bool bump_version) {
+                    if (done)
+                        return;
+                    done = true;
+                    const auto state = owner.lock();
+                    if (!state || state->disposed || !*members_slot ||
+                        !(*members_slot)->contains(entity))
+                        return;
+                    publish(*state);
+                    if (bump_version)
+                        ++state->renderable_version;
+                }
+            };
+            auto pending = std::make_shared<PendingRenderable>(PendingRenderable{
+                scene.state,
+                &members,
+                std::move(entity),
+                std::move(publish),
+                false,
+            });
+            auto queue = scene.state->late_renderable_publishes.lock();
+            if (!queue) {
+                queue = std::make_shared<std::vector<std::function<bool(bool)>>>();
+                scene.state->late_renderable_publishes = queue;
+                add_deferred_scene_renderables(scene, [queue](SceneState& state) {
+                    state.late_renderable_publishes.reset();
+                    auto queued = std::move(*queue);
+                    queue->clear();
+                    for (const auto& flush : queued)
+                        flush(true);
+                });
+            }
+            const std::weak_ptr<PendingRenderable> weak_pending = pending;
+            queue->emplace_back([pending = std::move(pending)](bool execute) -> bool {
+                if (pending->done)
+                    return false;
+                if (execute)
+                    pending->run(false);
+                return true;
+            });
+            scene.engine->deferred_callbacks.emplace_back([weak_pending]() {
+                const auto active = weak_pending.lock();
+                if (!active)
+                    return;
+                const auto state = active->owner.lock();
+                active->run(true);
+                if (state) {
+                    if (const auto active_queue = state->late_renderable_publishes.lock()) {
+                        std::erase_if(*active_queue,
+                                      [](const auto& flush) { return !flush(false); });
+                    }
+                }
+            });
+        } else {
+            add_deferred_scene_renderables(scene, std::move(publish));
+        }
     } catch (...) {
         members->erase(entry);
         throw;
@@ -12301,6 +12373,7 @@ void sprite_renderer_before_update(Engine& engine, SpriteRendererHandle renderer
 void set_sprite_2d_count(Sprite2DLayerRecord& layer, std::uint32_t count);
 void mark_sprite_2d_dirty(Sprite2DLayerRecord& layer, std::uint32_t lo, std::uint32_t hi);
 
+void drain_scene_deferred_builders(Scene& scene);
 void register_scene(Scene& scene);
 void unregister_scene(Scene& scene);
 void dispose_scene(Scene& scene);

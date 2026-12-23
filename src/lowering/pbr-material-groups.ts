@@ -547,11 +547,7 @@ ${prepare}
 }
 void finish_pbr_scene_build(Scene& scene) {
     do {
-        while (!scene.deferred_builders.empty()) {
-            auto builders = std::move(scene.deferred_builders);
-            scene.deferred_builders.clear();
-            for (const auto& builder : builders) builder();
-        }
+        drain_scene_deferred_builders(scene);
         process_pbr_material_swaps(scene);
         drain_material_continuations(*scene.engine);
     } while (!scene.deferred_builders.empty());

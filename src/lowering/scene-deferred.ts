@@ -51,6 +51,44 @@ export function assertSceneRenderableAdd(context: LoweringContext): void {
          members.set(entity, entry);`,
         "scene renderable membership before attachment",
     );
+    context.assertExpressionShape(
+        context.variableInitializer(declaration, "live"),
+        "(): boolean => !scene._z && members.get(entity) === entry",
+        "scene renderable liveness check",
+    );
+    const builtBranch = context
+        .findNodes(declaration.body!, ts.isIfStatement)
+        .find((node) =>
+            context.expressionMatchesShape(node.expression, "scene._built"),
+        );
+    if (!builtBranch || !builtBranch.elseStatement) {
+        context.contractError(
+            declaration,
+            "Expected _addSceneRenderable to branch on scene._built with an else arm.",
+        );
+    }
+    context.expectShapeCount(
+        builtBranch.thenStatement,
+        'import("./scene-renderable-staging.js").then((staging) => staging.V(scene, live, attach, commit))',
+        "built-scene renderable staging",
+    );
+    context.expectShapeCount(
+        builtBranch.thenStatement,
+        "scene._renderableAttach = Promise.all([scene._renderableAttach, attaching]).then(() => undefined)",
+        "built-scene renderable attach chain",
+    );
+    context.assertStatementShapes(
+        builtBranch.elseStatement,
+        ts.isBlock(builtBranch.elseStatement)
+            ? builtBranch.elseStatement.statements
+            : [builtBranch.elseStatement],
+        `scene._deferredBuilders.push(async () => {
+             if (live()) {
+                 commit(await attach(scene.surface.engine));
+             }
+         });`,
+        "pre-build deferred scene renderable registration",
+    );
     const attach = context.callExpression(declaration, "attach");
     context.assertExpressionShape(
         attach,

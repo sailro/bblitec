@@ -671,6 +671,18 @@ inline double billboard_sort_compare(
     }
 
     /**
+     * Camera-facing particle billboard shader (`particle-shader.ts#makeParticleWgsl(BILLBOARD_MODE_ALL, multiply)`).
+     */
+    public particleFacingModule(multiply: boolean): string {
+        const file = this.context.sourceFile(particleShaderModule);
+        const modeAll = this.context.numericValue(
+            this.context.variableInitializer(file, "BILLBOARD_MODE_ALL"),
+            file,
+        );
+        return this.particleModule(modeAll, multiply);
+    }
+
+    /**
      * The particle family's Multiply shader variant for camera-facing
      * particle billboards (`particle-shader.ts#makeParticleWgsl(BILLBOARD_MODE_ALL, true)`).
      */
@@ -680,12 +692,7 @@ inline double billboard_sort_compare(
                 `Particle multiply shader supports only camera-facing orientation; got '${orientation}'.`,
             );
         }
-        const file = this.context.sourceFile(particleShaderModule);
-        const modeAll = this.context.numericValue(
-            this.context.variableInitializer(file, "BILLBOARD_MODE_ALL"),
-            file,
-        );
-        return this.particleModule(modeAll, true);
+        return this.particleFacingModule(true);
     }
     /**
      * `packBillboardPickUbo`, translated from `billboard-pick-pipeline.ts`.

@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include "pal_record_sync.hpp"
@@ -242,6 +243,7 @@ struct BillboardPassSource {
     BillboardDrawPlan plan{};
     SpriteBlendDescriptor blend{};
     SpriteBlendDescriptor add_pass_blend{};
+    std::optional<DepthCompare> depth_compare{};
     std::uint32_t capacity = 0;
     bool custom_shader = false;
     std::vector<PixelsTexture> custom_textures;

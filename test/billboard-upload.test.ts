@@ -290,7 +290,8 @@ test(
             const auto create = [&](const bbl::BillboardSystemOptions& options) {
                 return bbl::create_billboard_system(engine, {0}, bbl::BillboardOrientation::facing, {}, options);
             };
-            const auto drawn = create(cutout), late = create(cutout), blended = create(transparent);
+            const auto drawn = create(cutout), late = create(cutout), blended = create(transparent),
+                       cancelled = create(transparent), disposed_late = create(transparent);
             bbl::Scene scene;
             scene.engine = &engine;
             const bbl::Sprite2DLayerHandle layer{0};
@@ -303,14 +304,15 @@ test(
             const auto& version = scene.state->renderable_version;
             const auto same = [](const std::vector<bbl::BillboardSystemHandle>& handles,
                                  std::vector<std::uint32_t> values) {
-                return std::equal(handles.begin(), handles.end(), values.begin(), values.end(),
+                return handles.size() == values.size() &&
+                       std::equal(handles.begin(), handles.end(), values.begin(), values.end(),
                                   [](bbl::BillboardSystemHandle handle, std::uint32_t value) { return handle.value == value; });
             };
-            // registerScene on a registered scene returns at once; the pin
-            // builds it again only through unregisterScene then registerScene.
-            const auto build = [&] {
-                bbl::unregister_scene(scene);
-                bbl::register_scene(scene);
+            const auto drain_continuations = [&] {
+                std::vector<std::function<void()>> due;
+                due.swap(engine.deferred_callbacks);
+                for (const auto& callback : due)
+                    callback();
             };
             const auto set = [&](bbl::BillboardSystemHandle system, bool enabled) {
                 try {
@@ -333,33 +335,46 @@ test(
             assert(scene.depth_hosted_sprite_layers == std::vector<bbl::Sprite2DLayerHandle>{layer});
             bbl::add_depth_hosted_sprite_layer(scene, layer);
             assert(scene.deferred_builders.empty());
-            // A system added to the registered scene is pickable at once and
-            // draws from its next registration, which moves the version the
-            // renderers follow; until then its setting is still the one that
-            // binding reads.
+            // A system added to an already-built scene is pickable at once and
+            // publishes through the native continuation queue without needing
+            // re-registration, advancing renderable_version per attachment;
+            // until the continuation runs its setting is still the one binding reads.
             bbl::add_billboard_system(scene, late);
             bbl::add_billboard_system(scene, blended);
             bbl::add_billboard_system(scene, drawn);
             bbl::register_scene(scene);
             assert(same(pick_sources, {drawn.value, late.value, blended.value}));
             assert(same(renderables, {drawn.value}) && version == 1);
+            assert(engine.deferred_callbacks.size() == 2u);
             assert(set(late, true));
             // The drawn cutout system at four samples is the observable change.
             assert(set(drawn, true));
             assert(!set(drawn, false) && engine.billboard_systems[drawn.value].alpha_to_coverage);
-            build();
-            assert(same(renderables, {drawn.value, late.value, blended.value}) && version == 2);
+            drain_continuations();
+            assert(same(renderables, {drawn.value, late.value, blended.value}) && version == 3);
             assert(!set(late, false));
+            // Re-registration after continuation drain does not duplicate late attachments.
+            bbl::unregister_scene(scene);
+            bbl::register_scene(scene);
+            assert(same(renderables, {drawn.value, late.value, blended.value}) && version == 4);
+            // A late member removed before its continuation drains does not publish or bump version.
+            bbl::add_billboard_system(scene, cancelled);
+            scene.state->billboard_members->erase(cancelled.value);
+            drain_continuations();
+            assert(same(renderables, {drawn.value, late.value, blended.value}) && version == 4);
             // A transparent system never resolves coverage, and neither does a
             // single-sample surface.
             assert(set(blended, true) && set(blended, false));
             engine.options.msaa_samples = 1;
             assert(set(drawn, false) && set(late, false));
-            // Disposal empties both lists and moves the version; a system
-            // added afterwards refuses (the pin builds and disposes it only
-            // through its async late cleanup), leaving the scene untouched.
+            // Disposal empties both lists, moves the version, and suppresses
+            // any pending late-attach continuation; a system added afterwards
+            // refuses, leaving the scene untouched.
+            bbl::add_billboard_system(scene, disposed_late);
             bbl::dispose_scene(scene);
-            assert(pick_sources.empty() && renderables.empty() && version == 3);
+            assert(pick_sources.empty() && renderables.empty() && version == 5);
+            drain_continuations();
+            assert(renderables.empty() && version == 5);
             bool refused = false;
             try {
                 bbl::add_billboard_system(scene, late);
@@ -397,8 +412,14 @@ test(
 
 test("billboard lowerer sources particle shader variants from particle-shader.ts", () => {
     const billboards = new BillboardLowerer(new LoweringContext());
+    const ordinaryFacing = billboards.particleFacingModule(false);
+    assert.equal(ordinaryFacing, billboards.particleModule(7, false));
+    assert.match(ordinaryFacing, /var<uniform>particle:R;/);
+    assert.doesNotMatch(ordinaryFacing, /sourceAlpha/);
+    assert.doesNotMatch(ordinaryFacing, /1\.0-q\.x/);
     const multiplyFacing = billboards.particleMultiplyModule("facing");
     assert.equal(multiplyFacing, billboards.particleModule(7, true));
+    assert.equal(multiplyFacing, billboards.particleFacingModule(true));
     assert.match(multiplyFacing, /var<uniform>particle:R;/);
     assert.match(multiplyFacing, /sourceAlpha/);
     assert.doesNotMatch(multiplyFacing, /var<storage, read> dirs:/);

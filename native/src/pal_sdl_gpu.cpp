@@ -2241,7 +2241,7 @@ class SdlSceneRun {
                     billboard_draw_plan(rec, gpu_sample_count_value(state.sample_count));
                 BillboardPipelineKey key = make_billboard_pipeline_key(
                     plan, rec.blend, rec.add_pass_blend, state.frame_color_format,
-                    state.depth_format, state.sample_count);
+                    state.depth_format, state.sample_count, rec.depth_compare);
                 if (std::find(queued_billboards.begin(), queued_billboards.end(), key) !=
                         queued_billboards.end() ||
                     find_cached_billboard_pipeline(state.billboard_pipeline_cache, key)) {

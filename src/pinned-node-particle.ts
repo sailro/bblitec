@@ -260,7 +260,7 @@ export interface NodeParticleFrozenBufferRequest {
  * loaded -- with the bytes when the URL was a browser object URL that dies
  * with the page.
  */
-interface NodeParticleLiveBake {
+export interface NodeParticleLiveBake {
     snapshot?: NodeParticleSnapshot;
     /** Index into the request's `sprite2d` list, and the bridge within it. */
     request?: number;
@@ -270,7 +270,7 @@ interface NodeParticleLiveBake {
     set: number;
     system: number;
     graph: LiveGraph;
-    facts: LiveSystemFacts;
+    facts: LiveSystemFacts & { creationOrder?: number };
     texture: NodeParticleTexture;
 }
 
@@ -989,6 +989,7 @@ ${stepProgram(request.steps)}
                     billboardMode: scalars._billboardMode,
                     isBillboardBased: scalars._isBillboardBased,
                     renderingGroupId: scalars._renderingGroupId,
+                    creationOrder: system._creationOrder,
                     translationPivot: [system._translationPivot.x, system._translationPivot.y],
                     textureMask: [system._textureMask.r, system._textureMask.g, system._textureMask.b, system._textureMask.a],
                     updateSteps: system.updateSteps.length,

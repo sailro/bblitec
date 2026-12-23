@@ -3,7 +3,9 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { jsonObject, jsonRecords, jsonString } from "./json.js";
 import { GeneratedTree } from "../src/generated-tree.js";
+import { BillboardLowerer } from "../src/lowering/billboard-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
+import type { NodeParticleSystemEmit } from "../src/lowering/node-particle-lowerer.js";
 import { SpriteLowerer } from "../src/lowering/sprite-lowerer.js";
 import {
     emitUpstreamGenerated,
@@ -186,4 +188,139 @@ test("upstream emission publishes only reached sprite programs and their pinned 
             ),
             false,
         );
+});
+
+test("upstream emission deploys billboard_particle for ordinary and MultiplyAdd particle systems with particle-shader provenance", () => {
+    const context = new LoweringContext();
+    const billboards = new BillboardLowerer(context);
+    const particleProvenance = context.provenance(
+        "src/particle/particle-shader.ts",
+        "makeParticleWgsl",
+    );
+    const makeParticle = (
+        blendMode: number,
+        exactBlend: boolean,
+    ): NodeParticleSystemEmit => ({
+        bake: {
+            set: 0,
+            system: 0,
+            capacity: 4,
+            blendMode,
+            updateSpeed: 0,
+            stepIsIdentity: true,
+            texture: {
+                url: "flare.png",
+                invertY: false,
+                sceneAssigned: false,
+                width: 64,
+                height: 64,
+            },
+            spriteSheet: null,
+            alive: 0,
+            positions: [],
+            sizeColumns: { size: [], scaleX: [], scaleY: [] },
+            colors: [],
+            rotations: [],
+            frames: null,
+        },
+        exactBlend,
+        textureAsset: "flare.png",
+    });
+
+    const cases: ReadonlyArray<{
+        name: string;
+        blendMode: number;
+        exactBlend: boolean;
+        expectedStems: readonly string[];
+    }> = [
+        {
+            name: "ordinary blend",
+            blendMode: 1,
+            exactBlend: false,
+            expectedStems: ["billboard_particle"],
+        },
+        {
+            name: "exact Multiply",
+            blendMode: 3,
+            exactBlend: true,
+            expectedStems: ["billboard_particle_multiply"],
+        },
+        {
+            name: "exact MultiplyAdd",
+            blendMode: 4,
+            exactBlend: true,
+            expectedStems: [
+                "billboard_particle",
+                "billboard_particle_multiply",
+            ],
+        },
+    ];
+
+    for (const entry of cases) {
+        const tree = new EmittedFiles();
+        emitUpstreamGenerated(
+            tree.root,
+            ["core", "sprite:2d", "sprite:billboard", "particle:node"],
+            {
+                ...options(false),
+                plainSpriteLayer: false,
+                plainBillboardSystem: false,
+                nodeParticles: [
+                    makeParticle(entry.blendMode, entry.exactBlend),
+                ],
+            },
+            tree,
+        );
+        const emittedBillboardShaders = [...tree.contents.keys()]
+            .filter(
+                (path) =>
+                    path.includes("/billboard") &&
+                    path.endsWith(".native.wgsl"),
+            )
+            .sort();
+        assert.deepEqual(
+            emittedBillboardShaders,
+            entry.expectedStems
+                .map((stem) => `upstream/shaders/${stem}.frag.native.wgsl`)
+                .sort(),
+            entry.name,
+        );
+        if (entry.expectedStems.includes("billboard_particle")) {
+            assert.equal(
+                tree.read(
+                    "upstream/shaders/billboard_particle.frag.native.wgsl",
+                ),
+                `// ${particleProvenance}\n${billboards.particleFacingModule(false)}`,
+                entry.name,
+            );
+        }
+        if (entry.expectedStems.includes("billboard_particle_multiply")) {
+            assert.equal(
+                tree.read(
+                    "upstream/shaders/billboard_particle_multiply.frag.native.wgsl",
+                ),
+                `// ${particleProvenance}\n${billboards.particleFacingModule(true)}`,
+                entry.name,
+            );
+        }
+        const manifest = jsonObject(
+            JSON.parse(tree.read("upstream/provenance.json")),
+        );
+        assert.equal(
+            jsonRecords(manifest.generated).filter(
+                (item) =>
+                    item.modulePath === "src/particle/particle-shader.ts" &&
+                    item.symbolName === "makeParticleWgsl",
+            ).length,
+            1,
+            entry.name,
+        );
+        assert.equal(
+            jsonRecords(manifest.generated).some(
+                (item) => item.symbolName === "makeMultiplyWgsl",
+            ),
+            false,
+            entry.name,
+        );
+    }
 });

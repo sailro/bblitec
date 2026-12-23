@@ -56,6 +56,10 @@ import { packageGltf } from "./gltf-packager.js";
 import { glbEmbeddedImage, isGlbImageMember } from "./gltf-document.js";
 import { packageGltfLoadPlan } from "./gltf-load-plan.js";
 import { reachedImageCodecs } from "./image-codecs.js";
+import type {
+    NodeParticleLiveBake,
+    NodeParticleSystemBake,
+} from "./pinned-node-particle.js";
 // The dds/hdr/splat/basis packagers and the node-particle bake are imported
 // lazily at their per-kind branches: each top-level-awaits its pinned
 // modules (the HDR one transitively loads the browser harness), so a static
@@ -499,6 +503,46 @@ function recordedManifest(
     };
 }
 
+/** Build the baked-system metadata row for a live NPE system, preserving its SystemBlock render settings. */
+export function liveNodeParticleSystemBake(
+    entry: Pick<NodeParticleLiveBake, "set" | "system" | "facts">,
+    texture: NodeParticleSystemBake["texture"],
+): NodeParticleSystemBake {
+    return {
+        set: entry.set,
+        system: entry.system,
+        capacity: entry.facts.capacity,
+        blendMode: entry.facts.blendMode,
+        ...(entry.facts.billboardMode === undefined
+            ? {}
+            : { billboardMode: entry.facts.billboardMode }),
+        ...(entry.facts.isBillboardBased === undefined
+            ? {}
+            : { isBillboardBased: entry.facts.isBillboardBased }),
+        ...(entry.facts.renderingGroupId === undefined
+            ? {}
+            : { renderingGroupId: entry.facts.renderingGroupId }),
+        ...(entry.facts.creationOrder === undefined
+            ? {}
+            : { creationOrder: entry.facts.creationOrder }),
+        ...(entry.facts.translationPivot === undefined
+            ? {}
+            : { translationPivot: entry.facts.translationPivot }),
+        ...(entry.facts.textureMask === undefined
+            ? {}
+            : { textureMask: entry.facts.textureMask }),
+        updateSpeed: entry.facts.updateSpeed,
+        stepIsIdentity: false,
+        texture,
+        spriteSheet: null,
+        alive: 0,
+        positions: [],
+        colors: [],
+        rotations: [],
+        frames: null,
+    };
+}
+
 /**
  * Run the scene's node-particle program through the pin and package each
  * frozen system's texture.
@@ -611,21 +655,7 @@ async function bakeNodeParticleSystems(
                 texture.set === entry.set && texture.system === entry.system,
         );
         systems.push({
-            bake: {
-                set: entry.set,
-                system: entry.system,
-                capacity: entry.facts.capacity,
-                blendMode: entry.facts.blendMode,
-                updateSpeed: entry.facts.updateSpeed,
-                stepIsIdentity: false,
-                texture,
-                spriteSheet: null,
-                alive: 0,
-                positions: [],
-                colors: [],
-                rotations: [],
-                frames: null,
-            },
+            bake: liveNodeParticleSystemBake(entry, texture),
             exactBlend: exactBlendOf(entry.set),
             textureAsset: asset?.output ?? "",
             ...(asset ? { asset } : {}),

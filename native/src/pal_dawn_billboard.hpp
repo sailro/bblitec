@@ -204,8 +204,7 @@ inline WGPUBuffer create_dawn_billboard_instances(WGPUDevice device, std::uint32
 inline DawnBillboardPass
 create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPassSource& system,
                            const std::vector<std::uint8_t>& texels, WGPUTextureFormat target_format,
-                           WGPUTextureFormat depth_format, std::uint32_t sample_count,
-                           std::optional<DepthCompare> depth_compare = std::nullopt) {
+                           WGPUTextureFormat depth_format, std::uint32_t sample_count) {
     DawnBillboardPass pass{device};
     pass.system = system.system;
 
@@ -235,13 +234,13 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     // Both groups are laid out from what the program's stages declare in
     // them (their `.slots` layout lines): the pin's scene block at 0, the
     // system block, atlas pair and a custom program's fx block and extra
-    // pairs at 1. The mode-4 add pass draws the stock program under the
-    // same layout, so its stages are laid out with the pass's own.
+    // pairs at 1. The mode-4 add pass draws the ordinary particle program
+    // under the same layout, so its stages are laid out with the pass's own.
     std::vector<DawnLayoutStage> stages{{vertex_stem, WGPUShaderStage_Vertex},
                                         {fragment_stem, WGPUShaderStage_Fragment}};
     if (plan.particle_passes == 2) {
-        stages.push_back({"billboard.vert", WGPUShaderStage_Vertex});
-        stages.push_back({"billboard.frag", WGPUShaderStage_Fragment});
+        stages.push_back({"billboard_particle.vert", WGPUShaderStage_Vertex});
+        stages.push_back({"billboard_particle.frag", WGPUShaderStage_Fragment});
     }
     if (dawn_reflected_group_count(stages) != pass.group_layouts.size())
         dawn_error("billboard program " + stem + " declares groups other than the pin's two.");
@@ -285,7 +284,7 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     WGPUDepthStencilState depth_state = WGPU_DEPTH_STENCIL_STATE_INIT;
     depth_state.format = depth_format;
     depth_state.depthCompare =
-        dawn_depth_compare(depth_compare.value_or(upstream::pinned_depth_compare));
+        dawn_depth_compare(system.depth_compare.value_or(upstream::pinned_depth_compare));
     depth_state.depthWriteEnabled =
         plan.cutout_writes_depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
 
@@ -317,9 +316,9 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     }
 
     if (plan.particle_passes == 2) {
-        // The mode-4 second pass: the STOCK program, the Add blend the
-        // generated builder resolved, and the same layout -- the pin builds
-        // it as a copy of the system with its custom shader cleared.
+        // The mode-4 second pass: the ordinary particle program (`makeParticleWgsl(7, false)`),
+        // the Add blend the generated builder resolved, and the same layout -- the pin builds
+        // it with `getParticleShaderVariants(system)[0]`.
         const SpriteBlendDescriptor& add = system.add_pass_blend;
         WGPUBlendState add_blend{};
         add_blend.color.operation = WGPUBlendOperation_Add;
@@ -330,7 +329,7 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         add_blend.alpha.dstFactor = dawn_sprite_blend_factor(add.alpha.dst);
         WGPUColorTargetState add_target = color_target;
         add_target.blend = add.enabled ? &add_blend : nullptr;
-        pass.add_module = load_wgsl_module(device, "billboard.frag");
+        pass.add_module = load_wgsl_module(device, "billboard_particle.frag");
         WGPUFragmentState add_fragment = fragment_state;
         add_fragment.module = pass.add_module;
         add_fragment.targets = &add_target;

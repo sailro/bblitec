@@ -2345,30 +2345,6 @@ double node_particle_2d_alive(int request, int bridge) {
                         `lowered.${refusalSite}`,
                 );
             }
-            const usesParticleUbo =
-                entry.exactBlend && entry.bake.blendMode === 3;
-            if (!usesParticleUbo) {
-                const mask = entry.bake.textureMask;
-                if (
-                    mask &&
-                    (mask[0] !== 1 ||
-                        mask[1] !== 1 ||
-                        mask[2] !== 1 ||
-                        mask[3] !== 1)
-                ) {
-                    throw new Error(
-                        "A non-Multiply node-particle billboard system with a custom " +
-                            `textureMask is not lowered.${refusalSite}`,
-                    );
-                }
-                const pivot = entry.bake.translationPivot;
-                if (pivot && (pivot[0] !== 0 || pivot[1] !== 0)) {
-                    throw new Error(
-                        "A non-Multiply node-particle billboard system with a non-zero " +
-                            `translationPivot is not lowered.${refusalSite}`,
-                    );
-                }
-            }
         }
     }
 }
