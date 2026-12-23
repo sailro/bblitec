@@ -124,10 +124,45 @@ int main() {
     sample = engine.take_cpu_sample();
     assert(sample.width_fallback == 0 && sample.shapes == 2);
     const Rml::String missing = "\xf4\x8f\xbf\xbf";
-    engine.GetStringWidth(segoe, missing, context, Rml::Character::Null);
-    engine.GetStringWidth(segoe, missing, context, Rml::Character::Null);
+    const float missing_first =
+        engine.GetStringWidth(segoe, missing, context, Rml::Character::Null);
     sample = engine.take_cpu_sample();
-    assert(sample.width_fallback == 2 && sample.cache_hits == 0 && sample.mapping == 2);
+    assert(sample.width_fallback == 1 && sample.cache_hits == 0 && sample.mapping == 1);
+    assert(engine.GetStringWidth(segoe, missing, context, Rml::Character::Null) == missing_first);
+    sample = engine.take_cpu_sample();
+    assert(sample.width_fallback == 0 && sample.cache_hits == 1 && sample.mapping == 0);
+    // Changing shaping context misses the fallback width cache; repeating hits it.
+    context.letter_spacing = 1.25f;
+    const float missing_spaced =
+        engine.GetStringWidth(segoe, missing, context, Rml::Character::Null);
+    sample = engine.take_cpu_sample();
+    assert(sample.width_fallback == 1 && sample.cache_hits == 0 && sample.mapping == 1);
+    assert(engine.GetStringWidth(segoe, missing, context, Rml::Character::Null) == missing_spaced);
+    sample = engine.take_cpu_sample();
+    assert(sample.width_fallback == 0 && sample.cache_hits == 1 && sample.mapping == 0);
+    context.letter_spacing = 0;
+    // Registering a font face invalidates cached fallback widths.
+    const auto segoe_file = bbl::pal::find_system_font("Segoe UI", 400);
+    assert(segoe_file);
+    assert(engine.LoadFontFace(segoe_file->path.string(), segoe_file->face_index, "Segoe UI",
+                               Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal,
+                               false));
+    assert(engine.GetStringWidth(segoe, missing, context, Rml::Character::Null) == missing_first);
+    sample = engine.take_cpu_sample();
+    assert(sample.width_fallback == 1 && sample.cache_hits == 0 && sample.mapping == 1);
+    assert(engine.GetStringWidth(segoe, missing, context, Rml::Character::Null) == missing_first);
+    sample = engine.take_cpu_sample();
+    assert(sample.width_fallback == 0 && sample.cache_hits == 1 && sample.mapping == 0);
+    // A deferred fallback load triggered by another missing glyph also clears cached fallback widths.
+    bool fallback_loader_ran = false;
+    engine.set_fallback_loader([&] { fallback_loader_ran = true; });
+    const Rml::String other_missing = "\xf4\x8f\xbf\xbe";
+    engine.GetStringWidth(segoe, other_missing, context, Rml::Character::Null);
+    assert(fallback_loader_ran);
+    engine.take_cpu_sample();
+    assert(engine.GetStringWidth(segoe, missing, context, Rml::Character::Null) == missing_first);
+    sample = engine.take_cpu_sample();
+    assert(sample.width_fallback == 1 && sample.cache_hits == 0 && sample.mapping == 1);
 
     // A finite hot set must evict old runs, and oversized runs must remain uncached.
     const std::size_t default_max_entries = engine.shape_cache_max_entries;
@@ -673,6 +708,29 @@ int main() {
     engine.take_cpu_sample();
     assert(measured(reloaded, "Cache", context) == cache_width);
     assert(engine.take_cpu_sample().shapes == 1); // Released handles retain no shaped runs.
+    // Releasing font resources also clears cached fallback widths.
+    assert(measured(reloaded, missing, context) == missing_first);
+    sample = engine.take_cpu_sample();
+    assert(sample.width_fallback == 1 && sample.cache_hits == 0 && sample.mapping == 1);
+    assert(measured(reloaded, missing, context) == missing_first);
+    sample = engine.take_cpu_sample();
+    assert(sample.width_fallback == 0 && sample.cache_hits == 1 && sample.mapping == 0);
+    // Loading an actual fallback face (is_fallback=true) invalidates and updates fallback widths.
+    if (const auto emoji_font = bbl::pal::find_system_font("Segoe UI Emoji", 400)) {
+        const Rml::String tool = "\xf0\x9f\x9b\xa0";
+        const float before_emoji = measured(reloaded, tool, context);
+        engine.take_cpu_sample();
+        assert(measured(reloaded, tool, context) == before_emoji);
+        assert(engine.take_cpu_sample().cache_hits == 1);
+        assert(engine.LoadFontFace(emoji_font->path.string(), emoji_font->face_index, "bbl-emoji",
+                                   Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal,
+                                   true));
+        engine.take_cpu_sample();
+        const float after_emoji = measured(reloaded, tool, context);
+        sample = engine.take_cpu_sample();
+        assert(sample.width_fallback == 1 && sample.cache_hits == 0 && sample.mapping == 1);
+        assert(after_emoji > 0.f);
+    }
     Rml::Shutdown();
     assert(recorder.textures.empty() && secondary.textures.empty());
     std::cout << "ui-win32-font-check: ok\n";

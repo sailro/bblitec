@@ -204,13 +204,13 @@ private:
     struct Selection {
         std::shared_ptr<Face> primary;
         std::vector<Rml::FontFaceHandle> chain;
-        // Names the selection in `prior_widths`: a released selection's address can serve another.
+        // Names the selection in width caches: a released selection's address can serve another.
         std::uint64_t id = 0;
     };
-    // A width after a prior character is the difference of two shaped runs. One lookup serves
-    // a repeat: the key holds every input of both runs, and only widths that shaped runs alone
-    // gave are kept, so no font registration changes one.
-    struct PriorWidthKey {
+    // Key shared by `prior_widths` (shaped-only widths after a prior character) and
+    // `fallback_widths` (widths resolved through coverage spans or the fallback engine,
+    // invalidated whenever a font face is registered or released).
+    struct WidthKey {
         std::uint64_t selection = 0;
         Rml::Character prior = Rml::Character::Null;
         Rml::Style::Direction direction{};
@@ -219,7 +219,7 @@ private:
         std::string text;
         std::string language;
     };
-    struct PriorWidthKeyView {
+    struct WidthKeyView {
         std::uint64_t selection;
         Rml::Character prior;
         Rml::Style::Direction direction;
@@ -228,7 +228,7 @@ private:
         std::string_view text;
         std::string_view language;
     };
-    struct PriorWidthKeyHash {
+    struct WidthKeyHash {
         using is_transparent = void;
         template <typename Key> std::size_t operator()(const Key& key) const noexcept {
             std::size_t h = std::hash<std::string_view>{}(key.text);
@@ -241,7 +241,7 @@ private:
             return h;
         }
     };
-    struct PriorWidthKeyEqual {
+    struct WidthKeyEqual {
         using is_transparent = void;
         template <typename Left, typename Right>
         bool operator()(const Left& left, const Right& right) const noexcept {
@@ -252,12 +252,25 @@ private:
                    std::string_view(left.language) == std::string_view(right.language);
         }
     };
+    using WidthCacheMap = std::unordered_map<WidthKey, float, WidthKeyHash, WidthKeyEqual>;
+    static constexpr std::size_t width_cache_max_entries = 16384;
     // Cleared when full, and with the font resources.
-    static constexpr std::size_t prior_width_max_entries = 16384;
-    std::unordered_map<PriorWidthKey, float, PriorWidthKeyHash, PriorWidthKeyEqual> prior_widths;
+    WidthCacheMap prior_widths;
+    // Cleared when full, on any font registration or fallback load, and with the font resources.
+    WidthCacheMap fallback_widths;
     std::uint64_t selection_ids = 0;
     // Counts the widths a shaped run did not give: those involve the fallback engine.
     std::uint64_t unshaped_widths = 0;
+    void cache_width(WidthCacheMap& cache, const WidthKeyView& key, float width) {
+        if (key.text.size() + key.language.size() > shape_cache_max_bytes)
+            return;
+        if (cache.size() >= width_cache_max_entries)
+            cache.clear();
+        cache.emplace(WidthKey{key.selection, key.prior, key.direction, key.kerning,
+                               key.letter_spacing, std::string(key.text),
+                               std::string(key.language)},
+                      width);
+    }
     static Selection& selection(const Rml::FontFaceHandle& handle) {
         return *static_cast<Selection*>(handle.get());
     }
@@ -767,8 +780,8 @@ private:
         return width;
     }
 
-    const ShapedRun* shaped_run(Face& face, Rml::StringView text,
-                                const Rml::TextShapingContext& context, ShapedRun& scratch) {
+    const ShapedRun* find_shaped_run(Face& face, Rml::StringView text,
+                                     const Rml::TextShapingContext& context) {
         // Face fixes the immutable font source, style, weight and size. The
         // borrowed lookup key avoids string allocation on a positive hit.
         const ShapeKeyView key{std::string_view(text.begin(), text.size()),
@@ -782,8 +795,14 @@ private:
                 ++cpu_sample.cache_hits;
             return &found->second.run;
         }
-        // Missing glyphs remain owned by the fallback engine and are never
-        // cached: a later font registration can change its result.
+        return nullptr;
+    }
+
+    const ShapedRun* shape_and_cache_run(Face& face, Rml::StringView text,
+                                         const Rml::TextShapingContext& context,
+                                         ShapedRun& scratch) {
+        // Missing glyphs remain owned by the fallback engine rather than the
+        // per-face shaping cache: a later font registration can change them.
         if (!indices(face, text, scratch.glyphs))
             return nullptr;
         scratch.width = shape(face, text, context, scratch.glyphs, scratch.positions);
@@ -796,8 +815,9 @@ private:
                 ++cpu_sample.cache_oversized;
             return &scratch;
         }
-        ShapeKey owned{std::string(std::get<0>(key)), context.language, context.text_direction,
-                       context.font_kerning, std::get<4>(key)};
+        ShapeKey owned{std::string(text.begin(), text.size()), context.language,
+                       context.text_direction, context.font_kerning,
+                       std::bit_cast<std::uint32_t>(context.letter_spacing)};
         const auto bytes =
             std::get<0>(owned).capacity() + std::get<1>(owned).capacity() + vector_bytes;
         if (bytes > max_bytes) {
@@ -820,6 +840,13 @@ private:
         inserted->second.lru = face.shape_lru.begin();
         face.shape_bytes += bytes;
         return &inserted->second.run;
+    }
+
+    const ShapedRun* shaped_run(Face& face, Rml::StringView text,
+                                const Rml::TextShapingContext& context, ShapedRun& scratch) {
+        if (const auto* cached = find_shaped_run(face, text, context))
+            return cached;
+        return shape_and_cache_run(face, text, context, scratch);
     }
 
 public:
@@ -851,12 +878,18 @@ public:
     }
     bool LoadFontFace(const Rml::String& path, int index, bool is_fallback,
                       Rml::Style::FontWeight weight) override {
-        return fallback.LoadFontFace(path, index, is_fallback, weight);
+        const bool loaded = fallback.LoadFontFace(path, index, is_fallback, weight);
+        if (loaded)
+            fallback_widths.clear();
+        return loaded;
     }
     bool LoadFontFace(Rml::Span<const Rml::byte> data, int index, const Rml::String& family,
                       Rml::Style::FontStyle style, Rml::Style::FontWeight weight,
                       bool is_fallback) override {
-        return fallback.LoadFontFace(data, index, family, style, weight, is_fallback);
+        const bool loaded = fallback.LoadFontFace(data, index, family, style, weight, is_fallback);
+        if (loaded)
+            fallback_widths.clear();
+        return loaded;
     }
     bool LoadFontFace(const Rml::String& path, int index, const Rml::String& family,
                       Rml::Style::FontStyle style, Rml::Style::FontWeight weight,
@@ -899,6 +932,7 @@ public:
         ComPtr<IDWriteFontFace2> color;
         source->color = SUCCEEDED(source->face.As(&color)) && color->IsColorFont();
         sources.push_back(std::move(source));
+        fallback_widths.clear();
         return true;
     }
     Rml::FontFaceHandle GetFontFaceHandle(const Rml::String& family, Rml::Style::FontStyle style,
@@ -1044,15 +1078,21 @@ public:
             const Rml::StringView prefix_view(prefix_buf, prefix_buf + prefix_len);
             char stack_joined[256];
             if (prefix_len + text.size() <= sizeof(stack_joined)) {
-                const PriorWidthKeyView key{choice.id,
-                                            prior,
-                                            context.text_direction,
-                                            context.font_kerning,
-                                            std::bit_cast<std::uint32_t>(context.letter_spacing),
-                                            std::string_view(text.begin(), text.size()),
-                                            std::string_view(context.language)};
+                const WidthKeyView key{choice.id,
+                                       prior,
+                                       context.text_direction,
+                                       context.font_kerning,
+                                       std::bit_cast<std::uint32_t>(context.letter_spacing),
+                                       std::string_view(text.begin(), text.size()),
+                                       std::string_view(context.language)};
                 if (const auto found = prior_widths.find(key); found != prior_widths.end())
                     return found->second;
+                if (const auto found = fallback_widths.find(key); found != fallback_widths.end()) {
+                    ++unshaped_widths;
+                    if (cpu_profile)
+                        ++cpu_sample.cache_hits;
+                    return found->second;
+                }
                 std::memcpy(stack_joined, prefix_buf, prefix_len);
                 if (!text.empty())
                     std::memcpy(stack_joined + prefix_len, text.begin(), text.size());
@@ -1062,15 +1102,8 @@ public:
                 const float width = std::max(
                     0.f, GetStringWidth(handle, joined_view, context, Rml::Character::Null) -
                              GetStringWidth(handle, prefix_view, context, Rml::Character::Null));
-                if (unshaped == unshaped_widths) {
-                    if (prior_widths.size() >= prior_width_max_entries)
-                        prior_widths.clear();
-                    prior_widths.emplace(PriorWidthKey{key.selection, key.prior, key.direction,
-                                                       key.kerning, key.letter_spacing,
-                                                       std::string(key.text),
-                                                       std::string(key.language)},
-                                         width);
-                }
+                cache_width(unshaped == unshaped_widths ? prior_widths : fallback_widths, key,
+                            width);
                 return width;
             }
             Rml::String joined;
@@ -1081,17 +1114,36 @@ public:
                             GetStringWidth(handle, joined, context, Rml::Character::Null) -
                                 GetStringWidth(handle, prefix_view, context, Rml::Character::Null));
         }
-        ShapedRun scratch;
-        const auto* run = face.source ? shaped_run(face, text, context, scratch) : nullptr;
-        if (!run) {
+        if (face.source) {
+            if (const auto* cached = find_shaped_run(face, text, context))
+                return std::max(cached->width, 0.f);
+        }
+        const WidthKeyView fallback_key{choice.id,
+                                        prior,
+                                        context.text_direction,
+                                        context.font_kerning,
+                                        std::bit_cast<std::uint32_t>(context.letter_spacing),
+                                        std::string_view(text.begin(), text.size()),
+                                        std::string_view(context.language)};
+        if (const auto found = fallback_widths.find(fallback_key); found != fallback_widths.end()) {
             ++unshaped_widths;
-            if (!face.source) {
-                ensure_fallbacks();
-                if (cpu_profile)
-                    ++cpu_sample.width_fallback;
-                return fallback.GetStringWidth(face.fallback_handle, text, context, prior);
-            }
-            float width = 0;
+            if (cpu_profile)
+                ++cpu_sample.cache_hits;
+            return found->second;
+        }
+        ShapedRun scratch;
+        if (face.source) {
+            if (const auto* run = shape_and_cache_run(face, text, context, scratch))
+                return std::max(run->width, 0.f);
+        }
+        ++unshaped_widths;
+        float width = 0;
+        if (!face.source) {
+            ensure_fallbacks();
+            if (cpu_profile)
+                ++cpu_sample.width_fallback;
+            width = fallback.GetStringWidth(face.fallback_handle, text, context, prior);
+        } else {
             for (const auto& span : coverage_spans(handle, text, scratch.glyphs)) {
                 if (span.selected)
                     width +=
@@ -1104,9 +1156,9 @@ public:
                                                      Rml::Character::Null);
                 }
             }
-            return width;
         }
-        return std::max(run->width, 0.f);
+        cache_width(fallback_widths, fallback_key, width);
+        return width;
     }
     float GenerateString(Rml::RenderManager& manager, Rml::FontFaceHandle handle,
                          Rml::FontEffectsHandle effects, Rml::StringView text,
@@ -1244,6 +1296,7 @@ public:
     }
     void ReleaseFontResources() override {
         prior_widths.clear();
+        fallback_widths.clear();
         faces.Clear([](Selection& choice) {
             if (!choice.chain.empty())
                 return;
@@ -1264,6 +1317,7 @@ private:
             return;
         auto loader = std::exchange(on_fallback_needed, {});
         loader();
+        fallback_widths.clear();
     }
     Rml::FontEngineInterface& fallback;
     std::function<void()> on_fallback_needed;
