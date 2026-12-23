@@ -1,6 +1,10 @@
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
-import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
+import {
+    MAT4_BUFFER_ANNOTATION,
+    MAT4_INPUT_ANNOTATION,
+    lowerPinnedFunction,
+} from "./pinned-function-lowerer.js";
 import {
     collectionBinding,
     type PinnedBinding,
@@ -160,13 +164,26 @@ export function lowerHierarchyInstanceOperations(
                 pinned: "dst",
                 cpp: "dst",
                 kind: "mat4",
+                annotation: MAT4_BUFFER_ANNOTATION,
                 cppType: "Destination",
                 mutableRecord: true,
             },
             { pinned: "d", cpp: "d", kind: "number" },
-            { pinned: "a", cpp: "a", kind: "mat4", cppType: "Left" },
+            {
+                pinned: "a",
+                cpp: "a",
+                kind: "mat4",
+                annotation: MAT4_INPUT_ANNOTATION,
+                cppType: "Left",
+            },
             { pinned: "i", cpp: "i", kind: "number" },
-            { pinned: "b", cpp: "b", kind: "mat4", cppType: "Right" },
+            {
+                pinned: "b",
+                cpp: "b",
+                kind: "mat4",
+                annotation: MAT4_INPUT_ANNOTATION,
+                cppType: "Right",
+            },
             { pinned: "j", cpp: "j", kind: "number" },
         ],
         {

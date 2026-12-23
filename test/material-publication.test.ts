@@ -67,6 +67,7 @@ test("material output publication and captured draw identity follow source frame
         const _vis = 0, _refreshScRT = () => {}, flushGpuResourceRetirements = () => {};
         const retireGpuResources = (_engine, callback) => callback();
         ${moduleSource(swap)}
+        ${moduleSource("src/scene/scene-material-group.ts")}
         ${moduleSource("src/scene/scene-runtime-build-hooks.ts")}
         ${moduleSource("src/scene/scene-runtime-mesh-build.ts")}
         ${moduleSource("src/scene/scene-rebuild.ts", true)}
@@ -176,6 +177,7 @@ test("material output publication and captured draw identity follow source frame
         const _lateCleanup = undefined;
         const retireGpuResources = (_engine, callback) => callback();
         ${moduleSource(swap)}
+        ${moduleSource("src/scene/scene-material-group.ts")}
         ${moduleSource("src/scene/scene-runtime-build-hooks.ts")}
         ${moduleSource("src/scene/scene-runtime-mesh-build.ts")}
         ${moduleSource("src/scene/scene-rebuild.ts", true)}

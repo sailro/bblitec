@@ -57,9 +57,14 @@ export function assertSceneRenderableAdd(context: LoweringContext): void {
         "attach(scene.surface.engine)",
         "scene renderable attachment",
     );
+    context.assertExpressionShape(
+        context.variableInitializer(declaration, "release"),
+        "(): void => attachment._detach?.()()",
+        "deferred scene renderable release",
+    );
     for (const expression of [
         "scene._renderables.push(attachment._renderable)",
-        "scene._disposables.push((entry._dispose = () => attachment._detach?.()()))",
+        "scene._disposables.push((entry._dispose = release))",
     ]) {
         context.expectShapeCount(
             declaration,

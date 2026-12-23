@@ -828,3 +828,59 @@ test("emits instance-stage shaders and table entries only when mesh:thin-instanc
     assert.ok(planWithCulling);
     assert.match(planWithCulling, /ShaderInstanceStageInfo\{/);
 });
+
+test("composes instance stages over compact()-delegated cull modules with and without colors", () => {
+    const compactNoColor = `
+struct CullParams { planes: array<vec4<f32>, 6>, meshWorld: mat4x4<f32>, localSphere: vec4<f32>, count: u32, boundsPad: f32, vat: u32 };
+@group(0) @binding(0) var<storage, read> srcMatrices: array<mat4x4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dstMatrices: array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read_write> args: array<atomic<u32>>;
+@group(0) @binding(3) var<uniform> params: CullParams;
+fn visible(world: mat4x4<f32>) -> bool { return true; }
+fn compact(i: u32) -> u32 {
+    var instance = srcMatrices[i];
+    var world: mat4x4<f32>;
+    if (params.vat != 0u) { world = instance * params.meshWorld; } else { world = params.meshWorld * instance; }
+    if (!visible(world)) { return 0xffffffffu; }
+    let outIndex = atomicAdd(&args[1], 1u);
+    if (params.vat != 0u) { instance[0][3] = f32(i + 1u); }
+    dstMatrices[outIndex] = instance;
+    return outIndex;
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.count) { return; }
+    compact(i);
+}
+`;
+    const compactColor = `${compactNoColor}
+@group(0) @binding(4) var<storage, read> srcColors: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> dstColors: array<vec4<f32>>;
+@compute @workgroup_size(64) fn mainColor(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.count) { return; }
+    let outIndex = compact(i);
+    if (outIndex != 0xffffffffu) { dstColors[outIndex] = srcColors[i]; }
+}
+`;
+    for (const colors of [false, true]) {
+        const result = emitNativeInstanceStage(
+            lowerWgslShaderProgram(
+                source({ body: instanceWork + vertexWork, colors }),
+            ),
+            "",
+            true,
+            (hasColors) => (hasColors ? compactColor : compactNoColor),
+        );
+        if ("refusal" in result) assert.fail(`refused: ${result.refusal}`);
+        assert.equal(result.colors, colors);
+        assert.doesNotMatch(result.compute, /fn compact\(/);
+        assert.match(result.compute, /dstMatrices\[outIndex\] = instance;/);
+        if (colors) {
+            assert.match(
+                result.compute,
+                /dstColors\[outIndex\] = srcColors\[i\];/,
+            );
+        }
+    }
+});

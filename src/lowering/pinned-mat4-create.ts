@@ -1,7 +1,10 @@
 import type { LoweringContext } from "./context.js";
 import ts from "typescript";
 import type { PinnedNumericLowerer } from "./pinned-numeric-lowerer.js";
-import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
+import {
+    MAT4_BUFFER_ANNOTATION,
+    lowerPinnedFunction,
+} from "./pinned-function-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 
 /** Matrix allocation and stores come from the pinned bodies; F32Array supplies JS storage identity. */
@@ -43,6 +46,7 @@ export function pinnedMat4CreateHeader(context: LoweringContext): string {
                 pinned: "dst",
                 cpp: "dst",
                 kind: "mat4",
+                annotation: MAT4_BUFFER_ANNOTATION,
                 cppType: "js::F32Array",
                 mutableRecord: true,
             },

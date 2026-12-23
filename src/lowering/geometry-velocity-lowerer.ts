@@ -48,7 +48,11 @@ const STANDARD_GEOMETRY_OUTPUT_MODULE =
     "src/material/standard/standard-geometry-output-shader.ts";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
-import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
+import {
+    MAT4_BUFFER_ANNOTATION,
+    MAT4_INPUT_ANNOTATION,
+    lowerPinnedFunction,
+} from "./pinned-function-lowerer.js";
 import type {
     PinnedBinding,
     PinnedNumericLowerer,
@@ -401,14 +405,14 @@ inline void validate_geometry_velocity_camera(const GeometryTaskOptions& task, c
                 {
                     pinned: "input",
                     kind: "mat4Const",
-                    annotation: "Mat4Storage",
+                    annotation: MAT4_INPUT_ANNOTATION,
                     cpp: "input",
                     cppType: "Matrix",
                 },
                 {
                     pinned: "result",
                     kind: "mat4",
-                    annotation: "Mat4Storage",
+                    annotation: MAT4_BUFFER_ANNOTATION,
                     cpp: "result",
                 },
             ],

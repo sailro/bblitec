@@ -37,6 +37,8 @@ import type {
     ShaderStruct,
 } from "./shader-ir.js";
 
+type WgslFunctionDeclaration = ReturnType<typeof wgslEntryPoints>[number];
+
 /** SDL_GPU binds at most this many vertex attributes to one pipeline. */
 export const instanceStageAttributeLimit = 16;
 /** The widest payload one instance carries, in `vec4<f32>` records. */
@@ -2912,13 +2914,267 @@ function readsName(expression: ShaderExpression, name: string): boolean {
     );
 }
 
+/** Rewrites every identifier reference in `statements` through `rename`. */
+function renameCullIdentifiers(
+    statements: readonly ShaderStatement[],
+    rename: ReadonlyMap<string, string>,
+): ShaderStatement[] {
+    if (rename.size === 0) return [...statements];
+    const mapExpr = (expression: ShaderExpression): ShaderExpression =>
+        mapShaderExpression(expression, (node) => {
+            if (node.kind !== "path" || node.parts.length === 0) return node;
+            const mapped = rename.get(node.parts[0]!);
+            return mapped === undefined
+                ? node
+                : { kind: "path", parts: [mapped, ...node.parts.slice(1)] };
+        });
+    const mapStmt = (statement: ShaderStatement): ShaderStatement => {
+        switch (statement.kind) {
+            case "let":
+            case "const":
+                return { ...statement, value: mapExpr(statement.value) };
+            case "var":
+                return statement.value
+                    ? { ...statement, value: mapExpr(statement.value) }
+                    : statement;
+            case "assign":
+                return {
+                    ...statement,
+                    target: mapExpr(statement.target),
+                    value: mapExpr(statement.value),
+                };
+            case "increment":
+                return { ...statement, target: mapExpr(statement.target) };
+            case "expression":
+                return { ...statement, value: mapExpr(statement.value) };
+            case "return":
+                return statement.value
+                    ? { ...statement, value: mapExpr(statement.value) }
+                    : statement;
+            case "block":
+                return {
+                    ...statement,
+                    statements: statement.statements.map(mapStmt),
+                };
+            case "if":
+                return {
+                    ...statement,
+                    condition: mapExpr(statement.condition),
+                    statements: statement.statements.map(mapStmt),
+                    ...(statement.alternative
+                        ? {
+                              alternative: statement.alternative.map(mapStmt),
+                          }
+                        : {}),
+                };
+            default:
+                return statement;
+        }
+    };
+    return statements.map(mapStmt);
+}
+
+/**
+ * Replaces sentinel returns (`return <sentinel>;`) inside a helper's pre-append
+ * statements with void `return;` statements for entry-point inlining. Returns
+ * `undefined` if any return carries a value other than `sentinel`.
+ */
+function rewriteSentinelReturns(
+    statements: readonly ShaderStatement[],
+    sentinel: string | undefined,
+): { statements: ShaderStatement[]; sentinel: string | undefined } | undefined {
+    let matchedSentinel = sentinel;
+    const visit = (
+        list: readonly ShaderStatement[],
+    ): ShaderStatement[] | undefined => {
+        const out: ShaderStatement[] = [];
+        for (const statement of list) {
+            if (statement.kind === "return") {
+                if (statement.value?.kind !== "number") return undefined;
+                if (
+                    matchedSentinel !== undefined &&
+                    statement.value.value !== matchedSentinel
+                )
+                    return undefined;
+                matchedSentinel = statement.value.value;
+                out.push({ kind: "return" });
+            } else if (statement.kind === "if") {
+                const thenArm = visit(statement.statements);
+                const elseArm = statement.alternative
+                    ? visit(statement.alternative)
+                    : undefined;
+                if (!thenArm || (statement.alternative && !elseArm))
+                    return undefined;
+                out.push({
+                    ...statement,
+                    statements: thenArm,
+                    ...(elseArm ? { alternative: elseArm } : {}),
+                });
+            } else if (statement.kind === "block") {
+                const body = visit(statement.statements);
+                if (!body) return undefined;
+                out.push({ ...statement, statements: body });
+            } else if (
+                statementsSome([statement], (s) => s.kind === "return")
+            ) {
+                return undefined;
+            } else {
+                out.push(statement);
+            }
+        }
+        return out;
+    };
+    const rewritten = visit(statements);
+    return rewritten
+        ? { statements: rewritten, sentinel: matchedSentinel }
+        : undefined;
+}
+
+/**
+ * Expands a cull entry that delegates compaction to a single-parameter module
+ * helper (`compact(i)` -> output index or sentinel), returning the flattened
+ * entry statements and the inlined helper declaration.
+ */
+function expandCullEntry(
+    statements: readonly ShaderStatement[],
+    helpers: ReadonlyMap<string, WgslFunctionDeclaration>,
+    instanceName: string,
+): {
+    statements: readonly ShaderStatement[];
+    inlinedHelper?: WgslFunctionDeclaration;
+} {
+    if (
+        statements.some(
+            (statement) =>
+                statement.kind === "let" &&
+                expressionSome(
+                    statement.value,
+                    (node) => node.kind === "call" && node.name === "atomicAdd",
+                ),
+        )
+    )
+        return { statements };
+
+    let callIndex = -1;
+    let helperName: string | undefined;
+    let boundOutput: string | undefined;
+    let sentinel: string | undefined;
+    let trailing: readonly ShaderStatement[] = [];
+
+    const last = statements.at(-1);
+    const prev = statements.at(-2);
+    if (
+        last?.kind === "expression" &&
+        last.value.kind === "call" &&
+        last.value.arguments.length === 1 &&
+        readsName(last.value.arguments[0]!, instanceName)
+    ) {
+        callIndex = statements.length - 1;
+        helperName = last.value.name;
+    } else if (
+        prev?.kind === "let" &&
+        prev.value.kind === "call" &&
+        prev.value.arguments.length === 1 &&
+        readsName(prev.value.arguments[0]!, instanceName) &&
+        last?.kind === "if" &&
+        !last.alternative &&
+        last.condition.kind === "binary" &&
+        last.condition.operator === "!=" &&
+        readsName(last.condition.left, prev.name) &&
+        last.condition.right.kind === "number"
+    ) {
+        callIndex = statements.length - 2;
+        helperName = prev.value.name;
+        boundOutput = prev.name;
+        sentinel = last.condition.right.value;
+        trailing = last.statements;
+    }
+
+    const helper = helperName ? helpers.get(helperName) : undefined;
+    if (!helper || helper.parameters.length !== 1) return { statements };
+    const paramName = helper.parameters[0]!.name;
+    const helperBody =
+        paramName === instanceName
+            ? helper.statements
+            : renameCullIdentifiers(
+                  helper.statements,
+                  new Map([[paramName, instanceName]]),
+              );
+    const append = helperBody.findIndex(
+        (statement) =>
+            statement.kind === "let" &&
+            expressionSome(
+                statement.value,
+                (node) => node.kind === "call" && node.name === "atomicAdd",
+            ),
+    );
+    const output = helperBody[append];
+    const finalReturn = helperBody.at(-1);
+    if (
+        output?.kind !== "let" ||
+        finalReturn?.kind !== "return" ||
+        !finalReturn.value ||
+        !readsName(finalReturn.value, output.name)
+    )
+        return { statements };
+    const preAppend = rewriteSentinelReturns(
+        helperBody.slice(0, append),
+        sentinel,
+    );
+    if (!preAppend) return { statements };
+    const postHelper = helperBody.slice(append + 1, -1);
+    if (statementsSome(postHelper, (s) => s.kind === "return"))
+        return { statements };
+    const renamedTrailing =
+        boundOutput && boundOutput !== output.name
+            ? renameCullIdentifiers(
+                  trailing,
+                  new Map([[boundOutput, output.name]]),
+              )
+            : trailing;
+    return {
+        statements: [
+            ...statements.slice(0, callIndex),
+            ...preAppend.statements,
+            output,
+            ...postHelper,
+            ...renamedTrailing,
+        ],
+        inlinedHelper: helper,
+    };
+}
+
+/** Whether a post-append statement only mutates a local record alias (e.g. VAT source-slot tagging). */
+function mutatesOnlyAliases(
+    statement: ShaderStatement,
+    aliases: ReadonlySet<string>,
+): boolean {
+    if (
+        statement.kind === "assign" &&
+        statement.target.kind === "index" &&
+        rootPathName(statement.target) !== undefined &&
+        aliases.has(rootPathName(statement.target)!)
+    )
+        return true;
+    if (statement.kind === "if")
+        return (
+            statement.statements.every((s) => mutatesOnlyAliases(s, aliases)) &&
+            (statement.alternative?.every((s) =>
+                mutatesOnlyAliases(s, aliases),
+            ) ??
+                true)
+        );
+    return false;
+}
+
 /**
  * Extends the compute entry of a cull module to run an instance stage.
  *
  * The cull module stays the owner of what is visible and of how a survivor
  * is appended: its declarations are kept as written, and its entry is read
  * by shape -- the invocation index, the atomic append that yields the output
- * index, and the record copies after it. The instance stage runs between the
+ * index, and the record copies after it (directly or through a compaction
+ * helper such as `compact(i)`). The instance stage runs between the
  * visibility test and the append, so an instance it drops takes no output
  * slot, and its payload records are written beside the copied ones.
  */
@@ -2932,12 +3188,15 @@ export function composeInstanceCull(
 ): InstanceCullResult {
     const syntax = reflectWgslModule(cullSource);
     const entries = wgslEntryPoints(syntax, "compute");
+    const helpers = new Map<string, WgslFunctionDeclaration>();
     const names: string[] = [];
     const records = new Map<string, InstanceRecord>();
     const buffers = { uniform: 0, readOnly: 0, writable: 0 };
     let freeGroup = 0;
     for (const declaration of syntax.declarations) {
         if (entries.some((entry) => entry === declaration)) continue;
+        if (declaration.kind === "fn")
+            helpers.set(declaration.name, declaration);
         if ("name" in declaration) names.push(declaration.name);
         if (declaration.kind !== "var") continue;
         if (declaration.addressSpace === "uniform") ++buffers.uniform;
@@ -2970,7 +3229,14 @@ export function composeInstanceCull(
                 invocation !== undefined &&
                 readsMember(statement.value, invocation.name, "x"),
         );
-        const append = entry.statements.findIndex(
+        if (!workgroupSize || instance?.kind !== "let") continue;
+        const expanded = expandCullEntry(
+            entry.statements,
+            helpers,
+            instance.name,
+        );
+        const entryStatements = expanded.statements;
+        const append = entryStatements.findIndex(
             (statement) =>
                 statement.kind === "let" &&
                 expressionSome(
@@ -2978,31 +3244,54 @@ export function composeInstanceCull(
                     (node) => node.kind === "call" && node.name === "atomicAdd",
                 ),
         );
-        const output = entry.statements[append];
-        if (
-            !workgroupSize ||
-            instance?.kind !== "let" ||
-            output?.kind !== "let"
-        )
-            continue;
-        // Everything after the append has to be a copy of one record.
+        const output = entryStatements[append];
+        if (output?.kind !== "let") continue;
+        // Track pre-append locals initialized from a source record (`var instance = srcMatrices[i]`).
+        const aliases = new Map<string, string>();
+        for (const statement of entryStatements.slice(0, append)) {
+            if (
+                (statement.kind === "let" || statement.kind === "var") &&
+                statement.value?.kind === "index" &&
+                statement.value.expression.kind === "path" &&
+                statement.value.expression.parts.length === 1 &&
+                readsName(statement.value.index, instance.name) &&
+                records.has(statement.value.expression.parts[0]!)
+            )
+                aliases.set(
+                    statement.name,
+                    statement.value.expression.parts[0]!,
+                );
+        }
+        const aliasNames = new Set(aliases.keys());
+        // Everything after the append has to be a copy of one record (directly or
+        // via a pre-append alias) or a local-only transform of an aliased record.
         const copied = new Map<InstanceRecord, string>();
-        const copies = entry.statements.slice(append + 1);
+        const copies = entryStatements.slice(append + 1);
         const recognized = copies.every((copy) => {
+            if (mutatesOnlyAliases(copy, aliasNames)) return true;
             if (
                 copy.kind !== "assign" ||
                 copy.operator !== undefined ||
                 copy.target.kind !== "index" ||
-                !readsName(copy.target.index, output.name) ||
-                copy.value.kind !== "index" ||
-                copy.value.expression.kind !== "path" ||
-                copy.value.expression.parts.length !== 1 ||
-                !readsName(copy.value.index, instance.name)
+                !readsName(copy.target.index, output.name)
             )
                 return false;
-            const source = copy.value.expression.parts[0]!;
-            const record = records.get(source);
-            if (!record || copied.has(record)) return false;
+            let source: string | undefined;
+            if (
+                copy.value.kind === "index" &&
+                copy.value.expression.kind === "path" &&
+                copy.value.expression.parts.length === 1 &&
+                readsName(copy.value.index, instance.name)
+            ) {
+                source = copy.value.expression.parts[0]!;
+            } else if (
+                copy.value.kind === "path" &&
+                copy.value.parts.length === 1
+            ) {
+                source = aliases.get(copy.value.parts[0]!);
+            }
+            const record = source ? records.get(source) : undefined;
+            if (!record || !source || copied.has(record)) return false;
             copied.set(record, source);
             return true;
         });
@@ -3034,9 +3323,12 @@ export function composeInstanceCull(
                     : record("color"),
             );
         }
+        const keptNames = expanded.inlinedHelper
+            ? names.filter((name) => name !== expanded.inlinedHelper!.name)
+            : names;
         const taken = new Set([
-            ...names,
-            ...declaredLocalNames(entry.statements),
+            ...keptNames,
+            ...declaredLocalNames(entryStatements),
             ...entry.parameters.map(({ name }) => name),
         ]);
         let stage = "instanceStage";
@@ -3047,11 +3339,12 @@ export function composeInstanceCull(
                 declarations: syntax.declarations
                     .filter(
                         (declaration) =>
+                            declaration !== expanded.inlinedHelper &&
                             !entries.some((entry) => entry === declaration),
                     )
                     .map(({ start, end }) => cullSource.slice(start, end))
                     .join("\n"),
-                names,
+                names: keptNames,
                 freeGroup,
                 buffers,
                 parameters: first
@@ -3062,7 +3355,7 @@ export function composeInstanceCull(
                     : "",
                 workgroupSize,
                 statements: [
-                    ...entry.statements.slice(0, append),
+                    ...entryStatements.slice(0, append),
                     {
                         kind: "let",
                         name: stage,

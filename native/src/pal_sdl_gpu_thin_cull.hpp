@@ -36,7 +36,8 @@ struct ThinCullParams {
     std::array<float, 4> local_sphere{};
     std::uint32_t count = 0;
     float bounds_pad = 0.0f;
-    std::uint32_t pad[2]{};
+    std::uint32_t vat = 0;
+    std::uint32_t pad = 0;
 };
 
 static_assert(sizeof(ThinCullParams) == 192);
@@ -44,6 +45,7 @@ static_assert(offsetof(ThinCullParams, mesh_world) == 96);
 static_assert(offsetof(ThinCullParams, local_sphere) == 160);
 static_assert(offsetof(ThinCullParams, count) == 176);
 static_assert(offsetof(ThinCullParams, bounds_pad) == 180);
+static_assert(offsetof(ThinCullParams, vat) == 184);
 
 /**
  * One mesh's cull outputs, shared by every pass that culls it. A pass's cull and the draws
@@ -694,6 +696,10 @@ inline SdlThinCullPassOverrides run_sdl_thin_instance_cull(
         }
 
         const MeshRecord& record = handle_at(engine.meshes, draw.item.mesh);
+        const bool vat = record.has_vat;
+        // Only the built-in PBR VAT shader decodes the compacted source-slot index (`MSH_VAT`).
+        if (vat && draw.item.material_kind != upstream::RenderMaterialKind::pbr)
+            continue;
         std::array<float, 4> local_sphere{};
         if (!compute_mesh_local_bounding_sphere(engine, record, local_sphere))
             continue;
@@ -704,6 +710,7 @@ inline SdlThinCullPassOverrides run_sdl_thin_instance_cull(
         params.local_sphere = local_sphere;
         params.count = instance_count;
         params.bounds_pad = static_cast<float>(mesh.thin_pool->cull_bounds_pad);
+        params.vat = vat ? 1u : 0u;
         const double pool_version = mesh.thin_pool->version;
         double color_version = has_color ? mesh.thin_pool->color_version : 0.0;
 

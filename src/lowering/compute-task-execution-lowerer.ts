@@ -71,6 +71,11 @@ export function lowerComputeTaskExecution(
                 ...(type === "opaque" ? { absentCpp: `!${value}` } : {}),
             });
         }
+        bindings.set("recordAfter", {
+            cpp: "false",
+            type: "bool",
+            staticallyAbsent: true,
+        });
         // The task list and a task's dispatches, walked element by element.
         for (const list of ["tasks", "task._dispatches"])
             bindings.set(list, {
@@ -78,6 +83,10 @@ export function lowerComputeTaskExecution(
                 elements: { element: memberElement(bindings) },
             });
         const calls = new Map<string, (args: readonly string[]) => string>([
+            [
+                "_submitComputeTasks",
+                (args) => `submit_compute_tasks_on_engine(${args.join(", ")})`,
+            ],
             [
                 "createComputePass",
                 (args) => `create_compute_pass(${args.join(", ")})`,
@@ -141,6 +150,7 @@ export function lowerComputeTaskExecution(
                             "(task->flush_owned ? task->flush_owned() : void())",
                         "pass._beforeExecute?.()": `(${passMember ? "this" : "pass"}->before ? ${passMember ? "this" : "pass"}->before() : void())`,
                         "pass._computeExecute?.(encoder)": `(${passMember ? "this" : "pass"}->body ? ${passMember ? "this" : "pass"}->body(encoder) : void())`,
+                        "recordAfter?.(encoder)": "void()",
                         "engine._gpuTaskTimerResolve?.(encoder)":
                             "(engine->gpu_task_timer_resolve ? engine->gpu_task_timer_resolve(encoder, true) : void())",
                     };
@@ -449,6 +459,11 @@ export function lowerComputeTaskExecution(
         );
     output.push(
         `// ${context.provenance(taskPath, "task.record")}\nvoid record_compute_task(const std::shared_ptr<ComputeTask>& task,const std::shared_ptr<ComputeValidatedBindings>& validated) {\n    auto cache = js::make_gc_shared<ComputeRecordingCache>();\n    cache->validated = validated;\n${lowerPinnedBody(record.file, record.declaration.body.statements, scope())}\n}\n`,
+    );
+    lowerFunction(
+        taskPath,
+        "_submitComputeTasks",
+        "static void submit_compute_tasks_on_engine(const std::shared_ptr<Engine>& engine, const std::vector<std::shared_ptr<ComputeTask>>& tasks)",
     );
     lowerFunction(
         taskPath,

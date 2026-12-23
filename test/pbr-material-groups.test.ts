@@ -409,9 +409,11 @@ function sourceOracle(
         const _lateCleanup = undefined;
         const retireGpuResources = (_engine, callback) => callback();
         ${declaration("src/scene/mesh-scene-registry.ts", "enqueueMaterialSwap")}
+        ${declaration("src/scene/scene-material-group.ts", "getMaterialGroup")}
         ${pinnedModuleSource(context, "src/scene/scene-material-swap.ts")}
         ${["A", "B", "C", "moveRuntimeMeshToGroup"].map((name) => declaration(runtimeModule, name)).join("\n")}
         ${declaration("src/scene/scene-runtime-build-hooks.ts", "X")}
+        ${declaration("src/scene/scene-runtime-build-hooks.ts", "retireMeshRenderable")}
         ${declaration("src/mesh/thin-instance.ts", "buildRuntimeThinMesh")}
         ${sceneContextSource(context)}
         ${declaration(sceneModule, "buildScene")}

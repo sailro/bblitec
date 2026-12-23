@@ -1,6 +1,8 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 import {
+    MAT4_BUFFER_ANNOTATION,
+    MAT4_INPUT_ANNOTATION,
     lowerPinnedFunction,
     lowerPinnedFunctionParts,
     type PinnedFunctionParameter,
@@ -61,9 +63,11 @@ export function lowerCameraMatrixCaches(
     const matrix = (
         pinned: string,
         mutable = false,
+        annotation?: string,
     ): PinnedFunctionParameter => ({
         pinned,
         kind: "mat4",
+        ...(annotation ? { annotation } : {}),
         cpp: pinned,
         cppType: "js::F32Array",
         mutableRecord: mutable,
@@ -111,11 +115,11 @@ export function lowerCameraMatrixCaches(
         "src/math/multiply-mat4-into-buffer.ts",
         "multiplyMat4IntoBuffer",
         [
-            matrix("dst", true),
+            matrix("dst", true, MAT4_BUFFER_ANNOTATION),
             { pinned: "d", kind: "index", cpp: "d" },
-            matrix("a"),
+            matrix("a", false, MAT4_INPUT_ANNOTATION),
             { pinned: "i", kind: "index", cpp: "i" },
-            matrix("b"),
+            matrix("b", false, MAT4_INPUT_ANNOTATION),
             { pinned: "j", kind: "index", cpp: "j" },
         ],
         { cppName: "cached_multiply_mat4", returns: "void" },

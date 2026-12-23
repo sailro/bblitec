@@ -384,6 +384,14 @@ export function lowerObjectComponents(
  * product unrounded -- the arm a composition kept at double width until
  * its consumer subtracts an eye from it needs.
  */
+/**
+ * Pinned storage annotations widened in Babylon Lite 1.48.0 so matrix
+ * writers accept both F32 and F64 typed arrays directly (and inputs also
+ * accept branded `Mat4`).
+ */
+export const MAT4_BUFFER_ANNOTATION = "Float32Array | Float64Array";
+export const MAT4_INPUT_ANNOTATION = "Mat4 | Float32Array | Float64Array";
+
 export function lowerMat4MultiplyWriterCpp(
     context: LoweringContext,
     target: "f32" | "f64" | "view" = "f32",
@@ -396,15 +404,28 @@ export function lowerMat4MultiplyWriterCpp(
             {
                 pinned: "dst",
                 kind: target === "f64" ? "mat4F64" : "mat4",
+                annotation: MAT4_BUFFER_ANNOTATION,
                 cpp: "dst",
                 ...(target === "view"
                     ? { cppType: "js::F32Array", mutableRecord: true }
                     : {}),
             },
             { pinned: "d", kind: "index", cpp: "d" },
-            { pinned: "a", kind: "mat4", cpp: "a", cppType: "MatA" },
+            {
+                pinned: "a",
+                kind: "mat4",
+                annotation: MAT4_INPUT_ANNOTATION,
+                cpp: "a",
+                cppType: "MatA",
+            },
             { pinned: "i", kind: "index", cpp: "i" },
-            { pinned: "b", kind: "mat4", cpp: "b", cppType: "MatB" },
+            {
+                pinned: "b",
+                kind: "mat4",
+                annotation: MAT4_INPUT_ANNOTATION,
+                cpp: "b",
+                cppType: "MatB",
+            },
             { pinned: "j", kind: "index", cpp: "j" },
         ],
         {
