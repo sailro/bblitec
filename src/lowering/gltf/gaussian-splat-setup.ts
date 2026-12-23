@@ -23,7 +23,52 @@ export function lowerGltfGaussianSplatSetup(context: LoweringContext): string {
             declaration,
             "Expected the Gaussian-splat scene setup body.",
         );
-    const body = lowerPinnedBody(file, setup.body.statements, {
+    const statements = setup.body.statements;
+    if (statements.length < 4)
+        context.contractError(
+            setup,
+            "Expected Gaussian-splat attachment loop and deferred async tail.",
+        );
+    context.assertStatementShapes(
+        setup,
+        [statements[0]!],
+        "const pending: Promise<GaussianSplattingMesh>[] = [];",
+        "Gaussian-splat pending batch declaration",
+    );
+    context.assertStatementShapes(
+        setup,
+        [statements[2]!],
+        "ready.push(...pending);",
+        "Gaussian-splat ready batch publication",
+    );
+    // The trailing statements track browser-async Promise cancellation,
+    // _deferredBuilders and _beforeRender error reporting; native attachment is
+    // synchronous and propagates errors directly.
+    const asyncTail = statements.slice(3);
+    context.assertStatementShapes(
+        setup,
+        [asyncTail[0]!],
+        "let removed = false;",
+        "Gaussian-splat async cancellation guard",
+    );
+    const tailHas = (shape: string) =>
+        asyncTail.some((statement) =>
+            context.hasNode(
+                statement,
+                (node) =>
+                    ts.isExpression(node) &&
+                    context.expressionMatchesShape(node, shape),
+            ),
+        );
+    if (
+        !tailHas("_registerAssetContainerSceneCleanup") ||
+        !tailHas("scene._deferredBuilders.push(builder)")
+    )
+        context.contractError(
+            setup,
+            "Expected Gaussian-splat deferred-builder async cleanup boundary.",
+        );
+    const body = lowerPinnedBody(file, [statements[1]!], {
         bindings: new Map<string, PinnedBinding>([
             ["mesh", { cpp: "mesh", type: "opaque" }],
             [
@@ -61,7 +106,7 @@ export function lowerGltfGaussianSplatSetup(context: LoweringContext): string {
                 !ts.isCallExpression(expression) ||
                 !context.expressionMatchesShape(
                     expression.expression,
-                    "ready.push",
+                    "pending.push",
                 )
             )
                 return undefined;

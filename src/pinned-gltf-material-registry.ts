@@ -64,12 +64,20 @@ export async function loadPinnedMaterialRegistry(
                 : "") +
                 transpileForBrowser(context.sourceFile(path).text, path),
         );
-    // Both hooks of the pointer feature must share the prepared base-colour module.
-    const pointerRedirects = new Map(setterRedirects);
-    for (const name of ["animation-pointer-basecolor", "animation-pointer-ext"])
-        pointerRedirects.set(
+    // Shared helper and material feature modules stay in one unasynced realm
+    // (pointer base-colour state, spec-gloss KTX2 delegation, ORM UV wrapping).
+    const featureRedirects = new Map(setterRedirects);
+    for (const name of [
+        "animation-pointer-basecolor",
+        "animation-pointer-ext",
+        "gltf-spec-gloss-occlusion",
+        "gltf-spec-gloss-factors",
+        "gltf-ext-uv-transform",
+        "gltf-ext-spec-gloss",
+    ])
+        featureRedirects.set(
             `./${name}.js`,
-            sourceUrl(`src/loader-gltf/${name}.ts`),
+            sourceUrl(`src/loader-gltf/${name}.ts`, featureRedirects),
         );
     for (const specifier of moduleSpecifiers(file)) {
         if (!ts.isCallExpression(specifier.parent)) continue;
@@ -99,18 +107,26 @@ export async function loadPinnedMaterialRegistry(
         );
         // Binary, geometry and asset hooks have already run during packaging.
         // Their registry predicates still execute; this projection has no hook to call.
-        const id = context.unwrapExpression(
-            context.propertyInitializer(value, "id"),
-        );
-        const idValue = ts.isIdentifier(id) ? context.initializerOf(id) : id;
-        urls.set(
-            specifier.text,
-            material
-                ? sourceUrl(path, pointerRedirects)
-                : javascriptModuleUrl(
-                      `export default {id: ${JSON.stringify(context.stringValue(idValue, idValue.getSourceFile()))}};`,
-                  ),
-        );
+        if (material) {
+            urls.set(
+                specifier.text,
+                featureRedirects.get(specifier.text) ??
+                    sourceUrl(path, featureRedirects),
+            );
+        } else {
+            const id = context.unwrapExpression(
+                context.propertyInitializer(value, "id"),
+            );
+            const idValue = ts.isIdentifier(id)
+                ? context.initializerOf(id)
+                : id;
+            urls.set(
+                specifier.text,
+                javascriptModuleUrl(
+                    `export default {id: ${JSON.stringify(context.stringValue(idValue, idValue.getSourceFile()))}};`,
+                ),
+            );
+        }
     }
     const registry = (await import(sourceUrl(module, urls))) as {
         loadGltfFeatures(document: JsonObject): unknown;
@@ -175,6 +191,7 @@ export async function loadPinnedMaterialRegistry(
                         ).declaration,
                     ),
                     "return function prepare(json) {",
+                    "const options = undefined;",
                     "const binChunk = new DataView(new ArrayBuffer(0));",
                     ...statements
                         .slice(discovery, wraps + 1)

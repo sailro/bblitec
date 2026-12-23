@@ -53,16 +53,50 @@ export function lowerGltfMaterialSetup(
             declaration,
             "Expected sampled material path selection.",
         );
+    const variantModule = "src/loader-gltf/gltf-variants.ts";
+    const { declaration: variantDeclaration } = context.functionDeclaration(
+        variantModule,
+        "loadVariantMaterials",
+    );
+    const variantSamplerGate = variantDeclaration.body!.statements.find(
+        (statement) =>
+            ts.isIfStatement(statement) &&
+            context.findNodes(
+                statement.thenStatement,
+                (node): node is ts.CallExpression =>
+                    ts.isCallExpression(node) &&
+                    node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+                    node.arguments.length === 1 &&
+                    ts.isStringLiteralLike(node.arguments[0]!) &&
+                    node.arguments[0].text === "./gltf-sampler-desc.js",
+            ).length > 0,
+    );
+    if (!variantSamplerGate || !ts.isIfStatement(variantSamplerGate))
+        context.contractError(
+            variantDeclaration,
+            "Expected variant sampled material path selection.",
+        );
     const functions = [
         [
             "gltf_pbr_needs_extended",
             "json, wrapTex, identityTexWrap",
             `${statements[start]!.getText()}\n${guard.getText()}\nreturn _needsPbrExt;`,
+            module,
+            "uploadMeshes",
         ],
         [
             "gltf_pbr_needs_sampler",
             "json",
             `return ${samplerGate.expression.getText()};`,
+            module,
+            "uploadMeshes",
+        ],
+        [
+            "gltf_pbr_variant_needs_sampler",
+            "json, samplerFor",
+            `return ${variantSamplerGate.expression.getText()};`,
+            variantModule,
+            "loadVariantMaterials",
         ],
         [
             "gltf_pbr_build_material",
@@ -70,13 +104,21 @@ export function lowerGltfMaterialSetup(
             constructionBody.statements
                 .map((statement) => statement.getText())
                 .join("\n"),
+            module,
+            "uploadMeshes",
         ],
-    ] satisfies [string, string, string][];
+    ] satisfies [string, string, string, string, string][];
     const targets = functions.map(
-        ([name, parameters, body]): GltfMaterialFunction => {
+        ([
+            name,
+            parameters,
+            body,
+            ownerModule,
+            sourceSymbol,
+        ]): GltfMaterialFunction => {
             const async = name === "gltf_pbr_build_material" ? "async " : "";
             const file = ts.createSourceFile(
-                module,
+                ownerModule,
                 `${async}function ${name}(${parameters}) { ${body} }`,
                 ts.ScriptTarget.Latest,
                 true,
@@ -88,11 +130,11 @@ export function lowerGltfMaterialSetup(
                     "Expected material setup body.",
                 );
             return {
-                module,
+                module: ownerModule,
                 name,
                 cpp: name,
                 declaration: selected,
-                sourceSymbol: "uploadMeshes",
+                sourceSymbol,
                 ...(name === "gltf_pbr_build_material"
                     ? { contextParameter: "extCtx" }
                     : {}),
@@ -137,7 +179,7 @@ export function lowerGltfMaterialSetup(
                                         shape,
                                         "Variant texture upload environment",
                                     );
-                                return `extCtx.upload_image(${lowerer.expression(call.arguments[1]!)}, GltfPbrValue{${lowerer.expression(call.arguments[2]!)}}.truthy())`;
+                                return `extCtx.upload_image(${lowerer.expression(call.arguments[1]!)}, GltfPbrValue{${lowerer.expression(call.arguments[2]!)}}.truthy(), GltfPbrValue{})`;
                             }
                             if (
                                 context.expressionMatchesShape(
@@ -193,6 +235,7 @@ export function lowerGltfMaterialSetup(
                                         "getCachedTex",
                                         "wrapTex",
                                         "layers",
+                                        "samplerFor",
                                     ],
                                 ],
                                 [

@@ -58,6 +58,7 @@ interface SplatShaderFragment {
     readonly id: string;
     readonly helperFunctions?: string;
     readonly fragmentSlots: Readonly<Record<string, string>>;
+    readonly _vertexSlots?: Readonly<Record<string, string>>;
 }
 
 /**

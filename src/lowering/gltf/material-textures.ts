@@ -384,12 +384,12 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
                         );
                     context.assertExpressionShape(
                         init,
-                        "(image: ImageBitmap, srgb: boolean, ti: unknown, supplied: Texture2D | undefined): Texture2D => wrap(supplied ? { texture: supplied.texture, view: supplied.view, sampler: supplied.sampler, width: supplied.width, height: supplied.height } : pickTex(image, srgb, ti), ti)",
+                        "(image: ImageBitmap, srgb: boolean, ti: unknown, supplied: Texture2D | undefined): Texture2D => supplied ?? wrap(pickTex(image, srgb, ti), ti)",
                         "Supplied texture view transport",
                     );
                     return [
                         `${indent}const auto core_texture = [&](GltfMaterialImage image, bool srgb, const std::optional<ts::JsonValue>& info, GltfMaterialTexture supplied) {`,
-                        `${indent}    return gltf_wrap_material_texture(supplied ? supplied.clone() : pick_texture(std::move(image), srgb, info), info);`,
+                        `${indent}    return supplied ? std::move(supplied) : gltf_wrap_material_texture(pick_texture(std::move(image), srgb, info), info);`,
                         `${indent}};`,
                     ];
                 }

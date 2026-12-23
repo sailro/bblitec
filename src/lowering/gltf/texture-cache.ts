@@ -3,7 +3,7 @@ import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
 
-/** The loader's per-image upload cache over native Map and Array storage. */
+/** The loader's per-image upload cache over native linear and sRGB Map storage. */
 export function lowerGltfTextureCache(context: LoweringContext): string {
     const module = "src/loader-gltf/load-gltf.ts";
     const { file, declaration } = context.functionDeclaration(
@@ -15,20 +15,31 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
         (node): node is ts.VariableDeclaration =>
             ts.isVariableDeclaration(node),
     );
-    const cache = variables.find(
-        (node) => ts.isIdentifier(node.name) && node.name.text === "texCache",
+    const linear = variables.find(
+        (node) =>
+            ts.isIdentifier(node.name) && node.name.text === "linearTextures",
+    );
+    const srgb = variables.find(
+        (node) =>
+            ts.isIdentifier(node.name) && node.name.text === "srgbTextures",
     );
     const selected = variables.find(
         (node) =>
             ts.isIdentifier(node.name) && node.name.text === "getCachedTexture",
     );
+    const isEmptyWeakMap = (node: ts.VariableDeclaration | undefined) =>
+        !!node?.initializer &&
+        ts.isNewExpression(node.initializer) &&
+        context.expressionMatchesShape(
+            node.initializer.expression,
+            "WeakMap",
+        ) &&
+        !node.initializer.arguments?.length;
     const arrow =
         selected?.initializer && context.unwrapExpression(selected.initializer);
     if (
-        !cache?.initializer ||
-        !ts.isNewExpression(cache.initializer) ||
-        !context.expressionMatchesShape(cache.initializer.expression, "Map") ||
-        cache.initializer.arguments?.length ||
+        !isEmptyWeakMap(linear) ||
+        !isEmptyWeakMap(srgb) ||
         !arrow ||
         !ts.isArrowFunction(arrow) ||
         !ts.isBlock(arrow.body) ||
@@ -36,7 +47,7 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
     )
         context.contractError(
             declaration,
-            "Expected the per-load texture Map and upload closure.",
+            "Expected the per-load linear/sRGB WeakMaps and upload closure.",
         );
     const parameters = arrow.parameters.map((parameter) => {
         if (!ts.isIdentifier(parameter.name))
@@ -52,41 +63,59 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
             { cpp: "bitmap", type: "opaque", absentCpp: "!bitmap" },
         ],
         [parameters[1]!, { cpp: "srgb", type: "bool" }],
+        ["linearTextures", { cpp: "&texture_cache.linear", type: "opaque" }],
+        ["srgbTextures", { cpp: "&texture_cache.srgb", type: "opaque" }],
     ]);
-    const arrays = new Set<string>();
+    const maps = new Set<string>(["linearTextures", "srgbTextures"]);
+    const nullable = new Set<string>();
+    const mapReceiver = (node: ts.Expression): string | undefined => {
+        const receiver = context.unwrapExpression(node);
+        return ts.isIdentifier(receiver) && maps.has(receiver.text)
+            ? receiver.text
+            : undefined;
+    };
+    const isMapExpression = (node: ts.Expression): boolean => {
+        const unwrapped = context.unwrapExpression(node);
+        if (ts.isIdentifier(unwrapped)) return maps.has(unwrapped.text);
+        if (ts.isConditionalExpression(unwrapped))
+            return (
+                isMapExpression(unwrapped.whenTrue) &&
+                isMapExpression(unwrapped.whenFalse)
+            );
+        return false;
+    };
     const body = lowerPinnedBody(file, arrow.body.statements, {
         bindings,
         calls: new Map(),
+        foldConditions: false,
         expression(node, lowerer) {
-            if (ts.isArrayLiteralExpression(node))
-                return `bbl::js::Array<GltfMaterialTexture>{${node.elements.map((element) => lowerer.expression(element)).join(", ")}}`;
             if (ts.isCallExpression(node)) {
-                if (
-                    context.expressionMatchesShape(
-                        node.expression,
-                        "texCache.get",
-                    ) &&
-                    node.arguments.length === 1
-                )
-                    return `cache.get(${lowerer.expression(node.arguments[0]!)})`;
-                if (
-                    context.expressionMatchesShape(
-                        node.expression,
-                        "texCache.set",
-                    ) &&
-                    node.arguments.length === 2
-                )
-                    return `cache.set(${lowerer.expression(node.arguments[0]!)}, *(${lowerer.expression(node.arguments[1]!)}))`;
+                if (ts.isPropertyAccessExpression(node.expression)) {
+                    const receiver = mapReceiver(node.expression.expression);
+                    const operation = node.expression.name.text;
+                    if (
+                        receiver &&
+                        operation === "get" &&
+                        node.arguments.length === 1
+                    )
+                        return `${lowerer.expression(node.expression.expression)}->get(${lowerer.expression(node.arguments[0]!)})`;
+                    if (
+                        receiver &&
+                        operation === "set" &&
+                        node.arguments.length === 2
+                    )
+                        return `${lowerer.expression(node.expression.expression)}->set(${lowerer.expression(node.arguments[0]!)}, ${lowerer.expression(node.arguments[1]!)})`;
+                }
                 if (
                     context.expressionMatchesShape(node.expression, "uploadTex")
                 ) {
-                    const [engine, image, srgb, sampler, mipmaps] =
+                    const [engine, image, encoded, sampler, mipmaps] =
                         node.arguments;
                     if (
                         node.arguments.length !== 5 ||
                         !engine ||
                         !image ||
-                        !srgb ||
+                        !encoded ||
                         !sampler ||
                         !mipmaps
                     )
@@ -109,7 +138,7 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
                         "_generateMipmaps!",
                         "Texture upload mipmaps",
                     );
-                    return `upload(${lowerer.expression(image)}, ${lowerer.expression(srgb)})`;
+                    return `upload(${lowerer.expression(image)}, ${lowerer.expression(encoded)})`;
                 }
             }
             if (
@@ -117,21 +146,11 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
                 node.operatorToken.kind === ts.SyntaxKind.EqualsToken
             ) {
                 const left = context.unwrapExpression(node.left);
-                if (
-                    ts.isElementAccessExpression(left) &&
-                    ts.isIdentifier(left.expression) &&
-                    arrays.has(left.expression.text)
-                )
-                    return `(bbl::js::array_index_write(*${left.expression.text}, bbl::js::array_index(${lowerer.expression(left.argumentExpression)})) = ${lowerer.expression(node.right)})`;
+                if (ts.isIdentifier(left) && nullable.has(left.text))
+                    return `(${left.text} = ${lowerer.expression(node.right)})`;
                 if (ts.isIdentifier(left) && !!lowerer.binding(left))
                     return `(${lowerer.expression(left)} = ${lowerer.expression(node.right)})`;
             }
-            if (
-                ts.isElementAccessExpression(node) &&
-                ts.isIdentifier(node.expression) &&
-                arrays.has(node.expression.text)
-            )
-                return `bbl::js::array_at_or_default(*${node.expression.text}, ${lowerer.expression(node.argumentExpression)})`;
             return undefined;
         },
         statement(statement, lowerer, indent) {
@@ -150,25 +169,23 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
                     initializer = context.unwrapExpression(
                         variable.initializer,
                     );
-                const array =
+                const isMap = isMapExpression(initializer);
+                const isLookup =
                     ts.isCallExpression(initializer) &&
-                    context.expressionMatchesShape(
-                        initializer.expression,
-                        "texCache.get",
-                    );
-                const texture = ts.isElementAccessExpression(initializer);
+                    ts.isPropertyAccessExpression(initializer.expression) &&
+                    initializer.expression.name.text === "get" &&
+                    !!mapReceiver(initializer.expression.expression);
                 const rendered = lowerer.expression(initializer);
-                if (array) arrays.add(name);
+                if (isMap) maps.add(name);
+                if (isLookup) nullable.add(name);
                 lowerer.bindPorts(
                     [
                         [
                             name,
                             {
-                                cpp: name,
-                                type: array || texture ? "opaque" : "scalar",
-                                ...(array || texture
-                                    ? { absentCpp: `!${name}` }
-                                    : {}),
+                                cpp: isLookup ? `(*${name})` : name,
+                                type: "opaque",
+                                ...(isLookup ? { absentCpp: `!${name}` } : {}),
                             },
                         ],
                     ],
@@ -179,10 +196,14 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
         },
         returnValue: (node, lowerer) => lowerer.expression(node!),
     });
-    return `using GltfTextureCache = bbl::js::Map<GltfMaterialImage, bbl::js::Array<GltfMaterialTexture>>;
+    return `struct GltfTextureCache {
+    bbl::js::Map<GltfMaterialImage, GltfMaterialTexture> linear;
+    bbl::js::Map<GltfMaterialImage, GltfMaterialTexture> srgb;
+    std::size_t size() const { return linear.size() + srgb.size(); }
+};
 // ${context.provenance(module, "uploadMeshes")}
 template<class Upload> GltfMaterialTexture gltf_cached_texture(
-    GltfTextureCache& cache, GltfMaterialImage bitmap, bool srgb, Upload upload) {
+    GltfTextureCache& texture_cache, GltfMaterialImage bitmap, bool srgb, Upload upload) {
 ${body}
 }`;
 }

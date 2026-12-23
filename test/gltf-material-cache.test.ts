@@ -36,13 +36,8 @@ test("glTF material and extension image caches retain identities, null results a
         new LoweringContext(),
         doctoredContext(
             loaderModule,
-            "matExts.length ? [] : null",
-            "matExts.length > 1 ? [] : null",
-        ),
-        doctoredContext(
-            loaderModule,
-            "if (!texInfo || !extFetchImg)",
-            "if (!texInfo || !extFetchImg || sRGB)",
+            "if (!texInfo) {",
+            "if (!texInfo || sRGB) {",
         ),
         doctoredContext(
             loaderModule,
@@ -144,17 +139,17 @@ test("glTF material and extension image caches retain identities, null results a
         const upload = context.functionDeclaration(loaderModule, "uploadMeshes")
             .declaration.body!.statements;
         const first = upload.findIndex((statement) =>
-            statement.getText().startsWith("const extImageCache"),
+            statement.getText().startsWith("let extFetchImg"),
         );
         assert.ok(first >= 0);
         const extensionJs = transpileCommonJs(
             upload
-                .slice(first, first + 3)
+                .slice(first, first + 2)
                 .map((statement) => statement.getText())
                 .join("\n"),
             loaderModule,
         );
-        for (const count of [0, 1, 2]) {
+        {
             reads.length = 0;
             let uploads = 0,
                 wraps = 0;
@@ -177,7 +172,6 @@ test("glTF material and extension image caches retain identities, null results a
                 return texture;
             };
             const ext = createJavaScriptFunction(
-                "matExts",
                 "makeImageFetcher",
                 "json",
                 "binChunk",
@@ -187,7 +181,6 @@ test("glTF material and extension image caches retain identities, null results a
                 "wrapTex",
                 `${extensionJs}\nreturn extCtx;`,
             )(
-                Array(count).fill({}),
                 assembly.makeImageFetcher,
                 document,
                 {},
@@ -225,7 +218,6 @@ test("glTF material and extension image caches retain identities, null results a
                 }
             }
             extensions.push({
-                count,
                 reads: [...reads],
                 uploads,
                 wraps,
@@ -287,7 +279,7 @@ test("glTF material and extension image caches retain identities, null results a
                     assert(nlohmann::json(reads) == expected.at("reads"));
                     for (const auto& row : expected.at("extensions")) {
                         reads.clear(); unsigned uploads = 0, wraps = 0;
-                        auto fetch = make_gltf_extension_image_fetcher(document, row.at("count").get<double>(), resolve_image);
+                        auto fetch = make_gltf_extension_image_fetcher(document, resolve_image);
                         GltfTextureCache textures;
                         const auto cached = [&](GltfMaterialImage image, bool srgb) {
                             return gltf_cached_texture(textures, image, srgb, [&](GltfMaterialImage bitmap, bool encoded) {

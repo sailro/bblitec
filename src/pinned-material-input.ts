@@ -224,7 +224,7 @@ interface PinnedLoaderExecution {
         textures: PinnedTextureSet,
         extLayers: JsonObject | undefined,
     ) => JsonObject;
-    needsGltfUvTransform: (textures: PinnedTextureSet) => boolean;
+    needsGltfUvTransform: (props: JsonObject) => boolean;
     needsGltfEmissive: (mat: JsonObject, emissiveTexture: unknown) => boolean;
     setPbrEmissive: (material: PinnedMaterialInput, color: number[]) => void;
     setPbrAlphaCutoff: (
@@ -617,7 +617,7 @@ export function pinnedMaterialInputFromGltf(
     // transform on a slot the assembly never built, composes nothing — and
     // the pin's own `enableMaterialUvTransform` writes the field, here as in
     // the animated-pointer path upstream.
-    if (pin.needsGltfUvTransform(textures)) {
+    if (pin.needsGltfUvTransform(props)) {
         pin.enableMaterialUvTransform(input);
     }
     // Composition reads the post-parse state of this physical material, not the channel spelling.

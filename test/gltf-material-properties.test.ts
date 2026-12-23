@@ -203,6 +203,11 @@ function executableFunctions(
         _generateMipmaps() {},
         getCachedTexture() {},
         wrapTex() {},
+        uvTransform: {
+            wrapTexture: (...args: unknown[]) =>
+                modules["src/loader-gltf/gltf-ext-uv-transform.ts"]!
+                    .wrapTexture!(...args),
+        },
         samplerFor() {},
         generateMipmaps() {},
         getCachedTex() {},
@@ -587,7 +592,7 @@ for (const [variant, context] of [
             const uv = lowered.functions.find(
                 (target) => target.name === "applyGltfUvTransform",
             )!;
-            await execute.get(uv.cpp)!(props, tex);
+            await execute.get(uv.cpp)!(props);
             await execute.get(optIn.cpp)!(props, mat);
             expected.props = props;
             for (const used of [Object.keys(raw.extensions ?? {}), []])
@@ -890,12 +895,10 @@ for (const [variant, context] of [
                 const GltfPbrValue default_supplied{gltf_default_pbr_textures(supplied_core, supplied_layers).baseColorTexture};
                 assert(default_supplied.undefined());
                 const GltfPbrValue extended_supplied{gltf_default_pbr_textures_ext(supplied_core, supplied_layers).baseColorTexture};
-                assert(!extended_supplied.equals(first));
+                assert(extended_supplied.equals(first));
                 assert(extended_supplied.texture().image == image);
-                extended_supplied.set("uOffset", GltfPbrValue{0.75});
-                assert(first.get("uOffset").undefined());
                 GltfPbrContext upload_context;
-                upload_context.upload_image = [](const GltfPbrValue& bitmap, bool srgb) {
+                upload_context.upload_image = [](const GltfPbrValue& bitmap, bool srgb, const GltfPbrValue&) {
                     return GltfPbrValue{GltfMaterialTexture{bitmap.image(), srgb, std::nullopt, std::nullopt}};
                 };
                 const auto variant_first = gltf_pbr_variant_texture(GltfPbrValue{image}, GltfPbrValue{true}, upload_context);
@@ -948,7 +951,7 @@ for (const [variant, context] of [
                 const auto core = assemble_gltf_material(document, 0, cache, resolve_image);
                 const auto features = gltf_pbr_material_features(GltfPbrValue{document});
                 assert(features.size() == 1);
-                const auto fetcher = make_gltf_extension_image_fetcher(document, double(features.size()), resolve_image);
+                const auto fetcher = make_gltf_extension_image_fetcher(document, resolve_image);
                 Engine engine;
                 unsigned decodes = 0;
                 const auto images = gltf_array_or_empty(document, "images");
@@ -992,9 +995,11 @@ for (const [variant, context] of [
                 assert(raised == "Canvas2D composition of compressed glTF images is unsupported." && decodes == 2);
                 const auto bitmap = GltfPbrValue{core._metallicRoughnessImage};
                 unsigned uploads = 0;
-                const auto upload = [&](GltfMaterialImage image, bool srgb) { ++uploads; return GltfPbrValue{GltfMaterialTexture{std::move(image), srgb, std::nullopt, std::nullopt}}; };
-                const auto first = gltf_extension_upload_image(bitmap, false, upload);
-                const auto second = gltf_extension_upload_image(bitmap, false, upload);
+                const auto upload = [&](GltfMaterialImage image, bool srgb, GltfMaterialSampler sampler) { ++uploads; return GltfMaterialTexture{std::move(image), srgb, std::nullopt, std::nullopt, std::move(sampler)}; };
+                const auto wrap_upload = [](GltfMaterialTexture tex, const GltfPbrValue&) { return GltfPbrValue{std::move(tex)}; };
+                const std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> no_sampler;
+                const auto first = gltf_extension_upload_image(bitmap, false, GltfPbrValue{}, no_sampler, GltfMaterialSampler{}, upload, wrap_upload);
+                const auto second = gltf_extension_upload_image(bitmap, false, GltfPbrValue{}, no_sampler, GltfMaterialSampler{}, upload, wrap_upload);
                 assert(uploads == 2 && !first.equals(second));
                 assert(first.texture().image == second.texture().image && !first.texture().srgb);
                 const auto absent = GltfPbrValue::object();
@@ -1039,7 +1044,7 @@ for (const [variant, context] of [
                     )
                     .join("\n")}
                 auto props = ${named("assemblePbrPropsExt")}(mat, textures, layers);
-                ${named("applyGltfUvTransform")}(props, textures);
+                ${named("applyGltfUvTransform")}(props);
                 ${named("applyGltfOptInPbrFeatures")}(props, mat);
                 compare(props, row.at("expected").at("props"));
                 const auto document = ts::JsonValue::from_native(row.at("document"));
@@ -1089,18 +1094,19 @@ for (const [variant, context] of [
                 ts::JsonValue::Object image_document_object;
                 image_document_object.emplace("textures", source_textures);
                 const ts::JsonValue image_document{ts::JsonValue::Storage{std::move(image_document_object)}};
-                const auto extension_fetcher = make_gltf_extension_image_fetcher(image_document, double(features.size()),
+                const auto extension_fetcher = make_gltf_extension_image_fetcher(image_document,
                     [](std::size_t index) -> GltfMaterialImage { return std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{index}); });
                 GltfMaterialImageCache variant_cache;
                 const auto variant_fetcher = make_gltf_variant_image_fetcher(image_document, variant_cache,
                     [](std::size_t index) -> GltfMaterialImage { return std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{index}); });
                 const auto source_samplers = gltf_array_or_empty(document, "samplers");
                 for (const bool variant_material : {false, true}) {
+                const bool use_sampled = variant_material ? (sampled || gltf_pbr_variant_needs_sampler(document_value, GltfPbrValue{sampled}).truthy()) : sampled;
                 GltfSamplerContext sampler_context(source_textures.as_array(), source_samplers);
                 if (variant_material) sampler_context.default_sampler = std::make_shared<const TextureSamplerState>(gltf_variant_sampler_state());
                 load_material(engine, *core._rawMatDef, core, {}, {}, {}, JsonArray(8), source_textures.as_array(),
                     source_samplers, variant_material ? variant_fetcher : extension_fetcher, false,
-                    features, extended, wrap, sampled, nullptr, &sampler_context, {}, variant_material);
+                    features, extended, wrap, use_sampled, nullptr, &sampler_context, {}, variant_material);
                 const auto& record = engine.materials.back();
                 const auto wanted_input = ts::JsonValue::from_native(row.at("expected").at(variant_material ? "variantProps" : "selectedProps"));
                 const GltfPbrValue wanted{wanted_input};
@@ -1140,8 +1146,8 @@ for (const [variant, context] of [
                 assert(std::abs(record.emissive_base_factor.r * record.emissive_strength - record.emissive_factor.r) < 1e-6f);
                 if (mat.get("_rawMatDef").get("pbrMetallicRoughness").truthy()) {
                     assert(record.base_color_texture.has_image());
-                    assert(record.base_color_texture.sampler.max_lod == (!variant_material && sampled ? 0.0f : texture_sampler_state(GpuSamplerDescriptor{}).max_lod));
-                    assert(record.base_color_texture.sampler.max_anisotropy == (variant_material ? ${Number(variantSamplerDefaults.maxAnisotropy)}.0f : sampled ? 1.0f : ${Number(samplerDefaults.maxAnisotropy)}.0f));
+                    assert(record.base_color_texture.sampler.max_lod == (use_sampled ? 0.0f : texture_sampler_state(GpuSamplerDescriptor{}).max_lod));
+                    assert(record.base_color_texture.sampler.max_anisotropy == (use_sampled ? 1.0f : variant_material ? ${Number(variantSamplerDefaults.maxAnisotropy)}.0f : ${Number(samplerDefaults.maxAnisotropy)}.0f));
                 }
                 if (record.metallic_reflectance_texture.has_image()) {
                     assert(record.metallic_reflectance_texture.sampler.max_lod == texture_sampler_state(GpuSamplerDescriptor{}).max_lod);

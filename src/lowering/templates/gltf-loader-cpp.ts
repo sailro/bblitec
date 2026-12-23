@@ -2481,7 +2481,7 @@ void stage_gltf_materials(
     GltfTextureCache material_texture_cache;
     GltfSamplerContext material_sampler_context(texture_json, sampler_json);
     const auto resolve_material_image = [&](std::size_t index) { return gltf_document_image(image_json, index); };
-    const auto extension_image_fetcher = make_gltf_extension_image_fetcher(document, double(material_features.size()), resolve_material_image);
+    const auto extension_image_fetcher = make_gltf_extension_image_fetcher(document, resolve_material_image);
     const ts::JsonValue planned_cores = required(mesh_plan, "cores");
     std::vector<GltfCoreMaterial> core_materials;
     std::vector<std::size_t> core_source_indices;
@@ -2542,7 +2542,9 @@ void stage_gltf_materials(
     if (variant_plan_value && prepared.variant_plan_check.fulfilled()) {
         const ts::JsonValue variant_list = required(*variant_plan_value, "materials");
         GltfMaterialImageCache variant_image_cache;
-        GltfSamplerContext variant_sampler_context(std::make_shared<const TextureSamplerState>(gltf_variant_sampler_state()));
+        const bool variant_sampled = sampled_material || gltf_pbr_variant_needs_sampler(document_value, GltfPbrValue{sampled_material}).truthy();
+        GltfSamplerContext variant_sampler_context(texture_json, sampler_json);
+        variant_sampler_context.default_sampler = std::make_shared<const TextureSamplerState>(gltf_variant_sampler_state());
         const auto variant_fetcher = make_gltf_variant_image_fetcher(document, variant_image_cache, resolve_material_image);
         prepared.staged_variant_materials.reserve(variant_list.array_size());
         variant_list.for_each_element([&](const ts::JsonValue& source) {
@@ -2552,7 +2554,7 @@ void stage_gltf_materials(
                 const auto core = assemble_gltf_material(document, index, variant_image_cache, resolve_material_image);
                 return build_gltf_material(material_json.at(index), core, buffer, container, views,
                     image_json, texture_json, sampler_json, variant_fetcher, base_color_definitions.at(index), material_features,
-                    true, material_texture_wrap, false, nullptr, &variant_sampler_context,
+                    true, material_texture_wrap, variant_sampled, nullptr, &variant_sampler_context,
                     decode_gltf_bitmap, true, nullptr, base_color_module, &prepared);
             }));
         });
