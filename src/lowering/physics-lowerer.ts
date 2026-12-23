@@ -304,22 +304,21 @@ export class PhysicsLowerer {
                 `Expected ${buildShapeParams}, _rootShapeParams and inferPrimitiveShapeParams to have bodies.`,
             );
         }
+        const statementName = (statement: ts.Statement): string =>
+            ts.isVariableStatement(statement)
+                ? statement.declarationList.declarations
+                      .map((entry) =>
+                          ts.isIdentifier(entry.name) ? entry.name.text : "",
+                      )
+                      .join(", ")
+                : statementKind(statement);
         this.context.assertStatementInventory(
             build.declaration,
             build.declaration.body.statements,
             buildShapeParams,
             "the emitted builder reads node bounds and delegates unparented scaling to _rootShapeParams",
             ["min", "max", "return statement"],
-            (statement) =>
-                ts.isVariableStatement(statement)
-                    ? statement.declarationList.declarations
-                          .map((entry) =>
-                              ts.isIdentifier(entry.name)
-                                  ? entry.name.text
-                                  : "",
-                          )
-                          .join(", ")
-                    : statementKind(statement),
+            statementName,
         );
         const buildReturn = build.declaration.body.statements[2]!;
         if (!ts.isReturnStatement(buildReturn) || !buildReturn.expression) {
@@ -339,16 +338,7 @@ export class PhysicsLowerer {
             "_rootShapeParams",
             "the emitted builder computes signed root scale and delegates to inferPrimitiveShapeParams",
             ["scaleY", "return statement"],
-            (statement) =>
-                ts.isVariableStatement(statement)
-                    ? statement.declarationList.declarations
-                          .map((entry) =>
-                              ts.isIdentifier(entry.name)
-                                  ? entry.name.text
-                                  : "",
-                          )
-                          .join(", ")
-                    : statementKind(statement),
+            statementName,
         );
         const scaleParam = root.declaration.parameters[0];
         if (!scaleParam || !ts.isObjectBindingPattern(scaleParam.name)) {
@@ -399,16 +389,7 @@ export class PhysicsLowerer {
             "inferPrimitiveShapeParams",
             "the emitted shape helpers restate the primitive parameter derivations",
             ["extents", "params", "if statement", "return statement"],
-            (statement) =>
-                ts.isVariableStatement(statement)
-                    ? statement.declarationList.declarations
-                          .map((entry) =>
-                              ts.isIdentifier(entry.name)
-                                  ? entry.name.text
-                                  : "",
-                          )
-                          .join(", ")
-                    : statementKind(statement),
+            statementName,
         );
         this.context.assertExpressionShape(
             this.context.variableInitializer(infer.declaration, "params"),
@@ -1683,13 +1664,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             this.context,
             "${a0} is not supported on a floating-origin physics world.",
         );
-        const nativePoseCalls = new Map([
-            [
-                "Math.fround",
-                (args: readonly string[]) =>
-                    `static_cast<double>(static_cast<float>(${args[0]}))`,
-            ],
-        ]);
         const physicsFiniteF32 = lowerPinnedFunction(
             this.context,
             nativePoseModule,
@@ -1697,7 +1671,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             [{ pinned: "value", cpp: "value", kind: "number" }],
             {
                 cppName: "physics_is_finite_f32",
-                calls: nativePoseCalls,
                 returns: {
                     type: "bool",
                     value: (numeric, expr) => numeric.expression(expr!),
@@ -1715,7 +1688,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 bindings: new Map<string, PinnedBinding>([
                     ["q", { cpp: "q", type: "f64-buffer" }],
                 ]),
-                calls: nativePoseCalls,
+                calls: new Map(),
                 statement(statement, numeric, indent) {
                     if (
                         ts.isVariableStatement(statement) &&
@@ -2627,11 +2600,12 @@ void step_world(PhysicsWorld& world, double delta_ms) {
     ProfileClock::time_point solved{};
 ${
     floatingOrigin
-        ? `
-    if (world.fo) {
+        ? `    if (world.fo) {
         fo_step_world(world, dt);
         solved = profile ? ProfileClock::now() : ProfileClock::time_point{};
-    } else {
+    } else `
+        : "    "
+}{
         Engine& engine = *world.engine;
         for (PhysicsBody& body : world.bodies) {
             if (body.prestep_type != PhysicsPrestepType::DISABLED &&
@@ -2653,30 +2627,6 @@ ${
             }
         }
     }
-`
-        : `
-    Engine& engine = *world.engine;
-    for (PhysicsBody& body : world.bodies) {
-        if (body.prestep_type != PhysicsPrestepType::DISABLED &&
-            (body.motion_type == PhysicsMotionType::ANIMATED ||
-             body.pre_step)) {
-            sync_node_to_body(
-                engine,
-                body,
-                body.prestep_type == PhysicsPrestepType::ACTION);
-        }
-    }
-
-    pal::physics_world_step(world.handle, dt);
-    solved = profile ? ProfileClock::now() : ProfileClock::time_point{};
-
-    for (const PhysicsBody& body : world.bodies) {
-        if (body.motion_type == PhysicsMotionType::DYNAMIC) {
-            sync_body_to_node(engine, body);
-        }
-    }
-`
-}
     const auto synchronized = profile ? ProfileClock::now() : ProfileClock::time_point{};
     physics_dispatch_after_step(world, dt);
     if (profile) {

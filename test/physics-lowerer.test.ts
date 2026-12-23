@@ -650,9 +650,6 @@ test("thin-instance physics supports optional teleport disabling and uses pinned
     const teleportRotationError = pinnedError(
         'Cannot teleport thin instances of "${a0}": rotation must be a unit quaternion.',
     );
-    const creationError = pinnedError(
-        'Cannot create thin-instance physics for "${a0}": Havok rejected an initial body pose.',
-    );
     assert.match(
         thinLowered.header,
         /void enable_havok_thin_instance_physics\(PhysicsWorldHandle world, bool enable_teleport = true\);/,
@@ -669,14 +666,8 @@ test("thin-instance physics supports optional teleport disabling and uses pinned
         ),
         `expected thin_teleport to throw ${teleportDisabledError}`,
     );
-    assert.ok(
-        thinLowered.source.includes(
-            `throw std::runtime_error("${creationError}");`,
-        ),
-        `expected thin_create to throw ${creationError}`,
-    );
     const thinSync = emittedBody("bool thin_sync(", thinLowered.source);
-    assert.match(thinSync, /if \(rejection != 0 && !state->warned\)/);
+    assert.match(thinSync, /if \(rejected && !state->warned\)/);
     assert.match(thinSync, /std::fprintf\(\s*stderr,\s*"Physics sync for/);
     const thinTeleport = emittedBody("bool thin_teleport(", thinLowered.source);
     assert.ok(

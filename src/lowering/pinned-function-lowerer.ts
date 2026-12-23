@@ -162,6 +162,11 @@ export interface PinnedFunctionParameter {
      */
     pinnedDefault?: true;
     /**
+     * The C++ default argument of a parameter the pin's callers may omit,
+     * for an `optional` one whose native type spells the absence itself.
+     */
+    cppDefault?: string;
+    /**
      * A pinned OPTIONAL parameter the reached slice never supplies.
      *
      * It contributes no C++ parameter and binds statically absent, so the
@@ -368,6 +373,14 @@ export function lowerObjectComponents(
 }
 
 /**
+ * Pinned storage annotations widened in Babylon Lite 1.48.0 so matrix
+ * writers accept both F32 and F64 typed arrays directly (and inputs also
+ * accept branded `Mat4`).
+ */
+export const MAT4_BUFFER_ANNOTATION = "Float32Array | Float64Array";
+export const MAT4_INPUT_ANNOTATION = "Mat4 | Float32Array | Float64Array";
+
+/**
  * The pinned matrix multiply translated whole, shared by the render plan
  * and the glTF loader so one pinned declaration has one translation. Its
  * `Mat4Storage` parameters accept F32- or F64-backed storage upstream;
@@ -384,14 +397,6 @@ export function lowerObjectComponents(
  * product unrounded -- the arm a composition kept at double width until
  * its consumer subtracts an eye from it needs.
  */
-/**
- * Pinned storage annotations widened in Babylon Lite 1.48.0 so matrix
- * writers accept both F32 and F64 typed arrays directly (and inputs also
- * accept branded `Mat4`).
- */
-export const MAT4_BUFFER_ANNOTATION = "Float32Array | Float64Array";
-export const MAT4_INPUT_ANNOTATION = "Mat4 | Float32Array | Float64Array";
-
 export function lowerMat4MultiplyWriterCpp(
     context: LoweringContext,
     target: "f32" | "f64" | "view" = "f32",
@@ -871,14 +876,14 @@ export function lowerPinnedFunctionParts(
                     `'${spec.pinned}' to carry a numeric or boolean default.`,
             );
         }
-        signature.push(
+        const cppDefault =
             spec.pinnedDefault && defaulted
-                ? `${declared} = ${
-                      defaultAnnotation === "boolean"
-                          ? String(defaulted.kind === ts.SyntaxKind.TrueKeyword)
-                          : doubleLiteral(context.numericValue(defaulted, file))
-                  }`
-                : declared,
+                ? defaultAnnotation === "boolean"
+                    ? String(defaulted.kind === ts.SyntaxKind.TrueKeyword)
+                    : doubleLiteral(context.numericValue(defaulted, file))
+                : spec.cppDefault;
+        signature.push(
+            cppDefault === undefined ? declared : `${declared} = ${cppDefault}`,
         );
         if (spec.kind === "record" && !spec.cppType) {
             context.contractError(

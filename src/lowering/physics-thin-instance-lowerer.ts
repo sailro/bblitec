@@ -3,7 +3,12 @@ import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
-import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
+import {
+    lowerPinnedFunction,
+    MAT4_BUFFER_ANNOTATION,
+    MAT4_INPUT_ANNOTATION,
+} from "./pinned-function-lowerer.js";
+import { lowerMat4Determinant3 } from "./pinned-mat4-decompose.js";
 import {
     absentBinding,
     collectionBinding,
@@ -11,18 +16,33 @@ import {
 } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
 import { sameSource } from "../compiler/syntax.js";
+import { stringLiteral } from "../cpp-literals.js";
 import { pinnedErrorCodeOf, pinnedErrorMessage } from "./pinned-error.js";
 
 const modulePath = "src/physics/havok-thin-instances.ts";
 const basisCofactorModule = "src/math/basis-cofactor.ts";
 const conditionedBasisModule = "src/math/conditioned-basis.ts";
-const mat4Determinant3Module = "src/math/mat4-determinant3.ts";
 const rigidPoseModule = "src/physics/rigid-pose.ts";
 const thinTeleportModule = "src/physics/havok-thin-teleport.ts";
 const thinTeleportDisabledModule =
     "src/physics/havok-thin-teleport-disabled.ts";
-const thinCreationErrorModule = "src/physics/havok-thin-creation-error.ts";
 const bodyStateModule = "src/physics/havok-body-state.ts";
+
+/** A pinned `Quat` record's members, on the lanes of a native array. */
+function quaternionLanes(
+    pinned: string,
+    cpp: string,
+    mutable = false,
+): [string, PinnedBinding][] {
+    return ["x", "y", "z", "w"].map((axis, i) => [
+        `${pinned}.${axis}`,
+        {
+            cpp: `${cpp}[${i}]`,
+            type: "scalar",
+            ...(mutable ? { mutable } : {}),
+        },
+    ]);
+}
 
 /** Thin matrices and Havok handles use native storage; the pinned bodies own the arithmetic and loops. */
 export function lowerPhysicsThinInstances(
@@ -74,22 +94,8 @@ export function lowerPhysicsThinInstances(
             "Expected throwThinTeleportDisabled to contain a single throw.",
         );
     }
-    const creationErrDecl = context.functionDeclaration(
-        thinCreationErrorModule,
-        "throwThinCreationError",
-    ).declaration;
-    if (creationErrDecl.body!.statements.length !== 1) {
-        context.contractError(
-            creationErrDecl,
-            "Expected throwThinCreationError to contain a single throw.",
-        );
-    }
 
     const calls = new Map<string, PinnedCallSpelling>([
-        [
-            "Math.fround",
-            (args) => `static_cast<double>(static_cast<float>(${args[0]}))`,
-        ],
         ["basisCofactor", (args) => `thin_basis_cofactor(${args.join(", ")})`],
         [
             "basisPowerOfTwoScale",
@@ -245,37 +251,14 @@ export function lowerPhysicsThinInstances(
         },
     );
 
-    const det3 = lowerPinnedFunction(
+    const det3 = lowerMat4Determinant3(
         context,
-        mat4Determinant3Module,
-        "mat4Determinant3",
-        [
-            {
-                pinned: "m",
-                cpp: "m",
-                kind: "record",
-                annotation: "ArrayLike<number>",
-                cppType: "Mat",
-            },
-        ],
+        undefined,
+        "thin_mat4_determinant3",
+        false,
         {
-            cppName: "thin_mat4_determinant3",
-            templateParameters: ["typename Mat"],
-            memberBindings: new Map<string, PinnedBinding>([
-                [
-                    "m",
-                    {
-                        cpp: "m",
-                        type: "f64-buffer",
-                        indexedRead: (owner, idx) =>
-                            `js::number_at(${owner}, ${idx})`,
-                    },
-                ],
-            ]),
-            returns: {
-                type: "double",
-                value: (numeric, expr) => numeric.expression(expr!),
-            },
+            cppType: "Mat",
+            indexedRead: (owner, idx) => `js::number_at(${owner}, ${idx})`,
         },
     );
 
@@ -291,7 +274,6 @@ export function lowerPhysicsThinInstances(
         {
             cppName: "thin_rigid_column_length",
             memberBindings: new Map<string, PinnedBinding>([
-                ["Infinity", scalar("std::numeric_limits<double>::infinity()")],
                 [
                     "Number.MAX_VALUE",
                     scalar("std::numeric_limits<double>::max()"),
@@ -343,13 +325,7 @@ export function lowerPhysicsThinInstances(
             statement: zeroOutStatement,
             memberBindings: new Map<string, PinnedBinding>([
                 ["q", { cpp: "q", type: "f64-buffer" }],
-                ["Infinity", scalar("std::numeric_limits<double>::infinity()")],
-                ...["x", "y", "z", "w"].map(
-                    (axis, i): [string, PinnedBinding] => [
-                        `out.${axis}`,
-                        { cpp: `out[${i}]`, type: "scalar", mutable: true },
-                    ],
-                ),
+                ...quaternionLanes("out", "out", true),
             ]),
             returns: "void",
         },
@@ -415,13 +391,7 @@ export function lowerPhysicsThinInstances(
                     "Number.EPSILON",
                     scalar("std::numeric_limits<double>::epsilon()"),
                 ],
-                ["Infinity", scalar("std::numeric_limits<double>::infinity()")],
-                ...["x", "y", "z", "w"].map(
-                    (axis, i): [string, PinnedBinding] => [
-                        `out.${axis}`,
-                        { cpp: `out[${i}]`, type: "scalar", mutable: true },
-                    ],
-                ),
+                ...quaternionLanes("out", "out", true),
             ]),
             calls,
             statement: (statement, numeric, indent) => {
@@ -485,47 +455,41 @@ ${writeRigidBody}
         "sy",
         "sz",
     ];
-    const compose = lowerPinnedFunction(
-        context,
-        "src/math/compose-mat4-into-buffer.ts",
-        "composeMat4IntoBuffer",
-        [
-            {
-                pinned: "dst",
-                cpp: "dst",
-                kind: "mat4",
-                annotation: "Float32Array | Float64Array",
-                cppType: "std::vector<float>",
-                mutableRecord: true,
-            },
-            ...numericNames.map((pinned) => ({
-                pinned,
-                cpp: pinned,
-                kind: "number" as const,
-            })),
-        ],
-        { cppName: "thin_compose_matrix", returns: "void" },
+    const composeWriter = (
+        cppName: string,
+        kind: "mat4" | "mat4F64",
+        cppType: string,
+    ): string =>
+        lowerPinnedFunction(
+            context,
+            "src/math/compose-mat4-into-buffer.ts",
+            "composeMat4IntoBuffer",
+            [
+                {
+                    pinned: "dst",
+                    cpp: "dst",
+                    kind,
+                    annotation: MAT4_BUFFER_ANNOTATION,
+                    cppType,
+                    mutableRecord: true,
+                },
+                ...numericNames.map((pinned) => ({
+                    pinned,
+                    cpp: pinned,
+                    kind: "number" as const,
+                })),
+            ],
+            { cppName, returns: "void" },
+        );
+    const compose = composeWriter(
+        "thin_compose_matrix",
+        "mat4",
+        "std::vector<float>",
     );
-    const composeDouble = lowerPinnedFunction(
-        context,
-        "src/math/compose-mat4-into-buffer.ts",
-        "composeMat4IntoBuffer",
-        [
-            {
-                pinned: "dst",
-                cpp: "dst",
-                kind: "mat4F64",
-                annotation: "Float32Array | Float64Array",
-                cppType: "std::vector<double>",
-                mutableRecord: true,
-            },
-            ...numericNames.map((pinned) => ({
-                pinned,
-                cpp: pinned,
-                kind: "number" as const,
-            })),
-        ],
-        { cppName: "thin_compose_matrix_f64", returns: "void" },
+    const composeDouble = composeWriter(
+        "thin_compose_matrix_f64",
+        "mat4F64",
+        "std::vector<double>",
     );
     const composeValue = lowerPinnedFunction(
         context,
@@ -564,7 +528,7 @@ ${writeRigidBody}
                 pinned: "dst",
                 cpp: "dst",
                 kind: "mat4F64",
-                annotation: "Float32Array | Float64Array",
+                annotation: MAT4_BUFFER_ANNOTATION,
                 cppType: "std::vector<double>",
                 mutableRecord: true,
             },
@@ -573,7 +537,7 @@ ${writeRigidBody}
                 pinned: "a",
                 cpp: "a",
                 kind: "mat4F64",
-                annotation: "Mat4 | Float32Array | Float64Array",
+                annotation: MAT4_INPUT_ANNOTATION,
                 cppType: "MatA",
             },
             { pinned: "i", cpp: "i", kind: "number" },
@@ -581,7 +545,7 @@ ${writeRigidBody}
                 pinned: "b",
                 cpp: "b",
                 kind: "mat4F64",
-                annotation: "Mat4 | Float32Array | Float64Array",
+                annotation: MAT4_INPUT_ANNOTATION,
                 cppType: "MatB",
             },
             { pinned: "j", cpp: "j", kind: "number" },
@@ -625,7 +589,8 @@ ${writeRigidBody}
                 ],
                 ["index", scalar("index")],
                 ["scales", binding("scales")],
-                ["poses[4][2]", { cpp: "state.carrier_float32", type: "bool" }],
+                // Native mesh world matrices are always f32.
+                ["poses[4][2]", { cpp: "true", type: "bool" }],
                 [
                     "positionOut",
                     {
@@ -643,12 +608,7 @@ ${writeRigidBody}
                     },
                 ],
                 ["rotation", binding("state.rotation")],
-                ...["x", "y", "z", "w"].map(
-                    (axis, i): [string, PinnedBinding] => [
-                        `rotation.${axis}`,
-                        scalar(`state.rotation[${i}]`),
-                    ],
-                ),
+                ...quaternionLanes("rotation", "state.rotation"),
             ]),
             calls,
             statement(statement) {
@@ -789,6 +749,15 @@ ${writeThinPoseBody}
         context,
         nonsingularCarrierCode,
     );
+    const invalidCarrierMessage = stringLiteral(
+        context.stringValue(
+            context.variableInitializer(
+                context.sourceFile(modulePath),
+                "invalidCarrierMessage",
+            ),
+            context.sourceFile(modulePath),
+        ),
+    );
     const teleportDisabledCode = pinnedErrorCodeOf(
         context,
         "Thin-instance teleport support is disabled. Enable thin-instance physics with teleport: true to use setPhysicsBodyTransform on thin bodies.",
@@ -800,10 +769,6 @@ ${writeThinPoseBody}
     const teleportRotationCode = pinnedErrorCodeOf(
         context,
         'Cannot teleport thin instances of "${a0}": rotation must be a unit quaternion.',
-    );
-    const thinCreationErrorCode = pinnedErrorCodeOf(
-        context,
-        'Cannot create thin-instance physics for "${a0}": Havok rejected an initial body pose.',
     );
     const teleportRestoreCode = pinnedErrorCodeOf(
         context,
@@ -902,12 +867,8 @@ ${writeThinPoseBody}
         return member;
     };
 
-    const validate = context.functionDeclaration(
-        modulePath,
-        "createHavokThinInstanceContext",
-    ).declaration;
     const validateFn = context.findNodes(
-        validate,
+        declaration,
         (node): node is ts.FunctionDeclaration =>
             ts.isFunctionDeclaration(node) &&
             node.name?.text === "validate" &&
@@ -1303,12 +1264,11 @@ struct ThinPhysicsState {
     std::vector<double> scales;
     std::vector<double> scratch;
     std::vector<double> inverse;
-    std::array<float, 16> carrier{};
-    std::optional<double> carrier_version;
-    bool carrier_float32 = false;
+    /** The world matrix \`inverse\` and \`carrier_identity\` were derived from. */
+    std::optional<std::array<float, 16>> carrier;
     bool carrier_identity = false;
     bool warned = false;
-    std::optional<int> rejected_prestep;
+    bool rejected_prestep = false;
     std::vector<std::uint8_t> pending_actions;
 };`,
         helpers: `${basisCofactor}
@@ -1344,18 +1304,14 @@ ThinPhysicsState* thin_state(PhysicsWorld& world, pal::PhysicsBodyHandle handle)
 }
 bool thin_prepare_carrier(PhysicsWorld& world, ThinPhysicsState& state, MeshHandle mesh_handle) {
     const auto carrier = mesh_world_matrix(*world.engine, ${recordAt("world.engine->meshes", "mesh_handle")});
-    const bool float32 = true;
-    const bool changed = !state.carrier_version || state.carrier != carrier || state.carrier_float32 != float32;
-    if (changed) {
+    if (state.carrier != carrier) {
         std::size_t index = 0;
         while (index < 16 && carrier[index] == (index % 5 == 0 ? 1.0f : 0.0f)) ++index;
         const bool identity = index == 16;
-        if (!identity && !thin_try_invert_conditioned_basis(carrier, state.inverse, float32)) {
+        if (!identity && !thin_try_invert_conditioned_basis(carrier, state.inverse, true)) {
             return false;
         }
         state.carrier = carrier;
-        state.carrier_version = state.carrier_version ? *state.carrier_version + 1.0 : 1.0;
-        state.carrier_float32 = float32;
         state.carrier_identity = identity;
     }
     return true;
@@ -1385,13 +1341,13 @@ ThinPoseSource thin_prepare_instance_poses(
     for (std::size_t i = 0; i < pose_count; ++i) {
         const double offset = static_cast<double>(i * 16u);
         if (kind == ThinPoseSourceKind::scratch) {
-            thin_multiply_f64(state.scratch, offset, state.carrier, 0.0, matrices, offset);
+            thin_multiply_f64(state.scratch, offset, *state.carrier, 0.0, matrices, offset);
         }
         for (std::size_t j = action ? 12u : 0u; j < 15u; ++j) {
             const double idx = offset + static_cast<double>(j);
             const double value =
                 kind == ThinPoseSourceKind::carrier
-                    ? static_cast<double>(state.carrier[static_cast<std::size_t>(idx)])
+                    ? static_cast<double>((*state.carrier)[static_cast<std::size_t>(idx)])
                     : kind == ThinPoseSourceKind::matrices
                           ? js::number_at(matrices, idx)
                           : state.scratch[static_cast<std::size_t>(idx)];
@@ -1402,21 +1358,25 @@ ThinPoseSource thin_prepare_instance_poses(
     }
     return {kind, matrices};
 }
-int thin_set_instance_poses(
+/**
+ * Submits the staged poses; false when staging produced none. The PAL's
+ * transform setters report no status, so the pin's native rejection has no
+ * counterpart here.
+ */
+bool thin_set_instance_poses(
     ThinPhysicsState& state,
     const ThinPoseSource& source,
     std::optional<PhysicsPrestepType> prestep = std::nullopt,
     bool use_pending_actions = false) {
     const bool action = prestep && *prestep == PhysicsPrestepType::ACTION;
-    int rejection = source.kind != ThinPoseSourceKind::none ? 0 : 1;
-    if (rejection != 0 && !use_pending_actions) return rejection;
+    const bool accepted = source.kind != ThinPoseSourceKind::none;
+    if (!accepted && !use_pending_actions) return false;
     pal::PhysicsTransform target{};
-    if (action && source.kind != ThinPoseSourceKind::none) {
-        target = thin_write_pose(state.carrier, 0.0, state, nullptr);
+    if (action && accepted) {
+        target = thin_write_pose(*state.carrier, 0.0, state, nullptr);
     }
     for (std::size_t i = 0; i < state.handles.size(); ++i) {
         const auto handle = state.handles[i];
-        const bool accepted = source.kind != ThinPoseSourceKind::none;
         if (accepted) {
             const pal::PhysicsTransform& pose =
                 action
@@ -1429,8 +1389,6 @@ int thin_set_instance_poses(
             } else {
                 pal::physics_body_set_transform(handle, pose);
             }
-        } else if (rejection == 0) {
-            rejection = 2;
         }
         if (use_pending_actions) {
             if (action && accepted) {
@@ -1441,7 +1399,7 @@ int thin_set_instance_poses(
             }
         }
     }
-    return rejection;
+    return accepted;
 }
 bool thin_stage_matrices(
     PhysicsWorld& world,
@@ -1494,7 +1452,7 @@ std::optional<PhysicsBody> thin_create(PhysicsWorld& world, const std::weak_ptr<
     const auto mesh_handle = std::get<MeshHandle>(node);
     const auto source = thin_prepare_instance_poses(world, mesh_handle, count, state);
     if (source.kind == ThinPoseSourceKind::none) {
-        throw std::runtime_error("Thin-instance physics requires a nonsingular carrier world transform and a representable pose.");
+        throw std::runtime_error(${invalidCarrierMessage});
     }
     for (std::size_t i = 0; i < count; ++i) {
         const auto native_handle = pal::physics_body_create();
@@ -1502,13 +1460,7 @@ std::optional<PhysicsBody> thin_create(PhysicsWorld& world, const std::weak_ptr<
         pal::physics_body_set_motion_type(native_handle, hk_motion);
         pal::physics_world_add_body(world.handle, native_handle, starts_asleep);
     }
-    if (thin_set_instance_poses(state, source) != 0) {
-        for (const auto& h : state.handles) {
-            pal::physics_world_remove_body(world.handle, h);
-            pal::physics_body_release(h);
-        }
-        throw std::runtime_error("#${thinCreationErrorCode}");
-    }
+    thin_set_instance_poses(state, source);
     state.body = PhysicsBody{};
     state.body.handle = state.handles.at(0);
     state.body.owner = owner;
@@ -1522,38 +1474,31 @@ std::optional<PhysicsBody> thin_create(PhysicsWorld& world, const std::weak_ptr<
 bool thin_sync(PhysicsWorld& world, const PhysicsBody& body, std::optional<PhysicsPrestepType> prestep = std::nullopt) {
     auto* state = thin_state(world, body.handle);
     if (!state) return false;
-    int rejection = 0;
+    bool rejected = false;
     if (!prestep) {
-        rejection = state->rejected_prestep.value_or(0);
-        state->rejected_prestep.reset();
-        if (rejection == 1) return true;
+        if (std::exchange(state->rejected_prestep, false)) return true;
         if (thin_stage_matrices(world, *state)) {
             thin_commit_matrices(world, *state);
-        } else if (rejection == 0) {
-            rejection = 1;
+        } else {
+            rejected = true;
         }
     } else {
         const auto mesh_handle = std::get<MeshHandle>(body.node);
         const auto source = thin_prepare_instance_poses(world, mesh_handle, state->handles.size(), *state, prestep);
-        rejection = thin_set_instance_poses(*state, source, prestep, body.motion_type == PhysicsMotionType::ANIMATED);
+        rejected = !thin_set_instance_poses(*state, source, prestep, body.motion_type == PhysicsMotionType::ANIMATED);
         if (body.motion_type == PhysicsMotionType::DYNAMIC) {
-            if (rejection != 0) state->rejected_prestep = rejection;
-            else state->rejected_prestep.reset();
-            if (rejection == 0) return true;
+            state->rejected_prestep = rejected;
+            if (!rejected) return true;
         }
     }
-    if (rejection != 0 && !state->warned) {
-        const char* reason =
-            rejection == 1
-                ? "Thin-instance physics requires a nonsingular carrier world transform and a representable pose."
-                : "Havok rejected an instance pose.";
+    if (rejected && !state->warned) {
         std::fprintf(
             stderr,
             "Physics sync for \\"%s\\" failed. %s\\n",
             physics_node_label(*world.engine, body.node).c_str(),
-            reason);
+            ${invalidCarrierMessage});
     }
-    state->warned = rejection != 0;
+    state->warned = rejected;
     return true;
 }
 bool thin_from(PhysicsWorld& world, const PhysicsBody& body) {
@@ -1592,7 +1537,7 @@ bool thin_teleport(PhysicsWorld& world, const PhysicsBody& body, Vec3d position,
         return true;
     }
     if (!thin_stage_matrices(world, *state, &pose)) {
-        throw std::runtime_error("Thin-instance physics requires a nonsingular carrier world transform and a representable pose.");
+        throw std::runtime_error(${invalidCarrierMessage});
     }
     for (const auto& native_handle : state->handles) {
         pal::physics_body_set_transform(native_handle, pose);

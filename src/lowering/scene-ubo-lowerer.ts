@@ -3,7 +3,10 @@ import { cameraChangeKeyHeader } from "./camera-change-key-lowerer.js";
 import { LoweringContext } from "./context.js";
 import { absentBinding, type PinnedBinding } from "./pinned-numeric-lowerer.js";
 
-import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
+import {
+    lowerPinnedFunction,
+    MAT4_INPUT_ANNOTATION,
+} from "./pinned-function-lowerer.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 
@@ -36,7 +39,7 @@ export class SceneUboLowerer {
                 {
                     pinned: "mat",
                     kind: "mat4Const",
-                    annotation: "Mat4 | Float32Array | Float64Array",
+                    annotation: MAT4_INPUT_ANNOTATION,
                     cpp: "matrix",
                     cppType: "Matrix",
                     binding: { cpp: "matrix", type: "f64-buffer" },

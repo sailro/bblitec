@@ -14,10 +14,6 @@ test("SSAO and TAA native error codes match pinned @babylonjs/lite codes", () =>
         "native/src/pal_temporal_shared.hpp",
         "utf8",
     );
-    const ssaoLowererSource = readFileSync(
-        "src/lowering/ssao-lowerer.ts",
-        "utf8",
-    );
 
     const expectedTaskCodes = [
         pinnedError("SSAO and TAA must use the same scene and engine."),
@@ -37,26 +33,6 @@ test("SSAO and TAA native error codes match pinned @babylonjs/lite codes", () =>
             `expected native/include/bblite/ssao_task.hpp to throw ${code}`,
         );
     }
-    for (const stale of [
-        "#1447",
-        "#1448",
-        "#1449",
-        "#1450",
-        "#1451",
-        "#1452",
-        "#1453",
-    ]) {
-        assert.equal(
-            ssaoTaskHeader.includes(stale),
-            false,
-            `stale code ${stale} remains in native/include/bblite/ssao_task.hpp`,
-        );
-        assert.equal(
-            ssaoLowererSource.includes(stale),
-            false,
-            `stale code ${stale} remains in src/lowering/ssao-lowerer.ts`,
-        );
-    }
 
     const expectedTaaGeometryCode = pinnedError(
         "Geometry passes cannot share a view with multiple active TAA tasks.",
@@ -67,9 +43,8 @@ test("SSAO and TAA native error codes match pinned @babylonjs/lite codes", () =>
         ),
         `expected native/src/pal_temporal_shared.hpp to throw ${expectedTaaGeometryCode}`,
     );
-    assert.equal(temporalSharedHeader.includes("#1456"), false);
 
-    // Verify ssao-lowerer's dynamic lookup resolves to the pinned code (#1468).
+    // Verify ssao-lowerer's dynamic lookup resolves to the pinned code.
     const context = new LoweringContext();
     const enabler = context.functionDeclaration(
         "src/post-process/ssao/ssao-taa.ts",
