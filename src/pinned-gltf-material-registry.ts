@@ -5,6 +5,7 @@ import {
     type LoweringContext,
     unexportedDeclarationText,
 } from "./lowering/context.js";
+import { SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED } from "./lowering/gltf/material-properties.js";
 import {
     importPinnedModule,
     pinnedModuleUnasyncedUrl,
@@ -67,10 +68,16 @@ export async function loadPinnedMaterialRegistry(
     // Shared helper and material feature modules stay in one unasynced realm
     // (pointer base-colour state, spec-gloss KTX2 delegation, ORM UV wrapping).
     const featureRedirects = new Map(setterRedirects);
+    featureRedirects.set(
+        "./gltf-spec-gloss-occlusion.js",
+        javascriptModuleUrl(
+            `export function repackSpecGlossOcclusion() { throw new Error(${JSON.stringify(SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED)}); }\n` +
+                `export function applySpecGlossOcclusion() { throw new Error(${JSON.stringify(SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED)}); }\n`,
+        ),
+    );
     for (const name of [
         "animation-pointer-basecolor",
         "animation-pointer-ext",
-        "gltf-spec-gloss-occlusion",
         "gltf-spec-gloss-factors",
         "gltf-ext-uv-transform",
         "gltf-ext-spec-gloss",

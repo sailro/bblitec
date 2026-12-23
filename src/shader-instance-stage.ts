@@ -2914,11 +2914,15 @@ function readsName(expression: ShaderExpression, name: string): boolean {
     );
 }
 
-/** Rewrites every identifier reference in `statements` through `rename`. */
+/**
+ * Rewrites every identifier reference in `statements` through `rename`.
+ * Returns `undefined` when an unhandled statement kind (e.g. a loop) would
+ * leave nested references unrenamed.
+ */
 function renameCullIdentifiers(
     statements: readonly ShaderStatement[],
     rename: ReadonlyMap<string, string>,
-): ShaderStatement[] {
+): ShaderStatement[] | undefined {
     if (rename.size === 0) return [...statements];
     const mapExpr = (expression: ShaderExpression): ShaderExpression =>
         mapShaderExpression(expression, (node) => {
@@ -2928,7 +2932,20 @@ function renameCullIdentifiers(
                 ? node
                 : { kind: "path", parts: [mapped, ...node.parts.slice(1)] };
         });
-    const mapStmt = (statement: ShaderStatement): ShaderStatement => {
+    const mapList = (
+        list: readonly ShaderStatement[],
+    ): ShaderStatement[] | undefined => {
+        const out: ShaderStatement[] = [];
+        for (const item of list) {
+            const mapped = mapStmt(item);
+            if (!mapped) return undefined;
+            out.push(mapped);
+        }
+        return out;
+    };
+    const mapStmt = (
+        statement: ShaderStatement,
+    ): ShaderStatement | undefined => {
         switch (statement.kind) {
             case "let":
             case "const":
@@ -2951,27 +2968,29 @@ function renameCullIdentifiers(
                 return statement.value
                     ? { ...statement, value: mapExpr(statement.value) }
                     : statement;
-            case "block":
-                return {
-                    ...statement,
-                    statements: statement.statements.map(mapStmt),
-                };
-            case "if":
+            case "block": {
+                const body = mapList(statement.statements);
+                return body ? { ...statement, statements: body } : undefined;
+            }
+            case "if": {
+                const thenArm = mapList(statement.statements);
+                const elseArm = statement.alternative
+                    ? mapList(statement.alternative)
+                    : undefined;
+                if (!thenArm || (statement.alternative && !elseArm))
+                    return undefined;
                 return {
                     ...statement,
                     condition: mapExpr(statement.condition),
-                    statements: statement.statements.map(mapStmt),
-                    ...(statement.alternative
-                        ? {
-                              alternative: statement.alternative.map(mapStmt),
-                          }
-                        : {}),
+                    statements: thenArm,
+                    ...(elseArm ? { alternative: elseArm } : {}),
                 };
+            }
             default:
-                return statement;
+                return undefined;
         }
     };
-    return statements.map(mapStmt);
+    return mapList(statements);
 }
 
 /**
@@ -3100,6 +3119,7 @@ function expandCullEntry(
                   helper.statements,
                   new Map([[paramName, instanceName]]),
               );
+    if (!helperBody) return { statements };
     const append = helperBody.findIndex(
         (statement) =>
             statement.kind === "let" &&
@@ -3132,6 +3152,7 @@ function expandCullEntry(
                   new Map([[boundOutput, output.name]]),
               )
             : trailing;
+    if (!renamedTrailing) return { statements };
     return {
         statements: [
             ...statements.slice(0, callIndex),

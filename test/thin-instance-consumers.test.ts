@@ -62,3 +62,26 @@ int main() {
     assert.equal(mesh.instanceMatrices.length, 16);
     assert.equal(mesh.instanceMatrices[12], 1.0000000000000004);
 });
+
+test("SDL GPU thin-cull gates non-PBR VAT draws before joining an existing mesh job", () => {
+    const cullHeader = readFileSync(
+        "native/src/pal_sdl_gpu_thin_cull.hpp",
+        "utf8",
+    );
+    const vatGate = cullHeader.indexOf(
+        "if (vat && draw.item.material_kind != upstream::RenderMaterialKind::pbr)",
+    );
+    const joinExisting = cullHeader.indexOf("auto existing = std::find_if(");
+    assert.ok(
+        vatGate >= 0,
+        "expected non-PBR VAT gate in pal_sdl_gpu_thin_cull.hpp",
+    );
+    assert.ok(
+        joinExisting >= 0,
+        "expected existing-job lookup in pal_sdl_gpu_thin_cull.hpp",
+    );
+    assert.ok(
+        vatGate < joinExisting,
+        "non-PBR VAT gate must run before joining an existing mesh job",
+    );
+});

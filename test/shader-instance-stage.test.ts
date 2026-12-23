@@ -884,3 +884,39 @@ fn compact(i: u32) -> u32 {
         }
     }
 });
+
+test("refuses compact() helper expansion when identifier renaming encounters an unsupported loop statement", () => {
+    const compactWithLoop = `
+struct CullParams { planes: array<vec4<f32>, 6>, meshWorld: mat4x4<f32>, localSphere: vec4<f32>, count: u32, boundsPad: f32, vat: u32 };
+@group(0) @binding(0) var<storage, read> srcMatrices: array<mat4x4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dstMatrices: array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read_write> args: array<atomic<u32>>;
+@group(0) @binding(3) var<uniform> params: CullParams;
+fn compact(idx: u32) -> u32 {
+    var instance = srcMatrices[idx];
+    for (var k = 0u; k < 1u; k = k + 1u) {
+        instance[0][0] = instance[0][0] + f32(idx);
+    }
+    let outIndex = atomicAdd(&args[1], 1u);
+    dstMatrices[outIndex] = instance;
+    return outIndex;
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.count) { return; }
+    compact(i);
+}
+`;
+    const result = emitNativeInstanceStage(
+        lowerWgslShaderProgram(
+            source({ body: instanceWork + vertexWork, colors: false }),
+        ),
+        "",
+        true,
+        () => compactWithLoop,
+    );
+    assert.ok(
+        "refusal" in result,
+        "expected unrenamable loop inside renamed compact() helper to refuse",
+    );
+});

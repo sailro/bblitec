@@ -434,7 +434,7 @@ export function requirePinnedModule<T>(relativePath: string): T {
  */
 /**
  * Attachments whose pinned writer only supports PBR materials
- * (`createEnvironmentSpecularTextureDescription` throws `#1460` for Standard
+ * (`createEnvironmentSpecularTextureDescription` throws `#1475` for Standard
  * and Node materials). Multi-mode apps can carry both a PBR geometry task with
  * `ENVIRONMENT_SPECULAR` and a Standard geometry task without it, so non-PBR
  * composers skip PBR-only geometry tasks rather than composing dead arms that

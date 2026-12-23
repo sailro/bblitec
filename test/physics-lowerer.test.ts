@@ -6,6 +6,7 @@ import {
     HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS,
     havokThinInstancePhysicsCpp,
 } from "../src/compiler/intrinsics/physics.js";
+import { pinnedError } from "./pinned-errors.js";
 
 /**
  * The focused test `docs/fidelity.md` requires for a high-risk adaptation.
@@ -633,17 +634,58 @@ test("the node keeps true world coordinates under floating origin", () => {
     );
 });
 
-test("thin-instance physics supports optional teleport disabling", () => {
+test("thin-instance physics supports optional teleport disabling and uses pinned error codes and warnings", () => {
     const thinLowered = new PhysicsLowerer(new LoweringContext()).lowerPhysics({
         thinInstances: true,
     });
+    const nonsingularError = pinnedError(
+        "Thin-instance physics requires a nonsingular carrier world transform.",
+    );
+    const teleportDisabledError = pinnedError(
+        "Thin-instance teleport support is disabled. Enable thin-instance physics with teleport: true to use setPhysicsBodyTransform on thin bodies.",
+    );
+    const teleportRangeError = pinnedError(
+        'Cannot teleport thin instances of "${a0}": the native pose is not representable in Float32.',
+    );
+    const teleportRotationError = pinnedError(
+        'Cannot teleport thin instances of "${a0}": rotation must be a unit quaternion.',
+    );
+    const creationError = pinnedError(
+        'Cannot create thin-instance physics for "${a0}": Havok rejected an initial body pose.',
+    );
     assert.match(
         thinLowered.header,
         /void enable_havok_thin_instance_physics\(PhysicsWorldHandle world, bool enable_teleport = true\);/,
     );
-    assert.match(
-        thinLowered.source,
-        /if \(!world\.thin_teleport\) \{\n {8}throw std::runtime_error\("Thin-instance teleport support is disabled\./,
+    assert.ok(
+        thinLowered.source.includes(
+            `throw std::runtime_error("${nonsingularError}");`,
+        ),
+        `expected thin_prepare_instance_poses to throw ${nonsingularError}`,
+    );
+    assert.ok(
+        thinLowered.source.includes(
+            `if (!world.thin_teleport) {\n        throw std::runtime_error("${teleportDisabledError}");`,
+        ),
+        `expected thin_teleport to throw ${teleportDisabledError}`,
+    );
+    assert.ok(
+        thinLowered.source.includes(
+            `throw std::runtime_error("${creationError}");`,
+        ),
+        `expected thin_create to throw ${creationError}`,
+    );
+    const thinSync = emittedBody("bool thin_sync(", thinLowered.source);
+    assert.match(thinSync, /if \(rejection != 0 && !state->warned\)/);
+    assert.match(thinSync, /std::fprintf\(\s*stderr,\s*"Physics sync for/);
+    const thinTeleport = emittedBody("bool thin_teleport(", thinLowered.source);
+    assert.ok(
+        thinTeleport.includes(teleportRangeError.slice(1)),
+        `expected thin_teleport to warn with ${teleportRangeError}`,
+    );
+    assert.ok(
+        thinTeleport.includes(teleportRotationError.slice(1)),
+        `expected thin_teleport to warn with ${teleportRotationError}`,
     );
     assert.deepEqual(HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS, ["teleport"]);
     assert.equal(
@@ -653,6 +695,63 @@ test("thin-instance physics supports optional teleport disabling", () => {
     assert.equal(
         havokThinInstancePhysicsCpp("world", "false"),
         "bbl::upstream::enable_havok_thin_instance_physics(world, false)",
+    );
+});
+
+test("ACTION prestep gates on native pose representability, holds ANIMATED bodies, and warns once", () => {
+    assert.match(lowered.source, /havok-native-pose\.ts#isFiniteFloat32/);
+    assert.match(lowered.source, /havok-native-pose\.ts#isUnitQuaternion/);
+    assert.match(lowered.source, /havok-native-pose\.ts#isNativePose/);
+    const nativePose = emittedBody(
+        "[[nodiscard]] bool physics_is_native_pose(",
+    );
+    assert.match(
+        nativePose,
+        /physics_is_finite_f32\(pose\.position\[0\]\)[\s\S]*?physics_is_finite_f32\(pose\.position\[1\]\)[\s\S]*?physics_is_finite_f32\(pose\.position\[2\]\)[\s\S]*?physics_is_unit_quat\(pose\.rotation\)/,
+    );
+    const submitAction = emittedBody("void submit_action_prestep(");
+    assert.match(
+        submitAction,
+        /if \(!outside_region && physics_is_native_pose\(transform\)\)/,
+    );
+    assert.match(submitAction, /body\.action_rejected_warned = false;/);
+    assert.match(
+        submitAction,
+        /if \(body\.motion_type == PhysicsMotionType::ANIMATED\) \{\s*body\.action_velocity_pending = false;\s*pal::physics_body_set_target_transform\(\s*body\.handle, pal::physics_body_get_transform\(body\.handle\)\);/,
+    );
+    assert.match(
+        submitAction,
+        /if \(!body\.action_rejected_warned\) \{\s*body\.action_rejected_warned = true;[\s\S]*?std::fprintf\(\s*stderr,\s*"ACTION target for/,
+    );
+    assert.match(
+        emittedBody("void sync_node_to_body("),
+        /submit_action_prestep\(engine, body, transform\);/,
+    );
+    assert.match(
+        emittedBody("void fo_sync_node_to_body(", reachingModules.source),
+        /submit_action_prestep\(engine, body, /,
+    );
+
+    const floatingOriginUnsupportedError = pinnedError(
+        "${a0} is not supported on a floating-origin physics world.",
+    );
+    assert.ok(
+        emittedBody(
+            "void on_physics_collision(",
+            reachingModules.source,
+        ).includes(
+            `throw std::runtime_error("${floatingOriginUnsupportedError}");`,
+        ),
+        `expected on_physics_collision to throw ${floatingOriginUnsupportedError}`,
+    );
+    assert.ok(
+        emittedBody(
+            "void on_physics_trigger(",
+            reachingModules.source,
+        ).includes(
+            `throw std::runtime_error("${floatingOriginUnsupportedError}");`,
+        ),
+        `expected on_physics_trigger to throw ${floatingOriginUnsupportedError}`,
     );
 });
 

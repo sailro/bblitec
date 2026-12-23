@@ -18,7 +18,6 @@ const basisCofactorModule = "src/math/basis-cofactor.ts";
 const conditionedBasisModule = "src/math/conditioned-basis.ts";
 const mat4Determinant3Module = "src/math/mat4-determinant3.ts";
 const rigidPoseModule = "src/physics/rigid-pose.ts";
-const nativePoseModule = "src/physics/havok-native-pose.ts";
 const thinTeleportModule = "src/physics/havok-thin-teleport.ts";
 const thinTeleportDisabledModule =
     "src/physics/havok-thin-teleport-disabled.ts";
@@ -116,8 +115,14 @@ export function lowerPhysicsThinInstances(
             "writeRigidRotation",
             (args) => `thin_write_rigid_rotation(${args.join(", ")})`,
         ],
-        ["isFiniteFloat32", (args) => `thin_is_finite_f32(${args.join(", ")})`],
-        ["isUnitQuaternion", (args) => `thin_is_unit_quat(${args.join(", ")})`],
+        [
+            "isFiniteFloat32",
+            (args) => `physics_is_finite_f32(${args.join(", ")})`,
+        ],
+        [
+            "isUnitQuaternion",
+            (args) => `physics_is_unit_quat(${args.join(", ")})`,
+        ],
         [
             "multiplyMat4IntoBuffer",
             (args) => `thin_multiply_f64(${args.join(", ")})`,
@@ -467,72 +472,6 @@ bool thin_write_rigid_rotation(const Source& source, double offset, std::array<d
 ${writeRigidBody}
 }`;
 
-    const finiteF32 = lowerPinnedFunction(
-        context,
-        nativePoseModule,
-        "isFiniteFloat32",
-        [{ pinned: "value", cpp: "value", kind: "number" }],
-        {
-            cppName: "thin_is_finite_f32",
-            calls,
-            returns: {
-                type: "bool",
-                value: (numeric, expr) => numeric.expression(expr!),
-            },
-        },
-    );
-
-    const unitQuatDecl = context.functionDeclaration(
-        nativePoseModule,
-        "isUnitQuaternion",
-    );
-    const unitQuatBody = lowerPinnedBody(
-        unitQuatDecl.file,
-        unitQuatDecl.declaration.body!.statements,
-        {
-            bindings: new Map<string, PinnedBinding>([
-                ["q", { cpp: "q", type: "f64-buffer" }],
-            ]),
-            calls,
-            statement(statement, numeric, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const local = statement.declarationList.declarations[0]!;
-                    if (
-                        ts.isArrayBindingPattern(local.name) &&
-                        local.name.elements.length === 4 &&
-                        local.initializer
-                    ) {
-                        const lines: string[] = [];
-                        local.name.elements.forEach((el, idx) => {
-                            if (
-                                ts.isBindingElement(el) &&
-                                ts.isIdentifier(el.name)
-                            ) {
-                                numeric.bindLocal(
-                                    el.name,
-                                    scalar(el.name.text),
-                                );
-                                lines.push(
-                                    `${indent}const double ${el.name.text} = q[${idx}];`,
-                                );
-                            }
-                        });
-                        return lines;
-                    }
-                }
-                return undefined;
-            },
-            returnValue: (expr, numeric) => numeric.expression(expr!),
-        },
-    );
-    const unitQuat = `// ${context.provenance(nativePoseModule, "isUnitQuaternion")}
-bool thin_is_unit_quat(const std::array<double, 4>& q) {
-${unitQuatBody}
-}`;
-
     const numericNames = [
         "off",
         "tx",
@@ -842,8 +781,30 @@ ${writeThinPoseBody}
         "Thin carrier preparation and inverse conditioning",
     );
 
-    const nonsingularCarrierMessage = pinnedErrorMessage(context, 836);
-    const teleportDisabledMessage = pinnedErrorMessage(context, 1522);
+    const nonsingularCarrierCode = pinnedErrorCodeOf(
+        context,
+        "Thin-instance physics requires a nonsingular carrier world transform.",
+    );
+    const nonsingularCarrierMessage = pinnedErrorMessage(
+        context,
+        nonsingularCarrierCode,
+    );
+    const teleportDisabledCode = pinnedErrorCodeOf(
+        context,
+        "Thin-instance teleport support is disabled. Enable thin-instance physics with teleport: true to use setPhysicsBodyTransform on thin bodies.",
+    );
+    const teleportRangeCode = pinnedErrorCodeOf(
+        context,
+        'Cannot teleport thin instances of "${a0}": the native pose is not representable in Float32.',
+    );
+    const teleportRotationCode = pinnedErrorCodeOf(
+        context,
+        'Cannot teleport thin instances of "${a0}": rotation must be a unit quaternion.',
+    );
+    const thinCreationErrorCode = pinnedErrorCodeOf(
+        context,
+        'Cannot create thin-instance physics for "${a0}": Havok rejected an initial body pose.',
+    );
     const teleportRestoreCode = pinnedErrorCodeOf(
         context,
         'Havok rejected the teleport for "${a0}" and could not restore all instances.',
@@ -1357,8 +1318,6 @@ ${det3}
 ${colLength}
 ${polarQuat}
 ${writeRigid}
-${finiteF32}
-${unitQuat}
 ${multiply}
 ${compose}
 ${composeDouble}
@@ -1414,7 +1373,7 @@ ThinPoseSource thin_prepare_instance_poses(
     std::optional<PhysicsPrestepType> prestep = std::nullopt) {
     if (!thin_prepare_carrier(world, state, mesh_handle)) {
         if (!prestep) {
-            throw std::runtime_error(${JSON.stringify(nonsingularCarrierMessage)});
+            throw std::runtime_error("#${nonsingularCarrierCode}");
         }
         return {};
     }
@@ -1436,7 +1395,7 @@ ThinPoseSource thin_prepare_instance_poses(
                     : kind == ThinPoseSourceKind::matrices
                           ? js::number_at(matrices, idx)
                           : state.scratch[static_cast<std::size_t>(idx)];
-            if (!(j < 12u ? std::isfinite(value) : thin_is_finite_f32(value))) {
+            if (!(j < 12u ? std::isfinite(value) : physics_is_finite_f32(value))) {
                 return {};
             }
         }
@@ -1496,7 +1455,7 @@ bool thin_stage_matrices(
     }
     const bool f32 = thin_matrices_are_f32(world, state.body.node);
     for (const double value : state.scratch) {
-        if (!(f32 ? thin_is_finite_f32(value) : std::isfinite(value))) return false;
+        if (!(f32 ? physics_is_finite_f32(value) : std::isfinite(value))) return false;
     }
     return true;
 }
@@ -1548,7 +1507,7 @@ std::optional<PhysicsBody> thin_create(PhysicsWorld& world, const std::weak_ptr<
             pal::physics_world_remove_body(world.handle, h);
             pal::physics_body_release(h);
         }
-        throw std::runtime_error("Thin-instance physics failed to initialize native body poses.");
+        throw std::runtime_error("#${thinCreationErrorCode}");
     }
     state.body = PhysicsBody{};
     state.body.handle = state.handles.at(0);
@@ -1583,6 +1542,17 @@ bool thin_sync(PhysicsWorld& world, const PhysicsBody& body, std::optional<Physi
             if (rejection == 0) return true;
         }
     }
+    if (rejection != 0 && !state->warned) {
+        const char* reason =
+            rejection == 1
+                ? "Thin-instance physics requires a nonsingular carrier world transform and a representable pose."
+                : "Havok rejected an instance pose.";
+        std::fprintf(
+            stderr,
+            "Physics sync for \\"%s\\" failed. %s\\n",
+            physics_node_label(*world.engine, body.node).c_str(),
+            reason);
+    }
     state->warned = rejection != 0;
     return true;
 }
@@ -1599,13 +1569,26 @@ bool thin_teleport(PhysicsWorld& world, const PhysicsBody& body, Vec3d position,
     auto* state = thin_state(world, body.handle);
     if (!state) return false;
     if (!world.thin_teleport) {
-        throw std::runtime_error(${JSON.stringify(teleportDisabledMessage)});
+        throw std::runtime_error("#${teleportDisabledCode}");
     }
     const pal::PhysicsTransform pose{{position.x, position.y, position.z}, {rotation.x, rotation.y, rotation.z, rotation.w}};
     const bool finite =
-        thin_is_finite_f32(pose.position[0]) && thin_is_finite_f32(pose.position[1]) && thin_is_finite_f32(pose.position[2]) &&
-        thin_is_finite_f32(pose.rotation[0]) && thin_is_finite_f32(pose.rotation[1]) && thin_is_finite_f32(pose.rotation[2]) && thin_is_finite_f32(pose.rotation[3]);
-    if (!finite || !thin_is_unit_quat(pose.rotation)) {
+        physics_is_finite_f32(pose.position[0]) && physics_is_finite_f32(pose.position[1]) && physics_is_finite_f32(pose.position[2]) &&
+        physics_is_finite_f32(pose.rotation[0]) && physics_is_finite_f32(pose.rotation[1]) && physics_is_finite_f32(pose.rotation[2]) && physics_is_finite_f32(pose.rotation[3]);
+    if (!finite) {
+        std::fprintf(
+            stderr,
+            "Error: #%d (thin-instance teleport for \\"%s\\")\\n",
+            ${teleportRangeCode},
+            physics_node_label(*world.engine, body.node).c_str());
+        return true;
+    }
+    if (!physics_is_unit_quat(pose.rotation)) {
+        std::fprintf(
+            stderr,
+            "Error: #%d (thin-instance teleport for \\"%s\\")\\n",
+            ${teleportRotationCode},
+            physics_node_label(*world.engine, body.node).c_str());
         return true;
     }
     if (!thin_stage_matrices(world, *state, &pose)) {

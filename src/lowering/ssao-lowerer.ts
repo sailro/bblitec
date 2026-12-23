@@ -49,6 +49,7 @@ import {
     truthinessSelection,
 } from "../compiler/syntax.js";
 import type { LoweredSource, LoweringContext } from "./context.js";
+import { pinnedErrorCodeOf } from "./pinned-error.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     lowerInvertMat4ToRefOrIdentityCpp,
@@ -1721,6 +1722,11 @@ ${body}
             SSAO_TAA_MODULE,
             "enableSsaoTaa",
         );
+        const taaGeometryOrderError = pinnedErrorCodeOf(
+            this.context,
+            "Linked SSAO requires a geometry pass rendered first with the same TAA camera and projection.",
+            enabler,
+        );
         const filterAssign = this.context
             .findNodes(enabler, ts.isBinaryExpression)
             .find(
@@ -1848,7 +1854,7 @@ ${body}
                     if (test.includes("geometry.executionEnabled")) {
                         return [
                             `${indent}if (!frame_task_executes(geometry_record) || (frame_task_executes(taa_record) && (!sample.active || sample.frame != engine.frame_encoder_id || sample.taa != task.taa_task))) {`,
-                            `${indent}    throw std::runtime_error("#1453");`,
+                            `${indent}    throw std::runtime_error("#${taaGeometryOrderError}");`,
                             `${indent}}`,
                         ];
                     }

@@ -6,7 +6,15 @@ import test from "node:test";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
 import { discoverWindowsBuildTools } from "../src/development-tools.js";
-import { lowerGltfMaterialProperties } from "../src/lowering/gltf/material-properties.js";
+import {
+    lowerGltfMaterialProperties,
+    SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED,
+} from "../src/lowering/gltf/material-properties.js";
+import { packageGltfLoadPlan } from "../src/gltf-load-plan.js";
+import { packageGltfMeshPlan } from "../src/gltf-mesh-plan.js";
+import { materialSubjects } from "../src/pinned-material-arms.js";
+import { buildGlb } from "./glb-fixture.js";
+import { meshPlanFixture } from "./gltf-mesh-fixture.js";
 import {
     gltfCoreMaterialFields,
     lowerGltfMaterialAssembly,
@@ -1166,3 +1174,107 @@ for (const [variant, context] of [
         ]);
         execFileSync(executable, { cwd: directory, stdio: "pipe" });
     });
+
+test("spec-gloss AO-only UV0 occlusion refuses cleanly during packaging and material projection", async () => {
+    const specGlossFixture = (material: Record<string, unknown>) =>
+        meshPlanFixture({
+            asset: { version: "2.0" },
+            extensionsUsed: ["KHR_materials_pbrSpecularGlossiness"],
+            images: [{ uri: "ao.png" }, { uri: "sg.png" }],
+            textures: [{ source: 0 }, { source: 1 }],
+            materials: [material],
+            nodes: [{ mesh: 0 }],
+            meshes: [{ primitives: [{ material: 0 }] }],
+            scenes: [{ nodes: [0] }],
+        });
+
+    const aoOnlyUv0 = specGlossFixture({
+        name: "ao-only-uv0",
+        occlusionTexture: { index: 0 },
+        extensions: {
+            KHR_materials_pbrSpecularGlossiness: {
+                diffuseFactor: [1, 1, 1, 1],
+                specularFactor: [0.5, 0.5, 0.5],
+                glossinessFactor: 0.8,
+            },
+        },
+    });
+    const glbBytes = buildGlb(
+        aoOnlyUv0.document,
+        Buffer.from(
+            aoOnlyUv0.bin.buffer,
+            aoOnlyUv0.bin.byteOffset,
+            aoOnlyUv0.bin.byteLength,
+        ),
+    );
+    await assert.rejects(
+        () => packageGltfLoadPlan(glbBytes, "spec-gloss-ao.glb"),
+        (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.match(error.message, /spec-gloss-ao\.glb/);
+            assert.ok(
+                error.message.includes(SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED),
+            );
+            assert.doesNotMatch(error.message, /_device/);
+            return true;
+        },
+    );
+
+    // Direct materialSubjects without packageGltfLoadPlan also refuses cleanly instead of crashing on _device.
+    await packageGltfMeshPlan(aoOnlyUv0.document, aoOnlyUv0.bin);
+    await assert.rejects(
+        () => materialSubjects(aoOnlyUv0.document),
+        (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.ok(
+                error.message.includes(SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED),
+            );
+            assert.doesNotMatch(error.message, /_device/);
+            return true;
+        },
+    );
+
+    // Spec-gloss with occlusion on UV1 does not repack and packages cleanly.
+    const aoUv1 = specGlossFixture({
+        name: "ao-uv1",
+        occlusionTexture: { index: 0, texCoord: 1 },
+        extensions: {
+            KHR_materials_pbrSpecularGlossiness: {
+                diffuseFactor: [1, 1, 1, 1],
+            },
+        },
+    });
+    const uv1Glb = buildGlb(
+        aoUv1.document,
+        Buffer.from(
+            aoUv1.bin.buffer,
+            aoUv1.bin.byteOffset,
+            aoUv1.bin.byteLength,
+        ),
+    );
+    await assert.doesNotReject(() =>
+        packageGltfLoadPlan(uv1Glb, "spec-gloss-ao-uv1.glb"),
+    );
+
+    // Spec-gloss with an explicit specularGlossinessTexture does not repack and packages cleanly.
+    const withSpecGlossTex = specGlossFixture({
+        name: "with-sg-tex",
+        occlusionTexture: { index: 0 },
+        extensions: {
+            KHR_materials_pbrSpecularGlossiness: {
+                specularGlossinessTexture: { index: 1 },
+            },
+        },
+    });
+    const withSgGlb = buildGlb(
+        withSpecGlossTex.document,
+        Buffer.from(
+            withSpecGlossTex.bin.buffer,
+            withSpecGlossTex.bin.byteOffset,
+            withSpecGlossTex.bin.byteLength,
+        ),
+    );
+    await assert.doesNotReject(() =>
+        packageGltfLoadPlan(withSgGlb, "spec-gloss-with-sg.glb"),
+    );
+});

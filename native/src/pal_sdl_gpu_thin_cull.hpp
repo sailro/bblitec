@@ -672,6 +672,11 @@ inline SdlThinCullPassOverrides run_sdl_thin_instance_cull(
 #endif
         if (stage != thin_cull_unstaged && stage_inputs[stage].program->colors != has_color)
             stage = thin_cull_unstaged;
+        const MeshRecord& record = handle_at(engine.meshes, draw.item.mesh);
+        const bool vat = record.has_vat;
+        // Only the built-in PBR VAT shader decodes the compacted source-slot index (`MSH_VAT`).
+        if (vat && draw.item.material_kind != upstream::RenderMaterialKind::pbr)
+            continue;
         const std::uint32_t mesh_handle = draw.item.mesh.value;
         auto existing = std::find_if(jobs.begin(), jobs.end(), [&](const SdlThinCullJob& queued) {
             return queued.mesh_handle == mesh_handle;
@@ -695,11 +700,6 @@ inline SdlThinCullPassOverrides run_sdl_thin_instance_cull(
             continue;
         }
 
-        const MeshRecord& record = handle_at(engine.meshes, draw.item.mesh);
-        const bool vat = record.has_vat;
-        // Only the built-in PBR VAT shader decodes the compacted source-slot index (`MSH_VAT`).
-        if (vat && draw.item.material_kind != upstream::RenderMaterialKind::pbr)
-            continue;
         std::array<float, 4> local_sphere{};
         if (!compute_mesh_local_bounding_sphere(engine, record, local_sphere))
             continue;

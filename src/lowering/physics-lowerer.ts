@@ -37,7 +37,12 @@ import {
     type LoweringContext,
 } from "./context.js";
 import { lowerPhysicsBodyControls } from "./physics-body-control-lowerer.js";
-import { lowerObjectComponents } from "./pinned-function-lowerer.js";
+import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import { pinnedErrorCodeOf } from "./pinned-error.js";
+import {
+    lowerObjectComponents,
+    lowerPinnedFunction,
+} from "./pinned-function-lowerer.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
@@ -1067,6 +1072,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             "submitPrestep",
             [
                 "body._prestepType === PhysicsPrestepType.TELEPORT",
+                "isNativePose(pose)",
                 "hknp.HP_Body_SetQTransform(handle, pose)",
                 "hknp.HP_Body_SetTargetQTransform(handle, pose)",
             ],
@@ -1673,6 +1679,101 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         );
         const shapeParams = this.lowerShapeParams();
         const primitiveHandle = this.lowerPrimitiveShapeHandle();
+        const floatingOriginUnsupportedCode = pinnedErrorCodeOf(
+            this.context,
+            "${a0} is not supported on a floating-origin physics world.",
+        );
+        const nativePoseCalls = new Map([
+            [
+                "Math.fround",
+                (args: readonly string[]) =>
+                    `static_cast<double>(static_cast<float>(${args[0]}))`,
+            ],
+        ]);
+        const physicsFiniteF32 = lowerPinnedFunction(
+            this.context,
+            nativePoseModule,
+            "isFiniteFloat32",
+            [{ pinned: "value", cpp: "value", kind: "number" }],
+            {
+                cppName: "physics_is_finite_f32",
+                calls: nativePoseCalls,
+                returns: {
+                    type: "bool",
+                    value: (numeric, expr) => numeric.expression(expr!),
+                },
+            },
+        );
+        const unitQuatDecl = this.context.functionDeclaration(
+            nativePoseModule,
+            "isUnitQuaternion",
+        );
+        const unitQuatBody = lowerPinnedBody(
+            unitQuatDecl.file,
+            unitQuatDecl.declaration.body!.statements,
+            {
+                bindings: new Map<string, PinnedBinding>([
+                    ["q", { cpp: "q", type: "f64-buffer" }],
+                ]),
+                calls: nativePoseCalls,
+                statement(statement, numeric, indent) {
+                    if (
+                        ts.isVariableStatement(statement) &&
+                        statement.declarationList.declarations.length === 1
+                    ) {
+                        const local =
+                            statement.declarationList.declarations[0]!;
+                        if (
+                            ts.isArrayBindingPattern(local.name) &&
+                            local.name.elements.length === 4 &&
+                            local.initializer
+                        ) {
+                            const lines: string[] = [];
+                            local.name.elements.forEach((el, idx) => {
+                                if (
+                                    ts.isBindingElement(el) &&
+                                    ts.isIdentifier(el.name)
+                                ) {
+                                    numeric.bindLocal(el.name, {
+                                        cpp: el.name.text,
+                                        type: "scalar",
+                                    });
+                                    lines.push(
+                                        `${indent}const double ${el.name.text} = q[${idx}];`,
+                                    );
+                                }
+                            });
+                            return lines;
+                        }
+                    }
+                    return undefined;
+                },
+                returnValue: (expr, numeric) => numeric.expression(expr!),
+            },
+        );
+        const physicsUnitQuat = `// ${this.context.provenance(nativePoseModule, "isUnitQuaternion")}
+bool physics_is_unit_quat(const std::array<double, 4>& q) {
+${unitQuatBody}
+}`;
+        const nativePoseDecl = this.context.functionDeclaration(
+            nativePoseModule,
+            "isNativePose",
+        ).declaration;
+        this.context.assertStatementShapes(
+            nativePoseDecl,
+            nativePoseDecl.body!.statements,
+            "return pose[0].every(isFiniteFloat32) && isUnitQuaternion(pose[1]);",
+            "Native pose representability check",
+        );
+        const physicsNativePose = `${physicsFiniteF32}
+${physicsUnitQuat}
+// ${this.context.provenance(nativePoseModule, "isNativePose")}
+[[nodiscard]] bool physics_is_native_pose(const pal::PhysicsTransform& pose) {
+    return physics_is_finite_f32(pose.position[0]) &&
+           physics_is_finite_f32(pose.position[1]) &&
+           physics_is_finite_f32(pose.position[2]) &&
+           physics_is_unit_quat(pose.rotation);
+}`;
 
         const enumeratorList = (members: Map<string, number>): string =>
             [...members]
@@ -1891,6 +1992,7 @@ struct PhysicsBody {
     PhysicsPrestepType prestep_type = PhysicsPrestepType::TELEPORT;
     bool pre_step = false;
     bool action_velocity_pending = false;
+    bool action_rejected_warned = false;
 ${
     floatingOrigin
         ? `    /**
@@ -2319,6 +2421,15 @@ struct PhysicsNodePose {
     return PhysicsNodePose{mesh.position, mesh.rotation_quaternion};
 }
 
+[[nodiscard]] const std::string& physics_node_label(
+    const Engine& engine,
+    const PhysicsNodeRef& node) {
+    if (const auto* transform_node = std::get_if<TransformNodeHandle>(&node)) {
+        return ${recordAt("engine.transform_nodes", "*transform_node")}.name;
+    }
+    return ${recordAt("engine.meshes", "std::get<MeshHandle>(node)")}.name;
+}
+
 /**
  * The pin's \`node.position.set(...)\` / \`node.rotationQuaternion.set(...)\`
  * pair, on whichever arena the body's node lives in.
@@ -2360,6 +2471,8 @@ void write_node_pose(
     };
 }
 
+${physicsNativePose}
+
 /** \`_syncBodyToNode\`: the integrated pose written back onto the node. */
 ${thin?.helpers ?? ""}
 void physics_release_native_body([[maybe_unused]] PhysicsWorld& world, pal::PhysicsBodyHandle handle) {
@@ -2392,6 +2505,42 @@ ${
         transform_rotation(transform));
 }
 
+/** \`submitPrestep\` ACTION arm: check range and native pose, hold ANIMATED on failure, warn once. */
+void submit_action_prestep(
+    const Engine& engine,
+    PhysicsBody& body,
+    const pal::PhysicsTransform& transform,
+    std::optional<double> region_limit = std::nullopt) {
+    const double x = transform.position[0];
+    const double y = transform.position[1];
+    const double z = transform.position[2];
+    const bool outside_region =
+        region_limit.has_value() &&
+        ((x * x + y * y + z * z) > (*region_limit * *region_limit));
+    if (!outside_region && physics_is_native_pose(transform)) {
+        pal::physics_body_set_target_transform(body.handle, transform);
+        body.action_velocity_pending = body.motion_type == PhysicsMotionType::ANIMATED;
+        body.action_rejected_warned = false;
+        return;
+    }
+    if (body.motion_type == PhysicsMotionType::ANIMATED) {
+        body.action_velocity_pending = false;
+        pal::physics_body_set_target_transform(
+            body.handle, pal::physics_body_get_transform(body.handle));
+    }
+    if (!body.action_rejected_warned) {
+        body.action_rejected_warned = true;
+        const char* reason = outside_region
+            ? "lies outside its floating-origin region and was ignored; use PhysicsPrestepType.TELEPORT or setPhysicsBodyTransform to move it across regions"
+            : "was rejected; Havok requires a Float32-representable position and a unit quaternion";
+        std::fprintf(
+            stderr,
+            "ACTION target for \\"%s\\" %s.\\n",
+            physics_node_label(engine, body.node).c_str(),
+            reason);
+    }
+}
+
 /** \`_syncNodeToBody\` / \`submitPrestep\`. */
 void sync_node_to_body(
     const Engine& engine,
@@ -2411,8 +2560,7 @@ ${
          pose.rotation.z, pose.rotation.w},
     };
     if (as_target) {
-        pal::physics_body_set_target_transform(body.handle, transform);
-        body.action_velocity_pending = body.motion_type == PhysicsMotionType::ANIMATED;
+        submit_action_prestep(engine, body, transform);
     } else {
         pal::physics_body_set_transform(body.handle, transform);
         if (body.motion_type == PhysicsMotionType::ANIMATED && body.action_velocity_pending) {
@@ -2909,13 +3057,7 @@ ${
 double physics_world_step_seconds(PhysicsWorldHandle handle) { return world_step_seconds(physics_world_record(handle)); }
 std::string physics_body_node_name(PhysicsBody body) {
     const auto& live = owning_body_record(body);
-    const auto& engine = *live.owner.lock()->engine;
-    return std::visit([&engine](const auto& node) -> std::string {
-        if constexpr (std::is_same_v<std::decay_t<decltype(node)>, MeshHandle>)
-            return ${recordAt("engine.meshes", "node")}.name;
-        else
-            return ${recordAt("engine.transform_nodes", "node")}.name;
-    }, live.node);
+    return physics_node_label(*live.owner.lock()->engine, live.node);
 }
 void remove_physics_body(PhysicsWorldHandle handle, PhysicsBody body) {
     auto& world = physics_world_record(handle);
@@ -3049,7 +3191,7 @@ void on_physics_collision(
     PhysicsWorldHandle handle,
     std::function<void(const PhysicsCollisionInfo&)> callback) {
     auto& state = physics_world_record(handle);
-${floatingOrigin ? `    if (state.fo) throw std::runtime_error("onPhysicsCollision is not supported on a floating-origin physics world.");\n` : ""}    if (!state.collision_callbacks.empty()) { state.collision_callbacks.push_back(std::move(callback)); return; }
+${floatingOrigin ? `    if (state.fo) throw std::runtime_error("#${floatingOriginUnsupportedCode}");\n` : ""}    if (!state.collision_callbacks.empty()) { state.collision_callbacks.push_back(std::move(callback)); return; }
     ensure_physics_events(state);
     state.collision_callbacks.push_back(std::move(callback));
     on_physics_after_step(
@@ -3233,7 +3375,7 @@ ${
 void on_physics_trigger(
     PhysicsWorldHandle handle,
     std::function<void(const PhysicsTriggerInfo&)> callback) {
-${floatingOrigin ? `    if (physics_world_record(handle).fo) throw std::runtime_error("onPhysicsTrigger is not supported on a floating-origin physics world.");\n` : ""}    // \`registerTriggerDrain\`: the events are produced by the world step,
+${floatingOrigin ? `    if (physics_world_record(handle).fo) throw std::runtime_error("#${floatingOriginUnsupportedCode}");\n` : ""}    // \`registerTriggerDrain\`: the events are produced by the world step,
     // so they drain through the post-step hook rather than through a
     // channel of their own. The pin returns a disposer that splices the
     // drain back out; nothing reached calls it, so the registration is

@@ -5,6 +5,7 @@ import {
     packageGltfMeshPlan,
     type GltfLoadFeatures,
 } from "./gltf-mesh-plan.js";
+import { assertNoUnsupportedSpecGlossOcclusion } from "./lowering/gltf/material-properties.js";
 import { packageVariantPlan } from "./gltf-variant-plan.js";
 import { packageGltfTransmissionPlan } from "./pinned-material-arms.js";
 
@@ -18,6 +19,7 @@ export async function packageGltfLoadPlan(
     const glb = readGlb(bytes);
     if (!glb) return bytes;
     await resolveGlbGeometry(glb, label, decoders);
+    assertNoUnsupportedSpecGlossOcclusion(glb.json, label);
     glb.binary = await packageGltfMeshPlan(
         glb.json,
         new DataView(

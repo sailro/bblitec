@@ -949,15 +949,7 @@ function expressionStatement(
         const localPose = lowerer.expression(call.arguments[2]!);
         const limit = lowerer.expression(call.arguments[3]!);
         return [
-            `${indent}const pal::PhysicsTransform action_pose = ${localPose};`,
-            `${indent}const double region_limit = ${limit};`,
-            `${indent}if (fo_in_range(action_pose.position[0], action_pose.position[1], action_pose.position[2], region_limit)) {`,
-            `${indent}    pal::physics_body_set_target_transform(body.handle, action_pose);`,
-            `${indent}    body.action_velocity_pending = body.motion_type == PhysicsMotionType::ANIMATED;`,
-            `${indent}} else if (body.motion_type == PhysicsMotionType::ANIMATED) {`,
-            `${indent}    body.action_velocity_pending = false;`,
-            `${indent}    pal::physics_body_set_target_transform(body.handle, pal::physics_body_get_transform(body.handle));`,
-            `${indent}}`,
+            `${indent}submit_action_prestep(${engine}, body, ${localPose}, ${limit});`,
         ];
     }
     const solver = solverCall(call);
