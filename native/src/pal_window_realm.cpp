@@ -55,6 +55,9 @@ const std::vector<std::uint32_t>& ui_rml_connected_indices(UiRmlRuntime& runtime
 const std::vector<std::uint32_t>& ui_rml_metric_indices(const UiRmlRuntime& runtime);
 void set_ui_rml_metric_target(UiRmlRuntime& runtime, UiElementHandle target, bool force_all = false,
                               std::span<const UiElementHandle> batch = {});
+void update_ui_rml_runtime_deferred_paint(UiRmlRuntime& runtime, std::uint32_t width,
+                                          std::uint32_t height, bool defer_scroll_dispatch,
+                                          bool defer_paint);
 void set_ui_rml_lazy_client_rects(UiRmlRuntime& runtime, bool enabled);
 void set_ui_rml_dirty_indices(UiRmlRuntime& runtime, const std::vector<std::uint32_t>* indices,
                               std::uint64_t previous_revision);
@@ -217,6 +220,7 @@ struct DocumentSnapshot {
     bool viewport_fit_cover = false;
     bool metric_read_only = false;
     bool force_all_metrics = false;
+    bool defer_paint = false;
     UiElementHandle text_selection{};
     std::uint64_t text_selection_revision = 0;
     /** The realm's scroll requests since the last published snapshot. */
@@ -1950,12 +1954,16 @@ void apply_host_layout(WindowDocument& doc, const std::shared_ptr<const LayoutSn
  * update of the display measures `metric_batch` with `metric_target`.
  */
 void publish_window_document(DocumentPublication mode, UiElementHandle metric_target = {},
-                             std::span<const UiElementHandle> metric_batch = {}) {
+                             std::span<const UiElementHandle> metric_batch = {},
+                             bool for_render = false) {
     auto& doc = current_document();
     auto& host = *doc.host;
     const bool ordered = mode != DocumentPublication::post;
     const bool wait =
         ordered && mode != DocumentPublication::follow && mode != DocumentPublication::frame;
+    const bool defer_paint_publication =
+        !for_render &&
+        (mode == DocumentPublication::query || mode == DocumentPublication::await_display);
     const auto await_display = [&](std::unique_lock<std::mutex>& lock, std::uint64_t revision) {
         host.wake.wait(lock, [&] { return host.stopping || host.completed >= revision; });
         if (host.stopping)
@@ -1986,13 +1994,17 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
                 // document, whose update runs the page's animations and ends the hold on the UI.
                 if (!host.capture_frame_count && host.pending && host.layout &&
                     !host.layout->preseeded && !host.render_release &&
-                    metric_target.value != invalid_handle &&
-                    host.pending->metric_target.value == invalid_handle &&
                     !host.pending->force_all_metrics) {
-                    host.pending->metric_target =
-                        changed ? doc.engine.ui_document_roots.html : metric_target;
-                    if (!changed)
-                        host.pending->metric_batch.assign(metric_batch.begin(), metric_batch.end());
+                    if (defer_paint_publication)
+                        host.pending->defer_paint = true;
+                    if (metric_target.value != invalid_handle &&
+                        host.pending->metric_target.value == invalid_handle) {
+                        host.pending->metric_target =
+                            changed ? doc.engine.ui_document_roots.html : metric_target;
+                        if (!changed)
+                            host.pending->metric_batch.assign(metric_batch.begin(),
+                                                              metric_batch.end());
+                    }
                 }
                 await_display(lock, host.requested);
             } else {
@@ -2052,12 +2064,14 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
     const bool incomplete = host.layout && !target_covered;
     if (snapshot) {
         snapshot->metric_target = metric_target;
+        snapshot->defer_paint = defer_paint_publication;
         if (metric_target.value != invalid_handle)
             snapshot->metric_batch.assign(metric_batch.begin(), metric_batch.end());
     } else if (publish && (incomplete || mode == DocumentPublication::query ||
                            (mode == DocumentPublication::render && !current))) {
         snapshot = std::make_unique<DocumentSnapshot>();
         snapshot->text_updates.emplace();
+        snapshot->defer_paint = defer_paint_publication;
         if (incomplete && metric_target.value != invalid_handle &&
             mode != DocumentPublication::render && mode != DocumentPublication::query) {
             if (host.layout->metric_targets.size() < max_narrow_metric_targets) {
@@ -2115,7 +2129,7 @@ void render_window_document() {
     // A canvas can start publishing before the engine selects a fixed clock.
     // Waiting for the periodic document tick would lose its first capture frames.
     else if (host.capture_frame_count && (host.layout_awaits_render || !doc.canvases.empty()))
-        publish_window_document(DocumentPublication::await_display);
+        publish_window_document(DocumentPublication::await_display, {}, {}, true);
     else {
         // The realm goes on: the display ends the hold with its update of this frame's document.
         if (host.layout_awaits_render)
@@ -2865,6 +2879,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::optional<double> input_time;
             std::uint64_t sampled_input = 0;
             bool ui_mutated_since_present = true;
+            bool ui_hover_update_deferred = false;
             bool presentation_pending = true;
             bool has_presented = false;
             bool canvas_update_pending = false;
@@ -2920,6 +2935,34 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             float cached_pixel_density = 1.0f;
             decltype(window_safe_area(window.get(), display)) cached_safe_area{};
             InputCapabilities cached_input_caps{};
+            const auto refresh_pointer_states = [&](bool targeted_flush) {
+                bool active_pointer_stale = false;
+                if (pointer_states && targeted_flush) {
+                    for (const std::uint32_t idx : active_pointer_indices) {
+                        if (idx >= display.ui_elements.size() ||
+                            display.ui_elements[idx].pointer_states != (*pointer_states)[idx]) {
+                            active_pointer_stale = true;
+                            break;
+                        }
+                    }
+                }
+                if (!pointer_states || ui_rml_last_hover_changed(*ui) || active_pointer_stale ||
+                    (!targeted_flush && (pointer_states->size() != display.ui_elements.size() ||
+                                         ui_rml_last_sync_pruned(*ui)))) {
+                    const auto& connected = ui_rml_connected_indices(*ui);
+                    next_pointer_states.assign(display.ui_elements.size(), 0);
+                    active_pointer_indices.clear();
+                    for (const auto index : connected) {
+                        const std::uint8_t state = display.ui_elements[index].pointer_states;
+                        next_pointer_states[index] = state;
+                        if (state != 0)
+                            active_pointer_indices.push_back(index);
+                    }
+                    if (!pointer_states || *pointer_states != next_pointer_states)
+                        pointer_states =
+                            std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);
+                }
+            };
             const auto update_layout = [&](std::optional<TakenDocument> pre_taken = std::nullopt) {
                 TakenDocument taken;
                 if (pre_taken) {
@@ -2940,6 +2983,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const bool had_snapshot = snapshot != nullptr;
                 const bool metric_read_only = snapshot && snapshot->metric_read_only;
                 const bool force_all_metrics = snapshot && snapshot->force_all_metrics;
+                const bool defer_paint =
+                    (snapshot && snapshot->defer_paint) ||
+                    (snapshot && snapshot->metric_target.value != invalid_handle);
                 next_layout.metric_target = snapshot ? snapshot->metric_target : UiElementHandle{};
                 const auto metric_batch =
                     snapshot ? std::move(snapshot->metric_batch) : std::vector<UiElementHandle>{};
@@ -2990,7 +3036,13 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const auto focus_rev_before_update = display.ui_focus_revision;
                 set_ui_rml_metric_target(*ui, next_layout.metric_target, force_all_metrics,
                                          metric_batch);
-                update_ui_rml_runtime(*ui, width, height, true);
+                update_ui_rml_runtime_deferred_paint(*ui, width, height, true, defer_paint);
+                if (defer_paint) {
+                    if (had_snapshot || ui_rml_last_mutated(*ui))
+                        ui_hover_update_deferred = true;
+                } else {
+                    ui_hover_update_deferred = false;
+                }
                 if (display.ui_focused_element != focused_before_update &&
                     display.ui_focus_revision != focus_rev_before_update)
                     post_focus(focused_before_update);
@@ -3128,32 +3180,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 } else if (layout_inputs_changed) {
                     publish_dense_layout();
                 }
-                bool active_pointer_stale = false;
-                if (pointer_states && targeted_flush) {
-                    for (const std::uint32_t idx : active_pointer_indices) {
-                        if (idx >= display.ui_elements.size() ||
-                            display.ui_elements[idx].pointer_states != (*pointer_states)[idx]) {
-                            active_pointer_stale = true;
-                            break;
-                        }
-                    }
-                }
-                if (!pointer_states || ui_rml_last_hover_changed(*ui) || active_pointer_stale ||
-                    (!targeted_flush && (pointer_states->size() != display.ui_elements.size() ||
-                                         ui_rml_last_sync_pruned(*ui)))) {
-                    const auto& connected = ui_rml_connected_indices(*ui);
-                    next_pointer_states.assign(display.ui_elements.size(), 0);
-                    active_pointer_indices.clear();
-                    for (const auto index : connected) {
-                        const std::uint8_t state = display.ui_elements[index].pointer_states;
-                        next_pointer_states[index] = state;
-                        if (state != 0)
-                            active_pointer_indices.push_back(index);
-                    }
-                    if (!pointer_states || *pointer_states != next_pointer_states)
-                        pointer_states =
-                            std::make_shared<const std::vector<std::uint8_t>>(next_pointer_states);
-                }
+                refresh_pointer_states(targeted_flush);
                 prev_published_layout = published_layout;
                 {
                     const std::lock_guard lock(services->mutex);
@@ -3779,8 +3806,20 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                                              capture || focus_changed);
                     // A synchronous measurement can expose intermediate boxes.
                     // Only the completed frame may change the stationary hit.
-                    if (must_record_ui)
+                    if (must_record_ui) {
+                        if (ui_hover_update_deferred) {
+                            set_ui_rml_metric_target(*ui, {}, false);
+                            update_ui_rml_runtime_deferred_paint(*ui, width, height, true, false);
+                            ui_hover_update_deferred = false;
+                            const auto previous_states = pointer_states;
+                            refresh_pointer_states(false);
+                            if (pointer_states != previous_states) {
+                                const std::lock_guard lock(services->mutex);
+                                services->pointer_states = pointer_states;
+                            }
+                        }
                         refresh_dom_mouse_hover(display);
+                    }
                     const auto& recorded = must_record_ui ? record_ui_rml_frame(*ui, width, height)
                                                           : cached_ui_rml_frame(*ui);
                     if (must_record_ui) {
