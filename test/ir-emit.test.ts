@@ -6066,3 +6066,144 @@ console.log(area());`;
     assert.doesNotMatch(cpp, /bbl::ir::image_bitmap\(/);
     return expectNodeOutput(t, "struct-on-stack-typed", cpp, source);
 });
+
+test("declares the code-unit index of a string local in closures that capture and index it, as Node does", (t) => {
+    const source = `function codes(text: string): () => number {
+    const s = text + "!";
+    let sum = 0;
+    for (let i = 0; i < s.length; i++) sum += s[i] === "a" ? 1 : 0;
+    return () => {
+        let inner = sum;
+        for (let i = 0; i < s.length; i++) inner += s[i] === "b" ? 1 : 0;
+        return inner;
+    };
+}
+function innerOnly(text: string): () => number {
+    const s = text + "?";
+    return () => {
+        let count = 0;
+        for (let i = 0; i < s.length; i++) count += s[i] === "x" ? 1 : 0;
+        return count;
+    };
+}
+console.log(codes("abab")(), innerOnly("xxa")());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-index-closure.ts",
+    });
+    // Both the enclosing function and the capturing closures declare their own
+    // StringIndex over the captured string local.
+    const indexDecls = cpp.match(
+        /bbl::js::StringIndex l\d+_s_units\(l\d+_s\);/g,
+    );
+    assert.equal(indexDecls?.length, 3);
+    return expectNodeOutput(t, "string-index-closure", cpp, source);
+});
+
+test("evaluates a native closure's callee once when its body takes several captures, as Node does", (t) => {
+    const source = `let made = 0;
+function make(a: number[], s: string): () => number {
+    made++;
+    return () => a.length + s.length;
+}
+function run(): number {
+    return make([1], "xy")();
+}
+function makeSwapper(a: number[], s: string): () => number {
+    return () => {
+        swapped = makeSwapper([], "");
+        return a.length + s.length;
+    };
+}
+let swapped = makeSwapper([1, 2, 3], "abcd");
+const fromGlobal = swapped();
+
+let steps = 0;
+async function next(): Promise<() => boolean> {
+    steps++;
+    const tag = "s" + steps;
+    const items = [steps];
+    return () => items[0]! < 3 && tag.length > 0;
+}
+async function loopAwaited(): Promise<number> {
+    let count = 0;
+    while ((await next())()) {
+        count++;
+    }
+    return count;
+}
+async function main(): Promise<void> {
+    console.log(run(), made, fromGlobal, await loopAwaited(), steps);
+}
+void main();`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "closure-callee-once.ts",
+    });
+    // `run` binds `make([1], "xy")` once into a temporary and passes its
+    // captures without redundant referenceArgument copies.
+    assert.match(
+        cpp,
+        /double f\d+_run\(\) \{[\s\S]*?auto (t\d+) = f\d+_make\([\s\S]*?return f\d+_anonymous\(\1\.c0, \1\.c1\);/,
+    );
+    // The global closure stays inline with referenceArgument copies.
+    assert.match(
+        cpp,
+        /f\d+_anonymous\(bbl::js::Array<double>\(g\d+_swapped\.ref\("swapped"\)\.c0\), std::string\(g\d+_swapped\.ref\("swapped"\)\.c1\)\)/,
+    );
+    // An awaited callee in a loop test lifts its await out of the lambda so
+    // it evaluates once per iteration without refusing.
+    assert.match(
+        cpp,
+        /for \(; \[&\]\(\[\[maybe_unused\]\] auto (t\d+)\) -> bool \{ return f\d+_anonymous\(\1\.c0, \1\.c1\); \}\(\(co_await f\d+_next_async\(\)\)\); \)/,
+    );
+    return expectNodeOutput(t, "closure-callee-once", cpp, source, {
+        settled: true,
+    });
+});
+
+test("returns the absent reference when a function whose result is a struct or undefined runs off its body, as Node does", (t) => {
+    const source = `interface Hit { x: number; y: number }
+function maybeHit(ok: boolean): Hit | undefined {
+    if (ok) return { x: 1, y: 2 };
+}
+function use(ok: boolean): number {
+    const h = maybeHit(ok);
+    return h ? h.x : -1;
+}
+console.log(use(true), use(false));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-fall-through-undefined.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::js::Ref<native_(\d+)> f\d+_maybeHit\([\s\S]*?return bbl::js::Ref<native_\1>\{\};\s*\}/,
+    );
+    assert.doesNotMatch(
+        cpp,
+        /A function whose result is unboxed returned undefined/,
+    );
+    return expectNodeOutput(t, "struct-fall-through-undefined", cpp, source);
+});
+
+test("emits tagged closure identity tags as non-const inline storage so /OPT:ICF cannot fold them", (t) => {
+    const source = `function apply(fn: unknown, n: number): number {
+    return (fn as (n: number) => number)(n);
+}
+function makeAdd(base: number): (n: number) => number {
+    return (n: number) => n + base;
+}
+function makeMul(factor: number): (n: number) => number {
+    return (n: number) => n * factor;
+}
+console.log(apply(makeAdd(10), 3), apply(makeMul(20), 3));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "tagged-closure-non-const-tag.ts",
+    });
+    const tags = cpp.match(/inline char f\d+_\w+_tag = 0;/g);
+    assert.ok(
+        (tags?.length ?? 0) >= 2,
+        "expected non-const inline closure tags",
+    );
+    assert.doesNotMatch(cpp, /constexpr char f\d+_\w+_tag/);
+    assert.doesNotMatch(cpp, /\bconst char f\d+_\w+_tag/);
+    return expectNodeOutput(t, "tagged-closure-non-const-tag", cpp, source);
+});
