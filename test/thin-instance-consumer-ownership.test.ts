@@ -207,63 +207,49 @@ test("F64 thin-instance bounds and physics retain source precision through array
     const bounds = boundsPin.emptyWorldAabb();
     boundsPin.expandWorldAabbForMesh(bounds, box);
     const physicsPin = await importPinnedModuleWithExports<{
-        thinInstanceTransform(
+        writeThinPose(
             this: void,
-            matrix: Float64Array,
+            source: ArrayLike<number>,
             index: number,
-            carrier: Float32Array,
-            carrierIdentity: boolean,
-            scratch: Float64Array,
-            transform: [number[], number[]],
-            rotation: { x: number; y: number; z: number; w: number },
-            scales: Float64Array,
+            poses: unknown[],
+            scales?: Float64Array,
         ): [number[], number[]];
-        writeInstanceMatrix(
+        stageInstanceMatrix(
             this: void,
-            state: unknown[],
-            matrix: Float64Array,
+            poses: unknown[],
             index: number,
-            position: number[],
-            rotation: number[],
+            transform: [number[], number[]],
         ): void;
     }>("physics/havok-thin-instances.js", [
-        "thinInstanceTransform",
-        "writeInstanceMatrix",
+        "writeThinPose",
+        "stageInstanceMatrix",
     ]);
-    const transform = physicsPin.thinInstanceTransform(
-        matrix,
-        0,
-        new Float32Array(identity),
-        true,
-        new Float64Array(16),
+    const posesScratch = [
         [
             [0, 0, 0],
             [0, 0, 0, 1],
         ],
         { x: 0, y: 0, z: 0, w: 1 },
-        new Float64Array(3),
+        new Float64Array([1, 1, 1]),
+        new Float64Array(16),
+        [new Float64Array(identity), 0, true, true],
+    ];
+    const transform = physicsPin.writeThinPose(
+        matrix,
+        0,
+        posesScratch,
+        posesScratch[2] as Float64Array,
     );
     const position = [300000000.375, -10.3333333333333, 0.1000000000003];
     const rotation = [0, 0, 0, 1];
-    const sourceState = [
-        null,
-        null,
-        null,
-        null,
-        null,
-        new Float64Array([1, 1, 1]),
-        new Float64Array(16),
-        new Float64Array(identity),
-        0,
-        true,
-    ];
-    physicsPin.writeInstanceMatrix(sourceState, matrix, 0, position, rotation);
+    physicsPin.stageInstanceMatrix(posesScratch, 0, [position, rotation]);
+    const expectedStaged = posesScratch[3] as Float64Array;
     const context = new LoweringContext();
     const thin = lowerPhysicsThinInstances(context, false);
     const numericHelpers = cppSection(
         thin.helpers,
-        "std::array<double, 4> thin_quat_from_basis(",
-        "std::array<float, 16> thin_update_carrier_impl(",
+        "// Generated from",
+        "MeshRecord* thin_mesh(",
     );
     runGeneratedProgram(
         native,
@@ -276,7 +262,13 @@ test("F64 thin-instance bounds and physics retain source precision through array
 #include <span>
 namespace bbl {
 ${lowerWorldAabbHelpers(context, { emptyAccumulator: true })}
-struct ThinPhysicsState { std::vector<double> scales,scratch,inverse; bool carrier_identity=false; };
+struct ThinPhysicsState {
+    pal::PhysicsTransform transform{};
+    std::array<double, 4> rotation{0.0, 0.0, 0.0, 1.0};
+    std::vector<double> scales, scratch, inverse;
+    bool carrier_float32 = true;
+    bool carrier_identity = false;
+};
 ${numericHelpers}
 }
 int main(){
@@ -288,14 +280,13 @@ int main(){
     bbl::read_thin_instance_world_bounds(mesh,record); assert(mesh.instance_matrices.identity()==matrices.identity());
     auto bounds=bbl::empty_world_aabb(); bbl::expand_world_aabb_for_mesh(bounds,mesh); const std::array<double,6> expected_bounds${literal(Object.values(bounds))};
     assert(bounds==expected_bounds);
-    auto view=bbl::thin_instance_matrix_values(*record.thin_instances); std::vector<double> scratch(16),scales(3); bbl::pal::PhysicsTransform transform{}; std::array<double,4> rotation{};
-    const std::array<float,16> carrier${literal(identity)};
-    bbl::thin_instance_transform(view,0,carrier,true,scratch,transform,rotation,scales);
-    assert((transform.position==std::array<double,3>${literal(transform[0])})); assert((transform.rotation==std::array<double,4>${literal(transform[1])}));
-    bbl::ThinPhysicsState state; state.scales={1,1,1}; state.scratch.resize(16); state.inverse=${literal(identity)}; state.carrier_identity=true;
-    bbl::thin_write_matrix(state,view,0,std::array<double,3>${literal(position)},std::array<double,4>${literal(rotation)});
-    const std::array<double,16> expected_matrix${literal(matrix)};
-    for(std::size_t i=0;i<16;++i) assert(matrices.load(i)==expected_matrix[i]);
+    auto view=bbl::thin_instance_matrix_values(*record.thin_instances);
+    bbl::ThinPhysicsState state; state.scales={1,1,1}; state.scratch.resize(16); state.inverse=${literal(identity)}; state.carrier_float32=true; state.carrier_identity=true;
+    bbl::thin_write_pose(view,0,state,&state.scales);
+    assert((state.transform.position==std::array<double,3>${literal(transform[0])})); assert((state.transform.rotation==std::array<double,4>${literal(transform[1])}));
+    bbl::thin_stage_instance_matrix(state,0,bbl::pal::PhysicsTransform{${literal(position)},${literal(rotation)}});
+    const std::array<double,16> expected_matrix${literal(expectedStaged)};
+    for(std::size_t i=0;i<16;++i) assert(state.scratch[i]==expected_matrix[i]);
 }
 `,
         { expectedOutput: "" },

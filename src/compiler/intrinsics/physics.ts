@@ -233,3 +233,27 @@ export const PHYSICS_SHAPE_REFUSAL = {
     mesh: "Physics mesh shapes require a mesh or transform hierarchy.",
     node: "Physics geometry requires a mesh or transform node.",
 } as const;
+
+/**
+ * The options bag accepted by `enableHavokThinInstancePhysics` and
+ * `enableHavokThinInstancePhysicsSync` (`HavokThinInstancePhysicsOptions`).
+ */
+export const HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS = ["teleport"] as const;
+
+export const HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS_REFUSAL =
+    "A thin-instance physics option outside the reached slice " +
+    `(${HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS.join(", ")}).`;
+
+/**
+ * Lower `enableHavokThinInstancePhysics(world, options?)` /
+ * `enableHavokThinInstancePhysicsSync(world, options?)`.
+ * Upstream defaults `options?.teleport !== false` to `true`.
+ */
+export function havokThinInstancePhysicsCpp(
+    worldCpp: string,
+    teleportCpp?: string,
+): string {
+    return teleportCpp === undefined
+        ? `bbl::upstream::enable_havok_thin_instance_physics(${worldCpp})`
+        : `bbl::upstream::enable_havok_thin_instance_physics(${worldCpp}, ${teleportCpp})`;
+}
