@@ -1,8 +1,8 @@
 {
   "package": "@babylonjs/lite",
-  "version": "1.44.0",
+  "version": "1.48.0",
   "repository": "https://github.com/BabylonJS/Babylon-Lite.git",
-  "sourceVersion": "b2fe3ee98e7ca91a0dfe99e36099aa745979c572",
+  "sourceVersion": "c0f7468ef0a1c29d108b9a8ecc665f1cbce7ded7",
   "scenes": [
     {
       "id": "scene1",
@@ -1382,7 +1382,7 @@
       "id": "scene103",
       "upstreamPath": "lab/lite/src/lite/scene103.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene103.ts",
-      "sha256": "bcbdae42210e07660bb46606b4311e86bc36affd47499f9912a0785142889182"
+      "sha256": "472f28a166981c471c38c83ea15f1c229828e0d05af5b99a5bf2a5288e66d341"
     },
     {
       "id": "scene106",
@@ -2438,13 +2438,133 @@
       "upstreamPath": "LICENSE",
       "source": "corpus/babylon-lite/LICENSE",
       "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene373.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene373.ts",
+      "sha256": "ed4989726d725b790d47110f329bb93ca23c6851bc8e13eeb991ceea3ffb8ffa"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene374.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene374.ts",
+      "sha256": "9645fec1d159726e1abb9cc8deedab80a17aebc75822076f9eb906f9e1a7a1e7"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene375.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene375.ts",
+      "sha256": "0f9f0caac29df9c6fa47f7da21a31eb090e10f531e05e62d042bbbaeab3c1fa2"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene376.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene376.ts",
+      "sha256": "62eb21d33fa64e001fbff93c77a735630bfbd718e2ad5e86f32c5c2e62e162f5"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene377.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene377.ts",
+      "sha256": "0b99fc0eeb728da54bf49e2996f123ec231b45666ca35658d804e07473ef7ac3"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene378.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene378.ts",
+      "sha256": "b99a153c2eec042908fac9dbf3b8bc2e1f05151ab6964b04c614f31365854f5e"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene379.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene379.ts",
+      "sha256": "94844d14be389c81c3091dba23ec0cbb8efc95e673e0c1e8f59c4ff0fbd2f643"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene380.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene380.ts",
+      "sha256": "88e5818643d5b1e82d8c60b4bc06350a6d212f321849129210488d5542356123"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene381.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene381.ts",
+      "sha256": "98075c52afe49eb38de30de135c6876df097752b399615452b98bea5e71ed76c"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene382.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene382.ts",
+      "sha256": "37ac45b78a6198550c8b9984c0c877fec80ad0a99859b8ee2fa9d0767acba6fc"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene383.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene383.ts",
+      "sha256": "72d5457309bda0ca31fcc2c65e761a09cca9edfef696235636ca8828709b2ca9"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene384.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene384.ts",
+      "sha256": "afb26175565d03afaccb6c77b356587fb7aa742bfa3fc6997add21d2016208e5"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene385.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene385.ts",
+      "sha256": "489c0f219f8c24a2535a018b3bfa46374c18b354c238f9760dac3ccd42709887"
+    },
+    {
+      "upstreamPath": "lab/lite/src/lite/scene386.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene386.ts",
+      "sha256": "c89492707fa18bca30f3cce307b58ecdfe215eb00c4606a620da0ff0d18fc4b2"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene377-npe-alpha-rotation.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene377-npe-alpha-rotation.ts",
+      "sha256": "76e396b8dba26a5e3f280d3a2cc4b2d9313c9bb2459ca90f12f7d0946e92dca6"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene378-npe-camera.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene378-npe-camera.ts",
+      "sha256": "7455bf44db01ca1a4e99734e958c2e4ff368720478802d16aaaca735dea8fe39"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene379-npe-render-settings.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene379-npe-render-settings.ts",
+      "sha256": "dfaeba4c74a443720e8ef5100e3e0b5e5b99457fd2db7f957fcd32e7852e30cc"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene383-npe-direction-modes.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene383-npe-direction-modes.ts",
+      "sha256": "d2929ca6f62c1ff5a6aed7a62766fbcaebf12d5cd6831d1b62d79f2f65dee1eb"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene385-npe-stretched-degenerate.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene385-npe-stretched-degenerate.ts",
+      "sha256": "65d741eea69bc08624c0eccc8ae35a79ee47def6b702b82371e8c0146f212742"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene386-npe-rendering-groups.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene386-npe-rendering-groups.ts",
+      "sha256": "5677e2b4b05817ef91a13be0b0171bfa2913bf1482b9fc073770afd19b1dc982"
+    },
+    {
+      "upstreamPath": "lab/lite/demo-neural-texture.html",
+      "source": "corpus/babylon-lite/lab/lite/demo-neural-texture.html",
+      "sha256": "0519ff9bab6b5016236fdd0fddc2fd310e7dcd71646ea7a7feab41f5b1e67592"
+    },
+    {
+      "upstreamPath": "lab/lite/src/demos/neural-texture.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/demos/neural-texture.ts",
+      "sha256": "440c7d0133cd8e71fb5e07b114c57ad3f7e0b3ef7988234f2ceac79ef30ef8de"
+    },
+    {
+      "upstreamPath": "lab/lite/src/demos/neural-texture-assets.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/demos/neural-texture-assets.ts",
+      "sha256": "31a994d4b26375921fcbfbae1f40bfac5a6b541fcd1b994635616e8524eb7d76"
+    },
+    {
+      "upstreamPath": "lab/lite/src/demos/neural-texture-comparison.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/demos/neural-texture-comparison.ts",
+      "sha256": "15e2ea8bf4ba6bc1a53869b93dd9ab1d185dfce7f1410956c438be679790390c"
     }
   ],
   "tooling": [
     {
       "upstreamPath": "scripts/wgsl-minify-plugin.ts",
       "source": "corpus/babylon-lite/scripts/wgsl-minify-plugin.ts",
-      "sha256": "7ea923049a92e56af2009691e08142d57e143f55d6923999d72a87605daa7c95"
+      "sha256": "7af6d99dae18b1982bd20b079793714f5ba6f72ca0a7837943f6115cff5616ce"
     },
     {
       "upstreamPath": "scripts/fetch-flight-helmet.ts",
