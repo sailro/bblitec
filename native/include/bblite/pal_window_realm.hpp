@@ -47,7 +47,11 @@ void window_location_set_search(const std::string& value);
  * `location.search` does; another document throws a NotSupportedError DOMException.
  */
 void window_location_assign(const std::string& target, const std::string& current);
-/** Publish document changes to the display; `wait` also adopts the layout it computes for them. */
+/**
+ * Publish document changes to the display; `wait` adopts the layout it computes for them once
+ * the display has laid a document out. Before that, the call posts and each read that needs a
+ * box waits for it.
+ */
 void update_window_document(bool wait = true);
 double window_device_pixel_ratio();
 UiClientRect window_viewport_size();
