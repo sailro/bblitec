@@ -221,7 +221,7 @@ protected:
  * z-index (`authored_z_index`).
  */
 /** RmlUi's local stacking context: z-index, filter, mask, transform, isolation, blend, contain, opacity, or clip-path. */
-[[nodiscard]] inline bool ui_element_creates_stacking_context(const Rml::Element& element) {
+[[nodiscard]] inline bool ui_element_creates_stacking_context(Rml::Element& element) {
     const auto& computed = element.GetComputedValues();
     const auto* clip_path = element.GetLocalProperty(Rml::PropertyId::ClipPath);
     return computed.z_index().type != Rml::Style::ZIndex::Auto || computed.has_filter() ||
