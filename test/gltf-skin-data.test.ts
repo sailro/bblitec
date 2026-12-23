@@ -82,8 +82,8 @@ test("inverse bind selection, count and initialization execute the pinned source
         #include <cassert>
         #include <fstream>
         namespace bbl {
-            using JsonObject = ts::JsonValue::Object; using JsonArray = ts::JsonValue::Array;
-            ${["const ts::JsonValue& required(", "const ts::JsonValue* optional("].map((signature) => cppFunction(loader, signature)).join("\n")}
+            using JsonArray = ts::JsonValue::Array;
+            ${["ts::JsonValue required(", "std::optional<ts::JsonValue> optional("].map((signature) => cppFunction(loader, signature)).join("\n")}
             ${lowerGltfParserJson(contexts[0]!)}
             ${contexts.map((context, index) => `namespace variant${index} { ${lowerGltfInverseBindMatrices(context)} }`).join("\n")}
         }
@@ -96,7 +96,7 @@ test("inverse bind selection, count and initialization execute the pinned source
                 for (std::size_t row = 0; row < cases.at("inputs").size(); ++row) {
                     const auto skin = ts::JsonValue::from_native(cases.at("inputs")[row]);
                     std::vector<double> reads; std::size_t views = 0;
-                    const auto result = variant${variant}::gltf_inverse_bind_matrices(skin.as_object(),
+                    const auto result = variant${variant}::gltf_inverse_bind_matrices(skin,
                         [&](double index) { reads.push_back(index); return std::size_t{4}; },
                         [&](std::size_t offset, double count) {
                             ++views; std::vector<float> values(static_cast<std::size_t>(count));

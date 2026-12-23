@@ -112,10 +112,9 @@ test("glTF parent publication and texture sources follow the pin; matrix storage
 #include <cassert>
 #include <fstream>
 namespace bbl {
-using JsonObject=ts::JsonValue::Object;
 using JsonArray=ts::JsonValue::Array;
 using Matrix=std::array<float,16>;
-${["const ts::JsonValue* optional(", "std::optional<ts::JsonValue> optional(const ts::JsonValue& object,", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
+${["std::optional<ts::JsonValue> optional(const ts::JsonValue& object,", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
 ${lowerGltfParserJson(context)}
 ${gltfMatrixReaderCpp()}
 ${lowerGltfHierarchy(context)}
@@ -127,8 +126,7 @@ int main() {
     nlohmann::json cases; std::ifstream("cases.json") >> cases;
     const auto reject=[](auto operation) { bool rejected=false; try { operation(); } catch(const std::exception&) { rejected=true; } assert(rejected); };
     for(std::size_t row=0;row<cases.at("inputs").size();++row) {
-        const auto input=ts::JsonValue::from_native(cases.at("inputs")[row]);
-        const auto& json=input.as_object();
+        const auto json=ts::JsonValue::from_native(cases.at("inputs")[row]);
         const auto parents=build_gltf_parents(json);
         validate_gltf_parents(parents);
         assert(parents==cases.at("parents")[row].get<std::vector<int>>());
@@ -137,22 +135,23 @@ int main() {
     }
     for(std::size_t row=0;row<cases.at("textures").size();++row) {
         const auto texture=ts::JsonValue::from_native(cases.at("textures")[row]);
-        assert(texture_image_index(texture.as_object())==cases.at("textureOutputs")[row][0].get<std::size_t>());
-        assert(changed_texture(texture.as_object())==cases.at("textureOutputs")[row][1].get<std::size_t>());
+        assert(texture_image_index(texture)==cases.at("textureOutputs")[row][0].get<std::size_t>());
+        assert(changed_texture(texture)==cases.at("textureOutputs")[row][1].get<std::size_t>());
     }
-    assert(build_gltf_parents(JsonObject{}).empty());
+    const auto emptyObject=ts::json_parse("{}");
+    assert(build_gltf_parents(emptyObject).empty());
     const auto nullNodes=ts::json_parse(R"({"nodes":null})");
-    assert(build_gltf_parents(nullNodes.as_object()).empty());
+    assert(build_gltf_parents(nullNodes).empty());
     const auto cycle=ts::json_parse(R"({"nodes":[{"children":[1]},{"children":[0]}]})");
-    reject([&]{validate_gltf_parents(build_gltf_parents(cycle.as_object()));});
+    reject([&]{validate_gltf_parents(build_gltf_parents(cycle));});
     const auto invalid=ts::json_parse(R"({"nodes":[{"children":[2]}]})");
-    reject([&]{build_gltf_parents(invalid.as_object());});
+    reject([&]{build_gltf_parents(invalid);});
     const auto malformed=ts::json_parse("[1,2,3]");
     reject([&]{gltf_matrix_from_json(&malformed);});
     reject([&]{gltf_matrix_from_json(nullptr);});
     const auto matrix=ts::json_parse("[1,0,0,0,0,1,0,0,0,0,1,0,16777217,0.2,0.3,1]");
     assert(gltf_matrix_from_json(&matrix)[12] == 16777216.0f);
-    reject([&]{texture_image_index(JsonObject{});});
+    reject([&]{texture_image_index(emptyObject);});
 }`,
     );
     runNativeFixtureCompiler(native, [

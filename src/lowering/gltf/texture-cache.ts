@@ -290,7 +290,7 @@ export function lowerGltfSampledTexture(context: LoweringContext): string {
     });
     return `// ${context.provenance(module, "buildSampledPbrTextures")}
 template<class SamplerFor, class Cached, class Register> GltfMaterialTexture gltf_sampled_texture(
-    GltfMaterialImage bitmap, bool srgb, const ts::JsonValue* info, [[maybe_unused]] GltfMaterialSampler default_sampler,
+    GltfMaterialImage bitmap, bool srgb, const std::optional<ts::JsonValue>& info, [[maybe_unused]] GltfMaterialSampler default_sampler,
     SamplerFor sampler_for, Cached cached_texture, Register register_derived) {
 ${body}
 }`;
@@ -552,9 +552,9 @@ using GltfLocalTextureCache = bbl::js::Map<GltfMaterialSampler, GltfSamplerTextu
 using GltfTextureImageIds = bbl::js::Map<GltfMaterialImage, double>;
 // ${context.provenance(module, "buildDefaultPbrTexturesExt")}
 template<class Cached, class Upload> auto gltf_extended_texture_picker(
-    std::function<GltfMaterialSampler(const ts::JsonValue*)> sampler_for, Cached cached_texture, Upload upload) {
+    std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> sampler_for, Cached cached_texture, Upload upload) {
 ${initial}
-    return [=](GltfMaterialImage image, bool srgb, const ts::JsonValue* info) mutable -> GltfMaterialTexture {
+    return [=](GltfMaterialImage image, bool srgb, const std::optional<ts::JsonValue>& info) mutable -> GltfMaterialTexture {
 ${body}
     };
 }`;

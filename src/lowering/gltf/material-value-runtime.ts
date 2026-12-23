@@ -9,7 +9,7 @@ struct GltfPbrFloat32View {
 };
 class GltfPbrValue {
     using Storage = std::variant<std::monostate, std::nullptr_t, bool, double, std::string,
-        const ts::JsonValue*, std::shared_ptr<GltfPbrArray>, std::shared_ptr<GltfPbrObject>, GltfMaterialImage, GltfPbrFloat32View,
+        std::shared_ptr<const ts::JsonValue>, std::shared_ptr<GltfPbrArray>, std::shared_ptr<GltfPbrObject>, GltfMaterialImage, GltfPbrFloat32View,
         std::shared_ptr<std::vector<double>>>;
     Storage value_;
     template<class T, class... Args>
@@ -32,7 +32,8 @@ public:
     GltfPbrValue(const char* value) : value_(std::string{value}) {}
     GltfPbrValue(std::string value) : value_(std::move(value)) {}
     GltfPbrValue(GltfMaterialImage value) : value_(value ? Storage{std::move(value)} : Storage{nullptr}) {}
-    GltfPbrValue(const ts::JsonValue* value);
+    GltfPbrValue(const ts::JsonValue& value);
+    GltfPbrValue(const std::optional<ts::JsonValue>& value);
     GltfPbrValue(const std::vector<double>& value);
     GltfPbrValue(std::shared_ptr<std::vector<double>> value) : value_(value ? Storage{std::move(value)} : Storage{nullptr}) {}
     GltfPbrValue(GltfMaterialTexture value);
@@ -50,7 +51,7 @@ public:
     double number() const;
     const std::string& string() const;
     std::string text() const;
-    const ts::JsonValue* source() const;
+    std::optional<ts::JsonValue> source() const;
     const GltfMaterialTexture& texture() const;
     const GltfMaterialImage& image() const;
     std::size_t size() const;
@@ -73,13 +74,15 @@ struct GltfPbrObject {
     std::map<std::string, GltfPbrValue, std::less<>> fields;
     std::optional<GltfMaterialTexture> texture;
 };
-GltfPbrValue::GltfPbrValue(const ts::JsonValue* value) {
-    if (!value) return;
-    if (value->is_null()) value_ = nullptr;
-    else if (value->is_number()) value_ = value->as_number();
-    else if (value->is_boolean()) value_ = value->as_boolean();
-    else if (value->is_string()) value_ = value->as_string();
-    else value_ = value;
+GltfPbrValue::GltfPbrValue(const ts::JsonValue& value) {
+    if (value.is_null()) value_ = nullptr;
+    else if (value.is_number()) value_ = value.as_number();
+    else if (value.is_boolean()) value_ = value.as_boolean();
+    else if (value.is_string()) value_ = std::string(value.as_string_view());
+    else value_ = std::make_shared<const ts::JsonValue>(value);
+}
+GltfPbrValue::GltfPbrValue(const std::optional<ts::JsonValue>& value) {
+    if (value) *this = GltfPbrValue{*value};
 }
 GltfPbrValue::GltfPbrValue(const std::vector<double>& value) : value_(std::make_shared<GltfPbrArray>()) {
     auto& array = *std::get<std::shared_ptr<GltfPbrArray>>(value_);
@@ -104,7 +107,7 @@ GltfPbrValue GltfPbrValue::float32(const std::vector<float>& values) {
     return GltfPbrValue{std::in_place_type<GltfPbrFloat32View>, values.data(), values.size()};
 }
 bool GltfPbrValue::is_array() const {
-    if (const auto* source = std::get_if<const ts::JsonValue*>(&value_)) return (*source)->is_array();
+    if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_)) return (*source)->is_array();
     return std::holds_alternative<std::shared_ptr<GltfPbrArray>>(value_) || std::holds_alternative<std::shared_ptr<std::vector<double>>>(value_);
 }
 bool GltfPbrValue::truthy() const {
@@ -133,9 +136,9 @@ std::string GltfPbrValue::text() const {
     if (const auto* value = std::get_if<bool>(&value_)) return *value ? "true" : "false";
     throw std::runtime_error("Unsupported glTF object string conversion.");
 }
-const ts::JsonValue* GltfPbrValue::source() const {
-    if (nullish()) return nullptr;
-    if (const auto* source = std::get_if<const ts::JsonValue*>(&value_)) return *source;
+std::optional<ts::JsonValue> GltfPbrValue::source() const {
+    if (nullish()) return std::nullopt;
+    if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_)) return **source;
     throw std::runtime_error("Expected a source glTF texture descriptor.");
 }
 const GltfMaterialTexture& GltfPbrValue::texture() const {
@@ -149,9 +152,9 @@ const GltfMaterialImage& GltfPbrValue::image() const {
 }
 std::size_t GltfPbrValue::size() const {
     if (const auto* view = std::get_if<GltfPbrFloat32View>(&value_)) return view->size;
-    if (const auto* source = std::get_if<const ts::JsonValue*>(&value_)) {
+    if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_)) {
         if ((*source)->is_array()) return (*source)->array_size();
-        return (*source)->as_object().size();
+        return (*source)->object_size();
     }
     if (const auto* array = std::get_if<std::shared_ptr<GltfPbrArray>>(&value_)) return (*array)->size();
     if (const auto* array = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) return (*array)->size();
@@ -166,8 +169,10 @@ GltfPbrValue GltfPbrValue::get(std::string_view key, bool optional) const {
     }
     if (key == "length" && (is_array() || std::holds_alternative<std::string>(value_) || std::holds_alternative<GltfPbrFloat32View>(value_)))
         return GltfPbrValue{double(size())};
-    if (const auto* source = std::get_if<const ts::JsonValue*>(&value_)) {
-        if ((*source)->is_object()) return GltfPbrValue{::bbl::optional((*source)->as_object(), key)};
+    if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_)) {
+        if ((*source)->is_object()) {
+            if (const auto found = (*source)->member(key)) return GltfPbrValue{*found};
+        }
         return {};
     }
     if (const auto* object = std::get_if<std::shared_ptr<GltfPbrObject>>(&value_)) {
@@ -184,7 +189,7 @@ GltfPbrValue GltfPbrValue::at(double index, bool optional) const {
     if (!std::isfinite(index) || index < 0 || std::floor(index) != index || index >= double(size())) return {};
     const auto offset = static_cast<std::size_t>(index);
     if (const auto* view = std::get_if<GltfPbrFloat32View>(&value_)) return GltfPbrValue{double(view->data[offset])};
-    if (const auto* source = std::get_if<const ts::JsonValue*>(&value_)) return GltfPbrValue{&(*source)->as_array()[offset]};
+    if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_)) return GltfPbrValue{(*source)->array_at(offset)};
     if (const auto* array = std::get_if<std::shared_ptr<GltfPbrArray>>(&value_)) return (**array)[offset];
     if (const auto* array = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) return GltfPbrValue{(**array)[offset]};
     throw std::runtime_error("Expected an indexed glTF material array.");
@@ -233,8 +238,8 @@ void GltfPbrValue::erase(std::string_view key) const {
 }
 void GltfPbrValue::merge(const GltfPbrValue& other) const {
     if (other.nullish()) return;
-    if (const auto* source = std::get_if<const ts::JsonValue*>(&other.value_)) {
-        for (const auto& [key, value] : (*source)->as_object()) assign(key, GltfPbrValue{&value});
+    if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&other.value_)) {
+        (*source)->for_each_member([&](std::string_view key, const ts::JsonValue& value) { assign(key, GltfPbrValue{value}); });
         return;
     }
     if (const auto* object = std::get_if<std::shared_ptr<GltfPbrObject>>(&other.value_)) {
@@ -269,8 +274,12 @@ template<class Predicate> bool GltfPbrValue::any_element(Predicate predicate) co
         for (const auto& element : **array) if (predicate(element)) return true;
     } else if (const auto* numbers = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) {
         for (double element : **numbers) if (predicate(GltfPbrValue{element})) return true;
-    } else if (const auto* source = std::get_if<const ts::JsonValue*>(&value_); source && (*source)->is_array()) {
-        for (const auto& element : (*source)->as_array()) if (predicate(GltfPbrValue{&element})) return true;
+    } else if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_); source && (*source)->is_array()) {
+        bool matched = false;
+        (*source)->for_each_element([&](const ts::JsonValue& element) {
+            if (!matched && predicate(GltfPbrValue{element})) matched = true;
+        });
+        return matched;
     } else {
         throw std::runtime_error("Expected a glTF material array.");
     }
@@ -290,7 +299,9 @@ GltfPbrArray GltfPbrValue::elements() const {
         for (double element : **array) result.emplace_back(element);
         return result;
     }
-    for (const auto& element : std::get<const ts::JsonValue*>(value_)->as_array()) result.emplace_back(&element);
+    const auto& source = *std::get<std::shared_ptr<const ts::JsonValue>>(value_);
+    result.reserve(source.array_size());
+    source.for_each_element([&](const ts::JsonValue& element) { result.emplace_back(element); });
     return result;
 }
 void GltfPbrValue::push(GltfPbrValue value) const {
@@ -330,7 +341,7 @@ GltfPbrValue gltf_pbr_includes(const GltfPbrValue& array, const GltfPbrValue& va
     return GltfPbrValue{array.includes(value)};
 }
 [[maybe_unused]] GltfPbrValue gltf_pbr_stringify_source(const GltfPbrValue& value) {
-    const auto* source = value.source();
+    const auto source = value.source();
     if (!source) throw std::runtime_error("Expected source JSON for glTF serialization.");
     return GltfPbrValue{source->stringify()};
 }`;

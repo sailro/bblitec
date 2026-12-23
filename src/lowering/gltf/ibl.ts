@@ -17,7 +17,7 @@ export function gltfIblPreparationCpp(): string {
 /** Storage and ordered scene writes for the executed EXT_lights_image_based feature. */
 export function gltfIblLoadingCpp(): string {
     return `
-    const ts::JsonValue& ibl_plan = required(mesh_plan, "ibl");
+    const ts::JsonValue ibl_plan = required(mesh_plan, "ibl");
     struct IblTextureResource { EnvironmentState environment; std::uint64_t identity; };
     std::vector<IblTextureResource> ibl_textures;
     required(ibl_plan, "textures").for_each_element([&](const ts::JsonValue& prepared) {
@@ -34,13 +34,12 @@ export function gltfIblLoadingCpp(): string {
         }
         environment.specular_width = static_cast<std::uint32_t>(unsigned_value(required(prepared, "width")));
         environment.specular_mip_count = static_cast<std::uint32_t>(unsigned_value(required(prepared, "mipCount")));
-        // image_data reads the faces as the document's own image list.
-        const ts::JsonValue face_list = required(prepared, "faces");
-        const auto& faces = face_list.as_array();
-        if (!environment.specular_width || !environment.specular_mip_count || faces.size() != static_cast<std::size_t>(environment.specular_mip_count) * 6)
+        const ts::JsonValue faces = required(prepared, "faces");
+        if (!environment.specular_width || !environment.specular_mip_count || faces.array_size() != static_cast<std::size_t>(environment.specular_mip_count) * 6)
             throw std::runtime_error("Invalid glTF IBL cube storage.");
-        for (std::size_t index = 0; index < faces.size(); ++index)
-            environment.specular_faces.push_back(image_data(buffer, container, views, faces, index));
+        faces.for_each_element([&](const ts::JsonValue& face) {
+            environment.specular_faces.push_back(image_data(buffer, container, views, face));
+        });
         environment.lod_generation_scale = static_cast<float>(required(prepared, "lodScale").as_number());
         environment.brdf_lut_width = static_cast<std::uint32_t>(unsigned_value(required(prepared, "brdfWidth")));
         if (environment.brdf_lut_width != ${brdfLutShape.width}) throw std::runtime_error("Unsupported glTF IBL BRDF storage.");

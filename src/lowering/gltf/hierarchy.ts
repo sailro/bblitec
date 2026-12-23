@@ -27,7 +27,7 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
                 // Each child is a node index in the JSON array, read in
                 // place into the numbers the loop visits.
                 elements: {
-                    range: "double_array(children ? &*children : nullptr)",
+                    range: "double_array(children)",
                     element: (name) =>
                         new Map([[name, { cpp: name, type: "scalar" }]]),
                 },
@@ -79,12 +79,13 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
                     "glTF parent map allocation",
                 );
                 return [
-                    `${indent}std::vector<int> parents(gltf_array_or_empty(json, "nodes").size(), -1);`,
+                    `${indent}const auto nodes_value = optional(json, "nodes");`,
+                    `${indent}std::vector<int> parents(nodes_value && !nodes_value->is_null() ? nodes_value->array_size() : 0, -1);`,
                 ];
             }
             if (name === "nodes")
                 return [
-                    `${indent}const auto& nodes = ${lowerer.expression(variable.initializer)};`,
+                    `${indent}const auto nodes = ${lowerer.expression(variable.initializer)};`,
                 ];
             if (name === "children")
                 return [
@@ -125,7 +126,7 @@ void set_gltf_parent(std::vector<int>& parents, double child, double parent) {
         throw std::runtime_error("Invalid glTF parent index.");
     parents.at(static_cast<std::size_t>(child)) = static_cast<int>(parent);
 }
-std::vector<int> build_gltf_parents(const JsonObject& json) {
+std::vector<int> build_gltf_parents(const ts::JsonValue& json) {
 ${mapBody}
 }
 double find_gltf_parent(const std::vector<int>& parents, double child_index) {

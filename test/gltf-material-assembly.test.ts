@@ -198,9 +198,8 @@ test(
         #include <memory>
         #include <unordered_map>
         namespace bbl {
-            using JsonObject = ts::JsonValue::Object;
             using JsonArray = ts::JsonValue::Array;
-            ${cppFunction(loader, "const ts::JsonValue* optional(")}
+            ${cppFunction(loader, "std::optional<ts::JsonValue> optional(")}
             ${cppFunction(loader, "std::vector<double> double_array(")}
             ${lowerGltfParserJson(base)}
             ${contexts.map((context, index) => `namespace variant${index} { ${lowerGltfMaterialAssembly(context)} }`).join("\n")}
@@ -210,8 +209,7 @@ test(
             nlohmann::json cases;
             std::ifstream("cases.json") >> cases;
             for (const auto& row : cases) {
-                const auto document = ts::JsonValue::from_native(row.at("input"));
-                const auto& json = document.as_object();
+                const auto json = ts::JsonValue::from_native(row.at("input"));
                 ${contexts
                     .map(
                         (_context, variant) => `{
@@ -536,12 +534,12 @@ test(
         );
         const loader = new GltfLowerer(base).lowerLoaderAdapter().source;
         const helpers = [
-            "const ts::JsonValue& required(",
-            "const ts::JsonValue* optional(",
+            "ts::JsonValue required(",
+            "std::optional<ts::JsonValue> optional(",
             "std::size_t unsigned_value(",
             "std::string string_or(",
             "std::vector<double> double_array(",
-            "const ts::JsonValue* texture_transform_value(",
+            "std::optional<ts::JsonValue> texture_transform_value(",
             "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
             "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
             "template <typename Prepared, typename Compute> auto read_prepared(const Prepared* prepared,",
@@ -561,7 +559,6 @@ test(
         #include <fstream>
         namespace bbl {
             void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
-            using JsonObject = ts::JsonValue::Object;
             using JsonArray = ts::JsonValue::Array;
             namespace upstream { struct ParsedGlbContainer {}; }
             ${cppRecord(loader, "struct BufferViewInfo {")}
@@ -602,8 +599,7 @@ test(
             using namespace bbl;
             nlohmann::json cases;
             std::ifstream("cases.json") >> cases;
-            const auto document = ts::JsonValue::from_native(cases.at("input"));
-            const auto& json = document.as_object();
+            const auto json = ts::JsonValue::from_native(cases.at("input"));
             ${contexts
                 .map(
                     (_context, variant) => `{
@@ -626,7 +622,7 @@ test(
                             assert(*texture && texture->srgb == wanted.at("srgb"));
                             assert(texture->image ? nlohmann::json(texture->image->index) == wanted.at("index") : wanted.at("index").is_null());
                             assert(texture->fallback ? nlohmann::json(*texture->fallback) == wanted.at("fallback") : wanted.at("fallback").is_null());
-                            assert(texture->info ? required(texture->info->as_object(), "index").as_number() == wanted.at("info") : wanted.at("info").is_null());
+                            assert(texture->info ? required(*texture->info, "index").as_number() == wanted.at("info") : wanted.at("info").is_null());
                         }
                     }
                     const auto& tex = built[1];
@@ -665,7 +661,7 @@ test(
                         assert(material.occlusion_transform.u_offset == 0.25f);
                         assert(material.occlusion_transform.v_offset == 0.75f);
                     }
-                    if (tex.baseColorTexture.image && tex.baseColorTexture.info && required(tex.baseColorTexture.info->as_object(), "index").as_number() == 1) {
+                    if (tex.baseColorTexture.image && tex.baseColorTexture.info && required(*tex.baseColorTexture.info, "index").as_number() == 1) {
                         assert(material.base_color_texture.sampler.address_u == TextureAddressMode::clamp);
                         assert(material.base_color_texture.sampler.address_v == TextureAddressMode::mirror);
                         assert(material.base_color_texture.sampler.max_lod == 0);

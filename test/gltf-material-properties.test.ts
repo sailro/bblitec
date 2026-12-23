@@ -723,17 +723,16 @@ for (const [variant, context] of [
         #include <type_traits>
         namespace bbl {
             void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
-            using JsonObject = ts::JsonValue::Object;
             using JsonArray = ts::JsonValue::Array;
             namespace upstream { struct ParsedGlbContainer {}; }
             ${cppRecord(loader, "struct BufferViewInfo {")}
             ${[
-                "const ts::JsonValue& required(",
-                "const ts::JsonValue* optional(",
+                "ts::JsonValue required(",
+                "std::optional<ts::JsonValue> optional(",
                 "std::size_t unsigned_value(",
                 "std::string string_or(",
                 "std::vector<double> double_array(",
-                "const ts::JsonValue* texture_transform_value(",
+                "std::optional<ts::JsonValue> texture_transform_value(",
                 "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
                 "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
                 "template <typename Prepared, typename Compute> auto read_prepared(const Prepared* prepared,",
@@ -772,7 +771,7 @@ for (const [variant, context] of [
                 auto object = GltfPbrValue::object();
                 object.set("long_material_property_name", GltfPbrValue{1.0});
                 const auto document = ts::json_parse(R"({"long_material_property_name":4})");
-                const GltfPbrValue source{&document};
+                const GltfPbrValue source{document};
                 const auto before = allocation_count;
                 assert(object.get("long_material_property_name").number() == 1.0);
                 object.set("long_material_property_name", GltfPbrValue{2.0});
@@ -807,7 +806,7 @@ for (const [variant, context] of [
             {
                 const auto array = GltfPbrValue::array({GltfPbrValue{1.0}, GltfPbrValue{2.0}, GltfPbrValue{3.0}});
                 const auto document = ts::json_parse("[1,2,3]");
-                const GltfPbrValue source{&document};
+                const GltfPbrValue source{document};
                 const auto storage = std::make_shared<std::vector<double>>(std::initializer_list<double>{1.0, 2.0, 3.0});
                 const GltfPbrValue native{storage};
                 const auto before = allocation_count;
@@ -897,7 +896,7 @@ for (const [variant, context] of [
                 assert(first.get("uOffset").undefined());
                 GltfPbrContext upload_context;
                 upload_context.upload_image = [](const GltfPbrValue& bitmap, bool srgb) {
-                    return GltfPbrValue{GltfMaterialTexture{bitmap.image(), srgb, std::nullopt, nullptr}};
+                    return GltfPbrValue{GltfMaterialTexture{bitmap.image(), srgb, std::nullopt, std::nullopt}};
                 };
                 const auto variant_first = gltf_pbr_variant_texture(GltfPbrValue{image}, GltfPbrValue{true}, upload_context);
                 const auto variant_second = gltf_pbr_variant_texture(GltfPbrValue{image}, GltfPbrValue{true}, upload_context);
@@ -911,18 +910,18 @@ for (const [variant, context] of [
                     ++image_resolutions;
                     return std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{index});
                 };
-                const auto variant_fetch = make_gltf_variant_image_fetcher(variant_document.as_object(), variant_images, resolve_image);
-                const auto core_image = make_gltf_image_fetcher(variant_document.as_object(), variant_images, resolve_image)(&texture_info).get();
-                assert(variant_fetch(&texture_info).get() == core_image && image_resolutions == 1);
-                const auto direct = [](GltfMaterialImage bitmap, bool srgb) { return GltfMaterialTexture{std::move(bitmap), srgb, std::nullopt, nullptr}; };
+                const auto variant_fetch = make_gltf_variant_image_fetcher(variant_document, variant_images, resolve_image);
+                const auto core_image = make_gltf_image_fetcher(variant_document, variant_images, resolve_image)(texture_info).get();
+                assert(variant_fetch(texture_info).get() == core_image && image_resolutions == 1);
+                const auto direct = [](GltfMaterialImage bitmap, bool srgb) { return GltfMaterialTexture{std::move(bitmap), srgb, std::nullopt, std::nullopt}; };
                 const auto wrap = [](GltfMaterialTexture tex, const GltfPbrValue& info) { return GltfPbrValue{gltf_wrap_material_texture(std::move(tex), info.source())}; };
-                const auto extension_first = gltf_variant_texture(GltfPbrValue{&texture_info}, true, variant_fetch, direct, wrap);
-                const auto extension_second = gltf_variant_texture(GltfPbrValue{&texture_info}, true, variant_fetch, direct, wrap);
+                const auto extension_first = gltf_variant_texture(GltfPbrValue{texture_info}, true, variant_fetch, direct, wrap);
+                const auto extension_second = gltf_variant_texture(GltfPbrValue{texture_info}, true, variant_fetch, direct, wrap);
                 assert(!extension_first.equals(extension_second) && image_resolutions == 1);
                 assert(gltf_variant_texture({}, true, variant_fetch, direct, wrap).undefined());
                 GltfSamplerContext variant_sampler(std::make_shared<const TextureSamplerState>(gltf_variant_sampler_state()));
                 bool refused_sampler_lookup = false;
-                try { variant_sampler.resolve(&texture_info); } catch (const std::runtime_error&) { refused_sampler_lookup = true; }
+                try { variant_sampler.resolve(texture_info); } catch (const std::runtime_error&) { refused_sampler_lookup = true; }
                 assert(refused_sampler_lookup);
                 first.set("uOffset", GltfPbrValue{0.25});
                 assert(second.get("uOffset").number() == 0.25);
@@ -944,16 +943,17 @@ for (const [variant, context] of [
             }
             {
                 const auto document = ts::json_parse(R"({"materials":[{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}},"occlusionTexture":{"index":1}}],"textures":[{"source":0},{"source":1}],"images":[{},{}]})");
-                const auto& object = document.as_object();
                 GltfMaterialImageCache cache;
                 const auto resolve_image = [](std::size_t index) -> GltfMaterialImage { return std::make_shared<GltfMaterialImageSource>(index); };
-                const auto core = assemble_gltf_material(object, 0, cache, resolve_image);
-                const auto features = gltf_pbr_material_features(GltfPbrValue{&document});
+                const auto core = assemble_gltf_material(document, 0, cache, resolve_image);
+                const auto features = gltf_pbr_material_features(GltfPbrValue{document});
                 assert(features.size() == 1);
-                const auto fetcher = make_gltf_extension_image_fetcher(object, double(features.size()), resolve_image);
+                const auto fetcher = make_gltf_extension_image_fetcher(document, double(features.size()), resolve_image);
                 Engine engine;
                 unsigned decodes = 0;
-                load_material(engine, core._rawMatDef->as_object(), core, {}, {}, {}, object.at("images").as_array(), object.at("textures").as_array(),
+                const auto images = gltf_array_or_empty(document, "images");
+                const auto textures = gltf_array_or_empty(document, "textures");
+                load_material(engine, *core._rawMatDef, core, {}, {}, {}, images, textures,
                     {}, fetcher, false, features, false, false, false, nullptr, nullptr,
                     [&](const TextureData& texture) {
                         ++decodes;
@@ -968,13 +968,13 @@ for (const [variant, context] of [
                 // images; the material takes the composite without decoding,
                 // and a failed composition raises its own error there.
                 using Pairs = std::set<std::pair<std::size_t, std::size_t>>;
-                assert((gltf_orm_composite_pairs(object, object.at("images").as_array()) == Pairs{{0, 1}}));
+                assert((gltf_orm_composite_pairs(document, images) == Pairs{{0, 1}}));
                 const auto shared = ts::json_parse(R"({"materials":[{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}},"occlusionTexture":{"index":1}}],"textures":[{"source":0},{"source":0}],"images":[{}]})");
-                assert(gltf_orm_composite_pairs(shared.as_object(), shared.as_object().at("images").as_array()).empty());
+                assert(gltf_orm_composite_pairs(shared, gltf_array_or_empty(shared, "images")).empty());
                 const auto unassembled = ts::json_parse(R"({"materials":[{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}},"occlusionTexture":{"index":1}}],"textures":[{"source":0},{"source":1}],"images":[{}]})");
-                assert(gltf_orm_composite_pairs(unassembled.as_object(), unassembled.as_object().at("images").as_array()).empty());
+                assert(gltf_orm_composite_pairs(unassembled, gltf_array_or_empty(unassembled, "images")).empty());
                 const auto load_prepared = [&](GltfPreparedMaterials& prepared) {
-                    load_material(engine, core._rawMatDef->as_object(), core, {}, {}, {}, object.at("images").as_array(), object.at("textures").as_array(),
+                    load_material(engine, *core._rawMatDef, core, {}, {}, {}, images, textures,
                         {}, fetcher, false, features, false, false, false, nullptr, nullptr,
                         [&](const TextureData&) { ++decodes; return pal::DecodedImage{}; }, false, nullptr, false, &prepared);
                 };
@@ -992,7 +992,7 @@ for (const [variant, context] of [
                 assert(raised == "Canvas2D composition of compressed glTF images is unsupported." && decodes == 2);
                 const auto bitmap = GltfPbrValue{core._metallicRoughnessImage};
                 unsigned uploads = 0;
-                const auto upload = [&](GltfMaterialImage image, bool srgb) { ++uploads; return GltfPbrValue{GltfMaterialTexture{std::move(image), srgb, std::nullopt, nullptr}}; };
+                const auto upload = [&](GltfMaterialImage image, bool srgb) { ++uploads; return GltfPbrValue{GltfMaterialTexture{std::move(image), srgb, std::nullopt, std::nullopt}}; };
                 const auto first = gltf_extension_upload_image(bitmap, false, upload);
                 const auto second = gltf_extension_upload_image(bitmap, false, upload);
                 assert(uploads == 2 && !first.equals(second));
@@ -1017,7 +1017,7 @@ for (const [variant, context] of [
             };
             for (const auto& row : cases.at("setup")) {
                 const auto document = ts::JsonValue::from_native(row.at("document"));
-                const GltfPbrValue value{&document};
+                const GltfPbrValue value{document};
                 const auto wrap = gltf_pbr_has_texture_wrap(value);
                 assert(wrap == row.at("wrap").get<bool>());
                 assert(gltf_pbr_needs_extended(value, GltfPbrValue{wrap}, GltfPbrValue{false}).truthy() == row.at("extended").get<bool>());
@@ -1026,7 +1026,7 @@ for (const [variant, context] of [
             for (const auto& row : cases.at("materials")) {
                 const auto input = ts::JsonValue::from_native(row.at("mat"));
                 const auto texture_input = ts::JsonValue::from_native(row.at("tex"));
-                const GltfPbrValue mat{&input}, textures{&texture_input};
+                const GltfPbrValue mat{input}, textures{texture_input};
                 auto layers = GltfPbrValue::object();
                 ${lowered.functions
                     .filter((target) => target.name === "applyMaterial")
@@ -1043,10 +1043,11 @@ for (const [variant, context] of [
                 ${named("applyGltfOptInPbrFeatures")}(props, mat);
                 compare(props, row.at("expected").at("props"));
                 const auto document = ts::JsonValue::from_native(row.at("document"));
-                const auto features = gltf_pbr_material_features(GltfPbrValue{&document});
-                const auto wrap = gltf_pbr_has_texture_wrap(GltfPbrValue{&document});
-                const auto extended = gltf_pbr_needs_extended(GltfPbrValue{&document}, GltfPbrValue{wrap}, GltfPbrValue{false}).truthy();
-                const auto sampled = gltf_pbr_needs_sampler(GltfPbrValue{&document}).truthy();
+                const GltfPbrValue document_value{document};
+                const auto features = gltf_pbr_material_features(document_value);
+                const auto wrap = gltf_pbr_has_texture_wrap(document_value);
+                const auto extended = gltf_pbr_needs_extended(document_value, GltfPbrValue{wrap}, GltfPbrValue{false}).truthy();
+                const auto sampled = gltf_pbr_needs_sampler(document_value).truthy();
                 assert(wrap == row.at("wrap").get<bool>() && extended == row.at("extended").get<bool>() && sampled == row.at("sampled").get<bool>());
                 GltfPbrContext selected_context;
                 selected_context.texture = [&](const GltfPbrValue& info, bool srgb) {
@@ -1071,7 +1072,7 @@ for (const [variant, context] of [
                         const expression =
                             type === "GltfMaterialImage"
                                 ? `${value}.truthy() ? std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{7}) : GltfMaterialImage{}`
-                                : type === "const ts::JsonValue*"
+                                : type === "std::optional<ts::JsonValue>"
                                   ? `${value}.source()`
                                   : type === "std::vector<double>"
                                     ? `double_array(${value}.source())`
@@ -1085,22 +1086,24 @@ for (const [variant, context] of [
                     .join("\n")}
                 Engine engine;
                 const auto source_textures = ts::JsonValue::from_native(nlohmann::json::parse(R"([{ "source": 0, "sampler": 0 },{ "source": 1, "sampler": 0 },{ "source": 2 },{ "source": 3 },{ "source": 4 },{ "source": 5 },{ "source": 6 }])"));
-                JsonObject image_document;
-                image_document.emplace("textures", source_textures);
+                ts::JsonValue::Object image_document_object;
+                image_document_object.emplace("textures", source_textures);
+                const ts::JsonValue image_document{ts::JsonValue::Storage{std::move(image_document_object)}};
                 const auto extension_fetcher = make_gltf_extension_image_fetcher(image_document, double(features.size()),
                     [](std::size_t index) -> GltfMaterialImage { return std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{index}); });
                 GltfMaterialImageCache variant_cache;
                 const auto variant_fetcher = make_gltf_variant_image_fetcher(image_document, variant_cache,
                     [](std::size_t index) -> GltfMaterialImage { return std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{index}); });
+                const auto source_samplers = gltf_array_or_empty(document, "samplers");
                 for (const bool variant_material : {false, true}) {
-                GltfSamplerContext sampler_context(source_textures.as_array(), document.as_object().at("samplers").as_array());
+                GltfSamplerContext sampler_context(source_textures.as_array(), source_samplers);
                 if (variant_material) sampler_context.default_sampler = std::make_shared<const TextureSamplerState>(gltf_variant_sampler_state());
-                load_material(engine, core._rawMatDef->as_object(), core, {}, {}, {}, JsonArray(8), source_textures.as_array(),
-                    document.as_object().at("samplers").as_array(), variant_material ? variant_fetcher : extension_fetcher, false,
+                load_material(engine, *core._rawMatDef, core, {}, {}, {}, JsonArray(8), source_textures.as_array(),
+                    source_samplers, variant_material ? variant_fetcher : extension_fetcher, false,
                     features, extended, wrap, sampled, nullptr, &sampler_context, {}, variant_material);
                 const auto& record = engine.materials.back();
                 const auto wanted_input = ts::JsonValue::from_native(row.at("expected").at(variant_material ? "variantProps" : "selectedProps"));
-                const GltfPbrValue wanted{&wanted_input};
+                const GltfPbrValue wanted{wanted_input};
                 const auto numeric = [&](const GltfPbrValue& object, const char* key, float actual, float fallback) {
                     const auto expected = object.get(key, true);
                     assert(std::abs(actual - (expected.nullish() ? fallback : static_cast<float>(expected.number()))) < 1e-6f);

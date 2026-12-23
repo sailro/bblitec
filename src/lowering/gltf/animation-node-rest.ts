@@ -68,8 +68,8 @@ export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
                 context.expressionMatchesShape(node.left, "json.nodes?.length")
             )
                 return (
-                    `(optional(document, "nodes") && !optional(document, "nodes")->is_null() ? ` +
-                    `static_cast<double>(required(document, "nodes").array_size()) : ${lowerer.expression(node.right)})`
+                    `(nodes_value && !nodes_value->is_null() ? ` +
+                    `static_cast<double>(gltf_nodes.size()) : ${lowerer.expression(node.right)})`
                 );
             const member = property(node, lowerer);
             if (member)
@@ -141,7 +141,7 @@ export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
                         statement,
                     );
                     return [
-                        `${indent}const auto& ${name} = required(document, "nodes").as_array().at(gltf_checked_index(static_cast<double>(${value}))).as_object();`,
+                        `${indent}const ts::JsonValue& ${name} = gltf_nodes.at(gltf_checked_index(static_cast<double>(${value})));`,
                     ];
                 }
                 if (
@@ -228,24 +228,30 @@ export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
     });
     return `struct GltfNodeRest {
     double parentIdx = -1;
-    const ts::JsonValue* matrix = nullptr;
+    std::optional<ts::JsonValue> matrix;
     double tx = 0, ty = 0, tz = 0, rx = 0, ry = 0, rz = 0, rw = 0, sx = 0, sy = 0, sz = 0;
 };
 template<std::size_t N>
 struct GltfRestNumbers {
-    const ts::JsonValue* source;
+    std::optional<ts::JsonValue> source;
     std::array<double, N> fallback;
     double at(std::size_t index) const { return source ? source->array_at(index).as_number() : fallback.at(index); }
 };
 template<std::size_t N, class Fallback>
-GltfRestNumbers<N> gltf_rest_numbers(const ts::JsonValue* source, Fallback fallback) {
-    if (!source || source->is_null()) return GltfRestNumbers<N>{nullptr, fallback()};
+GltfRestNumbers<N> gltf_rest_numbers(std::optional<ts::JsonValue> source, Fallback fallback) {
+    if (!source || source->is_null()) return GltfRestNumbers<N>{std::nullopt, fallback()};
     if (!source->is_array()) throw std::runtime_error("Expected JSON array.");
-    return GltfRestNumbers<N>{source, {}};
+    return GltfRestNumbers<N>{std::move(source), {}};
 }
 // ${context.provenance(module, "parseAnimationData")}
 template<class FindParent>
-std::vector<GltfNodeRest> gltf_animation_node_rest(const JsonObject& document, FindParent find_parent) {
+std::vector<GltfNodeRest> gltf_animation_node_rest(const ts::JsonValue& document, FindParent find_parent) {
+    const auto nodes_value = optional(document, "nodes");
+    JsonArray gltf_nodes;
+    if (nodes_value && !nodes_value->is_null()) {
+        gltf_nodes.reserve(nodes_value->array_size());
+        nodes_value->for_each_element([&](const ts::JsonValue& item) { gltf_nodes.push_back(item); });
+    }
 ${body}
     return nodes;
 }`;

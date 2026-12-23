@@ -57,18 +57,18 @@ void copy_gltf_cpu_stream_view(
 }
 
 PreparedMeshCpuStreams prepare_gltf_cpu_streams(
-    const JsonObject& cpu, std::unordered_map<std::size_t, std::vector<std::uint8_t>>& buffer_views,
+    const ts::JsonValue& cpu, std::unordered_map<std::size_t, std::vector<std::uint8_t>>& buffer_views,
     const ts::ArrayBuffer& binary, const upstream::ParsedGlbContainer& container,
     const std::vector<BufferViewInfo>& views, const std::vector<AccessorInfo>& accessors,
     bool copy_views = true) {
     PreparedMeshCpuStreams result;
 ${floatFields
     .map(
-        (field) => `    if (const auto* value = optional(cpu, "${field}"))
+        (field) => `    if (const auto value = optional(cpu, "${field}"))
         result.${field} = prepare_gltf_cpu_accessor(buffer_views, unsigned_value(*value), 5126, binary, container, views, accessors, copy_views);`,
     )
     .join("\n")}
-    if (const auto* value = optional(cpu, "indices"))
+    if (const auto value = optional(cpu, "indices"))
         result.indices = prepare_gltf_cpu_accessor(buffer_views, unsigned_value(*value), 5125, binary, container, views, accessors, copy_views);
     return result;
 }
@@ -134,17 +134,17 @@ ${floatFields
     return result;
 }
 
-std::shared_ptr<MeshCpuStreams> read_gltf_cpu_streams(const JsonObject& cpu, GltfCpuStreamCache& cache,
+std::shared_ptr<MeshCpuStreams> read_gltf_cpu_streams(const ts::JsonValue& cpu, GltfCpuStreamCache& cache,
     const ts::ArrayBuffer& binary, const upstream::ParsedGlbContainer& container,
     const std::vector<BufferViewInfo>& views, const std::vector<AccessorInfo>& accessors) {
     auto result = std::make_shared<MeshCpuStreams>();
 ${floatFields
     .map(
-        (field) => `    if (const auto* value = optional(cpu, "${field}"))
+        (field) => `    if (const auto value = optional(cpu, "${field}"))
         result->${field} = cache.read(cache.floats, unsigned_value(*value), 5126, binary, container, views, accessors);`,
     )
     .join("\n")}
-    if (const auto* value = optional(cpu, "indices"))
+    if (const auto value = optional(cpu, "indices"))
         result->indices = cache.read(cache.indices, unsigned_value(*value), 5125, binary, container, views, accessors);
     return result;
 }

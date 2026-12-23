@@ -323,18 +323,18 @@ test("sampled wrappers and extension caches follow source branching, keys and up
                 };
                 ${
                     mode === "sampled"
-                        ? `const auto run = [&](GltfMaterialImage image, bool srgb, const ts::JsonValue* info) {
+                        ? `const auto run = [&](GltfMaterialImage image, bool srgb, const std::optional<ts::JsonValue>& info) {
                     return gltf_sampled_texture(image, srgb, info, samplers[0], sampler_for, get_cached,
                         [&](const GltfMaterialTexture&, const GltfMaterialTexture&) { ++registered; });
                 };`
-                        : `auto run = gltf_extended_texture_picker(${mode ? "sampler_for" : "std::function<GltfMaterialSampler(const ts::JsonValue*)>{}"}, get_cached, upload);`
+                        : `auto run = gltf_extended_texture_picker(${mode ? "sampler_for" : "std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)>{}"}, get_cached, upload);`
                 }
                 ${requests
                     .map(
                         ([image, srgb, info], index) => `{
                     fail = ${index === 8};
                     try {
-                        const auto texture = run(images[${image}], ${srgb}, &infos[${info}]);
+                        const auto texture = run(images[${image}], ${srgb}, infos[${info}]);
                         assert(static_cast<int>(texture.serial) == ${outputs[index]!.serial});
                         assert(*texture.image == ${outputs[index]!.image} && texture.srgb == ${outputs[index]!.srgb});
                         assert(*texture.sampler == ${outputs[index]!.sampler});
@@ -353,7 +353,7 @@ test("sampled wrappers and extension caches follow source branching, keys and up
                 const std::array<GltfMaterialImage, 3> images{std::make_shared<int>(0), std::make_shared<int>(1), std::make_shared<int>(2)};
                 const std::array<GltfMaterialSampler, 2> samplers{std::make_shared<int>(0), std::make_shared<int>(1)};
                 const std::array<ts::JsonValue, 4> infos{{{0}, {1}, {2}, {3}}};
-                const std::function<GltfMaterialSampler(const ts::JsonValue*)> sampler_for = [&](const ts::JsonValue* info) {
+                const std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> sampler_for = [&](const std::optional<ts::JsonValue>& info) {
                     return info->index == 3 ? std::make_shared<int>(2) : samplers[info->index == 2 ? 1 : 0];
                 };
                 ${rows.join("\n")}

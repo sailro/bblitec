@@ -50,17 +50,19 @@ export function lowerGltfParserJson(context: LoweringContext): string {
         returnValue: (value, lowerer) =>
             `gltf_checked_index(${lowerer.expression(value!)})`,
     });
-    return `const ts::JsonValue* gltf_json_path(const JsonObject& object, std::initializer_list<const char*> path) {
-    const JsonObject* current = &object;
-    const ts::JsonValue* value = nullptr;
-    for (auto key = path.begin(); key != path.end(); ++key) {
-        value = optional(*current, *key);
-        if (!value || value->is_null()) return nullptr;
-        if (key + 1 != path.end()) current = &value->as_object();
+    return `std::optional<ts::JsonValue> gltf_json_path(const ts::JsonValue& object, std::initializer_list<const char*> path) {
+    if (object.is_null()) return std::nullopt;
+    std::optional<ts::JsonValue> current;
+    const ts::JsonValue* cursor = &object;
+    for (const char* key : path) {
+        auto next = optional(*cursor, key);
+        if (!next || next->is_null()) return std::nullopt;
+        current = std::move(next);
+        cursor = &*current;
     }
-    return value;
+    return current;
 }
-double gltf_json_number(const ts::JsonValue* value) {
+double gltf_json_number(const std::optional<ts::JsonValue>& value) {
     return value ? value->as_number() : std::numeric_limits<double>::quiet_NaN();
 }
 std::size_t gltf_checked_index(double value) {
@@ -68,13 +70,21 @@ std::size_t gltf_checked_index(double value) {
         throw std::runtime_error("Invalid glTF index.");
     return static_cast<std::size_t>(value);
 }
-const JsonArray& gltf_array_or_empty(const JsonObject& object, std::string_view key) {
-    static const JsonArray empty;
-    const auto* value = optional(object, key);
-    return value && !value->is_null() ? value->as_array() : empty;
+JsonArray gltf_array_or_empty(const ts::JsonValue& object, std::string_view key) {
+    JsonArray result;
+    const auto value = optional(object, key);
+    if (!value || value->is_null()) return result;
+    result.reserve(value->array_size());
+    value->for_each_element([&](const ts::JsonValue& element) { result.push_back(element); });
+    return result;
+}
+ts::JsonValue gltf_array_at(const ts::JsonValue& object, std::string_view key, std::size_t index) {
+    const auto value = optional(object, key);
+    if (!value || value->is_null()) throw std::out_of_range("glTF array is empty.");
+    return value->array_at(index);
 }
 // ${context.provenance(module, "getTextureImageIndex")}
-std::size_t texture_image_index(const JsonObject& texture) {
+std::size_t texture_image_index(const ts::JsonValue& texture) {
 ${body}
 }`;
 }

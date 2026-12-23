@@ -163,8 +163,8 @@ test("native animation rest nodes follow the complete pinned parser and changed 
         #include <cassert>
         #include <fstream>
         namespace bbl {
-            using JsonObject = ts::JsonValue::Object; using JsonArray = ts::JsonValue::Array;
-            ${["const ts::JsonValue& required(", "const ts::JsonValue* optional(", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
+            using JsonArray = ts::JsonValue::Array;
+            ${["ts::JsonValue required(", "std::optional<ts::JsonValue> optional(", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
             ${lowerGltfParserJson(contexts[0]!)}
             ${contexts.map((context, index) => `namespace variant${index} { ${lowerGltfAnimationNodeRest(context)} }`).join("\n")}
         }
@@ -176,7 +176,7 @@ test("native animation rest nodes follow the complete pinned parser and changed 
                 .map(
                     (_context, variant) => `{
                 std::vector<double> reads;
-                const auto result = variant${variant}::gltf_animation_node_rest(document.as_object(), [&](double index) {
+                const auto result = variant${variant}::gltf_animation_node_rest(document, [&](double index) {
                     reads.push_back(index); return index < cases.at("parents").size() ? cases.at("parents")[static_cast<std::size_t>(index)].get<double>() : -1.0;
                 });
                 auto actual = nlohmann::json::array();
@@ -193,11 +193,11 @@ test("native animation rest nodes follow the complete pinned parser and changed 
                 .join("\n")}
             for (const auto& input : {nlohmann::json::object(), nlohmann::json{{"nodes", nullptr}}, nlohmann::json{{"nodes", nlohmann::json::array()}}}) {
                 const auto empty = ts::JsonValue::from_native(input);
-                assert(variant0::gltf_animation_node_rest(empty.as_object(), [](double) { assert(false); return -1.0; }).empty());
+                assert(variant0::gltf_animation_node_rest(empty, [](double) { assert(false); return -1.0; }).empty());
             }
             const auto short_trs = ts::JsonValue::from_native(nlohmann::json{{"nodes", {{{"translation", {1, 2}}}}}});
             bool refused = false;
-            try { variant0::gltf_animation_node_rest(short_trs.as_object(), [](double) { return -1.0; }); }
+            try { variant0::gltf_animation_node_rest(short_trs, [](double) { return -1.0; }); }
             catch (const std::out_of_range&) { refused = true; }
             assert(refused);
         }`,

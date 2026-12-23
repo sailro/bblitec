@@ -203,10 +203,9 @@ test("glTF sampler lookup, descriptors and sharing execute the pinned source", (
         #include <bblite/ts_runtime.hpp>
         #include <fstream>
         namespace bbl {
-            using JsonObject = ts::JsonValue::Object;
             using JsonArray = ts::JsonValue::Array;
             using GltfMaterialImage = std::shared_ptr<int>;
-            ${cppFunction(new GltfLowerer(contexts[0]!).lowerLoaderAdapter().source, "const ts::JsonValue* optional(")}
+            ${cppFunction(new GltfLowerer(contexts[0]!).lowerLoaderAdapter().source, "std::optional<ts::JsonValue> optional(")}
             ${gltfSamplerDeclarations}
             struct GltfPbrObject;
             ${cppFunction(lowerGltfMaterialTextures(contexts[0]!), "struct GltfTextureIdentity {")};
@@ -235,13 +234,13 @@ test("glTF sampler lookup, descriptors and sharing execute the pinned source", (
                         std::vector<GltfMaterialSampler> identities;
                         for (std::size_t index = 0; index < row.at("infos").size(); ++index) {
                             const auto info = ts::JsonValue::from_native(row.at("infos")[index]);
-                            const auto sampler = gltf_sampler_for(GltfPbrValue{&document}, index ? &info : nullptr,
+                            const auto sampler = gltf_sampler_for(GltfPbrValue{document}, index ? std::optional<ts::JsonValue>{info} : std::nullopt,
                                 default_sampler, create, cached, [&](const GltfMaterialSampler&, const GltfPbrValue&) { ++registrations; });
                             auto found = std::find(identities.begin(), identities.end(), sampler);
                             if (found == identities.end()) { identities.push_back(sampler); found = identities.end() - 1; }
                             assert(std::distance(identities.begin(), found) == row.at("samplers")[index]);
                             if (!index) continue;
-                            const auto descriptor = gltf_source_sampler_desc(GltfPbrValue{&document}, GltfPbrValue{&info});
+                            const auto descriptor = gltf_source_sampler_desc(GltfPbrValue{document}, GltfPbrValue{info});
                             const auto& wanted = row.at("descriptors")[index - 1];
                             assert(descriptor.size() == wanted.size());
                             for (const auto& [key, value] : wanted.items()) {

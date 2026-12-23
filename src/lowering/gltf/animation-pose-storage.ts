@@ -53,7 +53,7 @@ struct GltfAnimationPoseState {
     double bone_override_count=0;
 };
 template<class ReadFloats,class BindPointer>
-std::shared_ptr<GltfAnimationPoseState> read_gltf_animation_pose(const JsonObject& clip,
+std::shared_ptr<GltfAnimationPoseState> read_gltf_animation_pose(const ts::JsonValue& clip,
     const std::vector<GltfAnimationPoseNode>& nodes,
     const GltfAnimationObjectRows<GltfAnimationPoseSkeleton>& skeletons,
     const GltfAnimationObjectRows<GltfAnimationPoseMorph>& morphs,
@@ -76,12 +76,10 @@ std::shared_ptr<GltfAnimationPoseState> read_gltf_animation_pose(const JsonObjec
             throw std::runtime_error("Invalid source animation sampler identity.");
         if(const auto arity=optional(channel,"pointerArity"))target.pointerArity=arity->as_number();
         if(const auto quaternion=optional(channel,"pointerQuaternion"))target.pointerQuaternion=quaternion->as_boolean();
-        // The binder may keep the writer's address, so only a channel that
-        // carries one is materialized into the document's own storage.
-        if(channel.has_member("writer"))target.pointer_writer=bind_pointer(*optional(channel.as_object(),"writer"));
+        if(const auto writer=optional(channel,"writer"))target.pointer_writer=bind_pointer(*writer);
         result->channels.push_back(std::move(target));
     });
-    const ts::JsonValue& controller=required(clip,"controller");
+    const ts::JsonValue controller=required(clip,"controller");
     result->requires_engine=required(controller,"requiresEngine").as_boolean();
     required(controller,"clipSkeletons").for_each_element([&](const ts::JsonValue& index) {
         const auto& skeleton=skeletons.entries.at(unsigned_value(index));

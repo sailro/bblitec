@@ -349,11 +349,10 @@ test("native light transport preserves source worlds, registration aliases and n
 #include <cassert>
 #include <fstream>
 namespace bbl {
-using JsonObject = ts::JsonValue::Object;
 ${gltfLoadPromise}
 ${[
-    "const ts::JsonValue& required(",
-    "const ts::JsonValue* optional(",
+    "ts::JsonValue required(",
+    "std::optional<ts::JsonValue> optional(",
     "std::size_t unsigned_value(",
     "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
     "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
@@ -369,8 +368,7 @@ ${[
     .join("\n")}
 struct WorldView { std::string type = "VEC4"; int component_type = 5126; std::size_t count = 4; std::array<float, 16> matrix{}; };
 void check(const nlohmann::json& input) {
-    const auto document = ts::JsonValue::from_native(input.at("plan"));
-    const auto& mesh_plan = document.as_object();
+    const auto mesh_plan = ts::JsonValue::from_native(input.at("plan"));
     std::map<std::size_t, WorldView> accessors;
     for (const auto& world : input.at("worlds")) {
         auto& matrix = accessors[world.at("accessor").get<std::size_t>()].matrix;

@@ -250,9 +250,8 @@ test("glTF material and extension image caches retain identities, null results a
         #include <bblite/ts_runtime.hpp>
         #include <fstream>
         namespace bbl {
-            using JsonObject = ts::JsonValue::Object;
             using JsonArray = ts::JsonValue::Array;
-            ${["const ts::JsonValue* optional(", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
+            ${["std::optional<ts::JsonValue> optional(", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
             ${contexts
                 .map(
                     (context, variant) => `namespace variant${variant} {
@@ -280,7 +279,7 @@ test("glTF material and extension image caches retain identities, null results a
                         const auto& request = cases.at("requests")[index];
                         const auto& wanted = expected.at("outputs")[index];
                         try {
-                            const auto core = assemble_gltf_material(document.as_object(), request.is_null() ? std::numeric_limits<std::size_t>::max() : request.get<std::size_t>(), image_cache, resolve_image);
+                            const auto core = assemble_gltf_material(document, request.is_null() ? std::numeric_limits<std::size_t>::max() : request.get<std::size_t>(), image_cache, resolve_image);
                             if (request == 0) core_image = core._baseColorImage;
                             assert(wanted.at("error") == "" && core._alphaMode == wanted.at("alpha").get<std::string>());
                         } catch (const std::runtime_error& error) { assert(wanted.at("error") == error.what()); }
@@ -288,18 +287,18 @@ test("glTF material and extension image caches retain identities, null results a
                     assert(nlohmann::json(reads) == expected.at("reads"));
                     for (const auto& row : expected.at("extensions")) {
                         reads.clear(); unsigned uploads = 0, wraps = 0;
-                        auto fetch = make_gltf_extension_image_fetcher(document.as_object(), row.at("count").get<double>(), resolve_image);
+                        auto fetch = make_gltf_extension_image_fetcher(document, row.at("count").get<double>(), resolve_image);
                         GltfTextureCache textures;
                         const auto cached = [&](GltfMaterialImage image, bool srgb) {
                             return gltf_cached_texture(textures, image, srgb, [&](GltfMaterialImage bitmap, bool encoded) {
-                                ++uploads; return GltfMaterialTexture{bitmap, encoded, std::nullopt, nullptr};
+                                ++uploads; return GltfMaterialTexture{bitmap, encoded, std::nullopt, std::nullopt};
                             });
                         };
                         for (std::size_t index = 0; index < cases.at("infos").size(); ++index) {
                             const auto info = ts::JsonValue::from_native(cases.at("infos")[index]);
                             const auto& wanted = row.at("selected")[index];
                             try {
-                                const auto value = gltf_extension_texture(GltfPbrValue{&info}, index % 2 == 1, fetch, cached,
+                                const auto value = gltf_extension_texture(GltfPbrValue{info}, index % 2 == 1, fetch, cached,
                                     [&](GltfMaterialTexture texture, const GltfPbrValue&) { ++wraps; return GltfPbrValue{texture}; });
                                 if (value.undefined()) assert(wanted.at("state") == "absent");
                                 else { assert(wanted.at("state") == "texture"); const auto& texture = value.texture();

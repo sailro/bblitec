@@ -517,18 +517,19 @@ GltfMaterialImage gltf_document_image(const JsonArray& images, std::size_t index
  * candidate; one that fails to assemble composes nothing ahead.
  */
 std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(
-    const JsonObject& document,
+    const ts::JsonValue& document,
     const JsonArray& images,
     std::vector<GltfLoadPromise<GltfCoreMaterial>>* assembled_out = nullptr) {
     std::set<std::pair<std::size_t, std::size_t>> pairs;
     GltfMaterialImageCache image_cache;
     const auto resolve_image = [&](std::size_t index) { return gltf_document_image(images, index); };
-    const auto& materials = gltf_array_or_empty(document, "materials");
+    const auto materials_value = optional(document, "materials");
+    const std::size_t material_count = materials_value && !materials_value->is_null() ? materials_value->array_size() : 0;
     if (assembled_out) {
         assembled_out->clear();
-        assembled_out->reserve(materials.size());
+        assembled_out->reserve(material_count);
     }
-    for (std::size_t material = 0; material < materials.size(); ++material) {
+    for (std::size_t material = 0; material < material_count; ++material) {
         auto core = GltfLoadPromise<GltfCoreMaterial>::settle([&] {
             return assemble_gltf_material(document, material, image_cache, resolve_image);
         });
@@ -564,7 +565,7 @@ struct GltfPreparedMaterials {
     bool materials_staged = false;
 };
 MaterialRecord build_gltf_material(
-    const JsonObject& material_json,
+    const ts::JsonValue& material_json,
     const GltfCoreMaterial& core,
     const ts::ArrayBuffer& buffer,
     const upstream::ParsedGlbContainer& container,
@@ -616,7 +617,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
     context.base_color_definition = base_color_definition;
     context.base_color_module = base_color_module;
     const auto upload_texture = [&](GltfMaterialImage bitmap, bool encoded) {
-        return GltfMaterialTexture{std::move(bitmap), encoded, std::nullopt, nullptr, sampler_context->default_sampler};
+        return GltfMaterialTexture{std::move(bitmap), encoded, std::nullopt, std::nullopt, sampler_context->default_sampler};
     };
     const auto decode = [&](const GltfMaterialImage& image) {
         if (image->decoded) return *image->decoded;
@@ -835,7 +836,7 @@ ${
 [[maybe_unused]]
 MaterialHandle load_material(
     Engine& engine,
-    const JsonObject& material_json,
+    const ts::JsonValue& material_json,
     const GltfCoreMaterial& core,
     const ts::ArrayBuffer& buffer,
     const upstream::ParsedGlbContainer& container,
