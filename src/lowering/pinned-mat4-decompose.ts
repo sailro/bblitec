@@ -20,7 +20,10 @@ import {
     lowerObjectComponents,
     lowerPinnedFunction,
 } from "./pinned-function-lowerer.js";
-import { PinnedNumericLowerer } from "./pinned-numeric-lowerer.js";
+import {
+    type PinnedBinding,
+    PinnedNumericLowerer,
+} from "./pinned-numeric-lowerer.js";
 
 const DECOMPOSE_MODULE = "src/math/decompose-mat4.ts";
 const DETERMINANT_MODULE = "src/math/mat4-determinant3.ts";
@@ -39,40 +42,67 @@ struct PinnedQuat {
 export const PINNED_DECOMPOSE_ROTATION = "pinned_mat4_decompose_rotation";
 
 /**
- * The three folds, in dependency order, for a caller to drop into its own
- * translation unit.
- *
- * `Math.hypot` reaches `bbl::js::hypot_js`, the shared home for that
- * recorded adaptation.
- */
-/**
  * `mat4Determinant3`, lowered from its own declaration.
  *
- * One home because two callers want the same scalar triple product: this
- * module's decomposition, and the mirrored-mesh watcher, which reads the
- * sign of a mesh's world basis. A second fold of one pinned function is
- * two answers to "is this mirrored" waiting to disagree.
+ * One home because several callers want the same scalar triple product:
+ * this module's decomposition, the thin-instance physics basis, and the
+ * mirrored-mesh watcher, which reads the sign of a mesh's world basis. A
+ * second fold of one pinned function is two answers to "is this mirrored"
+ * waiting to disagree.
+ *
+ * `storage` templates the fold over the caller's matrix type `cppType`,
+ * whose lanes `indexedRead` reads as doubles.
  */
 export function lowerMat4Determinant3(
     context: LoweringContext,
     calls?: ReadonlyMap<string, (args: readonly string[]) => string>,
     cppName = "pinned_mat4_determinant3",
     inline = false,
+    storage?: {
+        cppType: string;
+        indexedRead: NonNullable<PinnedBinding["indexedRead"]>;
+    },
 ): string {
     return lowerPinnedFunction(
         context,
         DETERMINANT_MODULE,
         "mat4Determinant3",
-        [{ pinned: "m", kind: "numberArray", cpp: "m" }],
+        [
+            {
+                pinned: "m",
+                kind: "numberArray",
+                cpp: "m",
+                ...(storage
+                    ? {
+                          cppType: storage.cppType,
+                          binding: {
+                              cpp: "m",
+                              type: "f64-buffer",
+                              indexedRead: storage.indexedRead,
+                          },
+                      }
+                    : {}),
+            },
+        ],
         {
             cppName,
             returns: "double",
+            ...(storage
+                ? { templateParameters: [`typename ${storage.cppType}`] }
+                : {}),
             ...(inline ? { inline } : {}),
             ...(calls ? { calls } : {}),
         },
     );
 }
 
+/**
+ * The three folds, in dependency order, for a caller to drop into its own
+ * translation unit.
+ *
+ * `Math.hypot` reaches `bbl::js::hypot_js`, the shared home for that
+ * recorded adaptation.
+ */
 export function lowerMat4DecomposeRotation(context: LoweringContext): string {
     const calls = new Map<string, (args: readonly string[]) => string>([]);
 

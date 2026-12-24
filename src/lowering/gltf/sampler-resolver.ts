@@ -31,7 +31,7 @@ struct GltfSamplerContext {
     std::unordered_map<std::string, GltfMaterialSampler> cache;
     GltfSamplerContext(const JsonArray& textures, const JsonArray& samplers);
     explicit GltfSamplerContext(GltfMaterialSampler sampler) : default_sampler(std::move(sampler)) {}
-    GltfMaterialSampler resolve(const ts::JsonValue* info);
+    GltfMaterialSampler resolve(const std::optional<ts::JsonValue>& info);
 };`;
 
 /** Lower sampler creation and sharing decisions; allocation is an injected device boundary. */
@@ -84,7 +84,10 @@ function lowerSamplerFor(context: LoweringContext): string {
                     ts.SyntaxKind.ExclamationEqualsToken,
                 ].includes(node.operatorToken.kind)
             )
-                return `(${lowerer.expression(node.left)} ${node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ? "==" : "!="} nullptr)`;
+                return node.operatorToken.kind ===
+                    ts.SyntaxKind.EqualsEqualsToken
+                    ? `(!(${lowerer.expression(node.left)}))`
+                    : `(static_cast<bool>(${lowerer.expression(node.left)}))`;
             if (
                 ts.isPropertyAccessExpression(node) &&
                 ts.isIdentifier(node.expression) &&
@@ -177,7 +180,7 @@ function lowerSamplerFor(context: LoweringContext): string {
     });
     return `// ${context.provenance(module, "makeSamplerFor")}
 template<class Create, class Cached, class Register> GltfMaterialSampler gltf_sampler_for(
-    GltfPbrValue json, const ts::JsonValue* info, GltfMaterialSampler default_sampler,
+    GltfPbrValue json, const std::optional<ts::JsonValue>& info, GltfMaterialSampler default_sampler,
     [[maybe_unused]] Create create_sampler, Cached cached_sampler, Register register_sampler) {
 ${body}
 }`;
@@ -243,8 +246,8 @@ GltfPbrValue gltf_sampler_document(const JsonArray& textures, const JsonArray& s
     auto document = GltfPbrValue::object();
     auto texture_values = GltfPbrValue::array({});
     auto sampler_values = GltfPbrValue::array({});
-    for (const auto& texture : textures) texture_values.push(GltfPbrValue{&texture});
-    for (const auto& sampler : samplers) sampler_values.push(GltfPbrValue{&sampler});
+    for (const auto& texture : textures) texture_values.push(GltfPbrValue{texture});
+    for (const auto& sampler : samplers) sampler_values.push(GltfPbrValue{sampler});
     document.set("textures", texture_values);
     document.set("samplers", sampler_values);
     return document;
@@ -256,7 +259,7 @@ GltfSamplerContext::GltfSamplerContext(const JsonArray& source_textures, const J
     const auto default_descriptor = gltf_default_sampler_descriptor();
     cache.emplace(gltf_source_sampler_key(default_descriptor).string(), default_sampler);
 }
-GltfMaterialSampler GltfSamplerContext::resolve(const ts::JsonValue* info) {
+GltfMaterialSampler GltfSamplerContext::resolve(const std::optional<ts::JsonValue>& info) {
     if (!document) throw std::runtime_error("This glTF material context has no per-texture sampler resolver.");
     const auto create_sampler = [](const GltfPbrValue& descriptor) -> GltfMaterialSampler {
         return std::make_shared<TextureSamplerState>(gltf_project_sampler(descriptor));

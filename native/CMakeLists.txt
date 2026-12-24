@@ -922,7 +922,7 @@ if(BBLITE_MINSIZE)
             # Microsoft ABI and COFF section switches so the same static
             # dependencies remain link-compatible.
             if(BBLITE_MINSIZE_LTO)
-                set(BBLITE_LTO_COMPILE /clang:-flto)
+                set(BBLITE_LTO_COMPILE /clang:-flto=thin)
                 set(BBLITE_LTO_LINK /LTCG)
             endif()
             target_compile_options(
@@ -934,8 +934,8 @@ if(BBLITE_MINSIZE)
             )
         else()
             if(BBLITE_MINSIZE_LTO)
-                set(BBLITE_LTO_COMPILE -flto)
-                set(BBLITE_LTO_LINK -flto)
+                set(BBLITE_LTO_COMPILE -flto=thin)
+                set(BBLITE_LTO_LINK -flto=thin)
             endif()
             if(APPLE)
                 target_compile_options(bblite_core INTERFACE -Oz ${BBLITE_LTO_COMPILE})
@@ -1016,30 +1016,25 @@ bblite_verify_dependency_artifacts()
 # Precompiled header. Every translation unit parses runtime.hpp, js_data.hpp
 # and their standard-library closure before its own text; a small generated
 # unit spends most of its compile there. Precompiling that invariant set
-# removes the parse from every unit across scene trees. Off for shipping: that build is the one
-# compile of every unit without a precompiled closure, so an include a unit
-# owes and only the PCH supplied fails there instead of in no build at all.
-if(BBLITE_MINSIZE)
-    set(BBLITE_PCH_DEFAULT OFF)
-else()
-    set(BBLITE_PCH_DEFAULT ON)
-endif()
+# removes the parse from every unit across development and shipping trees;
+# pass -DBBLITE_PCH=OFF to compile every unit without it.
 option(
     BBLITE_PCH
     "Precompile the stable native headers once per build tree"
-    ${BBLITE_PCH_DEFAULT}
+    ON
 )
-# Under the native cache only Clang keeps the PCH, without a timestamp in it
-# and with the PCH sloppiness compiler-cache.cmake sets. clang-cl builds it
-# from a source under the cache (bblite_shared_pch, below), so its bytes and
-# its users' cache keys are the same in every tree of the checkout whose PCH
-# inputs agree. Other compilers under the cache build without one.
+# Under the native cache only Clang (clang-cl, GNU-driver Clang, and
+# AppleClang) keeps the PCH, without a timestamp in it and with the PCH
+# sloppiness compiler-cache.cmake sets. It builds from a source under the
+# cache (bblite_shared_pch, below), so its bytes and its users' cache keys
+# are the same in every tree of the checkout whose PCH inputs agree. Other
+# compilers under the cache build without one.
 set(BBLITE_SHARED_PCH OFF)
 set(BBLITE_PCH_HEADERS "")
 set(BBLITE_PCH_EXCEPTION_TYPES "")
-if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
     if(BBLITE_NATIVE_CACHE_ACTIVE)
-        target_compile_options(bblite_core INTERFACE "SHELL:-Xclang -fno-pch-timestamp")
+        target_compile_options(bblite_core INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
     endif()
     # The invariant repository headers bring the standard library they use;
     # the rest are what the PAL units include beyond them.
@@ -1104,7 +1099,7 @@ if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID STREQ
     # Built once and used by every unit of the object library and the
     # executable. The PCH consumes only bblite_core; scene-owned dependencies
     # and definitions belong to bblite_features.
-    if(BBLITE_NATIVE_CACHE_ACTIVE AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    if(BBLITE_NATIVE_CACHE_ACTIVE)
         set(BBLITE_SHARED_PCH ON)
     else()
         target_precompile_headers(bblite_pal_common PRIVATE ${BBLITE_PCH_HEADERS})

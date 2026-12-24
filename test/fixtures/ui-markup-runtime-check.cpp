@@ -73,6 +73,60 @@ int main() {
         assert(text_content(*projected) == emoji_text);
     }
     {
+        // Appended text nodes keep literal HTML characters, preserve sibling projection
+        // identity across flex/block display switches, merge adjacent text in flex boxes,
+        // and collapse whitespace-only text items in flex containers.
+        Engine engine;
+        const auto panel = ui_create_element(engine, "div");
+        ui_set_attribute(engine, panel, "id", "panel");
+        ui_set_text(engine, panel, "prefix");
+        const auto child = ui_create_element(engine, "span");
+        ui_set_text(engine, child, "child");
+        ui_append_text(engine, panel, "first");
+        ui_append_child(engine, panel, child);
+        ui_append_text(engine, panel, "last");
+        ui_append_to_root(engine, panel);
+        pal::UiRmlRuntime runtime(engine, window, 640, 480);
+        auto* raw = runtime.projected_elements.at(panel.value).element;
+        auto* child_raw = runtime.projected_elements.at(child.value).element;
+        assert(text_content(*raw) == "prefixfirstchildlast");
+        ui_append_child(engine, panel, ui_create_text_node(engine, " &lt;<b>tail</b>"));
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(text_content(*raw) == "prefixfirstchildlast &lt;<b>tail</b>");
+        assert(runtime.projected_elements.at(child.value).element == child_raw);
+        ui_set_text(engine, child, "updated");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(text_content(*raw) == "prefixfirstupdatedlast &lt;<b>tail</b>");
+        ui_set_style_property(engine, panel, "display", "flex");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(text_content(*raw) == "prefixfirstupdatedlast &lt;<b>tail</b>");
+        assert(runtime.projected_elements.at(child.value).element == child_raw);
+        ui_set_style_property(engine, panel, "display", "block");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(runtime.projected_elements.at(child.value).element == child_raw);
+        ui_set_text(engine, panel, "replacement");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(text_content(*raw) == "replacement" && ui_element(engine, panel).children.empty());
+        const auto flex = ui_create_element(engine, "div");
+        ui_set_attribute(engine, flex, "style", "display:flex;width:200px;height:40px;");
+        const auto label = ui_create_text_node(engine, "visible");
+        ui_append_child(engine, flex, label);
+        ui_append_to_root(engine, flex);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        auto* label_raw = runtime.projected_elements.at(label.value).element;
+        assert(label_raw->GetBox().GetSize().x > 0.f);
+        assert(label_raw->GetBox().GetSize().y > 0.f);
+        ui_append_text(engine, flex, " adjacent");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(ui_element(engine, flex).children.size() == 1);
+        assert(text_content(*runtime.projected_elements.at(flex.value).element) ==
+               "visible adjacent");
+        ui_set_text(engine, label, " \t");
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        assert(runtime.projected_elements.at(label.value).element->GetComputedValues().display() ==
+               Rml::Style::Display::None);
+    }
+    {
         Engine engine;
         const auto sheet = ui_create_element(engine, "style");
         ui_add_class_style(engine, sheet, "history", "scrollbar-width:thin;");

@@ -31,7 +31,7 @@ export function lowerGltfInverseBindMatrices(context: LoweringContext): string {
             {
                 cpp: 'gltf_json_number(optional(skin, "inverseBindMatrices"))',
                 type: "scalar",
-                absentCpp: 'optional(skin, "inverseBindMatrices") == nullptr',
+                absentCpp: '!optional(skin, "inverseBindMatrices")',
             },
         ],
     ]);
@@ -131,7 +131,7 @@ export function lowerGltfInverseBindMatrices(context: LoweringContext): string {
     });
     return `// ${context.provenance(module, "resolveIBMs")}
 template<class ResolveAccessor, class Float32View>
-std::vector<float> gltf_inverse_bind_matrices(const JsonObject& skin, ResolveAccessor resolve_accessor, Float32View float32_view) {
+std::vector<float> gltf_inverse_bind_matrices(const ts::JsonValue& skin, ResolveAccessor resolve_accessor, Float32View float32_view) {
 ${body}
 }`;
 }

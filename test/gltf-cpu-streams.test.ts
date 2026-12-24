@@ -226,9 +226,8 @@ test("glTF CPU transport retains subviews, shared slice backing and private alia
 #include <bblite/ts_runtime.hpp>
 #include <cassert>
 namespace bbl {
-using JsonObject=ts::JsonValue::Object;
 namespace upstream {struct ParsedGlbContainer {std::size_t bin_offset=0,bin_length=0;};}
-${cppFunction(source, "const ts::JsonValue* optional(")}
+${cppFunction(source, "std::optional<ts::JsonValue> optional(")}
 ${cppFunction(source, "std::size_t unsigned_value(")}
 ${cppRecord(source, "struct BufferViewInfo {")}
 ${cppRecord(source, "struct AccessorInfo {")}
@@ -242,8 +241,8 @@ std::vector<AccessorInfo> accessors{${accessors}};
 const auto cpu=ts::json_parse(R"json({"positions":${p},"uvs":${u},"normals":${n},"indices":${i}})json");
 GltfCpuStreamCache cache;
 Engine engine;
-MeshRecord a;a.cpu_streams=read_gltf_cpu_streams(cpu.as_object(),cache,binary,container,views,accessors);
-MeshRecord b;b.cpu_streams=read_gltf_cpu_streams(cpu.as_object(),cache,binary,container,views,accessors);
+MeshRecord a;a.cpu_streams=read_gltf_cpu_streams(cpu,cache,binary,container,views,accessors);
+MeshRecord b;b.cpu_streams=read_gltf_cpu_streams(cpu,cache,binary,container,views,accessors);
 const auto ah=store_mesh_record(engine,std::move(a)),bh=store_mesh_record(engine,std::move(b));
 auto pa=mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::positions).value();
 auto pb=mesh_cpu_stream_owner(engine,bh,&MeshCpuStreams::positions).value();
@@ -256,7 +255,7 @@ assert(normal.buffer().byte_length()==12);assert(normal.load(0)==2);
 pa.store(1,77);assert(pb.load(1)==77);assert(uv.load(1)==77);assert(normal.load(0)==2);
 assert(!mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::tangents).has_value());
 auto index=mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::indices).value();assert(index.load(1)==1);
-GltfCpuStreamCache independent;auto other=read_gltf_cpu_streams(cpu.as_object(),independent,binary,container,views,accessors);
+GltfCpuStreamCache independent;auto other=read_gltf_cpu_streams(cpu,independent,binary,container,views,accessors);
 assert(other->positions->identity()!=pa.identity());assert(other->positions->load(1)==2);
 }
 `,

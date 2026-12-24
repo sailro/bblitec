@@ -59,6 +59,16 @@ public:
     virtual OffscreenDevice& device() = 0;
     /** Select presentation pacing before the first frame; the host owns the display clock. */
     virtual void set_display_paced(bool) {}
+    /**
+     * True when the presenter can pace interactive live canvases directly from its swapchain
+     * (e.g. a DXGI frame-latency waitable object) without gating on the desktop compositor clock.
+     */
+    virtual bool has_swapchain_pacing() const { return false; }
+    /**
+     * Enables or disables swapchain-driven pacing in `can_present()`. When disabled (e.g. UI-only,
+     * static, hidden, or captured runs), any pending swapchain wait is disarmed cleanly.
+     */
+    virtual void set_swapchain_paced(bool) {}
     virtual bool can_present() = 0;
     /**
      * Has `wake` run, on any thread, once a presentation `can_present` refused may be possible

@@ -428,8 +428,7 @@ test("native IBL attachment preserves unwritten scene state, source uniform bits
 #include <cassert>
 #include <fstream>
 namespace bbl {
-using JsonObject = ts::JsonValue::Object;
-${["const ts::JsonValue& required(", "std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,"].map((signature) => cppFunction(loader, signature)).join("\n")}
+${["std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,"].map((signature) => cppFunction(loader, signature)).join("\n")}
 namespace pal { std::vector<std::uint8_t> read_binary_file(const std::string& path) {
     assert(path == "gltf-ibl-brdf-lut.rgba16f"); return {17, 18};
 } }
@@ -440,13 +439,12 @@ ${cppFunction(loader, "template <typename Prepared, typename Compute> auto take_
 struct UnpreparedLut { explicit operator bool() const { return false; } std::vector<std::uint8_t> take() { return {}; } };
 struct Harmonics { std::string type = "VEC4"; std::size_t component_type = 5126, count = 9; std::array<float, 36> values{}; };
 float read_component(int, int, int, const Harmonics& data, std::size_t element, std::size_t component) { return data.values.at(element * 4 + component); }
-TextureData image_data(int, int, int, const ts::JsonValue::Array& faces, std::size_t index) {
-    TextureData data; data.bytes = {static_cast<std::uint8_t>(unsigned_value(required(faces.at(index).as_object(), "bufferView")))}; return data;
+TextureData image_data(int, int, int, const ts::JsonValue& face) {
+    TextureData data; data.bytes = {static_cast<std::uint8_t>(unsigned_value(required(face, "bufferView")))}; return data;
 }
 ${lowerGltfAssetSceneSetup(new LoweringContext())}
 void check(const nlohmann::json& input, std::size_t variant) {
-    const auto document = ts::JsonValue::from_native(input);
-    const auto& mesh_plan = document.as_object();
+    const auto mesh_plan = ts::JsonValue::from_native(input);
     std::map<std::size_t, Harmonics> accessors;
     for (const auto& entry : input.at("harmonics")) {
         auto& target = accessors[entry.at("index").get<std::size_t>()].values;

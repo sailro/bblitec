@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 
 struct Buffer {
@@ -105,6 +106,8 @@ std::vector<std::uint32_t> billboard_builds;
 std::vector<const std::vector<std::uint8_t>*> billboard_texels;
 std::vector<std::vector<std::uint8_t>> billboard_texel_bytes;
 std::vector<bool> billboard_coverage;
+std::vector<std::optional<bbl::DepthCompare>> billboard_depth_compares;
+std::vector<std::string> billboard_stems;
 unsigned mip_fills = 0;
 Buffer* allocate(std::size_t bytes) {
     if (fail_allocate)
@@ -465,6 +468,8 @@ Pass fixture_billboard_pass(const BillboardPassSource& source,
     capture::billboard_texels.push_back(&texels);
     capture::billboard_texel_bytes.push_back(texels);
     capture::billboard_coverage.push_back(source.plan.alpha_to_coverage);
+    capture::billboard_depth_compares.push_back(source.depth_compare);
+    capture::billboard_stems.push_back(source.plan.program_stem);
     Pass pass;
     pass.system = source.system;
     pass.instances = capture::allocate(16);
@@ -641,7 +646,23 @@ void check_billboard_membership() {
         system.atlas = {0};
     }
     engine.billboard_systems[2].atlas = {1};
+    // Particle billboard in rendering group > 0: carries sort_distance and DepthCompare::always.
+    engine.billboard_systems[2].is_particle_shader = true;
+    engine.billboard_systems[2].sort_distance = -std::numeric_limits<double>::infinity();
+    engine.billboard_systems[2].depth_compare = DepthCompare::always;
     engine.billboard_systems[3].atlas = {1};
+    engine.billboard_systems[3].is_particle_shader = true;
+    engine.billboard_systems[3].sort_distance = std::numeric_limits<double>::infinity();
+    engine.billboard_systems[3].blend.particle_passes = 2;
+    engine.billboard_systems[3].texture_mask = {0.5f, 0.25f, 1.0f, 0.0f};
+    engine.billboard_systems[3].translation_pivot = {0.25f, -0.5f};
+    // Only the two-pass blend carries the second program; both programs read one block.
+    const BillboardPassSource two_pass = billboard_pass_source(engine, {3}, 1);
+    assert(std::string_view(two_pass.plan.program_stem) == "billboard_particle_multiply" &&
+           std::string_view(two_pass.plan.add_program_stem) == "billboard_particle");
+    assert((two_pass.particle_ubo ==
+            std::array<float, 8>{0.5f, 0.25f, 1.0f, 0.0f, 0.25f, 0.5f, 0.0f, 0.0f}));
+    assert(std::string_view(billboard_pass_source(engine, {2}, 1).plan.add_program_stem).empty());
     // A cutout system with alpha-to-coverage: the plan resolves it at four
     // samples only.
     engine.billboard_systems[1].depth_mode = BillboardDepthMode::cutout;
@@ -687,8 +708,12 @@ void check_billboard_membership() {
     publish({0});
     capture::billboard_builds.clear();
     capture::billboard_texels.clear();
+    capture::billboard_depth_compares.clear();
+    capture::billboard_stems.clear();
     sync_sdl(SDL_GPU_SAMPLECOUNT_4);
     assert((systems(sdl) == std::vector<std::uint32_t>{0}) && sdl_version == version);
+    assert(!capture::billboard_depth_compares.back().has_value() &&
+           capture::billboard_stems.back() == "billboard");
     Buffer* const kept = sdl[0].instances;
     frame_sdl();
     assert(capture::billboard_builds.size() == 1u);
@@ -701,6 +726,8 @@ void check_billboard_membership() {
     frame_sdl();
     assert((systems(sdl) == std::vector<std::uint32_t>{0, 1, 2}) && sdl[0].instances == kept);
     assert((capture::billboard_builds == std::vector<std::uint32_t>{0, 1, 2}));
+    assert(capture::billboard_depth_compares.back() == DepthCompare::always &&
+           capture::billboard_stems.back() == "billboard_particle");
     assert(draws(record_sdl, sdl) && sdl_version == version);
     // The realm's records serve the build in place.
     assert(capture::billboard_texels[0] == engine.sprite_atlases[0].rgba.get());
@@ -723,6 +750,8 @@ void check_billboard_membership() {
     capture::billboard_builds.clear();
     capture::billboard_texels.clear();
     capture::billboard_texel_bytes.clear();
+    capture::billboard_depth_compares.clear();
+    capture::billboard_stems.clear();
     capture::mip_fills = 0;
     auto setup = sync_dawn_billboard_passes(state, engine, scene, true);
     assert(setup.advance());
@@ -732,6 +761,12 @@ void check_billboard_membership() {
     while (setup.advance()) {
     }
     assert((systems(state.billboard_passes) == std::vector<std::uint32_t>{0, 2, 3}));
+    assert(!capture::billboard_depth_compares[0].has_value() &&
+           capture::billboard_depth_compares[1] == DepthCompare::always &&
+           !capture::billboard_depth_compares[2].has_value());
+    assert(capture::billboard_stems[0] == "billboard" &&
+           capture::billboard_stems[1] == "billboard_particle" &&
+           capture::billboard_stems[2] == "billboard_particle_multiply");
     // The passes follow the version setup snapshot, so the frame follows again.
     assert(state.billboard_renderable_version == setup_version && setup_version != version);
     // The job shares each atlas's texels rather than copying them.

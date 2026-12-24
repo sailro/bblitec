@@ -3161,3 +3161,179 @@ attach(canvas, "pointerdown", onPointer as EventListener);
     assert.match(cpp, /"currentTarget"/);
     assert.match(cpp, /"defaultPrevented"/);
 });
+
+test("DOM append preserves text, element order, argument evaluation and nullable dataset writes", (t) => {
+    const { cpp } = compileIrSource(
+        `
+const panel = document.createElement("div");
+panel.id = "panel";
+panel.textContent = "prefix";
+const child = document.createElement("span");
+child.textContent = "child";
+let text = "first";
+function last(): string { text = "changed"; return "last"; }
+panel.append(text, child, last());
+document.body.append("root", panel);
+const ordered = document.createElement("div");
+ordered.id = "ordered";
+const other = document.createElement("div");
+other.id = "other";
+const first = document.createElement("span");
+first.textContent = "A";
+const second = document.createElement("span");
+second.textContent = "B";
+let selected = first;
+let destination = ordered;
+function chooseNext(): HTMLElement { selected = second; destination = other; return second; }
+destination.append(selected, chooseNext());
+document.body.append(ordered, other);
+type Direction = "east" | "west";
+const directions: (Direction | null)[] = ["east", null, "west"];
+for (const direction of directions) {
+    child.dataset.direction = direction ?? "";
+    if (child.dataset.direction !== (direction ?? "")) throw new Error("nullable dataset text");
+    if (direction !== null) {
+        child.setAttribute("data-label", direction);
+        if (child.dataset.label !== direction) throw new Error("stored tag attribute text");
+    }
+}
+console.log(panel.textContent, ordered.textContent, other.childElementCount, child.dataset.direction, child.dataset.label);
+globalThis.close();
+`,
+        { fileName: "ui-append-order.ts" },
+    );
+    assert.equal((cpp.match(/ui_append_text\(/g) ?? []).length, 3);
+    runWindowUi(t, "ui-append-order", cpp);
+});
+
+test("innerHTML runtime operands build retained trees, package resolved img src assets and refuse unpackageable src", (t) => {
+    const dir = resolve("artifacts", "ui-markup-operands-runtime");
+    const publicDir = join(dir, "public");
+    mkdirSync(join(publicDir, "assets/ui"), { recursive: true });
+    for (const name of ["red", "green", "blue"]) {
+        const raster = new PNG({ width: 4, height: 4 });
+        writeFileSync(
+            join(publicDir, `assets/ui/${name}.png`),
+            PNG.sync.write(raster),
+        );
+    }
+    const imgMarkup = (src: string) =>
+        compileIrSource(
+            `
+const BASE = import.meta.env.BASE_URL;
+const appUrl = (path: string): string => BASE + path.replace(/^\\/+/, "");
+const shade = performance.now() > 1 ? "red" : "green";
+const root = document.createElement("div");
+root.innerHTML = \`<img src="${src}" alt="">\`;
+document.body.append(root);
+`,
+            { fileName: join(dir, "img.ts"), publicDir },
+        );
+    const packaged = imgMarkup("${appUrl(`/assets/ui/${shade}.png`)}");
+    const outputs = packaged.manifest.assets.map((asset) => asset.output);
+    assert.ok(outputs.includes("assets/ui/red.png"));
+    assert.ok(outputs.includes("assets/ui/green.png"));
+    assert.ok(!outputs.includes("assets/ui/blue.png"));
+    assert.throws(
+        () => imgMarkup("${String(performance.now())}"),
+        /img src that is static or one runtime operand as a whole/,
+    );
+    const { cpp } = compileIrSource(
+        `
+const BASE = import.meta.env.BASE_URL;
+const appUrl = (path: string): string => BASE + path.replace(/^\\/+/, "");
+type Shade = "red" | "green";
+const ICON: Record<Shade, string> = { red: "/assets/ui/red.png", green: "/assets/ui/green.png" };
+function iconPath(shade: Shade): string { return ICON[shade]; }
+interface Card { id: string; shade: Shade; locked: boolean; loud: boolean; note: string }
+function render(list: readonly Card[]): void {
+    for (const card of list) {
+        const lock = card.locked ? "Locked: " + card.note : "";
+        const iconHtml = \`<div class="icon"><img src="\${appUrl(iconPath(card.shade))}" alt=""></div>\`;
+        const button = document.createElement("button");
+        button.id = card.id;
+        button.innerHTML =
+            iconHtml +
+            \`<div class="name">\${card.shade}</div>\` +
+            \`<div class="note">\${card.note}</div>\` +
+            (lock ? \`<div class="lock\${card.loud ? " lock--loud" : ""}">\${lock}</div>\` : "");
+        document.body.appendChild(button);
+    }
+}
+const now = performance.now();
+render([
+    { id: "a", shade: now >= 0 ? "green" : "red", locked: now >= 0, loud: now >= 0, note: "1 &lt; 2 &amp; 3 " + String(now >= 0) },
+    { id: "b", shade: now < 0 ? "green" : "red", locked: now >= 0, loud: now < 0, note: "plain" },
+    { id: "c", shade: now < 0 ? "green" : "red", locked: now < 0, loud: false, note: "open" },
+]);
+globalThis.close();
+`,
+        { fileName: join(dir, "cards.ts"), publicDir },
+    );
+    writeFileSync(
+        join(dir, "program.hpp"),
+        cpp + headlessRealmHost({ timeoutMs: 2000 }),
+    );
+    runRmlUiFixture(t, "ui-markup-operands-runtime", {
+        imageDecoder: true,
+        macros: { BBLITE_WORKERS: 1 },
+    });
+});
+
+test("static innerHTML form controls own state, listeners, label activation and maxlength", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `
+function setup(): void {
+    const panel = document.createElement("div");
+    panel.id = "panel";
+    const hint = \`Up to \${panel.childElementCount + 5} letters\`;
+    panel.innerHTML = \`
+        <div class="title">Look &amp; feel</div>
+        <div class="drop">Drop <b>.cube</b> files</div>
+        <div class="list"><span>old</span></div>
+        <label class="row"><span>Strength</span><input class="strength" type="range" min="0" max="1" step="0.25" value="0.5"><span class="readout"></span></label>
+        <div class="keep-row">
+            <select class="slot"><option value="a.cube">first</option><option value="b.cube" selected>second</option></select>
+            <button class="keep" type="button" style="position:absolute;left:0;top:200px;width:80px;height:30px">Keep</button>
+            <input class="flag" type="checkbox" checked>
+            <label id="note-label" class="note-label" for="note" style="position:absolute;left:100px;top:200px;width:80px;height:30px">Note</label>
+            <textarea id="note" class="note" rows="2" maxlength="5" placeholder="\${hint}" style="position:absolute;left:0;top:260px"></textarea>
+        </div>
+        <div class="status"></div>\`;
+    document.body.appendChild(panel);
+    const list = panel.querySelector(".list") as HTMLElement;
+    const strength = panel.querySelector(".strength") as HTMLInputElement;
+    const readout = panel.querySelector(".readout") as HTMLElement;
+    const slot = panel.querySelector(".slot") as HTMLSelectElement;
+    const keep = panel.querySelector(".keep") as HTMLButtonElement;
+    const flag = panel.querySelector(".flag") as HTMLInputElement;
+    const status = panel.querySelector(".status") as HTMLElement;
+    let steps = "";
+    function record(value: string): void { steps += value; status.textContent = steps; }
+    record(strength.value === "0.5" && slot.value === "b.cube" && flag.checked ? "D" : "d");
+    strength.id = "strength";
+    keep.id = "keep";
+    strength.addEventListener("input", () => {
+        readout.textContent = Number(strength.value).toFixed(2);
+        record("I");
+    });
+    keep.addEventListener("click", () => { keep.disabled = true; record("K"); });
+    list.innerHTML = "";
+    const entry = document.createElement("button");
+    entry.textContent = "entry";
+    list.appendChild(entry);
+    record(list.childElementCount === 1 && entry.parentElement === list ? "L" : "l");
+    slot.value = "a.cube";
+    flag.checked = false;
+    record(slot.value === "a.cube" && !flag.checked ? "W" : "w");
+    strength.focus();
+}
+setup();
+`,
+        { fileName: "ui-authored-markup.ts" },
+    );
+    assert.ok(manifest.features.includes("ui:rml"));
+    assert.ok(manifest.features.includes("input:dom"));
+    assert.match(cpp, /ui_set_inner_html\(/);
+    runWindowUi(t, "ui-authored-markup", cpp, { BBLITE_HAS_DOM_INPUT: 1 });
+});

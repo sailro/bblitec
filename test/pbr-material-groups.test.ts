@@ -409,9 +409,11 @@ function sourceOracle(
         const _lateCleanup = undefined;
         const retireGpuResources = (_engine, callback) => callback();
         ${declaration("src/scene/mesh-scene-registry.ts", "enqueueMaterialSwap")}
+        ${declaration("src/scene/scene-material-group.ts", "getMaterialGroup")}
         ${pinnedModuleSource(context, "src/scene/scene-material-swap.ts")}
         ${["A", "B", "C", "moveRuntimeMeshToGroup"].map((name) => declaration(runtimeModule, name)).join("\n")}
         ${declaration("src/scene/scene-runtime-build-hooks.ts", "X")}
+        ${declaration("src/scene/scene-runtime-build-hooks.ts", "retireMeshRenderable")}
         ${declaration("src/mesh/thin-instance.ts", "buildRuntimeThinMesh")}
         ${sceneContextSource(context)}
         ${declaration(sceneModule, "buildScene")}
@@ -535,6 +537,7 @@ std::optional<PbrLazyWidening> run_pbr_rebuild_transaction(Scene& scene, const s
     PbrLazyWidening (*builder)(Scene&, const std::vector<MeshHandle>&)) {return run_pbr_rebuild_transaction_impl(scene, meshes, builder);}
 void (*fixture_rebuild)(Scene&, bool, bool) = nullptr;
 void rebuild_scene_renderables(Scene& scene) {fixture_rebuild(scene, false, true);}
+${cppFunction(new SceneLowerer(contexts[0]!).lowerCore().source, "void drain_scene_deferred_builders(")}
 void run_pbr_scene_hooks(Scene&, const std::vector<MeshHandle>& meshes) {
     std::vector<std::uint32_t> ids; for (auto mesh : meshes) ids.push_back(mesh.value);
     group_events.push_back(std::move(ids));
@@ -654,6 +657,7 @@ ${featurelessPbrMaterialFeatures}
 ${noSceneLights}
 void (*fixture_rebuild)(Scene&, bool, bool) = nullptr;
 void rebuild_scene_renderables(Scene& scene) { fixture_rebuild(scene, false, true); }
+${cppFunction(new SceneLowerer(new LoweringContext()).lowerCore().source, "void drain_scene_deferred_builders(")}
 ${source}
 void check(bool include_pbr) {
     Engine engine;
@@ -693,6 +697,23 @@ void check(bool include_pbr) {
     });
     assert(!cancelled);
     assert(!scene.state->pbr_transmission_transaction);
+    // finish_pbr_scene_build delegates to drain_scene_deferred_builders, preserving Promise.all
+    // rejection semantics: every remaining async builder runs before the first failure rethrows.
+    Scene rejecting; rejecting.engine = &engine;
+    int ran_after_rejection = 0;
+    rejecting.deferred_builders.emplace_back(
+        [] { throw std::runtime_error("first-async-failure"); },
+        SceneDeferredFailure::promise_rejection);
+    rejecting.deferred_builders.emplace_back(
+        [&ran_after_rejection] { ++ran_after_rejection; },
+        SceneDeferredFailure::promise_rejection);
+    bool caught_first = false;
+    try {
+        finish_pbr_scene_build(rejecting);
+    } catch (const std::runtime_error& error) {
+        caught_first = std::string_view(error.what()) == "first-async-failure";
+    }
+    assert(caught_first && ran_after_rejection == 1);
 }
 }
 int main() { bbl::check(false); bbl::check(true); }

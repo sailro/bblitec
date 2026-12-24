@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "pin": {
     "package": "@babylonjs/lite",
-    "version": "1.44.0",
-    "sourceVersion": "b2fe3ee98e7ca91a0dfe99e36099aa745979c572"
+    "version": "1.48.0",
+    "sourceVersion": "c0f7468ef0a1c29d108b9a8ecc665f1cbce7ded7"
   },
   "reference": {
     "source": "reference/playroom/babylon-lite-golden.png",
@@ -432,14 +432,14 @@
     }
   ],
   "readiness": {
-    "fixedAnimationFrame": "202",
+    "fixedAnimationFrame": "206",
     "fixedCaptureFrame": "180",
     "fixedAnimationCallbacks": "1",
     "fixedEngineStarting": "true",
     "uiOrientation": "landscape",
     "loadingSize": "Estimated demo assets: 26 MB",
     "progress": "100",
-    "engine": "Babylon Lite v1.44.0",
+    "engine": "Babylon Lite v1.48.0",
     "loadingDetail": "Preparing scene…",
     "gamePhase": "ready",
     "throwCount": "1",
@@ -452,7 +452,7 @@
     "ready": "true"
   },
   "browser": {
-    "version": "158.0.8127.108",
+    "version": "159.0.8154.112",
     "arguments": [
       "--force-color-profile=srgb",
       "--enable-unsafe-webgpu",
@@ -474,8 +474,8 @@
         "chromium-experimental-multi-draw-indirect",
         "texture-compression-bc",
         "dual-source-blending",
-        "core-features-and-limits",
         "chromium-experimental-sampling-resource-table",
+        "core-features-and-limits",
         "chromium-experimental-timestamp-query-inside-passes",
         "float32-filterable",
         "indirect-first-instance",
@@ -485,8 +485,8 @@
         "texture-compression-unaligned",
         "depth-clip-control",
         "texture-compression-bc-sliced-3d",
-        "timestamp-query",
         "clip-distances",
+        "timestamp-query",
         "texture-formats-tier2",
         "shader-f16",
         "primitive-index",
@@ -495,6 +495,6 @@
       ]
     }
   },
-  "capturedAt": "2026-12-07T19:01:33.636Z",
+  "capturedAt": "2026-12-23T11:53:12.887Z",
   "canvasSha256": "b9f7c7dd9478ab5af1c68868502591d2b929cbbd3ceea73b497ee51994f904be"
 }

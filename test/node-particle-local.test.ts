@@ -111,6 +111,13 @@ async function localFixture(provider = false) {
     }
     const set = await buildNodeParticleSet({}, {}, graph, options);
     const system = set.systems[0]!;
+    const pivot = system._translationPivot as { x: number; y: number };
+    const mask = system._textureMask as {
+        r: number;
+        g: number;
+        b: number;
+        a: number;
+    };
     const facts: LiveSystemFacts = {
         set: 0,
         system: 0,
@@ -120,6 +127,12 @@ async function localFixture(provider = false) {
         updateSpeed: system.updateSpeed,
         blendMode: system.blendMode,
         targetStopDuration: system.targetStopDuration,
+        billboardMode: system._billboardMode as number,
+        isBillboardBased: system._isBillboardBased as boolean,
+        renderingGroupId: system._renderingGroupId as number,
+        creationOrder: system._creationOrder as number,
+        translationPivot: [pivot.x, pivot.y],
+        textureMask: [mask.r, mask.g, mask.b, mask.a],
         updateSteps: system.updateSteps.length,
         slots: Object.fromEntries(
             SLOT_NAMES.map((name) => [name, system[name] !== null]),

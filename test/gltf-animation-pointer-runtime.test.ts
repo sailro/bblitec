@@ -287,6 +287,7 @@ struct GltfMaterialTexture {
 using GltfMaterialImage = std::shared_ptr<int>;
 ${gltfMaterialValueRuntime}
 ${["void gltf_pbr_number(", "void gltf_pbr_color(", "void gltf_pbr_transform("].map((signature) => cppFunction(projection, signature)).join("\n")}
+${cppFunction(new GltfLowerer(context).lowerLoaderAdapter().source, "ts::JsonValue required(")}
 ${gltfAnimationPointerOwnersCpp}
 ${lowered.source}
 ${gltfAnimationPointerRuntimeCpp()}

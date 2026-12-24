@@ -4,7 +4,10 @@ import { recordAt } from "../compiler/record-access.js";
 const physicsViewerModule = "src/physics/physics-viewer.ts";
 
 /** Body overlays retain the pin's membership and before-render lifecycle. */
-export function lowerPhysicsViewer(context: LoweringContext): {
+export function lowerPhysicsViewer(
+    context: LoweringContext,
+    floatingOrigin = false,
+): {
     header: string;
     source: string;
 } {
@@ -78,13 +81,25 @@ void dispose_physics_viewer(const PhysicsViewerHandle& viewer);
 `;
     const source = `
 namespace {
-void copy_physics_body_debug_transform(PhysicsBody body, Engine& engine, MeshHandle mesh) {
-    const PhysicsNodePose pose = physics_node_pose(engine, body.node);
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    record.position = pose.position;
-    record.rotation_quaternion = pose.rotation;
+void copy_physics_body_debug_transform(PhysicsWorld& world, PhysicsBody body, Engine& engine, MeshHandle mesh) {
+    if (world.disposed) return;
+    const auto live = std::find(world.bodies.begin(), world.bodies.end(), body);
+    if (live == world.bodies.end()) return;
+    const pal::PhysicsTransform transform = pal::physics_body_get_transform(live->handle);
+    Vec3d position{transform.position[0], transform.position[1], transform.position[2]};
+${
+    floatingOrigin
+        ? `    if (live->region) {
+        position.x += live->region->origin.x;
+        position.y += live->region->origin.y;
+        position.z += live->region->origin.z;
+    }
+`
+        : ""
+}    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
+    record.position = position;
+    record.rotation_quaternion = transform_rotation(transform);
     record.has_rotation_quaternion = true;
-    record.scaling = Vec3{1.0f, 1.0f, 1.0f};
     mark_mesh_dirty(engine, mesh);
 }
 void unregister_physics_viewer_update(PhysicsViewer& viewer) {
@@ -104,15 +119,20 @@ void register_physics_viewer_update(PhysicsViewer& viewer) {
 PhysicsViewerHandle create_physics_viewer(Scene scene, PhysicsWorldHandle world, std::uint32_t material_variant) {
     auto viewer = js::make_gc_shared<PhysicsViewer>(std::move(scene), world, material_variant);
     viewer->update = js::make_closure(viewer, [](const PhysicsViewerHandle& current, double) {
-        Engine& engine = *physics_world_record(current->world).engine;
+        PhysicsWorld& world_state = physics_world_record(current->world);
+        Engine& engine = *world_state.engine;
         for (std::size_t i = 0; i < current->bodies.size(); ++i) {
-            copy_physics_body_debug_transform(current->bodies[i], engine, current->meshes[i]);
+            copy_physics_body_debug_transform(world_state, current->bodies[i], engine, current->meshes[i]);
         }
     });
     return viewer;
 }
 
 std::optional<MeshHandle> show_physics_body(const PhysicsViewerHandle& viewer, PhysicsBody body, std::uint32_t mesh_profile) {
+    PhysicsWorld& world_state = physics_world_record(viewer->world);
+    if (world_state.disposed || std::find(world_state.bodies.begin(), world_state.bodies.end(), body) == world_state.bodies.end()) {
+        return std::nullopt;
+    }
     for (const auto& shown : viewer->bodies) {
         if (shown.handle.value == body.handle.value) return std::nullopt;
     }
@@ -126,7 +146,7 @@ std::optional<MeshHandle> show_physics_body(const PhysicsViewerHandle& viewer, P
         lines[output++] = b; lines[output++] = c;
         lines[output++] = c; lines[output++] = a;
     }
-    Engine& engine = *physics_world_record(viewer->world).engine;
+    Engine& engine = *world_state.engine;
     const std::vector<float> positions(geometry.positions.begin(), geometry.positions.end());
     const std::vector<float> normals(positions.size());
     begin_scene_mesh_profile(engine, mesh_profile);
@@ -137,7 +157,7 @@ std::optional<MeshHandle> show_physics_body(const PhysicsViewerHandle& viewer, P
     ${recordAt("engine.meshes", "mesh")}.pickable = false;
     ${recordAt("engine.meshes", "mesh")}.has_render_order = true;
     ${recordAt("engine.meshes", "mesh")}.render_order = 1000.0;
-    copy_physics_body_debug_transform(body, engine, mesh);
+    copy_physics_body_debug_transform(world_state, body, engine, mesh);
     viewer->bodies.push_back(body);
     viewer->meshes.push_back(mesh);
     add_to_scene(viewer->scene, mesh);
@@ -182,6 +202,7 @@ const bodyContracts: readonly (readonly [string, string])[] = [
     [
         "showPhysicsBody",
         `
+        if (body._world._disposed || !body._world._bodies.includes(body)) { return null; }
         for (let i = 0; i < viewer._bodies.length; i++) { if (viewer._bodies[i] === body) { return null; } }
         const geometry = getPhysicsBodyDebugGeometry(viewer.world, body);
         if (geometry.positions.length === 0 || geometry.indices.length === 0) { return null; }
@@ -208,6 +229,7 @@ const bodyContracts: readonly (readonly [string, string])[] = [
         viewer._bodies.length = 0;
         viewer._constraintLines.length = 0; viewer._constraintDisks.length = 0; viewer._constraintArrowheads.length = 0;
         viewer._constraintKeys.length = 0; viewer._constraintGroups.length = 0;
+        viewer._updateConstraints = undefined;
         unregisterViewerUpdate(viewer);
         batchSceneChanges(viewer.scene, () => { for (const mesh of meshes) { removeFromScene(viewer.scene, mesh); } });`,
     ],
@@ -223,23 +245,45 @@ const bodyContracts: readonly (readonly [string, string])[] = [
     ],
     [
         "unregisterViewerUpdateIfEmpty",
-        `if (viewer._bodies.length === 0 && viewer._constraintLines.length === 0 && viewer._constraintDisks.length === 0 && viewer._constraintArrowheads.length === 0) { unregisterViewerUpdate(viewer); }`,
+        `if (viewer._bodies.length === 0 && !viewer._updateConstraints) { unregisterViewerUpdate(viewer); }`,
     ],
     [
         "updatePhysicsViewer",
         `
-        for (let i = 0; i < viewer._bodies.length; i++) { copyBodyTransform(viewer._bodies[i]!, viewer._meshes[i]!); }
-        for (let i = 0; i < viewer._constraintLines.length; i++) { updateConstraintLine(viewer, viewer._constraintLines[i]!); }
-        for (let i = 0; i < viewer._constraintDisks.length; i++) { updateConstraintDisk(viewer._constraintDisks[i]!); }
-        for (let i = 0; i < viewer._constraintArrowheads.length; i++) { updateConstraintArrowhead(viewer._constraintArrowheads[i]!); }
+        const poses = (viewerPoses = poseCache ??= new Map());
+        try {
+            for (let i = 0; i < viewer._bodies.length; i++) { copyBodyTransform(viewer._bodies[i]!, viewer._meshes[i]!); }
+            viewer._updateConstraints?.(viewer);
+        } finally {
+            poses.clear();
+            viewerPoses = null;
+        }
     `,
     ],
+    ["copyBodyTransform", `_copyPhysicsBodyPose(body, mesh);`],
     [
-        "copyBodyTransform",
-        `const node = body.node;
-        mesh.position.set(node.position.x, node.position.y, node.position.z);
-        mesh.rotationQuaternion.set(node.rotationQuaternion.x, node.rotationQuaternion.y, node.rotationQuaternion.z, node.rotationQuaternion.w);
-        mesh.scaling.set(1, 1, 1);`,
+        "_copyPhysicsBodyPose",
+        `const transform = readSimulatedPose(body);
+        if (!transform) { return false; }
+        const p = transform[0]!; const q = transform[1]!;
+        mesh.position.set(p[0]!, p[1]!, p[2]!);
+        mesh.rotationQuaternion.set(q[0]!, q[1]!, q[2]!, q[3]!);
+        return true;`,
+    ],
+    [
+        "readSimulatedPose",
+        `const cached = viewerPoses?.get(body);
+        if (cached !== undefined) { return cached; }
+        const world = body._world;
+        let pose: HavokQTransform | null = null;
+        if (!world._disposed && !body._removed) {
+            const transform = world._hknp.HP_Body_GetQTransform(world._thin?.instance(body, 0) ?? body._hkBody)[1];
+            const p = transform[0]!;
+            const origin = body._region?.origin;
+            pose = [[p[0]! + (origin?.x ?? 0), p[1]! + (origin?.y ?? 0), p[2]! + (origin?.z ?? 0)], transform[1]!];
+        }
+        viewerPoses?.set(body, pose);
+        return pose;`,
     ],
     [
         "createLineListIndices",

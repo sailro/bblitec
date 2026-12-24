@@ -1,0 +1,352 @@
+Balance submitLock and reclaim command buffers on D3D12 Submit and Wait
+failure returns. D3D12_INTERNAL_Submit previously returned with submitLock
+held when ID3D12GraphicsCommandList_Close failed, abandoned the command
+buffer and its tracked resource references on every submission failure
+(keeping placed resources alive past heap teardown), and acquired its
+in-flight fence only after ExecuteCommandLists. D3D12_INTERNAL_Submit now
+acquires its fence before ExecuteCommandLists, unlocks submitLock on every
+return, cancel-cleans unsubmitted command buffers back to the pool (or
+destroys them when reset fails), and tracks submitted command buffers if
+fence signaling fails so D3D12_Wait cleans them. D3D12_INTERNAL_CleanCommandBuffer
+now releases tracked resources and fences even when allocator or list reset
+fails, and D3D12_Wait still cleans completed or removed-device command
+buffers and performs pending destroys when fence acquisition or signaling
+fails.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 0068570..4d91775 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -10059,6 +10059,7 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+     Uint32 i;
+     HRESULT res;
+     bool result = true;
++    bool resetOk = true;
+ 
+     // Perform deferred texture data copies
+     for (i = 0; i < commandBuffer->textureDownloadCount; i += 1) {
+@@ -10071,18 +10072,24 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+     }
+     commandBuffer->textureDownloadCount = 0;
+ 
+-    if (!result) {
+-        return false;
+-    }
+-
+     res = ID3D12CommandAllocator_Reset(commandBuffer->commandAllocator);
+-    CHECK_D3D12_ERROR_AND_RETURN("Could not reset command allocator", false);
++    if (FAILED(res)) {
++        D3D12_INTERNAL_SetError(renderer, "Could not reset command allocator", res);
++        resetOk = false;
++        result = false;
++    }
+ 
+-    res = ID3D12GraphicsCommandList_Reset(
+-        commandBuffer->graphicsCommandList,
+-        commandBuffer->commandAllocator,
+-        NULL);
+-    CHECK_D3D12_ERROR_AND_RETURN("Could not reset command list", false);
++    if (resetOk) {
++        res = ID3D12GraphicsCommandList_Reset(
++            commandBuffer->graphicsCommandList,
++            commandBuffer->commandAllocator,
++            NULL);
++        if (FAILED(res)) {
++            D3D12_INTERNAL_SetError(renderer, "Could not reset command list", res);
++            resetOk = false;
++            result = false;
++        }
++    }
+ 
+     // Return descriptor heaps to pool, pools own their own locks
+     for (i = 0; i < commandBuffer->usedDescriptorHeapCount; i += 1) {
+@@ -10150,32 +10157,38 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
+         commandBuffer->inFlightFence = NULL;
+     }
+ 
+-    // Return command buffer to pool
+-    SDL_LockMutex(renderer->acquireCommandBufferLock);
+-
+-    if (renderer->availableCommandBufferCount == renderer->availableCommandBufferCapacity) {
+-        renderer->availableCommandBufferCapacity += 1;
+-        renderer->availableCommandBuffers = (D3D12CommandBuffer **)SDL_realloc(
+-            renderer->availableCommandBuffers,
+-            renderer->availableCommandBufferCapacity * sizeof(D3D12CommandBuffer *));
+-    }
+-
+-    renderer->availableCommandBuffers[renderer->availableCommandBufferCount] = commandBuffer;
+-    renderer->availableCommandBufferCount += 1;
+-
+-    SDL_UnlockMutex(renderer->acquireCommandBufferLock);
+-
+-    // Remove this command buffer from the submitted list
++    // Remove this command buffer from the submitted list before pooling or destroying it
+     if (!cancel) {
+         for (i = 0; i < renderer->submittedCommandBufferCount; i += 1) {
+             if (renderer->submittedCommandBuffers[i] == commandBuffer) {
+                 renderer->submittedCommandBuffers[i] = renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount - 1];
+                 renderer->submittedCommandBufferCount -= 1;
++                break;
+             }
+         }
+     }
+ 
+-    return true;
++    if (resetOk) {
++        // Return command buffer to pool
++        SDL_LockMutex(renderer->acquireCommandBufferLock);
++
++        if (renderer->availableCommandBufferCount == renderer->availableCommandBufferCapacity) {
++            renderer->availableCommandBufferCapacity += 1;
++            renderer->availableCommandBuffers = (D3D12CommandBuffer **)SDL_realloc(
++                renderer->availableCommandBuffers,
++                renderer->availableCommandBufferCapacity * sizeof(D3D12CommandBuffer *));
++        }
++
++        renderer->availableCommandBuffers[renderer->availableCommandBufferCount] = commandBuffer;
++        renderer->availableCommandBufferCount += 1;
++
++        SDL_UnlockMutex(renderer->acquireCommandBufferLock);
++    } else {
++        // A command buffer that could not be reset cannot return to the pool; destroy it now
++        D3D12_INTERNAL_DestroyCommandBuffer(commandBuffer);
++    }
++
++    return result;
+ }
+ 
+ // Adds a command buffer whose command list the command queue was given to the submitted list
+@@ -10282,9 +10295,7 @@ static bool D3D12_INTERNAL_InitializePlacedTextures(
+     }
+     if (!commandBuffer->inFlightFence) {
+         // The command buffer tracks nothing: it returns to the pool, or is destroyed when it cannot be reset
+-        if (!D3D12_INTERNAL_CleanCommandBuffer(renderer, commandBuffer, true)) {
+-            D3D12_INTERNAL_DestroyCommandBuffer(commandBuffer);
+-        }
++        (void)D3D12_INTERNAL_CleanCommandBuffer(renderer, commandBuffer, true);
+         if (FAILED(res)) {
+             D3D12_INTERNAL_SetError(renderer, "Failed to close the placed texture command list!", res);
+         }
+@@ -10342,6 +10353,38 @@ static bool D3D12_INTERNAL_InitializePlacedTextures(
+     return result;
+ }
+ 
++static void D3D12_INTERNAL_ReleasePendingSwapchainResources(
++    D3D12CommandBuffer *commandBuffer)
++{
++#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
++    for (Uint32 i = 0; i < commandBuffer->presentDataCount; i += 1) {
++        D3D12PresentData *presentData = &commandBuffer->presentDatas[i];
++        D3D12WindowData *windowData = presentData->windowData;
++        ID3D12Resource_Release(
++            windowData->textureContainers[presentData->swapchainImageIndex].activeTexture->resource);
++    }
++#else
++    (void)commandBuffer;
++#endif
++}
++
++/* Reclaims a command buffer whose command list was never handed to the command
++ * queue. Must be called with submitLock held. Releases any acquired swapchain
++ * backbuffer references (since Present will not run), then cancel-cleans it
++ * back to the pool (or destroys it when its allocator or list cannot be reset).
++ */
++static void D3D12_INTERNAL_ReclaimUnsubmittedCommandBuffer(
++    D3D12Renderer *renderer,
++    D3D12CommandBuffer *commandBuffer,
++    bool closeCommandList)
++{
++    if (closeCommandList) {
++        (void)ID3D12GraphicsCommandList_Close(commandBuffer->graphicsCommandList);
++    }
++    D3D12_INTERNAL_ReleasePendingSwapchainResources(commandBuffer);
++    (void)D3D12_INTERNAL_CleanCommandBuffer(renderer, commandBuffer, true);
++}
++
+ static bool D3D12_INTERNAL_Submit(
+     SDL_GPUCommandBuffer *commandBuffer,
+     SDL_GPUFence **acquiredFence)
+@@ -10354,6 +10397,7 @@ static bool D3D12_INTERNAL_Submit(
+     SDL_LockMutex(renderer->submitLock);
+ 
+     if (!D3D12_INTERNAL_InitializePlacedTextures(renderer)) {
++        D3D12_INTERNAL_ReclaimUnsubmittedCommandBuffer(renderer, d3d12CommandBuffer, true);
+         SDL_UnlockMutex(renderer->submitLock);
+         return false;
+     }
+@@ -10383,15 +10427,31 @@ static bool D3D12_INTERNAL_Submit(
+ 
+     // Notify the command buffer that we have completed recording
+     res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
+-    CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
++    if (FAILED(res)) {
++        D3D12_INTERNAL_ReclaimUnsubmittedCommandBuffer(renderer, d3d12CommandBuffer, false);
++        D3D12_INTERNAL_SetError(renderer, "Failed to close command list!", res);
++        SDL_UnlockMutex(renderer->submitLock);
++        return false;
++    }
+ 
+     res = ID3D12GraphicsCommandList_QueryInterface(
+         d3d12CommandBuffer->graphicsCommandList,
+         D3D_GUID(D3D_IID_ID3D12CommandList),
+         (void **)&commandLists[0]);
+     if (FAILED(res)) {
++        D3D12_INTERNAL_ReclaimUnsubmittedCommandBuffer(renderer, d3d12CommandBuffer, false);
++        D3D12_INTERNAL_SetError(renderer, "Failed to convert command list!", res);
++        SDL_UnlockMutex(renderer->submitLock);
++        return false;
++    }
++
++    // Acquire a fence before ExecuteCommandLists so a failure cannot leave an untracked command list on the queue
++    d3d12CommandBuffer->inFlightFence = D3D12_INTERNAL_AcquireFence(renderer);
++    if (!d3d12CommandBuffer->inFlightFence) {
++        ID3D12CommandList_Release(commandLists[0]);
++        D3D12_INTERNAL_ReclaimUnsubmittedCommandBuffer(renderer, d3d12CommandBuffer, false);
+         SDL_UnlockMutex(renderer->submitLock);
+-        CHECK_D3D12_ERROR_AND_RETURN("Failed to convert command list!", false);
++        return false;
+     }
+ 
+     // Submit the command list to the queue
+@@ -10402,25 +10462,18 @@ static bool D3D12_INTERNAL_Submit(
+ 
+     ID3D12CommandList_Release(commandLists[0]);
+ 
+-    // Acquire a fence and set it to the in-flight fence
+-    d3d12CommandBuffer->inFlightFence = D3D12_INTERNAL_AcquireFence(renderer);
+-    if (!d3d12CommandBuffer->inFlightFence) {
+-        SDL_UnlockMutex(renderer->submitLock);
+-        return false;
+-    }
+-
+     // Mark that a fence should be signaled after command list execution
+     res = ID3D12CommandQueue_Signal(
+         renderer->commandQueue,
+         d3d12CommandBuffer->inFlightFence->handle,
+         D3D12_FENCE_SIGNAL_VALUE);
+     if (FAILED(res)) {
+-        D3D12_ReleaseFence(
+-            (SDL_GPURenderer *)renderer,
+-            (SDL_GPUFence *)d3d12CommandBuffer->inFlightFence);
+-        d3d12CommandBuffer->inFlightFence = NULL;
++        // The command queue already has the command list: keep its fence and track it so D3D12_Wait cleans it
++        D3D12_INTERNAL_ReleasePendingSwapchainResources(d3d12CommandBuffer);
++        D3D12_INTERNAL_TrackSubmittedCommandBuffer(renderer, d3d12CommandBuffer);
++        D3D12_INTERNAL_SetError(renderer, "Failed to enqueue fence signal!", res);
+         SDL_UnlockMutex(renderer->submitLock);
+-        CHECK_D3D12_ERROR_AND_RETURN("Failed to enqueue fence signal!", false);
++        return false;
+     }
+ 
+     /* The command buffer keeps its own reference until it is cleaned, so the
+@@ -10494,10 +10547,7 @@ static bool D3D12_INTERNAL_Submit(
+ 
+     // Check for cleanups
+     for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+-        Uint64 fenceValue = ID3D12Fence_GetCompletedValue(
+-            renderer->submittedCommandBuffers[i]->inFlightFence->handle);
+-
+-        if (fenceValue == D3D12_FENCE_SIGNAL_VALUE) {
++        if (D3D12_INTERNAL_FenceCompleted(renderer->submittedCommandBuffers[i]->inFlightFence)) {
+             result &= D3D12_INTERNAL_CleanCommandBuffer(
+                 renderer,
+                 renderer->submittedCommandBuffers[i],
+@@ -10668,47 +10718,58 @@ static bool D3D12_Wait(
+ {
+     D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+     SDL_GPUFence *fence = (SDL_GPUFence *)D3D12_INTERNAL_AcquireFence(renderer);
+-    if (!fence) {
+-        return false;
+-    }
+-    bool idle = true;
++    bool result = (fence != NULL);
++    bool idle = (fence != NULL);
+ 
+     SDL_LockMutex(renderer->submitLock);
+ 
+-    // Whether or not the discards succeed, the command queue is drained and cleaned up after
+-    bool result = D3D12_INTERNAL_InitializePlacedTextures(renderer);
+-
+-    if (renderer->commandQueue) {
+-        // Insert a signal into the end of the command queue...
+-        ID3D12CommandQueue_Signal(
+-            renderer->commandQueue,
+-            ((D3D12Fence *)fence)->handle,
+-            D3D12_FENCE_SIGNAL_VALUE);
++    if (idle) {
++        // Whether or not the discards succeed, the command queue is drained and cleaned up after
++        result &= D3D12_INTERNAL_InitializePlacedTextures(renderer);
++
++        if (renderer->commandQueue) {
++            // Insert a signal into the end of the command queue...
++            HRESULT res = ID3D12CommandQueue_Signal(
++                renderer->commandQueue,
++                ((D3D12Fence *)fence)->handle,
++                D3D12_FENCE_SIGNAL_VALUE);
++            if (FAILED(res)) {
++                D3D12_INTERNAL_SetError(renderer, "Failed to enqueue fence signal!", res);
++                idle = false;
++                result = false;
++            } else {
++                // ...and then block on it, with the submit lock held: nothing is submitted behind the signal.
++                idle = D3D12_INTERNAL_BlockOnFences(renderer, true, &fence, 1);
++                result &= idle;
++            }
++        }
+ 
+-        // ...and then block on it, with the submit lock held: nothing is submitted behind the signal.
+-        idle = D3D12_INTERNAL_BlockOnFences(renderer, true, &fence, 1);
++        D3D12_ReleaseFence(
++            (SDL_GPURenderer *)renderer,
++            fence);
+     }
+ 
+-    D3D12_ReleaseFence(
+-        (SDL_GPURenderer *)renderer,
+-        fence);
+-
+-    if (!idle) {
+-        SDL_UnlockMutex(renderer->submitLock);
+-        return false;
+-    }
++    // On a removed device, the GPU has stopped executing so every submitted command buffer can be cleaned even when fence acquisition or signaling failed
++    bool deviceRemoved = (renderer->device != NULL) &&
++                         (ID3D12Device_GetDeviceRemovedReason(renderer->device) != S_OK);
+ 
+     // Clean up
+     for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+-        result &= D3D12_INTERNAL_CleanCommandBuffer(renderer, renderer->submittedCommandBuffers[i], false);
++        D3D12CommandBuffer *cmdBuf = renderer->submittedCommandBuffers[i];
++        if (idle || deviceRemoved ||
++            (cmdBuf->inFlightFence != NULL && D3D12_INTERNAL_FenceCompleted(cmdBuf->inFlightFence))) {
++            result &= D3D12_INTERNAL_CleanCommandBuffer(renderer, cmdBuf, false);
++        }
+     }
+ 
+-    // The command queue is idle: every discard it was given has executed, also one whose fence signal failed
+-    SDL_LockMutex(renderer->placedHeapLock);
+-    if (ID3D12Fence_GetCompletedValue(renderer->placedInitFence) < renderer->placedInitSerial) {
+-        ID3D12Fence_Signal(renderer->placedInitFence, renderer->placedInitSerial);
++    if (idle || deviceRemoved) {
++        // The command queue is idle (or removed): every discard it was given has executed, also one whose fence signal failed
++        SDL_LockMutex(renderer->placedHeapLock);
++        if (ID3D12Fence_GetCompletedValue(renderer->placedInitFence) < renderer->placedInitSerial) {
++            ID3D12Fence_Signal(renderer->placedInitFence, renderer->placedInitSerial);
++        }
++        SDL_UnlockMutex(renderer->placedHeapLock);
+     }
+-    SDL_UnlockMutex(renderer->placedHeapLock);
+ 
+     D3D12_INTERNAL_PerformPendingDestroys(renderer);
+ 
+@@ -10749,10 +10810,7 @@ static bool D3D12_WaitForFences(
+ 
+     // Check for cleanups
+     for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+-        Uint64 fenceValue = ID3D12Fence_GetCompletedValue(
+-            renderer->submittedCommandBuffers[i]->inFlightFence->handle);
+-
+-        if (fenceValue == D3D12_FENCE_SIGNAL_VALUE) {
++        if (D3D12_INTERNAL_FenceCompleted(renderer->submittedCommandBuffers[i]->inFlightFence)) {
+             result &= D3D12_INTERNAL_CleanCommandBuffer(
+                 renderer,
+                 renderer->submittedCommandBuffers[i],

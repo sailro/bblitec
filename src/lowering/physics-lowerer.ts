@@ -36,9 +36,13 @@ import {
     type LoweredSource,
     type LoweringContext,
 } from "./context.js";
-import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { lowerPhysicsBodyControls } from "./physics-body-control-lowerer.js";
-import { lowerObjectComponents } from "./pinned-function-lowerer.js";
+import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import { pinnedErrorCodeOf } from "./pinned-error.js";
+import {
+    lowerObjectComponents,
+    lowerPinnedFunction,
+} from "./pinned-function-lowerer.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
@@ -95,6 +99,10 @@ const shapeParameterLanes = (owner: string): string =>
 
 const havokModule = "src/physics/havok.ts";
 const motionTypesModule = "src/physics/physics-motion-types.ts";
+const bodyStateModule = "src/physics/havok-body-state.ts";
+const primitiveShapeParamsModule =
+    "src/physics/havok-primitive-shape-params.ts";
+const nativePoseModule = "src/physics/havok-native-pose.ts";
 const massModule = "src/physics/havok-body-mass-properties.ts";
 
 /**
@@ -165,9 +173,8 @@ const PRIMITIVE_SHAPE_ARMS: ReadonlyArray<readonly [string, string, string]> = [
  */
 const PRELUDE_SCALARS = [
     ["scaleX", "scale_x"],
-    ["scaleYMagnitude", "scale_y_magnitude"],
-    ["scaleZ", "scale_z"],
     ["scaleY", "scale_y"],
+    ["scaleZ", "scale_z"],
 ] as const;
 
 export class PhysicsLowerer {
@@ -275,125 +282,274 @@ export class PhysicsLowerer {
      * `createPhysicsShape` -- has none.
      */
     private lowerShapeParams(): string {
-        const { file, declaration } = this.context.functionDeclaration(
+        const build = this.context.functionDeclaration(
             havokModule,
             buildShapeParams,
         );
-        if (!declaration.body) {
+        const root = this.context.functionDeclaration(
+            havokModule,
+            "_rootShapeParams",
+        );
+        const infer = this.context.functionDeclaration(
+            primitiveShapeParamsModule,
+            "inferPrimitiveShapeParams",
+        );
+        if (
+            !build.declaration.body ||
+            !root.declaration.body ||
+            !infer.declaration.body
+        ) {
             this.context.contractError(
-                declaration,
-                `Expected ${buildShapeParams} to have a body.`,
+                build.declaration,
+                `Expected ${buildShapeParams}, _rootShapeParams and inferPrimitiveShapeParams to have bodies.`,
             );
         }
-        this.assertShapeParamsPrelude(declaration);
-        this.assertShapeParamsCases(declaration);
+        const statementName = (statement: ts.Statement): string =>
+            ts.isVariableStatement(statement)
+                ? statement.declarationList.declarations
+                      .map((entry) =>
+                          ts.isIdentifier(entry.name) ? entry.name.text : "",
+                      )
+                      .join(", ")
+                : statementKind(statement);
+        this.context.assertStatementInventory(
+            build.declaration,
+            build.declaration.body.statements,
+            buildShapeParams,
+            "the emitted builder reads node bounds and delegates unparented scaling to _rootShapeParams",
+            ["min", "max", "return statement"],
+            statementName,
+        );
+        const buildReturn = build.declaration.body.statements[2]!;
+        if (!ts.isReturnStatement(buildReturn) || !buildReturn.expression) {
+            this.context.contractError(
+                buildReturn,
+                `Expected ${buildShapeParams} to return its delegated shape parameters.`,
+            );
+        }
+        this.context.assertExpressionShape(
+            buildReturn.expression,
+            "world._parent?.shapeParams(world, node, type, options, applyNodeScale, min, max) ?? _rootShapeParams(node.scaling, type, options, applyNodeScale, min, max)",
+            "_buildShapeParams delegation",
+        );
+        this.context.assertStatementInventory(
+            root.declaration,
+            root.declaration.body.statements,
+            "_rootShapeParams",
+            "the emitted builder computes signed root scale and delegates to inferPrimitiveShapeParams",
+            ["scaleY", "return statement"],
+            statementName,
+        );
+        const scaleParam = root.declaration.parameters[0];
+        if (!scaleParam || !ts.isObjectBindingPattern(scaleParam.name)) {
+            this.context.contractError(
+                root.declaration,
+                "Expected _rootShapeParams parameter 0 to destructure { x, y, z }.",
+            );
+        }
+        const rootAxes = scaleParam.name.elements.map((element) =>
+            bindingElementKey(element),
+        );
+        if (rootAxes.join(",") !== "x,y,z") {
+            this.context.contractError(
+                scaleParam,
+                "Expected _rootShapeParams parameter 0 to bind x, y, z.",
+            );
+        }
+        const rootReturn = root.declaration.body.statements[1]!;
+        const rootCall =
+            ts.isReturnStatement(rootReturn) &&
+            rootReturn.expression &&
+            ts.isCallExpression(rootReturn.expression)
+                ? rootReturn.expression
+                : undefined;
+        if (
+            !rootCall ||
+            !sameSource(rootCall.expression, "inferPrimitiveShapeParams") ||
+            rootCall.arguments.length !== 7
+        ) {
+            this.context.contractError(
+                rootReturn,
+                "Expected _rootShapeParams to return inferPrimitiveShapeParams(type, options, min, max, scaleX, scaleY, scaleZ).",
+            );
+        }
+        const endpointX = this.context.numericParameterDefault(
+            infer.declaration,
+            7,
+            "endpointX",
+        );
+        const endpointZ = this.context.numericParameterDefault(
+            infer.declaration,
+            8,
+            "endpointZ",
+        );
+        this.context.assertStatementInventory(
+            infer.declaration,
+            infer.declaration.body.statements,
+            "inferPrimitiveShapeParams",
+            "the emitted shape helpers restate the primitive parameter derivations",
+            ["extents", "params", "if statement", "return statement"],
+            statementName,
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(infer.declaration, "params"),
+            "{ center: options.center, rotation: options.rotation }",
+            "inferPrimitiveShapeParams initial params",
+        );
+        const branch = infer.declaration.body.statements[2]!;
+        if (
+            !ts.isIfStatement(branch) ||
+            !ts.isBlock(branch.thenStatement) ||
+            !branch.elseStatement ||
+            !ts.isIfStatement(branch.elseStatement) ||
+            !ts.isBlock(branch.elseStatement.thenStatement) ||
+            branch.elseStatement.elseStatement !== undefined
+        ) {
+            this.context.contractError(
+                branch,
+                "Expected inferPrimitiveShapeParams to branch on SPHERE/BOX and CAPSULE/CYLINDER.",
+            );
+        }
+        this.context.assertExpressionShape(
+            branch.expression,
+            "type === PhysicsShapeType.SPHERE || type === PhysicsShapeType.BOX",
+            "inferPrimitiveShapeParams SPHERE/BOX branch",
+        );
+        this.context.assertExpressionShape(
+            branch.elseStatement.expression,
+            "type === PhysicsShapeType.CAPSULE || type === PhysicsShapeType.CYLINDER",
+            "inferPrimitiveShapeParams CAPSULE/CYLINDER branch",
+        );
+        const sphereBoxStmts = branch.thenStatement.statements;
+        if (
+            sphereBoxStmts.length !== 2 ||
+            !ts.isIfStatement(sphereBoxStmts[0]!) ||
+            !ts.isBlock(sphereBoxStmts[0].thenStatement) ||
+            !sphereBoxStmts[0].elseStatement ||
+            !ts.isBlock(sphereBoxStmts[0].elseStatement)
+        ) {
+            this.context.contractError(
+                branch.thenStatement,
+                "Expected SPHERE/BOX branch to assign radius/extents and then center.",
+            );
+        }
+        this.context.assertExpressionShape(
+            sphereBoxStmts[0].expression,
+            "type === PhysicsShapeType.SPHERE",
+            "inferPrimitiveShapeParams SPHERE guard",
+        );
+        const derivedOverride = (
+            owner: ts.Node,
+            property: string,
+            operator: ts.SyntaxKind = ts.SyntaxKind.EqualsToken,
+        ): ts.Expression => {
+            const assignment = this.context
+                .findNodes(owner, ts.isBinaryExpression)
+                .find(
+                    (candidate) =>
+                        candidate.operatorToken.kind === operator &&
+                        this.context.expressionMatchesShape(
+                            candidate.left,
+                            `params.${property}`,
+                        ),
+                );
+            if (!assignment) {
+                return this.context.contractError(
+                    owner,
+                    `Expected inferPrimitiveShapeParams to assign params.${property}.`,
+                );
+            }
+            if (operator === ts.SyntaxKind.QuestionQuestionEqualsToken) {
+                return assignment.right;
+            }
+            const derived = this.context.nullishDefault(assignment.right);
+            if (!derived) {
+                return this.context.contractError(
+                    assignment.right,
+                    `Expected inferPrimitiveShapeParams to derive params.${property} behind an option '??'.`,
+                );
+            }
+            return derived.right;
+        };
         const axes = ["x", "y", "z"] as const;
         const scalar = (cpp: string): PinnedBinding => ({
             cpp,
             type: "scalar",
         });
-        const bindings = new Map<string, PinnedBinding>([
-            // The prelude reads the mesh; every case reads the prelude.
-            ...axes.map((axis): [string, PinnedBinding] => [
-                `node.scaling.${axis}`,
-                scalar(`static_cast<double>(scaling.${axis})`),
+        const rootLowerer = new PinnedNumericLowerer(root.file, {
+            bindings: new Map<string, PinnedBinding>([
+                ...axes.map((axis): [string, PinnedBinding] => [
+                    axis,
+                    scalar(`static_cast<double>(scaling.${axis})`),
+                ]),
+                ["scaleY", scalar("signed_scale_y")],
+                ["applyNodeScale", { cpp: "apply_node_scale", type: "bool" }],
             ]),
-            ["node.boundMin", { cpp: "box.present", type: "bool" }],
-            ["node.boundMax", { cpp: "box.present", type: "bool" }],
-            ...PRELUDE_SCALARS.map(
-                ([pinned, field]): [string, PinnedBinding] => [
-                    pinned,
-                    scalar(`shape.${field}`),
-                ],
-            ),
-            ...axes.flatMap((axis, index): Array<[string, PinnedBinding]> => [
-                [`min[${index}]`, scalar(`shape.minimum.${axis}`)],
-                [`max[${index}]`, scalar(`shape.maximum.${axis}`)],
-            ]),
-            // `extents.x` resolves through this one: the translator appends
-            // the member to a `vec3` binding, so the three component
-            // spellings would be the same text stated twice.
-            ["extents", { cpp: "shape.extents", type: "vec3" }],
-            // The CAPSULE case's own local, which its two points read back.
-            // The emitted `capsule_shape` declares it where the pin does,
-            // and no other case names one.
-            ["radius", scalar("radius")],
-        ]);
-        const lowerer = new PinnedNumericLowerer(file, {
-            bindings,
             calls: new Map(),
         });
-        const vector = (expression: ts.Expression): string => {
-            const unwrapped = this.context.unwrapExpression(expression);
-            if (!ts.isObjectLiteralExpression(unwrapped)) {
-                return lowerer.expression(unwrapped);
-            }
-            return `Vec3d{${lowerObjectComponents(
-                this.context,
-                lowerer,
-                unwrapped,
-                [...axes],
-            ).join(", ")}}`;
-        };
-        const firstBound = declaration.body.statements.findIndex(
-            (statement) =>
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.some((local) =>
-                    sameSource(local.name, "min"),
-                ),
+        const signedScaleY = rootLowerer.expression(
+            this.context.variableInitializer(root.declaration, "scaleY"),
         );
-        const prelude = lowerPinnedBody(
-            file,
-            declaration.body.statements.slice(1, firstBound),
-            {
-                bindings: new Map([
-                    ...bindings,
+        const rootScaleExprs = [4, 5, 6].map((index) =>
+            rootLowerer.expression(rootCall.arguments[index]!),
+        );
+        const makeInferLowerer = (
+            extra: readonly (readonly [string, PinnedBinding])[] = [],
+        ) =>
+            new PinnedNumericLowerer(infer.file, {
+                bindings: new Map<string, PinnedBinding>([
                     ...PRELUDE_SCALARS.map(
                         ([pinned, field]): [string, PinnedBinding] => [
                             pinned,
                             scalar(`shape.${field}`),
                         ],
                     ),
+                    ...axes.flatMap(
+                        (axis, index): Array<[string, PinnedBinding]> => [
+                            [`min[${index}]`, scalar(`shape.minimum.${axis}`)],
+                            [`max[${index}]`, scalar(`shape.maximum.${axis}`)],
+                        ],
+                    ),
+                    ["extents", { cpp: "shape.extents", type: "vec3" }],
                     [
-                        "applyNodeScale",
-                        { cpp: "apply_node_scale", type: "bool" },
+                        "endpointX",
+                        scalar(this.context.doubleLiteral(endpointX)),
                     ],
+                    [
+                        "endpointZ",
+                        scalar(this.context.doubleLiteral(endpointZ)),
+                    ],
+                    ...extra,
                 ]),
                 calls: new Map(),
-                statement: (statement, numeric, indent) => {
-                    if (!ts.isVariableStatement(statement)) return undefined;
-                    const local = statement.declarationList.declarations[0]!;
-                    if (ts.isObjectBindingPattern(local.name)) {
-                        this.context.assertExpressionShape(
-                            local.initializer!,
-                            "node.scaling",
-                            "Aggregate scale source",
-                        );
-                        return local.name.elements.map((element) => {
-                            const axis = bindingElementKey(element);
-                            const field = PRELUDE_SCALARS.find(([name]) =>
-                                sameSource(element.name, name),
-                            )?.[1];
-                            if (!field || axis === undefined)
-                                return this.context.contractError(
-                                    element,
-                                    "Unknown aggregate scale lane.",
-                                );
-                            return `${indent}shape.${field} = static_cast<double>(scaling.${axis});`;
-                        });
-                    }
-                    if (sameSource(local.name, "scaleYMagnitude"))
-                        return [
-                            `${indent}shape.scale_y_magnitude = ${numeric.expression(local.initializer!)};`,
-                        ];
-                    return undefined;
-                },
-            },
-        );
+            });
+        const lowerer = makeInferLowerer();
+        const vector = (
+            expression: ts.Expression,
+            numeric = lowerer,
+        ): string => {
+            const unwrapped = this.context.unwrapExpression(expression);
+            if (!ts.isObjectLiteralExpression(unwrapped)) {
+                return numeric.expression(unwrapped);
+            }
+            return `Vec3d{${lowerObjectComponents(
+                this.context,
+                numeric,
+                unwrapped,
+                [...axes],
+            ).join(", ")}}`;
+        };
+        const buildLowerer = new PinnedNumericLowerer(build.file, {
+            bindings: new Map<string, PinnedBinding>([
+                ["node.boundMin", { cpp: "box.present", type: "bool" }],
+                ["node.boundMax", { cpp: "box.present", type: "bool" }],
+            ]),
+            calls: new Map(),
+        });
         const boundVector = (name: "min" | "max"): string => {
             const member = name === "min" ? "minimum" : "maximum";
             const initializer = this.context.variableInitializer(
-                declaration,
+                build.declaration,
                 name,
             );
             const split = this.context.nullishDefault(initializer);
@@ -413,7 +569,7 @@ export class PhysicsLowerer {
                         "literal fallback.",
                 );
             }
-            const present = lowerer.expression(split.left);
+            const present = buildLowerer.expression(split.left);
             return `Vec3d{${axes
                 .map(
                     (axis, index) =>
@@ -422,56 +578,61 @@ export class PhysicsLowerer {
                         this.context.doubleLiteral(
                             this.context.numericValue(
                                 fallback.elements[index]!,
-                                file,
+                                build.file,
                             ),
                         ),
                 )
                 .join(", ")}}`;
         };
-        const sphereCenter = vector(
-            this.shapeCaseValue(declaration, "SPHERE", "center"),
+        const sphereRadius = lowerer.expression(
+            derivedOverride(sphereBoxStmts[0].thenStatement, "radius"),
         );
-        const boxCenter = vector(
-            this.shapeCaseValue(declaration, "BOX", "center"),
+        const boxExtents = vector(
+            derivedOverride(sphereBoxStmts[0].elseStatement, "extents"),
         );
-        if (sphereCenter !== boxCenter) {
-            this.context.contractError(
-                declaration,
-                "Expected the SPHERE and BOX cases to state the same " +
-                    "centre. They share one emitted helper, so a pin that " +
-                    "gives them different centres has to split it.",
-            );
-        }
-        // A capsule declares a local its two points read back and a
-        // cylinder declares none, so the locals come from the clause rather
-        // than from a hoist that would have to move if the pin added one.
+        const center = vector(
+            derivedOverride(
+                sphereBoxStmts[1]!,
+                "center",
+                ts.SyntaxKind.QuestionQuestionEqualsToken,
+            ),
+        );
+        const segmentBlock = branch.elseStatement.thenStatement;
+        const segmentDecls = this.context.findNodes(
+            segmentBlock,
+            ts.isVariableDeclaration,
+        );
         const segment = (caseName: "CAPSULE" | "CYLINDER"): string => {
-            const clause = this.shapeCaseClause(declaration, caseName);
-            const locals = this.context
-                .findNodes(clause, ts.isVariableDeclaration)
+            const isCapsule = caseName === "CAPSULE";
+            const segLowerer = makeInferLowerer([
+                [
+                    "type === PhysicsShapeType.CAPSULE",
+                    {
+                        cpp: isCapsule ? "true" : "false",
+                        type: "bool",
+                        staticBoolean: isCapsule,
+                    },
+                ],
+            ]);
+            const locals = segmentDecls
                 .map((local) => {
                     if (!ts.isIdentifier(local.name) || !local.initializer) {
                         return this.context.contractError(
                             local,
-                            `Expected the ${caseName} case's local to be a ` +
-                                "named initialized binding.",
+                            `Expected the ${caseName} local to be a named initialized binding.`,
                         );
                     }
-                    return (
-                        `    const double ${local.name.text} = ` +
-                        `${lowerer.expression(local.initializer)};
-`
-                    );
+                    const expr = segLowerer.expression(local.initializer);
+                    segLowerer.bindLocal(local.name, scalar(local.name.text));
+                    return `    const double ${local.name.text} = ${expr};\n`;
                 })
                 .join("");
-            const value = (property: string): ts.Expression =>
-                this.shapeCaseValue(declaration, caseName, property);
             return `PinnedSegmentShape ${caseName.toLowerCase()}_shape(
     const PinnedShapeBounds& shape) {
 ${locals}    return PinnedSegmentShape{
-        ${lowerer.expression(value("radius"))},
-        ${vector(value("pointA"))},
-        ${vector(value("pointB"))}};
+        ${segLowerer.expression(derivedOverride(segmentBlock, "radius"))},
+        ${vector(derivedOverride(segmentBlock, "pointA"), segLowerer)},
+        ${vector(derivedOverride(segmentBlock, "pointB"), segLowerer)}};
 }`;
         };
         return `struct PinnedShapeBounds {
@@ -492,28 +653,29 @@ PinnedShapeBounds pinned_shape_bounds(
     const MeshBounds& box,
     const Vec3& scaling, bool apply_node_scale = true) {
     PinnedShapeBounds shape{};
-${prelude}
+    const double signed_scale_y = ${signedScaleY};
+    shape.scale_x = ${rootScaleExprs[0]};
+    shape.scale_y = ${rootScaleExprs[1]};
+    shape.scale_z = ${rootScaleExprs[2]};
     shape.minimum = ${boundVector("min")};
     shape.maximum = ${boundVector("max")};
     shape.extents = ${vector(
-        this.context.variableInitializer(declaration, "extents"),
+        this.context.variableInitializer(infer.declaration, "extents"),
     )};
     return shape;
 }
 
 /** The centre the SPHERE and BOX cases both state. */
 Vec3d bounding_center(const PinnedShapeBounds& shape) {
-    return ${sphereCenter};
+    return ${center};
 }
 
 double sphere_radius(const PinnedShapeBounds& shape) {
-    return ${lowerer.expression(
-        this.shapeCaseValue(declaration, "SPHERE", "radius"),
-    )};
+    return ${sphereRadius};
 }
 
 Vec3d box_extents(const PinnedShapeBounds& shape) {
-    return ${vector(this.shapeCaseValue(declaration, "BOX", "extents"))};
+    return ${boxExtents};
 }
 
 ${segment("CAPSULE")}
@@ -794,77 +956,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         }
     }
 
-    /**
-     * The switch's own case set, and each case's own assignments.
-     *
-     * `shapeCaseValue` asks for the properties this port already names, so
-     * on its own it is blind in the direction a bump actually moves: a case
-     * the pin ADDS, or a `params.<property>` it starts assigning inside an
-     * existing one, is silently dropped. That is precisely the class of
-     * change 1.25.0 made, and it surfaced only because the three helpers it
-     * replaced were deleted. Here it fails by name instead.
-     *
-     * `rotation` is listed for BOX and SPHERE because the emitted box passes
-     * the pin's own identity quaternion: it is an aggregate option this port
-     * refuses, so what has to hold is that the pin still derives nothing for
-     * it -- a case that started computing a rotation would need the emitted
-     * shape to carry one.
-     */
-    private assertShapeParamsCases(declaration: ts.FunctionDeclaration): void {
-        const expected = new Map<string, readonly string[]>([
-            ["SPHERE", ["radius", "center"]],
-            ["BOX", ["extents", "center"]],
-            ["CAPSULE", ["radius", "pointA", "pointB"]],
-            ["CYLINDER", ["radius", "pointA", "pointB"]],
-        ]);
-        const clauses = this.context.findNodes(declaration, ts.isCaseClause);
-        const cases = clauses.map((clause) => this.shapeCaseName(clause));
-        if (
-            cases.length !== expected.size ||
-            cases.some((name) => !expected.has(name))
-        ) {
-            this.context.contractError(
-                declaration,
-                `${buildShapeParams} switches on [${cases.join(", ")}]; ` +
-                    "the emitted aggregate serves exactly " +
-                    `[${[...expected.keys()].join(", ")}], so a case the ` +
-                    "pin adds must be read and re-emitted rather than " +
-                    "falling through to the primitive-shape refusal.",
-            );
-        }
-        for (const [index, clause] of clauses.entries()) {
-            const name = cases[index]!;
-            const assigned = this.context
-                .findNodes(clause, ts.isBinaryExpression)
-                .filter(
-                    (candidate) =>
-                        candidate.operatorToken.kind ===
-                        ts.SyntaxKind.EqualsToken,
-                )
-                .map((candidate) => this.context.propertyPath(candidate.left))
-                .filter(
-                    (path): path is string[] =>
-                        path !== undefined && path[0] === "params",
-                )
-                .map((path) => path.slice(1).join("."));
-            const wanted = expected.get(name)!;
-            const extra = assigned.filter((key) => !wanted.includes(key));
-            const missing = wanted.filter((key) => !assigned.includes(key));
-            if (extra.length === 0 && missing.length === 0) continue;
-            this.context.contractError(
-                clause,
-                `The ${name} case assigns [${assigned.join(", ")}]; the ` +
-                    `emitted shape reads [${wanted.join(", ")}]. ` +
-                    (missing.length > 0
-                        ? `Unassigned: ${missing.join(", ")}. `
-                        : "") +
-                    (extra.length > 0 ? `Unread: ${extra.join(", ")}. ` : "") +
-                    "A parameter the pin derives and this port does not read " +
-                    "ships whatever the emitted shape hardcodes instead.",
-            );
-        }
-    }
-
     private shapeCaseName(clause: ts.CaseClause): string {
         const path = this.context.propertyPath(clause.expression);
         if (path?.length !== 2 || path[0] !== "PhysicsShapeType")
@@ -896,49 +987,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             );
         }
         return clause;
-    }
-
-    /**
-     * The DERIVED side of `params.<property> = <override> ?? <derived>`.
-     *
-     * The override is an aggregate option this port refuses at generation,
-     * so what an emitted shape uses is always the right arm -- and reading
-     * it through the `??` is what makes a pin that stopped deriving the
-     * value fail here instead of quietly keeping the old default.
-     */
-    private shapeCaseValue(
-        declaration: ts.FunctionDeclaration,
-        caseName: string,
-        property: string,
-    ): ts.Expression {
-        const clause = this.shapeCaseClause(declaration, caseName);
-        const assignment = this.context
-            .findNodes(clause, ts.isBinaryExpression)
-            .find(
-                (candidate) =>
-                    candidate.operatorToken.kind ===
-                        ts.SyntaxKind.EqualsToken &&
-                    this.context.expressionMatchesShape(
-                        candidate.left,
-                        `params.${property}`,
-                    ),
-            );
-        if (!assignment) {
-            this.context.contractError(
-                clause,
-                `Expected the ${caseName} case to assign ` +
-                    `params.${property}.`,
-            );
-        }
-        const derived = this.context.nullishDefault(assignment.right);
-        if (!derived) {
-            this.context.contractError(
-                assignment.right,
-                `Expected the ${caseName} case to derive ` +
-                    `params.${property} behind an option '??'.`,
-            );
-        }
-        return derived.right;
     }
 
     /**
@@ -984,15 +1032,30 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 "!Number.isFinite(stepMs) || stepMs <= 0",
                 "Math.min(stepMs, MAX_STEP_MS) / 1000",
                 // Which bodies each phase touches; the template restates
-                // all three predicates, and the whole pre-step gate --
+                // the pre-step gate and dynamic post-step gate --
                 // DISABLED skips, and only an ANIMATED (kinematic) or
                 // explicitly pre-stepped body syncs.
                 "b._prestepType !== PhysicsPrestepType.DISABLED",
                 "b._prestepType !== PhysicsPrestepType.DISABLED && " +
                     "(b.motionType === (PhysicsMotionType.ANIMATED as number) " +
                     "|| b._preStep)",
-                "b._prestepType === PhysicsPrestepType.ACTION",
                 "b.motionType === (PhysicsMotionType.DYNAMIC as number)",
+            ],
+        ],
+        [
+            "setPhysicsBodyPrestepType",
+            [
+                "type === PhysicsPrestepType.ACTION",
+                "type !== PhysicsPrestepType.DISABLED",
+            ],
+        ],
+        [
+            "submitPrestep",
+            [
+                "body._prestepType === PhysicsPrestepType.TELEPORT",
+                "isNativePose(pose)",
+                "hknp.HP_Body_SetQTransform(handle, pose)",
+                "hknp.HP_Body_SetTargetQTransform(handle, pose)",
             ],
         ],
         [
@@ -1046,12 +1109,8 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         [
             // The motion-type mapping the generated body factory performs.
             // Upstream does not pass its own enum to the solver either.
-            "createPhysicsBody",
-            [
-                "hknp.MotionType.STATIC",
-                "hknp.MotionType.KINEMATIC",
-                "hknp.MotionType.DYNAMIC",
-            ],
+            "nativeMotionType",
+            ["native.STATIC", "native.KINEMATIC", "native.DYNAMIC"],
         ],
         [
             // `setPhysicsBodyMass` keeps the shape-derived tensor and
@@ -1085,7 +1144,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             // The four phases of a frame. A reordering is invisible in
             // every single expression and changes every frame.
             "_stepWorld",
-            ["_syncNodeToBodyTarget", "HP_World_Step", "_syncBodyToNode"],
+            ["_syncNodeToBody", "HP_World_Step", "_syncBodyToNode"],
         ],
         [
             // Upstream comments this ordering because it is observable:
@@ -1114,12 +1173,15 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
     ];
 
     private pinnedDeclaration(symbolName: string): ts.FunctionDeclaration {
-        return this.context.functionDeclaration(
+        const module =
             symbolName === "setPhysicsBodyMassProperties"
                 ? massModule
-                : havokModule,
-            symbolName,
-        ).declaration;
+                : symbolName === "nativeMotionType"
+                  ? bodyStateModule
+                  : symbolName === "submitPrestep"
+                    ? nativePoseModule
+                    : havokModule;
+        return this.context.functionDeclaration(module, symbolName).declaration;
     }
 
     /**
@@ -1351,16 +1413,9 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 "if statement",
                 // const dt = <MAX_STEP_MS clamp>;
                 "variable statement",
-                // the floating-origin arm, which RETURNS: a region-stepped world
-                // runs neither the prestep gate below nor the after-step hooks
+                // the floating-origin / single-world step branch
                 "if statement",
-                // the pre-step sync loop
-                "for statement",
-                // hknp.HP_World_Step(hkWorld, dt);
-                "expression statement",
-                // the post-step sync loop
-                "for statement",
-                // the after-step hooks
+                // the after-step hooks (run after both branches)
                 "if statement",
             ],
         ],
@@ -1377,8 +1432,10 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 "variable statement",
                 // the primitive-shape build, and its refusal
                 "if statement",
-                // const body = createPhysicsBody(...);
+                // let body: PhysicsBody;
                 "variable statement",
+                // try { body = createPhysicsBody(...); } catch ...
+                "other statement",
                 // setPhysicsBodyShape(world, body, shape);
                 "expression statement",
                 // const friction = options.friction ?? 0.2;
@@ -1402,11 +1459,13 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 // const thinBody = world._thin?.create(...);
                 "variable statement",
                 "if statement",
-                // const hkMotion = <the three-arm motion-type mapping>;
+                // const hkMotion = nativeMotionType(hknp, motionType);
                 "variable statement",
+                // if (motionType === PhysicsMotionType.DYNAMIC) validateWritable
+                "if statement",
                 // const hkBody = hknp.HP_Body_Create()[1];
                 "variable statement",
-                // the body record itself
+                // const body = createHavokBodyState(...);
                 "variable statement",
                 // hknp.HP_Body_SetMotionType(hkBody, hkMotion);
                 "expression statement",
@@ -1414,6 +1473,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 "if statement",
                 // world._bodies.push(body);
                 "expression statement",
+                // world._events?.add(body);
                 "expression statement",
                 // return body;
                 "return statement",
@@ -1462,55 +1522,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         ],
     ];
 
-    /**
-     * The prelude's own declaration inventory, in the pin's order.
-     *
-     * The emitted builder assigns each term in that order, so every read
-     * reaches a written field. A pin that reorders them, or adds one the
-     * emitted struct has no lane for, fails here rather than emitting a
-     * builder that reads an uninitialised one.
-     */
-    private assertShapeParamsPrelude(
-        declaration: ts.FunctionDeclaration,
-    ): void {
-        this.context.assertStatementInventory(
-            declaration,
-            declaration.body!.statements,
-            buildShapeParams,
-            "the emitted builder restates each term in that order",
-            [
-                "params",
-                "",
-                "if (!applyNodeScale)",
-                "scaleYMagnitude",
-                "expression statement",
-                "expression statement",
-                "expression statement",
-                "min",
-                "max",
-                "extents",
-                "expression statement",
-                "expression statement",
-                "switch statement",
-                "return statement",
-            ],
-            (statement: ts.Statement) =>
-                ts.isVariableStatement(statement)
-                    ? statement.declarationList.declarations
-                          .map((entry) =>
-                              ts.isIdentifier(entry.name)
-                                  ? entry.name.text
-                                  : "",
-                          )
-                          .join(", ")
-                    : ts.isIfStatement(statement)
-                      ? `if (${statement.expression.getText()})`
-                      : ts.isSwitchStatement(statement)
-                        ? "switch statement"
-                        : statementKind(statement),
-        );
-    }
-
     public lowerPhysics(options: PhysicsLoweringOptions = {}): LoweredSource {
         this.assertPinnedContracts();
         const trigger = options.trigger === true;
@@ -1536,6 +1547,19 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         `,
             "mass dispatch and write order",
         );
+        const detachBody = this.context.functionDeclaration(
+            havokModule,
+            "detachNativeBody",
+        ).declaration;
+        this.context.assertStatementShapes(
+            detachBody,
+            detachBody.body!.statements,
+            `
+      body._actionVelocityPending = undefined;
+      hknp.HP_World_RemoveBody(body._region?._world ?? hkWorld, body._hkBody);
+    `,
+            "physics body detach and region removal order",
+        );
         const removeBody = this.context.functionDeclaration(
             havokModule,
             "removePhysicsBody",
@@ -1548,7 +1572,8 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
       const i = bodies.indexOf(body);
       if (i < 0) { return; }
       bodies.splice(i, 1);
-      hknp.HP_World_RemoveBody(hkWorld, body._hkBody);
+      body._removed = true;
+      detachNativeBody(hknp, hkWorld, body);
       if (!world._events?.remove(body)) { hknp.HP_Body_Release(body._hkBody); }
     `,
             "physics body removal and release order",
@@ -1561,7 +1586,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             ? lowerPhysicsContainer(this.context)
             : undefined;
         const viewer = options.viewer
-            ? lowerPhysicsViewer(this.context)
+            ? lowerPhysicsViewer(this.context, floatingOrigin)
             : undefined;
         const constraints = options.constraints
             ? lowerPhysicsConstraints(this.context)
@@ -1621,7 +1646,10 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         const floatingOriginRadius = this.floatingOriginRadius();
         const gravity = this.defaultGravity();
         const defaults = this.aggregateMaterialDefaults();
-        const shapeTypes = this.enumMembers("PhysicsShapeType");
+        const shapeTypes = this.enumMembers(
+            "PhysicsShapeType",
+            primitiveShapeParamsModule,
+        );
         const motionTypes = this.enumMembers(
             "PhysicsMotionType",
             motionTypesModule,
@@ -1632,6 +1660,93 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         );
         const shapeParams = this.lowerShapeParams();
         const primitiveHandle = this.lowerPrimitiveShapeHandle();
+        const floatingOriginUnsupportedCode = pinnedErrorCodeOf(
+            this.context,
+            "${a0} is not supported on a floating-origin physics world.",
+        );
+        const physicsFiniteF32 = lowerPinnedFunction(
+            this.context,
+            nativePoseModule,
+            "isFiniteFloat32",
+            [{ pinned: "value", cpp: "value", kind: "number" }],
+            {
+                cppName: "physics_is_finite_f32",
+                returns: {
+                    type: "bool",
+                    value: (numeric, expr) => numeric.expression(expr!),
+                },
+            },
+        );
+        const unitQuatDecl = this.context.functionDeclaration(
+            nativePoseModule,
+            "isUnitQuaternion",
+        );
+        const unitQuatBody = lowerPinnedBody(
+            unitQuatDecl.file,
+            unitQuatDecl.declaration.body!.statements,
+            {
+                bindings: new Map<string, PinnedBinding>([
+                    ["q", { cpp: "q", type: "f64-buffer" }],
+                ]),
+                calls: new Map(),
+                statement(statement, numeric, indent) {
+                    if (
+                        ts.isVariableStatement(statement) &&
+                        statement.declarationList.declarations.length === 1
+                    ) {
+                        const local =
+                            statement.declarationList.declarations[0]!;
+                        if (
+                            ts.isArrayBindingPattern(local.name) &&
+                            local.name.elements.length === 4 &&
+                            local.initializer
+                        ) {
+                            const lines: string[] = [];
+                            local.name.elements.forEach((el, idx) => {
+                                if (
+                                    ts.isBindingElement(el) &&
+                                    ts.isIdentifier(el.name)
+                                ) {
+                                    numeric.bindLocal(el.name, {
+                                        cpp: el.name.text,
+                                        type: "scalar",
+                                    });
+                                    lines.push(
+                                        `${indent}const double ${el.name.text} = q[${idx}];`,
+                                    );
+                                }
+                            });
+                            return lines;
+                        }
+                    }
+                    return undefined;
+                },
+                returnValue: (expr, numeric) => numeric.expression(expr!),
+            },
+        );
+        const physicsUnitQuat = `// ${this.context.provenance(nativePoseModule, "isUnitQuaternion")}
+bool physics_is_unit_quat(const std::array<double, 4>& q) {
+${unitQuatBody}
+}`;
+        const nativePoseDecl = this.context.functionDeclaration(
+            nativePoseModule,
+            "isNativePose",
+        ).declaration;
+        this.context.assertStatementShapes(
+            nativePoseDecl,
+            nativePoseDecl.body!.statements,
+            "return pose[0].every(isFiniteFloat32) && isUnitQuaternion(pose[1]);",
+            "Native pose representability check",
+        );
+        const physicsNativePose = `${physicsFiniteF32}
+${physicsUnitQuat}
+// ${this.context.provenance(nativePoseModule, "isNativePose")}
+[[nodiscard]] bool physics_is_native_pose(const pal::PhysicsTransform& pose) {
+    return physics_is_finite_f32(pose.position[0]) &&
+           physics_is_finite_f32(pose.position[1]) &&
+           physics_is_finite_f32(pose.position[2]) &&
+           physics_is_unit_quat(pose.rotation);
+}`;
 
         const enumeratorList = (members: Map<string, number>): string =>
             [...members]
@@ -1849,6 +1964,8 @@ struct PhysicsBody {
     PhysicsMotionType motion_type = PhysicsMotionType::STATIC;
     PhysicsPrestepType prestep_type = PhysicsPrestepType::TELEPORT;
     bool pre_step = false;
+    bool action_velocity_pending = false;
+    bool action_rejected_warned = false;
 ${
     floatingOrigin
         ? `    /**
@@ -1959,6 +2076,7 @@ struct PhysicsWorld {
 ${
     thin
         ? `    bool thin_enabled = false;
+    bool thin_teleport = true;
     bool thin_advanced = false;
     std::unordered_map<std::uint32_t, ThinPhysicsState> thin_states;
 `
@@ -2047,7 +2165,7 @@ ${
 std::optional<PhysicsBodyInstance> resolve_physics_thin_instance(PhysicsWorldHandle world, double native_id);
 std::optional<Vec3d> physics_thin_center(PhysicsWorldHandle world, PhysicsBody body, pal::PhysicsBodyHandle native_body, const std::array<double, 3>& local_center);
 std::optional<std::vector<float>> physics_thin_world_matrix(PhysicsWorldHandle world, PhysicsBody body, pal::PhysicsBodyHandle native_body);
-void enable_havok_thin_instance_physics(PhysicsWorldHandle world);
+void enable_havok_thin_instance_physics(PhysicsWorldHandle world, bool enable_teleport = true);
 void enable_havok_thin_instance_advanced_physics(PhysicsWorldHandle world);
 `
         : ""
@@ -2276,6 +2394,15 @@ struct PhysicsNodePose {
     return PhysicsNodePose{mesh.position, mesh.rotation_quaternion};
 }
 
+[[nodiscard]] const std::string& physics_node_label(
+    const Engine& engine,
+    const PhysicsNodeRef& node) {
+    if (const auto* transform_node = std::get_if<TransformNodeHandle>(&node)) {
+        return ${recordAt("engine.transform_nodes", "*transform_node")}.name;
+    }
+    return ${recordAt("engine.meshes", "std::get<MeshHandle>(node)")}.name;
+}
+
 /**
  * The pin's \`node.position.set(...)\` / \`node.rotationQuaternion.set(...)\`
  * pair, on whichever arena the body's node lives in.
@@ -2317,6 +2444,8 @@ void write_node_pose(
     };
 }
 
+${physicsNativePose}
+
 /** \`_syncBodyToNode\`: the integrated pose written back onto the node. */
 ${thin?.helpers ?? ""}
 void physics_release_native_body([[maybe_unused]] PhysicsWorld& world, pal::PhysicsBodyHandle handle) {
@@ -2349,10 +2478,46 @@ ${
         transform_rotation(transform));
 }
 
-/** \`_syncNodeToBody\` / \`_syncNodeToBodyTarget\`. */
+/** \`submitPrestep\` ACTION arm: check range and native pose, hold ANIMATED on failure, warn once. */
+void submit_action_prestep(
+    const Engine& engine,
+    PhysicsBody& body,
+    const pal::PhysicsTransform& transform,
+    std::optional<double> region_limit = std::nullopt) {
+    const double x = transform.position[0];
+    const double y = transform.position[1];
+    const double z = transform.position[2];
+    const bool outside_region =
+        region_limit.has_value() &&
+        ((x * x + y * y + z * z) > (*region_limit * *region_limit));
+    if (!outside_region && physics_is_native_pose(transform)) {
+        pal::physics_body_set_target_transform(body.handle, transform);
+        body.action_velocity_pending = body.motion_type == PhysicsMotionType::ANIMATED;
+        body.action_rejected_warned = false;
+        return;
+    }
+    if (body.motion_type == PhysicsMotionType::ANIMATED) {
+        body.action_velocity_pending = false;
+        pal::physics_body_set_target_transform(
+            body.handle, pal::physics_body_get_transform(body.handle));
+    }
+    if (!body.action_rejected_warned) {
+        body.action_rejected_warned = true;
+        const char* reason = outside_region
+            ? "lies outside its floating-origin region and was ignored; use PhysicsPrestepType.TELEPORT or setPhysicsBodyTransform to move it across regions"
+            : "was rejected; Havok requires a Float32-representable position and a unit quaternion";
+        std::fprintf(
+            stderr,
+            "ACTION target for \\"%s\\" %s.\\n",
+            physics_node_label(engine, body.node).c_str(),
+            reason);
+    }
+}
+
+/** \`_syncNodeToBody\` / \`submitPrestep\`. */
 void sync_node_to_body(
     const Engine& engine,
-    const PhysicsBody& body,
+    PhysicsBody& body,
     bool as_target) {
 ${
     thin
@@ -2368,9 +2533,13 @@ ${
          pose.rotation.z, pose.rotation.w},
     };
     if (as_target) {
-        pal::physics_body_set_target_transform(body.handle, transform);
+        submit_action_prestep(engine, body, transform);
     } else {
         pal::physics_body_set_transform(body.handle, transform);
+        if (body.motion_type == PhysicsMotionType::ANIMATED && body.action_velocity_pending) {
+            body.action_velocity_pending = false;
+            pal::physics_body_set_target_transform(body.handle, pal::physics_body_get_transform(body.handle));
+        }
     }
 }
 
@@ -2378,7 +2547,7 @@ ${
     floatingOrigin
         ? `${floatingOriginNodeSettersCpp}
 
-${floatingOriginFunctionsCpp(this.context, motionTypes)}
+${floatingOriginFunctionsCpp(this.context, motionTypes, prestepTypes)}
 
 `
         : ""
@@ -2427,40 +2596,37 @@ void step_world(PhysicsWorld& world, double delta_ms) {
     // is where the renderer's delta reaches the physics layer. Recorded
     // raw, so world_step_seconds applies the pin's own gate and clamp to
     // it rather than reading a number that already went through them.
-    // Written ahead of the floating-origin arm because that arm RETURNS
-    // and world_step_seconds reads this either way.
     world.engine_delta_ms = delta_ms;
+    ProfileClock::time_point solved{};
 ${
     floatingOrigin
-        ? `
-    if (world.fo) {
+        ? `    if (world.fo) {
         fo_step_world(world, dt);
-        return;
-    }
-`
-        : ""
-}
-    Engine& engine = *world.engine;
-    for (const PhysicsBody& body : world.bodies) {
-        if (body.prestep_type != PhysicsPrestepType::DISABLED &&
-            (body.motion_type == PhysicsMotionType::ANIMATED ||
-             body.pre_step)) {
-            sync_node_to_body(
-                engine,
-                body,
-                body.prestep_type == PhysicsPrestepType::ACTION);
+        solved = profile ? ProfileClock::now() : ProfileClock::time_point{};
+    } else `
+        : "    "
+}{
+        Engine& engine = *world.engine;
+        for (PhysicsBody& body : world.bodies) {
+            if (body.prestep_type != PhysicsPrestepType::DISABLED &&
+                (body.motion_type == PhysicsMotionType::ANIMATED ||
+                 body.pre_step)) {
+                sync_node_to_body(
+                    engine,
+                    body,
+                    body.prestep_type == PhysicsPrestepType::ACTION);
+            }
+        }
+
+        pal::physics_world_step(world.handle, dt);
+        solved = profile ? ProfileClock::now() : ProfileClock::time_point{};
+
+        for (const PhysicsBody& body : world.bodies) {
+            if (body.motion_type == PhysicsMotionType::DYNAMIC) {
+                sync_body_to_node(engine, body);
+            }
         }
     }
-
-    pal::physics_world_step(world.handle, dt);
-    const auto solved = profile ? ProfileClock::now() : ProfileClock::time_point{};
-
-    for (const PhysicsBody& body : world.bodies) {
-        if (body.motion_type == PhysicsMotionType::DYNAMIC) {
-            sync_body_to_node(engine, body);
-        }
-    }
-
     const auto synchronized = profile ? ProfileClock::now() : ProfileClock::time_point{};
     physics_dispatch_after_step(world, dt);
     if (profile) {
@@ -2531,7 +2697,7 @@ PhysicsWorldHandle create_havok_world(Scene& scene, Vec3d gravity) {
 
 ${
     floatingOrigin
-        ? `${enableFloatingOriginCpp(this.context, motionTypes)}
+        ? `${enableFloatingOriginCpp(this.context, motionTypes, prestepTypes)}
 
 `
         : ""
@@ -2655,10 +2821,7 @@ ${
         ? `    if (!body.instance) {
         auto& world = physics_world_record(body.world);
         if (auto* state = thin_state(world, body.handle)) {
-            static_cast<void>(thin_update_carrier(world, *state));
-            auto matrices = thin_matrices(world, state->body.node);
-            for (std::size_t index = 0; index < state->handles.size(); ++index) thin_write_matrix(*state, matrices, static_cast<double>(index), native.position, native.rotation);
-            flush_thin_instances(*world.engine, std::get<MeshHandle>(state->body.node));
+            if (thin_stage_matrices(world, *state, &native)) thin_commit_matrices(world, *state);
         }
     }`
         : ""
@@ -2673,7 +2836,7 @@ double physics_native_set_angular_velocity(PhysicsNativeBody body, const js::Arr
     const auto lanes = physics_native_lanes<3>(velocity);
     physics_native_each(body, [&](auto handle) { pal::physics_body_set_angular_velocity(handle, lanes); }); return 0.0;
 }
-${lowerPhysicsBodyControls(this.context)}
+${lowerPhysicsBodyControls(this.context, { thin: thin !== undefined, floatingOrigin })}
 double physics_native_set_active(PhysicsNativeBody body, bool active) {
     physics_native_each(body, [&](auto handle) { pal::physics_body_set_active(handle, active); }); return 0.0;
 }
@@ -2695,6 +2858,16 @@ ${
     });`
         : `    pal::physics_body_set_motion_type(live.handle, pinned_motion_type(motion_type));`
 }
+    if (motion_type != PhysicsMotionType::ANIMATED && live.motion_type == PhysicsMotionType::ANIMATED) {
+        live.action_velocity_pending = false;
+${
+    thin
+        ? `        if (auto* state = thin_state(world, live.handle)) {
+            std::fill(state->pending_actions.begin(), state->pending_actions.end(), std::uint8_t{0});
+        }`
+        : ""
+}
+    }
     live.motion_type = motion_type;
 }
 
@@ -2811,7 +2984,13 @@ ${
         ? `std::optional<PhysicsBodyInstance> resolve_physics_thin_instance(PhysicsWorldHandle world, double native_id) { return thin_resolve(physics_world_record(world), native_id); }
 std::optional<Vec3d> physics_thin_center(PhysicsWorldHandle world, PhysicsBody body, pal::PhysicsBodyHandle native_body, const std::array<double, 3>& local_center) { return thin_com(physics_world_record(world), body, native_body, local_center); }
 std::optional<std::vector<float>> physics_thin_world_matrix(PhysicsWorldHandle world, PhysicsBody body, pal::PhysicsBodyHandle native_body) { return thin_matrix(physics_world_record(world), body, native_body); }
-void enable_havok_thin_instance_physics(PhysicsWorldHandle handle) { physics_world_record(handle).thin_enabled = true; }
+void enable_havok_thin_instance_physics(PhysicsWorldHandle handle, bool enable_teleport) {
+    auto& world = physics_world_record(handle);
+    if (!world.thin_enabled) {
+        world.thin_enabled = true;
+        world.thin_teleport = enable_teleport;
+    }
+}
 void enable_havok_thin_instance_advanced_physics(PhysicsWorldHandle handle) { physics_world_record(handle).thin_advanced = true; }
 `
         : ""
@@ -2828,25 +3007,26 @@ ${
 double physics_world_step_seconds(PhysicsWorldHandle handle) { return world_step_seconds(physics_world_record(handle)); }
 std::string physics_body_node_name(PhysicsBody body) {
     const auto& live = owning_body_record(body);
-    const auto& engine = *live.owner.lock()->engine;
-    return std::visit([&engine](const auto& node) -> std::string {
-        if constexpr (std::is_same_v<std::decay_t<decltype(node)>, MeshHandle>)
-            return ${recordAt("engine.meshes", "node")}.name;
-        else
-            return ${recordAt("engine.transform_nodes", "node")}.name;
-    }, live.node);
+    return physics_node_label(*live.owner.lock()->engine, live.node);
 }
 void remove_physics_body(PhysicsWorldHandle handle, PhysicsBody body) {
     auto& world = physics_world_record(handle);
     const auto found = std::find(world.bodies.begin(), world.bodies.end(), body);
     if (found == world.bodies.end()) return;
+${
+    floatingOrigin
+        ? `    const pal::PhysicsWorldHandle native_world = found->region ? found->region->_world : world.handle;
+`
+        : `    const pal::PhysicsWorldHandle native_world = world.handle;
+`
+}    found->action_velocity_pending = false;
     world.bodies.erase(found);
 ${
     thin
         ? `    thin_for_each(world, body.handle, [&](auto native_handle) {
-        pal::physics_world_remove_body(world.handle, native_handle);
+        pal::physics_world_remove_body(native_world, native_handle);
     });`
-        : `    pal::physics_world_remove_body(world.handle, body.handle);`
+        : `    pal::physics_world_remove_body(native_world, body.handle);`
 }
     if (!world.events || !physics_events_remove(world, *world.events, body)) physics_release_native_body(world, body.handle);
 }
@@ -2961,7 +3141,7 @@ void on_physics_collision(
     PhysicsWorldHandle handle,
     std::function<void(const PhysicsCollisionInfo&)> callback) {
     auto& state = physics_world_record(handle);
-    if (!state.collision_callbacks.empty()) { state.collision_callbacks.push_back(std::move(callback)); return; }
+${floatingOrigin ? `    if (state.fo) throw std::runtime_error("#${floatingOriginUnsupportedCode}");\n` : ""}    if (!state.collision_callbacks.empty()) { state.collision_callbacks.push_back(std::move(callback)); return; }
     ensure_physics_events(state);
     state.collision_callbacks.push_back(std::move(callback));
     on_physics_after_step(
@@ -3145,7 +3325,7 @@ ${
 void on_physics_trigger(
     PhysicsWorldHandle handle,
     std::function<void(const PhysicsTriggerInfo&)> callback) {
-    // \`registerTriggerDrain\`: the events are produced by the world step,
+${floatingOrigin ? `    if (physics_world_record(handle).fo) throw std::runtime_error("#${floatingOriginUnsupportedCode}");\n` : ""}    // \`registerTriggerDrain\`: the events are produced by the world step,
     // so they drain through the post-step hook rather than through a
     // channel of their own. The pin returns a disposer that splices the
     // drain back out; nothing reached calls it, so the registration is
@@ -3249,12 +3429,20 @@ ${
       shape.handle = *primitive;
     }
 
-    const PhysicsBody body = create_physics_body(
-        handle,
-        physics_node(mesh),
-        options.mass == 0.0 ? PhysicsMotionType::STATIC
-                            : PhysicsMotionType::DYNAMIC,
-        options.start_asleep);
+    PhysicsBody body{};
+    try {
+        body = create_physics_body(
+            handle,
+            physics_node(mesh),
+            options.mass == 0.0 ? PhysicsMotionType::STATIC
+                                : PhysicsMotionType::DYNAMIC,
+            options.start_asleep);
+    } catch (...) {
+        if (options.shape.value == 0) {
+            pal::physics_shape_release(shape.handle);
+        }
+        throw;
+    }
 
     // \`setPhysicsBodyShape\`, then the material, then the mass. The order
     // is the pin's and is observable: mass derives from the shape.

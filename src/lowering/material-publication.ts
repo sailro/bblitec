@@ -142,6 +142,10 @@ export function lowerMaterialPublication(
                             "src/shadow/pcf-shadow-task-hooks.ts",
                             "reconcilePcfCasters",
                         ],
+                        [
+                            "src/shadow/omni-shadow-task-hooks.ts",
+                            "reconcileOmniCasters",
+                        ],
                     ]);
                     return [];
                 }
@@ -184,7 +188,19 @@ export function lowerMaterialPublication(
         "src/scene/scene-runtime-build-hooks.ts",
         "materializeRuntimeMesh",
     );
-    const runtimeRemoval = runtime.declaration.body!.statements.find(
+    const retireRenderable = context.functionDeclaration(
+        "src/scene/scene-runtime-build-hooks.ts",
+        "retireMeshRenderable",
+    );
+    const runtimeRetireCall = runtime.declaration.body!.statements.find(
+        (node) =>
+            ts.isExpressionStatement(node) &&
+            context.expressionMatchesShape(
+                node.expression,
+                "retireMeshRenderable(scene, mesh, previousDisposers)",
+            ),
+    );
+    const runtimeRemoval = retireRenderable.declaration.body!.statements.find(
         (node) =>
             ts.isForStatement(node) &&
             context.expressionMatchesShape(node.condition!, "i >= 0") &&
@@ -209,7 +225,12 @@ export function lowerMaterialPublication(
             ts.isIfStatement(node) &&
             context.expressionMatchesShape(node.expression, "runtimeGroup"),
     );
-    if (!runtimeRemoval || !runtimeAppend || !runtimeTracked)
+    if (
+        !runtimeRetireCall ||
+        !runtimeRemoval ||
+        !runtimeAppend ||
+        !runtimeTracked
+    )
         context.contractError(
             runtime.declaration,
             "Expected completed runtime output publication.",

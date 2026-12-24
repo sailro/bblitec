@@ -15,6 +15,23 @@ export function lowerPhysicsEvents(
     context: LoweringContext,
     thin: boolean,
 ): string {
+    const noFo = context.functionDeclaration(
+        modulePath,
+        "assertNoFloatingOrigin",
+    ).declaration;
+    if (
+        noFo.body!.statements.length !== 1 ||
+        !ts.isIfStatement(noFo.body!.statements[0]!) ||
+        !context.expressionMatchesShape(
+            noFo.body!.statements[0].expression,
+            "world._fo",
+        )
+    ) {
+        context.contractError(
+            noFo,
+            "Expected assertNoFloatingOrigin to guard on world._fo.",
+        );
+    }
     const { file, declaration } = context.functionDeclaration(
         modulePath,
         "ensureHavokEventContext",

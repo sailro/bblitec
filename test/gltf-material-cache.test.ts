@@ -36,13 +36,8 @@ test("glTF material and extension image caches retain identities, null results a
         new LoweringContext(),
         doctoredContext(
             loaderModule,
-            "matExts.length ? [] : null",
-            "matExts.length > 1 ? [] : null",
-        ),
-        doctoredContext(
-            loaderModule,
-            "if (!texInfo || !extFetchImg)",
-            "if (!texInfo || !extFetchImg || sRGB)",
+            "if (!texInfo) {",
+            "if (!texInfo || sRGB) {",
         ),
         doctoredContext(
             loaderModule,
@@ -144,17 +139,17 @@ test("glTF material and extension image caches retain identities, null results a
         const upload = context.functionDeclaration(loaderModule, "uploadMeshes")
             .declaration.body!.statements;
         const first = upload.findIndex((statement) =>
-            statement.getText().startsWith("const extImageCache"),
+            statement.getText().startsWith("let extFetchImg"),
         );
         assert.ok(first >= 0);
         const extensionJs = transpileCommonJs(
             upload
-                .slice(first, first + 3)
+                .slice(first, first + 2)
                 .map((statement) => statement.getText())
                 .join("\n"),
             loaderModule,
         );
-        for (const count of [0, 1, 2]) {
+        {
             reads.length = 0;
             let uploads = 0,
                 wraps = 0;
@@ -177,7 +172,6 @@ test("glTF material and extension image caches retain identities, null results a
                 return texture;
             };
             const ext = createJavaScriptFunction(
-                "matExts",
                 "makeImageFetcher",
                 "json",
                 "binChunk",
@@ -187,7 +181,6 @@ test("glTF material and extension image caches retain identities, null results a
                 "wrapTex",
                 `${extensionJs}\nreturn extCtx;`,
             )(
-                Array(count).fill({}),
                 assembly.makeImageFetcher,
                 document,
                 {},
@@ -225,7 +218,6 @@ test("glTF material and extension image caches retain identities, null results a
                 }
             }
             extensions.push({
-                count,
                 reads: [...reads],
                 uploads,
                 wraps,
@@ -250,9 +242,8 @@ test("glTF material and extension image caches retain identities, null results a
         #include <bblite/ts_runtime.hpp>
         #include <fstream>
         namespace bbl {
-            using JsonObject = ts::JsonValue::Object;
             using JsonArray = ts::JsonValue::Array;
-            ${["const ts::JsonValue* optional(", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
+            ${["std::optional<ts::JsonValue> optional(", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
             ${contexts
                 .map(
                     (context, variant) => `namespace variant${variant} {
@@ -267,6 +258,7 @@ test("glTF material and extension image caches retain identities, null results a
                 ${lowerGltfExtensionImages(context)}
                 void check(const nlohmann::json& cases) {
                     const auto document = ts::JsonValue::from_native(cases.at("document"));
+                    const auto material_json = gltf_array_or_empty(document, "materials"), texture_json = gltf_array_or_empty(document, "textures");
                     const auto& expected = cases.at("rows")[${variant}];
                     std::vector<std::size_t> reads;
                     const auto resolve_image = [&](std::size_t index) -> GltfMaterialImage {
@@ -280,7 +272,7 @@ test("glTF material and extension image caches retain identities, null results a
                         const auto& request = cases.at("requests")[index];
                         const auto& wanted = expected.at("outputs")[index];
                         try {
-                            const auto core = assemble_gltf_material(document.as_object(), request.is_null() ? std::numeric_limits<std::size_t>::max() : request.get<std::size_t>(), image_cache, resolve_image);
+                            const auto core = assemble_gltf_material(material_json, texture_json, request.is_null() ? std::numeric_limits<std::size_t>::max() : request.get<std::size_t>(), image_cache, resolve_image);
                             if (request == 0) core_image = core._baseColorImage;
                             assert(wanted.at("error") == "" && core._alphaMode == wanted.at("alpha").get<std::string>());
                         } catch (const std::runtime_error& error) { assert(wanted.at("error") == error.what()); }
@@ -288,18 +280,18 @@ test("glTF material and extension image caches retain identities, null results a
                     assert(nlohmann::json(reads) == expected.at("reads"));
                     for (const auto& row : expected.at("extensions")) {
                         reads.clear(); unsigned uploads = 0, wraps = 0;
-                        auto fetch = make_gltf_extension_image_fetcher(document.as_object(), row.at("count").get<double>(), resolve_image);
+                        auto fetch = make_gltf_extension_image_fetcher(texture_json, resolve_image);
                         GltfTextureCache textures;
                         const auto cached = [&](GltfMaterialImage image, bool srgb) {
                             return gltf_cached_texture(textures, image, srgb, [&](GltfMaterialImage bitmap, bool encoded) {
-                                ++uploads; return GltfMaterialTexture{bitmap, encoded, std::nullopt, nullptr};
+                                ++uploads; return GltfMaterialTexture{bitmap, encoded, std::nullopt, std::nullopt};
                             });
                         };
                         for (std::size_t index = 0; index < cases.at("infos").size(); ++index) {
                             const auto info = ts::JsonValue::from_native(cases.at("infos")[index]);
                             const auto& wanted = row.at("selected")[index];
                             try {
-                                const auto value = gltf_extension_texture(GltfPbrValue{&info}, index % 2 == 1, fetch, cached,
+                                const auto value = gltf_extension_texture(GltfPbrValue{info}, index % 2 == 1, fetch, cached,
                                     [&](GltfMaterialTexture texture, const GltfPbrValue&) { ++wraps; return GltfPbrValue{texture}; });
                                 if (value.undefined()) assert(wanted.at("state") == "absent");
                                 else { assert(wanted.at("state") == "texture"); const auto& texture = value.texture();

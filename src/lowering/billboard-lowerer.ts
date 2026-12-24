@@ -30,12 +30,12 @@ const systemModule = "src/sprite/billboard-sprite.ts";
 const sceneModule = "src/sprite/billboard-scene.ts";
 const blendModule = "src/sprite/billboard-blend.ts";
 const pipelineModule = "src/sprite/billboard-pipeline.ts";
+const renderableModule = "src/sprite/billboard-renderable.ts";
 const atlasModule = "src/sprite/shared/sprite-atlas.ts";
 const customShaderModule = "src/sprite/billboard-custom-shader.ts";
+const customShaderHookModule = "src/sprite/billboard-custom-shader-hook.ts";
 const pickPipelineModule = "src/picking/billboard-pick-pipeline.ts";
-// The particle family owns its own Multiply module, deliberately outside
-// the two sprite composers: it declares no SpriteFx block at all.
-const particleMultiplyModule = "src/particle/particle-billboard-renderable.ts";
+const particleShaderModule = "src/particle/particle-shader.ts";
 
 /**
  * Which basis the vertex stage builds. The pin's composer emits one of two
@@ -437,7 +437,7 @@ inline double billboard_sort_compare(
      */
     private uploadCondition(): string {
         const { file, declaration } = this.context.functionDeclaration(
-            "src/sprite/billboard-renderable.ts",
+            renderableModule,
             "uploadSystem",
         );
         const forks = this.context.findNodes(
@@ -466,10 +466,94 @@ inline double billboard_sort_compare(
         }
         this.context.assertExpressionShape(
             fork.expression,
-            'renderable._system._depthMode === "transparent" && camera',
+            'renderable._system._depthMode === "transparent" && renderable._worldCenter && camera',
             "billboard sorted-upload condition",
         );
         return fork.expression.getText(file);
+    }
+
+    /**
+     * Renderable contracts introduced for fixed transparent distances,
+     * per-system depth comparison overrides, drawable visibility gating,
+     * shared WGSL bindings, and the billboard custom-shader hook.
+     */
+    private assertRenderableContracts(): void {
+        const build = this.context.functionDeclaration(
+            renderableModule,
+            "buildBillboardRenderable",
+        ).declaration;
+        const renderableLiteral = this.context.objectInitializer(
+            build,
+            "renderable",
+        );
+        this.context.assertExpressionShape(
+            this.context.propertyInitializer(
+                renderableLiteral,
+                "_sortDistance",
+            ),
+            "system._sortDistance",
+            "billboard renderable _sortDistance",
+        );
+        this.context.assertExpressionShape(
+            this.context.propertyInitializer(renderableLiteral, "_worldCenter"),
+            "system._sortDistance === undefined ? [0, 0, 0] : undefined",
+            "billboard renderable _worldCenter",
+        );
+        const bind = this.context.functionDeclaration(
+            renderableModule,
+            "bindSystem",
+        ).declaration;
+        const pipelineCall = this.context.callExpression(
+            bind,
+            "getOrCreateBillboardPipeline",
+        );
+        const depthCompareArg = pipelineCall.arguments[7];
+        if (!depthCompareArg) {
+            this.context.contractError(
+                pipelineCall,
+                "Expected bindSystem to pass depthCompare to getOrCreateBillboardPipeline.",
+            );
+        }
+        this.context.assertExpressionShape(
+            depthCompareArg,
+            'renderable._system._depthCompare ?? target._depthCompare ?? "greater-equal"',
+            "billboard renderable _depthCompare",
+        );
+        const draw = this.context.functionDeclaration(
+            renderableModule,
+            "drawSystem",
+        ).declaration;
+        this.context.expectShapeCount(
+            draw,
+            "!renderable._system.visible || !renderable._hasDrawable",
+            "billboard drawSystem _hasDrawable guard",
+        );
+        const bindingsWgsl = this.context.pinnedString(
+            pipelineModule,
+            "BILLBOARD_BINDINGS_WGSL",
+        );
+        if (!bindingsWgsl.includes("billboards")) {
+            this.context.contractError(
+                this.context.sourceFile(pipelineModule),
+                "BILLBOARD_BINDINGS_WGSL no longer declares the billboards binding.",
+            );
+        }
+        const hookFile = this.context.sourceFile(customShaderHookModule);
+        const hookLiteral = this.context.moduleScopeConstant(
+            hookFile,
+            "BILLBOARD_CUSTOM_SHADER_HOOK",
+        );
+        if (!hookLiteral || !ts.isObjectLiteralExpression(hookLiteral)) {
+            this.context.contractError(
+                hookFile,
+                "Expected BILLBOARD_CUSTOM_SHADER_HOOK object literal.",
+            );
+        }
+        this.context.expectShapeCount(
+            hookLiteral,
+            "system.shaderParams = [0, 0, 0, 0]",
+            "BILLBOARD_CUSTOM_SHADER_HOOK initSystem shaderParams",
+        );
     }
 
     /** The quad the vertex stage expands, and the draw that issues it. */
@@ -570,19 +654,32 @@ inline double billboard_sort_compare(
     }
 
     /**
-     * The particle family's private Multiply module.
-     *
-     * It is a third billboard composer, not this one with a fragment swapped
-     * in: `particle-billboard-renderable.ts` writes its own whole module so
-     * the Multiply-only bundle carries no `SpriteFx` declaration, layout
-     * entry or per-frame write at all.
+     * One particle billboard shader variant from `particle-shader.ts#makeParticleWgsl`.
+     * `mode` is a Babylon.js billboard mode (`2` Y, `7` all, `8` stretched,
+     * `9` stretched local) or `0` (`isBillboardBased: false`); `multiply`
+     * selects the Multiply blend output variant.
      */
-    public particleMultiplyModule(orientation: BillboardOrientation): string {
+    public particleModule(mode: number, multiply: boolean): string {
         return this.shaderText.evaluate(
-            particleMultiplyModule,
-            "makeMultiplyWgsl",
-            new Map<string, ShaderTextBinding>([["orientation", orientation]]),
+            particleShaderModule,
+            "makeParticleWgsl",
+            new Map<string, ShaderTextBinding>([
+                ["mode", mode],
+                ["multiply", multiply],
+            ]),
         );
+    }
+
+    /**
+     * Camera-facing particle billboard shader (`particle-shader.ts#makeParticleWgsl(BILLBOARD_MODE_ALL, multiply)`).
+     */
+    public particleFacingModule(multiply: boolean): string {
+        const file = this.context.sourceFile(particleShaderModule);
+        const modeAll = this.context.numericValue(
+            this.context.variableInitializer(file, "BILLBOARD_MODE_ALL"),
+            file,
+        );
+        return this.particleModule(modeAll, multiply);
     }
     /**
      * `packBillboardPickUbo`, translated from `billboard-pick-pipeline.ts`.
@@ -738,6 +835,7 @@ ${body}
         this.assertQuad();
         this.assertSceneRegistration();
         this.assertAlphaToCoverageRule();
+        this.assertRenderableContracts();
         const uploadCondition = this.uploadCondition();
         const factory = this.context.functionDeclaration(
             systemModule,
@@ -959,7 +1057,8 @@ inline void billboard_upload_instances(
     const std::array<float, 16>& view,
     std::vector<float>& out,
     Vec3d fo_offset) {
-    if (system.depth_mode == BillboardDepthMode::transparent && has_camera) {
+    if (system.depth_mode == BillboardDepthMode::transparent &&
+        !system.sort_distance.has_value() && has_camera) {
         billboard_sorted_instances(system, view, out, fo_offset);
     } else {
         billboard_unsorted_instances(system, out, fo_offset);
@@ -1012,6 +1111,11 @@ BillboardSystemHandle create_billboard_system(
     system.custom_texture_names = std::move(options.custom_texture_names);
     system.opacity = options.opacity;
     system.visible = options.visible;
+    system.sort_distance = options.sort_distance;
+    system.depth_compare = options.depth_compare;
+    system.is_particle_shader = options.is_particle_shader;
+    system.texture_mask = options.texture_mask;
+    system.translation_pivot = options.translation_pivot;
     system.orientation = orientation;
     // resolveAlphaCutoff follows the descriptor's depth mode, and so does
     // the slot the system draws in -- which is the mode itself, so only the

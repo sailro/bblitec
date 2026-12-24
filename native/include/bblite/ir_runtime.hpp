@@ -108,7 +108,9 @@ struct Hole {
  * one is `Unsupported` (`dynamic_engine_object`).
  */
 namespace detail {
-template <typename T> inline constexpr char engine_object_tag = 0;
+// Non-const storage lives in writable data rather than read-only COMDATs, so
+// /OPT:ICF in size builds cannot fold distinct type tags onto one address.
+template <typename T> inline char engine_object_tag = 0;
 struct NoEngineObjectLease {};
 template <typename T>
 [[nodiscard]] inline NoEngineObjectLease engine_object_lease(const T&) noexcept {

@@ -220,6 +220,12 @@ test(
                 system: 0,
                 capacity: 3,
                 blendMode: 2,
+                billboardMode: 7,
+                isBillboardBased: true,
+                renderingGroupId: 0,
+                creationOrder: 0,
+                translationPivot: [0, 0],
+                textureMask: [1, 1, 1, 1],
                 updateSpeed: 0,
                 stepIsIdentity: true,
                 texture: {

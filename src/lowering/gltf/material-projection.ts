@@ -517,20 +517,20 @@ GltfMaterialImage gltf_document_image(const JsonArray& images, std::size_t index
  * candidate; one that fails to assemble composes nothing ahead.
  */
 std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(
-    const JsonObject& document,
+    const JsonArray& materials,
+    const JsonArray& textures,
     const JsonArray& images,
     std::vector<GltfLoadPromise<GltfCoreMaterial>>* assembled_out = nullptr) {
     std::set<std::pair<std::size_t, std::size_t>> pairs;
     GltfMaterialImageCache image_cache;
     const auto resolve_image = [&](std::size_t index) { return gltf_document_image(images, index); };
-    const auto& materials = gltf_array_or_empty(document, "materials");
     if (assembled_out) {
         assembled_out->clear();
         assembled_out->reserve(materials.size());
     }
     for (std::size_t material = 0; material < materials.size(); ++material) {
         auto core = GltfLoadPromise<GltfCoreMaterial>::settle([&] {
-            return assemble_gltf_material(document, material, image_cache, resolve_image);
+            return assemble_gltf_material(materials, textures, material, image_cache, resolve_image);
         });
         if (core.fulfilled()) {
             const auto& mr = core.get()._metallicRoughnessImage;
@@ -564,7 +564,7 @@ struct GltfPreparedMaterials {
     bool materials_staged = false;
 };
 MaterialRecord build_gltf_material(
-    const JsonObject& material_json,
+    const ts::JsonValue& material_json,
     const GltfCoreMaterial& core,
     const ts::ArrayBuffer& buffer,
     const upstream::ParsedGlbContainer& container,
@@ -616,7 +616,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
     context.base_color_definition = base_color_definition;
     context.base_color_module = base_color_module;
     const auto upload_texture = [&](GltfMaterialImage bitmap, bool encoded) {
-        return GltfMaterialTexture{std::move(bitmap), encoded, std::nullopt, nullptr, sampler_context->default_sampler};
+        return gltf_uploaded_texture(std::move(bitmap), encoded, sampler_context->default_sampler);
     };
     const auto decode = [&](const GltfMaterialImage& image) {
         if (image->decoded) return *image->decoded;
@@ -631,11 +631,14 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
         }
         return gltf_orm_composite(decode, mr, occ);
     };
-    context.upload_image = [&](const GltfPbrValue& image, bool srgb) {
-        const auto upload = [&](GltfMaterialImage bitmap, bool encoded) {
-            return GltfPbrValue{upload_texture(std::move(bitmap), encoded)};
-        };
-        return variant_material ? gltf_variant_upload_image(image, srgb, upload) : gltf_extension_upload_image(image, srgb, upload);
+    const auto wrap_texture = [&](GltfMaterialTexture texture, const GltfPbrValue& selected) {
+        return wrap(gltf_wrap_material_texture(std::move(texture), selected.source()));
+    };
+    const auto sampler_for = gltf_context_sampler_for(sampled_material ? sampler_context : nullptr);
+    context.upload_image = [&](const GltfPbrValue& image, bool srgb, const GltfPbrValue& info) {
+        return variant_material
+            ? gltf_variant_upload_image(image, srgb, info, sampler_for, sampler_context->default_sampler, gltf_uploaded_texture, wrap_texture)
+            : gltf_extension_upload_image(image, srgb, info, sampler_for, sampler_context->default_sampler, gltf_uploaded_texture, wrap_texture);
     };
     const auto supplied_textures = [](const GltfPbrValue& layers) {
         GltfPbrTextures supplied;
@@ -652,15 +655,12 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
         if (variant_material) upload = [&](GltfMaterialImage bitmap, bool encoded) {
             return gltf_pbr_variant_texture(GltfPbrValue{std::move(bitmap)}, GltfPbrValue{encoded}, context).texture();
         };
-        return texture_values(gltf_default_pbr_textures_ext(gltf_pbr_core_storage(value), supplied_textures(layers), !variant_material && sampled_material, texture_cache, sampler_context, upload), true);
+        return texture_values(gltf_default_pbr_textures_ext(gltf_pbr_core_storage(value), supplied_textures(layers), sampled_material, texture_cache, sampler_context, upload), true);
     };
     context.texture = [&](const GltfPbrValue& info, bool srgb) {
         const auto upload = [&](GltfMaterialImage image, bool encoded) {
             return variant_material ? upload_texture(std::move(image), encoded)
                 : gltf_cached_material_texture(*texture_cache, std::move(image), encoded, sampler_context->default_sampler);
-        };
-        const auto wrap_texture = [&](GltfMaterialTexture texture, const GltfPbrValue& selected) {
-            return wrap(gltf_wrap_material_texture(std::move(texture), selected.source()));
         };
         return variant_material ? gltf_variant_texture(info, srgb, extension_fetcher, upload, wrap_texture)
             : gltf_extension_texture(info, srgb, extension_fetcher, upload, wrap_texture);
@@ -835,7 +835,7 @@ ${
 [[maybe_unused]]
 MaterialHandle load_material(
     Engine& engine,
-    const JsonObject& material_json,
+    const ts::JsonValue& material_json,
     const GltfCoreMaterial& core,
     const ts::ArrayBuffer& buffer,
     const upstream::ParsedGlbContainer& container,

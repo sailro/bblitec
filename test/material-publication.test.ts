@@ -16,6 +16,7 @@ import {
 } from "./native-fixture.js";
 import { lowerPbrMaterialGroups } from "../src/lowering/pbr-material-groups.js";
 import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
+import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { pinnedSurfaceHeader } from "../src/lowering/pinned-surface.js";
 import { meshFeaturesNamespace } from "../src/lowering/mesh-attribute-features.js";
@@ -67,6 +68,7 @@ test("material output publication and captured draw identity follow source frame
         const _vis = 0, _refreshScRT = () => {}, flushGpuResourceRetirements = () => {};
         const retireGpuResources = (_engine, callback) => callback();
         ${moduleSource(swap)}
+        ${moduleSource("src/scene/scene-material-group.ts")}
         ${moduleSource("src/scene/scene-runtime-build-hooks.ts")}
         ${moduleSource("src/scene/scene-runtime-mesh-build.ts")}
         ${moduleSource("src/scene/scene-rebuild.ts", true)}
@@ -176,6 +178,7 @@ test("material output publication and captured draw identity follow source frame
         const _lateCleanup = undefined;
         const retireGpuResources = (_engine, callback) => callback();
         ${moduleSource(swap)}
+        ${moduleSource("src/scene/scene-material-group.ts")}
         ${moduleSource("src/scene/scene-runtime-build-hooks.ts")}
         ${moduleSource("src/scene/scene-runtime-mesh-build.ts")}
         ${moduleSource("src/scene/scene-rebuild.ts", true)}
@@ -260,6 +263,7 @@ test("material output publication and captured draw identity follow source frame
         return builder(scene, meshes);
     }
     void rebuild_scene_renderables(Scene&) {}
+    ${cppFunction(new SceneLowerer(context).lowerCore().source, "void drain_scene_deferred_builders(")}
     ${lowerPbrMaterialGroups(context)}
     std::vector<unsigned> material_ids(const Scene& scene) {
         std::vector<unsigned> result;

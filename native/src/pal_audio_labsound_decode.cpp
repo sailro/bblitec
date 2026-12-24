@@ -71,41 +71,43 @@ AudioBufferHandle make_audio_buffer(AudioContextHandle context, std::uint32_t ch
 
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
 /**
- * Resample `source` to `target_rate` using 4-point Catmull-Rom cubic interpolation,
+ * Resample `source` (`decode_audio_pcm`) to `target_rate` using 4-point Catmull-Rom cubic interpolation,
  * bypassing conversion when the rates already match. Targets the common 44.1 kHz -> 48 kHz
  * upsampling path (no anti-aliasing pre-filter for high-ratio downsampling) and avoids
  * libsamplerate's high-tap sinc converter (~85% of worker CPU during startup MP3 decoding).
  */
-std::unique_ptr<lab::AudioBus> resample_audio_bus(std::unique_ptr<lab::AudioBus> source,
-                                                  float target_rate) {
-    if (!source || source->numberOfChannels() <= 0 || source->length() <= 0)
-        return nullptr;
-    const float source_rate = source->sampleRate();
+std::unique_ptr<DecodedAudioChannels>
+resample_audio_channels(std::unique_ptr<DecodedAudioChannels> source, float target_rate) {
+    const std::size_t channel_count = source->channels.size();
+    const std::size_t src_len = source->channels[0].size();
+    const float source_rate = source->sample_rate;
     if (!(source_rate > 0.0f) || !(target_rate > 0.0f) ||
         std::abs(source_rate - target_rate) < 0.5f) {
         if (target_rate > 0.0f)
-            source->setSampleRate(target_rate);
+            source->sample_rate = target_rate;
         return source;
     }
-    const int channels = source->numberOfChannels();
-    const int src_len = source->length();
     const double ratio = static_cast<double>(source_rate) / static_cast<double>(target_rate);
     const double scaled_len =
         std::ceil((static_cast<double>(src_len) * static_cast<double>(target_rate)) /
                   static_cast<double>(source_rate));
     if (!(scaled_len >= 1.0) || scaled_len > static_cast<double>((std::numeric_limits<int>::max)()))
         return nullptr;
+    const int src_len_i = static_cast<int>(src_len);
     const int dst_len = static_cast<int>(scaled_len);
-    auto out = std::make_unique<lab::AudioBus>(channels, dst_len);
-    out->setSampleRate(target_rate);
-    for (int ch = 0; ch < channels; ++ch) {
-        const float* src = source->channel(ch)->data();
-        float* dst = out->channel(ch)->mutableData();
-        const auto at = [src, src_len](int idx) noexcept -> float {
+    auto out = std::make_unique<DecodedAudioChannels>();
+    out->sample_rate = target_rate;
+    out->channels.resize(channel_count);
+    for (std::size_t ch = 0; ch < channel_count; ++ch) {
+        const float* src = source->channels[ch].data();
+        auto& dst_vec = out->channels[ch];
+        dst_vec.resize(static_cast<std::size_t>(dst_len));
+        float* dst = dst_vec.data();
+        const auto at = [src, src_len_i](int idx) noexcept -> float {
             if (idx <= 0)
                 return src[0];
-            if (idx >= src_len - 1)
-                return src[src_len - 1];
+            if (idx >= src_len_i - 1)
+                return src[src_len_i - 1];
             return src[idx];
         };
         for (int i = 0; i < dst_len; ++i) {
@@ -164,20 +166,44 @@ AudioBufferHandle audio_create_buffer(AudioContextHandle context, std::uint32_t 
 #endif
 }
 
-std::shared_ptr<const DecodedAudio>
-audio_decode_samples([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
-                     [[maybe_unused]] double sample_rate) {
+std::unique_ptr<DecodedAudioChannels>
+audio_decode_channels([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
+                      [[maybe_unused]] double sample_rate) {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
     try {
         const auto extension = audio_container_extension(bytes);
         if (extension.empty())
             return nullptr;
-        auto source = decode_audio_bus(bytes, extension);
-        auto decoded = std::make_shared<DecodedAudio>();
-        if (source)
-            decoded->bus = resample_audio_bus(std::move(source), static_cast<float>(sample_rate));
-        if (!decoded->bus || decoded->bus->numberOfChannels() <= 0 || decoded->bus->length() <= 0)
+        auto source = decode_audio_pcm(bytes, extension);
+        if (!source)
             return nullptr;
+        return resample_audio_channels(std::move(source), static_cast<float>(sample_rate));
+    } catch (...) {
+        return nullptr;
+    }
+#else
+    return nullptr;
+#endif
+}
+
+std::shared_ptr<const DecodedAudio>
+audio_decode_samples([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
+                     [[maybe_unused]] double sample_rate) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
+    try {
+        auto pcm = audio_decode_channels(bytes, sample_rate);
+        if (!pcm || pcm->channels.empty() || pcm->channels[0].empty())
+            return nullptr;
+        const auto channel_count = static_cast<int>(pcm->channels.size());
+        const auto frame_count = static_cast<int>(pcm->channels[0].size());
+        auto decoded = std::make_shared<DecodedAudio>();
+        decoded->channels = std::move(pcm->channels);
+        decoded->bus = std::make_unique<lab::AudioBus>(channel_count, frame_count, false);
+        decoded->bus->setSampleRate(pcm->sample_rate);
+        for (int ch = 0; ch < channel_count; ++ch) {
+            decoded->bus->setChannelMemory(
+                ch, decoded->channels[static_cast<std::size_t>(ch)].data(), frame_count);
+        }
         return decoded;
     } catch (...) {
         return nullptr;
@@ -189,21 +215,23 @@ audio_decode_samples([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
 
 AudioBufferHandle
 audio_buffer_from_decoded([[maybe_unused]] AudioContextHandle context,
-                          [[maybe_unused]] const std::shared_ptr<const DecodedAudio>& decoded) {
+                          [[maybe_unused]] std::unique_ptr<DecodedAudioChannels> decoded) {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
-    if (!decoded)
+    if (!decoded || decoded->channels.empty() || decoded->channels[0].empty())
         return {};
     try {
-        const lab::AudioBus& bus = *decoded->bus;
-        const auto frame_count = static_cast<std::uint32_t>(bus.length());
-        // The decode is shared and const, and a page writes the buffer's channels: each is its
-        // own storage, made from the decoded samples in one pass rather than zeroed first.
-        return make_audio_buffer(
-            context, static_cast<std::uint32_t>(bus.numberOfChannels()), frame_count,
-            require_context(context.value).sample_rate, [&bus, frame_count](std::uint32_t channel) {
-                const float* samples = bus.channel(static_cast<int>(channel))->data();
-                return bbl::js::F32Array(samples, samples + frame_count);
-            });
+        const auto channel_count = static_cast<std::uint32_t>(decoded->channels.size());
+        const auto frame_count = static_cast<std::uint32_t>(decoded->channels[0].size());
+        for (const auto& channel : decoded->channels) {
+            if (channel.size() != frame_count)
+                return {};
+        }
+        // Move each exclusively owned channel vector into its F32Array without copying.
+        return make_audio_buffer(context, channel_count, frame_count,
+                                 require_context(context.value).sample_rate,
+                                 [&channels = decoded->channels](std::uint32_t channel) {
+                                     return bbl::js::F32Array(std::move(channels[channel]));
+                                 });
     } catch (...) {
         // Decode failure uses the optional-buffer sentinel.
         return {};
@@ -219,7 +247,7 @@ AudioBufferHandle audio_decode_buffer(AudioContextHandle context,
         const std::vector<std::uint8_t> bytes(encoded.data(),
                                               encoded.data() + encoded.byte_length());
         return audio_buffer_from_decoded(
-            context, audio_decode_samples(bytes, require_context(context.value).sample_rate));
+            context, audio_decode_channels(bytes, require_context(context.value).sample_rate));
     } catch (...) {
         // Decode failure uses the optional-buffer sentinel.
         return {};

@@ -7,11 +7,10 @@ export const gltfAnimationPointerOwnersCpp = `struct GltfAnimationPointerCapture
     std::function<GltfPbrValue(const std::string&, GltfPbrValue)> bind_closure;
 };
 GltfPbrValue read_gltf_animation_pointer_capture(const ts::JsonValue& source, const GltfAnimationPointerCaptureOwners& owners) {
-    // A literal keeps its value's address, so the capture stays materialized.
-    const auto& fields = source.as_object();
-    const std::string_view kind = fields.at("kind").as_string_view();
+    const ts::JsonValue kind_value = required(source, "kind");
+    const std::string_view kind = kind_value.as_string_view();
     const auto index = [&]() {
-        const auto value = fields.at("index").as_number();
+        const auto value = required(source, "index").as_number();
         if (!std::isfinite(value) || value < 0 || value > 9007199254740991.0 || std::floor(value) != value ||
             value >= static_cast<double>(std::numeric_limits<std::size_t>::max()))
             throw std::runtime_error("Invalid source pointer capture index.");
@@ -19,31 +18,32 @@ GltfPbrValue read_gltf_animation_pointer_capture(const ts::JsonValue& source, co
     };
     if (kind == "undefined") return {};
     if (kind == "literal") {
-        const auto& value = fields.at("value");
+        const ts::JsonValue value = required(source, "value");
         if (value.is_array() || value.is_object()) throw std::runtime_error("Invalid source pointer literal.");
-        return GltfPbrValue{&value};
+        return GltfPbrValue{value};
     }
     if (kind == "document") return owners.document;
     if (kind == "context") return owners.context;
     if (kind == "node") return owners.node(index());
     if (kind == "material") {
         std::vector<std::string> path;
-        fields.at("path").for_each_element([&](const ts::JsonValue& part) { path.emplace_back(part.as_string_view()); });
+        required(source, "path").for_each_element([&](const ts::JsonValue& part) { path.emplace_back(part.as_string_view()); });
         return owners.material(index(), path);
     }
     if (kind == "array") {
         auto values = GltfPbrValue::array({});
-        fields.at("values").for_each_element([&](const ts::JsonValue& item) {
+        required(source, "values").for_each_element([&](const ts::JsonValue& item) {
             values.push(read_gltf_animation_pointer_capture(item, owners));
         });
         return values;
     }
     if (kind == "closure") {
         auto captures = GltfPbrValue::object();
-        fields.at("values").for_each_member([&](std::string_view name, const ts::JsonValue& value) {
+        required(source, "values").for_each_member([&](std::string_view name, const ts::JsonValue& value) {
             captures.set(name, read_gltf_animation_pointer_capture(value, owners));
         });
-        return owners.bind_closure(std::string(fields.at("site").as_string_view()), std::move(captures));
+        const ts::JsonValue site = required(source, "site");
+        return owners.bind_closure(std::string(site.as_string_view()), std::move(captures));
     }
     throw std::runtime_error("Unrepresented source pointer capture kind.");
 }`;

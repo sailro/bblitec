@@ -18,7 +18,7 @@ $built = Join-Path $root "artifacts/ios/$Scene/iphoneos-arm64-sdl_gpu-min"
 $configuration = Get-Content "$built/build.json" -Raw | ConvertFrom-Json
 $cache = Read-CMakeCache "$($configuration.buildDirectory)/CMakeCache.txt"
 $required = @{
-    BBLITE_BACKEND = 'SDL_GPU'; BBLITE_MINSIZE = 'ON'; BBLITE_PCH = 'OFF'
+    BBLITE_BACKEND = 'SDL_GPU'; BBLITE_MINSIZE = 'ON'; BBLITE_PCH = 'ON'
     BBLITE_VISUAL_CAPTURE = 'OFF'; BBLITE_AUDIO_CAPTURE = 'OFF'; CMAKE_BUILD_TYPE = 'Release'
     VCPKG_TARGET_TRIPLET = 'arm64-ios-bblite'; CMAKE_OSX_ARCHITECTURES = 'arm64'
     BBLITE_IOS_BUNDLE_IDENTIFIER = $applicationId

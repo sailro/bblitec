@@ -246,7 +246,7 @@ test("scene recording refuses unknown resources and registration effects", async
             document,
             bin,
             doctoredContext(
-                scene,
+                "src/scene/scene-material-group.ts",
                 "let group = ctx._groups.get(build);",
                 "build(ctx, []); let group = ctx._groups.get(build);",
             ),

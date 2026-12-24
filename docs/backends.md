@@ -114,7 +114,12 @@ buffer; SDL delays draw encoding until final writes exist. Resize recreates targ
 - Window engine surfaces retain independent backing sizes and publish canvas views of one leased GPU image;
   disposed surfaces leave presentation and capture accounting.
 - `close` finishes the active callback and microtasks; `terminate` stops at compiled cancellation points only.
-- Window pacing: compositor-clock heartbeat on Windows (mailbox, FIFO fallback), presentation completion elsewhere.
+- Window pacing: on Windows D3D12 SDL_GPU, unbounded interactive windows opt into a DXGI
+  `FRAME_LATENCY_WAITABLE_OBJECT` (`VSYNC`) and pace visible active live canvases outside SDL's submit lock so
+  VRR/G-Sync never couples back through `DCompositionWaitForCompositorClock`; render-on-demand, UI-only, frozen,
+  minimized/hidden, bounded/capture, fixed-clock, and Dawn runs on Windows use the compositor-clock heartbeat (mailbox
+  when not waitable, FIFO fallback), and other platforms pace on presentation completion. Visible CSS animations
+  advance once per presentation.
   A three-image mailbox keeps the latest frame; captures use readback. Layout reads are synchronous. Repeated reads in
   one document input dispatch sample CSS animations at the same time. While a callback holds an unfinished layout,
   new canvas frames use the last completed UI at the same size. Interactive presentation skips unchanged frames;

@@ -481,8 +481,8 @@ export class FactoryLowerer extends MeshBuilderLowerer {
         assertAsyncSceneBuilder(
             this.context,
             this.context.functionDeclaration(
-                "src/scene/scene-core.ts",
-                "joinMaterialGroup",
+                "src/scene/scene-material-group.ts",
+                "getMaterialGroup",
             ).declaration,
         );
         const modulePath = "src/material/node/node-material.ts";

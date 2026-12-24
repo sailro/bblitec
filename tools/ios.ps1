@@ -164,7 +164,7 @@ try {
         "-DBBLITE_IOS_BUNDLE_IDENTIFIER=$ApplicationId", "-DBBLITE_IOS_BUNDLE_NAME=$id",
         "-DBBLITE_RMLUI_DIR=$rmlui", "-DBBLITE_LABSOUND_DIR=$labsound", "-DBBLITE_DAWN_DIR=$dawn")
     if ($MinSize) {
-        $configure += @('--fresh', '-DBBLITE_MINSIZE=ON', '-DBBLITE_PCH=OFF',
+        $configure += @('--fresh', '-DBBLITE_MINSIZE=ON',
             '-DBBLITE_VISUAL_CAPTURE=OFF', '-DBBLITE_AUDIO_CAPTURE=OFF', "-DBBLITE_SDL_DIR=$sdl")
     }
     Invoke-Checked $cmake $configure

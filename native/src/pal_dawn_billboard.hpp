@@ -24,6 +24,7 @@
 #include <array>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -89,6 +90,9 @@ struct DawnBillboardResources {
     // Bound beside the system uniforms for a custom-shader system, and
     // null for a plain one, which is the pin's own nullable fx attachment.
     WGPUBuffer fx_uniforms = nullptr;
+    // Bound beside the system uniforms for a particle-shader billboard
+    // (`particle: R` at group 1 binding 3), null for plain/custom billboards.
+    WGPUBuffer particle_uniforms = nullptr;
     // The custom shader's own clock: seconds since this system's first
     // frame, which the pin accumulates inside its fx attachment.
     // Mirrors the JavaScript `number` accumulator until the f32 UBO write.
@@ -230,13 +234,15 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     // Both groups are laid out from what the program's stages declare in
     // them (their `.slots` layout lines): the pin's scene block at 0, the
     // system block, atlas pair and a custom program's fx block and extra
-    // pairs at 1. The mode-4 add pass draws the stock program under the
-    // same layout, so its stages are laid out with the pass's own.
+    // pairs at 1. The mode-4 add pass draws the ordinary particle program
+    // under the same layout, so its stages are laid out with the pass's own.
     std::vector<DawnLayoutStage> stages{{vertex_stem, WGPUShaderStage_Vertex},
                                         {fragment_stem, WGPUShaderStage_Fragment}};
-    if (plan.particle_passes == 2) {
-        stages.push_back({"billboard.vert", WGPUShaderStage_Vertex});
-        stages.push_back({"billboard.frag", WGPUShaderStage_Fragment});
+    const std::string add_stem = plan.add_program_stem;
+    const std::string add_vertex_stem = add_stem + ".vert", add_fragment_stem = add_stem + ".frag";
+    if (!add_stem.empty()) {
+        stages.push_back({add_vertex_stem, WGPUShaderStage_Vertex});
+        stages.push_back({add_fragment_stem, WGPUShaderStage_Fragment});
     }
     if (dawn_reflected_group_count(stages) != pass.group_layouts.size())
         dawn_error("billboard program " + stem + " declares groups other than the pin's two.");
@@ -279,7 +285,8 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     // The depth pairing comes with the plan: writes iff cutout.
     WGPUDepthStencilState depth_state = WGPU_DEPTH_STENCIL_STATE_INIT;
     depth_state.format = depth_format;
-    depth_state.depthCompare = dawn_depth_compare(upstream::pinned_depth_compare);
+    depth_state.depthCompare =
+        dawn_depth_compare(system.depth_compare.value_or(upstream::pinned_depth_compare));
     depth_state.depthWriteEnabled =
         plan.cutout_writes_depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
 
@@ -310,10 +317,10 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         dawn_error("wgpuDeviceCreateRenderPipeline billboard");
     }
 
-    if (plan.particle_passes == 2) {
-        // The mode-4 second pass: the STOCK program, the Add blend the
-        // generated builder resolved, and the same layout -- the pin builds
-        // it as a copy of the system with its custom shader cleared.
+    if (!add_stem.empty()) {
+        // The mode-4 second pass: the ordinary particle program (`makeParticleWgsl(7, false)`),
+        // the Add blend the generated builder resolved, and the same layout -- the pin builds
+        // it with `getParticleShaderVariants(system)[0]`.
         const SpriteBlendDescriptor& add = system.add_pass_blend;
         WGPUBlendState add_blend{};
         add_blend.color.operation = WGPUBlendOperation_Add;
@@ -324,7 +331,7 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         add_blend.alpha.dstFactor = dawn_sprite_blend_factor(add.alpha.dst);
         WGPUColorTargetState add_target = color_target;
         add_target.blend = add.enabled ? &add_blend : nullptr;
-        pass.add_module = load_wgsl_module(device, "billboard.frag");
+        pass.add_module = load_wgsl_module(device, add_fragment_stem);
         WGPUFragmentState add_fragment = fragment_state;
         add_fragment.module = pass.add_module;
         add_fragment.targets = &add_target;
@@ -357,6 +364,20 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
                 dawn_error("wgpuDeviceCreateBuffer billboard fx");
             }
         }
+        const auto system_layout = dawn_reflected_layout(stages, 1);
+        const bool uses_particle_ubo = std::any_of(
+            system_layout.begin(), system_layout.end(),
+            [](const DawnReflectedLayoutEntry& entry) { return entry.name == "particle"; });
+        if (uses_particle_ubo) {
+            uniform_descriptor.size = sizeof(system.particle_ubo);
+            pass.particle_uniforms = wgpuDeviceCreateBuffer(device, &uniform_descriptor);
+            if (!pass.particle_uniforms) {
+                dawn_error("wgpuDeviceCreateBuffer billboard particle");
+            }
+            // The one write: the mask and pivot are fixed when the system is created.
+            DawnGpuDevice{queue}.write_buffer(pass.particle_uniforms, 0, system.particle_ubo.data(),
+                                              sizeof(system.particle_ubo));
+        }
     }
 
     // rgba8unorm: `loadTexture2D` leaves srgb off, so the atlas texels reach
@@ -381,6 +402,9 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         } else if (name == "fx" && pass.fx_uniforms) {
             entry.buffer = pass.fx_uniforms;
             entry.size = upstream::sprite_fx_ubo_bytes;
+        } else if (name == "particle" && pass.particle_uniforms) {
+            entry.buffer = pass.particle_uniforms;
+            entry.size = sizeof(system.particle_ubo);
         } else if (name == "atlasTex") {
             entry.textureView = pass.atlas_view;
         } else if (name == "atlasSamp") {
@@ -498,6 +522,8 @@ inline void record_dawn_billboard_pass(WGPURenderPassEncoder encoder, Engine& en
 
 inline void release_dawn_billboard_resources([[maybe_unused]] WGPUDevice device,
                                              DawnBillboardResources& pass) noexcept {
+    if (pass.particle_uniforms)
+        wgpuBufferRelease(pass.particle_uniforms);
     if (pass.fx_uniforms)
         wgpuBufferRelease(pass.fx_uniforms);
     release_dawn_extra_textures(pass.extras);

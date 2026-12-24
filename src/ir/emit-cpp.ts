@@ -2018,8 +2018,8 @@ class ProgramEmitter {
     private readonly inlineLeaves = new Map<IrFunction, boolean>();
     private readonly capturedValues = new Map<IrLocal, boolean>();
     private readonly capturingFunctions = new Map<IrLocal, IrFunction[]>();
-    /** The string locals read through their code units (`findStringIndexes`). */
-    private readonly stringIndexes = new Set<IrLocal>();
+    /** The string locals each function reads through their code units (`findStringIndexes`). */
+    private readonly stringIndexes = new Map<IrFunction, Set<IrLocal>>();
     /** The typed-array locals held as values whose elements a native handle reads and writes, each with its C++ element type (`findTypedHandles`). */
     private readonly typedHandles = new Map<IrLocal, string>();
     /** The inline caches of the property and method access sites. */
@@ -2363,7 +2363,7 @@ class ProgramEmitter {
             const lines = this.lines(fn, () => [
                 `${leaf ? "inline " : ""}${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
                 ...(overload ? [`${leaf ? "inline " : ""}${overload};`] : []),
-                ...(tagged ? [`inline constexpr char ${fnName}_tag = 0;`] : []),
+                ...(tagged ? [`inline char ${fnName}_tag = 0;`] : []),
                 ...(stack ? [`${this.stackResultHead(fn)};`] : []),
             ]);
             if (lines.length > 0) {
@@ -7884,7 +7884,7 @@ class ProgramEmitter {
         const element = this.typedHandles.get(local);
         if (element !== undefined)
             return `${declared} [[maybe_unused]] bbl::js::TypedArray<${element}> ${name}_typed = bbl::ir::typed_array<${element}>(${name}, "A typed array");`;
-        return this.stringIndexes.has(local)
+        return this.hasStringIndex(local.function, local)
             ? `${declared} ${this.stringIndex(local)}`
             : declared;
     }
@@ -7897,36 +7897,73 @@ class ProgramEmitter {
         this.findStringIndexes(fn);
         this.findTypedHandles(fn);
         return [
-            ...this.parameterPrologue(fn, scope),
+            ...this.cellCaptures(fn).flatMap((local) =>
+                this.hasStringIndex(fn, local) ? [this.stringIndex(local)] : [],
+            ),
             ...fn.parameters.flatMap((parameter) =>
-                this.stringIndexes.has(parameter.local)
+                !this.defaultedInput(parameter) &&
+                this.hasStringIndex(fn, parameter.local)
                     ? [this.stringIndex(parameter.local)]
                     : [],
             ),
+            ...this.parameterPrologue(fn, scope),
             ...this.bodyStatements(fn, scope),
         ];
     }
 
+    /** Whether `fn` reads `local`'s UTF-16 code units through a `bbl::js::StringIndex`. */
+    private hasStringIndex(fn: IrFunction, local: IrLocal): boolean {
+        return this.stringIndexes.get(fn)?.has(local) ?? false;
+    }
+
     /**
      * The string locals a function indexes by number (`text[i]`), which
-     * nothing reassigns or captures: each reads its UTF-16 code units
-     * through a `bbl::js::StringIndex` declared with it, counted once.
+     * nothing reassigns: its own, and those captured by value that one of
+     * its loops indexes. Each reads its UTF-16 code units through a
+     * `bbl::js::StringIndex` declared in that function, counted once. A
+     * captured string read outside a loop has none: every call would count
+     * the whole string again for one read.
      */
     private findStringIndexes(fn: IrFunction): void {
-        walkFunction(fn, (expression) => {
+        const captures = new Set(this.cellCaptures(fn));
+        const locals = new Set<IrLocal>();
+        const read = (
+            expression: IrExpression,
+            admits: (local: IrLocal) => boolean,
+        ): void => {
             if (expression.kind !== "element" || expression.optional) return;
             const object = unview(expression.object);
             if (
                 object.kind === "local" &&
-                object.local.function === fn &&
+                admits(object.local) &&
                 !object.local.reassigned &&
                 !this.celled(object.local) &&
                 !this.globals.has(object.local) &&
                 this.localHeld(object.local) === "string" &&
                 this.heldOf(expression.index) === "number"
             )
-                this.stringIndexes.add(object.local);
-        });
+                locals.add(object.local);
+        };
+        const looped = walker((expression) =>
+            read(expression, (local) => captures.has(local)),
+        );
+        walkFunction(
+            fn,
+            (expression) => read(expression, (local) => local.function === fn),
+            (statement) => {
+                if (captures.size === 0) return;
+                if (statement.kind === "loop") {
+                    if (statement.test) looped.expression(statement.test);
+                    if (statement.update) looped.expression(statement.update);
+                    looped.block(statement.body);
+                } else if (
+                    statement.kind === "for-of" ||
+                    statement.kind === "for-in"
+                )
+                    looped.block(statement.body);
+            },
+        );
+        if (locals.size) this.stringIndexes.set(fn, locals);
     }
 
     /** The `bbl::js::StringIndex` over a string local's code units (`findStringIndexes`). */
@@ -8012,7 +8049,25 @@ class ProgramEmitter {
         return false;
     }
 
-    /** The body's statements, then its end: running off it returns undefined, which only a dynamic result holds. */
+    /** Whether `kind` can hold JavaScript `undefined`. */
+    private holdsUndefined(kind: Held): boolean {
+        if (kind === "value") return true;
+        const optional = optionalOf(kind);
+        if (optional)
+            return (
+                optional.absent === "undefined" ||
+                this.holdsUndefined(optional.value)
+            );
+        const struct = structOf(kind);
+        if (struct !== undefined)
+            return this.nativeStruct(struct).absent === "undefined";
+        const variant = variantOf(kind);
+        if (variant)
+            return variant.absent === "undefined" || variant.absent === "both";
+        return false;
+    }
+
+    /** The body's statements, then its end: running off it returns undefined, which only a result that can hold undefined admits. */
     private bodyStatements(fn: IrFunction, scope: Scope): string[] {
         const statements = this.block(fn.body, scope);
         const prologue: string[] = [];
@@ -8033,10 +8088,12 @@ class ProgramEmitter {
             ? ["co_return;"]
             : scope.result === "void"
               ? []
-              : scope.result === "value"
-                ? [`${exit} bbl::ir::Value();`]
-                : optionalOf(scope.result)?.absent === "undefined"
-                  ? [`${exit} std::nullopt;`]
+              : optionalOf(scope.result)?.absent === "undefined"
+                ? [`${exit} std::nullopt;`]
+                : !scope.stackResult && this.holdsUndefined(scope.result)
+                  ? [
+                        `${exit} ${this.undefinedAs(scope.result, fn.declaration)};`,
+                    ]
                   : [
                         'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
                     ];
@@ -10424,13 +10481,31 @@ class ProgramEmitter {
         const { value: combined, awaitNode: combineAwait } = this.trackAwait(
             () => combine(names),
         );
+        const liftFirstAwait =
+            operands.length > 0 &&
+            operands[0]!.awaitNode !== undefined &&
+            names[0] !== operands[0]!.cpp;
+        const bodyDeclarations = liftFirstAwait
+            ? declarations.slice(1)
+            : declarations;
+        const restAwait =
+            operands.slice(1).find((operand) => operand.awaitNode)?.awaitNode ??
+            combined.awaitNode ??
+            combineAwait;
         return {
             cpp: this.immediate(
                 this.spelledType(combined),
-                `${declarations.join(" ")} ${combined.held === "void" ? `${combined.cpp};` : `return ${combined.cpp};`}`,
-                operandAwait ?? combined.awaitNode ?? combineAwait,
+                `${bodyDeclarations.length > 0 ? `${bodyDeclarations.join(" ")} ` : ""}${combined.held === "void" ? `${combined.cpp};` : `return ${combined.cpp};`}`,
+                liftFirstAwait ? restAwait : (operandAwait ?? restAwait),
+                liftFirstAwait
+                    ? {
+                          declaration: `[[maybe_unused]] auto ${names[0]!}`,
+                          argument: operands[0]!.cpp,
+                      }
+                    : undefined,
             ),
             held: combined.held,
+            ...(liftFirstAwait ? { awaitNode: operands[0]!.awaitNode } : {}),
             ...(combined.promise ? { promise: true as const } : {}),
             ...(combined.stack ? { stack: true as const } : {}),
         };
@@ -10920,7 +10995,7 @@ class ProgramEmitter {
                 const indexed = unview(expression.object);
                 if (
                     indexed.kind === "local" &&
-                    this.stringIndexes.has(indexed.local) &&
+                    this.hasStringIndex(scope.function, indexed.local) &&
                     this.heldOf(expression.index) === "number"
                 )
                     return {
@@ -17603,23 +17678,35 @@ class ProgramEmitter {
                 node,
             );
             const shifted = this.shiftBindOnce(bindOnce, 1);
+            const bindCallee =
+                captures.length > 1 &&
+                callee.local === undefined &&
+                !callee.constant;
+            const calleeBindOnce = bindCallee
+                ? new Set([0, ...(shifted ?? [])])
+                : shifted;
             return this.sequenced(
                 [callee, ...operands],
                 ([environment, ...values]) => {
+                    const boundCallee = environment !== callee.cpp;
                     const envExpr = optionalCallee
                         ? `bbl::ir::present_optional(${environment!}, ${siteLiteral(node)})`
                         : environment!;
                     // The body takes its captures by reference
                     // (`parameterList`), and may replace the closure it is
-                    // called through.
+                    // called through; a callee already bound to a temporary
+                    // owns its captures.
                     const call = `${this.functionNames.get(fn)!}${settledFn ? "_async" : ""}(${[
-                        ...captures.map((local, index) =>
-                            this.referenceArgument(
-                                callee,
-                                `${envExpr}.c${index}`,
-                                this.cellType(local),
-                            ),
-                        ),
+                        ...captures.map((local, index) => {
+                            const capture = `${envExpr}.c${index}`;
+                            return boundCallee
+                                ? capture
+                                : this.referenceArgument(
+                                      callee,
+                                      capture,
+                                      this.cellType(local),
+                                  );
+                        }),
                         ...spell(values),
                     ].join(", ")})`;
                     const mustEvalCallee =
@@ -17636,7 +17723,7 @@ class ProgramEmitter {
                             : held(this.resultRepresentation(fn)),
                     };
                 },
-                shifted,
+                calleeBindOnce,
             );
         }
         const speculative =
@@ -17859,12 +17946,16 @@ class ProgramEmitter {
                 let optional = optionalOf(present.held);
                 optional;
                 optional = optionalOf(present.held)
-            )
+            ) {
+                const deref = `(*${present.cpp})`;
+                if (this.unchanging.has(present.cpp))
+                    this.unchanging.add(deref);
                 present = {
                     ...present,
-                    cpp: `(*${present.cpp})`,
+                    cpp: deref,
                     held: optional.value,
                 };
+            }
             return present;
         };
         const object = (

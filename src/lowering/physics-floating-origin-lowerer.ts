@@ -21,7 +21,7 @@ import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
  *    survives the region list growing and `_gcRegions` splicing it.
  *  - The node. A body's node lives in one of two arenas; its pose is read
  *    through `physics_node_pose` and written through the two setters below.
- *  - The module's shape. `createHavokFloatingOriginContext` returns six hook
+ *  - The module's shape. `createHavokFloatingOriginContext` returns seven hook
  *    functions beside the region state because `havok.ts` reaches the module
  *    through a dynamic import; one translation unit links them, so the
  *    record carries the state and the hooks are these functions.
@@ -35,6 +35,7 @@ import {
     type PinnedFunctionParameter,
 } from "./pinned-function-lowerer.js";
 import {
+    absentBinding,
     collectionBinding,
     recordLiteralCpp,
     type PinnedBinding,
@@ -42,6 +43,7 @@ import {
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
 import {
+    bindingElementKey,
     variableKind,
     sameSource,
     isOneOfSources,
@@ -55,8 +57,14 @@ const scalar = (cpp: string): PinnedBinding => ({ cpp, type: "scalar" });
 
 /** The pinned functions this module lowers, by their native names. */
 const FLOATING_ORIGIN_FUNCTIONS: ReadonlyMap<string, string> = new Map([
+    ["_inRange", "fo_in_range"],
+    ["_toRegion", "fo_to_region"],
+    ["_nodeWorldQTransform", "fo_node_world_q_transform"],
     ["_findRegion", "find_region"],
+    ["_createRegion", "create_region"],
     ["_getOrCreateRegion", "get_or_create_region"],
+    ["_setRegionTransform", "fo_set_region_transform"],
+    ["_setTransform", "fo_set_transform"],
     ["_syncBodyToNode", "fo_sync_body_to_node"],
     ["_syncNodeToBody", "fo_sync_node_to_body"],
     ["_placeBody", "place_body"],
@@ -78,19 +86,28 @@ function nativeName(pinned: string): string {
 }
 
 /**
- * The hooks the context record names, by the pinned function each one is.
- * The first three are reached (`placeBody` from body creation, `step` from
- * the world step, `setGravity` from the public setter); the rest have no
- * admitted caller, so they are named here and lowered nowhere.
+ * The hooks the context record names, by the pinned expression each one is.
+ * `placeBody`, `step`, `setGravity`, and `setTransform` are reached; the rest
+ * have no admitted caller, so they are named here and lowered nowhere.
  */
 const CONTEXT_HOOKS: ReadonlyMap<string, string> = new Map([
-    ["placeBody", "_placeBody"],
-    ["step", "_step"],
+    [
+        "placeBody",
+        "(world, body, startsAsleep) => _placeBody(world, body, startsAsleep, regionPose)",
+    ],
+    ["step", "(world, dt) => _step(world, dt, regionPose)"],
     ["setGravity", "_setGravity"],
     ["getRegionGravity", "_getRegionGravity"],
     ["setVelocityLimits", "_setVelocityLimits"],
+    [
+        "setTransform",
+        "(world, body, pose, check) => _setTransform(world, body, pose, regionPose, check)",
+    ],
     ["dispose", "_dispose"],
 ]);
+
+/** The first hook capturing the factory's scratch `regionPose`. */
+const REGION_POSE_HOOK = "placeBody";
 
 /** Native solver and storage ports on the pin's checked state records. */
 export function floatingOriginStructs(context: LoweringContext): string {
@@ -123,12 +140,27 @@ export function floatingOriginStructs(context: LoweringContext): string {
                             "std::vector<std::shared_ptr<PhysicsRegion>>",
                         ),
                         native("gravity", "std::array<double, 3>"),
+                        // The factory's `regionPose` lives in the closures
+                        // it returns; the native record keeps that captured
+                        // scratch pose where the first of them stood.
+                        [
+                            REGION_POSE_HOOK,
+                            {
+                                field: "region_pose",
+                                shape: {
+                                    kind: "native",
+                                    cpp: "pal::PhysicsTransform",
+                                },
+                            },
+                        ],
                     ]),
                     omit: new Map(
-                        [...CONTEXT_HOOKS.keys()].map((name) => [
-                            name,
-                            "The lowered module function supplies this hook.",
-                        ]),
+                        [...CONTEXT_HOOKS.keys()]
+                            .filter((name) => name !== REGION_POSE_HOOK)
+                            .map((name) => [
+                                name,
+                                "The lowered module function supplies this hook.",
+                            ]),
                     ),
                 },
             ],
@@ -168,13 +200,47 @@ function bodyMembers(pinned: string, cpp: string): [string, PinnedBinding][] {
         [pinned, { cpp, type: "opaque" }],
         [`${pinned}._hkBody`, { cpp: `${cpp}.handle`, type: "opaque" }],
         [`${pinned}.node`, { cpp: `${cpp}.node`, type: "opaque" }],
+        [`${pinned}._world`, { cpp: "(*body.owner.lock())", type: "opaque" }],
         [
             `${pinned}.motionType`,
             scalar(`static_cast<double>(${cpp}.motion_type)`),
         ],
+        [
+            `${pinned}._prestepType`,
+            scalar(`static_cast<double>(${cpp}.prestep_type)`),
+        ],
+        [`${pinned}._preStep`, { cpp: `${cpp}.pre_step`, type: "bool" }],
+        [`${pinned}._teleportRegion`, absentBinding("undefined")],
         ...regionMembers(`${pinned}._region`, `${cpp}.region`),
         // `body._region!.origin`: the same member under the pin's assertion.
         ...regionMembers(`${pinned}._region!`, `${cpp}.region`),
+    ];
+}
+
+/** A `pal::PhysicsTransform` binding and its `[0]`/`[1]` lanes. */
+function transformMembers(
+    pinned: string,
+    cpp: string,
+    mutable = false,
+): [string, PinnedBinding][] {
+    return [
+        [pinned, { cpp, type: "opaque" }],
+        [
+            `${pinned}[0]`,
+            {
+                cpp: `${cpp}.position`,
+                type: "f64-buffer",
+                ...(mutable ? { mutable: true } : {}),
+            },
+        ],
+        [
+            `${pinned}[1]`,
+            {
+                cpp: `${cpp}.rotation`,
+                type: "f64-buffer",
+                ...(mutable ? { mutable: true } : {}),
+            },
+        ],
     ];
 }
 
@@ -202,6 +268,7 @@ function worldMembers(): [string, PinnedBinding][] {
     return [
         ...fo("world._fo"),
         ...fo("world._fo!"),
+        ["world._parent", absentBinding("undefined")],
         // The solver module is the PAL, reached by name.
         ["world._hknp", { cpp: "pal", type: "opaque" }],
         ["world._hkWorld", { cpp: "world.handle", type: "opaque" }],
@@ -247,6 +314,7 @@ const PAL_CALLS: ReadonlyMap<string, string> = new Map([
     ["HP_World_Release", "pal::physics_world_release"],
     ["HP_Body_SetLinearVelocity", "pal::physics_body_set_linear_velocity"],
     ["HP_Body_SetAngularVelocity", "pal::physics_body_set_angular_velocity"],
+    ["HP_Body_SetQTransform", "pal::physics_body_set_transform"],
 ]);
 
 /** The PAL result a tuple-returning `hknp.HP_*` call's declaration binds. */
@@ -287,10 +355,7 @@ const PAL_RESULTS: ReadonlyMap<
             indexed: true,
             cpp: (args) => `pal::physics_body_get_transform(${args[0]})`,
             type: "pal::PhysicsTransform",
-            members: (name) => [
-                [`${name}[0]`, { cpp: `${name}.position`, type: "f64-buffer" }],
-                [`${name}[1]`, { cpp: `${name}.rotation`, type: "f64-buffer" }],
-            ],
+            members: (name) => transformMembers(name, name),
         },
     ],
     [
@@ -329,6 +394,40 @@ function solverCall(
     return { name: call.expression.name.text, call };
 }
 
+/** A solver call whose tuple result the pin reads, as the PAL's typed result. */
+function solverResult(
+    context: LoweringContext,
+    node: ts.Expression,
+    lowerer: PinnedNumericLowerer,
+):
+    | {
+          name: string;
+          cpp: string;
+          type: string;
+          members: (name: string) => [string, PinnedBinding][];
+      }
+    | undefined {
+    const solver = solverCall(node);
+    const result = solver ? PAL_RESULTS.get(solver.name) : undefined;
+    if (!solver || !result) return undefined;
+    if (result.indexed !== ts.isElementAccessExpression(node)) {
+        return context.contractError(
+            node,
+            `Expected ${solver.name}'s result to be read as the PAL returns it.`,
+        );
+    }
+    return {
+        name: solver.name,
+        cpp: result.cpp(
+            solver.call.arguments.map((argument) =>
+                lowerer.expression(argument),
+            ),
+        ),
+        type: result.type,
+        members: result.members,
+    };
+}
+
 /**
  * The scope every body shares: the record bindings, the solver and the
  * module's own functions as calls, and the statements and expressions the
@@ -339,6 +438,7 @@ function floatingOriginScope(
     context: LoweringContext,
     engine: string,
     motionTypes: ReadonlyMap<string, number>,
+    prestepTypes: ReadonlyMap<string, number>,
     extra: readonly [string, PinnedBinding][] = [],
 ): {
     memberBindings: Map<string, PinnedBinding>;
@@ -353,10 +453,14 @@ function floatingOriginScope(
         ...worldMembers(),
         ...contextMembers(),
         ...bodyMembers("body", "body"),
-        // The pin's `as const` motion types, compared as the numbers they
-        // are; the native enumerators carry the same values.
+        // The pin's `as const` motion and prestep types, compared as the
+        // numbers they are; the native enumerators carry the same values.
         ...[...motionTypes].map(([member, value]): [string, PinnedBinding] => [
             `PhysicsMotionType.${member}`,
+            { ...scalar(`${value}.0`), staticNumber: value },
+        ]),
+        ...[...prestepTypes].map(([member, value]): [string, PinnedBinding] => [
+            `PhysicsPrestepType.${member}`,
             { ...scalar(`${value}.0`), staticNumber: value },
         ]),
         ...extra,
@@ -365,14 +469,24 @@ function floatingOriginScope(
     for (const [pinned, native] of FLOATING_ORIGIN_FUNCTIONS) {
         calls.set(pinned, (args) => `${native}(${args.join(", ")})`);
     }
-    // The two syncs take the solver module first; natively they take the
-    // engine their node lives in instead.
-    for (const pinned of ["_syncBodyToNode", "_syncNodeToBody"]) {
-        calls.set(
-            pinned,
-            (args) => `${nativeName(pinned)}(${engine}, ${args[1]})`,
-        );
-    }
+    // `_syncBodyToNode` and `_syncNodeToBody` take the solver module first;
+    // natively they take the engine their node lives in instead. The shared
+    // `regionPose` argument is the context's own, so no call passes it.
+    calls.set(
+        "_syncBodyToNode",
+        (args) => `${nativeName("_syncBodyToNode")}(${engine}, ${args[1]})`,
+    );
+    calls.set(
+        "_syncNodeToBody",
+        (args) =>
+            `${nativeName("_syncNodeToBody")}(${engine}, ${args.slice(1, 3).join(", ")})`,
+    );
+    // `_setTransform` omits the optional 5th `check` callback in the unparented path.
+    calls.set(
+        "_setTransform",
+        (args) =>
+            `${nativeName("_setTransform")}(${args.slice(0, 3).join(", ")})`,
+    );
     for (const [name, pal] of PAL_CALLS) {
         for (const owner of ["hknp", "world._hknp"]) {
             calls.set(
@@ -438,6 +552,80 @@ function floatingOriginScope(
         ) {
             return `used.contains(${lowerer.expression(node.arguments[0]!)}.get())`;
         }
+        // `destination?.origin ?? { x, y, z }`: nullable region origin fallback.
+        if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+            ts.isPropertyAccessExpression(node.left) &&
+            node.left.questionDotToken &&
+            node.left.name.text === "origin"
+        ) {
+            const owner = lowerer.expression(node.left.expression);
+            return `(${owner} ? ${owner}->origin : ${lowerer.expression(node.right)})`;
+        }
+        // `destination ?? _createRegion(world, origin)` or `_findRegion(...) ?? _createRegion(...)`.
+        if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+            ts.isCallExpression(context.unwrapExpression(node.right)) &&
+            sameSource(
+                (context.unwrapExpression(node.right) as ts.CallExpression)
+                    .expression,
+                "_createRegion",
+            )
+        ) {
+            return `([&]() { const auto found = ${lowerer.expression(node.left)}; return found ? found : ${lowerer.expression(node.right)}; }())`;
+        }
+        // `linearVelocity ?? hknp.HP_Body_GetLinearVelocity(handle)[1]`: optional velocity fallback.
+        if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+            sameSource(node.left, "linearVelocity")
+        ) {
+            const velocity = solverResult(
+                context,
+                context.unwrapExpression(node.right),
+                lowerer,
+            );
+            if (velocity?.name !== "HP_Body_GetLinearVelocity") {
+                return context.contractError(
+                    node,
+                    "Expected linearVelocity fallback to read HP_Body_GetLinearVelocity.",
+                );
+            }
+            return `(linearVelocity ? *linearVelocity : ${velocity.cpp})`;
+        }
+        // `[[wx, wy, wz], pose[1]!]`: a `pal::PhysicsTransform` pair passed to `_setRegionTransform`.
+        if (
+            ts.isArrayLiteralExpression(node) &&
+            node.elements.length === 2 &&
+            ts.isArrayLiteralExpression(
+                context.unwrapExpression(node.elements[0]!),
+            )
+        ) {
+            const pos = context.unwrapExpression(
+                node.elements[0]!,
+            ) as ts.ArrayLiteralExpression;
+            if (pos.elements.length !== 3) {
+                return context.contractError(
+                    pos,
+                    "Expected a 3-lane position array.",
+                );
+            }
+            const posCpp = pos.elements
+                .map((e) => lowerer.expression(e))
+                .join(", ");
+            return `pal::PhysicsTransform{{${posCpp}}, ${lowerer.expression(node.elements[1]!)}}`;
+        }
+        // `world._parent?.read(node)`: unparented path always returns absent.
+        if (
+            ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            sameSource(node.expression.expression, "world._parent") &&
+            node.expression.name.text === "read"
+        ) {
+            return "std::nullopt";
+        }
         return undefined;
     };
     const statement: NonNullable<PinnedNumericScope["statement"]> = (
@@ -447,9 +635,11 @@ function floatingOriginScope(
     ) =>
         ts.isVariableStatement(node)
             ? declaration(context, node, lowerer, indent, engine)
-            : ts.isExpressionStatement(node)
-              ? expressionStatement(context, node, lowerer, indent, engine)
-              : undefined;
+            : ts.isIfStatement(node)
+              ? ifStatement(context, node, lowerer, indent)
+              : ts.isExpressionStatement(node)
+                ? expressionStatement(context, node, lowerer, indent, engine)
+                : undefined;
     return {
         memberBindings,
         calls,
@@ -467,6 +657,46 @@ function floatingOriginScope(
     };
 }
 
+/** Platform-owned `if` statements in `havok-floating-origin.ts`. */
+function ifStatement(
+    context: LoweringContext,
+    node: ts.IfStatement,
+    lowerer: PinnedNumericLowerer,
+    indent: string,
+): readonly string[] | undefined {
+    // Guards the unparented path always enters, so the body runs unguarded:
+    //  - parented physics is not enabled natively;
+    //  - the checked region teleport callback is absent;
+    //  - `result` is `world._parent?.write(...) ?? "unparented"`.
+    if (
+        [
+            "!world._parent?.syncDynamicBodies(bodies, _syncBodyToNode, hknp)",
+            "!check?.(body, destination, origin, localPose, _createRegion, _setRegionTransform)",
+            'result === "unparented"',
+        ].some((shape) =>
+            context.expressionMatchesShape(node.expression, shape),
+        )
+    ) {
+        return lowerer.statements(
+            ts.isBlock(node.thenStatement)
+                ? node.thenStatement.statements
+                : [node.thenStatement],
+            indent,
+        );
+    }
+    // `if (pose) { return pose; }` after `const pose = world._parent?.read(node)`.
+    if (
+        sameSource(node.expression, "pose") &&
+        ts.isBlock(node.thenStatement) &&
+        node.thenStatement.statements.length === 1 &&
+        ts.isReturnStatement(node.thenStatement.statements[0]!) &&
+        sameSource(node.thenStatement.statements[0].expression, "pose")
+    ) {
+        return [];
+    }
+    return undefined;
+}
+
 /** A declaration the platform answers, or undefined for an ordinary one. */
 function declaration(
     context: LoweringContext,
@@ -476,10 +706,9 @@ function declaration(
     engine: string,
 ): readonly string[] | undefined {
     const [entry, ...rest] = node.declarationList.declarations;
-    if (!entry || rest.length > 0 || !ts.isIdentifier(entry.name)) {
+    if (!entry || rest.length > 0) {
         return undefined;
     }
-    const name = entry.name.text;
     const constant = variableKind(node.declarationList) === "const";
     const qualifier = constant ? "const " : "";
     const initializer = entry.initializer
@@ -489,12 +718,143 @@ function declaration(
     const bind = (bindings: readonly [string, PinnedBinding][]): void => {
         lowerer.bindPorts(bindings, entry);
     };
+    // `const [x, y, z] = pose[0]!`
+    if (ts.isArrayBindingPattern(entry.name)) {
+        const elements = entry.name.elements;
+        if (
+            elements.length === 3 &&
+            elements.every(
+                (el) => ts.isBindingElement(el) && ts.isIdentifier(el.name),
+            )
+        ) {
+            const source = lowerer.expression(initializer);
+            const lines: string[] = [];
+            elements.forEach((el, index) => {
+                const name = ((el as ts.BindingElement).name as ts.Identifier)
+                    .text;
+                bind([[name, scalar(name)]]);
+                lines.push(
+                    `${indent}${qualifier}double ${name} = ${source}[${index}];`,
+                );
+            });
+            return lines;
+        }
+        return undefined;
+    }
+    // `const { origin: previousOrigin } = current;`
+    if (ts.isObjectBindingPattern(entry.name)) {
+        if (
+            entry.name.elements.length === 1 &&
+            bindingElementKey(entry.name.elements[0]!) === "origin" &&
+            ts.isIdentifier(entry.name.elements[0]!.name)
+        ) {
+            const alias = entry.name.elements[0]!.name.text;
+            const owner = lowerer.expression(initializer);
+            bind([[alias, { cpp: alias, type: "vec3" }]]);
+            return [
+                `${indent}const Vec3d& ${alias} = physics_region(${owner}).origin;`,
+            ];
+        }
+        return undefined;
+    }
+    if (!ts.isIdentifier(entry.name)) {
+        return undefined;
+    }
+    const name = entry.name.text;
+    // `const regionPose: number[][] = [[0, 0, 0], [0, 0, 0, 1]];` in the context
+    // factory: the record's own `region_pose`, written before every read.
+    if (
+        name === "regionPose" &&
+        context.expressionMatchesShape(initializer, "[[0, 0, 0], [0, 0, 0, 1]]")
+    ) {
+        return [];
+    }
+    // `const pose = world._parent?.read(node);`
+    if (
+        name === "pose" &&
+        context.expressionMatchesShape(initializer, "world._parent?.read(node)")
+    ) {
+        return [];
+    }
+    // `const result = world._parent?.write(...) ?? "unparented";`
+    if (
+        name === "result" &&
+        ts.isBinaryExpression(initializer) &&
+        initializer.operatorToken.kind ===
+            ts.SyntaxKind.QuestionQuestionToken &&
+        ts.isStringLiteral(initializer.right) &&
+        initializer.right.text === "unparented"
+    ) {
+        return [];
+    }
+    // `const result = hknp.HP_Body_SetQTransform(handle, localPose);`
+    if (
+        name === "result" &&
+        ts.isCallExpression(initializer) &&
+        solverCall(initializer)?.name === "HP_Body_SetQTransform"
+    ) {
+        return [`${indent}${lowerer.expression(initializer)};`];
+    }
+    // `const linVel = linearVelocity ?? hknp.HP_Body_GetLinearVelocity(handle)[1];`
+    if (
+        name === "linVel" &&
+        ts.isBinaryExpression(initializer) &&
+        initializer.operatorToken.kind ===
+            ts.SyntaxKind.QuestionQuestionToken &&
+        sameSource(initializer.left, "linearVelocity")
+    ) {
+        const expr = lowerer.expression(initializer);
+        bind([[name, { cpp: name, type: "f64-buffer" }]]);
+        return [`${indent}const std::array<double, 3> ${name} = ${expr};`];
+    }
+    // `const destination = _inRange(...) ? current : _findRegion(...)`
+    if (
+        name === "destination" &&
+        ts.isConditionalExpression(initializer) &&
+        sameSource(initializer.whenTrue, "current")
+    ) {
+        const expr = lowerer.expression(initializer);
+        bind(regionMembers(name, name));
+        return [
+            `${indent}${qualifier}std::shared_ptr<PhysicsRegion> ${name} = ${expr};`,
+        ];
+    }
+    // `const origin = destination?.origin ?? { x, y, z };`
+    if (
+        name === "origin" &&
+        ts.isBinaryExpression(initializer) &&
+        initializer.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+    ) {
+        const expr = lowerer.expression(initializer);
+        bind([[name, { cpp: name, type: "vec3" }]]);
+        return [`${indent}const Vec3d ${name} = ${expr};`];
+    }
+    // `const pose = _nodeWorldQTransform(...)` / `const localPose = _toRegion(...)`
+    if (
+        ts.isCallExpression(initializer) &&
+        isOneOfSources(initializer.expression, [
+            "_nodeWorldQTransform",
+            "_toRegion",
+        ])
+    ) {
+        const value = lowerer.expression(initializer);
+        bind(transformMembers(name, name));
+        return [`${indent}const pal::PhysicsTransform ${name} = ${value};`];
+    }
+    // `const world = body._world;`
+    if (sameSource(initializer, "body._world")) {
+        bind([[name, { cpp: "world", type: "opaque" }], ...worldMembers()]);
+        return [
+            `${indent}[[maybe_unused]] PhysicsWorld& ${name} = *body.owner.lock();`,
+        ];
+    }
     // A region the module looks up or creates.
     if (
         ts.isCallExpression(initializer) &&
         isOneOfSources(initializer.expression, [
             "_findRegion",
             "_getOrCreateRegion",
+            "_createRegion",
         ])
     ) {
         const value = lowerer.expression(initializer);
@@ -511,22 +871,10 @@ function declaration(
         return [`${indent}const auto ${name} = ${value};`];
     }
     // A solver call whose tuple result the pin reads.
-    const solver = solverCall(initializer);
-    const result = solver ? PAL_RESULTS.get(solver.name) : undefined;
-    if (solver && result) {
-        if (result.indexed !== ts.isElementAccessExpression(initializer)) {
-            return context.contractError(
-                initializer,
-                `Expected ${solver.name}'s result to be read as the PAL returns it.`,
-            );
-        }
-        const args = solver.call.arguments.map((argument) =>
-            lowerer.expression(argument),
-        );
+    const result = solverResult(context, initializer, lowerer);
+    if (result) {
         bind(result.members(name));
-        return [
-            `${indent}${qualifier}${result.type} ${name} = ${result.cpp(args)};`,
-        ];
+        return [`${indent}${qualifier}${result.type} ${name} = ${result.cpp};`];
     }
     // `const node = body.node`: the node's arena reference; its pose is
     // read where the pin reads a member off it.
@@ -612,41 +960,16 @@ function expressionStatement(
         return undefined;
     }
     const callee = call.expression;
-    const solver = solverCall(call);
-    // `hknp.HP_Body_SetQTransform(body, [position, rotation])`.
-    if (solver?.name === "HP_Body_SetQTransform") {
-        const [body, transform] = call.arguments;
-        const pair = transform
-            ? context.unwrapExpression(transform)
-            : undefined;
-        if (
-            !body ||
-            !pair ||
-            !ts.isArrayLiteralExpression(pair) ||
-            pair.elements.length !== 2
-        ) {
-            return context.contractError(
-                call,
-                "Expected HP_Body_SetQTransform to take a [position, rotation] pair.",
-            );
-        }
-        const lanes = (part: ts.Expression, count: number): string => {
-            const unwrapped = context.unwrapExpression(part);
-            if (!ts.isArrayLiteralExpression(unwrapped)) {
-                return lowerer.expression(unwrapped);
-            }
-            if (unwrapped.elements.length !== count) {
-                return context.contractError(
-                    unwrapped,
-                    `Expected a ${count}-lane transform part.`,
-                );
-            }
-            return `{${unwrapped.elements.map((lane) => lowerer.expression(lane)).join(", ")}}`;
-        };
+    // `body._submitPrestep?.(hknp, body, _toRegion(pose, body._region!.origin, regionPose), world._fo!.radius * 1.2)`
+    if (
+        sameSource(callee.expression, "body") &&
+        callee.name.text === "_submitPrestep" &&
+        call.arguments.length === 4
+    ) {
+        const localPose = lowerer.expression(call.arguments[2]!);
+        const limit = lowerer.expression(call.arguments[3]!);
         return [
-            `${indent}pal::physics_body_set_transform(${lowerer.expression(body)}, ` +
-                `pal::PhysicsTransform{${lanes(pair.elements[0]!, 3)}, ` +
-                `${lanes(pair.elements[1]!, 4)}});`,
+            `${indent}submit_action_prestep(${engine}, body, ${localPose}, ${limit});`,
         ];
     }
     // `node.position.set(...)` / `node.rotationQuaternion.set(...)`: the
@@ -760,19 +1083,32 @@ const SOLVER: PinnedFunctionParameter = {
     specialized: true,
     binding: { cpp: "pal", type: "opaque" },
 };
+/** The scratch pose the context record holds (`region_pose`). */
+const REGION_POSE: PinnedFunctionParameter = {
+    pinned: "regionPose",
+    kind: "record",
+    cpp: "regionPose",
+    annotation: "number[][]",
+    specialized: true,
+    binding: { cpp: `${FLOATING_ORIGIN}.region_pose`, type: "opaque" },
+};
 const REGION_RESULT = "std::shared_ptr<PhysicsRegion>";
 
 /** Every lowered function, file-local to the physics translation unit. */
 export function floatingOriginFunctionsCpp(
     context: LoweringContext,
     motionTypes: ReadonlyMap<string, number>,
+    prestepTypes: ReadonlyMap<string, number>,
 ): string {
     const lower = (
         pinned: string,
         parameters: readonly PinnedFunctionParameter[],
         returns: Parameters<typeof lowerPinnedFunctionParts>[4]["returns"],
         engine: string,
-        leadingParameters?: readonly string[],
+        options?: {
+            leadingParameters?: readonly string[];
+            extra?: readonly [string, PinnedBinding][];
+        },
     ): string => {
         const parts = lowerPinnedFunctionParts(
             context,
@@ -782,8 +1118,16 @@ export function floatingOriginFunctionsCpp(
             {
                 cppName: nativeName(pinned),
                 returns,
-                ...(leadingParameters ? { leadingParameters } : {}),
-                ...floatingOriginScope(context, engine, motionTypes),
+                ...(options?.leadingParameters
+                    ? { leadingParameters: options.leadingParameters }
+                    : {}),
+                ...floatingOriginScope(
+                    context,
+                    engine,
+                    motionTypes,
+                    prestepTypes,
+                    options?.extra,
+                ),
             },
         );
         return `// ${parts.provenance}\n${parts.declaration} {\n${parts.body}\n}`;
@@ -816,7 +1160,83 @@ export function floatingOriginFunctionsCpp(
         kind: "vec3",
         cpp: pinned,
     });
+    const transformReturn = {
+        type: "pal::PhysicsTransform",
+        value: (
+            lowerer: PinnedNumericLowerer,
+            expression: ts.Expression | undefined,
+        ) => lowerer.expression(expression!),
+    };
     return [
+        lower(
+            "_inRange",
+            [
+                { pinned: "x", kind: "number", cpp: "x" },
+                { pinned: "y", kind: "number", cpp: "y" },
+                { pinned: "z", kind: "number", cpp: "z" },
+                { pinned: "radius", kind: "number", cpp: "radius" },
+            ],
+            {
+                type: "bool",
+                value: (lowerer, expression) => lowerer.expression(expression!),
+            },
+            "*world.engine",
+        ),
+        lower(
+            "_toRegion",
+            [
+                {
+                    pinned: "pose",
+                    kind: "record",
+                    cpp: "pose",
+                    cppType: "pal::PhysicsTransform",
+                    annotation: "number[][]",
+                },
+                vec3("o"),
+                {
+                    pinned: "out",
+                    kind: "record",
+                    cpp: "out",
+                    cppType: "pal::PhysicsTransform",
+                    annotation: "number[][]",
+                    mutableRecord: true,
+                },
+            ],
+            transformReturn,
+            "*world.engine",
+            {
+                extra: [
+                    ...transformMembers("pose", "pose"),
+                    ...transformMembers("out", "out", true),
+                ],
+            },
+        ),
+        lower(
+            "_nodeWorldQTransform",
+            [
+                WORLD,
+                {
+                    pinned: "node",
+                    kind: "record",
+                    cpp: "node",
+                    cppType: "PhysicsNodeRef",
+                    annotation: 'PhysicsBody["node"]',
+                },
+                {
+                    pinned: "out",
+                    kind: "record",
+                    cpp: "out",
+                    cppType: "pal::PhysicsTransform",
+                    annotation: "number[][]",
+                    mutableRecord: true,
+                },
+            ],
+            transformReturn,
+            "*world.engine",
+            {
+                extra: [...transformMembers("out", "out", true)],
+            },
+        ),
         lower(
             "_findRegion",
             [
@@ -833,17 +1253,113 @@ export function floatingOriginFunctionsCpp(
             "*world.engine",
         ),
         lower(
+            "_createRegion",
+            [WORLD, vec3("pos")],
+            region("_createRegion"),
+            "*world.engine",
+        ),
+        lower(
             "_getOrCreateRegion",
             [WORLD, vec3("pos")],
             region("_getOrCreateRegion"),
             "*world.engine",
         ),
-        lower("_syncBodyToNode", [SOLVER, BODY], "void", "engine", [
-            "Engine& engine",
-        ]),
-        lower("_syncNodeToBody", [SOLVER, BODY], "void", "engine", [
-            "const Engine& engine",
-        ]),
+        lower(
+            "_setRegionTransform",
+            [
+                { ...WORLD, cppType: "[[maybe_unused]] PhysicsWorld" },
+                BODY,
+                {
+                    pinned: "next",
+                    kind: "record",
+                    cpp: "next",
+                    cppType: REGION_RESULT,
+                    annotation: "WorldRegion",
+                },
+                {
+                    pinned: "localPose",
+                    kind: "record",
+                    cpp: "localPose",
+                    cppType: "pal::PhysicsTransform",
+                    annotation: "number[][]",
+                },
+                {
+                    pinned: "linearVelocity",
+                    kind: "record",
+                    cpp: "linearVelocity",
+                    cppType: "std::optional<std::array<double, 3>>",
+                    annotation: "number[]",
+                    optional: true,
+                    cppDefault: "std::nullopt",
+                    binding: {
+                        cpp: "(*linearVelocity)",
+                        type: "f64-buffer",
+                        absentCpp: "!linearVelocity.has_value()",
+                    },
+                },
+            ],
+            {
+                type: "void",
+                value: (lowerer, expression) => {
+                    if (!expression) return "";
+                    const returned = context.unwrapExpression(expression);
+                    return sameSource(returned, "result")
+                        ? ""
+                        : lowerer.expression(returned);
+                },
+            },
+            "*world.engine",
+            {
+                extra: [
+                    ...regionMembers("next", "next"),
+                    ...transformMembers("localPose", "localPose"),
+                ],
+            },
+        ),
+        lower(
+            "_setTransform",
+            [
+                WORLD,
+                BODY,
+                {
+                    pinned: "pose",
+                    kind: "record",
+                    cpp: "pose",
+                    cppType: "pal::PhysicsTransform",
+                    annotation: "number[][]",
+                },
+                REGION_POSE,
+                {
+                    pinned: "check",
+                    kind: "record",
+                    cpp: "check",
+                    annotation: "RegionTeleport",
+                    absent: true,
+                },
+            ],
+            "void",
+            "*world.engine",
+            {
+                extra: [...transformMembers("pose", "pose")],
+            },
+        ),
+        lower("_syncBodyToNode", [SOLVER, BODY], "void", "engine", {
+            leadingParameters: ["Engine& engine"],
+        }),
+        lower(
+            "_syncNodeToBody",
+            [
+                SOLVER,
+                BODY,
+                { pinned: "target", kind: "boolean", cpp: "target" },
+                REGION_POSE,
+            ],
+            "void",
+            "engine",
+            {
+                leadingParameters: ["[[maybe_unused]] const Engine& engine"],
+            },
+        ),
         lower(
             "_placeBody",
             [
@@ -854,6 +1370,7 @@ export function floatingOriginFunctionsCpp(
                     kind: "boolean",
                     cpp: "startsAsleep",
                 },
+                REGION_POSE,
             ],
             "void",
             "*world.engine",
@@ -862,7 +1379,7 @@ export function floatingOriginFunctionsCpp(
         lower("_gcRegions", [WORLD], "void", "*world.engine"),
         lower(
             "_step",
-            [WORLD, { pinned: "dt", kind: "number", cpp: "dt" }],
+            [WORLD, { pinned: "dt", kind: "number", cpp: "dt" }, REGION_POSE],
             "void",
             "*world.engine",
         ),
@@ -895,19 +1412,20 @@ export function floatingOriginFunctionsCpp(
             "void",
             "*world.engine",
         ),
-        contextFactoryCpp(context, motionTypes),
+        contextFactoryCpp(context, motionTypes, prestepTypes),
     ].join("\n\n");
 }
 
 /**
  * `createHavokFloatingOriginContext`: region 0 is the world's own solver
  * world centred at the origin, and the context's gravity seeds new regions.
- * The six hooks it names are checked against the functions this module
+ * The seven hooks it names are checked against the functions this module
  * lowers or deliberately leaves unreached.
  */
 function contextFactoryCpp(
     context: LoweringContext,
     motionTypes: ReadonlyMap<string, number>,
+    prestepTypes: ReadonlyMap<string, number>,
 ): string {
     const pinned = "createHavokFloatingOriginContext";
     const { declaration } = context.functionDeclaration(
@@ -960,7 +1478,10 @@ function contextFactoryCpp(
                         if (hook) {
                             if (
                                 !ts.isPropertyAssignment(property) ||
-                                !sameSource(property.initializer, hook)
+                                !context.expressionMatchesShape(
+                                    property.initializer,
+                                    hook,
+                                )
                             ) {
                                 context.contractError(
                                     property,
@@ -1012,7 +1533,12 @@ function contextFactoryCpp(
                     return `PhysicsFloatingOrigin{${fields.join(", ")}}`;
                 },
             },
-            ...floatingOriginScope(context, "*world.engine", motionTypes),
+            ...floatingOriginScope(
+                context,
+                "*world.engine",
+                motionTypes,
+                prestepTypes,
+            ),
         },
     );
     return `// ${parts.provenance}\n${parts.declaration} {\n${parts.body}\n}`;
@@ -1026,10 +1552,16 @@ function contextFactoryCpp(
 export function enableFloatingOriginCpp(
     context: LoweringContext,
     motionTypes: ReadonlyMap<string, number>,
+    prestepTypes: ReadonlyMap<string, number>,
 ): string {
     const pinned = "enableHavokFloatingOrigin";
     context.functionDeclaration(havokModule, pinned);
-    const scope = floatingOriginScope(context, "*world.engine", motionTypes);
+    const scope = floatingOriginScope(
+        context,
+        "*world.engine",
+        motionTypes,
+        prestepTypes,
+    );
     const parts = lowerPinnedFunctionParts(
         context,
         havokModule,
@@ -1085,6 +1617,19 @@ export function enableFloatingOriginCpp(
                 }
                 if (!ts.isExpressionStatement(node)) return undefined;
                 const assignment = context.unwrapExpression(node.expression);
+                if (
+                    ts.isBinaryExpression(assignment) &&
+                    assignment.operatorToken.kind ===
+                        ts.SyntaxKind.EqualsToken &&
+                    sameSource(assignment.left, "checkedRegionTeleport")
+                ) {
+                    context.assertExpressionShape(
+                        assignment.right,
+                        "submitCheckedRegionTeleport",
+                        "Checked region teleport hook installation",
+                    );
+                    return [];
+                }
                 if (
                     ts.isBinaryExpression(assignment) &&
                     assignment.operatorToken.kind ===

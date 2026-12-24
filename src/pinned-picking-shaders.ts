@@ -52,7 +52,7 @@ interface AdvancedMeshShaderExports {
 }
 
 interface CloudPipelineExports {
-    buildPickingWgsl(detailed: boolean): string;
+    _buildPickingWgsl(detailed: boolean, fragments: readonly unknown[]): string;
 }
 
 /** The pinned module that builds the DETAILED mesh half. */
@@ -268,11 +268,9 @@ ${variants.map((variant, index) => `    {${variant.skeleton}, ${variant.morph}, 
  * needs, which no reached scene composes.
  */
 export async function composeCloudPickingShader(): Promise<string> {
-    const pinned = await importPinnedModuleWithExports<CloudPipelineExports>(
-        cloudPipelineModule,
-        ["buildPickingWgsl"],
-    );
-    return pinned.buildPickingWgsl(false);
+    const pinned =
+        await importPinnedModule<CloudPipelineExports>(cloudPipelineModule);
+    return pinned._buildPickingWgsl(false, []);
 }
 
 /**

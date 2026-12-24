@@ -1,0 +1,130 @@
+Opt-in DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT for desktop D3D12
+swapchains when the window property `bblite.gpu.d3d12.waitable_swapchain` is
+true, exposing the waitable handle as `bblite.gpu.d3d12.frame_latency_handle`.
+
+On Windows 11 with VRR/G-Sync and Independent Flip, pacing interactive 3D
+presentations from DCompositionWaitForCompositorClock can lock onto a
+presentation-feedback loop (~75 Hz on a 240 Hz display). Keeping the flag
+opt-in leaves direct render loops and bounded/capture swapchains unchanged;
+recording the creation flags on D3D12WindowData ensures ResizeBuffers preserves
+them as required by DXGI, and DestroySwapchain clears the property and closes
+the handle.
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 4d91775..ae86681 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -933,6 +933,8 @@ typedef struct D3D12WindowData
+     D3D12XBOX_FRAME_PIPELINE_TOKEN frameToken;
+ #else
+     IDXGISwapChain3 *swapchain;
++    HANDLE frameLatencyWaitableObject;
++    Uint32 swapchainFlags;
+ #endif
+     SDL_GPUPresentMode present_mode;
+     SDL_GPUSwapchainComposition swapchainComposition;
+@@ -9099,6 +9101,23 @@ static bool D3D12_INTERNAL_InitializeSwapchainTexture(
+     return true;
+ }
+ 
++static Uint32 D3D12_INTERNAL_SwapchainFlags(D3D12Renderer *renderer, D3D12WindowData *windowData)
++{
++    Uint32 flags = 0;
++#ifdef _WIN32
++    SDL_PropertiesID props = SDL_GetWindowProperties(windowData->window);
++    if (props && SDL_GetBooleanProperty(props, "bblite.gpu.d3d12.waitable_swapchain", false)) {
++        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
++    }
++#else
++    (void)windowData;
++#endif
++    if (renderer->supportsTearing) {
++        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
++    }
++    return flags;
++}
++
+ static bool D3D12_INTERNAL_ResizeSwapchain(
+     D3D12Renderer *renderer,
+     D3D12WindowData *windowData)
+@@ -9126,7 +9145,7 @@ static bool D3D12_INTERNAL_ResizeSwapchain(
+         0, // use client window width
+         0, // use client window height
+         DXGI_FORMAT_UNKNOWN, // Keep the old format
+-        renderer->supportsTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
++        windowData->swapchainFlags);
+     CHECK_D3D12_ERROR_AND_RETURN("Could not resize swapchain buffers", false);
+ 
+     // Create texture object for the swapchain
+@@ -9168,6 +9187,14 @@ static void D3D12_INTERNAL_DestroySwapchain(
+         SDL_free(windowData->textureContainers[i].textures);
+     }
+ 
++#ifdef _WIN32
++    SDL_ClearProperty(SDL_GetWindowProperties(windowData->window), "bblite.gpu.d3d12.frame_latency_handle");
++#endif
++    if (windowData->frameLatencyWaitableObject != NULL) {
++        CloseHandle(windowData->frameLatencyWaitableObject);
++        windowData->frameLatencyWaitableObject = NULL;
++    }
++
+     IDXGISwapChain_Release(windowData->swapchain);
+     windowData->swapchain = NULL;
+ }
+@@ -9220,11 +9247,7 @@ static bool D3D12_INTERNAL_CreateSwapchain(
+     fullscreenDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+     fullscreenDesc.Windowed = true;
+ 
+-    if (renderer->supportsTearing) {
+-        swapchainDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+-    } else {
+-        swapchainDesc.Flags = 0;
+-    }
++    swapchainDesc.Flags = D3D12_INTERNAL_SwapchainFlags(renderer, windowData);
+ 
+     if (!IsWindow(dxgiHandle)) {
+         return false;
+@@ -9293,6 +9316,7 @@ static bool D3D12_INTERNAL_CreateSwapchain(
+ 
+     // Initialize the swapchain data
+     windowData->swapchain = swapchain3;
++    windowData->swapchainFlags = swapchainDesc.Flags;
+     windowData->present_mode = presentMode;
+     windowData->swapchainComposition = swapchainComposition;
+     windowData->swapchainColorSpace = SwapchainCompositionToColorSpace[swapchainComposition];
+@@ -9332,6 +9356,36 @@ static bool D3D12_INTERNAL_CreateSwapchain(
+         }
+     }
+ 
++    if ((windowData->swapchainFlags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
++        Uint32 maxLatency = (windowData->swapchainTextureCount > 2) ? 2 : windowData->swapchainTextureCount;
++        res = IDXGISwapChain3_SetMaximumFrameLatency(swapchain3, maxLatency);
++        if (SUCCEEDED(res)) {
++            windowData->frameLatencyWaitableObject =
++                IDXGISwapChain3_GetFrameLatencyWaitableObject(swapchain3);
++        } else {
++            windowData->frameLatencyWaitableObject = NULL;
++        }
++#ifdef _WIN32
++        if (windowData->frameLatencyWaitableObject != NULL) {
++            SDL_SetPointerProperty(
++                SDL_GetWindowProperties(windowData->window),
++                "bblite.gpu.d3d12.frame_latency_handle",
++                windowData->frameLatencyWaitableObject);
++        } else {
++            SDL_ClearProperty(
++                SDL_GetWindowProperties(windowData->window),
++                "bblite.gpu.d3d12.frame_latency_handle");
++        }
++#endif
++    } else {
++        windowData->frameLatencyWaitableObject = NULL;
++#ifdef _WIN32
++        SDL_ClearProperty(
++            SDL_GetWindowProperties(windowData->window),
++            "bblite.gpu.d3d12.frame_latency_handle");
++#endif
++    }
++
+     return true;
+ }
+ #endif

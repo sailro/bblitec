@@ -117,6 +117,15 @@ export function lowerGltfMaterialObjectFunction(
     let temporary = 0;
     const value = (expression: ts.Expression, lowerer: PinnedNumericLowerer) =>
         `(${lowerer.expression(expression)})`;
+    const constantStringKey = (
+        expression: ts.Expression,
+    ): string | undefined => {
+        const node = context.unwrapExpression(expression);
+        if (ts.isStringLiteralLike(node)) return node.text;
+        return ts.isIdentifier(node)
+            ? target.constants?.get(node.text)
+            : undefined;
+    };
     const member = (
         expression: ts.Expression,
         lowerer: PinnedNumericLowerer,
@@ -128,16 +137,15 @@ export function lowerGltfMaterialObjectFunction(
                 key: JSON.stringify(node.name.text),
                 owner: node.expression,
             };
-        if (
-            ts.isElementAccessExpression(node) &&
-            node.argumentExpression &&
-            ts.isStringLiteralLike(node.argumentExpression)
-        )
-            return {
-                receiver: value(node.expression, lowerer),
-                key: JSON.stringify(node.argumentExpression.text),
-                owner: node.expression,
-            };
+        if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+            const key = constantStringKey(node.argumentExpression);
+            if (key !== undefined)
+                return {
+                    receiver: value(node.expression, lowerer),
+                    key: JSON.stringify(key),
+                    owner: node.expression,
+                };
+        }
         return undefined;
     };
     const object = (
@@ -282,8 +290,9 @@ export function lowerGltfMaterialObjectFunction(
             }
             if (ts.isElementAccessExpression(node) && node.argumentExpression) {
                 const index = context.unwrapExpression(node.argumentExpression);
-                return ts.isStringLiteralLike(index)
-                    ? `${value(node.expression, lowerer)}.get(${JSON.stringify(index.text)}, ${!!node.questionDotToken})`
+                const key = constantStringKey(index);
+                return key !== undefined
+                    ? `${value(node.expression, lowerer)}.get(${JSON.stringify(key)}, ${!!node.questionDotToken})`
                     : `${value(node.expression, lowerer)}.at(${value(index, lowerer)}.number(), ${!!node.questionDotToken})`;
             }
             if (ts.isBinaryExpression(node)) {
@@ -447,14 +456,14 @@ export function lowerGltfMaterialObjectFunction(
                         node.expression,
                         `${contextParameter}._uploadImage`,
                     ) &&
-                    node.arguments.length === 2
+                    (node.arguments.length === 2 || node.arguments.length === 3)
                 )
-                    return `${contextParameter}.upload_image(${argument(0)}, GltfPbrValue{${argument(1)}}.truthy())`;
+                    return `${contextParameter}.upload_image(${argument(0)}, GltfPbrValue{${argument(1)}}.truthy(), ${node.arguments.length === 3 ? argument(2) : "GltfPbrValue{}"})`;
                 if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
                     if (
                         node.arguments.length !== 1 ||
                         !ts.isStringLiteralLike(node.arguments[0]!) ||
-                        !/^\.\.\/material\/pbr\/(set-(transmission|dispersion|metallic-reflectance|emissive|alpha-cutoff)|enable-material-uv-transform)\.js$/.test(
+                        !/^(\.\.\/material\/pbr\/(set-(transmission|dispersion|metallic-reflectance|emissive|alpha-cutoff)|enable-material-uv-transform)|\.\/gltf-spec-gloss-occlusion)\.js$/.test(
                             node.arguments[0].text,
                         )
                     )
@@ -464,10 +473,10 @@ export function lowerGltfMaterialObjectFunction(
                         );
                     return "GltfPbrValue{true}";
                 }
-                const callName = ts.isIdentifier(node.expression)
-                    ? node.expression.text
-                    : ts.isPropertyAccessExpression(node.expression)
-                      ? node.expression.name.text
+                const callName = ts.isIdentifier(callee)
+                    ? callee.text
+                    : ts.isPropertyAccessExpression(callee)
+                      ? callee.name.text
                       : undefined;
                 if (
                     callName === "getPbrGroupBuilder" &&

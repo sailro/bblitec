@@ -141,7 +141,7 @@ Artifact suffix `gpu` means SDL_GPU; CLI values are `sdl_gpu`/`dawn`.
 | `BBLITE_CPU_PROFILE`, `BBLITE_MEM_PROFILE`                                     | CPU stages and memory every 30 frames; memory also each page UI target allocation and run mix            |
 | `BBLITE_PHYSICS_PAIR_PROFILE=1`                                                | With CPU profile: narrow-phase time per shape pair                                                       |
 | `BBLITE_PHYSICS_THREADS`                                                       | Bullet workers incl. controller (default ≤ 8; `1` = serial)                                              |
-| `BBLITE_FPS_PROFILE`                                                           | FPS per second with p99/max frame intervals                                                              |
+| `BBLITE_FPS_PROFILE`                                                           | FPS per second with p99/max frame intervals: `[fps]` engine frames, `[ui-fps]` page changes shown                                                              |
 | `BBLITE_TIMER_PROFILE=1`                                                       | `[cpu][timer-set]`, `[cpu][timer]`, `[cpu][timer-clear]` timestamps                                      |
 | `BBLITE_AUDIO_CAPTURE`, `BBLITE_AUDIO_CAPTURE_SECONDS`, `BBLITE_AUDIO_LOG`     | WAV capture; LabSound log level                                                                          |
 | `BBLITE_LOCAL_STORAGE_ROOT`                                                    | Isolated storage                                                                                         |

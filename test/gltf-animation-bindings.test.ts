@@ -406,10 +406,9 @@ test("native binding transport keeps source targets, exclusions and matrix bits"
 namespace ts = bbl::ts;
 namespace js = bbl::js;
 using Matrix = std::array<float, 16>;
-using JsonObject = ts::JsonValue::Object;
 // The binding's mesh identity, as bblite/runtime.hpp declares it.
 struct MeshHandle { std::uint32_t value = 0; std::uint32_t generation = 0; };
-${["const ts::JsonValue& required(", "std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,"].map((signature) => cppFunction(loader, signature)).join("\n")}
+${["std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,"].map((signature) => cppFunction(loader, signature)).join("\n")}
 ${gltfAnimationBindingsCpp()}
 ${gltfAnimationPoseStorageCpp().split("template<class ReadFloats,class BindPointer>")[0]}
 ${cppRecord(loader, "struct AnimatedMeshBinding {")}
@@ -456,7 +455,7 @@ ${consume}
         }
         const auto& bits = input.at("accessorBits").at(std::to_string(expected.at("invMeshWorld").get<std::size_t>()));
         for (std::size_t lane = 0; lane < 16; ++lane) assert(std::bit_cast<std::uint32_t>(actual.inv_mesh_world[lane]) == bits[lane]);
-        const auto palette = required(required(planned_meshes.at(actual.meshes.front()).as_object(), "skin").as_object(), "matrices").as_number();
+        const auto palette = required(required(planned_meshes.at(actual.meshes.front()), "skin"), "matrices").as_number();
         const auto expected_palette = read_animation_floats(static_cast<std::size_t>(palette));
         assert(resource.boneMatrices->size() == expected_palette.size());
         for (std::size_t lane = 0; lane < expected_palette.size(); ++lane)

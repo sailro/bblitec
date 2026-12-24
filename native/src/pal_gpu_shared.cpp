@@ -454,19 +454,12 @@ void begin_sprite_renderer_update(Engine& engine, SpriteRendererHandle renderer,
 BillboardDrawPlan billboard_draw_plan(const BillboardSystemRecord& system,
                                       std::uint32_t sample_count) {
     const bool axis_locked = system.orientation == BillboardOrientation::axis_locked;
-    // The particle family's Multiply program is a module of the pin's own,
-    // outside both sprite composers: it declares no fx block, and its
-    // vertex stage travels with its fragment because the pin writes them
-    // together.
-    const bool particle_multiply = system.blend.particle_passes >= 1;
-    // That pairing is exactly why it is exclusive: the program carries the
-    // FACING basis and the pin's own body, so an axis-locked or custom
-    // system reaching it would silently draw neither. The registrar
-    // upstream only ever builds facing particle systems with no custom
-    // shader, so this says so rather than picking a program that would be
-    // wrong.
-    if (particle_multiply && (axis_locked || system.custom_shader)) {
-        throw std::runtime_error("A node-particle Multiply blend draws the pin's own facing "
+    // Particle billboards draw the pin's own particle shader (`particle-shader.ts`):
+    // `billboard_particle_multiply` for Multiply/MultiplyAdd pass 1, and
+    // `billboard_particle` for ordinary blends and MultiplyAdd pass 2. Both carry
+    // the FACING basis and `particle` UBO without `makeBillboardWgsl`'s RH U flip.
+    if (system.is_particle_shader && (axis_locked || system.custom_shader)) {
+        throw std::runtime_error("A node-particle billboard draws the pin's own facing "
                                  "program; it has no axis-locked or custom-shader arm.");
     }
     const bool cutout = system.depth_mode == BillboardDepthMode::cutout;
@@ -484,11 +477,15 @@ BillboardDrawPlan billboard_draw_plan(const BillboardSystemRecord& system,
     // that permutation shares the transparent program.
     const bool discards = cutout && !plan.alpha_to_coverage;
     plan.program_stem =
-        particle_multiply      ? "billboard_particle_multiply"
+        system.is_particle_shader
+            ? (system.blend.particle_passes >= 1 ? "billboard_particle_multiply"
+                                                 : "billboard_particle")
         : system.custom_shader ? (axis_locked ? "billboard_custom_axis_locked" : "billboard_custom")
         : discards             ? (axis_locked ? "billboard_axis_locked_cutout" : "billboard_cutout")
         : axis_locked          ? "billboard_axis_locked"
                                : "billboard";
+    if (system.blend.particle_passes == 2)
+        plan.add_program_stem = "billboard_particle";
     plan.axis_locked = axis_locked;
     plan.cutout_writes_depth = cutout;
     plan.particle_passes = system.blend.particle_passes;
@@ -504,6 +501,8 @@ BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemH
     source.plan = billboard_draw_plan(system, sample_count);
     source.blend = system.blend;
     source.add_pass_blend = system.add_pass_blend;
+    source.depth_compare = system.depth_compare;
+    source.particle_ubo = billboard_particle_ubo(system);
     source.capacity = system.capacity;
     source.custom_shader = system.custom_shader != 0u;
     source.custom_textures = system.custom_textures;

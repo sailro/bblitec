@@ -8964,6 +8964,13 @@ struct SceneDeferredBuilder {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(callback); }
 };
 
+/** One renderable added to a built scene (`add_scene_renderable`). */
+struct LateRenderable {
+    std::uint64_t ticket;
+    /** Publishes it unless it has left the scene's members; whether it did. */
+    std::function<bool(SceneState&)> publish;
+};
+
 /** A source builder function owns one mesh-list identity per scene. */
 using SourceMaterialDrawGuard = bool (*)(MaterialHandle, MaterialHandle, bool);
 struct SourceMaterialDraw {
@@ -9152,6 +9159,14 @@ struct SceneState {
     /** The same, for the baked meshes this scene's registration reaches. */
     bool seeks_vat = false;
     std::vector<SceneDeferredBuilder> deferred_builders;
+    /**
+     * Renderables added after `source_built`, in ticket order, until `flush_late_renderables`
+     * publishes them. The builder in `deferred_builders` that flushes them owns the queue, so
+     * dropping the builders, as disposal does, releases what is pending.
+     */
+    std::weak_ptr<std::deque<LateRenderable>> late_renderables;
+    /** The ticket of the last late renderable queued. */
+    std::uint64_t late_renderable_ticket = 0;
     /**
      * buildScene's `_renderableVersion++`: advances each time the scene builds
      * and publishes what its deferred builders made (`add_deferred_scene_renderables`),
@@ -9421,18 +9436,68 @@ template <class Publish> void add_deferred_scene_renderables(Scene& scene, Publi
         SceneDeferredFailure::promise_rejection);
 }
 
+/** Publishes the late renderables of `queue` up to `last_ticket`, in order; each one still a member
+ * advances `renderable_version` under `bump_version`. */
+inline void flush_late_renderables(SceneState& state, std::deque<LateRenderable>& queue,
+                                   std::uint64_t last_ticket, bool bump_version) {
+    while (!queue.empty() && queue.front().ticket <= last_ticket) {
+        const auto publish = std::move(queue.front().publish);
+        queue.pop_front();
+        if (!state.disposed && publish(state) && bump_version)
+            ++state.renderable_version;
+    }
+}
+
 /** scene-renderable-collection.ts `_addSceneRenderable`: add-only membership is immediate;
- * attachment runs once, at build time. The family owns the typed members on the scene. */
+ * before `source_built` attachment runs in the scene's deferred builders, and after `source_built`
+ * it publishes through the native continuation queue, or with the scene's next build when that
+ * comes first, rechecking disposal and membership before advancing `renderable_version`. The family
+ * owns the typed members on the scene. */
 template <class Member, class Publish>
 bool add_scene_renderable(Scene& scene, std::unique_ptr<std::unordered_set<Member>>& members,
                           Member entity, Publish publish) {
+    if (scene.disposed)
+        throw std::runtime_error("addDeferredSceneRenderables after disposeScene requires the "
+                                 "pinned async late-cleanup lifecycle.");
     if (!members)
         members = std::make_unique<std::unordered_set<Member>>();
-    const auto [entry, added] = members->insert(std::move(entity));
+    const auto [entry, added] = members->insert(entity);
     if (!added)
         return false;
     try {
-        add_deferred_scene_renderables(scene, std::move(publish));
+        if (scene.state->source_built) {
+            if (!scene.engine)
+                throw std::runtime_error("Scene has no engine.");
+            SceneState& state = *scene.state;
+            auto queue = state.late_renderables.lock();
+            if (!queue) {
+                queue = std::make_shared<std::deque<LateRenderable>>();
+                add_deferred_scene_renderables(scene, [queue](SceneState& built) {
+                    // What a publish adds from here waits in a queue of its own.
+                    built.late_renderables.reset();
+                    flush_late_renderables(built, *queue, built.late_renderable_ticket, false);
+                });
+                state.late_renderables = queue;
+            }
+            const std::uint64_t ticket = ++state.late_renderable_ticket;
+            queue->push_back({ticket, [&members, entity = std::move(entity),
+                                       publish = std::move(publish)](SceneState& owner) {
+                                  if (!members || !members->contains(entity))
+                                      return false;
+                                  publish(owner);
+                                  return true;
+                              }});
+            // Tickets are queued in order, so this publishes its own renderable alone.
+            scene.engine->deferred_callbacks.emplace_back(
+                [owner = std::weak_ptr<SceneState>(scene.state), ticket] {
+                    const auto live = owner.lock();
+                    const auto pending = live ? live->late_renderables.lock() : nullptr;
+                    if (pending)
+                        flush_late_renderables(*live, *pending, ticket, true);
+                });
+        } else {
+            add_deferred_scene_renderables(scene, std::move(publish));
+        }
     } catch (...) {
         members->erase(entry);
         throw;
@@ -12301,6 +12366,7 @@ void sprite_renderer_before_update(Engine& engine, SpriteRendererHandle renderer
 void set_sprite_2d_count(Sprite2DLayerRecord& layer, std::uint32_t count);
 void mark_sprite_2d_dirty(Sprite2DLayerRecord& layer, std::uint32_t lo, std::uint32_t hi);
 
+void drain_scene_deferred_builders(Scene& scene);
 void register_scene(Scene& scene);
 void unregister_scene(Scene& scene);
 void dispose_scene(Scene& scene);

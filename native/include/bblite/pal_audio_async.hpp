@@ -17,10 +17,10 @@ inline js::Promise<AudioBufferHandle> audio_decode_async(AudioContextHandle cont
         std::vector<std::uint8_t> bytes(encoded.data(), encoded.data() + encoded.byte_length());
         return run_native_job_unordered<AudioBufferHandle>(
             [bytes = std::move(bytes), rate = audio_sample_rate(context)] {
-                return audio_decode_samples(bytes, rate);
+                return audio_decode_channels(bytes, rate);
             },
-            [context](std::shared_ptr<const DecodedAudio> decoded) {
-                const auto buffer = audio_buffer_from_decoded(context, decoded);
+            [context](std::unique_ptr<DecodedAudioChannels> decoded) {
+                const auto buffer = audio_buffer_from_decoded(context, std::move(decoded));
                 if (buffer.value == 0)
                     throw std::runtime_error("Audio data could not be decoded.");
                 return buffer;

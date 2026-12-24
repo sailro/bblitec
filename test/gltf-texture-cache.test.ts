@@ -30,11 +30,17 @@ test("glTF texture cache follows source keying, image identity and upload retry"
         source = original.sourceFile(module).text;
     const contexts = [
         original,
-        doctoredContext(module, "const key = +srgb;", "const key = 0;"),
+        doctoredContext(
+            module,
+            "const cache = srgb ? srgbTextures : linearTextures;",
+            "const cache = linearTextures;",
+        ),
         doctoredContext(module, "if (!tex) {", "if (true) {"),
     ];
     assert.ok(
-        source.includes("const key = +srgb;") && source.includes("if (!tex) {"),
+        source.includes(
+            "const cache = srgb ? srgbTextures : linearTextures;",
+        ) && source.includes("if (!tex) {"),
     );
     const requests = [
         [0, false],
@@ -75,14 +81,17 @@ test("glTF texture cache follows source keying, image identity and upload retry"
             `const selected = ${selected.initializer.getText()};`,
             module,
         );
+        const linearTextures = new Map();
+        const srgbTextures = new Map();
         const cached = createJavaScriptFunction(
-            "texCache",
+            "linearTextures",
+            "srgbTextures",
             "engine",
             "sampler",
             "_generateMipmaps",
             "uploadTex",
             `${selectedJs}\nreturn selected;`,
-        )(new Map(), {}, {}, () => {}, upload) as (
+        )(linearTextures, srgbTextures, {}, {}, () => {}, upload) as (
             image: object,
             srgb: boolean,
         ) => { serial: number; srgb: boolean };
@@ -96,6 +105,7 @@ test("glTF texture cache follows source keying, image identity and upload retry"
                 return [-1, false] as const;
             }
         });
+        const expectedSize = linearTextures.size + srgbTextures.size;
         return `namespace variant${variant} {
             ${lowerGltfTextureCache(context)}
             void check() {
@@ -122,7 +132,7 @@ test("glTF texture cache follows source keying, image identity and upload retry"
                 }`,
                     )
                     .join("\n")}
-                assert(uploads == ${uploads}u && cache.size() == 4);
+                assert(uploads == ${uploads}u && cache.size() == ${expectedSize});
                 GltfTextureCache separate;
                 fail = false;
                 const auto other = gltf_cached_texture(separate, images[0], false, upload);
@@ -323,18 +333,18 @@ test("sampled wrappers and extension caches follow source branching, keys and up
                 };
                 ${
                     mode === "sampled"
-                        ? `const auto run = [&](GltfMaterialImage image, bool srgb, const ts::JsonValue* info) {
+                        ? `const auto run = [&](GltfMaterialImage image, bool srgb, const std::optional<ts::JsonValue>& info) {
                     return gltf_sampled_texture(image, srgb, info, samplers[0], sampler_for, get_cached,
                         [&](const GltfMaterialTexture&, const GltfMaterialTexture&) { ++registered; });
                 };`
-                        : `auto run = gltf_extended_texture_picker(${mode ? "sampler_for" : "std::function<GltfMaterialSampler(const ts::JsonValue*)>{}"}, get_cached, upload);`
+                        : `auto run = gltf_extended_texture_picker(${mode ? "sampler_for" : "std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)>{}"}, get_cached, upload);`
                 }
                 ${requests
                     .map(
                         ([image, srgb, info], index) => `{
                     fail = ${index === 8};
                     try {
-                        const auto texture = run(images[${image}], ${srgb}, &infos[${info}]);
+                        const auto texture = run(images[${image}], ${srgb}, infos[${info}]);
                         assert(static_cast<int>(texture.serial) == ${outputs[index]!.serial});
                         assert(*texture.image == ${outputs[index]!.image} && texture.srgb == ${outputs[index]!.srgb});
                         assert(*texture.sampler == ${outputs[index]!.sampler});
@@ -353,7 +363,7 @@ test("sampled wrappers and extension caches follow source branching, keys and up
                 const std::array<GltfMaterialImage, 3> images{std::make_shared<int>(0), std::make_shared<int>(1), std::make_shared<int>(2)};
                 const std::array<GltfMaterialSampler, 2> samplers{std::make_shared<int>(0), std::make_shared<int>(1)};
                 const std::array<ts::JsonValue, 4> infos{{{0}, {1}, {2}, {3}}};
-                const std::function<GltfMaterialSampler(const ts::JsonValue*)> sampler_for = [&](const ts::JsonValue* info) {
+                const std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> sampler_for = [&](const std::optional<ts::JsonValue>& info) {
                     return info->index == 3 ? std::make_shared<int>(2) : samplers[info->index == 2 ? 1 : 0];
                 };
                 ${rows.join("\n")}

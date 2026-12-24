@@ -621,8 +621,9 @@ void destroy_ui_rml_runtime(UiRmlRuntime* runtime) noexcept;
 
 /** Returns true when the event should continue to the canvas/scene. */
 bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event);
+/** Settles the page's styles and layout; `defer_paint_only` leaves what only paint reads to the next frame. */
 void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height,
-                           bool defer_scroll_dispatch = false);
+                           bool defer_scroll_dispatch = false, bool defer_paint_only = false);
 void dispatch_ui_rml_scrolls(UiRmlRuntime& runtime);
 /**
  * The time CSS animations and transitions evaluate at: a Window display

@@ -29,6 +29,7 @@ import { meshTangentFeatureCall } from "./mesh-attribute-features.js";
 import { pbrPassFeatures2Cpp } from "./render-bucket.js";
 
 const sceneModule = "src/scene/scene-core.ts";
+const materialGroupModule = "src/scene/scene-material-group.ts";
 
 const pbrRenderableModule = "src/material/pbr/pbr-renderable.ts";
 
@@ -63,6 +64,10 @@ export function lowerPbrMaterialGroups(
     thinBindings = false,
     pbrMaterials = true,
 ): string {
+    const groupFunction = context.functionDeclaration(
+        materialGroupModule,
+        "getMaterialGroup",
+    );
     const { file, declaration } = context.functionDeclaration(
         sceneModule,
         "joinMaterialGroup",
@@ -109,12 +114,32 @@ export function lowerPbrMaterialGroups(
                 "Expected the deferred material-group builder.",
             );
         const body = lowerPinnedBody(
-            file,
+            groupFunction.file,
             callback.body.statements,
             {
                 bindings,
                 calls: new Map(),
                 statement(node, _numeric, depth) {
+                    if (ts.isForStatement(node)) {
+                        context.assertStatementShapes(
+                            node,
+                            [node],
+                            `for (let i = group!.length; i--;) {
+                                if (group![i]!.material?._buildGroup !== build) {
+                                    group!.splice(i, 1);
+                                }
+                            }`,
+                            "Stale deferred material-group member pruning",
+                        );
+                        return [
+                            `${depth}for (std::size_t i = group->meshes.size(); i--;) {`,
+                            `${depth}    const auto* member_material = pbr_mesh_material(scene, group->meshes[i]);`,
+                            `${depth}    if ((member_material ? source_material_group_key(*member_material) : std::uint64_t{0}) != build) {`,
+                            `${depth}        group->meshes.erase(group->meshes.begin() + static_cast<std::ptrdiff_t>(i));`,
+                            `${depth}    }`,
+                            `${depth}}`,
+                        ];
+                    }
                     if (
                         ts.isIfStatement(node) &&
                         context.expressionMatchesShape(
@@ -198,6 +223,75 @@ export function lowerPbrMaterialGroups(
             `${indent}}, SceneDeferredFailure::promise_rejection);`,
         ];
     };
+    const getGroupBody = lowerPinnedBody(
+        groupFunction.file,
+        groupFunction.declaration.body!.statements,
+        {
+            bindings,
+            calls: new Map(),
+            returnValue(expression) {
+                if (
+                    !expression ||
+                    !context.expressionMatchesShape(expression, "group")
+                )
+                    context.contractError(
+                        expression ?? groupFunction.declaration,
+                        "Expected material-group return.",
+                    );
+                return "group";
+            },
+            expression(node) {
+                if (
+                    context.expressionMatchesShape(
+                        node,
+                        "ctx._groups.get(build)",
+                    )
+                )
+                    return "scene_material_group(scene, build)";
+                return undefined;
+            },
+            statement(node, lowerer, indent) {
+                if (
+                    ts.isVariableStatement(node) &&
+                    node.declarationList.declarations.length === 1
+                ) {
+                    const variable = node.declarationList.declarations[0]!;
+                    if (
+                        ts.isIdentifier(variable.name) &&
+                        variable.initializer &&
+                        variable.name.text === "group"
+                    )
+                        return [
+                            `${indent}auto group = ${lowerer.expression(variable.initializer)};`,
+                        ];
+                }
+                if (!ts.isExpressionStatement(node)) return undefined;
+                const expression = context.unwrapExpression(node.expression);
+                if (context.expressionMatchesShape(expression, "group = []"))
+                    return [
+                        `${indent}group = std::make_shared<SourceMaterialGroupState>();`,
+                    ];
+                if (
+                    context.expressionMatchesShape(
+                        expression,
+                        "ctx._groups.set(build, group)",
+                    )
+                )
+                    return [
+                        `${indent}store_scene_material_group(scene, build, group);`,
+                    ];
+                if (
+                    ts.isCallExpression(expression) &&
+                    context.expressionMatchesShape(
+                        expression.expression,
+                        "ctx._deferredBuilders.push",
+                    )
+                )
+                    return deferred(expression, indent);
+                return undefined;
+            },
+        },
+    );
     const body = lowerPinnedBody(file, declaration.body!.statements, {
         bindings,
         calls: new Map(),
@@ -225,8 +319,13 @@ export function lowerPbrMaterialGroups(
                 (ts.isIdentifier(node) && node.text === "undefined")
             )
                 return "std::uint64_t{0}";
-            if (context.expressionMatchesShape(node, "ctx._groups.get(build)"))
-                return "scene_material_group(scene, build)";
+            if (
+                context.expressionMatchesShape(
+                    node,
+                    "getMaterialGroup(ctx, build)",
+                )
+            )
+                return "get_scene_material_group(scene, build)";
             return undefined;
         },
         statement(node, lowerer, indent) {
@@ -246,27 +345,7 @@ export function lowerPbrMaterialGroups(
             }
             if (!ts.isExpressionStatement(node)) return undefined;
             const expression = context.unwrapExpression(node.expression);
-            if (context.expressionMatchesShape(expression, "group = []"))
-                return [
-                    `${indent}group = std::make_shared<SourceMaterialGroupState>();`,
-                ];
-            if (
-                context.expressionMatchesShape(
-                    expression,
-                    "ctx._groups.set(build, group)",
-                )
-            )
-                return [
-                    `${indent}store_scene_material_group(scene, build, group);`,
-                ];
             if (!ts.isCallExpression(expression)) return undefined;
-            if (
-                context.expressionMatchesShape(
-                    expression.expression,
-                    "ctx._deferredBuilders.push",
-                )
-            )
-                return deferred(expression, indent);
             if (
                 context.expressionMatchesShape(
                     expression.expression,
@@ -451,6 +530,10 @@ ${lowerPbrGroupBuild(context, gltfSceneHooks)}
 void enqueue_pbr_material_swap(Scene& scene, MeshHandle mesh) {
 ${enqueue}
 }
+// ${context.provenance(materialGroupModule, "getMaterialGroup")}
+std::shared_ptr<SourceMaterialGroupState> get_scene_material_group(Scene& scene, std::uint64_t build) {
+${getGroupBody}
+}
 void queue_pbr_material_group(Scene& scene, MeshHandle mesh) {
     scene.state->process_material_groups = process_pbr_material_swaps;
     scene.state->enqueue_material_group = enqueue_pbr_material_swap;
@@ -463,8 +546,11 @@ void prepare_pbr_scene_build(Scene& scene) {
 ${prepare}
 }
 void finish_pbr_scene_build(Scene& scene) {
-    process_pbr_material_swaps(scene);
-    drain_material_continuations(*scene.engine);
+    do {
+        drain_scene_deferred_builders(scene);
+        process_pbr_material_swaps(scene);
+        drain_material_continuations(*scene.engine);
+    } while (!scene.deferred_builders.empty());
 ${finish}
     if (scene.state->material_group_rebuild_pending || scene.topology_rebuild_pending) rebuild_scene_renderables(scene);
 }
@@ -1970,32 +2056,14 @@ function lowerPbrRuntimeDispatch(context: LoweringContext): string {
                     context.assertStatementShapes(
                         node,
                         [node],
-                        "let target = scene._groups.get(builder);",
+                        "const target = getMaterialGroup(scene, builder);",
                         "Runtime PBR group target",
                     );
                     return [
-                        `${indent}auto target = scene_material_group(scene, builder);`,
+                        `${indent}auto target = get_scene_material_group(scene, builder);`,
                     ];
                 }
                 if (ts.isExpressionStatement(node)) {
-                    if (
-                        context.expressionMatchesShape(
-                            node.expression,
-                            "target = []",
-                        )
-                    )
-                        return [
-                            `${indent}target = std::make_shared<SourceMaterialGroupState>();`,
-                        ];
-                    if (
-                        context.expressionMatchesShape(
-                            node.expression,
-                            "scene._groups.set(builder, target)",
-                        )
-                    )
-                        return [
-                            `${indent}store_scene_material_group(scene, builder, target);`,
-                        ];
                     if (
                         context.expressionMatchesShape(
                             node.expression,
@@ -2047,13 +2115,46 @@ function lowerPbrRuntimeDispatch(context: LoweringContext): string {
         "Runtime build dispatch order",
     );
     const dispatch = `    for (const auto& entry : meshes) {\n        const auto mesh = entry.mesh;\n        queue_runtime_pbr_group(scene, entry.material ? *entry.material : ${recordAt("scene.engine->meshes", "mesh")}.material, mesh, pending);\n    }`;
+    const preBuiltBranch = b.declaration.body!.statements[1];
+    const moveCallStatement = b.declaration.body!.statements[2];
+    if (!preBuiltBranch || !moveCallStatement)
+        context.contractError(
+            b.declaration,
+            "Expected pre-built runtime group guard and migration.",
+        );
+    context.assertStatementShapes(
+        b.declaration,
+        [preBuiltBranch],
+        `if (!scene._built && !scene._groups.get(builder)?.r) {
+            const disposers = scene._meshDisposables.get(mesh);
+            scene._meshDisposables.delete(mesh);
+            retireMeshRenderable(scene, mesh, disposers);
+            moveRuntimeMeshToGroup(scene, builder, mesh);
+            return Promise.resolve();
+        }`,
+        "Pre-built runtime group deferral",
+    );
+    context.assertStatementShapes(
+        b.declaration,
+        [moveCallStatement],
+        "moveRuntimeMeshToGroup(scene, builder, mesh);",
+        "Runtime group membership move",
+    );
+    const preBuiltDefer = `    if (!scene.state->material_groups_built) {
+        const auto current = scene_material_group(scene, builder);
+        if (!current || !current->rebuild_ready) {
+            std::erase_if(scene.state->material_outputs, [mesh](const auto& output) { return output->mesh == mesh; });
+            (void)move_runtime_mesh_to_group(scene, builder, mesh);
+            return;
+        }
+    }`;
     // `hooks._n` is the full PBR group rebuild not yet dispatched: every PBR
     // request of one synchronous drain joins the first one's. The native drain
     // dispatches its whole batch at once, so that slot is "a full rebuild is
     // already in this batch".
     const schedule = lowerPinnedBody(
         b.file,
-        b.declaration.body!.statements.slice(2),
+        b.declaration.body!.statements.slice(3),
         {
             bindings: new Map([
                 [
@@ -2167,12 +2268,17 @@ double source_group_mesh_index(const std::vector<MeshHandle>& meshes, MeshHandle
     const auto found = std::find_if(meshes.begin(), meshes.end(), [mesh](MeshHandle candidate) {return candidate == mesh;});
     return found == meshes.end() ? -1.0 : static_cast<double>(found - meshes.begin());
 }
+std::shared_ptr<SourceMaterialGroupState> move_runtime_mesh_to_group(Scene& scene, std::uint64_t builder, MeshHandle mesh) {
+${lower(move.file, moveBody)}
+    return target;
+}
 void queue_runtime_pbr_group(Scene& scene, MaterialHandle material, MeshHandle mesh, std::vector<SourceRuntimeGroupBuild>& pending) {
 ${lower(a.file, [a.declaration.body!.statements[0]!])}
     const auto builder = source_material_group_key(${recordAt("scene.engine->materials", "material")});
     if (!builder) return;
 ${lower(b.file, [b.declaration.body!.statements[0]!])}
-${lower(move.file, moveBody)}
+${preBuiltDefer}
+    const auto target = move_runtime_mesh_to_group(scene, builder, mesh);
 ${schedule}
 }
 void append_pbr_runtime_builds(Scene& scene, const std::vector<PbrPendingGroupBuild>& meshes, std::vector<SourceRuntimeGroupBuild>& pending) {

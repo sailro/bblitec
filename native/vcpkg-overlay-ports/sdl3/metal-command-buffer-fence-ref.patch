@@ -1,0 +1,146 @@
+Give every submitted Metal command buffer its own reference on its fence and
+keep the fence's MTLCommandBuffer until its last release.
+SDL_SubmitGPUCommandBufferAndAcquireFence handed the only reference to the
+caller, and METAL_ReleaseFence cleared metalFence->commandBuffer before
+decrementing the reference count, so releasing an acquired fence either made
+a still-running command buffer appear complete or returned the fence to the
+LIFO pool where the next submission reused it for a new MTLCommandBuffer
+before polling submitted command buffers. METAL_INTERNAL_Submit now takes a
+second reference for the caller under submitLock,
+METAL_INTERNAL_CleanCommandBuffer always releases and clears the command
+buffer's fence reference, and METAL_ReleaseFence clears commandBuffer only
+when the last reference is released.
+diff --git a/src/gpu/metal/SDL_gpu_metal.m b/src/gpu/metal/SDL_gpu_metal.m
+index 66fc28b..4b97be6 100644
+--- a/src/gpu/metal/SDL_gpu_metal.m
++++ b/src/gpu/metal/SDL_gpu_metal.m
+@@ -606,7 +606,6 @@ typedef struct MetalCommandBuffer
+ 
+     // Fences
+     MetalFence *fence;
+-    bool autoReleaseFence;
+ 
+     // Reference Counting
+     MetalBuffer **usedBuffers;
+@@ -2202,8 +2201,6 @@ static SDL_GPUCommandBuffer *METAL_AcquireCommandBuffer(
+             commandBuffer->computeUniformBuffers[i] = NULL;
+         }
+ 
+-        commandBuffer->autoReleaseFence = true;
+-
+         SDL_UnlockMutex(renderer->acquireCommandBufferLock);
+ 
+         return (SDL_GPUCommandBuffer *)commandBuffer;
+@@ -3492,8 +3489,8 @@ static void METAL_ReleaseFence(
+     SDL_GPUFence *fence)
+ {
+     MetalFence *metalFence = (MetalFence *)fence;
+-    metalFence->commandBuffer = nil;
+     if (SDL_AtomicDecRef(&metalFence->referenceCount)) {
++        metalFence->commandBuffer = nil;
+         METAL_INTERNAL_ReleaseFenceToPool(
+             (MetalRenderer *)driverData,
+             (MetalFence *)fence);
+@@ -3599,11 +3596,13 @@ static void METAL_INTERNAL_CleanCommandBuffer(
+     commandBuffer->needComputeReadOnlyStorageTextureBind = false;
+     SDL_zeroa(commandBuffer->needComputeUniformBufferBind);
+ 
+-    // The fence is now available (unless SubmitAndAcquireFence was called)
+-    if (commandBuffer->autoReleaseFence) {
++    // Release the command buffer's fence reference (a canceled command buffer has no fence)
++    if (commandBuffer->fence != NULL) {
+         METAL_ReleaseFence(
+             (SDL_GPURenderer *)renderer,
+             (SDL_GPUFence *)commandBuffer->fence);
++
++        commandBuffer->fence = NULL;
+     }
+ 
+     // Return command buffer to pool
+@@ -4155,8 +4154,9 @@ static bool METAL_SetAllowedFramesInFlight(
+ 
+ // Submission
+ 
+-static bool METAL_Submit(
+-    SDL_GPUCommandBuffer *commandBuffer)
++static bool METAL_INTERNAL_Submit(
++    SDL_GPUCommandBuffer *commandBuffer,
++    SDL_GPUFence **acquiredFence)
+ {
+     @autoreleasepool {
+         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+@@ -4169,6 +4169,16 @@ static bool METAL_Submit(
+             return false;
+         }
+ 
++        /* The command buffer keeps its own reference until it is cleaned, so the
++         * fence cannot return to the pool and be reused by a later submission while
++         * this command buffer is still waiting on it. SubmitAndAcquireFence gets a
++         * second reference for the caller.
++         */
++        if (acquiredFence != NULL) {
++            (void)SDL_AtomicIncRef(&metalCommandBuffer->fence->referenceCount);
++            *acquiredFence = (SDL_GPUFence *)metalCommandBuffer->fence;
++        }
++
+         // Enqueue present requests, if applicable
+         for (Uint32 i = 0; i < metalCommandBuffer->windowDataCount; i += 1) {
+             MetalWindowData *windowData = metalCommandBuffer->windowDatas[i];
+@@ -4215,15 +4225,25 @@ static bool METAL_Submit(
+     }
+ }
+ 
++static bool METAL_Submit(
++    SDL_GPUCommandBuffer *commandBuffer)
++{
++    return METAL_INTERNAL_Submit(commandBuffer, NULL);
++}
++
+ static SDL_GPUFence *METAL_SubmitAndAcquireFence(
+     SDL_GPUCommandBuffer *commandBuffer)
+ {
+-    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-    metalCommandBuffer->autoReleaseFence = false;
+-    if (!METAL_Submit(commandBuffer)) {
++    SDL_GPURenderer *renderer = (SDL_GPURenderer *)((MetalCommandBuffer *)commandBuffer)->renderer;
++    SDL_GPUFence *fence = NULL;
++
++    if (!METAL_INTERNAL_Submit(commandBuffer, &fence)) {
++        if (fence != NULL) {
++            METAL_ReleaseFence(renderer, fence);
++        }
+         return NULL;
+     }
+-    return (SDL_GPUFence *)metalCommandBuffer->fence;
++    return fence;
+ }
+ 
+ static bool METAL_Cancel(
+@@ -4232,7 +4252,6 @@ static bool METAL_Cancel(
+     MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+     MetalRenderer *renderer = metalCommandBuffer->renderer;
+ 
+-    metalCommandBuffer->autoReleaseFence = false;
+     SDL_LockMutex(renderer->submitLock);
+     METAL_INTERNAL_CleanCommandBuffer(renderer, metalCommandBuffer, true);
+     SDL_UnlockMutex(renderer->submitLock);
+@@ -4249,17 +4268,17 @@ static bool METAL_Wait(
+         MetalRenderer *renderer = (MetalRenderer *)driverData;
+         MetalCommandBuffer *commandBuffer;
+ 
++        SDL_LockMutex(renderer->submitLock);
++
+         /*
+          * Wait for all submitted command buffers to complete.
+          * Sort of equivalent to vkDeviceWaitIdle.
+          */
+         for (Uint32 i = 0; i < renderer->submittedCommandBufferCount; i += 1) {
+             SDL_GPUFence *opaqueFence = (SDL_GPUFence *)renderer->submittedCommandBuffers[i]->fence;
+             METAL_WaitForFences(driverData, true, &opaqueFence, 1);
+         }
+ 
+-        SDL_LockMutex(renderer->submitLock);
+-
+         for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+             commandBuffer = renderer->submittedCommandBuffers[i];
+             METAL_INTERNAL_CleanCommandBuffer(renderer, commandBuffer, false);

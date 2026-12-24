@@ -257,8 +257,8 @@ namespace bbl { namespace upstream {
 ${containerRecord}
 }
 ${records}
-using JsonObject = ts::JsonValue::Object; using JsonArray = ts::JsonValue::Array;
-${["const ts::JsonValue& required(", "const ts::JsonValue* optional("].map((signature) => cppFunction(loader, signature)).join("\n")}
+using JsonArray = ts::JsonValue::Array;
+${["ts::JsonValue required(", "std::optional<ts::JsonValue> optional("].map((signature) => cppFunction(loader, signature)).join("\n")}
 ${lowerGltfParserJson(context)}
 ${helpers}
 ${changedReaders.join("\n")}

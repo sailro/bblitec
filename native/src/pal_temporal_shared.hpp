@@ -218,7 +218,7 @@ void apply_taa_geometry_projection(Engine& engine, const Scene& scene, TaskHandl
             continue;
         }
         if (selected_taa)
-            throw std::runtime_error("#1456");
+            throw std::runtime_error("#1471");
         selected = candidate_handle;
         selected_taa = &taa;
         selected_width = src_w;

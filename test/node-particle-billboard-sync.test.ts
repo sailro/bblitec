@@ -9,6 +9,7 @@ import {
     type LoweringContext,
 } from "../src/lowering/context.js";
 import {
+    particleBillboardPresentation,
     particleBillboardSync,
     particleRenderColumns,
     particleRenderColumnsDeclaration,
@@ -168,6 +169,7 @@ std::vector<BillboardSpriteProps> recorded;
 void clear_billboard_sprites(Engine&, BillboardSystemHandle) { recorded.clear(); }
 double add_billboard_sprite_index(Engine&, BillboardSystemHandle, BillboardSpriteProps props) { recorded.push_back(props); return static_cast<double>(recorded.size() - 1); }
 ${particleRenderColumnsDeclaration()}
+${particleBillboardPresentation(context)}
 ${programs.join("\n")}
 void same(double actual, double expected) { assert(actual == expected); if (actual == 0.0) assert(std::signbit(actual) == std::signbit(expected)); }
 void check() { Engine engine;
@@ -175,6 +177,17 @@ ${particleRenderColumns.map(([name, native]) => `const std::array<float, 3> ${na
 const ParticleRenderColumns columns{${particleRenderColumns.map(([, native]) => native).join(", ")}};
 const std::array<std::int32_t, 3> cells{3, 0, 7};
 ${checks.join("\n")}
+// Particle billboard presentation helpers lowered from createParticleBillboard.
+assert(particle_billboard_order(0.0, 0.0) == 200.0);
+assert(particle_billboard_order(0.0, 1.0) == 200.0 + std::pow(2.0, -32.0));
+assert(particle_billboard_order(2.0, 5.0) == 202.0 + 5.0 * std::pow(2.0, -32.0));
+assert(particle_billboard_order(0.0, 0.0) < particle_billboard_order(0.0, 1.0));
+assert(particle_billboard_visible(0.0) && particle_billboard_visible(3.0));
+assert(!particle_billboard_visible(-1.0) && !particle_billboard_visible(4.0) && !particle_billboard_visible(1.5));
+assert(particle_billboard_sort_distance(0.0) == std::numeric_limits<double>::infinity());
+assert(particle_billboard_sort_distance(1.0) == -std::numeric_limits<double>::infinity());
+assert(!particle_billboard_depth_compare(0.0).has_value());
+assert(particle_billboard_depth_compare(1.0) == DepthCompare::always);
 }
 }
 int main() { bbl::check(); }

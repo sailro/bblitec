@@ -201,14 +201,14 @@ inline void enable_ssao_taa(Engine& engine, TaskHandle ao, TaskHandle geometry, 
     if (geom_record.kind != FrameTaskKind::geometry ||
         taa_record.kind != FrameTaskKind::post_process || !taa_record.post_process.taa ||
         taa_record.post_process.source_tasks.empty())
-        throw std::runtime_error("#1447");
+        throw std::runtime_error("#1462");
     if (record.taa_task.value != invalid_handle)
-        throw std::runtime_error("#1448");
+        throw std::runtime_error("#1463");
 #if BBLITE_FLOATING_ORIGIN
-    throw std::runtime_error("#1449");
+    throw std::runtime_error("#1464");
 #endif
     if (!record.pbr_scene)
-        throw std::runtime_error("#1452");
+        throw std::runtime_error("#1467");
     const TaskHandle color = taa_record.post_process.source_tasks[0];
     const auto find_index = [](const std::vector<TaskHandle>& tasks, TaskHandle target) -> int {
         for (std::size_t i = 0; i < tasks.size(); ++i)
@@ -221,13 +221,13 @@ inline void enable_ssao_taa(Engine& engine, TaskHandle ao, TaskHandle geometry, 
     const int c = find_index(record.pbr_scene->tasks, color);
     const int t = find_index(record.pbr_scene->tasks, taa);
     if (g < 0 || g >= a || a >= c || c >= t)
-        throw std::runtime_error("#1450");
+        throw std::runtime_error("#1465");
     if (record.depth.source != RenderTextureSource::geometry_depth || record.depth.task != geometry)
-        throw std::runtime_error("#1451");
+        throw std::runtime_error("#1466");
     if (record.velocity && (record.velocity->source != RenderTextureSource::geometry ||
                             record.velocity->task != geometry ||
                             record.velocity->geometry_type != GeometryTextureType::linear_velocity))
-        throw std::runtime_error("#1451");
+        throw std::runtime_error("#1466");
     record.taa_geometry = geometry;
     record.taa_task = taa;
 }

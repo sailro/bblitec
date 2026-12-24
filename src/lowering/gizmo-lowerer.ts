@@ -46,6 +46,7 @@ import { LoweredSource, LoweringContext } from "./context.js";
 import { COMPOSITE_GIZMOS, EDIT_GIZMOS } from "../gizmo-shapes.js";
 import { snakeCase } from "../cpp-literals.js";
 import {
+    MAT4_BUFFER_ANNOTATION,
     vec3MemberBindings,
     lowerObjectComponents,
     lowerPinnedFunction,
@@ -4090,7 +4091,12 @@ ${lowerPinnedFunction(
     MAT4_COMPOSE_MODULE,
     "composeMat4IntoBuffer",
     [
-        { pinned: "dst", kind: "mat4", cpp: "dst" },
+        {
+            pinned: "dst",
+            kind: "mat4",
+            annotation: MAT4_BUFFER_ANNOTATION,
+            cpp: "dst",
+        },
         { pinned: "off", kind: "number", cpp: "off" },
         { pinned: "tx", kind: "number", cpp: "tx" },
         { pinned: "ty", kind: "number", cpp: "ty" },

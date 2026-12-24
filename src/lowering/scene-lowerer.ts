@@ -381,7 +381,7 @@ export class SceneLowerer {
         );
         this.context.assertExpressionShape(
             this.context.variableInitializer(cloneMeshNode, "meshClone"),
-            `initMeshTransform({...mesh, name: mesh.name + "_clone", children: [], _gpu: mesh._gpu, _localMatrix: undefined, _localMatrixLocked: undefined},
+            `initMeshTransform({...mesh, name: mesh.name + "_clone", children: [], _gpu: mesh._gpu, _localMatrix: undefined, _localMatrixLocked: undefined, _trsMatrix: undefined},
         mesh.position.x, mesh.position.y, mesh.position.z, 0, 0, 0,
         mesh.scaling.x, mesh.scaling.y, mesh.scaling.z)`,
             "Mesh cloning starts a fresh transform state over shared geometry",

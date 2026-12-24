@@ -7,15 +7,15 @@
 #include <bblite/features/audio_decode_opus.hpp>
 #include <bblite/features/audio_decode_wav.hpp>
 #include <bblite/features/audio_decode_wv.hpp>
+#include <bblite/pal_audio.hpp>
 
 #include <algorithm>
 #include <cstdint>
-#include <span>
-#include <string_view>
 #include <limits>
 #include <memory>
+#include <span>
+#include <string_view>
 #include <vector>
-#include <LabSound/core/AudioBus.h>
 #include <libnyquist/Decoders.h>
 
 namespace bbl::pal {
@@ -46,9 +46,12 @@ inline std::string_view audio_container_extension(std::span<const std::uint8_t> 
     return {};
 }
 
-/** Select a container decoder without constructing libnyquist's global registry. */
-inline std::unique_ptr<lab::AudioBus> decode_audio_bus(const std::vector<std::uint8_t>& bytes,
-                                                       std::string_view extension) {
+/**
+ * Decodes at the container's own sample rate, without constructing libnyquist's
+ * global registry: null, or at least one channel of 1 to `INT_MAX` frames each.
+ */
+inline std::unique_ptr<DecodedAudioChannels>
+decode_audio_pcm(const std::vector<std::uint8_t>& bytes, std::string_view extension) {
     (void)bytes;
     (void)extension;
     nqr::AudioData pcm;
@@ -96,20 +99,22 @@ inline std::unique_ptr<lab::AudioBus> decode_audio_bus(const std::vector<std::ui
     }
 #endif
     if (!decoded || pcm.channelCount <= 0 || pcm.sampleRate <= 0 || pcm.samples.empty())
-        return {};
+        return nullptr;
     const auto channels = static_cast<std::size_t>(pcm.channelCount);
     const auto frames = pcm.samples.size() / channels;
     if (frames == 0 || frames > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        return {};
-    auto bus = std::make_unique<lab::AudioBus>(pcm.channelCount, static_cast<int>(frames));
-    bus->setSampleRate(static_cast<float>(pcm.sampleRate));
+        return nullptr;
+    auto out = std::make_unique<DecodedAudioChannels>();
+    out->sample_rate = static_cast<float>(pcm.sampleRate);
+    out->channels.resize(channels);
     for (std::size_t channel = 0; channel < channels; ++channel) {
-        auto* destination = bus->channel(static_cast<int>(channel))->mutableData();
+        auto& destination = out->channels[channel];
+        destination.resize(frames);
         for (std::size_t frame = 0; frame < frames; ++frame) {
             destination[frame] = pcm.samples[frame * channels + channel];
         }
     }
-    return bus;
+    return out;
 }
 
 } // namespace bbl::pal

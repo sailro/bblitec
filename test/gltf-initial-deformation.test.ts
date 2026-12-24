@@ -369,23 +369,22 @@ test("native initial deformation carries the source palette and static morph wei
 #include <fstream>
 namespace bbl {
 using Matrix = std::array<float, 16>;
-using JsonObject = ts::JsonValue::Object;
-${["const ts::JsonValue& required(", "const ts::JsonValue* optional(", "std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,", "void publish_gltf_deformation("].map((signature) => cppFunction(loader, signature)).join("\n")}
+${["std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,", "std::optional<ts::JsonValue> optional(const ts::JsonValue& object,", "void publish_gltf_deformation("].map((signature) => cppFunction(loader, signature)).join("\n")}
 ${cppFunction(loader, "struct PreparedGltfMeshMeta {")};
 void check(const nlohmann::json& input) {
-    const auto doc = ts::JsonValue::from_native(input.at("mesh")); const auto& planned = doc.as_object();
-    const auto* planned_skin = optional(planned, "skin"); const auto* planned_morph = optional(planned, "morph");
+    const auto planned = ts::JsonValue::from_native(input.at("mesh"));
+    const auto planned_skin = optional(planned, "skin"); const auto planned_morph = optional(planned, "morph");
     const bool animated = input.at("animated").get<bool>();
     PreparedGltfMeshMeta meta;
-    meta.has_skin = planned_skin != nullptr;
-    meta.has_morph = planned_morph != nullptr;
+    meta.has_skin = planned_skin.has_value();
+    meta.has_morph = planned_morph.has_value();
     ${loader.match(/meta\.deformed_geometry =[^;]+;/)![0]}
     assert(meta.deformed_geometry);
     for (std::size_t i = 0; i < 16; ++i)
         meta.mesh_world[i] = std::bit_cast<float>(input.at("worldBits")[i].get<std::uint32_t>());
     struct Accessor { std::string type = "VEC4"; int component_type = 5126; std::size_t count = 0; std::vector<float> values; };
     std::map<std::size_t, Accessor> accessors;
-    if (planned_skin) { auto& view = accessors[unsigned_value(required(planned_skin->as_object(), "matrices"))];
+    if (planned_skin) { auto& view = accessors[unsigned_value(required(*planned_skin, "matrices"))];
         for (const auto& bits : input.at("paletteBits")) view.values.push_back(std::bit_cast<float>(bits.get<std::uint32_t>()));
         view.count = view.values.size() / 4; }
     const auto read_matrix = [](const Accessor& view, std::size_t bone) { Matrix result{};

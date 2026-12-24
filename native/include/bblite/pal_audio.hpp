@@ -322,17 +322,27 @@ AudioBufferHandle audio_create_buffer(AudioContextHandle context, std::uint32_t 
 AudioBufferHandle audio_decode_buffer(AudioContextHandle context,
                                       const bbl::js::ArrayBuffer& encoded);
 
+/** Planar PCM at `sample_rate`, owned exclusively by one decode. */
+struct DecodedAudioChannels {
+    std::vector<std::vector<float>> channels;
+    float sample_rate = 0.0f;
+};
+
 /**
- * The two halves of `audio_decode_buffer`: `audio_decode_samples` decodes and
- * resamples a copy of the encoded bytes on any thread (null when they are not
- * decodable); `audio_buffer_from_decoded` makes the context's buffer on the
- * realm, an empty handle when it cannot.
+ * The two halves of `audio_decode_buffer`: `audio_decode_channels` decodes and
+ * resamples a copy of the encoded bytes on any thread into exclusively owned
+ * channel vectors (null when they are not decodable); `audio_buffer_from_decoded`
+ * moves those channels into the context's buffer on the realm, returning an
+ * empty handle when it cannot.
  */
-struct DecodedAudio;
+std::unique_ptr<DecodedAudioChannels> audio_decode_channels(const std::vector<std::uint8_t>& bytes,
+                                                            double sample_rate);
+AudioBufferHandle audio_buffer_from_decoded(AudioContextHandle context,
+                                            std::unique_ptr<DecodedAudioChannels> decoded);
+
+/** Decoded, shared PCM bus for media elements (`HTMLAudioElement`). */
 std::shared_ptr<const DecodedAudio> audio_decode_samples(const std::vector<std::uint8_t>& bytes,
                                                          double sample_rate);
-AudioBufferHandle audio_buffer_from_decoded(AudioContextHandle context,
-                                            const std::shared_ptr<const DecodedAudio>& decoded);
 
 /** `buffer.getChannelData(channel)`: a mutable view into retained PCM. */
 bbl::js::F32Array audio_buffer_channel(AudioBufferHandle buffer, std::uint32_t channel);

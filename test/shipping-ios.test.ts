@@ -172,7 +172,7 @@ test(
             cache: {
                 BBLITE_BACKEND: "SDL_GPU",
                 BBLITE_MINSIZE: "ON",
-                BBLITE_PCH: "OFF",
+                BBLITE_PCH: "ON",
                 BBLITE_VISUAL_CAPTURE: "OFF",
                 BBLITE_AUDIO_CAPTURE: "OFF",
                 CMAKE_BUILD_TYPE: "Release",

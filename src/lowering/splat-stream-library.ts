@@ -111,6 +111,10 @@ const gpsRecords: readonly RecordSpec[] = [
         reference: true,
         omit: new Map([
             ["_worker", "only the classic mesh's own sort reads its worker"],
+            [
+                "_gsPickingVariant",
+                "only the classic splat picking pipeline reads its shader variant",
+            ],
         ]),
     }),
     {

@@ -29,7 +29,9 @@ test(
                 '${recordAt("engine.materials", "handle")}',
                 recordAt("engine.materials", "handle"),
             );
-        const start = template.indexOf("    const auto& source_albedo =");
+        const start = template.indexOf(
+            "    const ts::JsonValue source_albedo =",
+        );
         const lambda = template.indexOf(
             "    const auto retain_source_albedo =",
             start,
@@ -46,8 +48,8 @@ test(
             ";";
         assert(!hydrate.includes("${"));
         const helpers = [
-            "const ts::JsonValue& required(",
-            "const ts::JsonValue* optional(",
+            "ts::JsonValue required(",
+            "std::optional<ts::JsonValue> optional(",
             "std::size_t unsigned_value(",
         ]
             .map((signature) => cppFunction(template, signature))
@@ -64,9 +66,8 @@ test(
 #include <cstdio>
 namespace bbl {
 using JsonArray = ts::JsonValue::Array;
-using JsonObject = ts::JsonValue::Object;
 ${helpers}
-void hydrate_albedo(Engine& engine, const JsonObject& document, const std::vector<MaterialHandle>& materials) {
+void hydrate_albedo(Engine& engine, const ts::JsonValue& document, const std::vector<MaterialHandle>& materials) {
     const JsonArray material_json(materials.size() - 1);
 ${hydrate}
     for (std::size_t i = 0; i < materials.size(); ++i) retain_source_albedo(materials[i], i);
@@ -92,7 +93,7 @@ int main() {
         "materials": [0,0,1,2,3,4],
         "fallbackTexels": {"2":[137,188,225,128],"3":[137,188,225,128],"4":[255,255,255,255]}
     }})");
-    hydrate_albedo(engine, document.as_object(), materials);
+    hydrate_albedo(engine, document, materials);
     const auto get = [&](std::uint32_t index) {
         return std::get<FileTexture>(material_source_texture(engine, MaterialHandle{index}, MaterialTextureSlot::base_color));
     };
@@ -109,7 +110,7 @@ int main() {
     assert((texture_bytes(implicit) == std::vector<std::uint8_t>{255,255,255,255}));
     const auto previous_next = engine.next_file_texture_identity;
     // A new invocation is a fresh glTF load even for identical association IDs.
-    hydrate_albedo(engine, document.as_object(), materials);
+    hydrate_albedo(engine, document, materials);
     assert(get(0) == get(1) && get(0) != first);
     assert(get(0).identity >= previous_next);
     assert(get(3) != fallback && get(3) != get(4));

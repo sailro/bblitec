@@ -152,8 +152,9 @@ export function lowerTransformNodeWorldView(context: LoweringContext): string {
     context.assertExpressionShape(
         state.arguments[0],
         `() => {
-        if (node._localMatrix) { return node._localMatrix; }
-        localMatrix ??= allocateMat4();
+        const rawMatrix = node._localMatrix;
+        if (rawMatrix) { return rawMatrix; }
+        const localMatrix = (node._trsMatrix ??= allocateMat4());
         composeTrsLocalMatrixIntoBuffer(localMatrix as unknown as Mat4Storage, position, rq, scaling);
         return localMatrix;
     }`,

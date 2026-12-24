@@ -67,9 +67,10 @@ test("physics viewer material refuses changed source bindings and update protoco
         ['depthCompare: "always"', 'depthCompare: "greater-equal"'],
         ["materialData.set(material.color)", "materialData.set([1, 1, 1, 1])"],
         [
-            "mesh.worldMatrixVersion !== lastWorldVersion",
-            "mesh.worldMatrixVersion === lastWorldVersion",
+            "mesh.worldMatrixVersion !== s.worldVersion",
+            "mesh.worldMatrixVersion === s.worldVersion",
         ],
+        ["w[12]! - cw[12]!", "w[12]! + cw[12]!"],
         [
             "binding: 1, visibility: SS.FRAGMENT",
             "binding: 2, visibility: SS.FRAGMENT",

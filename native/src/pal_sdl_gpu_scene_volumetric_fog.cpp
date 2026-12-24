@@ -870,29 +870,17 @@ void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
             inst.cpu.params_initialized = false;
         }
 
-        // `prepare_volumetric_fog_frame`'s mask walk, ahead of the fog's first frame: that
-        // frame commits its volumes block whether or not it uploads a mask.
+        // Upload volume masks ahead of the fog's first frame; that frame commits its
+        // volumes block whether or not it uploads a mask.
         if (fog.volumes_enabled && fog.volume_mask_count > 0 && !inst.cpu.volumes_initialized) {
             if (inst.volume_masks.size() < fog.volume_mask_count)
                 inst.volume_masks.resize(fog.volume_mask_count);
-            std::vector<std::uint64_t>& uploaded = inst.cpu.uploaded_volume_mask_ids;
-            if (uploaded.size() < fog.volume_mask_count)
-                uploaded.resize(fog.volume_mask_count, 0);
-            for (const FogVolumeHandle volume_handle : fog.volumes) {
-                if (volume_handle.value >= engine.fog_volumes.size())
-                    continue;
-                const FogVolumeRecord& volume = engine.fog_volumes[volume_handle.value];
-                if (volume.mask_slot == 0 || volume.mask_slot > fog.volume_mask_count ||
-                    !volume.density_mask_texture)
-                    continue;
-                const std::size_t idx = volume.mask_slot - 1u;
-                if (uploaded[idx] == volume.density_mask_texture->identity)
-                    continue;
-                inst.volume_masks[idx] = create_sdl_3d_r8unorm(
-                    state.device, ensure_command(), *volume.density_mask_texture,
-                    "SDL_CreateGPUTexture fog-volume-mask");
-                uploaded[idx] = volume.density_mask_texture->identity;
-            }
+            sync_volumetric_fog_volume_masks(
+                inst.cpu, fog, engine, [&](std::size_t idx, const PixelsTexture& tex) {
+                    inst.volume_masks[idx] =
+                        create_sdl_3d_r8unorm(state.device, ensure_command(), tex,
+                                              "SDL_CreateGPUTexture fog-volume-mask");
+                });
         }
 
         for (const TaskHandle task_handle : scene->frame_passes()) {

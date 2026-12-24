@@ -401,15 +401,14 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
         required(source_animation,"nodeNames").for_each_element([&](const ts::JsonValue& value) {
             animation_runtime->node_names.push_back(value.is_null()?std::nullopt:std::optional<std::string>{std::string(value.as_string_view())});
         });
-        // A clip stays materialized: its object's address names its prepared pose.
-        for(const auto& value:required(source_animation.as_object(),"clips").as_array()) {
-            const auto& source=value.as_object();
+        required(source_animation,"clips").for_each_element([&](const ts::JsonValue& source) {
             const auto index=animation_runtime->clips.size();
             AnimationClip clip;
-            const auto* frame_rate=optional(source,"frameRate");
-            gltf_initialize_animation_group(clip,std::string(required(source,"name").as_string_view()),required(source,"duration").as_number(),
+            const auto frame_rate=optional(source,"frameRate");
+            const ts::JsonValue name_value=required(source,"name");
+            gltf_initialize_animation_group(clip,std::string(name_value.as_string_view()),required(source,"duration").as_number(),
                 frame_rate?frame_rate->as_number():std::numeric_limits<double>::quiet_NaN(),static_cast<double>(index),required(source,"startTime").as_number());
-            clip.pose=read_gltf_animation_pose(source,animation_runtime->source_nodes,animation_runtime->source_skeletons,
+            clip.pose=read_gltf_animation_pose(index,source,animation_runtime->source_nodes,animation_runtime->source_skeletons,
                 animation_runtime->source_morphs,read_animation_floats,
                 ${options.animationPointer ? "[&](const ts::JsonValue& writer){return gltf_bind_animation_pointer(animation_runtime->pointers,writer);}" : '[](const ts::JsonValue&)->js::Callback<void(const GltfAnimationFloats&,double)>{throw std::runtime_error("Animation pointer feature is absent.");}'},${rootFlip});
             clip.pose->mask_resolver=${options.animationMask === true};
@@ -422,7 +421,7 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
             engine.animation_groups.push_back(AnimationGroupRecord{clip.name,static_cast<std::uint32_t>(engine.assets.size()),index,clip.weight,{},clip.duration,clip.frame_rate,{},clip.start_time});
             asset.animation_groups.push_back(AnimationGroupHandle{static_cast<std::uint32_t>(engine.animation_groups.size()-1)});
             animation_runtime->clips.push_back(std::move(clip));
-        }
+        });
         animation_runtime->tick_group=[animation_runtime=animation_runtime.get()](std::size_t index,double delta_ms,bool with_engine) {
             auto& clip=animation_runtime->clips.at(index);
             gltf_tick_animation_core(clip,delta_ms,clip.speed_ratio,with_engine,clip.pose->requires_engine,true,

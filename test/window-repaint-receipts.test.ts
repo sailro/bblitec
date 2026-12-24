@@ -12,6 +12,10 @@ for (const [name, description] of [
         "window-rendering-updates",
         "capture frames wait for the Window display only for changes or due time-driven work",
     ],
+    [
+        "window-swapchain-pacing",
+        "live visible canvases pace from the swapchain without compositor-clock ticks and fall back on freeze, minimize or budgets",
+    ],
 ] as const) {
     test(description, (t) => {
         const output = resolve("artifacts", name);

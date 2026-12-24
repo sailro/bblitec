@@ -321,7 +321,7 @@ npm run package:demo -- --platform ios --scene tetris --jobs 3
 
 - Manual builds: `BBLITE_MINSIZE=ON`, matching backend/CRT/triplet, trimmed SDL/Dawn/LabSound/RmlUi artifacts; dependency
   flags `-EnableAudio`, `-EnableGamepad`, `-EnableCodecs`, `-EnableSvg`, `-MinSize`, Windows `-StaticRuntime`. Missing
-  subsystems and mismatched artifacts refuse. `BBLITE_PCH` is off; capture is disabled.
+  subsystems and mismatched artifacts refuse. `BBLITE_PCH` is on by default (pass `-DBBLITE_PCH=OFF` to disable); capture is disabled.
 - macOS needs both slices: `--build-directory` and `--arm64-build-directory` (defaults
   `native/build-<id>-min-sdl-x86_64`/`-arm64`); dependency builds take `-MacArchitecture`.
 - Linux reduced motion needs a D-Bus desktop portal.

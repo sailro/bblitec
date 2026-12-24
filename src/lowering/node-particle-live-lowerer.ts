@@ -50,6 +50,7 @@ import { CPP_ELEMENT, cppVector } from "./cpp-types.js";
 import {
     lowerPinnedFunction,
     lowerPinnedFunctionParts,
+    MAT4_INPUT_ANNOTATION,
     type PinnedFunctionParameter,
 } from "./pinned-function-lowerer.js";
 import {
@@ -163,17 +164,34 @@ type HookName = (typeof HOOK_NAMES)[number];
 const DISCOVERY_NAMES = ["name"] as const;
 
 /**
+ * Optional render-time matrix carried on `ParticleSystem` for local
+ * non-billboard systems (`isBillboardBased: false`).
+ */
+const OPTIONAL_RENDER_NAMES = ["_localRenderMatrix"] as const;
+
+/**
  * Optional mutable boolean fields carried on `ParticleSystem` outside
  * `createParticleSystem`'s literal.
  */
 const OPTIONAL_STATE_NAMES = ["_disposed"] as const;
+
+/** The SystemBlock render settings the pin's build stores on every particle system. */
+export interface NodeParticleRenderSettings {
+    billboardMode: number;
+    isBillboardBased: boolean;
+    renderingGroupId: number;
+    /** The system's index among the systems the page created, which orders its rendering group. */
+    creationOrder: number;
+    translationPivot: readonly [number, number];
+    textureMask: readonly [number, number, number, number];
+}
 
 /**
  * What the executed pin reported about one live system, read off the
  * `ParticleSystem` its own build produced. Every field is a cross-check on
  * the evaluation this module performs, not an input to it.
  */
-export interface LiveSystemFacts {
+export interface LiveSystemFacts extends NodeParticleRenderSettings {
     set: number;
     system: number;
     systemBlockId: number;
@@ -347,6 +365,7 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
     private readonly dynamicColumns = new Map<string, ColumnSpec>();
     private readonly steps: Closure[] = [];
     private readonly systemInit = new Map<string, number | boolean>();
+    private readonly systemRecordInit = new Map<string, number[]>();
     /** Struct members by C++ name, in declaration order. */
     private readonly members = new Map<string, string>();
     private readonly functions: string[] = [];
@@ -364,6 +383,10 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
         private readonly facts: LiveSystemFacts,
         private readonly columns: ColumnSpec[],
         private readonly systemFields: ReadonlyMap<string, number | boolean>,
+        private readonly systemRecords: ReadonlyMap<
+            string,
+            { type: RecordShapeType; initial: number[] }
+        >,
         public readonly namespace: string,
         private readonly provider: boolean,
         private readonly snapshot?: NodeParticleSnapshot,
@@ -776,8 +799,33 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                     "The live node-particle lowering does not support non-zero startDelay.",
                 );
             }
+            if (
+                name === "_isBillboardBased" &&
+                value.k === "boolean" &&
+                !value.value
+            ) {
+                this.context.contractError(
+                    site,
+                    "The live node-particle lowering does not support non-billboard systems ('isBillboardBased: false' / 'system._localRenderMatrix').",
+                );
+            }
             this.systemInit.set(name, value.value);
             return;
+        }
+        const systemRecord = this.systemRecords.get(name);
+        if (
+            systemRecord &&
+            value.k === "record" &&
+            value.record.type === systemRecord.type
+        ) {
+            this.systemRecordInit.set(name, [...value.record.initial]);
+            return;
+        }
+        if (name === "_localRenderMatrix") {
+            this.context.contractError(
+                site,
+                "The live node-particle lowering does not support non-billboard systems ('isBillboardBased: false' / 'system._localRenderMatrix').",
+            );
         }
         if (name === "_seedLocalPosition" && value.k === "closure") {
             value.closure.cpp ??= snakeCase(name);
@@ -866,6 +914,12 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                 if (name === "capacity")
                     return { k: "number", value: this.capacity };
                 if (name === "textureBaseUrl") return { k: "undefined" };
+                if (name === "scene") {
+                    this.context.contractError(
+                        site,
+                        "The live node-particle lowering does not support scene-dependent blocks (AlignAngleBlock, UpdateFlowMapBlock, SYS_CAMERA_POSITION / getNpeSceneSource) that read 'ctx.state.scene'.",
+                    );
+                }
                 break;
             case "system":
                 if (name === "buffer") return { k: "buffer" };
@@ -877,6 +931,19 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                     return typeof value === "number"
                         ? { k: "number", value }
                         : { k: "boolean", value };
+                }
+                if (this.systemRecords.has(name)) {
+                    const spec = this.systemRecords.get(name)!;
+                    return {
+                        k: "record",
+                        record: {
+                            type: spec.type,
+                            initial: [
+                                ...(this.systemRecordInit.get(name) ??
+                                    spec.initial),
+                            ],
+                        },
+                    };
                 }
                 if ((HOOK_NAMES as readonly string[]).includes(name)) {
                     const closure = this.hooks.get(name as HookName);
@@ -1304,16 +1371,33 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
             if (facts.hooks[hook] !== installed)
                 mismatch(`hook ${hook}`, facts.hooks[hook], installed);
         }
-        const scalar = (name: string, expected: number): void => {
+        const field = (name: string, expected: number | boolean): void => {
             const actual =
                 this.systemInit.get(name) ?? this.systemFields.get(name);
             if (actual !== expected)
                 mismatch(`system.${name}`, expected, actual);
         };
-        scalar("emitRate", facts.emitRate);
-        scalar("updateSpeed", facts.updateSpeed);
-        scalar("blendMode", facts.blendMode);
-        scalar("targetStopDuration", facts.targetStopDuration);
+        const record = (name: string, expected: readonly number[]): void => {
+            const actual =
+                this.systemRecordInit.get(name) ??
+                this.systemRecords.get(name)?.initial;
+            if (
+                !actual ||
+                actual.length !== expected.length ||
+                actual.some((value, index) => value !== expected[index])
+            ) {
+                mismatch(`system.${name}`, expected, actual);
+            }
+        };
+        field("emitRate", facts.emitRate);
+        field("updateSpeed", facts.updateSpeed);
+        field("blendMode", facts.blendMode);
+        field("targetStopDuration", facts.targetStopDuration);
+        field("_billboardMode", facts.billboardMode);
+        field("_isBillboardBased", facts.isBillboardBased);
+        field("_renderingGroupId", facts.renderingGroupId);
+        record("_translationPivot", facts.translationPivot);
+        record("_textureMask", facts.textureMask);
     }
 
     // ── Residual lowering ─────────────────────────────────────────────────
@@ -2391,6 +2475,10 @@ export class NodeParticleLiveLowerer {
     >();
     private columns?: ColumnSpec[];
     private systemFields?: Map<string, number | boolean>;
+    private systemRecords?: Map<
+        string,
+        { type: RecordShapeType; initial: number[] }
+    >;
     private walkAsserted = false;
 
     public constructor(private readonly context: LoweringContext) {}
@@ -2412,13 +2500,15 @@ export class NodeParticleLiveLowerer {
                 lowerNodeParticleProviderShared(this.context),
             );
         }
+        const defaults = this.systemDefaults();
         const lowering = new SystemLowering(
             this.context,
             this,
             graph,
             facts,
             [...this.bufferColumns()],
-            this.systemDefaults(),
+            defaults.fields,
+            defaults.records,
             namespace,
             provider,
             snapshot,
@@ -2686,11 +2776,17 @@ export class NodeParticleLiveLowerer {
                 if (sameSource(annotation, "number")) {
                     return { pinned, kind: "number", cpp: snakeCase(pinned) };
                 }
-                if (sameSource(annotation, "Mat4")) {
+                if (
+                    sameSource(annotation, "Mat4") ||
+                    sameSource(annotation, MAT4_INPUT_ANNOTATION)
+                ) {
                     return {
                         pinned,
                         kind: "mat4Const",
                         cpp: snakeCase(pinned),
+                        annotation: sameSource(annotation, "Mat4")
+                            ? "Mat4"
+                            : MAT4_INPUT_ANNOTATION,
                     };
                 }
                 const record = annotation && recordTypeOfAnnotation(annotation);
@@ -2799,14 +2895,23 @@ export class NodeParticleLiveLowerer {
      * optional members exactly `DISCOVERY_NAMES` then `HOOK_NAMES` --
      * everything else is a field.
      */
-    private systemDefaults(): Map<string, number | boolean> {
-        if (this.systemFields) return this.systemFields;
+    private systemDefaults(): {
+        fields: Map<string, number | boolean>;
+        records: Map<string, { type: RecordShapeType; initial: number[] }>;
+    } {
+        if (this.systemFields && this.systemRecords) {
+            return { fields: this.systemFields, records: this.systemRecords };
+        }
         const { file, declaration } = this.context.functionDeclaration(
             systemModule,
             "createParticleSystem",
         );
         const returned = this.context.returnObject(declaration);
         const fields = new Map<string, number | boolean>();
+        const records = new Map<
+            string,
+            { type: RecordShapeType; initial: number[] }
+        >();
         const slots: string[] = [];
         for (const property of returned.properties) {
             if (
@@ -2835,8 +2940,44 @@ export class NodeParticleLiveLowerer {
                 }
                 continue;
             }
+            if (name === "_creationOrder") {
+                this.context.assertExpressionShape(
+                    initializer,
+                    "_systemsCreated++",
+                    "createParticleSystem _creationOrder",
+                );
+                continue;
+            }
             if (initializer.kind === ts.SyntaxKind.NullKeyword) {
                 if (name !== "texture") slots.push(name);
+                continue;
+            }
+            if (ts.isObjectLiteralExpression(initializer)) {
+                const names: string[] = [];
+                const initial: number[] = [];
+                for (const entry of initializer.properties) {
+                    if (
+                        !ts.isPropertyAssignment(entry) ||
+                        !ts.isIdentifier(entry.name)
+                    ) {
+                        this.context.contractError(
+                            entry,
+                            `createParticleSystem record field '${name}'`,
+                        );
+                    }
+                    names.push(entry.name.text);
+                    initial.push(
+                        this.context.numericValue(entry.initializer, file),
+                    );
+                }
+                const type = recordTypeOfMembers(names);
+                if (!type) {
+                    this.context.contractError(
+                        initializer,
+                        `createParticleSystem record '${name}' has unsupported shape {${names.join(", ")}}.`,
+                    );
+                }
+                records.set(name, { type, initial });
                 continue;
             }
             if (initializer.kind === ts.SyntaxKind.TrueKeyword)
@@ -2863,6 +3004,7 @@ export class NodeParticleLiveLowerer {
         const known = [
             ...DISCOVERY_NAMES,
             ...HOOK_NAMES,
+            ...OPTIONAL_RENDER_NAMES,
             ...OPTIONAL_STATE_NAMES,
         ];
         if (optional.join(",") !== known.join(",")) {
@@ -2873,6 +3015,7 @@ export class NodeParticleLiveLowerer {
             );
         }
         this.systemFields = fields;
-        return fields;
+        this.systemRecords = records;
+        return { fields, records };
     }
 }

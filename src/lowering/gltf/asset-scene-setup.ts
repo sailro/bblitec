@@ -207,7 +207,7 @@ export function gltfAssetSceneSetupOrder(
             .declaration,
         `{
         const used: string[] = json.extensionsUsed ?? [];
-        const mods = await Promise.all(_features.flatMap(([t, load]) => ((typeof t === "string" ? used.includes(t) : t(json)) ? [load()] : [])));
+        const mods = await Promise.all(_features.flatMap(([t, load]) => ((typeof t === "string" ? used.includes(t) : t(json)) ? [load(used)] : [])));
         return mods.map((m) => m.default);
     }`,
         "glTF registry order transport",

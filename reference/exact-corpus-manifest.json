@@ -1,5 +1,5 @@
 {
-    "sourceVersion": "b2fe3ee98e7ca91a0dfe99e36099aa745979c572",
+    "sourceVersion": "c0f7468ef0a1c29d108b9a8ecc665f1cbce7ded7",
     "capturedAt": "2026-08-31",
     "scenes": [
         {
@@ -7,7 +7,7 @@
             "sourceSha256": "18de4543d6a9875a472bd9d8cf56273ddaf43c463676e658ab691f18473f1074",
             "reference": "reference/scene1/babylon-lite-golden.png",
             "referenceSha256": "d735347e66bb24ef2cd002504dc83fa4fbc8aca91d7792971139536cfdf38c25",
-            "moduleSha256": "954cc605b003fe508e4d66b04ffbb92f7378cef2e7d2d460466a59e40aaee111"
+            "moduleSha256": "bec08b1b27da41701df93a02ebea22f5c76fbfd85ede6bd1fc8e2222ed12aad5"
         },
         {
             "id": "scene2",
@@ -35,14 +35,14 @@
             "sourceSha256": "6e86215139a230991c528ca64af5a723b1ee512d1b638029f28f3d5cf37a6f58",
             "reference": "reference/scene6/babylon-lite-golden.png",
             "referenceSha256": "b4ded2071743da039fc80740fa90b6b59a262c825164c09b4fc422b20096ce5e",
-            "moduleSha256": "79290b841c9b92af237f0a639ce7f01557648a985eb65780c97b06d786f50055"
+            "moduleSha256": "1c1afdddb13fd006f4960e75473a5d39fa0ff6190ec06cc5ddf20810f549008d"
         },
         {
             "id": "scene7",
             "sourceSha256": "6db2247ceb5e5c1560b68389a4ea54b6d5fef192206567018b62b47a182143bb",
             "reference": "reference/scene7/babylon-lite-golden.png",
             "referenceSha256": "0d32622868cc228a2090a8b3dca89d2015017e5da42c8753e123335a26dd2c42",
-            "moduleSha256": "3b16ffd1e4553da559e9a4ee4d7223ffe6390c35ba2fc75ca737dd26517f18c2"
+            "moduleSha256": "0b460f6e302ae4c172357cf5d8478356d51599230ac242c89c73bbd15eb9d77e"
         },
         {
             "id": "scene8",
@@ -63,7 +63,7 @@
             "sourceSha256": "f89fc4487feb858763ff4363ee1fe35cc4ce297f242f62f52c2a00adaf86f6ee",
             "reference": "reference/scene12/babylon-lite-golden.png",
             "referenceSha256": "ed9920e2ae208d8e0cb52764113d4397176781bc4f9fa8db38e45a198305dec6",
-            "moduleSha256": "54997c64cb6861d5e62072aeabbb0fc6adb19bd89ff94986813fb7c492775b1c",
+            "moduleSha256": "dcfd3dab8d3943ca0b8162b6d867c55b318e44cf80f0db902feae6c4c2afb19f",
             "referenceSearch": "?seekTime=0.5"
         },
         {
@@ -71,14 +71,14 @@
             "sourceSha256": "50d55f3bfc5359c9dfceec8fef17a25059f54bd3440e09dab095f416e90435ff",
             "reference": "reference/scene13/babylon-lite-golden.png",
             "referenceSha256": "8804b056fbfc5b373302a9e8c350329a398c19de8296f6ca04d29dbac32b0e48",
-            "moduleSha256": "be3b82346b2e5166b24cf893b5319e80abd14bc463595e116baf2684b66fabd7"
+            "moduleSha256": "fc6a33a8642fce5002e2657fb69e76ea4388f14a402a926c0bbbfb8a612d8e17"
         },
         {
             "id": "scene14",
             "sourceSha256": "1287337f523819f3363143b3609ca3fff21f342e4da63ba90f65eb1766c418a4",
             "reference": "reference/scene14/babylon-lite-golden.png",
             "referenceSha256": "5254e38231c08fb2b340f88564425fc2908d2026bea08a69d96a6fe73c659af9",
-            "moduleSha256": "e5ceb841c4b689aec0817fe6f60887e256fbbc18e534d7d2e81135cf03409cf2"
+            "moduleSha256": "5bc6a0742924d8bf442bebc41ba9ffa4833f9d1a80edcfeadb94483da94baa74"
         },
         {
             "id": "scene24",
@@ -92,42 +92,42 @@
             "sourceSha256": "d464bfd0e477a27ea5cbd17da212a5e9243094998238605545baf387fee10b26",
             "reference": "reference/scene28/babylon-lite-golden.png",
             "referenceSha256": "64dcfe55d7b6156b0a4ec38c4606ce202ac9bb5724889c6f6f6c553c027a598d",
-            "moduleSha256": "882fff0afe890bc6ec6945123b5c578c99cb32413e17a94c5fdbe2bea352e20b"
+            "moduleSha256": "eec0a1e9c26645893806531322194bb054dab490ab3e0a6c714bd8107f7ea82e"
         },
         {
             "id": "scene29",
             "sourceSha256": "2d2d27430150306533d0128b73c10b37e6587d446ba714a48fb512e58f19b13d",
             "reference": "reference/scene29/babylon-lite-golden.png",
             "referenceSha256": "9bccf765496a94a44890a9539fbb3e7df43955a5b2f52450eb6fcd177e31ac10",
-            "moduleSha256": "5dbc1f89901046975351ec008d34b94b41c956349e3e9f492905c00bd734932e"
+            "moduleSha256": "1f130f0fc285d7ecaf15ed4be3b49f932c0027d1b2c45d72e67f729c02eed2b3"
         },
         {
             "id": "scene31",
             "sourceSha256": "7b759680ff5cfafe690322a5537f7213e9f7ae41629a3bc16d2596d40eb4e1bb",
             "reference": "reference/scene31/babylon-lite-golden.png",
             "referenceSha256": "6c5d3261b10434f58ac17b98b0f5ee133b2381ae67abb568054bc05d7e7310b4",
-            "moduleSha256": "9431b6ca8af06cede7335ab35b9fa5cc0c688f7eb48a704c0d55211260741921"
+            "moduleSha256": "a668f6ee9db2da705317e584b2070ba180e4d1a899b43103898a203003d05f7c"
         },
         {
             "id": "scene32",
             "sourceSha256": "12b6b6e593780b5c389965a61350dc929787c1fbb107c4cd342662b1f07ce4f9",
             "reference": "reference/scene32/babylon-lite-golden.png",
             "referenceSha256": "00087b55281ff9068f7a1cde17eaa0e777430499d08b9ea6d1c49f19781c3132",
-            "moduleSha256": "a7199124645756505ced8fe30289cf7a874edb67dfca84ebd285c8dbc2de3f85"
+            "moduleSha256": "67d8d3b09617c154b9bfab1cda7595334fe91566b4324b548b546cb280c5265e"
         },
         {
             "id": "scene33",
             "sourceSha256": "25f0cfc1dfd9d87a9adbf2629bb890fdf915f64279c24243d2b19aa83ab835c3",
             "reference": "reference/scene33/babylon-lite-golden.png",
             "referenceSha256": "62222b7c2f38d35b488356b34a63fc713f40e4de612ea2d0eaad20133014cebf",
-            "moduleSha256": "c26e737b976955d41dc30b684d2d0ab0b123d4c5780ab8dc9341e823b3bb6f28"
+            "moduleSha256": "df8b8707da322ecf278354a8b91f701fbb051e76ddce19ef95fc4e284bcc6707"
         },
         {
             "id": "scene35",
             "sourceSha256": "a1f7c456e5b89ea608b0f54ba1ea916a1d418b674b25cb321b9525763e4fd1e2",
             "reference": "reference/scene35/babylon-lite-golden.png",
             "referenceSha256": "9947530e69c3773cf14f72e18eec1fd9d8761948f815e23b0b0fbfd8fda42005",
-            "moduleSha256": "960a7e6993ee5bb3b3796950d506491253a7978445e949f2b4e3073cf62f4f87"
+            "moduleSha256": "2a811b30049c266b1f20f187c896eba4c64a159675aad8905fa21e156aaea228"
         },
         {
             "id": "scene40",
@@ -299,7 +299,7 @@
             "sourceSha256": "1ab672ecc5272fe244e7157108d381c130a1ed39b47bc6e88d177688d34cbb0b",
             "reference": "reference/scene146/babylon-lite-golden.png",
             "referenceSha256": "f89fae8f39083a0bfc6ce95177d7f7e4de8fc4ec4f66c2d56a886372e9d8895a",
-            "moduleSha256": "95669a470c2f7c968df934a9fbc0146e07be8450b2375d2b90a68a87b13ebaa7"
+            "moduleSha256": "64562df413b7de23dd1842dc9bfca27e83eab6de425023969b3c7b38219fcc62"
         },
         {
             "id": "scene150",
@@ -406,7 +406,7 @@
             "sourceSha256": "0183a33e978006dc856d8670fde71bbafb41807dd0ea8bc677506e420aa9d74f",
             "reference": "reference/scene164/babylon-lite-golden.png",
             "referenceSha256": "4a7672f7af6eb729874f85ef9007b55c8424fb0a401f5fe1857ea5494da50ca1",
-            "moduleSha256": "fe366687fe3b9d441c119fd4c396bb7cb19f1ef7c3f9f0eebfc8525e1f736cf8",
+            "moduleSha256": "84cbb0f851f133431668897b5c4a38df4b09cc44049a823caf6eb63d8b083e59",
             "capturedAt": "2026-11-21T10:50:08.901Z"
         },
         {
@@ -414,7 +414,7 @@
             "sourceSha256": "7372aba28eb4a7c5b54eee79c8be034503503f7e8022322f67d15454871563d8",
             "reference": "reference/scene168/babylon-lite-golden.png",
             "referenceSha256": "80baeff8730b36d54b9895349472c0b40b53ec4e972cdf1a8d19d0b11afe4637",
-            "moduleSha256": "b9a37d2809870b9bd1d6607616e1c97f7ec4ff5080cea2225e7ee8e3350412a7"
+            "moduleSha256": "642015b19a24c8591b80d828003cfb05165df5c005c21bde1f179b9883c43019"
         },
         {
             "id": "scene170",
@@ -467,14 +467,14 @@
             "sourceSha256": "77ba3a51621bee34ced444d9ce702d7f69d762e9d3fa114e8ca7db648c7962b5",
             "reference": "reference/scene176/babylon-lite-golden.png",
             "referenceSha256": "50932e59920c578ffc02e9cca41b4cb6a900ae0025a8f421ba53fc8bf540a805",
-            "moduleSha256": "83048f799d1507d5b6f7e6119c5495a07913e0b0f8368da87bace660f19b320d"
+            "moduleSha256": "b59598910ee5c02e124a8456c32f88711e5b58e23c2258b580665599c39d92f5"
         },
         {
             "id": "scene178",
             "sourceSha256": "c19079e05a2dcfca015ad1b01ac01dd47509456e3929b65deece6484560bb155",
             "reference": "reference/scene178/babylon-lite-golden.png",
             "referenceSha256": "ad1b42bb6ccfc4dc7d5326d728dfb9a13e5d078c7ea8a6ba03a5504c582e5291",
-            "moduleSha256": "48d18cf5c7f0a751ad22046060fc08901d767554405f91cccdda74029705574a"
+            "moduleSha256": "783f742233024304e2825c7638416ed3bc11f21675d4eea7f79538bf37319b79"
         },
         {
             "id": "scene210",
@@ -496,7 +496,7 @@
             "sourceSha256": "958e866bbf50bc1903c5091b955555eba5317d84bfff64a32c1c0ed48f6f60a2",
             "reference": "reference/scene212/babylon-lite-golden.png",
             "referenceSha256": "3aad34b9fd7f6f8cc8ecfbb62cda6e48ef4b1b1a0dd58c3f3a2e0676324f9392",
-            "moduleSha256": "f9c8d2bf49c8d0c593f0c60cd3c9b7304559b68c2bb9f99304d912cfb4660a0d"
+            "moduleSha256": "ea01be214374561e1c5686cfef02e17027c01168bca4e283bf84fa286b9ab10b"
         },
         {
             "id": "scene213",
@@ -517,14 +517,14 @@
             "sourceSha256": "aeed37ccdc5e37d29d6c50535792dbf06ad4208d573b7ec63114bcfe022d9204",
             "reference": "reference/scene240/babylon-lite-golden.png",
             "referenceSha256": "d88e557e8ae7686a23373857c883dcdef169ccea75f0595814640eeb2260edf4",
-            "moduleSha256": "cf8e4ebd0b42e187dd4ba694002801cd6705890e73b2bfe53653c00cd5c7bfc8"
+            "moduleSha256": "9575d72d908618dfe7b63f682898e4d487c23387feeb29722c08a667e27b7919"
         },
         {
             "id": "scene250",
             "sourceSha256": "e586d3fa824b0dc570395c98ed288e77e75cf3193d9975653ca317dd4f065cf5",
             "reference": "reference/scene250/babylon-lite-golden.png",
             "referenceSha256": "0fefa9976efcb25af737b9ebf38b832d39b26a7e0e011d3f32a2b2110ec480d3",
-            "moduleSha256": "40a8f13ba900669962bf1c7e3caa4416ae81a2c7ddc87da09f3331ae395eb697",
+            "moduleSha256": "44708cce5d00dbd7f899434c2ebfcb58f6abac9c283c52eec5cdcaeebbfdf4f3",
             "referenceSearch": "?seekTime=5"
         },
         {
@@ -532,42 +532,42 @@
             "sourceSha256": "0816b2afabfcb841ca2dd727d681b26aefcf92b7ebbcad42096acfedad95cbe4",
             "reference": "reference/scene243/babylon-lite-golden.png",
             "referenceSha256": "23de8b264a7166fe4cd47fe734b3263bd8ac1100ec84efeb51daa05e28e824cd",
-            "moduleSha256": "5ef3e61bd1b5c4d11b898b2fa4d297fb3f84f56bdb2fc251c01d1983bc0fefad"
+            "moduleSha256": "959af4e06fb93ee4ba03298957224860b446145210a03c3dad6fd6a364596690"
         },
         {
             "id": "scene245",
             "sourceSha256": "44448bcaf26b06b47ae7628628bdb1b0d52c736f37730578fa1e87191e17d44a",
             "reference": "reference/scene245/babylon-lite-golden.png",
             "referenceSha256": "4e22ca642615e343a3910d91f7a5fa910b88c3d003fa360ff8ee9df14f096b85",
-            "moduleSha256": "883a317b7c43ebf5b0db2e4415ca808d29660a44b87d681f9344c9adaff514ed"
+            "moduleSha256": "83c829e226439bd1d843f020b7f255a5f32e1ce005ffb911aadfd3a89c13c823"
         },
         {
             "id": "scene246",
             "sourceSha256": "77ab4d0060d9bcc8574e50c970dd161f32c7cffaa8f20049e6abb7500c8ee3ee",
             "reference": "reference/scene246/babylon-lite-golden.png",
             "referenceSha256": "c287ef2d25ef68e283eb1f864083e118b7e5aba7670477229235c5e5e0fd5445",
-            "moduleSha256": "d58d6b11abe8e6be254342ec64d04de4517eeae0c597b155fb73056787829e78"
+            "moduleSha256": "6141feea5a62154887f2d5e703a004057436c5cea5f0480da02c0f74c3ee4d5a"
         },
         {
             "id": "scene247",
             "sourceSha256": "5fbb9c109cf98ad1db3134ae0bb557b59d431ed4372fbfc6d9f01630d9306486",
             "reference": "reference/scene247/babylon-lite-golden.png",
             "referenceSha256": "fa12992194fd11f2978f570940a2537c02ebd4334a706ba3d29bfff4cd5e5cf7",
-            "moduleSha256": "23c64c4a2e97d73e4c70ccba212474d3a54a3bcd141e98b46f23270950966829"
+            "moduleSha256": "b825d8092701224ad8bc170a6ae42110cfa538dbbe3a04f654d38389dc6385f1"
         },
         {
             "id": "scene248",
             "sourceSha256": "141ceec4f0d05c0103856442678bb6bdca5bfb6ed53c0bfa186cd230c8339dd3",
             "reference": "reference/scene248/babylon-lite-golden.png",
             "referenceSha256": "378ad7b34fcd1c7a459776de47ccac7d2aaf2535f957a3d2da5b6346c9b88d89",
-            "moduleSha256": "d936067f225840c9139673f19079c6c8cf0822e6a6aa32fe00d45bfeb82384a5"
+            "moduleSha256": "34a6ee8448958c0258350d00f3df1802df7f9f4221bd7828814868197ea1cb99"
         },
         {
             "id": "scene249",
             "sourceSha256": "bb63a9e62545cf3ad57ad6939d8071339f004d3b6035c7356f428aca838d62ee",
             "reference": "reference/scene249/babylon-lite-golden.png",
             "referenceSha256": "d5cf930916f2ce27a85438c0617efb91b735bb019f3e2f8435baa5a1a517cb44",
-            "moduleSha256": "3f299c4bb5e9813dd4b1112f94e93fab5dad9788be93bc664dbfca01362eb60d"
+            "moduleSha256": "f5be791faddc9ed50bb0058df5e40de3cb0d8198135a54112f9ebb1785e15686"
         },
         {
             "id": "scene252",
@@ -581,35 +581,35 @@
             "sourceSha256": "3ea1e37820f803badf5bddbfc01862d07237f4783d27109b60a5b58367327aac",
             "reference": "reference/scene254/babylon-lite-golden.png",
             "referenceSha256": "0b7685b87f73f5e8a51499f168cd1e404a06798cc4fe9fe93d3fd7a34526f737",
-            "moduleSha256": "4ebd8931484df1c583cd06eb944871225eac0d2546fa4b85c93c2f32133688a8"
+            "moduleSha256": "352396fdc5b5696e5239abecb28dd9e3e6c72cb20c3e230b8fc129fac250f4de"
         },
         {
             "id": "scene255",
             "sourceSha256": "47365fcd4d77a1c53ac1c28db91a26881e922d61c38e183a4450c8c2927c68b9",
             "reference": "reference/scene255/babylon-lite-golden.png",
             "referenceSha256": "fc1c2588879ee4c3ad763762fc47da0cb4f1ddab6fcfe10d80f07306115896d2",
-            "moduleSha256": "2c2705e52abe8410789ee4636b909a3b665b992247bcd7e8a7f7bc9d7676f264"
+            "moduleSha256": "1e3d25277f1e607257beb2b0d1a176f2587f84c57c28aa4802031436ea37d0a1"
         },
         {
             "id": "scene257",
             "sourceSha256": "9ea03ba6d784fc66b800af4b3a3c79a7db9c9019770d9fb580bd7809d51b3cbe",
             "reference": "reference/scene257/babylon-lite-golden.png",
             "referenceSha256": "e64fa6244439735b2ff1af1a85c62f4a0c5355d5b80278923d62e5204af292d1",
-            "moduleSha256": "645029b0f8da1af8c062ff277a6575959513188f1a18a3aa229974217b9b4677"
+            "moduleSha256": "23e66478b3a3c7955730b77fa0d107ade4d55e4e489e37fd36784f4df0b61f3f"
         },
         {
             "id": "scene258",
             "sourceSha256": "3972bccf1797cda90a7c38df8e852178a73a6b05ade923f6c810bc51c62e6499",
             "reference": "reference/scene258/babylon-lite-golden.png",
             "referenceSha256": "0df1454763b1caf8f7acb89cb87a5a891563dbe188dd7975876d6663897f35f5",
-            "moduleSha256": "b6040d6994b509a0c6c887090eb8dc602973550171ef5833c119d665271ac226"
+            "moduleSha256": "ba5e6b80f7a1c42df82d7a5b7893f7f55d0843c97be80f13797f6e9b5e0b7a12"
         },
         {
             "id": "scene259",
             "sourceSha256": "0361a24fa3c1b5db1ba6e5dd948da984267bf733b379f11df89879ba156c73be",
             "reference": "reference/scene259/babylon-lite-golden.png",
             "referenceSha256": "7f17477feba8ae877e469f853a285711c5ece622c1798356c2a8edc07d3f7d6a",
-            "moduleSha256": "328e299481b0757c6b76dc6c1f549ee1a21f7a6a0ea3bbd7a988b29453ae3ea3"
+            "moduleSha256": "e06129781f63081ab1cc763baf57e3469ea20477fabcab844751bb5c56e4221e"
         },
         {
             "id": "scene265",
@@ -623,14 +623,14 @@
             "sourceSha256": "e63f467b9bcdaad44bed9527a5a5abd4bb2012896b4b13ba00d6245d433a583d",
             "reference": "reference/scene266/babylon-lite-golden.png",
             "referenceSha256": "df083ea4bdb15a30a1f50d6a5adb1354a95aeaca021c127b094f47bf4a2f81e6",
-            "moduleSha256": "f62d1fcd5d9831d0ba73a0befaf364e9f81856a946172e722b4462e5394c7cb8"
+            "moduleSha256": "733ebfe67822d2a4ff122f2ff42cc7b6a1f8a73704cff38a12936db83c2706b8"
         },
         {
             "id": "scene23",
             "sourceSha256": "9a9963cb75c6e5f12c10396ea57817acc2847bae4999541e31076aaa794320b5",
             "reference": "reference/scene23/babylon-lite-golden.png",
             "referenceSha256": "1368b4eb6816eb21c9e0da0d143e05ec29f340fed28b80a0b6b0a699a3728beb",
-            "moduleSha256": "32d77a40a8e40cfcd7a9354cb348e716330fffafe465e01c386826dd40995089",
+            "moduleSha256": "eb2a13e64aac4429eaac97383a586790ff9947080b86336ab269db75151c5112",
             "referenceSearch": "?seekTime=0"
         },
         {
@@ -666,7 +666,7 @@
             "sourceSha256": "433312a7bcec3b634f8b70edbe4a4c2c20709aeb3c5c765e955047f2d4b7d59b",
             "reference": "reference/scene269/babylon-lite-golden.png",
             "referenceSha256": "ecd88dd6377e8f00de8a21a464a879a5491b5ade4894e1a7b38845ba7abeb0f9",
-            "moduleSha256": "07f98479d16db83dde3c16933f3971fa843186727c9dfb08cd936ad39ca7e611"
+            "moduleSha256": "0c8b51a16c2943606385a44e0648df18d712b914ccdf6975255d9a0c9791e268"
         },
         {
             "id": "scene270",
@@ -680,28 +680,28 @@
             "sourceSha256": "f75bd3ec8e95de1e6b2eb327b0c5085aba56f1fc5bc0ea129527c7f1c70ab041",
             "reference": "reference/scene256/babylon-lite-golden.png",
             "referenceSha256": "3aa2c4c752b1daa40a1a102169da843ecb9bab23979cd797e95cfcae95ab377d",
-            "moduleSha256": "fe783748d2405f25b461889995c73bbe47d7c948236ff930a76da4fcdea90f51"
+            "moduleSha256": "24122c109557c1410c6634ad6e5c4cd04a1155d3a869a666869958575c9298fe"
         },
         {
             "id": "scene30",
             "sourceSha256": "3544c8582295d228c2363203819eabaa4485a4cf24bb7261d81a4ea27ddf4246",
             "reference": "reference/scene30/babylon-lite-golden.png",
             "referenceSha256": "bb1a90accae4cc459a967c9a6d181594094537a8777d04acfca38a5e4f07b767",
-            "moduleSha256": "c9daae7c46811a47dd944052bbfc60e3949abed4bea0c9b63090da8356dc6f3c"
+            "moduleSha256": "657f286d2ee4e6a3bf0326decf80931db40735afb6a07b03bf4e19d78c8c559b"
         },
         {
             "id": "scene260",
             "sourceSha256": "4ec873fff1e28817539de02cd10480463e2df8e7294b7c42f49bfdbbb0e44d30",
             "reference": "reference/scene260/babylon-lite-golden.png",
             "referenceSha256": "34ef4d1934941c456b0db867904336db3f55922929838b307b02b93f522b8ebf",
-            "moduleSha256": "a6afc780461fc1f4188ec51691c68a11b4df1dd2273631d1260ca54dfa534b8c"
+            "moduleSha256": "d8480ee1ac52561c312be90e59516a06512bf897e4b01cbd59cdd10d3f6c5af6"
         },
         {
             "id": "scene34",
             "sourceSha256": "65aeacfdb1d7bc143e09a5c41f1a6a11ad03892651bc333a6c6c4da692c3ddcd",
             "reference": "reference/scene34/babylon-lite-golden.png",
             "referenceSha256": "78c55b3974c30f8144014f762ac09327e5d0348ec425c97407c177089d7bc58d",
-            "moduleSha256": "a8e2c6c6019b7c9f714a25fbf21a61d2f00cb6050cbb781580fd5eb3edaa6882"
+            "moduleSha256": "aa1108da8ccad7c11d238450852e2c834eb4d66583f22d9dd758959d4429921b"
         },
         {
             "id": "scene9",
@@ -715,28 +715,28 @@
             "sourceSha256": "4e9e4530deb9d661492995207ef48831c9fab51e0260ceec381bcce38981d8d8",
             "reference": "reference/scene242/babylon-lite-golden.png",
             "referenceSha256": "4c59c80ab25e87942749dc9e21f8bc2828c31f410aace9387f21c6e6b8604304",
-            "moduleSha256": "e187b5a5292e6d0673a0fb54def289d324df960aa6750641b594c1758457989e"
+            "moduleSha256": "eaa0d924533a18fd6f412eb079593af833ffde8d89cc9da6f7efe86f6c0bafd8"
         },
         {
             "id": "scene244",
             "sourceSha256": "dfc09ec652968a68d2b37e2abab996768cc46f11ba17f302943b7763fe46082e",
             "reference": "reference/scene244/babylon-lite-golden.png",
             "referenceSha256": "26ac44545c6c16f60c59f0db731e700c52f46938cf1f7b2ef16bceb3ec3a304f",
-            "moduleSha256": "90d332c5d02944fade1f4c6800cf3fad743012fd6ac2ddbf690fa6f0b9416e26"
+            "moduleSha256": "e121453d3e4e25938bfe0c8ca3eb6f5439a2ad90aa89a567a2e7bd96bae9dc29"
         },
         {
             "id": "scene37",
             "sourceSha256": "e987cdb2ded509581cf07c852adf602f0609dd4f3ecd39eb756057a6d0eca6ae",
             "reference": "reference/scene37/babylon-lite-golden.png",
             "referenceSha256": "39827efe95fc925cddc6bd98186ce903e78dc22c73b0e4ae1074df9d97e1c432",
-            "moduleSha256": "1581888c319dec64bc44dfc616041deb7e93301ef6c351e830f9af3b0217f916"
+            "moduleSha256": "31e7243d91607b652130a1d739729ae969ae7df9b68c0496b164fa5b6b383784"
         },
         {
             "id": "scene253",
             "sourceSha256": "e5c6f3cf2a9b1f64b0033d060693664927c58d9579b77fa87190053906f5d97b",
             "reference": "reference/scene253/babylon-lite-golden.png",
             "referenceSha256": "1d223d3385e74f4d791d88eb633b9c43af74cd6b2342f338bfbc22af04c8dfbd",
-            "moduleSha256": "bb3d8f36343b34cb243ab63c7faff658298830577e03d1b7ab3e63a1eac3261a"
+            "moduleSha256": "895c5991bceb9a2f9d4daed68f80ab445396c2e05cb43d5ef3e7094863769f6d"
         },
         {
             "id": "scene15",
@@ -750,21 +750,21 @@
             "sourceSha256": "abe174081df73cd39e46e70458c512766caa5ced8e7d421d35228cd961e53241",
             "reference": "reference/scene19/babylon-lite-golden.png",
             "referenceSha256": "27410405b7f78bfd9921b8c00c9196dfbc9a4e3b18317893d2f9ead4550e1f1a",
-            "moduleSha256": "29ded46916fcb9821bd06baf624f0acef380f006df74ed4ef3625974ad396cbb"
+            "moduleSha256": "ddad9daf26911307a02407311575f796decdcb780133fee50f72f474faee35d9"
         },
         {
             "id": "scene21",
             "sourceSha256": "964f95c19b04cff283befea2a44238f65f76888899f65cddac2a0ab055d37155",
             "reference": "reference/scene21/babylon-lite-golden.png",
             "referenceSha256": "e0ed4c718eccba273c05210ffc994929a89323d9ebf233aac1cfa33d602240b1",
-            "moduleSha256": "9363c06c0e10f9b4b36631c786ea04536e21ea4ed89e807814dff78c9050e196"
+            "moduleSha256": "b2262fe310434870070d1ef9d472ffd67e4a94245157bbeb8b9d5ea00be9bd24"
         },
         {
             "id": "scene39",
             "sourceSha256": "df324ec0ef102a09f3e062bcc6257039b80f71f972053cce87e4585508705834",
             "reference": "reference/scene39/babylon-lite-golden.png",
             "referenceSha256": "c692d6b394fa8b6959d1f8cb8c597fe5058edf968e275f2be494ab6d89030452",
-            "moduleSha256": "60e65af6b98de79959f84ff95d66b4e5c98edb75d9e7dabf5d0c61c668cc5a9c"
+            "moduleSha256": "ae8a5ecddbbfbb3490ad2405619a432dfd4ba5e8430b26fa4526950821503a61"
         },
         {
             "id": "scene50",
@@ -802,23 +802,23 @@
             "sourceSha256": "919bfd110f870acdd99294b35a83dd54778a3c98ccef7e586a80437dc7b53211",
             "reference": "reference/scene177/babylon-lite-golden.png",
             "referenceSha256": "d674b8a15ffd0534fa16b1f66f913e51226ff07d52c70afbab4add00b95412c7",
-            "moduleSha256": "871ac1cac6a18f06ec915b9cf6a4a40135c86508f157c2e47dd391846d4bef75"
+            "moduleSha256": "4cb3d252aba515e9a623311dac0816a4f2596d835a7cf2f3ddcfb7e569ea9efe"
         },
         {
             "id": "scene26",
             "sourceSha256": "1a92e7b43bef087a7bef92063000017791040766c2376136d5c424266bb3ea14",
             "reference": "reference/scene26/babylon-lite-golden.png",
             "referenceSha256": "2dcf9160dcecc466bf412d1e14394d97d6dc5187604d0adc60a18cd902abe201",
-            "moduleSha256": "b102d22c9e3f1d42084d06604845574bad223668eddb6762bf03b9e4257475e1",
+            "moduleSha256": "02b846460176ea2c5d0fccfa21d39f69bf9f813c9f2c3e87b74b5dce125dd1a5",
             "referenceSearch": "?seekTime=3"
         },
         {
             "id": "scene27",
             "sourceSha256": "f2ec0a76594f7b79790ed4d65e03b353e1d97deabf50c16d5b7360f7bd509559",
             "reference": "reference/scene27/babylon-lite-golden.png",
-            "referenceSha256": "211473e1c2e6ade01d2ab14d95eaa9ffa7b4ca026c5fd4b20de84b465d31753a",
+            "referenceSha256": "9ddfb2c923d89315ff15e0f1825ad2f9a250ee7a67fe7e577e3f194ab2f5e058",
             "moduleSha256": "277c43f6977b19dbb8f0e86a5f9ee585d64d6d5d02572e489b995317f8af4a5e",
-            "capturedAt": "2026-10-25T19:17:58.434Z"
+            "capturedAt": "2026-12-23T11:46:08.517Z"
         },
         {
             "id": "scene54",
@@ -1070,35 +1070,35 @@
             "sourceSha256": "9cd84da07f8686d016455c2ef8b2622e6420fcb8e33103f0ed4ef78e80e996a1",
             "reference": "reference/scene67/babylon-lite-golden.png",
             "referenceSha256": "5c0ca4ee512d9afedc2a4c04025f5dc569bb69826c280068d50ab9a3bfe5697f",
-            "moduleSha256": "418f6d5a46c8aed035064911ad892d46e0354e81f9ac408f8d873a9b6b6044d6"
+            "moduleSha256": "942432cbcdf9995defb00233d34463b79b73f2474fa98d7040f54d03c640a899"
         },
         {
             "id": "scene68",
             "sourceSha256": "64ee4c3c197cb2e3b9bde5f6a1a8857d5d2f7748abc6c3bab5dc5c82de902acc",
             "reference": "reference/scene68/babylon-lite-golden.png",
             "referenceSha256": "fe52fd4eb3e4edcc32d612a74422726d30f3c5ed7f4eabe4be95b8941a838685",
-            "moduleSha256": "82f70e04529e9ab1d5e81e78932f1f51bea74b3916916c64bd601cd7a0ae8f6b"
+            "moduleSha256": "106e16a370cddad5bca43247708f721b8781c5d7fa42e2b432794f79b7a7707b"
         },
         {
             "id": "scene69",
             "sourceSha256": "0ae9c3ad3e0fdedf10d962855eafdb30f89b2d6ca627fbccac44d28ebb96a3ed",
             "reference": "reference/scene69/babylon-lite-golden.png",
             "referenceSha256": "404203ac411d88a19d10aa8aa572be33b336e08693ba68ff4293e5eafb28ee38",
-            "moduleSha256": "e213ee74da498eba8384b686527c273d7d4b06310cfba8b64d15c9d575e295d2"
+            "moduleSha256": "768aebc0667619e70c065b1ad4dd820b04731312091899527c030125382cb36e"
         },
         {
             "id": "scene70",
             "sourceSha256": "17e01205a6b9cfb74993dc1a20e041792f8c1118468d12ee111e75bf284f04e1",
             "reference": "reference/scene70/babylon-lite-golden.png",
             "referenceSha256": "8da727d4cd3a0e51972b230d944aa6333d3431bae7249ffaca0032fba1c8b132",
-            "moduleSha256": "65b138edc41ac5adb31856e0cc01d8fcb4ad660e90deabce2733ca4bb0a7c17b"
+            "moduleSha256": "f0a99f19803410809cd008d179b756114d2b35e5bb77368cc5ad9045f30bedd2"
         },
         {
             "id": "scene71",
             "sourceSha256": "ae272989a2e40b85915b21b96f8efead9b493ce1bf20eef7b9c71f2214742423",
             "reference": "reference/scene71/babylon-lite-golden.png",
             "referenceSha256": "74e29253f4a991b35698b4fa0a4c8a1e85cae61e58b933a8cb2ffabc4cced769",
-            "moduleSha256": "2b70ee3970e47ba382f46518bda68f1e4da0738d80280a0bff89be83c695b13a"
+            "moduleSha256": "8acf5756bc2b2b6ef686c2637c1566ecd8d5c8430e0ad123aaedfc9db114ddb8"
         },
         {
             "id": "scene84",
@@ -1148,7 +1148,7 @@
             "sourceSha256": "9b3f70a660580019a8579c8cab094446655a85c9140ada3c007846a02dad04a0",
             "reference": "reference/scene87/babylon-lite-golden.png",
             "referenceSha256": "e96350d4e695fb8760acecb13d26a68f4d31ada30d4cb88de413883d4672bc98",
-            "moduleSha256": "c95f9d3c10fdcfd3e94d5e9d946cbdfb15f5fbab0065f07f9113105a08f9b677"
+            "moduleSha256": "3a4840e3d3f7353c47670ab239d9ffe88aebc84c0c71fb72a71dc586e0eefc20"
         },
         {
             "id": "scene262",
@@ -1175,8 +1175,9 @@
             "id": "scene276",
             "sourceSha256": "156b84a498379c476f2592c23e3248ac4e34178c0c74e05c4060f7b5f6528815",
             "reference": "reference/scene276/babylon-lite-golden.png",
-            "referenceSha256": "9be7a6d52cb63369aa509cc3aff91376028c524c2c36fd34b337a8f70e976081",
-            "moduleSha256": "0c9d46c7f30eafe3982d54e46d23e6d39902f799c93dbe573ba5bf350b6728b1"
+            "referenceSha256": "a202483a7ad9df859c28eecf15ed7bd3fd180b880cfc498339f2445b434b6ecd",
+            "moduleSha256": "0c9d46c7f30eafe3982d54e46d23e6d39902f799c93dbe573ba5bf350b6728b1",
+            "capturedAt": "2026-12-23T11:46:35.453Z"
         },
         {
             "id": "scene277",
@@ -1246,7 +1247,7 @@
             "sourceSha256": "af8cf834c816bde7ffb671047aaa74c359ae33daf85a255f2430819f40261d94",
             "reference": "reference/scene220/babylon-lite-golden.png",
             "referenceSha256": "00840b1f00511a062ed9f320a97314524f27e4bd02011b0196961b9f40b6cb4c",
-            "moduleSha256": "609bae1f91b9ac3f4e5dd3e2c6d2c28767e37b753938b6ebc1e0844e802c0a0e"
+            "moduleSha256": "bbd856e0f87d6c99ced3c03f4748e3251b21c99ad407df81661485852232143d"
         },
         {
             "id": "scene229",
@@ -1260,7 +1261,7 @@
             "sourceSha256": "6efc2a79befe586db76b5eb3f479118333e93a89bff74530bc028bb11f1f5b48",
             "reference": "reference/scene230/babylon-lite-golden.png",
             "referenceSha256": "548cc4403803100e1d1e346e1f20bd2850abf9e189b2a800802f6019d7f7b798",
-            "moduleSha256": "1e116b64f9ed70bba2e3a11849fb0f94b723e85c944d97d98e71375c222b8b45"
+            "moduleSha256": "43a5409db85e29df2e8e6f0dc54f544583323c7aae9d898e94e72be7d5fd27d4"
         },
         {
             "id": "scene282",
@@ -1402,7 +1403,7 @@
             "sourceSha256": "5c0f39f20928427230a5c81848f7265c09fd837e0fe1442cb24e5fac08a72073",
             "reference": "reference/scene144/babylon-lite-golden.png",
             "referenceSha256": "dcf248a99366d7e329a3db34be8c42a0bd0cc33dd7238a475cf825d8a377d457",
-            "moduleSha256": "ba3c3832ed85895438f23087f5e1a9630b1a2577209d99d9fec97cbaec859545"
+            "moduleSha256": "b4cc87ec7173512a1358ff23dd5ff45c5986a118b9c532eeb14d5db28816c29b"
         },
         {
             "id": "scene217",
@@ -1416,14 +1417,14 @@
             "sourceSha256": "9790c0aab9cb0b61e23b1daa9be1d14d159391d3eaa394ce9f7775a39c959ef0",
             "reference": "reference/scene17/babylon-lite-golden.png",
             "referenceSha256": "0307d130913cd994b2d9ada00adf1aa7509138170817025a6ff953f572c49192",
-            "moduleSha256": "4be19709bac171b044e150b1e071393d73a82ce10b275b38bcc74bd6cae9fbd4"
+            "moduleSha256": "f856b4b3e1a4bdce70cb43d880ee333e76c8cbc8df003890b477b753ae4449b5"
         },
         {
             "id": "scene20",
             "sourceSha256": "47a1165f8eca3317b56708d3a847d97a4a5f68b5fcf6883e722bb54c0fe9622d",
             "reference": "reference/scene20/babylon-lite-golden.png",
             "referenceSha256": "70c4dc3d08622967e5df697a01ff45e9483a82e01abc0911ecb44de5edb94cf9",
-            "moduleSha256": "e5779986c6cc8fef3257e365ac86760c2c181181df78c99e8ba2a13d15b0d06f",
+            "moduleSha256": "8333846e33c550bf4b9a139910bd48cf87d4087b6d870a49e71d3b0e9e345f2e",
             "referenceSearch": "?seekTime=0"
         },
         {
@@ -1440,7 +1441,7 @@
             "sourceSha256": "216529825783acd170f67a62da0850c09a09e299d47a882683ac0b3b769bfa51",
             "reference": "reference/scene72/babylon-lite-golden.png",
             "referenceSha256": "7571114f5154772a7cb864372fce0e8135d206c4dcfefa8c7e0029892f8c4a3a",
-            "moduleSha256": "3c4941a2c5d9bed7060955660ee1c6ccc8402be2a9ec73ba761ead5aea827d40"
+            "moduleSha256": "63613f14addad65fbe3fb680499351698d2339db4be501acfee30889f67a13f7"
         },
         {
             "id": "scene271",
@@ -1591,7 +1592,7 @@
             "sourceSha256": "23a5b34238de00459e610b6c521fdd32dcd4f6ecbeb180b65af138ee5ccf9503",
             "reference": "reference/scene112/babylon-lite-golden.png",
             "referenceSha256": "7a4f70bc1ce8e827b62ef64f9851079c01f7f07a0f2e37f18b3bfd7a7c6b290f",
-            "moduleSha256": "ac2c16f9f68decf95da0c72d293459738896cd819cb34579ab3d4c2868de2b97"
+            "moduleSha256": "ad98c43b3af5bfd76f0604572b89f0e182b8205234ce37d36d4cba5fcece7e11"
         },
         {
             "id": "scene221",
@@ -1679,7 +1680,7 @@
             "sourceSha256": "3497ec6a971ec6847cd58947ced8eb1fa143941d3ba737e1fe03326473243795",
             "reference": "reference/scene323/babylon-lite-golden.png",
             "referenceSha256": "a3056c4f6dc1c32b2ce38ff0fe9028c5c77a06f2c1b4f450f9e6cb0690c6646e",
-            "moduleSha256": "be3b82346b2e5166b24cf893b5319e80abd14bc463595e116baf2684b66fabd7",
+            "moduleSha256": "fc6a33a8642fce5002e2657fb69e76ea4388f14a402a926c0bbbfb8a612d8e17",
             "capturedAt": "2026-11-06T09:23:23.257Z"
         },
         {
@@ -1687,7 +1688,7 @@
             "sourceSha256": "25565991c96bdc932518c08deb60d05d6f2973d949d3d70535fc042d6687a636",
             "reference": "reference/scene324/babylon-lite-golden.png",
             "referenceSha256": "a705eb44be19ad79fe4b2bae93b64736d837dc7c8f271dcee9184c57a335c315",
-            "moduleSha256": "882fff0afe890bc6ec6945123b5c578c99cb32413e17a94c5fdbe2bea352e20b",
+            "moduleSha256": "eec0a1e9c26645893806531322194bb054dab490ab3e0a6c714bd8107f7ea82e",
             "capturedAt": "2026-11-06T09:23:56.259Z"
         },
         {
@@ -1719,7 +1720,7 @@
             "sourceSha256": "360320c76a45e0f5eaeb10605043ac6401ac88ab1b463fb25b8897cce1f7beb5",
             "reference": "reference/scene328/babylon-lite-golden.png",
             "referenceSha256": "f08e3ffd8ae61b78682adce455ab18ad8a6862df963a98c59c9b8dc8eff137ed",
-            "moduleSha256": "40a8f13ba900669962bf1c7e3caa4416ae81a2c7ddc87da09f3331ae395eb697",
+            "moduleSha256": "44708cce5d00dbd7f899434c2ebfcb58f6abac9c283c52eec5cdcaeebbfdf4f3",
             "referenceSearch": "?seekTime=5",
             "capturedAt": "2026-11-06T09:25:08.521Z"
         },
@@ -1728,7 +1729,7 @@
             "sourceSha256": "9689195e97a2efefd045e7cdd8695679bb9ee4530d1001bb98785c1c64ef3710",
             "reference": "reference/scene329/babylon-lite-golden.png",
             "referenceSha256": "3d11bd38e4d9fff18a68410b5231b7a2a39ec3aa7fff088090a645f19fd76a0b",
-            "moduleSha256": "f62d1fcd5d9831d0ba73a0befaf364e9f81856a946172e722b4462e5394c7cb8",
+            "moduleSha256": "733ebfe67822d2a4ff122f2ff42cc7b6a1f8a73704cff38a12936db83c2706b8",
             "capturedAt": "2026-11-06T09:25:45.603Z"
         },
         {
@@ -1768,7 +1769,7 @@
             "sourceSha256": "469e419a2d36e773315b855fb75e9d33a2824ad7536387b4b3c249bfd7b28fde",
             "reference": "reference/scene334/babylon-lite-golden.png",
             "referenceSha256": "8cceb1d4096ddfdd240b771e8493ebaebd0841cff38182c11e682c49e73f9a87",
-            "moduleSha256": "3c4941a2c5d9bed7060955660ee1c6ccc8402be2a9ec73ba761ead5aea827d40",
+            "moduleSha256": "63613f14addad65fbe3fb680499351698d2339db4be501acfee30889f67a13f7",
             "capturedAt": "2026-11-06T09:27:53.662Z"
         },
         {
@@ -1856,7 +1857,7 @@
             "sourceSha256": "367e14b9d3c4c59cd98e13ac40978be1a6d55f216a0e509b9b32a6b1b2d4c649",
             "reference": "reference/scene345/babylon-lite-golden.png",
             "referenceSha256": "d871a305e191e522bd414a234356ff01e835c7f082132bf732aabc6d86a22c23",
-            "moduleSha256": "2ad960490fe50cb35d6fa7a92a4bff29f7fd98e5986bffabd8f9988111f17527",
+            "moduleSha256": "80930c6e2c1233ba58c27a8b15723a6bc7e0ac19b63a9b3854ad13724ab229dc",
             "referenceSearch": "?captureFrame=5",
             "capturedAt": "2026-11-06T09:29:38.246Z"
         },
@@ -1899,7 +1900,7 @@
             "sourceSha256": "4013cec78c9cff72f8ee358e2eed5b6778c95e84d9a55cec15697d46e786165b",
             "reference": "reference/scene353/babylon-lite-golden.png",
             "referenceSha256": "55c6f46788c6e56c205b5dd4411e61d42f6f35b47e39107301452816230e4f0c",
-            "moduleSha256": "1e116b64f9ed70bba2e3a11849fb0f94b723e85c944d97d98e71375c222b8b45",
+            "moduleSha256": "43a5409db85e29df2e8e6f0dc54f544583323c7aae9d898e94e72be7d5fd27d4",
             "capturedAt": "2026-11-06T09:26:46.019Z"
         },
         {
@@ -1918,7 +1919,7 @@
             "sourceSha256": "e49fc19b8564be913a19e1fbf0be121a441ea96d4a4c7e1f34f2792db6948578",
             "reference": "reference/scene351/babylon-lite-golden.png",
             "referenceSha256": "603a3ca13c361124d7b1290017b536051b600971b76f31ec8e0ba4d5d773d036",
-            "moduleSha256": "d0ec53c35f5160b466e70feb433237eadffdff6468d210161b77d0e7e47dfce6",
+            "moduleSha256": "8510ca2ef6838e134ccda979fbc7b7fe56f677febc76b64a31c36d80c0ea649d",
             "referenceHostPage": "corpus/babylon-lite/lab/lite/scene351.html",
             "referenceHostPageSha256": "17b45601d65033f177628c5bdca557fd8a968975eeda1db0c4592c361ad4da86",
             "capturedAt": "2026-12-08T01:02:19.702Z"
@@ -1946,7 +1947,7 @@
             "sourceSha256": "0e4c09575dc5db568395d2a1947aaa59fe66d1a9ec30fa35b2773cbdd21ceba0",
             "reference": "reference/scene73/babylon-lite-golden.png",
             "referenceSha256": "7554a85da07902342ed890d25fad49e8a74c33e1b54e78765863fe990524944f",
-            "moduleSha256": "3294ec2ab94ddea37d9d00447c152b1a56b23eed2817fb2e7fb6dbf0a056a94c"
+            "moduleSha256": "51fac9a32fa113fb0bf80cb2a7cdfaba7513311bc7bcf08ceba611cfd6eace53"
         },
         {
             "id": "scene187",
@@ -1968,7 +1969,7 @@
             "sourceSha256": "c5e727d1e15968ef6ff1f786f7dc7672c9ecc3d68e5fc4847e0dcdc5d49df2d7",
             "reference": "reference/scene304/babylon-lite-golden.png",
             "referenceSha256": "b28323ef07f022aef7b8b16f9acb56c1b7b7f76fe0a74d37e8f5e4643273875e",
-            "moduleSha256": "a91134968f9317d7a69292b5df39fdf5469962989137ebe72f26e90458112e4e"
+            "moduleSha256": "bde1139f6bc206c3b3b02b05c90ecd9e3e023044d48a91e283c7a1b31f3326dc"
         },
         {
             "id": "scene102",
@@ -1994,10 +1995,10 @@
         },
         {
             "id": "scene103",
-            "sourceSha256": "bcbdae42210e07660bb46606b4311e86bc36affd47499f9912a0785142889182",
+            "sourceSha256": "472f28a166981c471c38c83ea15f1c229828e0d05af5b99a5bf2a5288e66d341",
             "reference": "reference/scene103/babylon-lite-golden.png",
             "referenceSha256": "d7c282c748a10a5affeae4e0a13242fb1d1a24854a47f9a116cef91772f2bb8f",
-            "moduleSha256": "2ad960490fe50cb35d6fa7a92a4bff29f7fd98e5986bffabd8f9988111f17527",
+            "moduleSha256": "80930c6e2c1233ba58c27a8b15723a6bc7e0ac19b63a9b3854ad13724ab229dc",
             "referenceSearch": "?captureFrame=5"
         },
         {
@@ -2078,7 +2079,7 @@
             "sourceSha256": "3279afdd02eec8f88205b5f22b98bf4c0a35e24832beeae90e58687c473f8764",
             "reference": "reference/scene241/babylon-lite-golden.png",
             "referenceSha256": "8e5bf47a6af29db6e96d7d3152915b04067f936f6363d43b5a5264587b9fa370",
-            "moduleSha256": "c5b14692bbc546f4d2556a0822e4431175fb58d159e4cd7a33ed5b27475da75c",
+            "moduleSha256": "2308269efdf5e9e4cba7d276ce8bab28fb313d32d4c05e110b102cd64d76dfdf",
             "referenceSearch": "?seekTime=2"
         },
         {
@@ -2130,7 +2131,7 @@
             "sourceSha256": "1bc6cc845a2fdb423a0f5c380862bbdcc53148bd1ebbe7bbb71a972999035459",
             "reference": "reference/scene186/babylon-lite-golden.png",
             "referenceSha256": "b6f3de61fac92bceae293fe5dd8c302386a2fb2646b0187bd598fa0dfef76146",
-            "moduleSha256": "8afba0178682b1ac041cfdf369af496278302cfaf84dba01656da89d3af77215",
+            "moduleSha256": "bf9b97f9177341fcc871daaf51a39fbf5ab3bb9d176d2828ada07147e4c18468",
             "capturedAt": "2026-09-07T20:30:36.326Z"
         },
         {
@@ -2186,9 +2187,9 @@
             "id": "scene359",
             "sourceSha256": "ca40f459f56ce51b799f2ed58616fa4c8cc07b7c84d5bb45cff11d7b9ffce5e0",
             "reference": "reference/scene359/babylon-lite-golden.png",
-            "referenceSha256": "070f1d53349d3b42174bdcdbcba15ef3394b2e545d2c6315683547537a0f3414",
+            "referenceSha256": "b1c38d005fcf90b33f4aa322a6643d2e8fb10c06060b75738d98dd7538bd1573",
             "moduleSha256": "4fb5d34cc145442bc2f1dd5d2daeae4d66098bb1e52ca79a3eb7604f5eb0562f",
-            "capturedAt": "2026-12-07T19:44:17.240Z"
+            "capturedAt": "2026-12-23T11:46:57.596Z"
         },
         {
             "id": "scene360",
@@ -2253,7 +2254,7 @@
             "sourceSha256": "e3fa64301d4991e8a8ec0f7e4fe4d3aec586697777df8bc2ed4a2e1b80ad407d",
             "reference": "reference/scene367/babylon-lite-golden.png",
             "referenceSha256": "42969b09bc7a4c6bdaac4a1b6e135de6213b496b48eda98b69b8ce779bfb7278",
-            "moduleSha256": "83c1bba375222ecd93ff0c35f016a2e8e111112ccd0f81cd9e852e37a2905877",
+            "moduleSha256": "4c452c5fad364f4dab6d807c7c43bba696a9bfc25b9a2d68ddb87baaf3a092ea",
             "referenceHostPage": "corpus/babylon-lite/lab/lite/scene367.html",
             "referenceHostPageSha256": "cf38f314df315e9785b0f52963e332e0c1e1e6e01384f766a6d473c5588ab4c7",
             "capturedAt": "2026-12-07T20:16:54.815Z"

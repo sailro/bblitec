@@ -168,7 +168,7 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
 
 ## Sprites, picking, flow graphs, gizmos
 
-- **Sprites & billboards**: Sprite2D, billboards, atlases, Y-sort. Mixed transparent draws tied in depth/order or without a camera refuse. Capacities ≤ 4,294,967,295; 32-bit buffer sizes. `addBillboardSystemToScene`, `addDepthHostedSpriteLayerToScene`, and `addTextRenderableToScene` add once per scene (draw after next scene build); removal, snapshots, and subscriptions unsupported.
+- **Sprites & billboards**: Sprite2D, billboards, atlases, Y-sort. Mixed transparent draws tied in depth/order or without a camera refuse. Capacities ≤ 4,294,967,295; 32-bit buffer sizes. `addBillboardSystemToScene`, `addDepthHostedSpriteLayerToScene`, and `addTextRenderableToScene` add once per scene (draw after initial scene build, or after the next frame boundary when added to a built scene); removal, snapshots, and subscriptions unsupported.
 - **Picking**:
   - `createPickingRay` needs no GPU picker; detailed picks skip thin instances, billboards, and splats.
   - `pickAsync`: per-mesh filter predicate; `ignore` skips a mesh, a `thinInstanceIndex`, or a `thinInstanceRange` with `start` and `count`.

@@ -135,6 +135,11 @@ import {
     defaultRenderTaskFunction,
 } from "./compiler/default-render-task.js";
 import { nullablePhysicsLaneCpp } from "./physics-shape-parameters.js";
+import {
+    HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS,
+    HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS_REFUSAL,
+    havokThinInstancePhysicsCpp,
+} from "./compiler/intrinsics/physics.js";
 import { SHADOW_GENERATOR_FACTORIES } from "./compiler/shadow-generator-factories.js";
 import {
     postProcessComposite,
@@ -9257,10 +9262,33 @@ export const ENGINE_OPERATIONS = operations({
     },
     enableHavokThinInstancePhysics: {
         features: ["physics:thin-instances"],
-        parameters: [handle("physics-world")],
+        parameters: [
+            handle("physics-world"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    if (
+                        !options.names ||
+                        options.names.some(
+                            (name) =>
+                                !(
+                                    HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS as readonly string[]
+                                ).includes(name),
+                        )
+                    )
+                        return options.fail(
+                            HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS_REFUSAL,
+                        );
+                    const teleport = options.field?.("teleport");
+                    return teleport
+                        ? spelledBoolean(teleport, "A flag")
+                        : "true";
+                },
+            },
+        ],
         required: 1,
-        spellNoEngine: ([world]) =>
-            `bbl::upstream::enable_havok_thin_instance_physics(${world})`,
+        spellNoEngine: ([world, teleport]) =>
+            havokThinInstancePhysicsCpp(world ?? "", teleport),
         synchronous: true,
     },
     releasePhysicsConstraint: {

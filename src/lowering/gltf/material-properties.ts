@@ -13,6 +13,10 @@ import { lowerGltfExtensionImages } from "./extension-images.js";
 import { lowerGltfOrmComposition } from "./orm-composition.js";
 import { lowerPbrSceneHookRegistry } from "../pbr-scene-hooks.js";
 
+/** Shared refusal for spec-gloss materials that repack a UV0 AO-only texture. */
+export const SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED =
+    "glTF spec-gloss AO-only occlusion repacking is unsupported.";
+
 const setters = [
     ["set-clearcoat", "setPbrClearCoat"],
     ["set-sheen", "setPbrSheen"],
@@ -67,12 +71,26 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                 "Expected a material texture context.",
             );
         const cpp = `gltf_pbr_${moduleCppStem(module)}_${name}`;
+        const moduleConstants = new Map<string, string>();
+        for (const statement of context.sourceFile(module).statements)
+            if (ts.isVariableStatement(statement))
+                for (const variable of statement.declarationList.declarations)
+                    if (
+                        ts.isIdentifier(variable.name) &&
+                        variable.initializer &&
+                        ts.isStringLiteralLike(variable.initializer)
+                    )
+                        moduleConstants.set(
+                            variable.name.text,
+                            variable.initializer.text,
+                        );
         functions.push({
             module,
             name,
             cpp,
             declaration,
             ...(contextName ? { contextParameter: contextName.text } : {}),
+            ...(moduleConstants.size ? { constants: moduleConstants } : {}),
         });
     };
     for (const [file, name] of setters)
@@ -110,9 +128,29 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
     );
     for (const target of functions.slice(-2)) {
         const declaration = target.declaration;
+        let sawPrevious = false;
+        let sawRegistration = false;
         const statements = declaration.body!.statements.filter((statement) => {
+            if (target.name !== "prepareMaterial") return true;
             if (
-                target.name !== "prepareMaterial" ||
+                ts.isVariableStatement(statement) &&
+                statement.declarationList.declarations.length === 1
+            ) {
+                const entry = statement.declarationList.declarations[0]!;
+                if (
+                    ts.isIdentifier(entry.name) &&
+                    entry.name.text === "previous" &&
+                    entry.initializer &&
+                    context.expressionMatchesShape(
+                        entry.initializer,
+                        "mat._onMaterialCreated",
+                    )
+                ) {
+                    sawPrevious = true;
+                    return false;
+                }
+            }
+            if (
                 !ts.isExpressionStatement(statement) ||
                 !ts.isBinaryExpression(statement.expression) ||
                 !context.expressionMatchesShape(
@@ -123,12 +161,21 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                 return true;
             context.assertExpressionShape(
                 statement.expression,
-                "mat._onMaterialCreated = (material) => { targets.push(material); }",
+                "mat._onMaterialCreated = (material) => { previous?.(material); targets.push(material); }",
                 "Recorded base-color material registration",
             );
+            sawRegistration = true;
             // The recording loader captures this target group in the pointer plan.
             return false;
         });
+        if (
+            target.name === "prepareMaterial" &&
+            (!sawPrevious || !sawRegistration)
+        )
+            context.contractError(
+                declaration,
+                "Expected recorded base-color material registration.",
+            );
         const file = ts.createSourceFile(
             target.module,
             `function ${target.name}(${[
@@ -189,13 +236,26 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                 ts.isCallExpression(node) &&
                 node.expression.kind === ts.SyntaxKind.ImportKeyword,
         );
+        let importPath: string;
         if (
-            imports.length !== 1 ||
-            imports[0]!.arguments.length !== 1 ||
-            !ts.isStringLiteralLike(imports[0]!.arguments[0]!)
-        )
+            imports.length === 1 &&
+            imports[0]!.arguments.length === 1 &&
+            ts.isStringLiteralLike(imports[0]!.arguments[0]!)
+        ) {
+            importPath = imports[0]!.arguments[0].text;
+        } else if (imports.length === 2) {
+            context.assertExpressionShape(
+                row.elements[1]!,
+                '(used) => (used.includes(BASISU) ? import("./gltf-ext-spec-gloss-ktx2.js") : import("./gltf-ext-spec-gloss.js"))',
+                "glTF spec-gloss BasisU feature selector",
+            );
+            // Packaging already transcoded BasisU images, so native material
+            // lowering routes the shared spec-gloss handler.
+            importPath = "./gltf-ext-spec-gloss.js";
+        } else {
             context.contractError(row, "Expected one glTF feature import.");
-        const module = `src/loader-gltf/${imports[0]!.arguments[0].text.replace(/^\.\//, "").replace(/\.js$/, ".ts")}`;
+        }
+        const module = `src/loader-gltf/${importPath.replace(/^\.\//, "").replace(/\.js$/, ".ts")}`;
         const handler = functions.find(
             (target) =>
                 target.module === module && target.name === "applyMaterial",
@@ -273,13 +333,16 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
             context,
             target,
             (name) =>
-                (
-                    functions.find(
-                        (candidate) =>
-                            candidate.module === target.module &&
-                            candidate.name === name,
-                    ) ?? functions.find((candidate) => candidate.name === name)
-                )?.cpp,
+                name === "repackSpecGlossOcclusion"
+                    ? "gltf_pbr_repack_spec_gloss_occlusion"
+                    : (
+                          functions.find(
+                              (candidate) =>
+                                  candidate.module === target.module &&
+                                  candidate.name === name,
+                          ) ??
+                          functions.find((candidate) => candidate.name === name)
+                      )?.cpp,
             (call, lowerer) => {
                 if (
                     target.name === "prepareMaterial" &&
@@ -372,7 +435,7 @@ struct GltfPbrContext {
     bool base_color_module = false;
     bool base_color_definition = false;
     std::function<GltfPbrValue(const GltfPbrValue&, bool)> texture;
-    std::function<GltfPbrValue(const GltfPbrValue&, bool)> upload_image;
+    std::function<GltfPbrValue(const GltfPbrValue&, bool, const GltfPbrValue&)> upload_image;
     /** compositeOrm's bitmap of a material's metallic-roughness and occlusion images. */
     std::function<std::shared_ptr<const pal::DecodedImage>(const GltfMaterialImage&, const GltfMaterialImage&)> composite_orm;
     std::function<GltfPbrValue(const GltfPbrValue&, const GltfPbrValue&)> default_textures;
@@ -392,6 +455,9 @@ std::shared_ptr<const pal::DecodedImage> gltf_orm_composite(const Decode& decode
 GltfPbrValue gltf_pbr_composite_orm(const GltfPbrContext& context, const GltfPbrValue& mr, const GltfPbrValue& occ) {
     if (!context.composite_orm) throw std::runtime_error("Missing glTF bitmap decoder.");
     return GltfPbrValue{std::make_shared<GltfMaterialImageSource>(context.composite_orm(mr.image(), occ.image()))};
+}
+[[maybe_unused]] GltfPbrValue gltf_pbr_repack_spec_gloss_occlusion(GltfPbrValue, const GltfPbrContext&, GltfPbrValue) {
+    throw std::runtime_error(${JSON.stringify(SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED)});
 }
 GltfPbrValue gltf_pbr_apply_feature(GltfPbrValue feature, GltfPbrValue material, const GltfPbrContext& context);
 ${lowerGltfExtensionImages(context)}

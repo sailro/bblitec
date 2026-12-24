@@ -467,6 +467,7 @@ test("deferred scene registration observes snapshot order, identity guards, fail
         _deferredBuilders: Array<() => void | Promise<void>>;
         _renderables: Renderable[];
         _disposables: Array<() => void>;
+        _renderableAttach?: Promise<void>;
     }
     const pin = await importPinnedModule<{
         createSceneContext(
@@ -591,33 +592,52 @@ test("deferred scene registration observes snapshot order, identity guards, fail
         { _instanceCount: 1 },
         { order: -5 },
     );
-    // A synchronous throw aborts the drained batch. Unbuilt text remains a member.
-    rejectedScene._deferredBuilders.push(() => {
+    // A synchronous throw aborts the drained batch before pre-build text attaches;
+    // unbuilt text remains a member so a second add is a no-op.
+    const failedTextSurface = {
+        engine: {},
+        _renderingContexts: [] as PinScene[],
+    };
+    const failedTextScene = pin.createSceneContext(failedTextSurface, {
+        defaultRenderTask: false,
+    });
+    failedTextScene._deferredBuilders.push(() => {
         throw new Error("before text");
     });
-    text.addTextRenderableToScene(rejectedScene, r);
-    await assert.rejects(pin.registerScene(rejectedScene), /before text/);
-    text.addTextRenderableToScene(rejectedScene, r);
-    assert.equal(rejectedScene._deferredBuilders.length, 0);
-    assert.equal(rejectedScene._renderables.length, 0);
-    text.addTextRenderableToScene(scene, r);
-    text.addTextRenderableToScene(scene, r);
-    text.addTextRenderableToScene(scene, other);
-    await pin.registerScene(scene);
-    assert.equal(scene._renderables.length, 0);
-    unregisterRenderingContext(surface, scene);
-    await pin.registerScene(scene);
-    assert.deepEqual(scene._renderables, [other, r]);
+    text.addTextRenderableToScene(failedTextScene, r);
+    await assert.rejects(pin.registerScene(failedTextScene), /before text/);
+    text.addTextRenderableToScene(failedTextScene, r);
+    assert.equal(failedTextScene._deferredBuilders.length, 0);
+    assert.equal(failedTextScene._renderables.length, 0);
+    // Pre-build text attaches on registration in order.
+    const textSurface = { engine: {}, _renderingContexts: [] as PinScene[] };
+    const textScene = pin.createSceneContext(textSurface, {
+        defaultRenderTask: false,
+    });
+    text.addTextRenderableToScene(textScene, r);
+    text.addTextRenderableToScene(textScene, r);
+    text.addTextRenderableToScene(textScene, other);
+    assert.equal(textScene._renderables.length, 0);
+    await pin.registerScene(textScene);
+    assert.deepEqual(textScene._renderables, [other, r]);
+    // Post-build text stages immediately via `_renderableAttach`.
+    const postBuildText = text.createTextRenderable(
+        { _instanceCount: 1 },
+        { order: 10 },
+    );
+    text.addTextRenderableToScene(scene, postBuildText);
+    await scene._renderableAttach;
+    assert.deepEqual(scene._renderables, [postBuildText]);
     let destroyed = "";
     r._gpu = {
         _textU: { destroy: () => (destroyed += "u") },
         _instanceBuf: { destroy: () => (destroyed += "i") },
         _styleBuf: { destroy: () => (destroyed += "s") },
     };
-    pin.disposeScene(scene);
-    pin.disposeScene(scene);
+    pin.disposeScene(textScene);
+    pin.disposeScene(textScene);
     assert.equal(destroyed, "uis");
-    assert.equal(scene._renderables.length, 0);
+    assert.equal(textScene._renderables.length, 0);
 
     const context = new LoweringContext(),
         directory = resolve("artifacts/test-text-registration");

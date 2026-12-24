@@ -136,42 +136,95 @@ export function physicsViewerMaterialProgram(
         `
         const engine = scene.surface.engine;
         const material = (materialOverride ?? mesh.material) as PhysicsDebugLineMaterial;
-        const meshData = new F32(16);
-        packMat4IntoF32(meshData, mesh.worldMatrix);
-        const meshUBO = createUniformBuffer(engine, meshData);
-        resources?._lifetimeDisposers.push(() => meshUBO.destroy());
+        const disposers = resources?._lifetimeDisposers ?? [];
+        if (!resources) {
+            scene._meshDisposables.set(mesh, disposers);
+        }
         const materialData = new F32(4);
         materialData.set(material.color);
         const materialUBO = createUniformBuffer(engine, materialData);
-        resources?._lifetimeDisposers.push(() => materialUBO.destroy());
-        const bindGroup = engine._device.createBindGroup({ layout: getMeshBindGroupLayout(engine), entries: [
-            { binding: 0, resource: { buffer: meshUBO } }, { binding: 1, resource: { buffer: materialUBO } },
-        ] });
-        let lastWorldVersion = mesh.worldMatrixVersion;
-        const update = (): void => {
-            if (mesh.worldMatrixVersion !== lastWorldVersion) {
-                packMat4IntoF32(meshData, mesh.worldMatrix);
-                engine._device.queue.writeBuffer(meshUBO, 0, meshData);
-                lastWorldVersion = mesh.worldMatrixVersion;
+        disposers.push(() => materialUBO.destroy());
+        const createSlot = (camera: DrawUpdateContext["_camera"]): CameraSlot => {
+            const data = new F32(16);
+            const ubo = createUniformBuffer(engine, data);
+            disposers.push(() => ubo.destroy());
+            const bindGroup = engine._device.createBindGroup({ layout: getMeshBindGroupLayout(engine), entries: [
+                { binding: 0, resource: { buffer: ubo } }, { binding: 1, resource: { buffer: materialUBO } },
+            ] });
+            return { camera, data, ubo, bindGroup, worldVersion: -1, cameraVersion: -1 };
+        };
+        const slots: CameraSlot[] = [createSlot(null)];
+        const getSlot = (camera: DrawUpdateContext["_camera"], encoder: GPUCommandEncoder): CameraSlot => {
+            const key = camera?._useFloatingOrigin ? camera : null;
+            let free: CameraSlot | undefined;
+            for (const slot of slots) {
+                if (slot.camera === key) {
+                    slot.encoder = encoder;
+                    return slot;
+                }
+                if (!free && slot.encoder !== encoder) {
+                    free = slot;
+                }
             }
+            const slot = free ?? createSlot(key);
+            if (!free) {
+                slots.push(slot);
+            }
+            slot.camera = key;
+            slot.encoder = encoder;
+            slot.worldVersion = -1;
+            return slot;
         };
         const renderable: Renderable = {
             order: mesh.renderOrder ?? 1000, isTransparent: false, _direct: true, mesh,
-            bind(eng, sig) { return { renderable, pipeline: getOrCreateLinePipeline(eng as EngineContext, sig), update,
-                draw(pass) {
-                    const gpu = mesh._gpu;
-                    pass.setVertexBuffer(0, gpu.positionBuffer);
-                    pass.setIndexBuffer(gpu.indexBuffer, gpu.indexFormat);
-                    pass.setBindGroup(1, bindGroup);
-                    pass.drawIndexed(gpu.indexCount, 1, gpu._firstIndex ?? 0, gpu._baseVertex);
-                    return 1;
-                },
-            }; },
+            bind(eng, sig) {
+                let slot: CameraSlot | null = null;
+                return { renderable, pipeline: getOrCreateLinePipeline(eng as EngineContext, sig),
+                    update(context) {
+                        const camera = context._camera;
+                        const s = (slot = getSlot(camera, eng._currentEncoder));
+                        const cameraVersion = camera?._useFloatingOrigin ? camera.worldMatrixVersion : -1;
+                        if (mesh.worldMatrixVersion !== s.worldVersion || cameraVersion !== s.cameraVersion) {
+                            packWorld(s.data, mesh, camera);
+                            eng._device.queue.writeBuffer(s.ubo, 0, s.data);
+                            s.worldVersion = mesh.worldMatrixVersion;
+                            s.cameraVersion = cameraVersion;
+                        }
+                    },
+                    draw(pass) {
+                        const gpu = mesh._gpu;
+                        pass.setVertexBuffer(0, gpu.positionBuffer);
+                        pass.setIndexBuffer(gpu.indexBuffer, gpu.indexFormat);
+                        pass.setBindGroup(1, (slot ?? slots[0]!).bindGroup);
+                        pass.drawIndexed(gpu.indexCount, 1, gpu._firstIndex ?? 0, gpu._baseVertex);
+                        return 1;
+                    },
+                };
+            },
         };
         renderable._worldCenter = [mesh.worldMatrix[12]!, mesh.worldMatrix[13]!, mesh.worldMatrix[14]!];
         return renderable;
     `,
         "Physics debug material uploads, draw order and live world matrix",
+    );
+    const packWorld = context.functionDeclaration(
+        physicsViewerMaterialModule,
+        "packWorld",
+    ).declaration;
+    context.assertStatementShapes(
+        packWorld,
+        packWorld.body!.statements,
+        `
+        packMat4IntoF32(meshData, mesh.worldMatrix);
+        if (camera?._useFloatingOrigin) {
+            const cw = camera.worldMatrix;
+            const w = mesh.worldMatrix;
+            meshData[12] = w[12]! - cw[12]!;
+            meshData[13] = w[13]! - cw[13]!;
+            meshData[14] = w[14]! - cw[14]!;
+        }
+    `,
+        "Physics debug material world packing and floating-origin subtraction",
     );
     // The viewer's own line meshes share no slab, and only setMeshDrawRange
     // selects a first index: the restated draw is the whole index list.

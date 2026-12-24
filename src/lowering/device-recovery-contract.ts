@@ -487,6 +487,9 @@ function attachRecoveryCapture(engine: EngineContext): void {
     engine._updateCapturedDynamicTexture = updateCapturedDynamicTexture;
     engine._dlr = {
         t: stamp,
+        _releaseTexture(tex) {
+            releaseTextureAllocation(tex.texture, tex);
+        },
         dt(tex, width, height, format, levels, samplerDesc): void {
             stamp(tex, {
                 kind: "dynamic",

@@ -15,45 +15,44 @@ export function lowerGltfExtensionImages(
     const fetchName = variant ? "fetchImg" : "extFetchImg";
     const { file, declaration } = context.functionDeclaration(module, owner);
     const statements = declaration.body!.statements;
-    const first = statements.findIndex(
-        (statement) =>
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.some(
-                (variable) =>
-                    ts.isIdentifier(variable.name) &&
-                    variable.name.text ===
-                        (variant ? "imageCache" : "extImageCache"),
-            ),
-    );
-    if (first < 0)
-        context.contractError(
-            declaration,
-            "Expected extension image cache initialization.",
+    let setup: string;
+    if (variant) {
+        const first = statements.findIndex(
+            (statement) =>
+                ts.isVariableStatement(statement) &&
+                statement.declarationList.declarations.some(
+                    (variable) =>
+                        ts.isIdentifier(variable.name) &&
+                        variable.name.text === "imageCache",
+                ),
         );
-    const bindings = new Map<string, PinnedBinding>([
-        ["matExts.length", { cpp: "extension_count", type: "scalar" }],
-    ]);
-    const setup = lowerPinnedBody(file, statements.slice(first, first + 2), {
-        bindings,
-        calls: new Map(),
-        statement(statement, lowerer, indent) {
-            if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
-                context.contractError(
-                    statement,
-                    "Expected extension image state.",
-                );
-            const variable = statement.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(variable.name) || !variable.initializer)
-                context.contractError(
-                    variable,
-                    "Expected named extension image state.",
-                );
-            const name = variable.name.text,
-                initializer = context.unwrapExpression(variable.initializer);
-            if (variant) {
+        if (first < 0)
+            context.contractError(
+                declaration,
+                "Expected extension image cache initialization.",
+            );
+        setup = lowerPinnedBody(file, statements.slice(first, first + 2), {
+            bindings: new Map(),
+            calls: new Map(),
+            statement(statement, _lowerer, indent) {
+                if (
+                    !ts.isVariableStatement(statement) ||
+                    statement.declarationList.declarations.length !== 1
+                )
+                    context.contractError(
+                        statement,
+                        "Expected extension image state.",
+                    );
+                const variable = statement.declarationList.declarations[0]!;
+                if (!ts.isIdentifier(variable.name) || !variable.initializer)
+                    context.contractError(
+                        variable,
+                        "Expected named extension image state.",
+                    );
+                const name = variable.name.text,
+                    initializer = context.unwrapExpression(
+                        variable.initializer,
+                    );
                 if (name === "imageCache") {
                     if (
                         !ts.isArrayLiteralExpression(initializer) ||
@@ -76,64 +75,33 @@ export function lowerGltfExtensionImages(
                     "Variant image environment",
                 );
                 return [
-                    `${indent}return [&json, &imageCache, resolve_image](const ts::JsonValue* info) {
-                    return make_gltf_image_fetcher(json, imageCache, resolve_image)(info);
+                    `${indent}return [&textures, &imageCache, resolve_image](const std::optional<ts::JsonValue>& info) {
+                    return make_gltf_image_fetcher(textures, imageCache, resolve_image)(info);
                 };`,
                 ];
-            }
-            if (
-                !ts.isConditionalExpression(initializer) ||
-                initializer.whenFalse.kind !== ts.SyntaxKind.NullKeyword
-            )
-                context.contractError(
-                    initializer,
-                    "Expected a nullable extension image initializer.",
-                );
-            const condition = lowerer.expression(initializer.condition);
-            lowerer.bindPorts(
-                [
-                    [
-                        name,
-                        {
-                            cpp: name,
-                            type: "opaque",
-                            absentCpp: `!${name}`,
-                        },
-                    ],
-                ],
-                statement,
+            },
+        });
+    } else {
+        const decl = statements.find(
+            (statement): statement is ts.VariableStatement =>
+                ts.isVariableStatement(statement) &&
+                statement.declarationList.declarations.length === 1 &&
+                ts.isIdentifier(
+                    statement.declarationList.declarations[0]!.name,
+                ) &&
+                statement.declarationList.declarations[0]!.name.text ===
+                    fetchName,
+        );
+        if (!decl || decl.declarationList.declarations[0]!.initializer)
+            context.contractError(
+                declaration,
+                "Expected lazy extension image fetcher declaration.",
             );
-            if (name === "extImageCache") {
-                if (
-                    !ts.isArrayLiteralExpression(initializer.whenTrue) ||
-                    initializer.whenTrue.elements.length
-                )
-                    context.contractError(
-                        initializer,
-                        "Expected an empty extension image cache.",
-                    );
-                return [
-                    `${indent}auto ${name} = ${condition} ? std::make_shared<GltfMaterialImageCache>() : nullptr;`,
-                ];
-            }
-            if (name !== "extFetchImg")
-                context.contractError(
-                    variable,
-                    "Unrepresented extension image binding.",
-                );
-            context.assertExpressionShape(
-                initializer.whenTrue,
-                "makeImageFetcher(json, binChunk, baseUrl, extImageCache)",
-                "Extension image environment",
-            );
-            return [
-                `${indent}if (!(${condition})) return {};
-${indent}return [&json, cache = std::move(extImageCache), resolve_image](const ts::JsonValue* info) {
-                return make_gltf_image_fetcher(json, *cache, resolve_image)(info);
-            };`,
-            ];
-        },
-    });
+        setup = `    auto cache = std::make_shared<GltfMaterialImageCache>();
+    return [&textures, cache = std::move(cache), resolve_image](const std::optional<ts::JsonValue>& info) {
+        return make_gltf_image_fetcher(textures, *cache, resolve_image)(info);
+    };`;
+    }
     const variables = context.findNodes(
         declaration,
         (node): node is ts.VariableDeclaration =>
@@ -199,7 +167,12 @@ ${indent}return [&json, cache = std::move(extImageCache), resolve_image](const t
                 return `(${lowerer.expression(node.expression)}).get()`;
             if (
                 ts.isCallExpression(node) &&
-                context.expressionMatchesShape(node.expression, fetchName) &&
+                (context.expressionMatchesShape(node.expression, fetchName) ||
+                    (!variant &&
+                        context.expressionMatchesShape(
+                            node.expression,
+                            `${fetchName} ??= makeImageFetcher(json, binChunk, baseUrl, [])`,
+                        ))) &&
                 node.arguments.length === 1
             )
                 return `fetch_image((${lowerer.expression(node.arguments[0]!)}).source())`;
@@ -262,13 +235,13 @@ ${indent}return [&json, cache = std::move(extImageCache), resolve_image](const t
             property.name.text === "_uploadImage",
     );
     const upload = uploads[0];
-    if (uploads.length !== 1 || !upload?.body || upload.parameters.length !== 2)
+    if (uploads.length !== 1 || !upload?.body || upload.parameters.length !== 3)
         context.contractError(
             object,
             "Expected the extension bitmap upload method.",
         );
     const uploadBindings = new Map<string, PinnedBinding>();
-    upload.parameters.forEach((parameter, index) => {
+    const uploadNames = upload.parameters.map((parameter, index) => {
         if (!ts.isIdentifier(parameter.name))
             context.contractError(
                 parameter,
@@ -276,18 +249,21 @@ ${indent}return [&json, cache = std::move(extImageCache), resolve_image](const t
             );
         uploadBindings.set(
             parameter.name.text,
-            index
+            index === 1
                 ? { cpp: "srgb", type: "bool" }
                 : {
-                      cpp: "bitmap",
+                      cpp: index === 0 ? "bitmap" : "info",
                       type: "opaque",
-                      absentCpp: "!bitmap.truthy()",
+                      absentCpp: `!${index === 0 ? "bitmap" : "info"}.truthy()`,
                   },
         );
+        return parameter.name.text;
     });
     const uploadBody = lowerPinnedBody(file, upload.body.statements, {
         bindings: uploadBindings,
-        calls: new Map(),
+        calls: new Map([
+            ["wrapTex", (args) => `wrap_texture(${args.join(", ")})`],
+        ]),
         expression(node, lowerer) {
             if (
                 !ts.isCallExpression(node) ||
@@ -301,7 +277,7 @@ ${indent}return [&json, cache = std::move(extImageCache), resolve_image](const t
                 );
             for (const [index, shape] of [
                 [0, "engine"],
-                [3, "sampler"],
+                [3, `samplerFor?.(${uploadNames[2]!}) ?? sampler`],
                 [4, variant ? "generateMipmaps" : "_generateMipmaps!"],
             ] as const)
                 context.assertExpressionShape(
@@ -309,15 +285,15 @@ ${indent}return [&json, cache = std::move(extImageCache), resolve_image](const t
                     shape,
                     "Bitmap upload environment",
                 );
-            return `upload_image((${lowerer.expression(node.arguments[1]!)}).image(), ${lowerer.expression(node.arguments[2]!)})`;
+            return `upload_image((${lowerer.expression(node.arguments[1]!)}).image(), ${lowerer.expression(node.arguments[2]!)}, sampler_for ? sampler_for(info.source()) : default_sampler)`;
         },
         returnValue: (expression, lowerer) => lowerer.expression(expression!),
     });
     const prefix = variant ? "gltf_variant" : "gltf_extension";
-    return `${variant ? "" : "using GltfImageFetcher = std::function<GltfMaterialImagePromise(const ts::JsonValue*)>;"}
+    return `${variant ? "" : "using GltfImageFetcher = std::function<GltfMaterialImagePromise(const std::optional<ts::JsonValue>&)>;"}
 // ${context.provenance(module, owner)}
 template<class ResolveImage> GltfImageFetcher make_${prefix}_image_fetcher(
-    const JsonObject& json, ${variant ? "GltfMaterialImageCache& imageCache" : "double extension_count"}, ResolveImage resolve_image) {
+    const JsonArray& textures, ${variant ? "GltfMaterialImageCache& imageCache, " : ""}ResolveImage resolve_image) {
 ${setup}
 }
 // ${context.provenance(module, owner)}
@@ -326,7 +302,10 @@ template<class CachedTexture, class WrapTexture> GltfPbrValue ${prefix}_texture(
 ${body}
 }
 // ${context.provenance(module, owner)}
-template<class UploadImage> GltfPbrValue ${prefix}_upload_image(GltfPbrValue bitmap, bool srgb, UploadImage upload_image) {
+template<class SamplerFor, class UploadImage, class WrapTexture> GltfPbrValue ${prefix}_upload_image(
+    GltfPbrValue bitmap, bool srgb, GltfPbrValue info,
+    SamplerFor sampler_for, GltfMaterialSampler default_sampler,
+    UploadImage upload_image, WrapTexture wrap_texture) {
 ${uploadBody}
 }`;
 }

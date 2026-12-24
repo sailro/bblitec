@@ -1,5 +1,7 @@
+import assert from "node:assert/strict";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
+import { lowerComputeTaskExecution } from "../src/lowering/compute-task-execution-lowerer.js";
 import { computeTaskLifecycleCpp } from "../src/lowering/compute-task-lifecycle.js";
 import { computeTaskExecutionGateCpp } from "../src/lowering/compute-task-recording.js";
 import {
@@ -69,5 +71,14 @@ int main(){
 }
 `,
         { timeoutMs: 10000, expectedOutput: "" },
+    );
+});
+
+test("compute task execution lowers submitComputeTasks through pinned _submitComputeTasks", () => {
+    const lowered = lowerComputeTaskExecution(new LoweringContext());
+    assert.match(lowered.source, /submit_compute_tasks_on_engine\(/);
+    assert.match(
+        lowered.source,
+        /void submit_compute_tasks\(const std::vector<std::shared_ptr<ComputeTask>>& tasks\)/,
     );
 });

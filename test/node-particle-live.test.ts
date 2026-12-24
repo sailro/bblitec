@@ -13,6 +13,11 @@ import {
     NodeParticleLiveLowerer,
     SLOT_NAMES,
 } from "../src/lowering/node-particle-live-lowerer.js";
+import {
+    NodeParticleLowerer,
+    type NodeParticleSystemEmit,
+} from "../src/lowering/node-particle-lowerer.js";
+import { liveNodeParticleSystemBake } from "../src/cli-generate.js";
 import { findRepositoryRoot } from "../src/upstream-source.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { doctoredContext } from "./doctored-store.js";
@@ -106,6 +111,13 @@ async function lowerDemoGraph(context = new LoweringContext()): Promise<{
     const hooks = Object.fromEntries(
         HOOK_NAMES.map((hook) => [hook, system[hook] !== undefined]),
     ) as LiveSystemFacts["hooks"];
+    const pivot = system._translationPivot as { x: number; y: number };
+    const mask = system._textureMask as {
+        r: number;
+        g: number;
+        b: number;
+        a: number;
+    };
     const facts: LiveSystemFacts = {
         set: 0,
         system: 0,
@@ -115,6 +127,12 @@ async function lowerDemoGraph(context = new LoweringContext()): Promise<{
         updateSpeed: system.updateSpeed as number,
         blendMode: system.blendMode as number,
         targetStopDuration: system.targetStopDuration as number,
+        billboardMode: system._billboardMode as number,
+        isBillboardBased: system._isBillboardBased as boolean,
+        renderingGroupId: system._renderingGroupId as number,
+        creationOrder: system._creationOrder as number,
+        translationPivot: [pivot.x, pivot.y],
+        textureMask: [mask.r, mask.g, mask.b, mask.a],
         updateSteps: (system.updateSteps as unknown[]).length,
         slots,
         hooks,
@@ -345,6 +363,12 @@ test("a graph variant the lowering does not cover refuses by name", async () => 
         updateSpeed: 0.0167,
         blendMode: 2,
         targetStopDuration: 0,
+        billboardMode: 7,
+        isBillboardBased: true,
+        renderingGroupId: 0,
+        creationOrder: 0,
+        translationPivot: [0, 0],
+        textureMask: [1, 1, 1, 1],
         updateSteps: 0,
         slots: {
             createLifeTime: false,
@@ -374,4 +398,407 @@ test("a graph variant the lowering does not cover refuses by name", async () => 
         () => lowerer.lowerSystem(graph, facts),
         /does not install 'system\._emitRateGetter'/,
     );
+});
+
+test("live lowering evaluates SystemBlock render settings and refuses camera-dependent and non-billboard graphs", () => {
+    const lowerer = new NodeParticleLiveLowerer(new LoweringContext());
+    const baseFacts = (
+        overrides: Partial<LiveSystemFacts> = {},
+    ): LiveSystemFacts => ({
+        set: 0,
+        system: 0,
+        systemBlockId: 1,
+        capacity: 4,
+        emitRate: 10,
+        updateSpeed: 0.0167,
+        blendMode: 2,
+        targetStopDuration: 0,
+        billboardMode: 7,
+        isBillboardBased: true,
+        renderingGroupId: 0,
+        creationOrder: 0,
+        translationPivot: [0, 0],
+        textureMask: [1, 1, 1, 1],
+        updateSteps: 0,
+        slots: {
+            createLifeTime: false,
+            createPosition: false,
+            createDirection: false,
+            createEmitPower: false,
+            createSize: false,
+            createAngle: false,
+            createColor: false,
+            createColorDead: false,
+        },
+        hooks: {
+            _emitRateGetter: false,
+            _prepareFrame: false,
+            _spriteSheet: false,
+            _resetParticle: false,
+            _writeColorDead: false,
+            _suppressInitialDirectionCapture: false,
+            _seedLocalPosition: false,
+            _registerBillboard: false,
+        },
+        emitter: [0, 0, 0],
+        emitterWorldMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        visitOrder: [1],
+        ...overrides,
+    });
+    // SystemBlock render settings (billBoardMode, renderingGroupId, translationPivot, textureMask)
+    // are evaluated and cross-checked against facts.
+    const settingsGraph: LiveGraph = {
+        blocks: [
+            {
+                id: 1,
+                className: "SystemBlock",
+                name: "system",
+                inputs: [
+                    {
+                        name: "translationPivot",
+                        targetBlockId: null,
+                        targetConnectionName: null,
+                        value: [0.25, -0.5],
+                        valueType: "BABYLON.Vector2",
+                    } as LiveGraph["blocks"][number]["inputs"][number],
+                    {
+                        name: "textureMask",
+                        targetBlockId: null,
+                        targetConnectionName: null,
+                        value: [1, 0.5, 0.25, 0],
+                        valueType: "BABYLON.Color4",
+                    } as LiveGraph["blocks"][number]["inputs"][number],
+                ],
+                serialized: {
+                    capacity: 4,
+                    billBoardMode: 2,
+                    renderingGroupId: 2,
+                },
+            },
+        ],
+        systemBlockIds: [1],
+    };
+    const lowered = lowerer.lowerSystem(
+        settingsGraph,
+        baseFacts({
+            billboardMode: 2,
+            renderingGroupId: 2,
+            translationPivot: [0.25, -0.5],
+            textureMask: [1, 0.5, 0.25, 0],
+            visitOrder: [1, 1, 1],
+        }),
+    );
+    assert.match(lowered.source, /double billboard_mode = 2\.0;/);
+    assert.match(lowered.source, /double rendering_group_id = 2\.0;/);
+    // AlignAngleBlock reads ctx.state.scene through getNpeSceneSource and refuses explicitly.
+    assert.throws(
+        () =>
+            lowerer.lowerSystem(
+                {
+                    blocks: [
+                        {
+                            id: 1,
+                            className: "SystemBlock",
+                            name: "system",
+                            inputs: [
+                                {
+                                    name: "particle",
+                                    targetBlockId: 2,
+                                    targetConnectionName: "output",
+                                },
+                            ],
+                            serialized: { capacity: 4 },
+                        },
+                        {
+                            id: 2,
+                            className: "AlignAngleBlock",
+                            name: "align",
+                            inputs: [],
+                            serialized: { alignment: 0 },
+                        },
+                    ],
+                    systemBlockIds: [1],
+                },
+                baseFacts({ visitOrder: [1, 2, 1, 1, 2] }),
+            ),
+        /AlignAngleBlock|getNpeSceneSource/,
+    );
+    // SYS_CAMERA_POSITION (systemSource: 4) reads ctx.state.scene and refuses explicitly.
+    assert.throws(
+        () =>
+            lowerer.lowerSystem(
+                {
+                    blocks: [
+                        {
+                            id: 1,
+                            className: "SystemBlock",
+                            name: "system",
+                            inputs: [
+                                {
+                                    name: "emitRate",
+                                    targetBlockId: 2,
+                                    targetConnectionName: "output",
+                                },
+                            ],
+                            serialized: { capacity: 4 },
+                        },
+                        {
+                            id: 2,
+                            className: "ParticleInputBlock",
+                            name: "camPos",
+                            inputs: [],
+                            serialized: { systemSource: 4 },
+                        },
+                    ],
+                    systemBlockIds: [1],
+                },
+                baseFacts({ visitOrder: [1, 2, 1, 1, 2] }),
+            ),
+        /SYS_CAMERA_POSITION|getNpeSceneSource/,
+    );
+    // Non-billboard systems (isBillboardBased: false) refuse explicitly.
+    assert.throws(
+        () =>
+            lowerer.lowerSystem(
+                {
+                    blocks: [
+                        {
+                            id: 1,
+                            className: "SystemBlock",
+                            name: "system",
+                            inputs: [],
+                            serialized: {
+                                capacity: 4,
+                                isBillboardBased: false,
+                            },
+                        },
+                    ],
+                    systemBlockIds: [1],
+                },
+                baseFacts({ isBillboardBased: false, visitOrder: [1, 1, 1] }),
+            ),
+        /isBillboardBased: false|_localRenderMatrix/,
+    );
+});
+
+test("node-particle billboard lowerer emits rendering-group metadata and refuses unsupported shader modes", () => {
+    const lowerer = new NodeParticleLowerer(new LoweringContext());
+    const makeEntry = (
+        overrides: Partial<NodeParticleSystemEmit["bake"]> = {},
+        exactBlend = false,
+    ): NodeParticleSystemEmit => ({
+        bake: {
+            set: 0,
+            system: 0,
+            capacity: 4,
+            blendMode: 1,
+            billboardMode: 7,
+            isBillboardBased: true,
+            renderingGroupId: 0,
+            creationOrder: 0,
+            translationPivot: [0, 0],
+            textureMask: [1, 1, 1, 1],
+            updateSpeed: 0,
+            stepIsIdentity: true,
+            texture: {
+                url: "fixture.png",
+                invertY: false,
+                sceneAssigned: false,
+                width: 64,
+                height: 64,
+            },
+            spriteSheet: null,
+            alive: 0,
+            positions: [],
+            sizeColumns: { size: [], scaleX: [], scaleY: [] },
+            colors: [],
+            rotations: [],
+            frames: null,
+            ...overrides,
+        },
+        exactBlend,
+        textureAsset: "fixture.png",
+    });
+    const lowered = lowerer.lower([
+        makeEntry({ renderingGroupId: 2, creationOrder: 3 }),
+    ]);
+    assert.match(lowered.source, /particle_billboard_order\(/);
+    assert.match(lowered.source, /particle_billboard_visible\(/);
+    assert.match(lowered.source, /particle_billboard_sort_distance\(/);
+    assert.match(lowered.source, /particle_billboard_depth_compare\(/);
+    // Ordinary and Multiply particle billboards both bind `particle` UBO, so
+    // non-default textureMask and translationPivot are lowered for all blends.
+    const ordinaryStyled = lowerer.lower([
+        makeEntry({
+            blendMode: 1,
+            textureMask: [1, 0.5, 1, 0],
+            translationPivot: [0.25, -0.5],
+        }),
+    ]);
+    assert.match(
+        ordinaryStyled.source,
+        /\.texture_mask = system\.texture_mask/,
+    );
+    assert.match(
+        ordinaryStyled.source,
+        /\.translation_pivot = system\.translation_pivot/,
+    );
+    const multiply = lowerer.lower([
+        makeEntry(
+            {
+                blendMode: 3,
+                textureMask: [1, 0.5, 1, 0],
+                translationPivot: [0.5, 0],
+            },
+            true,
+        ),
+    ]);
+    assert.match(multiply.source, /\.texture_mask = system\.texture_mask/);
+    // Unsupported billboard modes and non-billboard systems refuse explicitly.
+    for (const bad of [
+        { isBillboardBased: false },
+        { billboardMode: 2 },
+        { billboardMode: 8 },
+        { billboardMode: 9 },
+    ]) {
+        assert.throws(() => lowerer.lower([makeEntry(bad)]), /not lowered/);
+    }
+});
+
+test("cli-generate live-NPE join preserves SystemBlock render settings and creationOrder", async () => {
+    const { facts } = await demo;
+    const texture = {
+        url: "flare.png",
+        invertY: false,
+        sceneAssigned: false,
+        width: 64,
+        height: 64,
+    };
+    const styledBake = liveNodeParticleSystemBake(
+        {
+            set: 0,
+            system: 0,
+            facts: {
+                ...facts,
+                renderingGroupId: 2,
+                creationOrder: 7,
+                translationPivot: [0.25, -0.5],
+                textureMask: [1, 0.5, 0.25, 0],
+                billboardMode: 7,
+                isBillboardBased: true,
+            },
+        },
+        texture,
+    );
+    assert.equal(styledBake.renderingGroupId, 2);
+    assert.equal(styledBake.creationOrder, 7);
+    assert.deepEqual(styledBake.translationPivot, [0.25, -0.5]);
+    assert.deepEqual(styledBake.textureMask, [1, 0.5, 0.25, 0]);
+    assert.equal(styledBake.billboardMode, 7);
+    assert.equal(styledBake.isBillboardBased, true);
+
+    const lowerer = new NodeParticleLowerer(new LoweringContext());
+    const liveGraph: LiveGraph = {
+        blocks: [
+            {
+                id: 1,
+                className: "SystemBlock",
+                name: "system",
+                inputs: [
+                    {
+                        name: "translationPivot",
+                        targetBlockId: null,
+                        targetConnectionName: null,
+                        value: [0.25, -0.5],
+                        valueType: "BABYLON.Vector2",
+                    } as LiveGraph["blocks"][number]["inputs"][number],
+                    {
+                        name: "textureMask",
+                        targetBlockId: null,
+                        targetConnectionName: null,
+                        value: [1, 0.5, 0.25, 0],
+                        valueType: "BABYLON.Color4",
+                    } as LiveGraph["blocks"][number]["inputs"][number],
+                ],
+                serialized: {
+                    capacity: 4,
+                    blendMode: 1,
+                    updateSpeed: 0.0167,
+                    renderingGroupId: 2,
+                },
+            },
+        ],
+        systemBlockIds: [1],
+    };
+    const baseFacts = {
+        ...facts,
+        systemBlockId: 1,
+        capacity: 4,
+        emitRate: 10,
+        updateSpeed: 0.0167,
+        blendMode: 1,
+        targetStopDuration: 0,
+        billboardMode: 7,
+        isBillboardBased: true,
+        renderingGroupId: 2,
+        creationOrder: 7,
+        translationPivot: [0.25, -0.5] as const,
+        textureMask: [1, 0.5, 0.25, 0] as const,
+        updateSteps: 0,
+        slots: Object.fromEntries(
+            SLOT_NAMES.map((name) => [name, false]),
+        ) as LiveSystemFacts["slots"],
+        hooks: {
+            ...(Object.fromEntries(
+                HOOK_NAMES.map((name) => [name, false]),
+            ) as LiveSystemFacts["hooks"]),
+            _prepareFrame: true,
+        },
+        visitOrder: [1, 1, 1],
+    };
+    const lowered = lowerer.lower([
+        {
+            bake: liveNodeParticleSystemBake(
+                { set: 0, system: 0, facts: baseFacts },
+                texture,
+            ),
+            exactBlend: false,
+            textureAsset: "flare.png",
+            live: { graph: liveGraph, facts: baseFacts, provider: true },
+        },
+    ]);
+    // baked_systems[] preserves renderingGroupId, creationOrder, textureMask, and translationPivot.
+    assert.match(
+        lowered.source,
+        /2\.0, 7\.0, Color4\{1\.0f, 0\.5f, 0\.25f, 0\.0f\}, Vec2\{0\.25f, -0\.5f\}/,
+    );
+
+    // Unsupported SystemBlock render settings on live billboard systems must refuse.
+    for (const unsupported of [
+        { isBillboardBased: false },
+        { billboardMode: 2 },
+        { billboardMode: 8 },
+        { billboardMode: 9 },
+    ]) {
+        const entryFacts = { ...baseFacts, ...unsupported };
+        assert.throws(
+            () =>
+                lowerer.lower([
+                    {
+                        bake: liveNodeParticleSystemBake(
+                            { set: 0, system: 0, facts: entryFacts },
+                            texture,
+                        ),
+                        exactBlend: false,
+                        textureAsset: "flare.png",
+                        live: {
+                            graph: liveGraph,
+                            facts: entryFacts,
+                            provider: true,
+                        },
+                    },
+                ]),
+            /not lowered/,
+        );
+    }
 });

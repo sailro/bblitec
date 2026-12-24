@@ -325,20 +325,21 @@ function(bblite_cache_unit_headers)
     endforeach()
 endfunction()
 
-# A precompiled header shared by build trees, for clang-cl. ccache keys a
-# user's compile on the PCH's bytes, and Clang records in them the absolute
-# path of every file the PCH was built from; CMake's own PCH is built from
-# cmake_pch.hxx in each tree, and for MSVC-style /Yc and /Yu ccache also drops
-# base_dir and keys on the tree's absolute paths, so no user of it hit across
-# scenes. This PCH is built with Clang's own -emit-pch from a source named by
-# its text under the cache and read through -include-pch. Its creation is
-# cached without base_dir: the entry records this checkout's paths, so the
-# trees of this checkout share one PCH and its users' entries, and a PCH
-# naming another worktree's files is never handed out. Where ccache
-# preprocesses a user, the PCH's source is included as text. NAME is the PCH's own
-# object library; HEADERS are `<system>` spellings or absolute paths; optional
-# EXCEPTION_TYPES emits a content-addressed forced-include header so clang-cl
-# preserves Microsoft-ABI CatchableType copy constructors for PCH-declared types.
+# A precompiled header shared by build trees, for Clang (clang-cl, GNU-driver
+# Clang, and AppleClang). ccache keys a user's compile on the PCH's bytes, and
+# Clang records in them the absolute path of every file the PCH was built from;
+# CMake's own PCH is built from cmake_pch.hxx in each tree, and for MSVC-style
+# /Yc and /Yu ccache also drops base_dir and keys on the tree's absolute paths,
+# so no user of it hit across scenes. This PCH is built with Clang's own
+# -emit-pch from a source named by its text under the cache and read through
+# -include-pch. Its creation is cached without base_dir: the entry records this
+# checkout's paths, so the trees of this checkout share one PCH and its users'
+# entries, and a PCH naming another worktree's files is never handed out. Where
+# ccache preprocesses a user, the PCH's source is included as text. NAME is the
+# PCH's own object library; HEADERS are `<system>` spellings or absolute paths;
+# optional EXCEPTION_TYPES emits a content-addressed forced-include header so
+# clang-cl preserves Microsoft-ABI CatchableType copy constructors for
+# PCH-declared types.
 function(bblite_shared_pch)
     cmake_parse_arguments(PARSE_ARGV 0 arg "APPLICATION" "NAME" "TARGETS;HEADERS;EXCEPTION_TYPES")
     set(text "// A precompiled header of native/CMakeLists.txt.\n")
@@ -432,11 +433,17 @@ function(bblite_shared_pch)
     foreach(target IN LISTS arg_TARGETS)
         add_dependencies(${target} ${arg_NAME}_stamp)
         set_property(TARGET ${target} APPEND PROPERTY CXX_COMPILER_LAUNCHER "extra_files_to_hash=${stamp}")
-        target_compile_options(${target} PRIVATE "SHELL:-Xclang -include-pch -Xclang ${pch}")
+        target_compile_options(
+            ${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -include-pch -Xclang ${pch}>"
+        )
         if(exception_record)
             get_filename_component(exception_name "${exception_record}" NAME)
             target_include_directories(${target} PRIVATE "${directory}")
-            target_compile_options(${target} PRIVATE "/FI${exception_name}")
+            if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+                target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/FI${exception_name}>")
+            else()
+                target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${exception_name}>")
+            endif()
         endif()
         get_target_property(sources ${target} SOURCES)
         set_property(SOURCE ${sources} APPEND PROPERTY OBJECT_DEPENDS "${stamp}")

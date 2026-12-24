@@ -21,13 +21,17 @@ export function billboardOrderHelpers(context: LoweringContext): string {
             ["system", { cpp: "record", type: "opaque" }],
             ["renderable._system", { cpp: "record", type: "opaque" }],
             ["renderable._centerVersion", scalar("record.center_version")],
-            ["renderable._drawableCount", scalar("record.drawable_count")],
+            [
+                "renderable._hasDrawable",
+                { cpp: "record.has_drawable", type: "bool" },
+            ],
             [
                 "renderable._worldCenter",
                 {
                     cpp: "record.world_center",
                     type: "f64-buffer",
                     mutable: true,
+                    absentCpp: "record.sort_distance.has_value()",
                 },
             ],
             [

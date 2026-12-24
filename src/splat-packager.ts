@@ -263,7 +263,11 @@ function attachParsedSplatRecorderSource(hook: string): string {
         "        { name, parsed, mesh, fragments });",
         // A synchronous thenable, so the pin's own `.then` callback runs
         // before this returns and the TRS it writes is observed.
-        "    return { then: (resolve) => resolve(mesh) };",
+        "    const syncThenable = (value) => ({",
+        "        then: (resolve) => syncThenable(resolve ? resolve(value) : value),",
+        "        catch: () => syncThenable(value),",
+        "    });",
+        "    return syncThenable(mesh);",
         "}",
     ].join("\n");
 }
@@ -819,7 +823,7 @@ interface PinnedGaussianSplattingFeature {
         root: undefined,
         context: { _json: JsonRecord; _binChunk: DataView },
     ) => Promise<{
-        _sceneSetup?: (scene: unknown) => void;
+        _sceneSetup?: (scene: unknown, container: unknown) => void;
         _gaussianSplats?: unknown[];
     }>;
 }
@@ -920,15 +924,21 @@ export async function extractGltfGaussianSplats(
                     "moved.",
             );
         }
-        // The pin's wiring hands the scene straight to `attachParsedSplat`,
-        // which the recorder replaces, so nothing reads a member of it; a
-        // pin that starts to throws here naming the property.
-        applied._sceneSetup(undefined);
+        // The pin's wiring hands the scene to `attachParsedSplat` (which the
+        // recorder replaces) and registers asset-container cleanup / deferred
+        // builder hooks against minimal scene & container shells.
+        const stubScene = {
+            surface: { _renderingContexts: [] as unknown[], engine: {} },
+            _deferredBuilders: [] as unknown[],
+            _beforeRender: [] as unknown[],
+            _disposables: [] as unknown[],
+            _z: false,
+        };
+        applied._sceneSetup(stubScene, {});
+        const resolvedSplats = await Promise.all(applied._gaussianSplats);
         if (
-            applied._gaussianSplats.length !== recorded.length ||
-            applied._gaussianSplats.some(
-                (mesh, index) => mesh !== recorded[index]!.mesh,
-            )
+            resolvedSplats.length !== recorded.length ||
+            resolvedSplats.some((mesh, index) => mesh !== recorded[index]!.mesh)
         ) {
             throw new Error(
                 `${label}: the pinned ${GAUSSIAN_SPLATTING_EXTENSION} feature published ` +

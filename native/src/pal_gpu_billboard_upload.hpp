@@ -1,5 +1,6 @@
 // Shared billboard pass bookkeeping: which systems have passes, when an
-// instance buffer grows, and when its contents are re-uploaded.
+// instance buffer grows, when its contents are re-uploaded, and the particle
+// programs' uniform block.
 #pragma once
 
 #include <bblite/runtime.hpp>
@@ -10,6 +11,13 @@
 #include <vector>
 
 namespace bbl::pal {
+
+/** The particle programs' `particle` block (`particle-shader.ts`): texture mask, then pivot with Y negated. */
+inline std::array<float, 8> billboard_particle_ubo(const BillboardSystemRecord& system) {
+    const Color4& mask = system.texture_mask;
+    const Vec2& pivot = system.translation_pivot;
+    return {mask.r, mask.g, mask.b, mask.a, pivot.x, -pivot.y, 0.0f, 0.0f};
+}
 
 /** The contents and camera inputs last uploaded by either backend. */
 struct BillboardUploadStamp {

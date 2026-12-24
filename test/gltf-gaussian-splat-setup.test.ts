@@ -98,58 +98,73 @@ test("native Gaussian setup creates fresh clouds and appends source results on e
             "mesh.rotation.z = Math.PI / 2;",
         ),
     ];
-    const cases = contexts.map((context) => {
-        const { declaration } = context.methodDeclaration(
-            module,
-            "feature.applyAsset",
-        );
-        const setup = context.unwrapExpression(
-            context.variableInitializer(declaration, "sceneSetup"),
-        );
-        assert.ok(ts.isArrowFunction(setup));
-        const prepared = [
-            { name: "first", buffer: new ArrayBuffer(4) },
-            { name: "second", buffer: new ArrayBuffer(8) },
-        ];
-        const ready: unknown[] = [],
-            scene = {};
-        const attached: Array<{
-            name: string;
-            rotation: { x: number; y: number; z: number };
-        }> = [];
-        const callback = createJavaScriptFunction(
-            "attachParsedSplat",
-            "prepared",
-            "ready",
-            transpileCommonJs(`const setup = ${setup.getText()};`, module) +
-                "\nreturn setup;",
-        )(
-            (supplied: object, name: string, data: { data: ArrayBuffer }) => {
-                assert.equal(supplied, scene);
-                assert.equal(
-                    data.data,
-                    prepared.find((item) => item.name === name)!.buffer,
-                );
-                const mesh = { name, rotation: { x: 0, y: 0, z: 0 } };
-                attached.push(mesh);
-                return {
-                    then: (resolve: (mesh: object) => unknown) => resolve(mesh),
-                };
-            },
-            prepared,
-            ready,
-        ) as (scene: object) => void;
-        callback(scene);
-        const firstCount = ready.length;
-        callback(scene);
-        assert.deepEqual(ready, attached);
-        assert.equal(new Set(ready).size, 4);
-        return {
-            firstCount,
-            names: attached.map((mesh) => mesh.name),
-            rotations: attached.map((mesh) => Math.fround(mesh.rotation.z)),
-        };
-    });
+    const cases = await Promise.all(
+        contexts.map(async (context) => {
+            const { declaration } = context.methodDeclaration(
+                module,
+                "feature.applyAsset",
+            );
+            const setup = context.unwrapExpression(
+                context.variableInitializer(declaration, "sceneSetup"),
+            );
+            assert.ok(ts.isArrowFunction(setup));
+            const prepared = [
+                { name: "first", buffer: new ArrayBuffer(4) },
+                { name: "second", buffer: new ArrayBuffer(8) },
+            ];
+            const ready: unknown[] = [],
+                scene = {
+                    surface: {
+                        _renderingContexts: [] as unknown[],
+                        engine: {},
+                    },
+                    _deferredBuilders: [] as unknown[],
+                    _beforeRender: [] as unknown[],
+                },
+                container = {};
+            const attached: Array<{
+                name: string;
+                rotation: { x: number; y: number; z: number };
+            }> = [];
+            const callback = createJavaScriptFunction(
+                "attachParsedSplat",
+                "prepared",
+                "ready",
+                "_registerAssetContainerSceneCleanup",
+                transpileCommonJs(`const setup = ${setup.getText()};`, module) +
+                    "\nreturn setup;",
+            )(
+                (
+                    supplied: object,
+                    name: string,
+                    data: { data: ArrayBuffer },
+                ) => {
+                    assert.equal(supplied, scene);
+                    assert.equal(
+                        data.data,
+                        prepared.find((item) => item.name === name)!.buffer,
+                    );
+                    const mesh = { name, rotation: { x: 0, y: 0, z: 0 } };
+                    attached.push(mesh);
+                    return Promise.resolve(mesh);
+                },
+                prepared,
+                ready,
+                () => {},
+            ) as (scene: object, container: object) => void;
+            callback(scene, container);
+            const firstCount = ready.length;
+            callback(scene, container);
+            const resolved = await Promise.all(ready);
+            assert.deepEqual(resolved, attached);
+            assert.equal(new Set(resolved).size, 4);
+            return {
+                firstCount,
+                names: attached.map((mesh) => mesh.name),
+                rotations: attached.map((mesh) => Math.fround(mesh.rotation.z)),
+            };
+        }),
+    );
     const directory = resolve("artifacts/test-gltf-gaussian-splat-setup");
     mkdirSync(directory, { recursive: true });
     const file = resolve(directory, "check.cpp"),

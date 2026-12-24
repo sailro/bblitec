@@ -75,16 +75,21 @@ test("device recovery locates loss and import continuations by AST", () => {
 
 test("physics case and parameter selection ignores source formatting", () => {
     const original = new PhysicsLowerer(new LoweringContext()).lowerPhysics();
-    for (const [from, to] of [
+    for (const [modulePath, from, to] of [
         [
+            "src/physics/havok.ts",
             "case PhysicsShapeType.SPHERE:",
             "case (PhysicsShapeType /* shape */ . SPHERE):",
         ],
-        ["params.radius =", "params /* bound */ . radius ="],
+        [
+            "src/physics/havok-primitive-shape-params.ts",
+            "params.radius =",
+            "params /* bound */ . radius =",
+        ],
     ]) {
         assert.deepEqual(
             new PhysicsLowerer(
-                doctoredContext("src/physics/havok.ts", from!, to!),
+                doctoredContext(modulePath!, from!, to!),
             ).lowerPhysics(),
             original,
         );

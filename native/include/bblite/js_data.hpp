@@ -987,11 +987,18 @@ public:
 private:
     friend class ViewedObject;
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4702)
+#endif
     T& require_value() const {
         if (block_ && block_->payload_alive)
             return static_cast<Block*>(block_)->value;
         throw_invalid_ref(block_);
     }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
 
     struct Block final : gc::RefBase {
         template <typename... Args>
@@ -1246,7 +1253,9 @@ public:
     }
 
 private:
-    template <typename T> static inline const char type_tag = 0;
+    // Non-const storage lives in writable data rather than read-only COMDATs, so
+    // /OPT:ICF in size builds cannot fold distinct event payload tags together.
+    template <typename T> static inline char type_tag = 0;
     const PlatformEventFlags* flags_;
     const void* type_;
     std::shared_ptr<const void> value_;

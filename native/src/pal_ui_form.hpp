@@ -211,6 +211,20 @@ protected:
     }
 };
 
+/** RmlUi's local stacking context: z-index, filter, mask, transform, isolation, blend, contain, opacity, or clip-path. */
+[[nodiscard]] inline bool ui_element_creates_stacking_context(Rml::Element& element) {
+    const auto& computed = element.GetComputedValues();
+    if (computed.z_index().type != Rml::Style::ZIndex::Auto || computed.has_filter() ||
+        computed.has_backdrop_filter() || computed.has_mask_image() ||
+        computed.has_local_transform() || computed.has_local_perspective() ||
+        computed.isolation() == Rml::Style::Isolation::Isolate ||
+        computed.mix_blend_mode() != Rml::Style::MixBlendMode::Normal ||
+        computed.contain() != Rml::Style::Contain::None || computed.group_opacity() < 1.f)
+        return true;
+    const auto* clip_path = element.GetLocalProperty(Rml::PropertyId::ClipPath);
+    return clip_path && clip_path->ToString() != "none";
+}
+
 /**
  * Chromium draws an open select's list in the top layer, above every stacking
  * context of the page and outside every clip. RmlUi keeps the list
@@ -259,18 +273,6 @@ private:
         Rml::Style::ZIndex authored;
     };
 
-    /** RmlUi's local stacking context: a z-index, filter, mask, transform, isolation or clip-path. */
-    static bool stacking_context(Rml::Element& element) {
-        const auto& computed = element.GetComputedValues();
-        const auto* clip_path = element.GetLocalProperty(Rml::PropertyId::ClipPath);
-        return computed.z_index().type != Rml::Style::ZIndex::Auto || computed.has_filter() ||
-               computed.has_backdrop_filter() || computed.has_mask_image() ||
-               computed.has_local_transform() || computed.has_local_perspective() ||
-               computed.isolation() == Rml::Style::Isolation::Isolate ||
-               computed.mix_blend_mode() != Rml::Style::MixBlendMode::Normal ||
-               (clip_path && clip_path->ToString() != "none");
-    }
-
     void raise(Rml::ElementFormControlSelect& select) {
         Rml::Element* box = nullptr;
         for (int index = 0; index < select.GetNumChildren(true); ++index)
@@ -282,7 +284,7 @@ private:
         // The document's own stack orders documents, which no page shares.
         for (Rml::Element* element = box; element && element != select.GetOwnerDocument();
              element = element->GetParentNode()) {
-            if (element != box && !stacking_context(*element))
+            if (element != box && !ui_element_creates_stacking_context(*element))
                 continue;
             const auto* local = element->GetLocalProperty(Rml::PropertyId::ZIndex);
             chain_.push_back({element->GetObserverPtr(),

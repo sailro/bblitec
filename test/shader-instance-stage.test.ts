@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 import test from "node:test";
+import { GeneratedTree } from "../src/generated-tree.js";
 import { GPU_VERTEX_ATTRIBUTES } from "../src/gpu-vertex-attributes.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
 import {
     instanceStagePayloadLimit,
     type InstanceStagePlan,
@@ -10,7 +14,15 @@ import {
     shaderInstanceLanes,
 } from "../src/shader-ir.js";
 import type { ShaderMaterialProgramSource } from "../src/shader-material-programs.js";
-import { entryPointOf, testShaderProgram } from "./shader-program-fixtures.js";
+import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
+    emitUpstreamGenerated,
+} from "../src/upstream-lower.js";
+import {
+    entryPointOf,
+    reachedFixtureProgram,
+    testShaderProgram,
+} from "./shader-program-fixtures.js";
 import {
     emitNativeInstanceStage,
     emitNativeWgslProgram,
@@ -704,4 +716,212 @@ test("a cull entry over SDL_GPU's compute sampler slots is refused", () => {
         }),
         /17 samplers; a compute stage binds at most 16/,
     );
+});
+
+class MemoryGeneratedTree extends GeneratedTree {
+    readonly files = new Map<string, string>();
+    constructor() {
+        super(resolve("artifacts/shader-instance-stage"));
+    }
+    override write(path: string, data: string | Uint8Array): boolean {
+        this.files.set(
+            path,
+            typeof data === "string"
+                ? data
+                : Buffer.from(data).toString("utf8"),
+        );
+        return true;
+    }
+}
+
+test("emits instance-stage shaders and table entries only when mesh:thin-instance-gpu-culling is reached", () => {
+    const program = reachedFixtureProgram(
+        source({ body: instanceWork + vertexWork }),
+    );
+    const shaderPrograms = [program];
+
+    const lowerer = new RendererLowerer(new LoweringContext());
+    const withoutCullingShaders = lowerer.lowerShaders({
+        shaderPrograms,
+        idDiagnostics: false,
+        geometryOutputTasks: [],
+    });
+    assert.equal(
+        withoutCullingShaders.some((s) => s.output.includes(".staged.vert")),
+        false,
+    );
+    assert.equal(
+        withoutCullingShaders.some((s) => s.output.includes(".inst.comp")),
+        false,
+    );
+    const withCullingShaders = lowerer.lowerShaders({
+        shaderPrograms,
+        idDiagnostics: false,
+        geometryOutputTasks: [],
+        thinInstanceGpuCulling: true,
+    });
+    assert.equal(
+        withCullingShaders.some(
+            (s) =>
+                s.output ===
+                "upstream/shaders/instance-stage-fixture.staged.vert.native.wgsl",
+        ),
+        true,
+    );
+    assert.equal(
+        withCullingShaders.some(
+            (s) =>
+                s.output ===
+                "upstream/shaders/instance-stage-fixture.inst.comp.native.wgsl",
+        ),
+        true,
+    );
+
+    const withoutCullingTree = new MemoryGeneratedTree();
+    emitUpstreamGenerated(
+        withoutCullingTree.root,
+        ["renderer:scene"],
+        { ...DEFAULT_UPSTREAM_EMIT_OPTIONS, shaderPrograms },
+        withoutCullingTree,
+    );
+    assert.equal(
+        withoutCullingTree.files.has(
+            "upstream/shaders/instance-stage-fixture.vert.native.wgsl",
+        ),
+        true,
+    );
+    assert.equal(
+        [...withoutCullingTree.files.keys()].some(
+            (path) =>
+                path.includes(".staged.vert") || path.includes(".inst.comp"),
+        ),
+        false,
+    );
+    const planWithoutCulling = withoutCullingTree.files.get(
+        "upstream/src/renderer_plan.cpp",
+    );
+    assert.ok(planWithoutCulling);
+    assert.doesNotMatch(planWithoutCulling, /ShaderInstanceStageInfo\{/);
+
+    const withCullingTree = new MemoryGeneratedTree();
+    emitUpstreamGenerated(
+        withCullingTree.root,
+        ["renderer:scene", "mesh:thin-instance-gpu-culling"],
+        { ...DEFAULT_UPSTREAM_EMIT_OPTIONS, shaderPrograms },
+        withCullingTree,
+    );
+    assert.equal(
+        withCullingTree.files.has(
+            "upstream/shaders/instance-stage-fixture.staged.vert.native.wgsl",
+        ),
+        true,
+    );
+    assert.equal(
+        withCullingTree.files.has(
+            "upstream/shaders/instance-stage-fixture.inst.comp.native.wgsl",
+        ),
+        true,
+    );
+    const planWithCulling = withCullingTree.files.get(
+        "upstream/src/renderer_plan.cpp",
+    );
+    assert.ok(planWithCulling);
+    assert.match(planWithCulling, /ShaderInstanceStageInfo\{/);
+});
+
+test("composes instance stages over compact()-delegated cull modules with and without colors", () => {
+    const compactNoColor = `
+struct CullParams { planes: array<vec4<f32>, 6>, meshWorld: mat4x4<f32>, localSphere: vec4<f32>, count: u32, boundsPad: f32, vat: u32 };
+@group(0) @binding(0) var<storage, read> srcMatrices: array<mat4x4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dstMatrices: array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read_write> args: array<atomic<u32>>;
+@group(0) @binding(3) var<uniform> params: CullParams;
+fn visible(world: mat4x4<f32>) -> bool { return true; }
+fn compact(i: u32) -> u32 {
+    var instance = srcMatrices[i];
+    var world: mat4x4<f32>;
+    if (params.vat != 0u) { world = instance * params.meshWorld; } else { world = params.meshWorld * instance; }
+    if (!visible(world)) { return 0xffffffffu; }
+    let outIndex = atomicAdd(&args[1], 1u);
+    if (params.vat != 0u) { instance[0][3] = f32(i + 1u); }
+    dstMatrices[outIndex] = instance;
+    return outIndex;
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.count) { return; }
+    compact(i);
+}
+`;
+    const compactColor = `${compactNoColor}
+@group(0) @binding(4) var<storage, read> srcColors: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> dstColors: array<vec4<f32>>;
+@compute @workgroup_size(64) fn mainColor(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.count) { return; }
+    let outIndex = compact(i);
+    if (outIndex != 0xffffffffu) { dstColors[outIndex] = srcColors[i]; }
+}
+`;
+    for (const colors of [false, true]) {
+        const result = emitNativeInstanceStage(
+            lowerWgslShaderProgram(
+                source({ body: instanceWork + vertexWork, colors }),
+            ),
+            "",
+            true,
+            (hasColors) => (hasColors ? compactColor : compactNoColor),
+        );
+        if ("refusal" in result) assert.fail(`refused: ${result.refusal}`);
+        assert.equal(result.colors, colors);
+        assert.doesNotMatch(result.compute, /fn compact\(/);
+        assert.match(result.compute, /dstMatrices\[outIndex\] = instance;/);
+        if (colors) {
+            assert.match(
+                result.compute,
+                /dstColors\[outIndex\] = srcColors\[i\];/,
+            );
+        }
+    }
+});
+
+test("renames a compact() helper parameter through loops unless a helper local would capture it", () => {
+    const compactWithLoop = (counter: string) => `
+struct CullParams { planes: array<vec4<f32>, 6>, meshWorld: mat4x4<f32>, localSphere: vec4<f32>, count: u32, boundsPad: f32, vat: u32 };
+@group(0) @binding(0) var<storage, read> srcMatrices: array<mat4x4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dstMatrices: array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read_write> args: array<atomic<u32>>;
+@group(0) @binding(3) var<uniform> params: CullParams;
+fn compact(idx: u32) -> u32 {
+    var instance = srcMatrices[idx];
+    for (var ${counter} = 0u; ${counter} < 1u; ${counter} = ${counter} + 1u) {
+        instance[0][0] = instance[0][0] + f32(idx);
+    }
+    let outIndex = atomicAdd(&args[1], 1u);
+    dstMatrices[outIndex] = instance;
+    return outIndex;
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.count) { return; }
+    compact(i);
+}
+`;
+    const stage = (counter: string) =>
+        emitNativeInstanceStage(
+            lowerWgslShaderProgram(
+                source({ body: instanceWork + vertexWork, colors: false }),
+            ),
+            "",
+            true,
+            () => compactWithLoop(counter),
+        );
+    const renamed = stage("k");
+    if ("refusal" in renamed) assert.fail(`refused: ${renamed.refusal}`);
+    assert.doesNotMatch(renamed.compute, /fn compact\(|\bidx\b/);
+    assert.match(renamed.compute, /srcMatrices\[i\]/);
+    assert.match(renamed.compute, /f32\(i\)/);
+    // The entry's instance index is `i`: a helper loop over its own `i`
+    // would read that counter where the helper read its parameter.
+    assert.ok("refusal" in stage("i"));
 });
