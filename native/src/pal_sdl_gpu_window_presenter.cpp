@@ -19,15 +19,24 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include "pal_dxgi_frame_latency.hpp"
+#endif
 
 namespace bbl::pal {
 namespace {
+#ifdef _WIN32
+constexpr const char* d3d12_waitable_swapchain_property = "bblite.gpu.d3d12.waitable_swapchain";
+constexpr const char* d3d12_frame_latency_handle_property = "bblite.gpu.d3d12.frame_latency_handle";
+#endif
 /**
- * Waits, on a thread of its own, for the fence that keeps the presenter from presenting, then
- * runs the wake callback: the presenter's host sleeps until that submission completes instead
- * of polling `SDL_QueryGPUFence`. D3D12 and Vulkan only: their `SDL_WaitForGPUFences` sleeps
- * without the device's submission lock (D3D12 by `d3d12-wait-fences-unlocked.patch`), while
- * Metal has no separate unlocked fence-waiter path exercised here.
+ * Waits, on a thread of its own, for the fence (or, on Win32 D3D12, the swapchain's DXGI
+ * frame-latency waitable object) that keeps the presenter from presenting, then runs the wake
+ * callback: the presenter's host sleeps until that submission or presentation completes instead
+ * of polling `SDL_QueryGPUFence` or blocking `IDXGISwapChain::Present` under SDL's submit lock.
+ * D3D12 and Vulkan only: their `SDL_WaitForGPUFences` sleeps without the device's submission lock
+ * (D3D12 by `d3d12-wait-fences-unlocked.patch`), while Metal has no separate unlocked fence-waiter
+ * path exercised here.
  */
 class SdlFenceWaiter {
 public:
@@ -37,17 +46,42 @@ public:
                (std::strcmp(driver, "direct3d12") == 0 || std::strcmp(driver, "vulkan") == 0);
     }
 
-    explicit SdlFenceWaiter(SDL_GPUDevice* device) : device_(device), thread_([this] { run(); }) {}
+    explicit SdlFenceWaiter(SDL_GPUDevice* device)
+        : device_(device),
+#ifdef _WIN32
+          cancel_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          cancel_event_error_(cancel_event_ ? 0 : GetLastError()),
+          handle_failed_(cancel_event_ == nullptr),
+#endif
+          thread_([this] { run(); }) {
+#ifdef _WIN32
+        if (!cancel_event_)
+            std::fprintf(stderr,
+                         "[window-present] CreateEventW for swapchain latency waiter failed "
+                         "(%lu); falling back to compositor pacing\n",
+                         static_cast<unsigned long>(cancel_event_error_));
+#endif
+    }
     SdlFenceWaiter(const SdlFenceWaiter&) = delete;
     SdlFenceWaiter& operator=(const SdlFenceWaiter&) = delete;
-    /** Joins after the wait in progress, which ends when its submission completes. */
+    /** Joins after the wait in progress, cancelling any pending swapchain handle wait first. */
     ~SdlFenceWaiter() {
         {
             std::lock_guard lock(mutex_);
             stopping_ = true;
+#ifdef _WIN32
+            pending_handle_ = nullptr;
+            pending_handle_acquired_ = nullptr;
+            if (cancel_event_)
+                SetEvent(cancel_event_);
+#endif
         }
         armed_.notify_all();
         thread_.join();
+#ifdef _WIN32
+        if (cancel_event_)
+            CloseHandle(cancel_event_);
+#endif
     }
 
     /** Returns once the previous callback neither runs nor will run. */
@@ -71,44 +105,148 @@ public:
         armed_.notify_one();
     }
 
+#ifdef _WIN32
+    /**
+     * Waits once on the DXGI swapchain frame-latency handle and sets `acquired_flag` only when
+     * `WaitForMultipleObjects` actually consumed a token (`WAIT_OBJECT_0 + 1`).
+     */
+    void arm_handle(HANDLE handle, std::atomic<bool>& acquired_flag) {
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || handle_failed_ || !handle || !cancel_event_ ||
+                handle == waiting_handle_ || handle == pending_handle_)
+                return;
+            ResetEvent(cancel_event_);
+            pending_handle_ = handle;
+            pending_handle_acquired_ = &acquired_flag;
+        }
+        armed_.notify_one();
+    }
+
+    /**
+     * Cancels any queued or in-progress swapchain handle wait and blocks until the waiter thread
+     * is no longer referencing the handle, so the swapchain can be resized, reconfigured, or
+     * released without closing a waited handle.
+     */
+    void disarm_handle() {
+        std::unique_lock lock(mutex_);
+        pending_handle_ = nullptr;
+        pending_handle_acquired_ = nullptr;
+        if (waiting_handle_ != nullptr) {
+            if (cancel_event_)
+                SetEvent(cancel_event_);
+            disarmed_.wait(lock, [&] { return waiting_handle_ == nullptr; });
+            if (cancel_event_)
+                ResetEvent(cancel_event_);
+        }
+    }
+
+    bool handle_wait_active() {
+        std::lock_guard lock(mutex_);
+        return pending_handle_ != nullptr || waiting_handle_ != nullptr;
+    }
+
+    bool handle_failed() {
+        std::lock_guard lock(mutex_);
+        return handle_failed_;
+    }
+#endif
+
 private:
+    void notify() {
+        std::lock_guard lock(wake_mutex_);
+        if (wake_)
+            wake_();
+    }
+
     void run() {
         std::unique_lock lock(mutex_);
         for (;;) {
-            armed_.wait(lock, [&] { return stopping_ || pending_; });
+            armed_.wait(lock, [&] {
+                return stopping_ || pending_ != nullptr
+#ifdef _WIN32
+                       || pending_handle_ != nullptr
+#endif
+                    ;
+            });
             if (stopping_)
                 return;
-            waiting_ = std::exchange(pending_, nullptr);
-            // Its own reference: the presenter may release the fence while it is waited for.
-            std::shared_ptr<OwnedSdlFence> fence = waiting_;
-            lock.unlock();
-            const bool completed = wait_sdl_gpu_fence(device_, fence->get());
-            if (!completed)
-                std::fprintf(stderr,
-                             "[window-present] SDL_WaitForGPUFences failed, the presenter is "
-                             "polled from now on: %s\n",
-                             SDL_GetError());
-            fence.reset();
-            lock.lock();
-            // A failed wait may fail at once every time: no later fence is waited for.
-            failed_ = failed_ || !completed;
-            waiting_.reset();
-            lock.unlock();
-            {
-                std::lock_guard wake_lock(wake_mutex_);
-                if (wake_)
-                    wake_();
+            if (pending_ != nullptr) {
+                waiting_ = std::exchange(pending_, nullptr);
+                // Its own reference: the presenter may release the fence while it is waited for.
+                std::shared_ptr<OwnedSdlFence> fence = waiting_;
+                lock.unlock();
+                const bool completed = wait_sdl_gpu_fence(device_, fence->get());
+                if (!completed)
+                    std::fprintf(stderr,
+                                 "[window-present] SDL_WaitForGPUFences failed, the presenter is "
+                                 "polled from now on: %s\n",
+                                 SDL_GetError());
+                fence.reset();
+                lock.lock();
+                // A failed wait may fail at once every time: no later fence is waited for.
+                failed_ = failed_ || !completed;
+                waiting_.reset();
+                lock.unlock();
+                notify();
+                lock.lock();
+                continue;
             }
-            lock.lock();
+#ifdef _WIN32
+            if (pending_handle_ != nullptr) {
+                waiting_handle_ = std::exchange(pending_handle_, nullptr);
+                std::atomic<bool>* acquired_flag = std::exchange(pending_handle_acquired_, nullptr);
+                HANDLE handles[2] = {cancel_event_, waiting_handle_};
+                lock.unlock();
+                constexpr DWORD swapchain_wait_timeout_ms = 2000;
+                const DWORD wait_result =
+                    WaitForMultipleObjects(2, handles, FALSE, swapchain_wait_timeout_ms);
+                bool notify_wake = false;
+                bool failed_wait = false;
+                if (wait_result == WAIT_OBJECT_0 + 1) {
+                    if (acquired_flag)
+                        acquired_flag->store(true, std::memory_order_release);
+                    notify_wake = true;
+                } else if (wait_result == WAIT_TIMEOUT) {
+                    // Wake the host periodically without consuming a token so visibility,
+                    // device loss, or shutdown can be observed even if DXGI stops signalling.
+                    notify_wake = true;
+                } else if (wait_result != WAIT_OBJECT_0) {
+                    std::fprintf(stderr,
+                                 "[window-present] WaitForMultipleObjects on swapchain latency "
+                                 "handle failed (%lu); falling back to compositor pacing\n",
+                                 static_cast<unsigned long>(GetLastError()));
+                    failed_wait = true;
+                    notify_wake = true;
+                }
+                lock.lock();
+                handle_failed_ = handle_failed_ || failed_wait;
+                waiting_handle_ = nullptr;
+                disarmed_.notify_all();
+                lock.unlock();
+                if (notify_wake)
+                    notify();
+                lock.lock();
+            }
+#endif
         }
     }
 
     SDL_GPUDevice* device_;
     std::mutex mutex_;
     std::condition_variable armed_;
+    std::condition_variable disarmed_;
     /** The next fence to wait for, and the one being waited for. Guarded by `mutex_`. */
     std::shared_ptr<OwnedSdlFence> pending_;
     std::shared_ptr<OwnedSdlFence> waiting_;
+#ifdef _WIN32
+    HANDLE cancel_event_ = nullptr;
+    DWORD cancel_event_error_ = 0;
+    HANDLE pending_handle_ = nullptr;
+    HANDLE waiting_handle_ = nullptr;
+    std::atomic<bool>* pending_handle_acquired_ = nullptr;
+    bool handle_failed_ = false;
+#endif
     bool failed_ = false;
     bool stopping_ = false;
     /** Held while the callback runs, so that replacing it waits for the run to end. */
@@ -133,14 +271,25 @@ public:
         if (!SDL_SetGPUAllowedFramesInFlight(device_.get(), 3))
             gpu_error("SDL_SetGPUAllowedFramesInFlight Window");
         configure_sdl_canvas_window(device_.get(), window_);
+        const FrameOptions frame_options = read_frame_options();
+#ifdef _WIN32
+        const bool allow_waitable_swapchain =
+            frame_options.frame_budget() == 0 && frame_options.screenshot_path.empty() &&
+            frame_options.frame_delta_ms <= 0.0 &&
+            !frame_device_options(frame_options).immediate_present;
+        if (const SDL_PropertiesID window_props = SDL_GetWindowProperties(window_))
+            SDL_SetBooleanProperty(window_props, d3d12_waitable_swapchain_property,
+                                   allow_waitable_swapchain);
+#endif
         if (!SDL_ClaimWindowForGPUDevice(device_.get(), window_))
             gpu_error("SDL_ClaimWindowForGPUDevice Window");
         try {
-            const FrameOptions frame_options = read_frame_options();
+            refresh_frame_latency_handle();
             const SDL_PropertiesID window_props = SDL_GetWindowProperties(window_);
             const bool display_paced =
                 window_props &&
                 SDL_GetBooleanProperty(window_props, "bblite.gpu.display_paced", false);
+            display_paced_ = display_paced;
             if (display_paced || frame_device_options(frame_options).immediate_present) {
                 apply_display_paced(display_paced, false);
             }
@@ -173,20 +322,55 @@ public:
     OffscreenDevice& device() override { return shared_; }
 
     void set_display_paced(bool display_paced) override {
+        display_paced_ = display_paced;
         apply_display_paced(display_paced, cpu_profile_);
+    }
+
+    bool has_swapchain_pacing() const override {
+#ifdef _WIN32
+        return latency_gate_.available();
+#else
+        return false;
+#endif
+    }
+
+    void set_swapchain_paced(bool enabled) override {
+#ifdef _WIN32
+        if (swapchain_paced_ == enabled)
+            return;
+        swapchain_paced_ = enabled;
+        if (!enabled)
+            disarm_latency_waiter();
+#else
+        static_cast<void>(enabled);
+#endif
     }
 
     bool can_present() override {
         while (!in_flight_.empty() &&
                SDL_QueryGPUFence(device_.get(), in_flight_.front().fence->get()))
             in_flight_.pop_front();
-        if (in_flight_.size() < 3)
-            return true;
-        // The oldest submission's completion makes room: a fence that completed since the
-        // query above still runs the wake callback.
-        if (fence_waiter_)
-            fence_waiter_->arm(in_flight_.front().fence);
-        return false;
+        if (in_flight_.size() >= 3) {
+            // The oldest submission's completion makes room: a fence that completed since the
+            // query above still runs the wake callback.
+            if (fence_waiter_)
+                fence_waiter_->arm(in_flight_.front().fence);
+            return false;
+        }
+#ifdef _WIN32
+        if (swapchain_paced_ && latency_gate_.available()) {
+            const bool waiter_active = fence_waiter_ && fence_waiter_->handle_wait_active();
+            const bool waiter_failed = fence_waiter_ && fence_waiter_->handle_failed();
+            const bool ready = latency_gate_.try_acquire(
+                waiter_active, waiter_failed, [&](HANDLE handle, std::atomic<bool>& acquired) {
+                    if (fence_waiter_)
+                        fence_waiter_->arm_handle(handle, acquired);
+                });
+            handle_latency_failure();
+            return ready;
+        }
+#endif
+        return true;
     }
     bool set_wake_callback(std::function<void()> wake) override {
         if (!SdlFenceWaiter::supported(device_.get()))
@@ -229,6 +413,7 @@ public:
             pass.end();
             auto fence =
                 submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window resize clear");
+            consume_latency_token();
             in_flight_.push_back({std::move(fence), {}});
             return false;
         }
@@ -308,8 +493,10 @@ public:
         const double blit_recorded = cpu_profile_ ? monotonic_milliseconds() : 0;
         if (!capture.empty()) {
             save_texture_png(device_.get(), command, destination, format, width, height, capture);
+            consume_latency_token();
         } else {
             auto fence = submit(command, "SDL_SubmitGPUCommandBufferAndAcquireFence Window");
+            consume_latency_token();
             in_flight_.push_back({std::move(fence), {frames.begin(), frames.end()}});
         }
         if (cpu_profile_) {
@@ -351,29 +538,82 @@ public:
     }
 
 private:
+    void refresh_frame_latency_handle() {
+#ifdef _WIN32
+        const SDL_PropertiesID window_props = SDL_GetWindowProperties(window_);
+        const HANDLE handle = window_props
+                                  ? static_cast<HANDLE>(SDL_GetPointerProperty(
+                                        window_props, d3d12_frame_latency_handle_property, nullptr))
+                                  : nullptr;
+        latency_gate_.reset(handle);
+        latency_fallback_handled_ = false;
+#endif
+    }
+
+    void handle_latency_failure() {
+#ifdef _WIN32
+        if (!latency_gate_.failed() || latency_fallback_handled_)
+            return;
+        latency_fallback_handled_ = true;
+        apply_display_paced(display_paced_, cpu_profile_);
+#endif
+    }
+
+    void disarm_latency_waiter() {
+#ifdef _WIN32
+        if (fence_waiter_)
+            fence_waiter_->disarm_handle();
+#endif
+    }
+
+    void consume_latency_token() {
+#ifdef _WIN32
+        disarm_latency_waiter();
+        latency_gate_.on_present();
+        handle_latency_failure();
+#endif
+    }
+
     void apply_display_paced(bool display_paced, bool log_profile) {
-        const auto mode =
+        const bool immediate =
             frame_device_options(read_frame_options()).immediate_present &&
-                    SDL_WindowSupportsGPUPresentMode(device_.get(), window_,
-                                                     SDL_GPU_PRESENTMODE_IMMEDIATE)
-                ? SDL_GPU_PRESENTMODE_IMMEDIATE
-                : (display_paced && SDL_WindowSupportsGPUPresentMode(device_.get(), window_,
-                                                                     SDL_GPU_PRESENTMODE_MAILBOX)
-                       ? SDL_GPU_PRESENTMODE_MAILBOX
-                       : SDL_GPU_PRESENTMODE_VSYNC);
+            SDL_WindowSupportsGPUPresentMode(device_.get(), window_, SDL_GPU_PRESENTMODE_IMMEDIATE);
+        const bool use_waitable_vsync =
+#ifdef _WIN32
+            latency_gate_.available();
+#else
+            false;
+#endif
+        const auto mode =
+            immediate ? SDL_GPU_PRESENTMODE_IMMEDIATE
+                      : (!use_waitable_vsync && display_paced &&
+                                 SDL_WindowSupportsGPUPresentMode(device_.get(), window_,
+                                                                  SDL_GPU_PRESENTMODE_MAILBOX)
+                             ? SDL_GPU_PRESENTMODE_MAILBOX
+                             : SDL_GPU_PRESENTMODE_VSYNC);
         if (mode != present_mode_) {
+            disarm_latency_waiter();
+#ifdef _WIN32
+            if (latency_gate_.failed()) {
+                if (const SDL_PropertiesID window_props = SDL_GetWindowProperties(window_))
+                    SDL_SetBooleanProperty(window_props, d3d12_waitable_swapchain_property, false);
+            }
+#endif
             if (!SDL_SetGPUSwapchainParameters(device_.get(), window_,
                                                SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode))
                 gpu_error("SDL_SetGPUSwapchainParameters Window");
             present_mode_ = mode;
+            refresh_frame_latency_handle();
         }
         if (log_profile) {
             const char* mode_name =
                 mode == SDL_GPU_PRESENTMODE_IMMEDIATE
                     ? "immediate"
                     : (mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "fifo");
-            std::fprintf(stderr, "[window-present] backend=sdl_gpu display_paced=%d mode=%s\n",
-                         display_paced, mode_name);
+            std::fprintf(stderr,
+                         "[window-present] backend=sdl_gpu display_paced=%d mode=%s "
+                         "swapchain_pacing=%d\n",
+                         display_paced, mode_name, has_swapchain_pacing() ? 1 : 0);
         }
     }
 
@@ -400,6 +640,12 @@ private:
     std::deque<InFlight> in_flight_;
     /** Created with the first wake callback, where `SdlFenceWaiter::supported`. */
     std::unique_ptr<SdlFenceWaiter> fence_waiter_;
+#ifdef _WIN32
+    DxgiFrameLatencyGate latency_gate_;
+    bool swapchain_paced_ = false;
+    bool latency_fallback_handled_ = false;
+#endif
+    bool display_paced_ = false;
     SDL_GPUPresentMode present_mode_ = SDL_GPU_PRESENTMODE_VSYNC;
     const bool cpu_profile_ = environment_variable("BBLITE_CPU_PROFILE") == "1";
     std::size_t presented_ = 0;
