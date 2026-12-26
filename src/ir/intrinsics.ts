@@ -3976,13 +3976,23 @@ function domListenerRows(): [string, Speller][] {
             "A DOM listener's target is not a DOM element the IR holds.",
         );
     };
+    /** The call a program's object with the method is given, then `after`. */
+    const programObjectCall = (
+        target: string,
+        methodName: string,
+        jsMethodArgs: string,
+        after = "",
+    ): string => {
+        const method = cppStringLiteral(methodName);
+        return `if (bbl::ir::is_program_object(${target}) && bbl::ir::has_property(${target}, bbl::ir::Value(std::string(${method})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(${target}, ${method}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); ${after}}`;
+    };
     const dynamicTargetPrelude = (
         engine: string,
         methodName: string,
         jsMethodArgs: string,
         nativeListener = false,
     ): string =>
-        `${nativeListener ? "" : `if (bbl::ir::is_program_object(raw_target) && bbl::ir::has_property(raw_target, bbl::ir::Value(std::string(${cppStringLiteral(methodName)})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(raw_target, ${cppStringLiteral(methodName)}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); return; } `}const auto dom_target = bbl::ir::require_event_target(${engine}, raw_target); `;
+        `${nativeListener ? "" : `${programObjectCall("raw_target", methodName, jsMethodArgs, "return; ")} `}const auto dom_target = bbl::ir::require_event_target(${engine}, raw_target); `;
     const listenerTail = (params: {
         readonly addBody: string;
         readonly removeBody: string;
@@ -4217,9 +4227,8 @@ function domListenerRows(): [string, Speller][] {
                     spelling.convert(listener!, "value"),
                     ...(options ? [spelling.convert(options, "value")] : []),
                 ].join(", ");
-                // A program's object with the method is given the call.
                 const programTarget = (otherwise: string): string =>
-                    `[&](const bbl::ir::Value target) { if (bbl::ir::is_program_object(target) && bbl::ir::has_property(target, bbl::ir::Value(std::string("${methodName}")))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(target, "${methodName}", cache, bbl::js::Array<bbl::ir::Value>{${methodArgs}})); }${otherwise} }(${receiver(call, spelling, "value")})`;
+                    `[&](const bbl::ir::Value target) { ${programObjectCall("target", methodName, methodArgs)}${otherwise} }(${receiver(call, spelling, "value")})`;
                 const mediaOrRecorderEvent =
                     receiverIface === "MediaRecorder" ||
                     receiverIface === "HTMLMediaElement" ||
@@ -5983,7 +5992,10 @@ function requestedLocales(
     spelling: IntrinsicSpelling,
 ): string {
     if (!locale) return "std::vector<std::string>{}";
-    return locale.held === "string"
+    const optional = optionalOf(locale.held);
+    const given =
+        optional?.absent === "undefined" ? optional.value : locale.held;
+    return given === "string" || elementsOf(given) === "string"
         ? `bbl::pal::requested_locales(${locale.cpp})`
         : `[](const bbl::ir::Value& loc) -> std::vector<std::string> { if (loc.is<bbl::ir::Undefined>()) return {}; if (loc.is<std::string>()) return {bbl::ir::to_string(loc)}; std::vector<std::string> out; for (const auto& item : bbl::ir::collect(loc)) out.push_back(bbl::ir::to_string(item)); return out; }(${spelling.convert(locale, "value")})`;
 }
