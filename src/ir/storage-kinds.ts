@@ -15,6 +15,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     classMethod,
+    EQUALITY_OPERATORS,
     isNullishConstant,
     leavesOut,
     unview,
@@ -63,7 +64,6 @@ function kindsOfType(type: ts.Type): number {
     return kinds;
 }
 
-const EQUALITIES: ReadonlySet<string> = new Set(["==", "!=", "===", "!=="]);
 /** The library operations that tell a value of one kind from one of another. */
 const TELLING: ReadonlySet<string> = new Set([
     "Array.isArray",
@@ -123,10 +123,7 @@ export function createValueKinds(
     const { nodes, storesOf, spreads, objectAssigns } = flow;
     const given = new Map<Place, IrExpression[]>();
     const give = (place: Place, value: IrExpression | undefined): void => {
-        if (!value) return;
-        const values = given.get(place);
-        if (values) values.push(value);
-        else given.set(place, [value]);
+        if (value) memo(given, place, (): IrExpression[] => []).push(value);
     };
     /** The program's functions a call may run, those it knows of. */
     const called = (callee: IrCallee): readonly IrFunction[] => {
@@ -192,19 +189,17 @@ export function createValueKinds(
         );
     }
     /** The objects each layout's objects copy properties of, but those `without` says. */
-    const copies = new Map<
-        IrLayout,
-        { from: FlowNode; without: (name: string) => boolean }[]
-    >();
+    interface Copy {
+        readonly from: FlowNode;
+        readonly without: (name: string) => boolean;
+    }
+    const copies = new Map<IrLayout, Copy[]>();
     const copy = (
         into: IrLayout,
         from: FlowNode | undefined,
         without: (name: string) => boolean,
     ): void => {
-        if (!from) return;
-        const known = copies.get(into);
-        if (known) known.push({ from, without });
-        else copies.set(into, [{ from, without }]);
+        if (from) memo(copies, into, (): Copy[] => []).push({ from, without });
     };
     for (const [{ layout }, sources, member] of spreads)
         for (const source of sources)
@@ -255,11 +250,8 @@ export function createValueKinds(
     /** The place whose kinds are being found. */
     let finding: Place | undefined;
     const of = (place: Place): number => {
-        if (finding !== undefined) {
-            let reading = readers.get(place);
-            if (!reading) readers.set(place, (reading = new Set()));
-            reading.add(finding);
-        }
+        if (finding !== undefined)
+            memo(readers, place, () => new Set<Place>()).add(finding);
         const kinds = known.get(place);
         if (kinds !== undefined) return kinds;
         known.set(place, 0);
@@ -485,7 +477,7 @@ export function createValueKinds(
                         else if (value.operator === "!")
                             test(value.operand, BITS.null);
                     } else if (value.kind === "binary") {
-                        if (EQUALITIES.has(value.operator)) {
+                        if (EQUALITY_OPERATORS.has(value.operator)) {
                             compare(value.left, value.right);
                             compare(value.right, value.left);
                         }
