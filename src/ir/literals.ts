@@ -80,6 +80,15 @@ export function namedFields(
     return named;
 }
 
+/** Whether an expression is, through views, a read of `local`. */
+export function isReadOf(
+    value: IrExpression | undefined,
+    local: IrLocal | undefined,
+): boolean {
+    const read = value && unview(value);
+    return read?.kind === "local" && read.local === local;
+}
+
 /** The locals an expression reads, those the closures it makes capture included. */
 export function usedLocals(value: IrExpression): ReadonlySet<IrLocal> {
     const used = new Set<IrLocal>();

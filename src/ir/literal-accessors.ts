@@ -16,14 +16,21 @@
  * is, where none but collections of one kind are given, their operation.
  */
 import ts from "typescript";
-import { CreatedFunctions, readLocal } from "./created-functions.js";
+import {
+    CreatedFunctions,
+    functionType,
+    readLocal,
+} from "./created-functions.js";
+import { IR_INTRINSICS } from "./intrinsics.js";
 import { getterField, ITERATOR_FIELD, unview, isCopy } from "./model.js";
 import type {
+    IrCallee,
     IrExpression,
     IrLayout,
     IrObjectMember,
     IrProgram,
 } from "./model.js";
+import { memo } from "./memo.js";
 import { endedChain } from "./optional-links.js";
 import { buildStorageFlow } from "./storage-flow.js";
 import {
@@ -32,9 +39,14 @@ import {
     isMapSite,
     isSetSite,
     tellsNoFields,
-    type Allocation,
 } from "./storage-types.js";
-import { readsThis, rewriteFunction, rewriter, walkFunction } from "./walk.js";
+import {
+    readsThis,
+    rewriteFunction,
+    rewriter,
+    someExpression,
+    walkFunction,
+} from "./walk.js";
 
 type PropertyRead = IrExpression & { readonly kind: "property" };
 type LiteralAccessor = IrObjectMember & { readonly kind: "accessor" };
@@ -78,12 +90,11 @@ function plainGetters(
                     value.members.slice(index + 1).some(overwrites)
                 )
                     return;
-                let getters = found.get(value.layout);
-                if (!getters) {
-                    getters = new Map();
-                    found.set(value.layout, getters);
-                }
-                getters.set(name, member);
+                memo(
+                    found,
+                    value.layout,
+                    () => new Map<string, LiteralAccessor>(),
+                ).set(name, member);
             });
         });
     for (const layout of engineObjects) found.delete(layout);
@@ -93,35 +104,21 @@ function plainGetters(
 /** The method of a library collection an operation is (`Map.prototype.get`). */
 const COLLECTION_METHOD = /^(?:Map|Set)\.prototype\.(\w+)$/;
 
-/** The library class of a collection an operation is one of, and its methods. */
-const COLLECTION_CLASSES: Readonly<Record<string, readonly string[]>> = {
-    Map: [
-        ...["get", "set", "has", "delete", "clear"],
-        ...["forEach", "keys", "values", "entries"],
-    ],
-    Set: [
-        ...["add", "has", "delete", "clear"],
-        ...["forEach", "keys", "values", "entries"],
-    ],
+/** The operation a method of a library collection is (`Map.prototype.get`), undefined where the library has none. */
+const collectionOperation = (
+    collection: "Map" | "Set",
+    method: string,
+): string | undefined => {
+    const name = `${collection}.prototype.${method}`;
+    return IR_INTRINSICS.has(name) ? name : undefined;
 };
-const collectionClass = (held: Allocation): string | undefined =>
-    isSetSite(held) ? "Set" : isMapSite(held) && !held.weak ? "Map" : undefined;
 
-/** The calls of a collection's methods through a type of the program's own. */
-function partialCalls(program: IrProgram): ReadonlySet<IrExpression> {
-    const found = new Set<IrExpression>();
-    const names = new Set(Object.values(COLLECTION_CLASSES).flat());
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            if (
-                value.kind === "call" &&
-                value.callee.kind === "method" &&
-                names.has(value.callee.name)
-            )
-                found.add(value);
-        });
-    return found;
-}
+/** Whether an expression calls, through a type of the program's own, a method collections have too. */
+const mayCallCollection = (value: IrExpression): boolean =>
+    value.kind === "call" &&
+    value.callee.kind === "method" &&
+    (collectionOperation("Map", value.callee.name) !== undefined ||
+        collectionOperation("Set", value.callee.name) !== undefined);
 
 /**
  * Turns the program's literal getters into function fields, and the reads
@@ -136,8 +133,12 @@ export function callLiteralMembers(
     const iterable = program.layouts.some(
         (layout) => layout.kind === "literal" && iteratorOf(layout),
     );
-    const partial = partialCalls(program);
-    if (getters.size === 0 && !iterable && partial.size === 0) return;
+    if (
+        getters.size === 0 &&
+        !iterable &&
+        !someExpression(program, mayCallCollection)
+    )
+        return;
     const { nodes } = buildStorageFlow(program, checker);
     const layoutsAt = (object: IrExpression): readonly IrLayout[] =>
         (nodes.get(object)?.values ?? []).filter(isLayout);
@@ -231,14 +232,8 @@ export function callLiteralMembers(
                 changed = true;
     }
 
-    const functionSymbol = checker.resolveName(
-        "Function",
-        undefined,
-        ts.SymbolFlags.Interface,
-        false,
-    );
-    if (!functionSymbol) return;
-    const functionType = checker.getDeclaredTypeOfSymbol(functionSymbol);
+    const closureType = functionType(checker);
+    if (!closureType) return;
     const called = new Set<IrExpression>(
         reads.filter(({ object, name }) =>
             layoutsAt(object).some(
@@ -361,13 +356,13 @@ export function callLiteralMembers(
                     field:
                         layout.fields.push({
                             name: getterField(name),
-                            type: functionType,
+                            type: closureType,
                         }) - 1,
                     value: {
                         kind: "closure",
                         function: get!,
                         node: get!.declaration,
-                        type: functionType,
+                        type: closureType,
                     },
                 };
             }
@@ -375,31 +370,41 @@ export function callLiteralMembers(
                 return rewrite.member(member);
         }
     };
+    /** `value`, calling another callee on its receiver. */
+    const calling = (
+        value: IrExpression & { readonly kind: "call" },
+        callee: IrCallee & {
+            readonly kind: "intrinsic" | "method";
+            readonly receiver: IrExpression;
+        },
+    ): IrExpression => ({
+        ...value,
+        callee: { ...callee, receiver: rewrite.expression(callee.receiver) },
+        arguments: value.arguments.map((argument) => ({
+            ...argument,
+            value: rewrite.expression(argument.value),
+        })),
+    });
     /** The library's own operation a call of a collection's method through another type is. */
     const collectionCall = (value: IrExpression): IrExpression | undefined => {
         if (value.kind !== "call" || value.callee.kind !== "method") return;
-        const { receiver, name, optional } = value.callee;
+        const { receiver, name: method, optional } = value.callee;
         const place = nodes.get(receiver);
         if (!place || place.unknown || place.primitive) return;
-        const [cls, ...others] = new Set(place.values.map(collectionClass));
-        if (!cls || others.length > 0) return;
-        if (!COLLECTION_CLASSES[cls]!.includes(name)) return;
-        return {
-            ...value,
-            callee: {
-                kind: "intrinsic",
-                name: `${cls}.prototype.${name}`,
-                receiver: rewrite.expression(receiver),
-                optional,
-            },
-            arguments: value.arguments.map((argument) => ({
-                ...argument,
-                value: rewrite.expression(argument.value),
-            })),
-        };
+        const [name, ...others] = new Set(
+            place.values.map((held) =>
+                isSetSite(held)
+                    ? collectionOperation("Set", method)
+                    : isMapSite(held) && !held.weak
+                      ? collectionOperation("Map", method)
+                      : undefined,
+            ),
+        );
+        if (!name || others.length > 0) return;
+        return calling(value, { kind: "intrinsic", name, receiver, optional });
     };
     const replace = (value: IrExpression): IrExpression | undefined => {
-        const operation = partial.has(value) && collectionCall(value);
+        const operation = collectionCall(value);
         if (operation) return operation;
         if (value.kind === "property" && called.has(value))
             return getterRead(value);
@@ -435,19 +440,12 @@ export function callLiteralMembers(
             const { receiver, optional } = value.callee;
             const name = COLLECTION_METHOD.exec(value.callee.name)?.[1];
             if (iterable && name && allHave(receiver, name))
-                return {
-                    ...value,
-                    callee: {
-                        kind: "method",
-                        receiver: rewrite.expression(receiver),
-                        name,
-                        optional,
-                    },
-                    arguments: value.arguments.map((argument) => ({
-                        ...argument,
-                        value: rewrite.expression(argument.value),
-                    })),
-                };
+                return calling(value, {
+                    kind: "method",
+                    receiver,
+                    name,
+                    optional,
+                });
         }
         if (
             value.kind === "object-members" &&

@@ -11,17 +11,21 @@ import ts from "typescript";
 import {
     addLiteralLayout,
     fieldSlot,
+    isReadOf,
     namedFields,
     typeFields,
     usedLocals,
 } from "./literals.js";
-import { CreatedFunctions, readLocal } from "./created-functions.js";
+import {
+    CreatedFunctions,
+    functionType,
+    readLocal,
+} from "./created-functions.js";
 import { PROXIED_FIELD, unview } from "./model.js";
 import type {
     IrExpression,
     IrFunction,
     IrLayout,
-    IrLocal,
     IrObjectMember,
     IrProgram,
     IrStatement,
@@ -78,11 +82,6 @@ function refuses(trap: IrFunction): boolean {
     return read?.kind === "constant" && read.value === false;
 }
 
-const reads = (value: IrExpression, local: IrLocal | undefined): boolean => {
-    const read = unview(value);
-    return read.kind === "local" && read.local === local;
-};
-
 /** What a `get` trap answers for each property it compares its key with, where it leaves its target every other. */
 function trapAnswers(
     trap: IrFunction,
@@ -95,8 +94,8 @@ function trapAnswers(
         trap.locals.length > 0 ||
         read?.kind !== "element" ||
         read.optional ||
-        !reads(read.object, target) ||
-        !reads(read.index, key)
+        !isReadOf(read.object, target) ||
+        !isReadOf(read.index, key)
     )
         return undefined;
     const answers = new Map<string, IrExpression>();
@@ -114,7 +113,7 @@ function trapAnswers(
             .map(unview)
             .find((each) => each.kind === "constant");
         if (
-            ![test.left, test.right].some((each) => reads(each, key)) ||
+            ![test.left, test.right].some((each) => isReadOf(each, key)) ||
             name?.kind !== "constant" ||
             typeof name.value !== "string" ||
             answers.has(name.value) ||
@@ -324,14 +323,8 @@ export function spellLiteralProxies(
         );
     // One held where a copy or a read names its properties otherwise stays.
     if (kept.size === 0) return;
-    const functionSymbol = checker.resolveName(
-        "Function",
-        undefined,
-        ts.SymbolFlags.Interface,
-        false,
-    );
-    if (!functionSymbol) return;
-    const functionType = checker.getDeclaredTypeOfSymbol(functionSymbol);
+    const closureType = functionType(checker);
+    if (!closureType) return;
     const created = new CreatedFunctions(program);
     const keptAt = (value: IrExpression): readonly LiteralProxy[] =>
         proxiesAt(value).filter((each) => kept.has(each));
@@ -507,7 +500,7 @@ export function spellLiteralProxies(
                 kind: "value",
                 value: {
                     node,
-                    type: functionType,
+                    type: closureType,
                     kind: "closure",
                     function: view,
                 },

@@ -8,6 +8,7 @@
 import type ts from "typescript";
 import {
     fieldSlot,
+    isReadOf,
     literalMembers,
     namedFields,
     usedLocals,
@@ -32,14 +33,6 @@ const isConstant = (
 ): boolean => {
     const read = value && unview(value);
     return read?.kind === "constant" && read.value === expected;
-};
-
-const readsLocal = (
-    value: IrExpression | undefined,
-    local: IrLocal,
-): boolean => {
-    const read = value && unview(value);
-    return read?.kind === "local" && read.local === local;
 };
 
 /** The arguments of a call of the library function `name`. */
@@ -235,7 +228,7 @@ export function mergeDefinedProperties(
             const frozen =
                 next?.kind === "return" &&
                 next.value !== undefined &&
-                readsLocal(frozenArgument(next.value), local);
+                isReadOf(frozenArgument(next.value), local);
             const members = [...defined!.descriptors].map(
                 ([name, descriptor]) => {
                     const given = definition(descriptor, local);

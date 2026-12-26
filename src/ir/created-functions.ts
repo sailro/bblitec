@@ -1,5 +1,5 @@
 /** The functions a pass over the program makes of its own. */
-import type ts from "typescript";
+import ts from "typescript";
 import { freshFunctionId, freshLocalId } from "./model.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 
@@ -76,6 +76,17 @@ export class CreatedFunctions {
             reassigned,
         };
     }
+}
+
+/** The library's `Function`, the type of a closure a pass makes. */
+export function functionType(checker: ts.TypeChecker): ts.Type | undefined {
+    const symbol = checker.resolveName(
+        "Function",
+        undefined,
+        ts.SymbolFlags.Interface,
+        false,
+    );
+    return symbol && checker.getDeclaredTypeOfSymbol(symbol);
 }
 
 /** A read of `local` where `node` stands. */

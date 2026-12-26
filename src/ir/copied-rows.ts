@@ -9,7 +9,7 @@
  * is the one a call gives (`specializeGenerics` runs first).
  */
 import ts from "typescript";
-import { addLiteralLayout, typeFields } from "./literals.js";
+import { addLiteralLayout, isReadOf, typeFields } from "./literals.js";
 import { CreatedFunctions, readLocal } from "./created-functions.js";
 import { unview } from "./model.js";
 import type {
@@ -40,11 +40,6 @@ interface CopyLoop {
     readonly locals: readonly IrLocal[];
 }
 
-const isLocal = (value: IrExpression, local: IrLocal): boolean => {
-    const read = unview(value);
-    return read.kind === "local" && read.local === local;
-};
-
 /** How often `local` is read in what `walk` visits. */
 function reads(
     local: IrLocal,
@@ -74,7 +69,7 @@ function copyLoop(statement: IrStatement): CopyLoop | undefined {
         others.length > 0 ||
         entry?.kind !== "declare" ||
         !entry.initializer ||
-        !isLocal(entry.initializer, statement.local) ||
+        !isReadOf(entry.initializer, statement.local) ||
         key?.kind !== "declare" ||
         value?.kind !== "declare" ||
         store?.kind !== "expression" ||
@@ -85,7 +80,7 @@ function copyLoop(statement: IrStatement): CopyLoop | undefined {
         const read = declared.initializer && unview(declared.initializer);
         return (
             read?.kind === "element" &&
-            isLocal(read.object, entry.local) &&
+            isReadOf(read.object, entry.local) &&
             read.index.kind === "constant" &&
             read.index.value === index &&
             !declared.local.captured &&
@@ -99,7 +94,7 @@ function copyLoop(statement: IrStatement): CopyLoop | undefined {
         assign.kind !== "assign" ||
         assign.operator !== undefined ||
         assign.target.kind !== "element" ||
-        !isLocal(assign.target.index, key.local)
+        !isReadOf(assign.target.index, key.local)
     )
         return undefined;
     const record = unview(assign.target.object);
@@ -153,7 +148,7 @@ function storedOf(
                     read.callee.name === "Array.isArray" &&
                     only &&
                     others.length === 0 &&
-                    isLocal(only.value, value) &&
+                    isReadOf(only.value, value) &&
                     typeName() !== undefined
                     ? checker.isArrayType(member) || checker.isTupleType(member)
                     : undefined;
@@ -171,7 +166,7 @@ function storedOf(
                 const name = typeName();
                 if (name === undefined) return undefined;
                 if (
-                    isLocal(left, value) &&
+                    isReadOf(left, value) &&
                     (read.right.value === null ||
                         read.right.value === undefined)
                 ) {
@@ -183,7 +178,7 @@ function storedOf(
                 }
                 return left.kind === "unary" &&
                     left.operator === "typeof" &&
-                    isLocal(left.operand, value)
+                    isReadOf(left.operand, value)
                     ? (read.right.value === name) === equals
                     : undefined;
             }
@@ -204,7 +199,7 @@ function copiesOnly(made: IrExpression, value: IrLocal): boolean {
     if (made.kind === "array") {
         const [only, ...others] = made.elements;
         return (
-            !!only?.spread && others.length === 0 && isLocal(only.value, value)
+            !!only?.spread && others.length === 0 && isReadOf(only.value, value)
         );
     }
     if (made.kind !== "object-members") return false;
@@ -212,7 +207,7 @@ function copiesOnly(made: IrExpression, value: IrLocal): boolean {
     return (
         only?.kind === "spread" &&
         others.length === 0 &&
-        isLocal(only.value, value)
+        isReadOf(only.value, value)
     );
 }
 
@@ -277,14 +272,14 @@ export function copyRows(program: IrProgram, checker: ts.TypeChecker): void {
             if (
                 absent
                     .map(storedFor)
-                    .some((each) => !each || !isLocal(each, value))
+                    .some((each) => !each || !isReadOf(each, value))
             )
                 return undefined;
             const made = new Set(present.map(storedFor));
             const [only] = made;
             if (made.size === 0) continue;
             if (made.size > 1 || !only) return undefined;
-            if (isLocal(only, value)) continue;
+            if (isReadOf(only, value)) continue;
             if (!copiesOnly(only, value)) return undefined;
             remade.push({ name: property.getName(), held, made: only });
         }
@@ -332,10 +327,10 @@ export function copyRows(program: IrProgram, checker: ts.TypeChecker): void {
             ? store
             : { kind: "if", test: read(held), then: { statements: [store] } };
     };
-    /** Rewrites the first loop of `block` that copies a row; whether it had one. */
-    const copyIn = (fn: IrFunction, block: IrBlock): boolean => {
-        for (const [at, statement] of block.statements.entries()) {
-            const loop = copyLoop(statement);
+    /** Rewrites the loops of `block` that copy a row. */
+    const copyIn = (fn: IrFunction, block: IrBlock): void => {
+        for (let at = 0; at < block.statements.length; at++) {
+            const loop = copyLoop(block.statements[at]!);
             if (!loop) continue;
             const { record, source } = loop;
             const declaredAt = block.statements.findIndex(
@@ -360,7 +355,7 @@ export function copyRows(program: IrProgram, checker: ts.TypeChecker): void {
                 value.kind === "view" &&
                 !isOpenType(checker, value.type) &&
                 checker.isTypeAssignableTo(type, value.type) &&
-                isLocal(value, record);
+                isReadOf(value, record);
             let rows = 0;
             const all = reads(record, (visit) =>
                 walkFunction(fn, (value) => {
@@ -395,9 +390,9 @@ export function copyRows(program: IrProgram, checker: ts.TypeChecker): void {
             rewriteFunction(fn, (value) =>
                 asRow(value) ? readLocal(value.node, row) : undefined,
             );
-            return true;
+            // On the last statement written, the record's declaration gone.
+            at += remade.length - 1;
         }
-        return false;
     };
-    for (const fn of program.functions) while (copyIn(fn, fn.body));
+    for (const fn of program.functions) copyIn(fn, fn.body);
 }
