@@ -18,8 +18,8 @@ import {
     commonSourceDirectory,
     packUnitParts,
     scanCode,
+    type CodeScan,
     sourceUnitStem,
-    unitMaximumWeight,
     type SourceUnit,
 } from "../compiler/source-units.js";
 import {
@@ -2040,15 +2040,33 @@ const DYNAMIC_FORMS_UNIT_BYTES = 250_000;
 /** Where a unit's declarations hold the closure environments, and the native structs. */
 const STRUCT_PHASES = { environment: 1, struct: 1.5 } as const;
 
-/** A generated struct's field, by its name. */
-const REFERENCE_FIELD = /\b(f\d+_\w+|c\d+)(?:\{[^{}]*\}|\s*=[^;]*)?;\s*$/;
+/** A generated struct: a native object's, or the environment of a closure. */
+interface StructPiece {
+    readonly name: string;
+    readonly forward: string;
+    readonly body: string;
+    readonly gcTrace?: string;
+    readonly fields: readonly StructPieceField[];
+}
 
-/** A reference to a generated struct, which a declared type is enough for. */
-const DIRECT_REFERENCE = /bbl::js::Ref<(?:native|env)_\d+>/g;
+interface StructPieceField {
+    readonly name: string;
+    readonly type: string;
+    /** Whether it is the shared cell of a captured variable. */
+    readonly cell: boolean;
+    /** Whether it is a native object, or none: a list or a map of them needs their struct to be made. */
+    readonly direct: boolean;
+    /** Whether it may hold a traced edge: neither a number, a boolean nor a string. */
+    readonly traced: boolean;
+    /**
+     * Whether it is value-initialized: a native container takes no
+     * initializer, which would need the structs it holds complete there.
+     */
+    readonly initialized: boolean;
+}
 
-/** A field that is itself such a reference, or none: a list or a map of them needs the struct to be made. */
-const OWN_REFERENCE =
-    /^\s*(?:std::optional<)?bbl::js::Ref<(?:native|env)_\d+>>?\s/;
+/** A reference to a native struct, which a declared type is enough for. */
+const DIRECT_REFERENCE = /bbl::js::Ref<native_\d+>/g;
 
 /** The generated structs code makes, and those it reads whole from a dynamic value or a document. */
 const CONSTRUCTED = /\b((?:native|env)_\d+)\{|\bmake_ref<(native_\d+)>/g;
@@ -2446,32 +2464,27 @@ class ProgramEmitter {
 
         const emptyTemplates = (): ReadonlySet<string> => new Set();
         const zeroTemplateWeight = (): number => 0;
-        const moduleParts = [...moduleGroups].map(([key, group]) => {
-            // Fast-path: each identifier token consumes >= 1 char, so totalChars < unitMaximumWeight
-            // guarantees the scanned token weight is below the split threshold.
-            const totalChars = group.pieces.reduce(
-                (sum, p) => sum + p.lines.reduce((s, l) => s + l.length + 1, 0),
-                0,
-            );
-            if (totalChars < unitMaximumWeight || group.pieces.length <= 1) {
-                return { key, source: group.source, parts: [group.pieces] };
+        const scans = new Map<UnitPiece, CodeScan>();
+        const scanOf = (piece: UnitPiece): CodeScan => {
+            let scan = scans.get(piece);
+            if (!scan) {
+                scan = scanCode(piece.lines.join("\n"));
+                scans.set(piece, scan);
             }
-            const scanned = group.pieces.map((piece) => ({
-                piece,
-                scan: scanCode(piece.lines.join("\n")),
-            }));
-            const packed = packUnitParts(
-                scanned,
-                emptyTemplates,
-                zeroTemplateWeight,
-                false,
-            );
-            return {
+            return scan;
+        };
+        const moduleParts = [...moduleGroups].map(
+            ([key, { source, pieces }]) => ({
                 key,
-                source: group.source,
-                parts: packed.map((part) => part.map((item) => item.piece)),
-            };
-        });
+                source,
+                parts: packUnitParts(
+                    pieces.map((piece) => ({ piece, scan: scanOf(piece) })),
+                    emptyTemplates,
+                    zeroTemplateWeight,
+                    false,
+                ).map((part) => part.map(({ piece }) => piece)),
+            }),
+        );
 
         const canSplit =
             moduleParts.length > 1 ||
@@ -2971,16 +2984,17 @@ class ProgramEmitter {
             readonly names: readonly string[];
             readonly text: string;
             readonly always?: boolean;
+            readonly struct?: StructPiece;
         }
         const declEntries: DeclEntry[] = [];
         const addDecl = (
             phase: number,
             names: readonly string[],
             text: string,
-            always = false,
+            facts: Pick<DeclEntry, "always" | "struct"> = {},
         ): void => {
             if (!text) return;
-            declEntries.push({ phase, names, text, always });
+            declEntries.push({ phase, names, text, ...facts });
         };
 
         // Phases 0, 1, 1.5, 2: closure environments and native structs (forward decl, body, gc_trace).
@@ -2997,7 +3011,7 @@ class ProgramEmitter {
         ] as const)
             for (const piece of pieces) {
                 addDecl(0, [piece.name], piece.forward);
-                addDecl(phase, [piece.name], piece.body);
+                addDecl(phase, [piece.name], piece.body, { struct: piece });
             }
         // What traces a struct, and what boxed structs and functions answer,
         // is defined once, in units of its own (`dynamicForms`).
@@ -3122,9 +3136,6 @@ class ProgramEmitter {
                 else byName.set(name, [i]);
             }
         }
-        const isStruct = ({ phase }: DeclEntry): boolean =>
-            phase === STRUCT_PHASES.environment ||
-            phase === STRUCT_PHASES.struct;
         /**
          * What a declaration reaches: `whole` where it names a type, and,
          * of a struct's field holding a reference, the forward declaration
@@ -3182,10 +3193,11 @@ class ProgramEmitter {
         const declReach = declEntries.map((entryDecl): DeclReach => {
             const targetsOf = (text: string): number[] =>
                 declaring([...scanCode(text).identifiers]);
+            const { struct } = entryDecl;
             // A forward declaration names its type alone.
             if (entryDecl.phase === 0)
                 return { whole: [], named: [], identifiers: [], ...nothing };
-            if (!isStruct(entryDecl)) {
+            if (!struct) {
                 const identifiers = [...scanCode(entryDecl.text).identifiers];
                 return {
                     ...nothing,
@@ -3195,26 +3207,20 @@ class ProgramEmitter {
                     ...madeIn(entryDecl.text),
                 };
             }
-            const whole = new Set<number>();
+            const whole = new Set(declaring(entryDecl.names));
             const contained = new Set<number>();
             const allReferenced = new Set<number>();
             const named: [string, number[]][] = [];
-            for (const line of entryDecl.text.split("\n")) {
-                const field = REFERENCE_FIELD.exec(line);
-                const targets = targetsOf(line);
-                if (!field) {
-                    for (const target of targets) whole.add(target);
-                    continue;
-                }
-                const rest = line.replaceAll(DIRECT_REFERENCE, "");
-                const held = new Set(rest === line ? targets : targetsOf(rest));
+            for (const { name, type, direct } of struct.fields) {
+                const targets = targetsOf(type);
+                const rest = type.replaceAll(DIRECT_REFERENCE, "");
+                const held = new Set(rest === type ? targets : targetsOf(rest));
                 const referenced: number[] = [];
                 for (const target of targets)
                     if (held.has(target) || declEntries[target]!.phase === 0)
                         whole.add(target);
                     else referenced.push(target);
                 if (referenced.length === 0) continue;
-                const direct = OWN_REFERENCE.test(line);
                 // A captured reference is read by the closure's function,
                 // whose prototype names its type; making the closure needs
                 // what a captured list refers to.
@@ -3222,7 +3228,7 @@ class ProgramEmitter {
                     if (!direct) for (const each of referenced) whole.add(each);
                     continue;
                 }
-                named.push([field[1]!, referenced]);
+                named.push([name, referenced]);
                 for (const each of referenced) {
                     allReferenced.add(each);
                     if (!direct) contained.add(each);
@@ -3239,7 +3245,10 @@ class ProgramEmitter {
                 fills: [],
             };
         });
-        const selectDecls = (lines: readonly string[]): string[] => {
+        const selectDecls = (
+            lines: readonly string[],
+            scans: readonly CodeScan[],
+        ): string[] => {
             const selected = new Set<number>(alwaysSelected);
             const queue: number[] = [...alwaysSelected];
             const select = (targets: readonly number[]): void => {
@@ -3259,7 +3268,7 @@ class ProgramEmitter {
                 waiting.delete(ident);
             };
             const structNamed = (ident: string): number | undefined =>
-                byName.get(ident)?.find((each) => isStruct(declEntries[each]!));
+                byName.get(ident)?.find((each) => declEntries[each]!.struct);
             const made = new Set<string>();
             const read = new Set<number>();
             const readWhole = (struct: number | undefined): void => {
@@ -3267,7 +3276,7 @@ class ProgramEmitter {
                 read.add(struct);
                 select([struct]);
                 for (const each of declReach[struct]!.referenced)
-                    if (isStruct(declEntries[each]!)) readWhole(each);
+                    if (declEntries[each]!.struct) readWhole(each);
                     else select([each]);
             };
             const filled = new Set<string>();
@@ -3291,12 +3300,12 @@ class ProgramEmitter {
                 }
                 for (const ident of code.reads) readWhole(structNamed(ident));
             };
-            const code = lines.join("\n");
-            for (const ident of scanCode(code).identifiers) {
-                name(ident);
-                select(byName.get(ident) ?? []);
-            }
-            makes(madeIn(code));
+            for (const { identifiers } of scans)
+                for (const ident of identifiers) {
+                    name(ident);
+                    select(byName.get(ident) ?? []);
+                }
+            makes(madeIn(lines.join("\n")));
             while (queue.length > 0) {
                 const reach = declReach[queue.pop()!]!;
                 reach.identifiers.forEach(name);
@@ -3388,20 +3397,25 @@ class ProgramEmitter {
             ...chunkedResetHelper("reset_shared_globals", this.globalResets()),
             `void reset_shared_caches() { ${sharedSites.length > 0 ? `${sharedCachesName}::reset(); ` : ""}}`,
         ];
+        // `own`: the unit's lines before its pieces'.
         const unitCpp = (
             path: string,
-            headers: readonly string[],
-            lines: readonly string[],
-        ): string =>
-            [
+            own: readonly string[],
+            pieces: readonly UnitPiece[] = [],
+        ): string => {
+            const lines = [...own, ...pieces.flatMap((piece) => piece.lines)];
+            return [
                 "// Generated by bblitec's IR pipeline. Do not edit.",
                 `#include "${relative(dirname(path), headerPath).replaceAll("\\", "/")}"`,
-                ...headerIncludes(headers),
+                ...headerIncludes(pieces.flatMap((piece) => piece.headers)),
                 "",
                 ...wrapRealm([
                     "namespace bbl_program {",
                     "",
-                    ...selectDecls(lines),
+                    ...selectDecls(lines, [
+                        scanCode(own.join("\n")),
+                        ...pieces.map(scanOf),
+                    ]),
                     "",
                     ...lines,
                     "",
@@ -3409,7 +3423,8 @@ class ProgramEmitter {
                 ]),
                 "",
             ].join("\n");
-        files.set(sharedPath, unitCpp(sharedPath, [], sharedBodyLines));
+        };
+        files.set(sharedPath, unitCpp(sharedPath, sharedBodyLines));
 
         let forms: string[] = [];
         let formsBytes = 0;
@@ -3417,7 +3432,7 @@ class ProgramEmitter {
         const flushForms = (): void => {
             if (forms.length === 0) return;
             const path = uniquePath("sources/_dynamic", formsUnits++);
-            files.set(path, unitCpp(path, [], forms));
+            files.set(path, unitCpp(path, forms));
             sourceUnits.push({
                 source: manifestSource,
                 path,
@@ -3435,19 +3450,19 @@ class ProgramEmitter {
         flushForms();
 
         for (const unit of plannedUnits) {
-            const unitBodyLines = [
-                ...unit.localCaches.decls,
-                ...(unit.resetName
-                    ? [`void ${unit.resetName}() { ${unit.localCaches.reset} }`]
-                    : []),
-                ...unit.pieces.flatMap((p) => p.lines),
-            ];
             files.set(
                 unit.path,
                 unitCpp(
                     unit.path,
-                    unit.pieces.flatMap((piece) => piece.headers),
-                    unitBodyLines,
+                    [
+                        ...unit.localCaches.decls,
+                        ...(unit.resetName
+                            ? [
+                                  `void ${unit.resetName}() { ${unit.localCaches.reset} }`,
+                              ]
+                            : []),
+                    ],
+                    unit.pieces,
                 ),
             );
             sourceUnits.push({
@@ -3465,6 +3480,7 @@ class ProgramEmitter {
                       : "        bbl_program::entry();",
               )
             : "\nint main() { return bbl::ir::run(&bbl_program::entry); }\n";
+        const mainLines = [...entryBodyLines, mainText];
         const mainCpp = [
             "// Generated by bblitec's IR pipeline. Do not edit.",
             `#include "${headerPath}"`,
@@ -3476,7 +3492,7 @@ class ProgramEmitter {
                 ...(frame?.scene ? [frame.scene] : []),
                 "namespace bbl_program {",
                 "",
-                ...selectDecls([...entryBodyLines, mainText]),
+                ...selectDecls(mainLines, [scanCode(mainLines.join("\n"))]),
                 "void reset_shared_globals();",
                 "void reset_shared_caches();",
                 ...unitResetNames.map((name) => `void ${name}();`),
@@ -16495,61 +16511,90 @@ class ProgramEmitter {
         );
     }
 
-    /**
-     * The native structs, declared first since their fields reference each
-     * other; one whose fields reference others traces them.
-     */
-    private nativeStructPieces(): {
-        readonly name: string;
-        readonly forward: string;
-        readonly body: string;
-        readonly gcTrace?: string;
-    }[] {
+    /** The field `name` of a generated struct, holding a `kind`, or the cell of type `cell` that does. */
+    private structPieceField(
+        name: string,
+        kind: Held,
+        cell?: string,
+    ): StructPieceField {
+        const plain = cell === undefined;
+        return {
+            name,
+            type: cell ?? this.heldType(kind),
+            cell: !plain,
+            direct:
+                plain &&
+                structOf(optionalOf(kind)?.value ?? kind) !== undefined,
+            traced:
+                !plain ||
+                (kind !== "number" && kind !== "boolean" && kind !== "string"),
+            initialized: plain && !nativeHeld(kind),
+        };
+    }
+
+    /** The struct `name`: `before`, its fields, `after`; one whose fields hold traced edges traces them. */
+    private structPiece(
+        name: string,
+        fields: readonly StructPieceField[],
+        before: readonly string[],
+        after: readonly string[],
+    ): StructPiece {
+        const traced = fields.filter((field) => field.traced);
+        const head = "gc_trace(const bbl::js::TraceVisitor& visitor) const";
+        return {
+            name,
+            fields,
+            forward: `struct ${name};`,
+            body: [
+                `struct ${name} {`,
+                ...before,
+                ...fields.map(
+                    (field) =>
+                        `    ${field.type} ${field.name}${field.initialized ? "{}" : ""};`,
+                ),
+                ...after,
+                ...(traced.length > 0 ? [`    void ${head};`] : []),
+                "};",
+            ].join("\n"),
+            ...(traced.length > 0
+                ? {
+                      gcTrace: `inline void ${name}::${head} { ${traced.map((field) => `visitor(${field.name});`).join(" ")} }`,
+                  }
+                : {}),
+        };
+    }
+
+    /** The native structs, declared first since their fields reference each other. */
+    private nativeStructPieces(): StructPiece[] {
         return [...this.nativeStructs.values()].map((struct) => {
-            const name = `native_${struct.id}`;
-            const fields = struct.fields.flatMap((field, index) =>
-                isElidedNeverSetField(struct, field)
-                    ? []
-                    : [
-                          {
-                              cpp: nativeFieldName(field.name, index),
-                              held: this.storedHeld(field.representation),
-                          },
-                      ],
-            );
-            const traced = this.tracedFields(struct);
-            return {
-                name,
-                forward: `struct ${name};`,
-                body: [
-                    `struct ${name} {`,
+            const boxed = this.boxedStructs.has(struct.id);
+            return this.structPiece(
+                `native_${struct.id}`,
+                struct.fields.flatMap((field, index) =>
+                    isElidedNeverSetField(struct, field)
+                        ? []
+                        : [
+                              this.structPieceField(
+                                  nativeFieldName(field.name, index),
+                                  this.storedHeld(field.representation),
+                              ),
+                          ],
+                ),
+                [
                     // Data gives a place of it no absent value (`read_document`).
                     ...(this.readStructs.has(struct.id) &&
                     struct.absent === "none"
                         ? ["    using never_absent = void;"]
                         : []),
-                    ...(this.boxedStructs.has(struct.id)
-                        ? [
-                              // What its reference is in a dynamic place (`box_native`).
-                              ...(struct.absent === "null"
-                                  ? [
-                                        "    static constexpr bool absent_null = true;",
-                                    ]
-                                  : []),
-                              ...(struct.length !== undefined
-                                  ? [
-                                        "    static constexpr bool is_tuple = true;",
-                                    ]
-                                  : []),
-                          ]
+                    // What its reference is in a dynamic place (`box_native`).
+                    ...(boxed && struct.absent === "null"
+                        ? ["    static constexpr bool absent_null = true;"]
                         : []),
-                    // A struct is made value-initialized; a native container
-                    // field takes no initializer of its own, which would
-                    // need the structs it holds complete here.
-                    ...fields.map(
-                        (field) =>
-                            `    ${this.heldType(field.held)} ${field.cpp}${nativeHeld(field.held) ? "" : "{}"};`,
-                    ),
+                    ...(boxed && struct.length !== undefined
+                        ? ["    static constexpr bool is_tuple = true;"]
+                        : []),
+                ],
+                [
                     // Its own keys, in order (`IrNativeStruct.keyed`).
                     ...(struct.keyed
                         ? [
@@ -16557,19 +16602,8 @@ class ProgramEmitter {
                           ]
                         : []),
                     ...(struct.frozen ? ["    bool frozen_ = false;"] : []),
-                    ...(traced.length > 0
-                        ? [
-                              "    void gc_trace(const bbl::js::TraceVisitor& visitor) const;",
-                          ]
-                        : []),
-                    "};",
-                ].join("\n"),
-                ...(traced.length > 0
-                    ? {
-                          gcTrace: `inline void ${name}::gc_trace(const bbl::js::TraceVisitor& visitor) const { ${traced.map((field) => `visitor(${field});`).join(" ")} }`,
-                      }
-                    : {}),
-            };
+                ],
+            );
         });
     }
 
@@ -16703,64 +16737,26 @@ class ProgramEmitter {
      * Nominal closure-environment structs (`env_N`), topologically ordered so
      * any environment embedded by value precedes its container.
      */
-    private closureEnvPieces(): {
-        readonly name: string;
-        readonly forward: string;
-        readonly body: string;
-        readonly gcTrace?: string;
-    }[] {
-        interface EnvField {
-            readonly name: string;
-            readonly type: string;
-            readonly traced: boolean;
-            readonly braceInit: boolean;
-            readonly byValueDeps: readonly number[];
-        }
-        const computed = new Map<number, readonly EnvField[]>();
-        const fieldsOf = (fnIndex: number): readonly EnvField[] => {
+    private closureEnvPieces(): StructPiece[] {
+        const computed = new Map<number, readonly StructPieceField[]>();
+        const fieldsOf = (fnIndex: number): readonly StructPieceField[] => {
             const existing = computed.get(fnIndex);
             if (existing) return existing;
             const fn = this.closureFunction(fnIndex);
-            const fields: EnvField[] = [];
-            for (const [index, local] of this.cellCaptures(fn).entries()) {
-                const celled = this.celled(local);
-                const localHeld = this.localHeld(local);
-                const type = this.cellType(local);
-                const traced =
-                    celled ||
-                    (localHeld !== "number" &&
-                        localHeld !== "boolean" &&
-                        localHeld !== "string");
-                const byValueDeps: number[] = [];
-                if (!celled) {
-                    // Only by-value embeddings (not behind `Ref<Binding<...>>`) require a complete type.
-                    const stripped = type.replace(
-                        /bbl::js::Ref<bbl::ir::Binding<[^>]*>>/g,
-                        "",
-                    );
-                    for (const match of stripped.matchAll(/\benv_(\d+)\b/g)) {
-                        const dep = Number(match[1]);
-                        if (dep !== fnIndex) byValueDeps.push(dep);
-                    }
-                }
-                fields.push({
-                    name: `c${index}`,
-                    type,
-                    traced,
-                    braceInit: !celled && !nativeHeld(localHeld),
-                    byValueDeps,
-                });
-            }
-            if (this.withSelf.has(fn) && this.lexicalThis(fn)) {
-                const selfHeld = this.selfHeld(fn);
-                fields.push({
-                    name: `c${fields.length}`,
-                    type: this.heldType(selfHeld),
-                    traced: true,
-                    braceInit: !nativeHeld(selfHeld),
-                    byValueDeps: [],
-                });
-            }
+            const fields = this.cellCaptures(fn).map((local, index) =>
+                this.structPieceField(
+                    `c${index}`,
+                    this.localHeld(local),
+                    this.celled(local) ? this.cellType(local) : undefined,
+                ),
+            );
+            if (this.withSelf.has(fn) && this.lexicalThis(fn))
+                fields.push(
+                    this.structPieceField(
+                        `c${fields.length}`,
+                        this.selfHeld(fn),
+                    ),
+                );
             computed.set(fnIndex, fields);
             return fields;
         };
@@ -16775,10 +16771,12 @@ class ProgramEmitter {
         const visit = (fnIndex: number): void => {
             if (visited.has(fnIndex) || visiting.has(fnIndex)) return;
             visiting.add(fnIndex);
-            for (const field of fieldsOf(fnIndex)) {
-                for (const dep of field.byValueDeps) {
-                    if (this.usedClosureEnvs.has(dep)) visit(dep);
-                }
+            for (const { type, cell } of fieldsOf(fnIndex)) {
+                // A cell's type needs no complete environment.
+                if (cell) continue;
+                for (const [, dep] of type.matchAll(/\benv_(\d+)\b/g))
+                    if (this.usedClosureEnvs.has(Number(dep)))
+                        visit(Number(dep));
             }
             visiting.delete(fnIndex);
             visited.add(fnIndex);
@@ -16798,36 +16796,19 @@ class ProgramEmitter {
                       `    [[nodiscard]] friend bool operator==(const ${name}& left, const ${name}& right) noexcept { return left.id == right.id; }`,
                   ]
                 : [];
-            const traced = fields
-                .filter((field) => field.traced)
-                .map((field) => field.name);
-            return {
+            if (fields.length === 0 && identity.length === 0)
+                return {
+                    name,
+                    fields,
+                    forward: `struct ${name};`,
+                    body: `struct ${name} { using js_function = void; std::uint8_t empty = 0; };`,
+                };
+            return this.structPiece(
                 name,
-                forward: `struct ${name};`,
-                body:
-                    fields.length === 0 && identity.length === 0
-                        ? `struct ${name} { using js_function = void; std::uint8_t empty = 0; };`
-                        : [
-                              `struct ${name} {`,
-                              "    using js_function = void;",
-                              ...fields.map(
-                                  (field) =>
-                                      `    ${field.type} ${field.name}${field.braceInit ? "{}" : ""};`,
-                              ),
-                              ...identity,
-                              ...(traced.length > 0
-                                  ? [
-                                        "    void gc_trace(const bbl::js::TraceVisitor& visitor) const;",
-                                    ]
-                                  : []),
-                              "};",
-                          ].join("\n"),
-                ...(traced.length > 0
-                    ? {
-                          gcTrace: `inline void ${name}::gc_trace(const bbl::js::TraceVisitor& visitor) const { ${traced.map((field) => `visitor(${field});`).join(" ")} }`,
-                      }
-                    : {}),
-            };
+                fields,
+                ["    using js_function = void;"],
+                identity,
+            );
         });
     }
 
@@ -16888,17 +16869,6 @@ class ProgramEmitter {
             ...members.map((p) => p.prototypes),
         ];
         return { before, after: members.map((p) => p.body) };
-    }
-
-    /** The members of a native struct that may hold a traced edge: neither numbers, booleans nor strings. */
-    private tracedFields(struct: IrNativeStruct): string[] {
-        return struct.fields.flatMap((field, index) => {
-            if (isElidedNeverSetField(struct, field)) return [];
-            const kind = this.storedHeld(field.representation);
-            return kind === "number" || kind === "boolean" || kind === "string"
-                ? []
-                : [nativeFieldName(field.name, index)];
-        });
     }
 
     /**
