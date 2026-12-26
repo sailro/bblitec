@@ -1129,6 +1129,19 @@ interface Operand extends Spelled {
     readonly assigns?: ReadonlySet<IrLocal>;
 }
 
+/** A call dispatched over the targets its callee may be. */
+interface Dispatch {
+    readonly args: readonly IrArgument[];
+    /** The arguments as the site holds them, and their C++ where a target is called. */
+    readonly operands: readonly Operand[];
+    readonly values: readonly string[];
+    /** What the site gives, which each branch returns. */
+    readonly result: Held;
+    /** Whether its targets give their settled results (their `_async` bodies). */
+    readonly settled: boolean;
+    readonly node: ts.Node;
+}
+
 interface JumpTarget {
     readonly kind: "loop" | "switch" | "labeled";
     readonly label: string | undefined;
@@ -19477,7 +19490,10 @@ class ProgramEmitter {
             ? heldPromise(this.settledHeld(targets[0]!.fn))
             : this.heldOf(site);
         const returnType = this.heldType(result);
-        const canFallbackDynamic = this.crossesDynamicCall(argOperands, result);
+        // Whether the site may call a method no target is, dynamically.
+        const dynamic =
+            this.crossesDynamicCall(argOperands, result) &&
+            (speculative || !this.storage.sealedMethod(site));
         if (speculative) {
             targets = this.speculativeClosureTargets(
                 targets,
@@ -19503,8 +19519,7 @@ class ProgramEmitter {
                 targets,
                 result,
                 settledTargets,
-                canFallbackDynamic &&
-                    (speculative || !this.storage.sealedMethod(site)),
+                dynamic,
                 site,
             );
         const receiverChecked: Operand = {
@@ -19538,39 +19553,36 @@ class ProgramEmitter {
                 : undefined;
         const cache =
             directSealed || sealedClosureSlot ? "" : this.cache("MethodCache");
-        const { operands: normalizedArgs, bindOnce: closedBindOnce } =
-            this.bindOmittedArguments(argOperands, targets, node);
+        const { operands, bindOnce } = this.bindOmittedArguments(
+            argOperands,
+            targets,
+            node,
+        );
         return this.sequenced(
-            [receiverChecked, ...normalizedArgs],
+            [receiverChecked, ...operands],
             ([receiverValue, ...values]) => {
-                const buildPassed = (fn: IrFunction): string[] =>
-                    this.targetArguments(
-                        fn,
-                        args,
-                        normalizedArgs,
-                        values,
-                        node,
-                    );
+                const dispatch: Dispatch = {
+                    args,
+                    operands,
+                    values,
+                    result,
+                    settled: settledTargets,
+                    node,
+                };
                 if (directSealed && sealedSingle) {
-                    const fn = sealedSingle.fn;
-                    const fnName = this.functionNames.get(fn)!;
-                    const passed = buildPassed(fn);
-                    const isSettled = settledTargets;
-                    const branchResult = isSettled
-                        ? result
-                        : held(this.resultRepresentation(fn));
-                    const selfArg =
-                        sealedSingle.kind === "class-method" ||
-                        (this.withSelf.has(fn) && !this.lexicalThis(fn))
-                            ? [receiverValue!]
-                            : [];
-                    const call = `${fnName}${isSettled ? "_async" : ""}(${[...selfArg, ...passed].join(", ")})`;
-                    const expr =
-                        selfArg.length === 0
-                            ? `(static_cast<void>(${receiverValue!}), ${call})`
-                            : call;
+                    const { fn, kind } = sealedSingle;
+                    const takesSelf =
+                        kind === "class-method" ||
+                        (this.withSelf.has(fn) && !this.lexicalThis(fn));
+                    const call = this.targetCall(
+                        fn,
+                        takesSelf ? [receiverValue!] : [],
+                        dispatch,
+                    );
                     return {
-                        cpp: this.convert(expr, branchResult, result, node),
+                        cpp: takesSelf
+                            ? call
+                            : `(static_cast<void>(${receiverValue!}), ${call})`,
                         held: result,
                     };
                 }
@@ -19578,57 +19590,36 @@ class ProgramEmitter {
                     this.taggedClosureBranch(
                         fn,
                         { guarded, env: "env", self: "object" },
-                        args,
-                        normalizedArgs,
-                        values,
-                        result,
-                        settledTargets,
-                        node,
+                        dispatch,
                     );
-                if (sealedClosureSlot && sealedSingle?.kind === "closure") {
+                if (sealedClosureSlot && sealedSingle)
                     return {
-                        cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { ${closureBranch(sealedSingle.fn, `bbl::ir::field_in(object, ${sealedClosureSlot}, ${key})`)} throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call."); }(${receiverValue!})`,
+                        cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { ${this.dispatched([closureBranch(sealedSingle.fn, `bbl::ir::field_in(object, ${sealedClosureSlot}, ${key})`)], dispatch, undefined)} }(${receiverValue!})`,
                         held: result,
                     };
-                }
-                const branches: string[] = [];
-                for (const target of targets) {
-                    const fn = target.fn;
-                    if (target.kind === "class-method") {
-                        const fnName = this.functionNames.get(fn)!;
-                        const isSettled = settledTargets;
-                        const branchResult = isSettled
-                            ? result
-                            : held(this.resultRepresentation(fn));
-                        branches.push(
-                            this.guardedMethod(
-                                fn,
-                                "object",
-                                (self) =>
-                                    this.convert(
-                                        `${fnName}${isSettled ? "_async" : ""}(${[self, ...buildPassed(fn)].join(", ")})`,
-                                        branchResult,
-                                        result,
-                                        node,
-                                    ),
-                                `resolved_.thunk == &${fnName}_thunk`,
-                            ),
-                        );
-                    } else {
-                        branches.push(closureBranch(fn, "resolved_"));
-                    }
-                }
-                const fallback =
-                    canFallbackDynamic &&
-                    (speculative || !this.storage.sealedMethod(site))
-                        ? `return ${this.convert(`bbl::ir::call_resolved_method(resolved_, object, ${this.argumentPack(values.map((val, index) => ({ cpp: this.convert(val, normalizedArgs[index]!.held, "value", node, normalizedArgs[index]!.absent), spread: false })))})`, "value", result, node)};`
-                        : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`;
+                const branches = targets.map(({ fn, kind }) =>
+                    kind === "class-method"
+                        ? this.guardedMethod(
+                              fn,
+                              "object",
+                              (self) => this.targetCall(fn, [self], dispatch),
+                              `resolved_.thunk == &${this.functionNames.get(fn)!}_thunk`,
+                          )
+                        : closureBranch(fn, "resolved_"),
+                );
                 return {
-                    cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { const auto resolved_ = bbl::ir::resolve_method(object, ${key}, ${cache}); ${branches.join(" ")} ${fallback} }(${receiverValue!})`,
+                    cpp: `[&](const bbl::ir::Value& object) -> ${returnType} { const auto resolved_ = bbl::ir::resolve_method(object, ${key}, ${cache}); ${this.dispatched(
+                        branches,
+                        dispatch,
+                        dynamic
+                            ? (pack) =>
+                                  `bbl::ir::call_resolved_method(resolved_, object, ${pack})`
+                            : undefined,
+                    )} }(${receiverValue!})`,
                     held: result,
                 };
             },
-            closedBindOnce,
+            bindOnce,
         );
     }
 
@@ -19654,26 +19645,27 @@ class ProgramEmitter {
             member: (typeof members)[number],
             values: readonly string[],
         ): string => {
-            const passed = (fn: IrFunction): string[] =>
-                this.targetArguments(fn, args, operands, values, node);
-            if (member.method) {
-                const fn = member.method;
-                const given = settled
-                    ? result
-                    : held(this.resultRepresentation(fn));
-                return `return ${this.convert(`${this.functionNames.get(fn)!}${settled ? "_async" : ""}(${["object", ...passed(fn)].join(", ")})`, given, result, node)};`;
-            }
+            const dispatch: Dispatch = {
+                args,
+                operands,
+                values,
+                result,
+                settled,
+                node,
+            };
+            if (member.method)
+                return `return ${this.targetCall(member.method, ["object"], dispatch)};`;
             if (!member.field)
                 return "static_cast<void>(object); bbl::js::throw_not_a_function();";
             const { cpp: called, held: function_ } = member.field;
             const closure = closureOf(function_);
             if (closure !== undefined) {
                 const fn = this.closureFunction(closure);
-                return `return ${this.convert(`${this.functionNames.get(fn)!}(${[...this.closureEnvArgs(fn, `(&${called})`), ...passed(fn)].join(", ")})`, held(this.resultRepresentation(fn)), result, node)};`;
+                return `return ${this.targetCall(fn, this.closureEnvArgs(fn, `(&${called})`), { ...dispatch, settled: false })};`;
             }
             const reference = functionRefOf(function_);
             if (reference)
-                return `return ${this.convert(`${called}(${this.referenceArguments(reference, operands, values, node)})`, reference.result, result, node)};`;
+                return `return ${this.convert(`${called}(${this.referenceArguments(reference, dispatch)})`, reference.result, result, node)};`;
             const self = this.methodReceiver(
                 site,
                 {
@@ -19689,34 +19681,18 @@ class ProgramEmitter {
                           this.taggedClosureBranch(
                               target.fn,
                               { guarded: called, env: "env", self },
-                              args,
-                              operands,
-                              values,
-                              result,
-                              settled,
-                              node,
+                              dispatch,
                           ),
                       ]
                     : [],
             );
-            const pack = (): string =>
-                this.argumentPack(
-                    values.map((value, index) => ({
-                        cpp: this.convert(
-                            value,
-                            operands[index]!.held,
-                            "value",
-                            node,
-                            operands[index]!.absent,
-                        ),
-                        spread: false,
-                    })),
-                );
-            return `${branches.join(" ")} ${
+            return this.dispatched(
+                branches,
+                dispatch,
                 dynamic
-                    ? `return ${this.convert(`bbl::ir::call(${called}, ${self}, ${pack()})`, "value", result, node)};`
-                    : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`
-            }`;
+                    ? (pack) => `bbl::ir::call(${called}, ${self}, ${pack})`
+                    : undefined,
+            );
         };
         const returned = this.heldType(result);
         const absent = variantOf(receiver.held)?.absent ?? "none";
@@ -19826,12 +19802,10 @@ class ProgramEmitter {
         return shared && functionRefOf(held(shared));
     }
 
-    /** The arguments a `FunctionRef` takes from a site's (`values` their C++, held as `operands`), undefined for a missing one. */
+    /** The arguments a `FunctionRef` takes from a site's, undefined for a missing one. */
     private referenceArguments(
         reference: NonNullable<ReturnType<typeof functionRefOf>>,
-        operands: readonly Operand[],
-        values: readonly string[],
-        node: ts.Node,
+        { operands, values, node }: Dispatch,
     ): string {
         return reference.parameters
             .map((kind, index) =>
@@ -19849,16 +19823,30 @@ class ProgramEmitter {
     }
 
     /**
-     * A dispatch target's parameters from a site's arguments (`values`
-     * their C++, held as `argOperands`): each as its parameter holds it, a
-     * default's absence, undefined for a missing one.
+     * The body of a dispatch target called with the site's arguments after
+     * `leading` (its environment, its receiver), as the site's result.
+     */
+    private targetCall(
+        fn: IrFunction,
+        leading: readonly string[],
+        dispatch: Dispatch,
+    ): string {
+        const { settled, result, node } = dispatch;
+        return this.convert(
+            `${this.functionNames.get(fn)!}${settled ? "_async" : ""}(${[...leading, ...this.targetArguments(fn, dispatch)].join(", ")})`,
+            settled ? result : held(this.resultRepresentation(fn)),
+            result,
+            node,
+        );
+    }
+
+    /**
+     * A dispatch target's parameters from a site's arguments: each as its
+     * parameter holds it, a default's absence, undefined for a missing one.
      */
     private targetArguments(
         fn: IrFunction,
-        args: readonly IrArgument[],
-        argOperands: readonly Operand[],
-        values: readonly string[],
-        node: ts.Node,
+        { args, operands, values, node }: Dispatch,
     ): string[] {
         return fn.parameters.map((parameter, index) => {
             const paramKind = this.localHeld(parameter.local);
@@ -19875,7 +19863,7 @@ class ProgramEmitter {
                     ? "std::nullopt"
                     : this.undefinedAs(paramKind, node);
             }
-            const argOperand = argOperands[index]!;
+            const argOperand = operands[index]!;
             const argVal = values[index]!;
             const mode = this.defaultedArgumentMode(
                 parameter,
@@ -19916,10 +19904,9 @@ class ProgramEmitter {
     /**
      * A tagged closure target's guarded direct call: where `guarded` (a
      * function value or a resolved method) is `fn`'s closure, its typed
-     * body run over that closure's environment (bound as `env`) with the
-     * site's arguments (`operands`, `values` their C++), `self` its receiver
-     * where it takes one, returned as `result`. A closure a `FunctionRef`
-     * holds is called through it, as are the others it holds.
+     * body run over that closure's environment (bound as `env`), `self` its
+     * receiver where it takes one. A closure a `FunctionRef` holds is called
+     * through it, as are the others it holds.
      */
     private taggedClosureBranch(
         fn: IrFunction,
@@ -19928,19 +19915,15 @@ class ProgramEmitter {
             readonly env: string;
             readonly self: string;
         },
-        args: readonly IrArgument[],
-        operands: readonly Operand[],
-        values: readonly string[],
-        result: Held,
-        settled: boolean,
-        node: ts.Node,
+        dispatch: Dispatch,
     ): string {
-        const branch = (type: string, tag: string, call: string, given: Held) =>
-            `if ([[maybe_unused]] auto ${site.env} = bbl::ir::calls_tagged_closure<${type}>(${site.guarded}, ${tag})) return ${this.convert(call, given, result, node)};`;
+        const branch = (type: string, tag: string, call: string) =>
+            `if ([[maybe_unused]] auto ${site.env} = bbl::ir::calls_tagged_closure<${type}>(${site.guarded}, ${tag})) return ${call};`;
         const shared = this.storage.functionReference(fn);
         const kind = shared && held(shared);
         const reference = kind && functionRefOf(kind);
         if (kind && reference) {
+            const { result, node } = dispatch;
             const type = this.heldType(kind);
             this.reachesDynamic(
                 kind,
@@ -19949,21 +19932,65 @@ class ProgramEmitter {
             return branch(
                 type,
                 `function_tag(std::type_identity<${type}>{})`,
-                `(*${site.env}.env)(${this.referenceArguments(reference, operands, values, node)})`,
-                reference.result,
+                this.convert(
+                    `(*${site.env}.env)(${this.referenceArguments(reference, dispatch)})`,
+                    reference.result,
+                    result,
+                    node,
+                ),
             );
         }
-        const passed = this.targetArguments(fn, args, operands, values, node);
-        const fnName = this.functionNames.get(fn)!;
-        const branchResult = settled
-            ? result
-            : held(this.resultRepresentation(fn));
-        const envType = this.closureEnvType(fn);
-        const envArgs = this.closureEnvArgs(fn, site.env);
-        const selfArg =
-            this.withSelf.has(fn) && !this.lexicalThis(fn) ? [site.self] : [];
-        const call = `${fnName}${settled ? "_async" : ""}(${[...envArgs, ...selfArg, ...passed].join(", ")})`;
-        return branch(envType, `&${fnName}_tag`, call, branchResult);
+        return branch(
+            this.closureEnvType(fn),
+            `&${this.functionNames.get(fn)!}_tag`,
+            this.targetCall(
+                fn,
+                [
+                    ...this.closureEnvArgs(fn, site.env),
+                    ...(this.withSelf.has(fn) && !this.lexicalThis(fn)
+                        ? [site.self]
+                        : []),
+                ],
+                dispatch,
+            ),
+        );
+    }
+
+    /**
+     * A dispatch's statements: its targets' `branches`, then, where none is
+     * taken, `dynamic`'s call of the arguments boxed, or a refusal.
+     */
+    private dispatched(
+        branches: readonly string[],
+        dispatch: Dispatch,
+        dynamic: ((pack: string) => string) | undefined,
+    ): string {
+        const { operands, values, result, node } = dispatch;
+        return `${branches.join(" ")} ${
+            dynamic
+                ? `return ${this.convert(dynamic(this.boxedPack(operands, values, node)), "value", result, node)};`
+                : `throw bbl::ir::Unsupported("Unexpected receiver in closed-set interface method call.");`
+        }`;
+    }
+
+    /** A dynamic call's arguments, each boxed: `values` the C++ of what `operands` hold. */
+    private boxedPack(
+        operands: readonly Operand[],
+        values: readonly string[],
+        node: ts.Node,
+    ): string {
+        return this.argumentPack(
+            values.map((value, index) => ({
+                cpp: this.convert(
+                    value,
+                    operands[index]!.held,
+                    "value",
+                    node,
+                    operands[index]!.absent,
+                ),
+                spread: false,
+            })),
+        );
     }
 
     /**
@@ -20012,14 +20039,10 @@ class ProgramEmitter {
             ([function_, ...values]) => ({
                 cpp: `[&](const bbl::ir::Value& ${called}) -> ${this.heldType(result)} { ${this.speculativeDispatch(
                     targets,
-                    args,
-                    operands,
-                    values,
-                    result,
                     { guarded: called, self: UNDEFINED_VALUE_CPP },
+                    { args, operands, values, result, settled: false, node },
                     (pack) =>
                         `bbl::ir::call(${called}, ${UNDEFINED_VALUE_CPP}, ${pack})`,
-                    node,
                 )} }(${function_!})`,
                 held: result,
             }),
@@ -20070,14 +20093,17 @@ class ProgramEmitter {
                     ...declarations,
                     this.speculativeDispatch(
                         targets,
-                        args,
-                        operands,
-                        names,
-                        result,
                         { guarded: method, self: object },
+                        {
+                            args,
+                            operands,
+                            values: names,
+                            result,
+                            settled: false,
+                            node,
+                        },
                         (pack) =>
                             `bbl::ir::call_resolved_method(${method}, ${object}, ${pack})`,
-                        node,
                     ),
                 ].join(" "),
                 undefined,
@@ -20132,45 +20158,23 @@ class ProgramEmitter {
     /**
      * A speculative dispatch's statements: for each target, where `guarded`
      * (a function value or a resolved method) is its closure, its typed
-     * body called with the arguments as the site holds them (`values`
-     * their C++, no box) and `self` as its receiver; else `dynamic`'s call
-     * of the arguments boxed. Each returns the site's `result`.
+     * body called with the arguments as the site holds them (no box) and
+     * `self` as its receiver; else `dynamic`'s call of the arguments boxed.
      */
     private speculativeDispatch(
         targets: readonly IrClosedMethodTarget[],
-        args: readonly IrArgument[],
-        operands: readonly Operand[],
-        values: readonly string[],
-        result: Held,
         callee: { readonly guarded: string; readonly self: string },
+        dispatch: Dispatch,
         dynamic: (pack: string) => string,
-        node: ts.Node,
     ): string {
         const branches = targets.map(({ fn }) =>
             this.taggedClosureBranch(
                 fn,
                 { ...callee, env: this.temporary() },
-                args,
-                operands,
-                values,
-                result,
-                false,
-                node,
+                dispatch,
             ),
         );
-        const pack = this.argumentPack(
-            values.map((value, index) => ({
-                cpp: this.convert(
-                    value,
-                    operands[index]!.held,
-                    "value",
-                    node,
-                    operands[index]!.absent,
-                ),
-                spread: false,
-            })),
-        );
-        return `${branches.join(" ")} return ${this.convert(dynamic(pack), "value", result, node)};`;
+        return this.dispatched(branches, dispatch, dynamic);
     }
 
     /**
@@ -20220,14 +20224,10 @@ class ProgramEmitter {
         const cache = this.cache("MethodCache");
         const fn = this.functionNames.get(method)!;
         const result = held(this.resultRepresentation(method));
-        const boxed = operands.map((operand) =>
-            this.convert(
-                operand.cpp,
-                operand.held,
-                "value",
-                node,
-                operand.absent,
-            ),
+        const pack = this.boxedPack(
+            operands,
+            operands.map(({ cpp }) => cpp),
+            node,
         );
         const call = this.guardedMethod(
             method,
@@ -20235,7 +20235,7 @@ class ProgramEmitter {
             (self) => `${fn}(${[self, ...values].join(", ")})`,
             `bbl::ir::calls_method(object, ${key}, ${cache}, &${fn}_thunk)`,
         );
-        const slow = `bbl::ir::call_method(object, ${key}, ${cache}, ${this.argumentPack(boxed.map((cpp) => ({ cpp, spread: false })))})`;
+        const slow = `bbl::ir::call_method(object, ${key}, ${cache}, ${pack})`;
         const receiverCpp = `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`;
         // The method's result held as its body holds it: an override's,
         // which the boxed call returns, is converted, checked, to it.
