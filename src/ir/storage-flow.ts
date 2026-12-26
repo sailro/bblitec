@@ -683,7 +683,12 @@ export interface StorageFlowResult {
     readonly assignedByName: ReadonlySet<IrLayout>;
     /** The fields `Object.assign` gives an object their type does not name, and where. */
     readonly misassigned: ReadonlyMap<FlowNode, string>;
-    readonly spreads: readonly [IrLayout, readonly IrExpression[], IrCopy][];
+    /** Each literal's copies: the literal, what it may copy, and the member. */
+    readonly spreads: readonly [
+        IrExpression & { kind: "object-members" },
+        readonly IrExpression[],
+        IrCopy,
+    ][];
     readonly objectAssigns: readonly [
         IrExpression,
         FlowNode,
@@ -1211,8 +1216,7 @@ export function solveStorageFlow(
             ? [...names]
             : undefined;
     };
-    /** Each literal's copies: the layout, what it may copy, and the member. */
-    const spreads: [IrLayout, readonly IrExpression[], IrCopy][] = [];
+    const spreads: StorageFlowResult["spreads"][number][] = [];
     /** Each `Object.assign(target, ...sources)` call, checked for reshaping after flow converges. */
     const objectAssigns: [
         IrExpression,
@@ -3198,7 +3202,7 @@ export function solveStorageFlow(
                                 leftOut,
                                 before,
                             );
-                        spreads.push([value.layout, branches, member]);
+                        spreads.push([value, branches, member]);
                         continue;
                     }
                     // A run-time key may set any of the layout's fields.
@@ -4649,7 +4653,7 @@ export function solveStorageFlow(
         // checked type's keys, with no index signature or top/generic type) are
         // already own keys of `target`. Run to a fixed point because reshaping a
         // source can reshape a downstream target.
-        const spreadLayouts = new Set(spreads.map(([layout]) => layout));
+        const spreadLayouts = new Set(spreads.map(([{ layout }]) => layout));
         const UNSAFE_ASSIGN_SOURCE_FLAGS =
             ts.TypeFlags.Any |
             ts.TypeFlags.Unknown |

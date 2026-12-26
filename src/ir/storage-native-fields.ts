@@ -93,8 +93,8 @@ export interface NativeStructFieldsContext {
     readonly spreadCopies: ReadonlyMap<FlowNode, readonly SpreadCopy[]>;
     /** The types parsed JSON is held as with a layout's objects. */
     readonly parsedTypes: ReadonlyMap<IrLayout, ReadonlySet<ts.Type>>;
-    readonly tupleStores: ReadonlyMap<ArraySite, readonly IrExpression[][]>;
-    readonly tupleWrites: readonly [ArraySite, number, IrExpression][];
+    /** How many elements each tuple's literal has. */
+    readonly tupleLengths: ReadonlyMap<ArraySite, number>;
     readonly untrackedPlaces: ReadonlySet<FlowNode>;
     readonly opaque: ReadonlyMap<FlowNode, string>;
     readonly variantPlaces: ReadonlySet<FlowNode>;
@@ -289,8 +289,7 @@ export function resolveNativeStructFields(
         placeStores,
         spreadCopies,
         parsedTypes,
-        tupleStores,
-        tupleWrites,
+        tupleLengths,
         untrackedPlaces,
         opaque,
         variantPlaces,
@@ -501,11 +500,12 @@ export function resolveNativeStructFields(
     /** What a dynamic field's stores give, the stores giving a dynamic value named. */
     const givenKinds = (
         stores: readonly IrExpression[],
+        storeKeys: readonly string[],
         kinds: ReadonlySet<string>,
     ): string[] => {
         const named = new Set(
-            stores.flatMap((store) => {
-                const kind = resolveStoreKey(store);
+            stores.flatMap((store, index) => {
+                const kind = storeKeys[index];
                 const read = unview(store);
                 return kind === "dynamic"
                     ? [`dynamic ${read.kind} at ${site(read.node)}`]
@@ -529,12 +529,13 @@ export function resolveNativeStructFields(
      */
     const typedKind = (
         stores: readonly IrExpression[],
+        storeKeys: readonly string[],
         others: ReadonlySet<string>,
         lacking: boolean,
     ): string | undefined => {
         const typed = new Set(others);
-        for (const store of stores) {
-            const kind = resolveStoreKey(store);
+        for (const [index, store] of stores.entries()) {
+            const kind = storeKeys[index]!;
             typed.add(
                 kind === "dynamic" || kind === "value"
                     ? heldKey(
@@ -574,18 +575,12 @@ export function resolveNativeStructFields(
                     ...(site.slots?.get(index)?.values ?? []),
                 ]),
                 lackedIndex: arrays.some(
-                    (site) => tupleStores.get(site)!.length <= index,
+                    (site) => tupleLengths.get(site)! <= index,
                 ),
-                stores: [
-                    ...arrays.flatMap(
-                        (site) => tupleStores.get(site)![index] ?? [],
-                    ),
-                    ...tupleWrites
-                        .filter(
-                            ([site, at]) => at === index && find(site) === root,
-                        )
-                        .map(([, , value]) => value),
-                ],
+                stores: arrays.flatMap((site) => {
+                    const place = site.slots?.get(index);
+                    return (place && placeStores.get(place)) ?? [];
+                }),
             })),
         };
     });
@@ -640,7 +635,8 @@ export function resolveNativeStructFields(
                     }
                     continue;
                 }
-                const kinds = new Set(stores.map(resolveStoreKey));
+                const storeKeys = stores.map(resolveStoreKey);
+                const kinds = new Set(storeKeys);
                 // What the document, or a spread, gives it, as their types say.
                 const copied = new Set<string>();
                 // Parsed JSON, or an object held dynamically, gives each field as its type says.
@@ -755,7 +751,7 @@ export function resolveNativeStructFields(
                       : "value";
                 if (decided === "value")
                     storeKinds.set(key, [
-                        ...givenKinds(stores, kinds),
+                        ...givenKinds(stores, storeKeys, kinds),
                         ...dynamicCopies,
                         ...(held.length > 0 ? ["an allocation"] : []),
                         ...(deferred ? ["a spread copy"] : []),
@@ -763,7 +759,7 @@ export function resolveNativeStructFields(
                 if (deferred && decided === "value") continue;
                 const typed =
                     decided === "value" && held.length === 0
-                        ? typedKind(stores, copied, isLacked)
+                        ? typedKind(stores, storeKeys, copied, isLacked)
                         : undefined;
                 if (typed !== undefined) typedKinds.set(key, typed);
                 if (fieldKinds.get(key) !== decided) {
@@ -800,7 +796,8 @@ export function resolveNativeStructFields(
                     }
                     continue;
                 }
-                const kinds = new Set(slot.stores.map(resolveStoreKey));
+                const storeKeys = slot.stores.map(resolveStoreKey);
+                const kinds = new Set(storeKeys);
                 const decidedKinds = withAbsent(kinds, slot.lackedIndex);
                 const [kind] = decidedKinds;
                 const decided =
@@ -812,12 +809,17 @@ export function resolveNativeStructFields(
                         : "value";
                 if (decided === "value")
                     storeKinds.set(slot.key, [
-                        ...givenKinds(slot.stores, kinds),
+                        ...givenKinds(slot.stores, storeKeys, kinds),
                         ...(slot.held.length > 0 ? ["an allocation"] : []),
                     ]);
                 const typed =
                     decided === "value" && slot.held.length === 0
-                        ? typedKind(slot.stores, new Set(), slot.lackedIndex)
+                        ? typedKind(
+                              slot.stores,
+                              storeKeys,
+                              new Set(),
+                              slot.lackedIndex,
+                          )
                         : undefined;
                 if (typed !== undefined) typedKinds.set(slot.key, typed);
                 if (fieldKinds.get(slot.key) !== decided) {

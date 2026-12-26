@@ -12,6 +12,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     classMethod,
+    EQUALITY_OPERATORS,
     type IrArgument,
     type IrCallee,
     type IrClass,
@@ -46,6 +47,7 @@ import {
     reshapeAssignTargets,
     type StorageFlowResult,
 } from "./storage-flow.js";
+import { literalMembers } from "./literals.js";
 import { memo } from "./memo.js";
 import { createOpaquePlaces } from "./storage-opaque.js";
 import { createMadeKeys } from "./storage-key-order.js";
@@ -100,7 +102,6 @@ import {
     nativeWeakMapMethod,
     primitiveUnionMembers,
     representationOf,
-    spreadBranches,
     storesValue,
     type Allocation,
     type ArraySite,
@@ -117,6 +118,20 @@ import {
     writtenBeforeFrozen,
     ownTypeAt,
 } from "./storage-types.js";
+
+/** The value whose presence an expression asks: `typeof x`, `x ?? y`, `x === undefined`. */
+function presenceTested(value: IrExpression): IrExpression | undefined {
+    if (value.kind === "unary" && value.operator === "typeof")
+        return value.operand;
+    if (value.kind === "logical" && value.operator === "??") return value.left;
+    if (value.kind !== "binary" || !EQUALITY_OPERATORS.has(value.operator))
+        return undefined;
+    return isNullishConstant(value.right)
+        ? value.left
+        : isNullishConstant(value.left)
+          ? value.right
+          : undefined;
+}
 
 /** Why an object made as a record of anything and read as another type is dynamic (`StorageFlowResult.records`). */
 const RECORD_REASON = "a record of anything read as another type";
@@ -141,8 +156,10 @@ export function analyzeNativeAllocations(
     bakedVideos: boolean,
 ): NativeGroups {
     const {
+        awaited,
         awaitedOnly,
         nativeAsync,
+        returnsPromise,
         tested,
         nodes,
         fields,
@@ -180,9 +197,109 @@ export function analyzeNativeAllocations(
         program.classes.flatMap((cls) => (cls.base ? [cls.base] : [])),
     );
     const unfit = new Set<IrClass>();
+    // A callback native code calls directly is called as its array is.
+    const callbacks = new Set<IrFunction>();
+    const closures: (IrExpression & { kind: "closure" })[] = [];
+    // A closure a local holds that every read of it calls directly
+    // (`localClosure`) is called as its calls are.
+    const calleeReads = new Set<IrExpression>();
+    const closureReads = new Map<IrLocal, number>();
+    const directOrPrivateCalled = new Set<IrFunction>();
+    /** Whether a function reads its `this` itself, and whether an arrow function it creates does. */
+    const thisReads = new Map<
+        IrFunction,
+        { readonly own: boolean; readonly lent: boolean }
+    >();
+    const thisReadsOf = (
+        fn: IrFunction,
+    ): { readonly own: boolean; readonly lent: boolean } =>
+        memo(thisReads, fn, () => {
+            let own = false;
+            let lent = false;
+            walkFunction(fn, (value) => {
+                own ||= value.kind === "this";
+                lent ||=
+                    value.kind === "closure" &&
+                    ts.isArrowFunction(value.function.declaration) &&
+                    readsThis(value.function);
+            });
+            return { own, lent };
+        });
+    /** Whether `fn`, or an arrow function it creates, reads its `this`. */
+    const readsThis = (fn: IrFunction): boolean => {
+        const { own, lent } = thisReadsOf(fn);
+        return own || lent;
+    };
+    // The methods of object literals that read `this`, which no arrow
+    // function they create does, and are only called on the object holding
+    // them, which native code passes them.
+    const literalMethods = new Set<IrFunction>();
+    /** The properties the program tests the presence of where their type says they are there. */
+    const presenceTests = new Set<string>();
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
-            if (value.kind === "class") unfit.add(value.class);
+            switch (value.kind) {
+                case "class":
+                    unfit.add(value.class);
+                    break;
+                case "closure":
+                    closures.push(value);
+                    break;
+                case "local":
+                    closureReads.set(
+                        value.local,
+                        (closureReads.get(value.local) ?? 0) + 1,
+                    );
+                    break;
+                case "call": {
+                    const { callee } = value;
+                    const callback = directCallback(value);
+                    if (callback) callbacks.add(callback);
+                    if (callee.kind === "value") {
+                        if (localClosure(callee.value, fn))
+                            calleeReads.add(unview(callee.value));
+                    } else if (callee.kind === "function")
+                        directOrPrivateCalled.add(callee.function);
+                    else if (
+                        callee.kind === "private" &&
+                        callee.name.member.kind === "method"
+                    )
+                        directOrPrivateCalled.add(callee.name.member.function);
+                    else if (callee.kind === "super-method") {
+                        const method = classMethod(callee.class, callee.name);
+                        if (method) directOrPrivateCalled.add(method);
+                    }
+                    break;
+                }
+                case "object":
+                case "object-members": {
+                    const { layout, members } = literalMembers(value)!;
+                    for (const member of members) {
+                        if (member.kind !== "field") continue;
+                        const method = unview(member.value);
+                        if (
+                            method.kind !== "closure" ||
+                            getterProperty(
+                                layout.fields[member.field]!.name,
+                            ) !== undefined ||
+                            ts.isArrowFunction(method.function.declaration)
+                        )
+                            continue;
+                        const { own, lent } = thisReadsOf(method.function);
+                        if (own && !lent) literalMethods.add(method.function);
+                    }
+                    break;
+                }
+                default: {
+                    const tested = presenceTested(value);
+                    const read = tested && unview(tested);
+                    if (
+                        read?.kind === "property" &&
+                        absentOf(read.type) === "none"
+                    )
+                        presenceTests.add(read.name);
+                }
+            }
         });
     const nativeClasses = new Set(
         program.classes.filter(
@@ -195,32 +312,6 @@ export function analyzeNativeAllocations(
                 !unfit.has(cls),
         ),
     );
-    // A callback native code calls directly is called as its array is.
-    const callbacks = new Set<IrFunction>();
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            const callback =
-                value.kind === "call" ? directCallback(value) : undefined;
-            if (callback) callbacks.add(callback);
-        });
-    // A closure a local holds that every read of it calls directly
-    // (`localClosure`) is called as its calls are.
-    const calleeReads = new Set<IrExpression>();
-    const closureReads = new Map<IrLocal, number>();
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            if (
-                value.kind === "call" &&
-                value.callee.kind === "value" &&
-                localClosure(value.callee.value, fn)
-            )
-                calleeReads.add(unview(value.callee.value));
-            if (value.kind === "local")
-                closureReads.set(
-                    value.local,
-                    (closureReads.get(value.local) ?? 0) + 1,
-                );
-        });
     const calleeReadCounts = new Map<IrLocal, number>();
     for (const read of calleeReads)
         if (read.kind === "local")
@@ -242,66 +333,6 @@ export function analyzeNativeAllocations(
             (unview(value.callee.value) as IrExpression & { kind: "local" })
                 .local,
         );
-    /** Whether `fn` reads its `this`, which no arrow function it creates does. */
-    const readsOwnThis = (fn: IrFunction): boolean => {
-        let own = false;
-        let lent = false;
-        walkFunction(fn, (value) => {
-            own ||= value.kind === "this";
-            lent ||=
-                value.kind === "closure" &&
-                ts.isArrowFunction(value.function.declaration) &&
-                readsThis(value.function);
-        });
-        return own && !lent;
-    };
-    /** Whether `fn`, or an arrow function it creates, reads its `this`. */
-    const readsThis = (fn: IrFunction): boolean => {
-        let found = false;
-        walkFunction(fn, (value) => {
-            found ||=
-                value.kind === "this" ||
-                (value.kind === "closure" &&
-                    ts.isArrowFunction(value.function.declaration) &&
-                    readsThis(value.function));
-        });
-        return found;
-    };
-    // The methods of object literals that read `this` and are only called on
-    // the object holding them, which native code passes them.
-    const literalMethods = new Set<IrFunction>();
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            const made =
-                value.kind === "object"
-                    ? value.fields.map(
-                          (init, index) =>
-                              [value.layout.fields[index]!.name, init] as const,
-                      )
-                    : value.kind === "object-members"
-                      ? value.members.flatMap((member) =>
-                            member.kind === "field"
-                                ? [
-                                      [
-                                          value.layout.fields[member.field]!
-                                              .name,
-                                          member.value,
-                                      ] as const,
-                                  ]
-                                : [],
-                        )
-                      : [];
-            for (const [name, init] of made) {
-                const method = unview(init);
-                if (
-                    method.kind === "closure" &&
-                    getterProperty(name) === undefined &&
-                    !ts.isArrowFunction(method.function.declaration) &&
-                    readsOwnThis(method.function)
-                )
-                    literalMethods.add(method.function);
-            }
-        });
     if (literalMethods.size > 0)
         for (const [key, place] of nodes) {
             if ("kind" in key && unview(key).kind === "closure") continue;
@@ -312,17 +343,13 @@ export function analyzeNativeAllocations(
     // function a closure creates that native code calls as no lambda,
     // reading no `this`, neither async nor a generator.
     const closureCandidates = new Set<IrFunction>();
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            if (value.kind !== "closure" || callbacks.has(value.function))
-                return;
-            const created = value.function;
-            if (
-                !created.generator &&
-                (!readsThis(created) || literalMethods.has(created))
-            )
-                closureCandidates.add(created);
-        });
+    for (const { function: created } of closures)
+        if (
+            !callbacks.has(created) &&
+            !created.generator &&
+            (!readsThis(created) || literalMethods.has(created))
+        )
+            closureCandidates.add(created);
     const isCandidate = (value: Allocation): value is Native =>
         !flow.records.has(value) &&
         ((isLayout(value) &&
@@ -438,27 +465,6 @@ export function analyzeNativeAllocations(
                     (member) => (member.flags & ts.TypeFlags.Object) !== 0,
                 )
             );
-        });
-    /** The properties the program tests the presence of where their type says they are there. */
-    const presenceTests = new Set<string>();
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            const tested =
-                value.kind === "unary" && value.operator === "typeof"
-                    ? [value.operand]
-                    : value.kind === "logical" && value.operator === "??"
-                      ? [value.left]
-                      : value.kind === "binary" &&
-                          /^[!=]==?$/.test(value.operator)
-                        ? isNullishConstant(value.right)
-                            ? [value.left]
-                            : isNullishConstant(value.left)
-                              ? [value.right]
-                              : []
-                        : [];
-            for (const each of tested.map(unview))
-                if (each.kind === "property" && absentOf(each.type) === "none")
-                    presenceTests.add(each.name);
         });
     /** Whether a literal or a store may give field `name` of one of the layouts an explicit undefined. */
     const givenUndefined = (
@@ -1264,6 +1270,22 @@ export function analyzeNativeAllocations(
                     unsetFields.set(made, unset.add(name));
                 }
         });
+    /**
+     * The fields a literal's own members set, whatever its copies give: the
+     * specialized literals of one layout may each set others.
+     */
+    const explicitFields = new Map<IrExpression, ReadonlySet<string>>(
+        objectMembersExprs.map((literal) => [
+            literal,
+            new Set(
+                literal.members.flatMap((member) =>
+                    member.kind === "field"
+                        ? [literal.layout.fields[member.field]!.name]
+                        : [],
+                ),
+            ),
+        ]),
+    );
     const leafSurelySets = (
         expr: IrExpression,
         name: string,
@@ -1318,16 +1340,10 @@ export function analyzeNativeAllocations(
     for (let changed = true; changed;) {
         changed = false;
         for (const expr of objectMembersExprs) {
-            const explicitFields = new Set(
-                expr.members.flatMap((member) =>
-                    member.kind === "field"
-                        ? [expr.layout.fields[member.field]!.name]
-                        : [],
-                ),
-            );
+            const explicit = explicitFields.get(expr)!;
             const copies = expr.members.filter(isCopy);
             for (const each of expr.layout.fields) {
-                if (explicitFields.has(each.name)) continue;
+                if (explicit.has(each.name)) continue;
                 if (
                     copies.some(
                         (member) =>
@@ -1742,11 +1758,9 @@ export function analyzeNativeAllocations(
                 }
             },
         );
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            if (value.kind === "closure" && !fieldClosureExprs.has(value))
-                nonFieldClosures.add(value.function);
-        });
+    for (const closure of closures)
+        if (!fieldClosureExprs.has(closure))
+            nonFieldClosures.add(closure.function);
     const fieldsByLayoutId = new Map<number, FlowNode[]>();
     for (const [key, slot] of fields) {
         const dot = key.indexOf(".");
@@ -1980,48 +1994,6 @@ export function analyzeNativeAllocations(
     // escaping their returned struct or boxing a dynamic Promise object.
     const closedNativeAsync = new Set<IrFunction>();
     {
-        const awaitedExprs = new Set<IrExpression>();
-        const directOrPrivateCalled = new Set<IrFunction>();
-        const returnsThenable = new Set<IrFunction>();
-        const thenable = (type: ts.Type): boolean =>
-            (type.isUnion() ? type.types : [type]).some(
-                (each) => checker.getPropertyOfType(each, "then") !== undefined,
-            );
-        for (const fn of program.functions) {
-            walkFunction(
-                fn,
-                (value) => {
-                    if (value.kind === "await")
-                        awaitedExprs.add(unview(value.value));
-                    else if (value.kind === "call") {
-                        if (value.callee.kind === "function")
-                            directOrPrivateCalled.add(value.callee.function);
-                        else if (
-                            value.callee.kind === "private" &&
-                            value.callee.name.member.kind === "method"
-                        )
-                            directOrPrivateCalled.add(
-                                value.callee.name.member.function,
-                            );
-                        else if (value.callee.kind === "super-method") {
-                            const method = classMethod(
-                                value.callee.class,
-                                value.callee.name,
-                            );
-                            if (method) directOrPrivateCalled.add(method);
-                        }
-                    }
-                },
-                (statement) => {
-                    if (
-                        statement.kind === "return" &&
-                        statement.value &&
-                        thenable(statement.value.type)
-                    )
-                        returnsThenable.add(fn);
-                },
-            );
-        }
         const closedCallsByFn = new Map<
             IrFunction,
             (readonly [IrExpression, readonly IrClosedMethodTarget[]])[]
@@ -2039,7 +2011,7 @@ export function analyzeNativeAllocations(
                 fn.generator ||
                 nativeAsync.has(fn) ||
                 directOrPrivateCalled.has(fn) ||
-                returnsThenable.has(fn) ||
+                returnsPromise.has(fn) ||
                 (fieldClosureOwners.has(fn) && readsThis(fn))
             )
                 continue;
@@ -2049,7 +2021,7 @@ export function analyzeNativeAllocations(
                 calls.length > 0 &&
                 calls.every(
                     ([call, targets]) =>
-                        targets.length === 1 && awaitedExprs.has(call),
+                        targets.length === 1 && awaited.has(call),
                 )
             )
                 closedNativeAsync.add(fn);
@@ -2499,23 +2471,20 @@ export function analyzeNativeAllocations(
     // Places a dynamic caller writes: the parameters and results of
     // functions called through a value (closures, methods), a Map's values.
     const dynamicFunctions = new Map<IrFunction, string>();
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            // A static method's closure no read takes (`awaitedOnly`)
-            // is no value.
-            if (
-                value.kind === "closure" &&
-                !callbacks.has(value.function) &&
-                !closureCandidates.has(value.function) &&
-                !nativeAsync.has(value.function) &&
-                !closedMethodOnly.has(value.function) &&
-                !neverCalledDynamically.has(value.function)
-            ) {
-                const why = closureIneligibility(value.function)!;
-                dynamicFunctions.set(value.function, why);
-                dynamic.set(value.function, why);
-            }
-        });
+    for (const { function: created } of closures)
+        // A static method's closure no read takes (`awaitedOnly`)
+        // is no value.
+        if (
+            !callbacks.has(created) &&
+            !closureCandidates.has(created) &&
+            !nativeAsync.has(created) &&
+            !closedMethodOnly.has(created) &&
+            !neverCalledDynamically.has(created)
+        ) {
+            const why = closureIneligibility(created)!;
+            dynamicFunctions.set(created, why);
+            dynamic.set(created, why);
+        }
     // A native class's methods and constructor are called directly, while
     // its instances stay native (`classMembers`).
     const classMembers = (cls: IrClass): IrFunction[] => [
@@ -2833,10 +2802,8 @@ export function analyzeNativeAllocations(
     };
     // The places given a value the analysis does not follow.
     const untrackedPlaces = new Set<FlowNode>();
-    // Each array literal's elements by index, and the stores at a
-    // constant index into arrays (`tupleOf`).
-    const tupleStores = new Map<ArraySite, IrExpression[][]>();
-    const tupleWrites: [ArraySite, number, IrExpression][] = [];
+    // The length of each array literal of no spread (`tupleOf`).
+    const tupleLengths = new Map<ArraySite, number>();
     // Every value stored into each place, for its native kind.
     const placeStores = new Map<FlowNode, IrExpression[]>();
     // The fields a spread copies into a literal's field slot, and
@@ -2854,14 +2821,34 @@ export function analyzeNativeAllocations(
                 const targetFieldNames = new Set(fieldsOf(held));
                 for (const name of sourceFieldNames) {
                     if (!targetFieldNames.has(name)) continue;
-                    const slot = field(held, name);
-                    spreadCopies.set(slot, [
-                        ...(spreadCopies.get(slot) ?? []),
-                        { object: source, name, set: false },
-                    ]);
+                    memo(
+                        spreadCopies,
+                        field(held, name),
+                        (): SpreadCopy[] => [],
+                    ).push({ object: source, name, set: false });
                 }
             }
         }
+    for (const [literal, branches, member] of spreads)
+        for (const branch of branches)
+            for (const name of new Set([
+                ...fieldsOf(literal.layout),
+                ...holds(branch).filter(isLayout).flatMap(fieldsOf),
+            ]))
+                if (
+                    !leavesOut(member, name) &&
+                    (!isDocument(branch) ||
+                        documentNames(checker, branch.type, name))
+                )
+                    memo(
+                        spreadCopies,
+                        field(literal.layout, name),
+                        (): SpreadCopy[] => [],
+                    ).push({
+                        object: branch,
+                        name,
+                        set: explicitFields.get(literal)!.has(name),
+                    });
     const primitiveKindOf = (
         rep: IrRepresentation,
     ): "number" | "string" | "boolean" | "bigint" | undefined =>
@@ -2987,17 +2974,11 @@ export function analyzeNativeAllocations(
                                         continue;
                                     stored(held.element, value.value);
                                     const index = constantIndex(target.index);
-                                    if (index !== undefined) {
+                                    if (index !== undefined)
                                         stored(
                                             held.slots?.get(index),
                                             value.value,
                                         );
-                                        tupleWrites.push([
-                                            held,
-                                            index,
-                                            value.value,
-                                        ]);
-                                    }
                                 } else if (isLayout(held))
                                     for (const name of keyedFields(
                                         target.index,
@@ -3178,50 +3159,6 @@ export function analyzeNativeAllocations(
                                     ),
                                     member.value,
                                 );
-                            else if (isCopy(member)) {
-                                const branches = spreadBranches(member.value);
-                                const explicitFields = new Set(
-                                    value.members
-                                        .filter(
-                                            (other) => other.kind === "field",
-                                        )
-                                        .map(
-                                            (other) =>
-                                                value.layout.fields[
-                                                    other.field
-                                                ]!.name,
-                                        ),
-                                );
-                                for (const branch of branches) {
-                                    const copyNames = new Set([
-                                        ...fieldsOf(value.layout),
-                                        ...holds(branch)
-                                            .filter(isLayout)
-                                            .flatMap(fieldsOf),
-                                    ]);
-                                    for (const name of copyNames) {
-                                        if (
-                                            leavesOut(member, name) ||
-                                            (isDocument(branch) &&
-                                                !documentNames(
-                                                    checker,
-                                                    branch.type,
-                                                    name,
-                                                ))
-                                        )
-                                            continue;
-                                        const slot = field(value.layout, name);
-                                        spreadCopies.set(slot, [
-                                            ...(spreadCopies.get(slot) ?? []),
-                                            {
-                                                object: branch,
-                                                name,
-                                                set: explicitFields.has(name),
-                                            },
-                                        ]);
-                                    }
-                                }
-                            }
                         return;
                     case "array": {
                         const arrayNode = sites.get(value.node);
@@ -3243,9 +3180,9 @@ export function analyzeNativeAllocations(
                         if (arrayNode)
                             if (hasSpread) notTuples.add(arrayNode);
                             else
-                                tupleStores.set(
+                                tupleLengths.set(
                                     arrayNode,
-                                    value.elements.map((each) => [each.value]),
+                                    value.elements.length,
                                 );
                         return;
                     }
@@ -4003,7 +3940,7 @@ export function analyzeNativeAllocations(
                 (each): each is ArraySite =>
                     isArraySite(each) &&
                     !notTuples.has(each) &&
-                    tupleStores.has(each),
+                    tupleLengths.has(each),
             )
         )
             return undefined;
@@ -4016,7 +3953,7 @@ export function analyzeNativeAllocations(
         const [length] = lengths;
         // A length read where literals differ in theirs is no constant.
         const literalLengths = new Set(
-            arrays.map((each) => tupleStores.get(each)!.length),
+            arrays.map((each) => tupleLengths.get(each)),
         );
         return lengths.size === 1 &&
             length &&
@@ -4097,18 +4034,16 @@ export function analyzeNativeAllocations(
     const joinCalls: IrExpression[] = [];
     /** The objects called on, by the name of the field each call reads. */
     const calledFields = new Map<string, Set<FlowNode>>();
+    for (const { callee } of methodCalls) {
+        const place = callee.kind === "method" && nodes.get(callee.receiver);
+        if (place)
+            memo(calledFields, callee.name, () => new Set<FlowNode>()).add(
+                place,
+            );
+    }
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             if (value.kind !== "call") return;
-            if (value.callee.kind === "method") {
-                const place = nodes.get(value.callee.receiver);
-                if (place)
-                    memo(
-                        calledFields,
-                        value.callee.name,
-                        () => new Set<FlowNode>(),
-                    ).add(place);
-            }
             const createdSite =
                 value.callee.kind === "intrinsic" && sites.get(value.node);
             if (createdSite && isCandidate(createdSite))
@@ -5550,7 +5485,7 @@ export function analyzeNativeAllocations(
         /** The groups of the plain objects `source` holds, each once. */
         const layoutRoots = (source: IrExpression): ReadonlySet<Native> =>
             new Set(holds(source).filter(isLayout).map(find));
-        for (const [target, branches, member] of spreads) {
+        for (const [{ layout: target }, branches, member] of spreads) {
             const whole = member.value;
             for (const source of branches) {
                 const sources = holds(source);
@@ -5709,6 +5644,7 @@ export function analyzeNativeAllocations(
                 for (const each of [...leftHeld, ...rightHeld])
                     if (isFunction(each)) comparedFunctions.add(each);
         }
+        const checkedGroups = new Set<Native>();
         for (const fn of closureCandidates)
             if (escaped.has(find(fn))) {
                 if (
@@ -5717,7 +5653,10 @@ export function analyzeNativeAllocations(
                 )
                     calledDynamically(fn, "a closure held dynamically");
             } else {
+                // One of a group answers for the others.
                 const root = find(fn);
+                if (checkedGroups.has(root)) continue;
+                checkedGroups.add(root);
                 const groupFns = members(root).filter(isFunction);
                 if (groupFns.length > 1) {
                     if (
@@ -6060,8 +5999,7 @@ export function analyzeNativeAllocations(
             placeStores,
             spreadCopies,
             parsedTypes: flow.parsedTypes,
-            tupleStores,
-            tupleWrites,
+            tupleLengths,
             untrackedPlaces,
             opaque: opaque.all,
             variantPlaces,
@@ -6149,14 +6087,10 @@ export function analyzeNativeAllocations(
             keepKeys(root);
     for (let size = -1; size !== keyedRoots.size;) {
         size = keyedRoots.size;
-        for (const { layout, members } of objectMembersExprs)
+        for (const [{ layout }, branches] of spreads)
             if (keyedRoots.has(find(layout)))
-                for (const member of members)
-                    if (isCopy(member))
-                        for (const copied of spreadBranches(
-                            member.value,
-                        ).flatMap(holds))
-                            if (isLayout(copied)) keepKeys(find(copied));
+                for (const copied of branches.flatMap(holds))
+                    if (isLayout(copied)) keepKeys(find(copied));
         for (const [target, sources] of assignCopies)
             if (holds(target).some((held) => keyedRoots.has(find(held))))
                 for (const copied of sources.flatMap(holds))
