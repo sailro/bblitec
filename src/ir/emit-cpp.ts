@@ -1129,6 +1129,15 @@ interface Operand extends Spelled {
     readonly assigns?: ReadonlySet<IrLocal>;
 }
 
+/** A value a call is given (`givenArguments`). */
+interface GivenArgument {
+    /** The argument giving it, and its place among the call's. */
+    readonly argument: IrArgument;
+    readonly from: number;
+    /** Where the argument is spread, the value read off the C++ of what it spreads. */
+    readonly lane?: (object: string) => Spelled;
+}
+
 /** A call dispatched over the targets its callee may be. */
 interface Dispatch {
     readonly args: readonly IrArgument[];
@@ -18135,11 +18144,6 @@ class ProgramEmitter {
     // ── calls ─────────────────────────────────────────────────────────
 
     /**
-     * A direct call's arguments in its callee's parameters: a default's
-     * absence, a rest array, undefined for a missing one; extra arguments
-     * are evaluated and dropped.
-     */
-    /**
      * Each value the spread of `argument`, held natively, gives of what
      * `object` spells it: a tuple struct's lanes, or the elements of an array
      * the type says the length of, an optional one's undefined past its end.
@@ -18194,15 +18198,47 @@ class ProgramEmitter {
         parameters: readonly IrParameter[],
         args: readonly IrArgument[],
     ): boolean {
-        const rest = parameters.findIndex((parameter) => parameter.rest);
-        let next = 0;
-        for (const { value, spread } of args) {
-            if (rest >= 0 && next >= rest) return next === rest;
-            const lanes = spread ? this.spreadLanes(value) : [undefined];
-            if (!lanes) return false;
-            next += lanes.length;
+        const restAt = parameters.findIndex((parameter) => parameter.rest);
+        const given = this.givenArguments(args, restAt);
+        return (
+            given !== undefined &&
+            (restAt < 0 || !given.slice(restAt).some((each) => each.lane))
+        );
+    }
+
+    /**
+     * The values a call's arguments give, in order: an argument, or each
+     * lane of a spread one (`spreadLanes`), whole where it starts in the
+     * rest parameter at `restAt`. Undefined where a spread one's lanes are
+     * not known.
+     */
+    private givenArguments(
+        args: readonly IrArgument[],
+        restAt = -1,
+    ): GivenArgument[] | undefined {
+        const given: GivenArgument[] = [];
+        for (const [from, argument] of args.entries()) {
+            if (!argument.spread || (restAt >= 0 && given.length >= restAt)) {
+                given.push({ from, argument });
+                continue;
+            }
+            const lanes = this.spreadLanes(argument.value);
+            if (!lanes) return undefined;
+            for (const lane of lanes) given.push({ from, argument, lane });
         }
-        return rest < 0 || next <= rest;
+        return given;
+    }
+
+    /** What a spread argument's lanes are read off, and whether they take it bound: each would evaluate it again. */
+    private spreadOperand(
+        argument: IrExpression,
+        scope: Scope,
+    ): { readonly tuple: Operand; readonly once: boolean } {
+        const tuple = this.presentNativeOperand(
+            this.operand(argument, scope),
+            argument.node,
+        );
+        return { tuple, once: !tuple.local || tuple.effects };
     }
 
     private defaultedArgumentMode(
@@ -18252,6 +18288,11 @@ class ProgramEmitter {
         return `std::optional<${paramType}>(${cpp})`;
     }
 
+    /**
+     * A direct call's arguments in its callee's parameters: a default's
+     * absence, a rest array, undefined for a missing one; extra arguments
+     * are evaluated and dropped.
+     */
     private callArguments(
         parameters: readonly IrParameter[],
         args: readonly IrArgument[],
@@ -18296,45 +18337,27 @@ class ProgramEmitter {
             });
             return operands.length - 1;
         };
-        type FlatArg =
-            | { readonly kind: "expr"; readonly argument: IrArgument }
-            | {
-                  readonly kind: "lane";
-                  readonly tupleIndex: number;
-                  readonly read: (object: string) => Spelled;
-                  readonly node: ts.Node;
-              };
-        const flatArgs: FlatArg[] = [];
         const restAt = parameters.findIndex((parameter) => parameter.rest);
-        for (const argument of args) {
-            if (
-                !argument.spread ||
-                (restAt >= 0 && flatArgs.length >= restAt)
-            ) {
-                flatArgs.push({ kind: "expr", argument });
-                continue;
-            }
-            const lanes = this.spreadLanes(argument.value);
-            if (!lanes)
-                return refuse(
-                    argument.value.node,
-                    "A spread argument is not spelled yet.",
+        const given =
+            this.givenArguments(args, restAt) ??
+            refuse(node, "A spread argument is not spelled yet.");
+        // The operand each argument read by lanes is, evaluated where it
+        // stands among the others.
+        const tuples = new Map<number, number>();
+        let reached = 0;
+        const reach = (end: number): void => {
+            for (; reached < end; reached++) {
+                const { value, spread } = args[reached]!;
+                const whole = given.some(
+                    (each) => each.from === reached && !each.lane,
                 );
-            const tupleOp = this.presentNativeOperand(
-                this.operand(argument.value, scope),
-                argument.value.node,
-            );
-            const tupleIndex = operands.length;
-            operands.push(tupleOp);
-            if (!tupleOp.local || tupleOp.effects) bindOnce.add(tupleIndex);
-            for (const read of lanes)
-                flatArgs.push({
-                    kind: "lane",
-                    tupleIndex,
-                    read,
-                    node: argument.value.node,
-                });
-        }
+                if (!spread || whole) continue;
+                const { tuple, once } = this.spreadOperand(value, scope);
+                if (once) bindOnce.add(operands.length);
+                tuples.set(reached, operands.length);
+                operands.push(tuple);
+            }
+        };
         // A call giving each defaulted parameter of a function whose body
         // takes them bound (`boundDefaults`) as it holds it, or nothing,
         // calls the body: with the default, a constant, for nothing.
@@ -18349,17 +18372,18 @@ class ProgramEmitter {
         let next = 0;
         for (const parameter of parameters) {
             if (parameter.rest) {
-                const rest = flatArgs
+                reach(args.length);
+                const rest = given
                     .slice(next)
-                    .map((each) =>
-                        each.kind === "expr"
-                            ? each.argument
-                            : refuse(
+                    .map(({ argument, lane }) =>
+                        lane
+                            ? refuse(
                                   node,
                                   "A tuple spread across a rest parameter is not spelled yet.",
-                              ),
+                              )
+                            : argument,
                     );
-                next = flatArgs.length;
+                next = given.length;
                 const kind = this.localHeld(parameter.local);
                 if (rest.some((each) => each.spread)) {
                     const list = operands.length;
@@ -18389,7 +18413,7 @@ class ProgramEmitter {
             }
             const kind = this.localHeld(parameter.local);
             const type = this.heldType(kind);
-            const item = flatArgs[next++];
+            const item = given[next++];
             if (!item) {
                 slots.push(() =>
                     parameter.initializer
@@ -18398,9 +18422,12 @@ class ProgramEmitter {
                 );
                 continue;
             }
-            if (item.kind === "lane") {
+            reach(item.from + 1);
+            const { argument, lane } = item;
+            if (lane) {
+                const tuple = tuples.get(item.from)!;
                 if (parameter.initializer) body = false;
-                const laneHeld = item.read("").held;
+                const laneHeld = lane("").held;
                 const mode = this.defaultedArgumentMode(
                     parameter,
                     laneHeld,
@@ -18408,7 +18435,7 @@ class ProgramEmitter {
                     false,
                 );
                 slots.push((values) => {
-                    const read = item.read(values[item.tupleIndex]!).cpp;
+                    const read = lane(values[tuple]!).cpp;
                     const targetHeld =
                         mode === "matching-optional" || mode === "same-optional"
                             ? laneHeld
@@ -18419,7 +18446,7 @@ class ProgramEmitter {
                         read,
                         laneHeld,
                         targetHeld,
-                        item.node,
+                        argument.value.node,
                     );
                     return this.spellDefaultedArgument(
                         parameter,
@@ -18432,7 +18459,6 @@ class ProgramEmitter {
                 });
                 continue;
             }
-            const argument = item.argument;
             const constant = constantOf(argument.value);
             if (
                 parameter.initializer &&
@@ -18475,22 +18501,20 @@ class ProgramEmitter {
                       ),
             );
         }
-        for (const extra of flatArgs.slice(next))
-            if (extra.kind === "expr") {
-                const op = this.operand(extra.argument.value, scope);
-                if (op.effects || (!op.constant && op.local === undefined)) {
-                    bindOnce.add(operands.length);
-                    operands.push(
-                        op.held === "void"
-                            ? {
-                                  ...op,
-                                  cpp: this.boxed(op, node),
-                                  held: "value",
-                              }
-                            : op,
-                    );
-                }
+        for (const { from, argument, lane } of given.slice(next)) {
+            reach(from + 1);
+            if (lane) continue;
+            const op = this.operand(argument.value, scope);
+            if (op.effects || (!op.constant && op.local === undefined)) {
+                bindOnce.add(operands.length);
+                operands.push(
+                    op.held === "void"
+                        ? { ...op, cpp: this.boxed(op, node), held: "value" }
+                        : op,
+                );
             }
+        }
+        reach(args.length);
         return {
             operands,
             spell: (values) => slots.map((slot) => slot(values)),
@@ -20394,30 +20418,18 @@ class ProgramEmitter {
         };
         const fnRef = functionRefOf(unwrappedCallee);
         if (fnRef !== undefined) {
-            // The values given: an argument, or each one a tuple spreads.
-            const given: {
-                readonly from: number;
-                readonly read?: (object: string) => Spelled;
-            }[] = [];
+            const given =
+                this.givenArguments(args) ??
+                refuse(node, "A spread argument is not spelled yet.");
             const spread = new Set<number>();
             const rawArgs = args.map((argument, from) => {
-                const operand = this.operand(argument.value, scope);
-                if (!argument.spread) {
-                    given.push({ from });
-                    return operand;
-                }
-                const lanes = this.spreadLanes(argument.value);
-                if (!lanes)
-                    return refuse(
-                        argument.value.node,
-                        "A spread argument is not spelled yet.",
-                    );
-                given.push(...lanes.map((read) => ({ from, read })));
-                const tuple = this.presentNativeOperand(
-                    operand,
-                    argument.value.node,
+                if (!argument.spread)
+                    return this.operand(argument.value, scope);
+                const { tuple, once } = this.spreadOperand(
+                    argument.value,
+                    scope,
                 );
-                if (!tuple.local || tuple.effects) spread.add(from + 1);
+                if (once) spread.add(from + 1);
                 return tuple;
             });
             const { operands: argOperands, bindOnce: surplus } =
@@ -20445,7 +20457,7 @@ class ProgramEmitter {
                                 ? `(static_cast<void>(${values[value.from]!}), ${unread()})`
                                 : unread();
                         if (value) {
-                            const lane = value.read?.(values[value.from]!);
+                            const lane = value.lane?.(values[value.from]!);
                             return this.convert(
                                 lane?.cpp ?? values[value.from]!,
                                 lane?.held ?? argOperands[value.from]!.held,

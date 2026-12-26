@@ -47,3 +47,19 @@ console.log(
     join("/", ...[]) === "",
     order.join(""),
 );
+
+// Arguments beside a spread tuple run where they stand.
+const said = <T>(name: string, value: T): T => {
+    console.log(name);
+    return value;
+};
+const corner = (name: string): [number, number] => said(name, [1, 2]);
+const nothing = (): [] => said("nothing", []);
+function volume(x: number, y: number, z: number): number {
+    return x + y * 10 + z * 100;
+}
+const held = [volume];
+console.log(volume(said("x", 0), ...corner("y and z")));
+console.log(volume(...corner("x and y"), said("z", 3)));
+console.log(volume(said("a", 4), ...nothing(), said("b", 5), said("c", 6)));
+for (const each of held) console.log(each(said("x", 7), ...corner("rest")));
