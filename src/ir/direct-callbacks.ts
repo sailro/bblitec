@@ -31,20 +31,22 @@ export function createCallbacks(
     const created = new CreatedFunctions(program);
     const functionType = ({ declaration }: IrFunction): ts.Type =>
         ownTypeAt(checker, declaration);
+    const calls: (IrExpression & { kind: "call" })[] = [];
     // Those a place whose type names fewer parameters may hold all the
     // same, which the operation gives what the place's type leaves out.
-    const closures = new Set<IrFunction>();
+    const closures: IrFunction[] = [];
     /** The function each local nothing reassigns is declared with. */
     const declared = new Map<IrLocal, IrFunction>();
     for (const fn of program.functions)
         walkFunction(
             fn,
             (value) => {
-                if (
+                if (value.kind === "call") calls.push(value);
+                else if (
                     value.kind === "closure" &&
                     value.function.parameters.length > 1
                 )
-                    closures.add(value.function);
+                    closures.push(value.function);
             },
             (statement) => {
                 if (statement.kind !== "declare" || !statement.initializer)
@@ -58,7 +60,7 @@ export function createCallbacks(
             },
         );
     const takesMore = (type: ts.Type, count: number): boolean =>
-        [...closures].some(
+        closures.some(
             (fn) =>
                 fn.parameters.length > count &&
                 checker.isTypeAssignableTo(functionType(fn), type),
@@ -219,12 +221,6 @@ export function createCallbacks(
         });
     };
 
-    for (const fn of program.functions) {
-        const calls: (IrExpression & { kind: "call" })[] = [];
-        walkFunction(fn, (value) => {
-            if (value.kind === "call") calls.push(value);
-        });
-        for (const call of calls) createCallback(call);
-    }
+    for (const call of calls) createCallback(call);
     created.add();
 }
