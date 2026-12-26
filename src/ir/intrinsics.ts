@@ -899,19 +899,28 @@ export function appendItems(
         : `{ const auto& source = ${source.cpp}; for (const auto& item : source) ${out}.push_back(${convert("item", items)}); }`;
 }
 
-/** The receiver's elements between `bounds`, in a new array held as `result` holds them. */
-function slicedItems(
+/**
+ * The call of `helper`, which gives a new array of elements of the
+ * receiver: with `result`, a native array of elements held otherwise, each
+ * converted as it is taken.
+ */
+function takenItems(
+    helper: "native_filter" | "native_slice",
     call: IntrinsicCall,
     result: Held,
-    bounds: readonly string[],
+    args: readonly string[],
     spelling: IntrinsicSpelling,
 ): string {
-    const { cpp, held } = call.receiver!;
-    const sliced = `bbl::ir::native_slice(${[cpp, ...bounds].join(", ")})`;
-    const element = elementsOf(result);
-    return element === undefined || heldEquals(result, held)
-        ? sliced
-        : `[&]() -> ${spelling.cppType(result)} { ${spelling.cppType(result)} copied; ${appendItems("copied", element, { cpp: sliced, held, spread: true, constant: undefined }, spelling)} return copied; }()`;
+    const { cpp } = call.receiver!;
+    const from = nativeElements(call, spelling);
+    const to = elementsOf(result);
+    return to === undefined || heldEquals(to, from)
+        ? `bbl::ir::${helper}(${[cpp, ...args].join(", ")})`
+        : `bbl::ir::${helper}<${spelling.cppType(result)}>(${[
+              cpp,
+              `[&](const auto& item) { return ${spelling.convert({ cpp: "item", held: from, spread: false, constant: undefined }, to)}; }`,
+              ...args,
+          ].join(", ")})`;
 }
 
 /**
@@ -1076,7 +1085,7 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const recvElem = nativeElements(call, spelling);
             const outHeld = call.result ?? call.receiver!.held;
             const outElem = elementsOf(outHeld) ?? recvElem;
-            const initOut = `auto out = ${slicedItems(call, outHeld, [], spelling)};`;
+            const initOut = `auto out = ${takenItems("native_slice", call, outHeld, [], spelling)};`;
             return {
                 cpp: `[&]() { ${initOut} ${items
                     .map((item) => {
@@ -1163,7 +1172,31 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                     `std::optional<double>(${spelling.convert(bound, "number")})`,
             );
             const held = call.result ?? call.receiver!.held;
-            return { cpp: slicedItems(call, held, bounds, spelling), held };
+            return {
+                cpp: takenItems("native_slice", call, held, bounds, spelling),
+                held,
+            };
+        },
+    ],
+    [
+        "Array.prototype.filter",
+        (call, spelling) => {
+            const [callback] = plainArguments(call, spelling, 1, 1);
+            // Its own type may say more of its elements, as its guard does.
+            const present =
+                optionalOf(call.result ?? "value")?.value ?? call.result;
+            const held =
+                present && elementsOf(present) ? present : call.receiver!.held;
+            return {
+                cpp: takenItems(
+                    "native_filter",
+                    call,
+                    held,
+                    [callback!.cpp],
+                    spelling,
+                ),
+                held,
+            };
         },
     ],
     ...(["indexOf", "includes"] as const).map((method): [string, Speller] => [
@@ -1209,7 +1242,6 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             ["every", "boolean"],
             ["findIndex", "number"],
             ["find", undefined],
-            ["filter", undefined],
             ["map", undefined],
         ] as const
     ).map(([method, result]): [string, Speller] => [
@@ -1292,9 +1324,7 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                           spelling.refuse(
                               `A native ${method}'s result is not native.`,
                           ))
-                        : method === "find"
-                          ? nativeElements(call, spelling)
-                          : call.receiver!.held),
+                        : nativeElements(call, spelling)),
             };
         },
     ]),

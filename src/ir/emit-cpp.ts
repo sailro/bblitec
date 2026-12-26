@@ -11670,32 +11670,6 @@ class ProgramEmitter {
         );
     }
 
-    /** The new array a `filter` gives, of elements held as its own type says (its guard's, say), not as the filtered one's are. */
-    private keptElements(
-        natural: Spelled,
-        kind: Held,
-        expression: IrExpression,
-        scope: Scope,
-    ): string | undefined {
-        const call = unview(expression);
-        const element = elementsOf(kind);
-        if (
-            element === undefined ||
-            elementsOf(natural.held) === undefined ||
-            call.kind !== "call" ||
-            call.callee.kind !== "intrinsic" ||
-            call.callee.name !== "Array.prototype.filter"
-        )
-            return undefined;
-        const [given, kept] = [this.temporary(), this.temporary()];
-        const spelling = this.intrinsicSpelling(expression.node, scope);
-        return this.immediate(
-            undefined,
-            `const auto ${given} = ${natural.cpp}; ${this.heldType(kind)} ${kept}; ${appendItems(kept, element, { cpp: given, held: natural.held, spread: false, constant: undefined }, spelling)} return ${kept};`,
-            natural.awaitNode,
-        );
-    }
-
     /** A dynamic value that holds no object, as a native kind no value unboxes to: its absence. */
     private absentNative(cpp: string, to: Held, node: ts.Node): string {
         return `bbl::ir::absent_native<${this.heldType(to)}>(${cpp}, ${siteLiteral(node)})`;
@@ -11849,8 +11823,6 @@ class ProgramEmitter {
         const unstored = this.unstoredPrimitive(read, natural, kind);
         if (unstored)
             return { cpp: unstored, held: kind, throws: true, ...awaited };
-        const kept = this.keptElements(natural, kind, expression, scope);
-        if (kept) return { cpp: kept, held: kind, throws: true, ...awaited };
         const absent =
             natural.absent !== undefined &&
             optionalOf(kind)?.absent === natural.absent
@@ -20781,10 +20753,8 @@ class ProgramEmitter {
                 return natural;
             const opt = optionalOf(stored);
             if (opt && heldEquals(natural.held, opt.value)) return natural;
-            const present = opt?.value ?? stored;
-            const kept = this.keptElements(natural, present, link, scope);
-            if (kept) return { cpp: kept, held: present };
             return {
+                ...this.borrowedElement(natural, stored, node),
                 cpp: this.convertSpelled(natural, stored, node),
                 held: stored,
             };

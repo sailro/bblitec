@@ -5169,6 +5169,23 @@ js::Array<T> native_fill(js::Array<T> values, const T& value, double start = 0.0
     return values;
 }
 
+/**
+ * `values.slice(start?, end?)` of a native array as an `Out`, another
+ * native array, of what `project` makes of each element.
+ */
+template <typename Out, typename T, typename Project>
+Out native_slice(const js::Array<T>& values, Project&& project,
+                 std::optional<double> start = std::nullopt,
+                 std::optional<double> end = std::nullopt) {
+    const auto [first, last] = js::relative_slice_bounds(
+        values.size(), start.value_or(0.0), end.value_or(std::numeric_limits<double>::infinity()));
+    Out sliced;
+    sliced.reserve(last - first);
+    for (std::size_t index = first; index < last; ++index)
+        sliced.push_back(project(values[index]));
+    return sliced;
+}
+
 /** `values.slice(start?, end?)` of a native array. */
 template <typename T>
 js::Array<T> native_slice(const js::Array<T>& values, std::optional<double> start = std::nullopt,
@@ -5242,15 +5259,20 @@ template <typename T, typename F> Value native_find_value(js::Array<T> values, F
     const auto found = native_find_optional(std::move(values), std::forward<F>(callback));
     return found ? box_native(*found) : Value();
 }
-template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values, F&& callback) {
-    js::Array<T> kept;
+/** `values.filter(callback)` as an `Out`, another native array, of what `project` makes of each element kept. */
+template <typename Out, typename T, typename Project, typename F>
+Out native_filter(js::Array<T> values, Project&& project, F&& callback) {
+    Out kept;
     const auto size = values.size();
     for (std::size_t index = 0; index < size && index < values.size(); ++index) {
         T element = values[index];
         if (callback(element, static_cast<double>(index)))
-            kept.push_back(std::move(element));
+            kept.push_back(project(std::move(element)));
     }
     return kept;
+}
+template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values, F&& callback) {
+    return native_filter<js::Array<T>>(std::move(values), std::identity{}, callback);
 }
 namespace detail {
 /**
