@@ -1103,6 +1103,8 @@ interface Spelled {
     readonly numeric?: string;
     /** A read's spelling as a double, checked to be one as `bbl::ir::unbox<double>` checks it. */
     readonly checked?: string;
+    /** The runtime arguments of the read of a native array's element that may be absent `cpp` is, up to its site (`presentCpp`). */
+    readonly element?: string;
     /** A native element read unboxed directly as `held` without constructing a `Value`, throwing `Unsupported` out of range. */
     readonly directUnbox?: { readonly held: Held; readonly cpp: string };
     /** Whether `cpp` is a promise (`bbl::js::Promise`) of what `held` holds: an awaited call's, awaiting it gives that. */
@@ -1113,6 +1115,19 @@ interface Spelled {
     readonly throws?: true;
     /** Whether `cpp` is the native struct `held` names itself (`native_N`), new and by value, where `held` is a reference to one (`StackStructs`). */
     readonly stack?: true;
+}
+
+/** A spelled value where a variable or an operation of its own, `cpp`, took it: what its first spelling told of it is gone. */
+function rebound(spelled: Spelled, cpp: string): Spelled {
+    if (cpp === spelled.cpp) return spelled;
+    const { held, absent, nothing, promise } = spelled;
+    return {
+        cpp,
+        held,
+        ...(absent ? { absent } : {}),
+        ...(nothing ? { nothing } : {}),
+        ...(promise ? { promise } : {}),
+    };
 }
 
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
@@ -2095,10 +2110,7 @@ class ProgramEmitter {
      * receiver, the temporaries, the plain locals nothing reassigns.
      */
     private readonly unchanging = new Set<string>(["self"]);
-    /** The reads of a native array's element that may be absent, by their C++: the call's text up to its site. */
-    private readonly elementReads = new Map<string, string>();
-    /** Those asserted present (`presentCpp`), spelled in place for a read that consumes a struct at once. */
-    private readonly presentElements = new Map<string, string>();
+
     /** The C++ variable identifiers emitted by this emitter, for `evaluatedOnceCpp`. */
     private readonly variableNames = new Set<string>([
         "self",
@@ -3826,7 +3838,7 @@ class ProgramEmitter {
                     reads.push(
                         at(
                             property,
-                            `{ if (${present}) return ${this.convert(given.cpp, given.held, "value", node)}; }`,
+                            `{ if (${present}) return ${this.convertSpelled(given, "value", node)}; }`,
                         ),
                     );
                 tests.push(at(property, `{ if (${present}) return true; }`));
@@ -4740,7 +4752,7 @@ class ProgramEmitter {
                     }),
                 ],
             });
-            return { ...spelled, cpp: held };
+            return rebound(spelled, held);
         };
         const spelledValue = (targetHeld?: Held): Spelled => {
             if (spelledOnce) return spelledOnce;
@@ -4748,9 +4760,8 @@ class ProgramEmitter {
             const spelled =
                 targetHeld && raw.held !== targetHeld
                     ? {
-                          cpp: this.convert(
-                              raw.cpp,
-                              raw.held,
+                          cpp: this.convertSpelled(
+                              raw,
                               targetHeld,
                               expression.node,
                           ),
@@ -4843,9 +4854,8 @@ class ProgramEmitter {
                 },
                 text: () => {
                     const spelled = spelledValue();
-                    return this.convert(
-                        spelled.cpp,
-                        spelled.held,
+                    return this.convertSpelled(
+                        spelled,
                         "string",
                         expression.node,
                     );
@@ -4854,9 +4864,8 @@ class ProgramEmitter {
                     this.stringOf(spelledValue(), expression.node),
                 asNumber: () => {
                     const spelled = spelledValue();
-                    return this.convert(
-                        spelled.cpp,
-                        spelled.held,
+                    return this.convertSpelled(
+                        spelled,
                         "number",
                         expression.node,
                     );
@@ -4866,9 +4875,8 @@ class ProgramEmitter {
                 // the call binds.
                 onceNumber: () => {
                     const spelled = spelledValue();
-                    const number = this.convert(
-                        spelled.cpp,
-                        spelled.held,
+                    const number = this.convertSpelled(
+                        spelled,
                         "number",
                         expression.node,
                     );
@@ -5185,18 +5193,16 @@ class ProgramEmitter {
                 },
                 asBoolean: () => {
                     const spelled = spelledValue();
-                    return this.convert(
-                        spelled.cpp,
-                        spelled.held,
+                    return this.convertSpelled(
+                        spelled,
                         "boolean",
                         expression.node,
                     );
                 },
                 asHandle: (kind) => {
                     const spelled = spelledValue();
-                    return this.convert(
-                        spelled.cpp,
-                        spelled.held,
+                    return this.convertSpelled(
+                        spelled,
                         heldHandle(kind),
                         expression.node,
                     );
@@ -5210,11 +5216,10 @@ class ProgramEmitter {
                         if (heldEquals(opt.value, heldHandle(kind)))
                             return `(${spelled.cpp}).value_or(${this.heldType(heldHandle(kind))}{})`;
                         if (isSceneNodeBridge(handleOf(opt.value), kind))
-                            return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${this.convert(spelled.cpp, spelled.held, "value", expression.node)}, ${stringLiteral(engineObjectLabel(kind))})`;
+                            return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${this.convertSpelled(spelled, "value", expression.node)}, ${stringLiteral(engineObjectLabel(kind))})`;
                     }
-                    return this.convert(
-                        spelled.cpp,
-                        spelled.held,
+                    return this.convertSpelled(
+                        spelled,
                         heldHandle(kind),
                         expression.node,
                     );
@@ -5381,9 +5386,8 @@ class ProgramEmitter {
               : spelledValue(
                     handle === "ui-element" ? undefined : heldHandle(handle),
                 );
-        const cpp = this.convert(
-            spelled.cpp,
-            spelled.held,
+        const cpp = this.convertSpelled(
+            spelled,
             heldHandle(handle),
             expression.node,
         );
@@ -5441,7 +5445,7 @@ class ProgramEmitter {
         if (
             !local.identifier ||
             (local.held !== "value" && !heldEquals(localInner, handle)) ||
-            this.convert(local.cpp, local.held, handle, node) !== receiver
+            this.convertSpelled(local, handle, node) !== receiver
         )
             return undefined;
         return this.dispatchStyleSheet(scope, local, node, body, css);
@@ -6266,7 +6270,7 @@ class ProgramEmitter {
             const result = this.spell(expression.value, scope);
             if (write)
                 return {
-                    cpp: `[&]() { ${write} return ${this.convert(result.cpp, result.held, kind, node)}; }()`,
+                    cpp: `[&]() { ${write} return ${this.convertSpelled(result, kind, node)}; }()`,
                     held: kind,
                 };
         }
@@ -6650,17 +6654,43 @@ class ProgramEmitter {
         return nativeHeld(current) ? current : kind;
     }
 
-    /** An optional's value, present as its program says: an array's element (`elementReads`) is read as itself. */
-    private presentCpp(cpp: string, node: ts.Node): string {
-        const element = this.elementReads.get(cpp);
+    /** An optional's value, present as its program says: an array's element (`Spelled.element`) is read as itself. */
+    private presentCpp(cpp: string, node: ts.Node, element?: string): string {
         const site = siteLiteral(node);
-        if (!element) return `bbl::ir::present_optional(${cpp}, ${site})`;
-        const present = `bbl::ir::native_element_present${element}, ${site})`;
-        this.presentElements.set(
-            present,
-            `bbl::ir::native_element_present_in${element}, ${site})`,
+        return element
+            ? `bbl::ir::native_element_present${element}, ${site})`
+            : `bbl::ir::present_optional(${cpp}, ${site})`;
+    }
+
+    /** Whether an optional held as `from` is made `to` by its value, present (`presentCpp`). */
+    private takesPresent(from: Held, to: Held): boolean {
+        const optional = optionalOf(from);
+        const struct = structOf(to);
+        return (
+            optional !== undefined &&
+            heldEquals(to, optional.value) &&
+            (optional.absent !== "undefined" ||
+                struct === undefined ||
+                this.nativeStruct(struct).absent !== "undefined")
         );
-        return present;
+    }
+
+    /**
+     * How a read consuming a struct at once reads the element `spelled` is,
+     * made `to`, present as its program says: in place.
+     */
+    private borrowedElement(
+        { element, held }: Spelled,
+        to: Held,
+        node: ts.Node,
+    ): { readonly borrowed?: string } {
+        return element &&
+            structOf(to) !== undefined &&
+            this.takesPresent(held, to)
+            ? {
+                  borrowed: `bbl::ir::native_element_present_in${element}, ${siteLiteral(node)})`,
+              }
+            : {};
     }
 
     /** Unwraps an optional native value to its present native value (`presentCpp`). */
@@ -6668,7 +6698,7 @@ class ProgramEmitter {
         const inner = this.unwrapNativeHeld(spelled.held);
         if (heldEquals(inner, spelled.held)) return spelled;
         return {
-            cpp: this.convert(spelled.cpp, spelled.held, inner, node),
+            cpp: this.convertSpelled(spelled, inner, node),
             held: inner,
         };
     }
@@ -6676,13 +6706,13 @@ class ProgramEmitter {
     /** Unwraps an optional native operand to its present native value (`present_optional`). */
     private presentNativeSpelled(spelled: Spelled, node: ts.Node): Spelled {
         const inner = this.unwrapNativeHeld(spelled.held);
-        return heldEquals(inner, spelled.held)
-            ? spelled
-            : {
-                  ...spelled,
-                  cpp: this.convert(spelled.cpp, spelled.held, inner, node),
-                  held: inner,
-              };
+        if (heldEquals(inner, spelled.held)) return spelled;
+        const { element, ...rest } = spelled;
+        return {
+            ...rest,
+            cpp: this.convertSpelled(spelled, inner, node),
+            held: inner,
+        };
     }
 
     private presentNativeOperand(operand: Operand, node: ts.Node): Operand {
@@ -6692,6 +6722,7 @@ class ProgramEmitter {
             identifier: _identifier,
             borrowed: _borrowed,
             local: _local,
+            element,
             ...rest
         } = operand;
         void _identifier;
@@ -6699,7 +6730,8 @@ class ProgramEmitter {
         void _local;
         return {
             ...rest,
-            cpp: this.convert(operand.cpp, operand.held, inner, node),
+            ...this.borrowedElement(operand, inner, node),
+            cpp: this.convertSpelled(operand, inner, node),
             held: inner,
             effects: true,
             constant: false,
@@ -6868,6 +6900,7 @@ class ProgramEmitter {
         to: Held,
         node: ts.Node,
         absent?: "null" | "undefined",
+        element?: string,
     ): string {
         if (heldEquals(from, to)) return cpp;
         const dynamic = from === "value" || to === "value";
@@ -6887,10 +6920,22 @@ class ProgramEmitter {
             )
                 return this.conversion(source.cpp, source.held, to, node);
         }
-        const converted = this.conversion(cpp, from, to, node, absent);
+        const converted = this.conversion(cpp, from, to, node, absent, element);
         if (known && converted.length <= REVERSIBLE_CHARACTERS)
             this.conversions.set(converted, { cpp, held: from });
         return converted;
+    }
+
+    /** `convert` of a spelled value, by what its spelling tells of it. */
+    private convertSpelled(spelled: Spelled, to: Held, node: ts.Node): string {
+        return this.convert(
+            spelled.cpp,
+            spelled.held,
+            to,
+            node,
+            spelled.absent,
+            spelled.element,
+        );
     }
 
     /** What each short conversion to or from a dynamic value was made of, by its C++. */
@@ -6916,6 +6961,7 @@ class ProgramEmitter {
         to: Held,
         node: ts.Node,
         absent?: "null" | "undefined",
+        element?: string,
     ): string {
         if (to === "void") return `static_cast<void>(${cpp})`;
         if (from === "void") return `(${cpp}, ${this.undefinedAs(to, node)})`;
@@ -6995,7 +7041,7 @@ class ProgramEmitter {
                 ) {
                     if (!hasAbsent(toVariant, fromOpt.absent))
                         return this.convert(
-                            this.presentCpp(cpp, node),
+                            this.presentCpp(cpp, node, element),
                             fromOpt.value,
                             to,
                             node,
@@ -7126,15 +7172,10 @@ class ProgramEmitter {
             if (toOptional && from === "value")
                 return this.unboxNative(cpp, to, node);
             if (fromOptional && heldEquals(to, fromOptional.value)) {
-                const toStruct = structOf(to);
-                if (
-                    fromOptional.absent === "undefined" &&
-                    toStruct !== undefined &&
-                    this.nativeStruct(toStruct).absent === "undefined"
-                )
+                if (!this.takesPresent(from, to))
                     return `${cpp}.value_or(${this.heldType(to)}{})`;
                 // The value inside the storage it reads, which it keeps.
-                const present = this.presentCpp(cpp, node);
+                const present = this.presentCpp(cpp, node, element);
                 if (this.unchanging.has(cpp)) this.unchanging.add(present);
                 return present;
             }
@@ -7175,13 +7216,13 @@ class ProgramEmitter {
                 to !== "value"
             )
                 return this.convert(
-                    this.presentCpp(cpp, node),
+                    this.presentCpp(cpp, node, element),
                     fromOptional.value,
                     to,
                     node,
                 );
             if (toOptional && optionalOf(toOptional.value) && from !== "value")
-                return `${this.heldType(to)}(${this.convert(cpp, from, toOptional.value, node, absent)})`;
+                return `${this.heldType(to)}(${this.convert(cpp, from, toOptional.value, node, absent, element)})`;
             // One standing for the other absent value: through its box.
             if (
                 fromOptional &&
@@ -7203,7 +7244,7 @@ class ProgramEmitter {
                 fromOptional.absent !== toOptional.absent &&
                 heldEquals(fromOptional.value, toOptional.value)
             )
-                return `${this.heldType(to)}(${this.presentCpp(cpp, node)})`;
+                return `${this.heldType(to)}(${this.presentCpp(cpp, node, element)})`;
             // A value of several kinds that may be absent, as one of them.
             if (
                 fromOptional &&
@@ -7232,7 +7273,7 @@ class ProgramEmitter {
                 isSceneNodeBridge(optFromHandle, handleOf(to))
             )
                 return this.convert(
-                    this.presentCpp(cpp, node),
+                    this.presentCpp(cpp, node, element),
                     fromOptional.value,
                     to,
                     node,
@@ -7326,13 +7367,7 @@ class ProgramEmitter {
     }
 
     private boxed(operand: Spelled, node: ts.Node): string {
-        return this.convert(
-            operand.cpp,
-            operand.held,
-            "value",
-            node,
-            operand.absent,
-        );
+        return this.convertSpelled(operand, "value", node);
     }
 
     /** ToNumber of the value, for the operators that convert. */
@@ -10531,7 +10566,7 @@ class ProgramEmitter {
                 // Its value is discarded: spelled as it is naturally held.
                 const discarded = this.unconverted(statement.value, scope);
                 return [
-                    `${this.convert(discarded.cpp, discarded.held, "void", statement.value.node)};`,
+                    `${this.convertSpelled(discarded, "void", statement.value.node)};`,
                 ];
             }
             case "declare": {
@@ -10581,9 +10616,8 @@ class ProgramEmitter {
                         ? this.unconverted(created.value, scope)
                         : undefined;
                 const value = creation
-                    ? this.convert(
-                          creation.cpp,
-                          creation.held,
+                    ? this.convertSpelled(
+                          creation,
                           this.localHeld(local),
                           local.declaration,
                       )
@@ -10668,9 +10702,8 @@ class ProgramEmitter {
                         scope,
                         node,
                     );
-                    const viewCpp = this.convert(
-                        viewSpelled.cpp,
-                        viewSpelled.held,
+                    const viewCpp = this.convertSpelled(
+                        viewSpelled,
                         { kind: "handle", handle: "material" },
                         node,
                     );
@@ -10683,12 +10716,7 @@ class ProgramEmitter {
                                 const sp = this.readLocal(local, scope, node);
                                 if (want === "boolean")
                                     return this.truthy(sp).cpp;
-                                return this.convert(
-                                    sp.cpp,
-                                    sp.held,
-                                    want,
-                                    node,
-                                );
+                                return this.convertSpelled(sp, want, node);
                             },
                         ),
                     );
@@ -10725,7 +10753,7 @@ class ProgramEmitter {
             const discarded = this.unconverted(value, scope);
             return [
                 ...prefix,
-                `${this.convert(discarded.cpp, discarded.held, "void", value.node)};`,
+                `${this.convertSpelled(discarded, "void", value.node)};`,
                 "return;",
             ];
         }
@@ -11597,7 +11625,7 @@ class ProgramEmitter {
     }
 
     /**
-     * `convert` of a spelled value: a read unboxed from where it is
+     * `convertSpelled` of a value a consumer takes: a read unboxed from where it is
      * (`Spelled.borrowed`), the conversion reading it at once.
      */
     private converted(spelled: Spelled, to: Held, node: ts.Node): string {
@@ -11613,14 +11641,12 @@ class ProgramEmitter {
         // A read unboxed as a number without a value between.
         if (to === "number" && spelled.held === "value" && spelled.checked)
             return spelled.checked;
-        return this.convert(
+        return this.convertSpelled(
             spelled.held === "value" && to !== "value" && spelled.borrowed
-                ? spelled.borrowed
-                : spelled.cpp,
-            spelled.held,
+                ? { ...spelled, cpp: spelled.borrowed }
+                : spelled,
             to,
             node,
-            spelled.absent,
         );
     }
 
@@ -11754,23 +11780,22 @@ class ProgramEmitter {
             optional?.value === "number" &&
             optional.absent === "undefined" &&
             this.storage.lenient(expression)
-        ) {
-            const element = this.elementReads.get(natural.cpp);
+        )
             return {
-                cpp: element
-                    ? `bbl::ir::native_number_or_nan${element})`
+                cpp: natural.element
+                    ? `bbl::ir::native_number_or_nan${natural.element})`
                     : this.numeric(natural, expression.node),
                 held: "number",
                 ...(natural.throws ? { throws: true as const } : {}),
                 ...awaited,
             };
-        }
         // A read held as it is naturally keeps its borrowed spelling and metadata.
         if (heldEquals(natural.held, kind))
             return {
                 cpp: natural.cpp,
                 held: kind,
                 ...(natural.borrowed ? { borrowed: natural.borrowed } : {}),
+                ...(natural.element ? { element: natural.element } : {}),
                 ...(natural.checked ? { checked: natural.checked } : {}),
                 ...(natural.directUnbox
                     ? { directUnbox: natural.directUnbox }
@@ -11831,14 +11856,9 @@ class ProgramEmitter {
                     ? natural.directUnbox.cpp
                     : natural.borrowed
                       ? this.converted(natural, kind, expression.node)
-                      : this.convert(
-                            natural.cpp,
-                            natural.held,
-                            kind,
-                            expression.node,
-                            natural.absent,
-                        ),
+                      : this.convertSpelled(natural, kind, expression.node),
             held: kind,
+            ...this.borrowedElement(natural, kind, expression.node),
             ...(absent !== undefined ? { absent } : {}),
             ...(throws ? { throws: true as const } : {}),
             ...awaited,
@@ -12087,7 +12107,7 @@ class ProgramEmitter {
                 const read = this.readLocal(expression.local, scope, node);
                 if (this.storage.boxedRead(expression))
                     return {
-                        cpp: this.convert(read.cpp, read.held, "value", node),
+                        cpp: this.convertSpelled(read, "value", node),
                         held: "value",
                     };
                 const narrowed = this.heldOf(expression);
@@ -12098,7 +12118,7 @@ class ProgramEmitter {
                     narrowed !== "void"
                 )
                     return {
-                        cpp: this.convert(read.cpp, read.held, narrowed, node),
+                        cpp: this.convertSpelled(read, narrowed, node),
                         held: narrowed,
                     };
                 return read;
@@ -12957,7 +12977,7 @@ class ProgramEmitter {
                         awaitNode: node,
                     };
                 return {
-                    cpp: `(co_await bbl::ir::awaited(${this.convert(spelled.cpp, spelled.held, "value", node)}))`,
+                    cpp: `(co_await bbl::ir::awaited(${this.convertSpelled(spelled, "value", node)}))`,
                     held: "value",
                     awaitNode: node,
                 };
@@ -13222,10 +13242,7 @@ class ProgramEmitter {
                     held: held(this.resultRepresentation(getter)),
                 };
             // A field read at once reads its object in place.
-            const from =
-                object.borrowed ??
-                this.presentElements.get(object.cpp) ??
-                object.cpp;
+            const from = object.borrowed ?? object.cpp;
             const structMeta = this.nativeStruct(struct);
             const fieldMeta = structMeta.fields.find((f) => f.name === name);
             // An engine operation's own read of a getter every object has:
@@ -13670,7 +13687,7 @@ class ProgramEmitter {
         if (values)
             return this.dictionaryRead(
                 this.presentNative(object, node).cpp,
-                this.convert(index.cpp, index.held, "string", node),
+                this.convertSpelled(index, "string", node),
                 values,
             );
         const key =
@@ -13757,9 +13774,11 @@ class ProgramEmitter {
         if (optionalKind && heldEquals(optionalKind.value, elements)) {
             const nullHole = this.nonNullStruct(elements) ? "<true>" : "";
             const read = `${nullHole}(${values}, ${key}`;
-            const cpp = `bbl::ir::native_element_optional${read})`;
-            this.elementReads.set(cpp, read);
-            return { cpp, held: kind };
+            return {
+                cpp: `bbl::ir::native_element_optional${read})`,
+                held: kind,
+                element: read,
+            };
         }
         if (structOf(elements) !== undefined)
             return {
@@ -14313,7 +14332,7 @@ class ProgramEmitter {
                         this.evaluatedOnce(
                             this.heldType(keyHeld),
                             key,
-                            this.convert(index.cpp, index.held, keyHeld, node),
+                            this.convertSpelled(index, keyHeld, node),
                             { isConst: true },
                         ),
                     ],
@@ -14412,7 +14431,7 @@ class ProgramEmitter {
             const holder = this.temporary();
             return {
                 prelude: [
-                    `auto ${holder} = ${this.convert(spelled.cpp, spelled.held, unwrapped, object.node)};`,
+                    `auto ${holder} = ${this.convertSpelled(spelled, unwrapped, object.node)};`,
                 ],
                 cpp: holder,
             };
@@ -14491,7 +14510,7 @@ class ProgramEmitter {
                 held: kind,
             };
         const store = (value: Spelled): string =>
-            `${this.writePlace(place, value, node)} return ${this.convert(value.cpp, value.held, kind, node, value.absent)};`;
+            `${this.writePlace(place, value, node)} return ${this.convertSpelled(value, kind, node)};`;
         if (operator === undefined) {
             const spelled = this.spell(expression.value, scope);
             const value = this.storedValue(spelled, place, node);
@@ -14501,7 +14520,7 @@ class ProgramEmitter {
                 const awaitNode = place.awaitNode ?? value.awaitNode;
                 return {
                     cpp: this.convert(
-                        `(${place.read} = ${this.convert(value.cpp, value.held, place.held, node, value.absent)})`,
+                        `(${place.read} = ${this.convertSpelled(value, place.held, node)})`,
                         place.held,
                         kind,
                         node,
@@ -14659,12 +14678,10 @@ class ProgramEmitter {
         return place.writeNumber && value.held === "number"
             ? place.writeNumber(value.cpp)
             : place.write(
-                  this.convert(
-                      value.cpp,
-                      value.held,
+                  this.convertSpelled(
+                      value,
                       place.writeHeld ?? place.held,
                       node,
-                      value.absent,
                   ),
               );
     }
@@ -15352,7 +15369,7 @@ class ProgramEmitter {
                     return {
                         cpp: this.immediate(
                             "bool",
-                            `const std::string ${key} = ${this.convert(left.cpp, left.held, "string", node)}; return bbl::ir::record_has(${dict.cpp}, ${key});`,
+                            `const std::string ${key} = ${this.convertSpelled(left, "string", node)}; return bbl::ir::record_has(${dict.cpp}, ${key});`,
                             left.awaitNode ?? right.awaitNode,
                         ),
                         held: "boolean",
@@ -15418,9 +15435,8 @@ class ProgramEmitter {
                     tested && source && typeof key === "string"
                         ? this.engine(node).inTest(
                               {
-                                  cpp: this.convert(
-                                      right.cpp,
-                                      right.held,
+                                  cpp: this.convertSpelled(
+                                      right,
                                       heldHandle(tested),
                                       node,
                                   ),
@@ -15878,24 +15894,12 @@ class ProgramEmitter {
         if (left.absent !== undefined) {
             if (operator === "&&") {
                 return {
-                    cpp: this.convert(
-                        left.cpp,
-                        left.held,
-                        kind,
-                        node,
-                        left.absent,
-                    ),
+                    cpp: this.convertSpelled(left, kind, node),
                     held: kind,
                     ...(left.awaitNode ? { awaitNode: left.awaitNode } : {}),
                 };
             }
-            const rightCpp = this.convert(
-                right.cpp,
-                right.held,
-                kind,
-                node,
-                right.absent,
-            );
+            const rightCpp = this.convertSpelled(right, kind, node);
             const awaitNode = left.awaitNode ?? right.awaitNode;
             return {
                 cpp:
@@ -15923,7 +15927,7 @@ class ProgramEmitter {
         ) {
             const awaitNode = left.awaitNode ?? right.awaitNode;
             return {
-                cpp: `(static_cast<void>(${left.cpp}), ${this.convert(right.cpp, right.held, kind, node, right.absent)})`,
+                cpp: `(static_cast<void>(${left.cpp}), ${this.convertSpelled(right, kind, node)})`,
                 held: kind,
                 ...(awaitNode ? { awaitNode } : {}),
             };
@@ -15932,7 +15936,7 @@ class ProgramEmitter {
         // left operand always decides, skipping the lambda and dead nullish test.
         if (operator === "??" && neverNullish(left.held)) {
             return {
-                cpp: this.convert(left.cpp, left.held, kind, node),
+                cpp: this.convertSpelled(left, kind, node),
                 held: kind,
                 ...(left.awaitNode ? { awaitNode: left.awaitNode } : {}),
             };
@@ -15986,7 +15990,7 @@ class ProgramEmitter {
                       kind,
                       node,
                   ));
-        const decided = `if (${keep}) return ${leftKept}; return ${this.convert(right.cpp, right.held, kind, node, right.absent)};`;
+        const decided = `if (${keep}) return ${leftKept}; return ${this.convertSpelled(right, kind, node)};`;
         // A left operand that awaits (`(await p) ?? []`) is the lambda's
         // argument: it runs first, as it does inside, in the coroutine,
         // which cannot suspend inside the lambda.
@@ -16129,7 +16133,7 @@ class ProgramEmitter {
             cpp: this.firstUseGlobal(
                 name,
                 `global_${this.globalValues.size}_${identifier(name)}`,
-                `bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args arguments) -> bbl::ir::Value { return ${this.convert(spelled.cpp, spelled.held, "value", node)}; }))`,
+                `bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args arguments) -> bbl::ir::Value { return ${this.convertSpelled(spelled, "value", node)}; }))`,
             ),
             held: "value",
         };
@@ -16640,7 +16644,7 @@ class ProgramEmitter {
             [receiver, ...operands],
             ([object, ...values]) => {
                 const method = this.propertyRead(
-                    { ...receiver, cpp: object! },
+                    rebound(receiver, object!),
                     name,
                     node,
                 );
@@ -17407,7 +17411,7 @@ class ProgramEmitter {
                             return `if (${given.present}) static_cast<void>(${given.cpp});`;
                         const target = this.nativeField(struct, property, node);
                         if (given.present === "true") guaranteed.add(property);
-                        return `if (${given.present}) { ${keyed && !source.keyed ? `${addKeyCpp(object, property)} ` : ""}${object}->${target.cpp} = ${this.convert(given.cpp, given.held, target.held, node)}; }`;
+                        return `if (${given.present}) { ${keyed && !source.keyed ? `${addKeyCpp(object, property)} ` : ""}${object}->${target.cpp} = ${this.convertSpelled(given, target.held, node)}; }`;
                     }
                     const target = this.nativeField(struct, each.name, node);
                     const read = this.nativeField(from, each.name, node);
@@ -17859,7 +17863,7 @@ class ProgramEmitter {
     ): string {
         if (!given) return this.undefinedAs(kind, node);
         if (kind === "value" && given.boxed !== undefined) return given.boxed;
-        return this.convert(given.cpp, given.held, kind, node);
+        return this.convertSpelled(given, kind, node);
     }
 
     /**
@@ -18434,16 +18438,15 @@ class ProgramEmitter {
                     false,
                 );
                 slots.push((values) => {
-                    const read = lane(values[tuple]!).cpp;
+                    const read = lane(values[tuple]!);
                     const targetHeld =
                         mode === "matching-optional" || mode === "same-optional"
                             ? laneHeld
                             : mode === "dynamic"
                               ? "value"
                               : kind;
-                    const converted = this.convert(
+                    const converted = this.convertSpelled(
                         read,
-                        laneHeld,
                         targetHeld,
                         argument.value.node,
                     );
@@ -19280,7 +19283,7 @@ class ProgramEmitter {
                 return this.sequenced(
                     [receiver, ...operands],
                     ([object, ...values]) => {
-                        const called = { ...receiver, cpp: object! };
+                        const called = rebound(receiver, object!);
                         return {
                             cpp: `bbl::ir::call(${this.boxed(this.propertyRead(called, name, node), node)}, ${this.boxed(called, node)}, ${array(values)})`,
                             held: "value",
@@ -19833,12 +19836,10 @@ class ProgramEmitter {
         return reference.parameters
             .map((kind, index) =>
                 index < values.length
-                    ? this.convert(
-                          values[index]!,
-                          operands[index]!.held,
+                    ? this.convertSpelled(
+                          rebound(operands[index]!, values[index]!),
                           kind,
                           node,
-                          operands[index]!.absent,
                       )
                     : this.undefinedAs(kind, node),
             )
@@ -19886,41 +19887,36 @@ class ProgramEmitter {
                     ? "std::nullopt"
                     : this.undefinedAs(paramKind, node);
             }
-            const argOperand = operands[index]!;
-            const argVal = values[index]!;
+            const given = rebound(operands[index]!, values[index]!);
             const mode = this.defaultedArgumentMode(
                 parameter,
-                argOperand.held,
+                given.held,
                 paramKind,
                 constant !== undefined && constant.value === null,
             );
-            if (mode === "matching-optional") return argVal;
-            if (mode === "same-optional")
-                return `bbl::ir::present_optional_argument(${argVal})`;
-            if (mode === "dynamic")
-                return this.presentArgument(
-                    this.convert(
-                        argVal,
-                        argOperand.held,
-                        "value",
-                        node,
-                        argOperand.absent,
-                    ),
-                    paramKind,
-                    node,
-                );
-            const converted = this.convert(
-                argVal,
-                argOperand.held,
-                paramKind,
+            const converted = this.convertSpelled(
+                given,
+                mode === "none"
+                    ? paramKind
+                    : mode === "dynamic"
+                      ? "value"
+                      : given.held,
                 node,
-                argOperand.absent,
             );
-            if (parameter.initializer)
-                return `std::optional<${paramType}>(${converted})`;
-            return this.referenceParameter(parameter)
-                ? this.referenceArgument(argOperand, converted, paramType)
-                : converted;
+            return parameter.initializer || !this.referenceParameter(parameter)
+                ? this.spellDefaultedArgument(
+                      parameter,
+                      mode,
+                      converted,
+                      paramKind,
+                      paramType,
+                      node,
+                  )
+                : this.referenceArgument(
+                      operands[index]!,
+                      converted,
+                      paramType,
+                  );
         });
     }
 
@@ -20004,12 +20000,10 @@ class ProgramEmitter {
     ): string {
         return this.argumentPack(
             values.map((value, index) => ({
-                cpp: this.convert(
-                    value,
-                    operands[index]!.held,
+                cpp: this.convertSpelled(
+                    rebound(operands[index]!, value),
                     "value",
                     node,
-                    operands[index]!.absent,
                 ),
                 spread: false,
             })),
@@ -20456,15 +20450,12 @@ class ProgramEmitter {
                                 ? `(static_cast<void>(${values[value.from]!}), ${unread()})`
                                 : unread();
                         if (value) {
-                            const lane = value.lane?.(values[value.from]!);
-                            return this.convert(
-                                lane?.cpp ?? values[value.from]!,
-                                lane?.held ?? argOperands[value.from]!.held,
+                            const cpp = values[value.from]!;
+                            return this.convertSpelled(
+                                value.lane?.(cpp) ??
+                                    rebound(argOperands[value.from]!, cpp),
                                 paramKind,
                                 node,
-                                lane
-                                    ? undefined
-                                    : argOperands[value.from]!.absent,
                             );
                         }
                         return unread();
@@ -20591,7 +20582,7 @@ class ProgramEmitter {
             node,
         );
         return {
-            cpp: this.convert(got.cpp, got.held, "value", node),
+            cpp: this.convertSpelled(got, "value", node),
             held: "value",
         };
     }
@@ -20692,7 +20683,7 @@ class ProgramEmitter {
         return {
             cpp: this.immediate(
                 this.heldType(kind),
-                `${statements.join(" ")} return ${this.convert(result.cpp, result.held, kind, node, result.absent)};`,
+                `${statements.join(" ")} return ${this.convertSpelled(result, kind, node)};`,
                 awaitNode,
             ),
             held: kind,
@@ -20794,20 +20785,18 @@ class ProgramEmitter {
         };
         const stored = this.heldOf(link);
         const as = (natural: Spelled): Spelled => {
-            if (mayBeNullish && natural.held === "value") return natural;
+            if (
+                (mayBeNullish && natural.held === "value") ||
+                heldEquals(natural.held, stored)
+            )
+                return natural;
             const opt = optionalOf(stored);
             if (opt && heldEquals(natural.held, opt.value)) return natural;
             const present = opt?.value ?? stored;
             const kept = this.keptElements(natural, present, link, scope);
             if (kept) return { cpp: kept, held: present };
             return {
-                cpp: this.convert(
-                    natural.cpp,
-                    natural.held,
-                    stored,
-                    node,
-                    natural.absent,
-                ),
+                cpp: this.convertSpelled(natural, stored, node),
                 held: stored,
             };
         };
@@ -20865,9 +20854,8 @@ class ProgramEmitter {
                         this.engineResult(
                             this.engine(node, scope).read(
                                 {
-                                    cpp: this.convert(
-                                        holder.cpp,
-                                        holder.held,
+                                    cpp: this.convertSpelled(
+                                        holder,
                                         heldHandle(present),
                                         node,
                                     ),
@@ -20896,9 +20884,8 @@ class ProgramEmitter {
                     const holder = object(vector.object, true);
                     const lane = this.engine(node, scope).vectorComponentRead(
                         {
-                            cpp: this.convert(
-                                holder.cpp,
-                                holder.held,
+                            cpp: this.convertSpelled(
+                                holder,
                                 heldHandle(owner),
                                 node,
                             ),
@@ -21035,9 +21022,8 @@ class ProgramEmitter {
                                 callee.optional,
                             );
                             const operand: EngineOperand = {
-                                cpp: this.convert(
-                                    receiver.cpp,
-                                    receiver.held,
+                                cpp: this.convertSpelled(
+                                    receiver,
                                     heldHandle(engineObject),
                                     node,
                                 ),
@@ -21806,19 +21792,15 @@ class ProgramEmitter {
             for (let i = 0; i < pairs.length; ++i) {
                 const kOp = flatOperands[i * 2]!;
                 const vOp = flatOperands[i * 2 + 1]!;
-                const kCpp = this.convert(
-                    values[i * 2]!,
-                    kOp.held,
+                const kCpp = this.convertSpelled(
+                    rebound(kOp, values[i * 2]!),
                     key,
                     node,
-                    kOp.absent,
                 );
-                const vCpp = this.convert(
-                    values[i * 2 + 1]!,
-                    vOp.held,
+                const vCpp = this.convertSpelled(
+                    rebound(vOp, values[i * 2 + 1]!),
                     value,
                     node,
-                    vOp.absent,
                 );
                 inserts.push(`${name}.set(${kCpp}, ${vCpp});`);
             }
@@ -21858,7 +21840,7 @@ class ProgramEmitter {
             ? given
             : {
                   ...given,
-                  cpp: this.convert(given.cpp, given.held, "value", node),
+                  cpp: this.convertSpelled(given, "value", node),
                   held: "value" as const,
               };
         // A map's keys or values are read off its entries; a set's members
@@ -21944,7 +21926,7 @@ class ProgramEmitter {
         );
         return {
             ...given,
-            cpp: `bbl::ir::native_from_value<${this.heldType(element)}>(${this.convert(given.cpp, given.held, "value", site.node)}, [&](const bbl::ir::Value& item, double) { return ${this.convert("item", "value", element, site.node)}; })`,
+            cpp: `bbl::ir::native_from_value<${this.heldType(element)}>(${this.convertSpelled(given, "value", site.node)}, [&](const bbl::ir::Value& item, double) { return ${this.convert("item", "value", element, site.node)}; })`,
             held: made,
         };
     }
@@ -22367,7 +22349,7 @@ class ProgramEmitter {
                     ? `(*${object})`
                     : object;
                 return {
-                    ...given,
+                    held: given.held,
                     cpp: `[&]() { const auto ${object} = ${given.cpp}; if (${reference === object ? "" : `${object}.has_value() && `}${reference}) ${reference}->frozen_ = true; return ${object}; }()`,
                 };
             }
