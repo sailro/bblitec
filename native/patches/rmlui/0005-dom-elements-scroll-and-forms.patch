@@ -2591,7 +2591,14 @@ index f4b656a..cac9397 100644
  		perspective_or_transform_changed |= (had_transform != have_transform);
  	}
  
-@@ -3041,8 +3791,8 @@ void Element::UpdateTransformState()
+@@ -3037,12 +3787,15 @@ void Element::UpdateTransformState()
+ 	// A change in perspective or transform will require an update to children transforms as well.
+ 	if (perspective_or_transform_changed)
+ 	{
++		// Between renders the list can still name removed children, whose memory is gone.
++		if (stacking_context_dirty)
++			BuildLocalStackingContext();
+ 		for (Element* stacking_child : stacking_context)
  			stacking_child->DirtyTransformState(false, true);
  	}
  
@@ -2602,7 +2609,7 @@ index f4b656a..cac9397 100644
  	{
  		transform_state.reset();
  	}
-@@ -3063,6 +3813,8 @@ void Element::OnStyleSheetChangeRecursive()
+@@ -3063,6 +3816,8 @@ void Element::OnStyleSheetChangeRecursive()
  void Element::OnDpRatioChangeRecursive()
  {
  	meta->effects.DirtyEffects();
@@ -2611,7 +2618,7 @@ index f4b656a..cac9397 100644
  	GetStyle()->DirtyPropertiesWithUnits(Unit::DP_SCALABLE_LENGTH);
  
  	OnDpRatioChange();
-@@ -3105,6 +3857,9 @@ void Element::ClampScrollOffset()
+@@ -3105,6 +3860,9 @@ void Element::ClampScrollOffset()
  
  void Element::ClampScrollOffsetRecursive()
  {

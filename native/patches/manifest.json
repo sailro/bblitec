@@ -114,6 +114,13 @@
       "variants": ["all"]
     },
     {
+      "library": "rmlui",
+      "file": "native/patches/rmlui/0011-keyframe-variables.patch",
+      "purpose": "Keyframe variables: var() in a keyframe reads the element's inline custom properties too, and a changed one replaces the keys of the running animation in place",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["all"]
+    },
+    {
       "library": "dawn",
       "file": "native/patches/dawn/0001-android-surface-loss.patch",
       "purpose": "Report Android Vulkan surface loss at the next acquisition without losing the device",

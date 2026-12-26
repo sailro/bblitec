@@ -1,0 +1,262 @@
+Keyframe animations read the element's own custom properties, inline ones
+included, and a change of one replaces the keys of the running animation
+without starting it again, as CSS Animations and CSS Variables ask.
+
+diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
+index b1af822..0a95f39 100644
+--- a/Source/Core/Element.cpp
++++ b/Source/Core/Element.cpp
+@@ -168,8 +168,8 @@ void Element::Update(float dp_ratio, Vector2f vp_dimensions, bool tick_continuou
+ 
+ 	UpdateProperties(dp_ratio, vp_dimensions);
+ 
+-	// Do en extra pass over the animations and properties if the 'animation' property was just changed.
+-	if (dirty_animation)
++	// Do en extra pass over the animations and properties if the 'animation' property or a variable of its keyframes was just changed.
++	if (dirty_animation || meta->style.KeyframeVariablesDirty())
+ 	{
+ 		HandleAnimationProperty();
+ 		AdvanceAnimations();
+@@ -3412,10 +3412,14 @@ void Element::HandleTransitionProperty()
+ void Element::HandleAnimationProperty()
+ {
+ 	// Note: We are effectively restarting all animations whenever 'dirty_animation' is set. Use the dirty flag with care,
+-	// or find another approach which only updates actual "dirty" animations.
+-	if (dirty_animation)
++	// or find another approach which only updates actual "dirty" animations. A changed variable of the keyframes replaces
++	// their keys only: the animations go on from where they are.
++	const bool restart = dirty_animation;
++	if (restart || meta->style.KeyframeVariablesDirty())
+ 	{
+ 		dirty_animation = false;
++		ElementAnimationList running;
++		SmallUnorderedSet<String> keyframe_variables;
+ 
+ 		// Declared animation-delay and animation-duration lists replace the times of the animation list, item by item.
+ 		// Read before the animation list: each resolves variables into the same returned storage.
+@@ -3442,6 +3446,8 @@ void Element::HandleAnimationProperty()
+ 				for (auto it = it_remove; it != animations.end(); ++it)
+ 					RemoveProperty(it->GetPropertyId());
+ 
++				if (!restart)
++					running.assign(std::make_move_iterator(it_remove), std::make_move_iterator(animations.end()));
+ 				animations.erase(it_remove, animations.end());
+ 			}
+ 
+@@ -3471,8 +3477,11 @@ void Element::HandleAnimationProperty()
+ 								substituted_shorthands_cache.reset();
+ 								previous_block_index = block_index;
+ 							}
+-							return meta->style.ResolveKeyFrameProperty(id, property, blocks[block_index].properties, substituted_shorthands_cache,
++							property = meta->style.ResolveKeyFrameProperty(id, property, blocks[block_index].properties, substituted_shorthands_cache,
+ 								variable_dependencies, property_storage);
++							for (const String& variable : variable_dependencies)
++								keyframe_variables.insert(variable);
++							return property;
+ 						};
+ 
+ 						const bool has_from_key = (blocks.front().normalized_time == 0);
+@@ -3511,7 +3520,25 @@ void Element::HandleAnimationProperty()
+ 					}
+ 				}
+ 			}
++
++			for (const ElementAnimation& previous : running)
++			{
++				const auto it = std::find_if(animations.begin(), animations.end(), [&](const ElementAnimation& animation) {
++					return animation.GetOrigin() == ElementAnimationOrigin::Animation && animation.GetPropertyId() == previous.GetPropertyId();
++				});
++				if (it != animations.end())
++					it->ContinueFrom(previous);
++			}
++			// One that ended without a forwards fill does not start again.
++			if (!restart)
++				animations.erase(std::remove_if(animations.begin(), animations.end(),
++									 [&](const ElementAnimation& animation) {
++										 return animation.GetOrigin() == ElementAnimationOrigin::Animation &&
++											 meta->style.KeyframesEnded(animation.GetPropertyId());
++									 }),
++					animations.end());
+ 		}
++		meta->style.SetKeyframeVariables(std::move(keyframe_variables), restart);
+ 	}
+ }
+ 
+@@ -3561,6 +3588,8 @@ void Element::AdvanceAnimations()
+ 			// Should behave like in HandleTransitionProperty() and HandleAnimationProperty() respectively.
+ 			if (it->GetOrigin() != ElementAnimationOrigin::User)
+ 				ReleaseAnimatedProperty(*it);
++			if (it->GetOrigin() == ElementAnimationOrigin::Animation)
++				meta->style.EndKeyframes(it->GetPropertyId());
+ 		}
+ 
+ 		// Need to erase elements before submitting event, as iterators might be invalidated when calling external code.
+diff --git a/Source/Core/ElementAnimation.cpp b/Source/Core/ElementAnimation.cpp
+index 696ce5d..b727554 100644
+--- a/Source/Core/ElementAnimation.cpp
++++ b/Source/Core/ElementAnimation.cpp
+@@ -17,6 +17,7 @@
+ #include "PropertyParserNumber.h"
+ #include "TransformUtilities.h"
+ #include <cmath>
++#include <utility>
+ 
+ namespace Rml {
+ 
+@@ -834,12 +835,26 @@ float ElementAnimation::GetInterpolationFactorAndKeys(int* out_key0, int* out_ke
+ 	return alpha;
+ }
+ 
++void ElementAnimation::ContinueFrom(const ElementAnimation& running)
++{
++	last_update_world_time = running.last_update_world_time;
++	time_since_iteration_start = running.time_since_iteration_start;
++	start_offset = running.start_offset;
++	current_iteration = running.current_iteration;
++	reverse_direction = running.reverse_direction;
++	started = running.started;
++	end_reported = running.end_reported;
++	keys_replaced = true;
++}
++
+ Property ElementAnimation::UpdateAndGetProperty(double world_time, Element& element)
+ {
+ 	float dt = float(world_time - last_update_world_time);
+ 	if (keys.size() < 2 || animation_complete)
+ 		return Property{};
+-	if (dt <= 0.0f)
++	// New keys show at once, also a second time in one update.
++	const bool resample = std::exchange(keys_replaced, false) && started;
++	if (dt <= 0.0f && !resample)
+ 	{
+ 		// Before the start, a backwards fill holds the first frame of the first iteration.
+ 		if (!fill_backwards || started)
+@@ -851,7 +866,7 @@ Property ElementAnimation::UpdateAndGetProperty(double world_time, Element& elem
+ 	}
+ 	started = true;
+ 
+-	dt = Math::Min(dt, 0.1f);
++	dt = Math::Clamp(dt, 0.0f, 0.1f);
+ 
+ 	last_update_world_time = world_time;
+ 	time_since_iteration_start += dt + start_offset;
+diff --git a/Source/Core/ElementAnimation.h b/Source/Core/ElementAnimation.h
+index 27e56d7..f2d952b 100644
+--- a/Source/Core/ElementAnimation.h
++++ b/Source/Core/ElementAnimation.h
+@@ -43,6 +43,7 @@ private:
+ 	bool fill_forwards = false;
+ 	bool started = false;
+ 	bool end_reported = false;
++	bool keys_replaced = false;
+ 	// A transition's after-change value, and the author inline declaration that holds it once the transition ends.
+ 	Property target;
+ 	std::optional<Property> declared;
+@@ -69,6 +70,8 @@ public:
+ 		fill_backwards = backwards;
+ 		fill_forwards = forwards;
+ 	}
++	/// Continues the timeline of `running`, the same animation with the keys it had before.
++	void ContinueFrom(const ElementAnimation& running);
+ 	/// A completed animation whose forwards fill keeps its final frame.
+ 	bool FillsForwards() const { return fill_forwards; }
+ 	/// True once, when a completed forwards-filling animation first reports its end.
+diff --git a/Source/Core/ElementStyle.cpp b/Source/Core/ElementStyle.cpp
+index d8ab93f..6604b94 100644
+--- a/Source/Core/ElementStyle.cpp
++++ b/Source/Core/ElementStyle.cpp
+@@ -193,7 +193,9 @@ ElementStyle::PropertyElementPair ElementStyle::GetSpecifiedCustomProperty(const
+ 			return PropertyElementPair{};
+ 		return std::nullopt;
+ 	};
+-	if (const auto local = declaration(GetLocalCustomProperty(name, sources.inline_properties, sources.definition), sources.element))
++	const bool from_element = sources.element_inline && !sources.inline_properties.GetCustomProperty(name);
++	const PropertyDictionary& inline_properties = from_element ? *sources.element_inline : sources.inline_properties;
++	if (const auto local = declaration(GetLocalCustomProperty(name, inline_properties, sources.definition), sources.element))
+ 		return *local;
+ 
+ 	Element* parent = sources.element->GetParentNode();
+@@ -406,13 +408,13 @@ const Property* ElementStyle::ResolveVariablesWithShorthandExpansion(const Prope
+ 		return nullptr;
+ 	if (property->unit != Unit::SHORTHAND_PLACEHOLDER && property->unit != Unit::VAR_EXPRESSION)
+ 		return property;
++	variable_dependencies.clear();
+ 	if (property->unit == Unit::SHORTHAND_PLACEHOLDER && !substituted_shorthands.has_value())
+ 	{
+ 		// Lazy-compute shorthand expansion.
+ 		substituted_shorthands.emplace();
+-		ExpandVarShorthands(*substituted_shorthands, sources, std::nullopt);
++		ExpandVarShorthands(*substituted_shorthands, sources, std::nullopt, &variable_dependencies);
+ 	}
+-	variable_dependencies.clear();
+ 	return ResolveVariables(sources, (substituted_shorthands ? *substituted_shorthands : element_style_data->empty_property_dictionary), id, property,
+ 		variable_dependencies, property_storage);
+ }
+@@ -1285,10 +1287,18 @@ const Property* ElementStyle::ResolveKeyFrameProperty(PropertyId id, const Prope
+ 	variable_dependencies.clear();
+ 	if (property && property->unit == Unit::CSS_WIDE_KEYWORD)
+ 		return ResolveKeyFrameKeyword(id, *property, variable_dependencies, property_storage);
+-	PropertySources sources{element, definition.get(), block_properties};
++	PropertySources sources{element, definition.get(), block_properties, &inline_properties};
+ 	return ResolveVariablesWithShorthandExpansion(sources, id, property, block_substituted_shorthands, variable_dependencies, property_storage);
+ }
+ 
++void ElementStyle::SetKeyframeVariables(SmallUnorderedSet<String> variables, bool restarted)
++{
++	if (restarted)
++		ended_keyframes.Clear();
++	keyframe_variables = std::move(variables);
++	keyframe_variables_dirty = false;
++}
++
+ const Property* ElementStyle::ResolveKeyFrameKeyword(PropertyId id, const Property& keyword, SmallUnorderedSet<String>& variable_dependencies,
+ 	Property& property_storage) const
+ {
+@@ -1390,6 +1400,10 @@ PropertyIdSet ElementStyle::ComputeValues(Style::ComputedValues& values, const S
+ 
+ 	RMLUI_ZoneScopedC(0xFF7F50);
+ 
++	if (!keyframe_variables.empty() &&
++		std::any_of(dirty_variables.begin(), dirty_variables.end(), [this](const String& name) { return keyframe_variables.count(name) != 0; }))
++		keyframe_variables_dirty = true;
++
+ 	// Fast path: when only ancestor custom properties changed and this element does not observe any of them,
+ 	// skip shorthand re-expansion and full property recomputation and only forward dirty variables to children.
+ 	if (dirty_properties.Empty() && dirty_var_shorthands.empty() && !dirty_variables.empty() &&
+diff --git a/Source/Core/ElementStyle.h b/Source/Core/ElementStyle.h
+index 8c27e9a..fb65532 100644
+--- a/Source/Core/ElementStyle.h
++++ b/Source/Core/ElementStyle.h
+@@ -149,6 +149,13 @@ public:
+ 	const Property* ResolveKeyFrameProperty(PropertyId id, const Property* property, const PropertyDictionary& block_properties,
+ 		std::optional<PropertyDictionary>& block_substituted_shorthands, SmallUnorderedSet<String>& variable_dependencies,
+ 		Property& property_storage);
++	/// Sets the variables the running keyframes were resolved with, of animations just started when `restarted`.
++	void SetKeyframeVariables(SmallUnorderedSet<String> variables, bool restarted);
++	/// Records the end of a property's keyframes, which holds until the animations start again.
++	void EndKeyframes(PropertyId id) { ended_keyframes.Insert(id); }
++	bool KeyframesEnded(PropertyId id) const { return ended_keyframes.Contains(id); }
++	/// Whether one of the variables of the running keyframes changed since they were set.
++	bool KeyframeVariablesDirty() const { return keyframe_variables_dirty; }
+ 
+ 	/// Turns the local and inherited properties into computed values for this element. These values can in turn be used during the layout procedure.
+ 	/// Must be called in correct order, always parent before its children.
+@@ -173,6 +180,8 @@ private:
+ 		Element* element;
+ 		const ElementDefinition* definition;
+ 		const PropertyDictionary& inline_properties;
++		// The element's inline style, when a keyframe block takes the place of `inline_properties`: the custom properties the block leaves out.
++		const PropertyDictionary* element_inline = nullptr;
+ 	};
+ 	struct DirtyPropertiesRef {
+ 		PropertyIdSet& properties;
+@@ -309,6 +318,9 @@ private:
+ 	SmallUnorderedSet<String> observed_variables;
+ 	SmallUnorderedSet<String> shorthand_observed_variables;
+ 	bool observed_variables_valid = false;
++	SmallUnorderedSet<String> keyframe_variables;
++	bool keyframe_variables_dirty = false;
++	PropertyIdSet ended_keyframes;
+ 	struct ResolvedVarEntry {
+ 		PropertyId id = PropertyId::Invalid;
+ 		const Property* source = nullptr;

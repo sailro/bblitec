@@ -509,7 +509,6 @@ void UiRmlRuntime::append_element(Rml::Element& parent, UiElementHandle handle) 
     // Defer private-style matching and inline-style replay until run_pass2_private_style_recheck()
     // runs on the attached tree, avoiding duplicate selector matching and style application.
     projected.needs_initial_style_replay = true;
-    sync_parameterized_keyframe_attrs(*raw, record);
     if (!record.inner_rml.empty()) {
         raw->SetInnerRML(inline_svg_images(normalize_html_entities_for_rml(record.inner_rml)));
         project_markup_styles(*raw);
@@ -1472,7 +1471,6 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
         !needs_subtree_dec && !dec_desc_hit && !force_style_recheck ? &needs_subtree_dec : nullptr);
     mark_intrinsic_ancestors_dirty(handle);
     projected.attributes = record.attributes;
-    sync_parameterized_keyframe_attrs(raw, record);
 
     // A concurrent tree edit can localize the post-layout passes to other roots.
     if (style_changed && !force_style_recheck) {
@@ -2598,8 +2596,6 @@ bool UiRmlRuntime::sync_inline_updates() {
                 projected.style_properties = record.style_properties;
                 projected.style_property_order = record.style_property_order;
             }
-            if (attrs_changed || style_changed)
-                sync_parameterized_keyframe_attrs(raw, record);
             if (pointer_listeners_changed)
                 projected.had_pointer_listeners = pointer_listeners;
             if (attrs_changed || pointer_listeners_changed ||

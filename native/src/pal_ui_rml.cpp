@@ -149,11 +149,6 @@ static void shutdown_rml(UiRmlRuntime& runtime) {
     runtime.style_selector_pool.clear();
     runtime.background_styles.clear();
     runtime.focus_within_chain.clear();
-    // The variants' texts go with their sheets: kept texts would pass for sheets still held.
-    runtime.cached_param_kf_raw.clear();
-    runtime.cached_param_kf_css.clear();
-    runtime.cached_param_kf_sheet.reset();
-    runtime.cached_param_kf_added.clear();
     runtime.cached_document_sheets.clear();
     runtime.cached_ua_sheet.reset();
     runtime.cached_style_chunks.clear();
@@ -786,9 +781,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     if (cpu.enabled && tree_changed)
         ++cpu.sample.changed;
     const bool style_sheet_changed =
-        viewport_changed || runtime.parameterized_keyframes_dirty ||
-        runtime.projected_style_revision != runtime.engine.ui_style_revision;
-    if (tree_changed || viewport_changed || runtime.parameterized_keyframes_dirty)
+        viewport_changed || runtime.projected_style_revision != runtime.engine.ui_style_revision;
+    if (tree_changed || viewport_changed)
         runtime.sync_style_sheet(viewport_changed);
     const bool media_changed = runtime.sync_media_themes();
     runtime.last_sync_had_form_state_dirty = false;

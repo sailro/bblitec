@@ -2625,25 +2625,9 @@ struct UiRmlRuntime {
     std::unique_ptr<ColorUiFontEngine> platform_fonts;
 #endif
     /**
-     * The parameterized keyframe variants: their raw text and its projection, stale once the
-     * metrics it was computed with changed; RmlUi's parse of the ones a full sheet sync placed,
-     * then the parses of the ones added since, in order.
-     */
-    std::string cached_param_kf_raw;
-    std::string cached_param_kf_css;
-    bool param_kf_stale = false;
-    Rml::SharedPtr<Rml::StyleSheetContainer> cached_param_kf_sheet;
-    std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> cached_param_kf_added;
-    /**
-     * No chunk after the place of `cached_param_kf_sheet` declares an animation: variants added
-     * at the tail of the sheets cascade as they would there.
-     */
-    bool param_kf_tail_plain = false;
-    /**
      * The sheets the document's container combines, in cascade order: the user-agent sheet and
-     * the chunks, `cached_param_kf_sheet` after the last chunk naming a parameterized keyframes,
-     * and each of `cached_param_kf_added` where the tail was when it was added. The document
-     * takes a container of its own of them at each relink, so none of these is ever compiled.
+     * the chunks. The document takes a container of its own of them at each relink, so none of
+     * these is ever compiled.
      */
     std::vector<Rml::SharedPtr<Rml::StyleSheetContainer>> cached_document_sheets;
     struct CachedStyleChunk {
@@ -2655,8 +2639,6 @@ struct UiRmlRuntime {
         /** `projected` declares gradient text, and under an interaction selector. */
         bool text_gradient = false;
         bool interaction_text_gradient = false;
-        /** The chunk's text names an animation property. */
-        bool declares_animation = false;
     };
     std::unordered_map<std::string, CachedStyleChunk> cached_style_chunks;
     struct CachedStyleRulePrep {
@@ -2675,7 +2657,6 @@ struct UiRmlRuntime {
         bool declares_decoration = false;
         bool declares_inherited_or_clip = false;
         SimpleSelectorMatch simple_match{};
-        std::vector<std::string> animation_declarations;
     };
     struct CachedStyleElementPrep {
         std::uint32_t generation = 0;
@@ -2694,16 +2675,6 @@ struct UiRmlRuntime {
     bool sheet_has_absolute_inline = false;
     bool inline_has_absolute_inline = false;
     std::uint64_t projected_style_revision = 0;
-    struct ParameterizedKeyframeSpec {
-        std::string name;
-        std::string body;
-        std::string matching_anim;
-        std::vector<std::string> vars;
-        std::unordered_map<std::string, std::size_t> variants;
-    };
-
-    void sync_parameterized_keyframe_attrs(Rml::Element& raw, const UiElementRecord& record);
-
     std::unordered_map<std::string, ResolvedUiStyle> projected_style_attributes;
     ResolvedUiStyle uncached_style_attribute;
     std::vector<CachedPrivateStyleRule> cached_private_style_rules;
@@ -2772,8 +2743,6 @@ struct UiRmlRuntime {
         }
     }
     std::unordered_set<std::string> selector_attribute_names;
-    std::vector<ParameterizedKeyframeSpec> parameterized_keyframes;
-    bool parameterized_keyframes_dirty = false;
     void mark_intrinsic_ancestors_dirty(UiElementHandle handle) {
         UiElementHandle cursor = handle;
         for (std::size_t depth = 0;
