@@ -3957,3 +3957,38 @@ console.log(homes.map(opened)[0]!.rooms, pets.map(opened)[0]!.name);
     assert.deepEqual(returned("kept"), ["Animal[]", "House[]"]);
     assert.deepEqual(returned("opened"), ["Animal", "House"]);
 });
+
+test("a primitive an assertion alone types is dynamic where the program tells its kind, and nowhere else", () => {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `interface Row { level?: number; name: string }
+function read(input: unknown): string {
+    const row = input as Row | undefined;
+    const observed = row?.level;
+    if (typeof row?.name !== "string") return typeof observed;
+    const proven = row.name;
+    const used = row.level!;
+    return proven === "" ? "none" : proven + used.toFixed();
+}
+function own(row: Row): string {
+    const typed = row.level;
+    return typeof typed;
+}
+console.log(read({ level: "1", name: 2 }), read({ level: 1, name: "a" }), own({ level: 1, name: "b" }));
+`,
+        resolve("asserted-kinds.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const held = (name: string): string =>
+        storage.representation(
+            ir.functions
+                .flatMap((fn) => fn.locals)
+                .find((local) => local.name === name)!,
+        ).kind;
+    assert.equal(held("observed"), "dynamic");
+    // `typeof row?.name` proves what `row.name` reads.
+    assert.equal(held("proven"), "string");
+    // What only computes with a value takes it checked.
+    assert.equal(held("used"), "number");
+    assert.equal(held("typed"), "optional");
+});
