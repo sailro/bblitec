@@ -3825,11 +3825,14 @@ struct MeshRecord {
      * `worldMatrixVersion`. Both read through the program's own property
      * access; the world composes under `provider_world()` and
      * `refresh_world_matrix_providers` polls `provider_version()`. The
-     * identity is the object's, for the setter's unchanged-parent return.
+     * identity is the object's, for the setter's unchanged-parent return;
+     * `provider_object` is the program's own object (an `ir::Value`), what
+     * `mesh.parent` reads back, none for a camera.
      */
     std::function<std::array<float, 16>()> provider_world;
     std::function<double()> provider_version;
     const void* provider_identity = nullptr;
+    std::shared_ptr<const void> provider_object;
     std::optional<double> provider_seen_version;
     /** The provider's world read when its version last moved (the pin's cached world). */
     std::optional<std::array<float, 16>> provider_world_snapshot;
@@ -10396,6 +10399,7 @@ inline void clear_mesh_world_matrix_provider(MeshRecord& record) {
     record.provider_world = {};
     record.provider_version = {};
     record.provider_identity = nullptr;
+    record.provider_object.reset();
     record.provider_seen_version.reset();
     record.provider_world_snapshot.reset();
 }

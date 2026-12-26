@@ -730,6 +730,45 @@ globalThis.close();`,
     });
 });
 
+test("a listener's options are read from the native object holding them", (t) => {
+    const { cpp } = compileIrSource(
+        `interface Target {
+    addEventListener(type: string, listener: (event: Event) => void, options?: AddEventListenerOptions): void;
+    removeEventListener(type: string, listener: (event: Event) => void, options?: AddEventListenerOptions): void;
+}
+let log = "";
+function listen(target: Target, name: string, signal?: AbortSignal, once = false): () => void {
+    const options: AddEventListenerOptions = { capture: true, ...(once ? { once } : {}), ...(signal ? { signal } : {}) };
+    const up = (): void => { log += name; };
+    target.addEventListener("pointerup", up, options);
+    return () => target.removeEventListener("pointerup", up, options);
+}
+const child = document.createElement("div");
+document.body.append(child);
+child.addEventListener("pointerup", (event) => { log += "."; event.stopPropagation(); });
+const fire = (): void => { child.dispatchEvent(new PointerEvent("pointerup", { bubbles: true })); };
+const stop = listen(window, "captured");
+fire();
+stop();
+fire();
+const controller = new AbortController();
+listen(window, "signalled", controller.signal);
+fire();
+controller.abort();
+fire();
+listen(window, "once", undefined, true);
+fire();
+fire();
+if (log !== "captured..signalled..once..") throw new Error("Listeners heard " + log);
+globalThis.close();`,
+        { fileName: "listener-options.ts" },
+    );
+    runWindowUi(t, "ui-listener-options", cpp, {
+        BBLITE_HAS_DOM_INPUT: 1,
+        BBLITE_WEB_OBJECTS: 1,
+    });
+});
+
 function runWindowDisplay(t: TestContext, name: string, cpp: string): void {
     const dir = resolve("artifacts", name);
     mkdirSync(dir, { recursive: true });
@@ -2462,6 +2501,89 @@ console.log(bytes.byteLength);`,
             );
         },
     );
+});
+
+test("messages are read as the native objects their type says, typed arrays shared", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `// Messages of several kinds, read by the type their handler is given: typed arrays shared, objects typed.
+interface Spec { x: number; z: number; pace?: number; name: string }
+interface InitMessage { type: "init"; ids: Uint32Array; specs: Spec[]; tuning: { rate: number; bonus?: number } }
+interface MoveMessage { type: "move"; index: number; to: { x: number; z: number } | null }
+interface StateMessage { type: "state"; buffer: ArrayBuffer; tick: number }
+type Profile = readonly ({ readonly seconds: number } | null)[];
+interface ProfilesMessage { type: "profiles"; profiles: Profile[] }
+type InMessage = InitMessage | MoveMessage | StateMessage | ProfilesMessage;
+interface Ctx { ids: Uint32Array; specs: Spec[]; rate: number; seen: number }
+const ctx: Ctx = { ids: new Uint32Array(0), specs: [], rate: 0, seen: 0 };
+function init(ctx: Ctx, data: InitMessage): void {
+    ctx.ids = data.ids;
+    ctx.specs = data.specs.map((s) => ({ ...s, x: s.x + 1 }));
+    ctx.rate = data.tuning.rate + (data.tuning.bonus ?? 0);
+}
+function handle(ctx: Ctx, data: InMessage | null | undefined): string {
+    if (!data) return "nothing";
+    ctx.seen++;
+    if (data.type === "init") {
+        init(ctx, data);
+        return \`init \${ctx.ids.length} \${ctx.ids[1]} \${ctx.specs.map((s) => \`\${s.name}:\${s.x + s.z}:\${s.pace ?? "-"}\`).join()} \${ctx.rate}\`;
+    }
+    if (data.type === "move") {
+        const spec = ctx.specs[data.index];
+        if (spec && data.to) { spec.x = data.to.x; spec.z = data.to.z; }
+        return \`move \${data.index} \${spec ? spec.x : "none"}\`;
+    }
+    if (data.type === "profiles") return \`profiles \${data.profiles.map(paces).join("/")}\`;
+    const view = new Float32Array(data.buffer);
+    return \`state \${data.tick} \${view[0]! + view[1]!}\`;
+}
+// \`Array.isArray\` leaves a readonly array's elements of any type.
+function paces(profile: Profile): string {
+    if (!Array.isArray(profile)) throw new Error("no profile");
+    return Array.from({ length: 3 }, (_, slot) => {
+        const row = profile[slot];
+        return row == null ? "none" : String(row.seconds);
+    }).join();
+}
+const channel = new MessageChannel();
+const outputs: string[] = [];
+channel.port2.onmessage = (ev: MessageEvent) => {
+    outputs.push(handle(ctx, ev.data as InMessage | null | undefined));
+    if (outputs.length === 6) { console.log(outputs.join("\\n")); channel.port1.close(); channel.port2.close(); globalThis.close(); }
+};
+const post = (message: InMessage | null) => channel.port1.postMessage(message);
+post({ type: "init", ids: new Uint32Array([4, 5]), specs: [{ x: 1, z: 2, name: "a" }, { x: 3, z: 4, pace: 2, name: "b" }], tuning: { rate: 2, bonus: 1 } });
+post({ type: "move", index: 1, to: { x: 9, z: 8 } });
+post({ type: "move", index: 0, to: null });
+post({ type: "state", buffer: new Float32Array([1.5, 2]).buffer, tick: 7 });
+post({ type: "profiles", profiles: [[{ seconds: 1 }, null], [null, { seconds: 2 }, { seconds: 3 }]] });
+post(null);`,
+        { fileName: "messages.ts" },
+    );
+    // What the handler is given names no dynamic value.
+    assert.doesNotMatch(cpp, /bbl::ir::Value l\d+_data/);
+    // An element read as one of any type is null as its message says, undefined past the end.
+    assert.match(
+        cpp,
+        /std::optional<bbl::js::Ref<native_\d+>> l\d+_row = bbl::ir::native_element_optional\(/,
+    );
+    assert.match(cpp, /read_native<[^;]*"messages\.ts:\d+"\)/);
+    return t.test("as they arrive", { skip: !native }, () => {
+        runGeneratedProgram(
+            native!,
+            "ir-browser/messages",
+            cpp + headlessRealmHost({ timeoutMs: 2000 }),
+            {
+                flags: [
+                    ...irRuntimeMacroFlags(manifest.features),
+                    "/DBBLITE_WORKERS=1",
+                    ...OBSERVE_CONSOLE_FLAGS,
+                ],
+                timeoutMs: 5000,
+                expectedOutput:
+                    "init 2 5 a:4:-,b:8:2 3\nmove 1 9\nmove 0 2\nstate 7 3.5\nprofiles 1,none,none/none,2,3\nnothing\n",
+            },
+        );
+    });
 });
 
 test("an object store cursor keeps its primary key and finishes before the transaction", (t) => {

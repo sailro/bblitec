@@ -14,7 +14,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
-import { walker, walkFunction } from "./walk.js";
+import { containsReturn, walker, walkFunction } from "./walk.js";
 
 /** Whether a type holds primitives only: no conversion of its values runs program code. */
 export function primitiveType(type: ts.Type): boolean {
@@ -71,6 +71,26 @@ function pureNumberCall(value: IrExpression): boolean {
     return (
         (PURE_NUMBER_FUNCTIONS.has(name) ||
             (name.startsWith("Math.") && name !== "Math.random")) &&
+        value.arguments.every(
+            (argument) => !argument.spread && primitiveValue(argument.value),
+        )
+    );
+}
+
+/** The library operations that read a query (`URLSearchParams`) and write nothing. */
+const QUERY_READS: ReadonlySet<string> = new Set([
+    "URLSearchParams.prototype.get",
+    "URLSearchParams.prototype.getAll",
+    "URLSearchParams.prototype.has",
+]);
+
+/** A query built from a primitive, or a read of one (`QUERY_READS`), its arguments primitives. */
+function pureQueryOperation(value: IrExpression): boolean {
+    return (
+        ((value.kind === "new-intrinsic" && value.name === "URLSearchParams") ||
+            (value.kind === "call" &&
+                value.callee.kind === "intrinsic" &&
+                QUERY_READS.has(value.callee.name))) &&
         value.arguments.every(
             (argument) => !argument.spread && primitiveValue(argument.value),
         )
@@ -270,7 +290,8 @@ export function hasEffects(
         if (
             EFFECT_KINDS.has(value.kind) &&
             !pureStringCall(value) &&
-            !pureNumberCall(value)
+            !pureNumberCall(value) &&
+            !pureQueryOperation(value)
         ) {
             effects = true;
             return;
@@ -382,10 +403,10 @@ function settledReads(
 /**
  * The field declarations' first, undefined values a constructor of `owner`
  * stores over in its top-level `statements` before code that could read
- * the field runs (`overwritten`): until then each statement declares a
- * local or evaluates an expression reaching the instance only to read the
- * fields stored so far, store fields and call its methods that do no more
- * (`settledReads`).
+ * the field runs (`overwritten`): until then each statement reaches the
+ * instance only to read the fields stored so far, store fields and call its
+ * methods that do no more (`settledReads`), and none ends the constructor
+ * but by throwing, which leaves the instance to no one.
  */
 export function overwrittenDefinitions(
     statements: readonly IrStatement[],
@@ -395,14 +416,10 @@ export function overwrittenDefinitions(
     const settled = new Set<string>();
     const overwritten = new Set<IrExpression & { kind: "assign" }>();
     for (const statement of statements) {
+        const block = { statements: [statement] };
         if (
-            (statement.kind !== "expression" && statement.kind !== "declare") ||
-            !settledReads(
-                { statements: [statement] },
-                owner,
-                settled,
-                new Set(),
-            )
+            block.statements.some(containsReturn) ||
+            !settledReads(block, owner, settled, new Set())
         )
             break;
         const store =

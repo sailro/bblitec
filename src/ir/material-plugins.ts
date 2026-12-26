@@ -384,7 +384,9 @@ export function materialPluginFold(
             [
                 ...factory.fn.parameters.map((each) => each.local),
                 ...factory.fn.locals,
-            ].find((each) => each.declaration === declaration);
+            ].find(
+                (each) => ts.getOriginalNode(each.declaration) === declaration,
+            );
         if (!current || !local) {
             if (
                 declaration &&

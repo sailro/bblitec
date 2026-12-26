@@ -313,7 +313,7 @@ template <class Value>
                 if constexpr (requires { held.load(index); })
                     return static_cast<double>(held.load(index));
                 else
-                    return static_cast<double>(held[index]);
+                    return js::held_number(held[index]);
             });
     }
 }

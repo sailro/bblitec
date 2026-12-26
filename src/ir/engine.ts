@@ -111,7 +111,10 @@ import {
 import { hoistNestedAwaits } from "./hoist-awaits.js";
 import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import {
+    EQUALITY_OPERATORS,
     engineCallName,
+    isGlobalObject,
+    freshFunctionId,
     freshLocalId,
     frozenArgument,
     type IrArgument,
@@ -131,6 +134,9 @@ import {
 } from "./model.js";
 export { engineCallName, localInitializer, unview };
 import {
+    containsReturn,
+    nestedBlocks,
+    readsThis,
     rewriteFunction,
     rewriter,
     someExpression,
@@ -281,7 +287,8 @@ export interface EngineFacts {
 }
 
 /**
- * A navigation of the window, and its kind: `location.assign` or a store to
+ * A navigation of the window, and its kind: `location.assign`,
+ * `location.replace` or a store to
  * the window's `location.search` or `location.href` (`location`); a link's
  * href store, which then navigates when followed: an `HTMLAnchorElement`
  * or `HTMLAreaElement` (`link`), or a host page's element whose tag
@@ -296,7 +303,8 @@ export function windowNavigation(
     if (
         expression.kind === "call" &&
         expression.callee.kind === "intrinsic" &&
-        expression.callee.name === "location.assign"
+        (expression.callee.name === "location.assign" ||
+            expression.callee.name === "location.replace")
     )
         return "location";
     if (expression.kind !== "assign" || expression.target.kind !== "property")
@@ -316,6 +324,98 @@ export function windowNavigation(
         (name === "search" || name === "href")
         ? "location"
         : undefined;
+}
+
+/** Whether a page at `href` navigating to `url` keeps its query: another document's, which the window refuses, is not one. */
+export function staysAtQuery(url: string, href: string): boolean {
+    const page = new URL(href);
+    const target = URL.parse(url, href);
+    return (
+        !target ||
+        target.origin !== page.origin ||
+        target.pathname !== page.pathname ||
+        target.search === page.search
+    );
+}
+
+/**
+ * Whether a navigation (`windowNavigation`) leaves the page, at `href`, the
+ * query it has: to an object URL, to another document, which the window
+ * refuses, to a URL generation knows whose query is the page's, or, where
+ * the page has none, to its own URL parameters are only deleted from.
+ */
+export function keepsQuery(navigation: IrExpression, href: string): boolean {
+    if (navigation.kind === "assign") {
+        const { target, operator, value } = navigation;
+        if (operator !== undefined || target.kind !== "property") return false;
+        if (target.name === "search") {
+            const search = generationValue(value);
+            if (typeof search !== "string") return false;
+            const to = new URL(href);
+            to.search = search;
+            return staysAtQuery(to.href, href);
+        }
+        return keeps(value);
+    }
+    const [target] = navigation.kind === "call" ? navigation.arguments : [];
+    return target !== undefined && !target.spread && keeps(target.value);
+
+    function keeps(value: IrExpression): boolean {
+        if (objectUrlArgument(value)) return true;
+        const known = generationValue(value);
+        if (typeof known === "string") return staysAtQuery(known, href);
+        const read = heldValue(value);
+        const helper = programCallee(read);
+        const returned = helper && returnedLast(helper);
+        if (!returned || new URL(href).search !== "") return false;
+        const at = unview(returned.returned);
+        const url = at.kind === "property" ? unview(at.object) : undefined;
+        if (
+            at.kind !== "property" ||
+            at.name !== "href" ||
+            url?.kind !== "local" ||
+            url.local.reassigned
+        )
+            return false;
+        const made = heldValue(url);
+        const [from, ...base] =
+            made.kind === "new-intrinsic" && made.name === "URL"
+                ? made.arguments
+                : [];
+        return (
+            from !== undefined &&
+            base.length === 0 &&
+            generationValue(from.value) === href &&
+            returned.before.every(
+                (statement) =>
+                    (statement.kind === "declare" &&
+                        statement.local === url.local) ||
+                    (statement.kind === "expression" &&
+                        deletesParameter(statement.value, url.local)),
+            )
+        );
+    }
+}
+
+/** Whether `value` is `url.searchParams.delete(name)` of a URL `url` holds, by a name generation knows. */
+function deletesParameter(value: IrExpression, url: IrLocal): boolean {
+    if (
+        value.kind !== "call" ||
+        value.callee.kind !== "intrinsic" ||
+        value.callee.name !== "URLSearchParams.prototype.delete" ||
+        !value.callee.receiver ||
+        !value.arguments.every(
+            (each) =>
+                !each.spread && typeof generationValue(each.value) === "string",
+        )
+    )
+        return false;
+    const parameters = unview(value.callee.receiver);
+    const owner =
+        parameters.kind === "property" && parameters.name === "searchParams"
+            ? unview(parameters.object)
+            : undefined;
+    return owner?.kind === "local" && owner.local === url;
 }
 
 /** Whether the program navigates the window (`windowNavigation`). */
@@ -497,6 +597,7 @@ export function engineStage(
     );
     unpackDestructuredArrays(program);
     inlineEngineAliases(program);
+    inlineGlobalAliases(program, checker);
     // What a pass that changed the program leaves the next ones to read.
     const recordValues = () => {
         recordLocalInitializers(program);
@@ -552,7 +653,7 @@ export function engineStage(
     const surfaces = realm
         ? engineCanvasLocals(program)
         : surfaceCanvasLocals(program, canvases);
-    if (dropSurfaceParameters(program, surfaces)) recordValues();
+    if (dropParameters(program, surfaces)) recordValues();
     // A canvas a parameter holds is the one every call passes it.
     const erasedHost = eraseBrowserHost(
         program,
@@ -562,7 +663,7 @@ export function engineStage(
     );
     // Once the erasures dropped what only instrumentation held; a branch
     // on a member it folds is settled.
-    if (foldUnwrittenGlobalExpandos(program)) {
+    if (settleGlobalExpandos(program, checker)) {
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
         pruneSettledBranches(program);
@@ -1571,7 +1672,9 @@ function recordParameterArguments(
     const direct = directCalls(program);
     // A function a local holds, called only through it, as a declared one.
     for (const [fn, list] of [...direct, ...localCalledFunctions(program)]) {
-        const declaration = fn.declaration;
+        // What the source does with a parameter is asked of the source's own
+        // function, of which a copy's is another node (`specializeGenerics`).
+        const declaration = ts.getOriginalNode(fn.declaration);
         if (!isEffectFunction(declaration)) continue;
         let writtenThrough: ReadonlySet<IrLocal> | undefined;
         fn.parameters.forEach((parameter, index) => {
@@ -1789,7 +1892,7 @@ function objectMethodCalls(
                     ? objectHolders(fn, object, direct, initialized)
                     : undefined;
             const found =
-                holders && !readsThis([...methods.values()])
+                holders && ![...methods.values()].some(readsThis)
                     ? holderMethodCalls(heldIndex, holders, methods)
                     : undefined;
             for (const [method, list] of found ?? []) calls.set(method, list);
@@ -1833,16 +1936,6 @@ function objectHolders(
         holders.add(local);
     }
     return holders;
-}
-
-/** Whether a method reads `this`, through which its object may escape. */
-function readsThis(methods: readonly IrFunction[]): boolean {
-    let reads = false;
-    for (const method of methods)
-        walkFunction(method, (expression) => {
-            if (expression.kind === "this") reads = true;
-        });
-    return reads;
 }
 
 /** Counts reads vs allowed uses across `holders` (including forwarded parameter passes). */
@@ -3682,22 +3775,13 @@ function queryReads(expression: IrExpression): IrExpression[] {
     return reads;
 }
 
-/**
- * Whether a call's receiver and arguments run no code (`hasEffects`): a
- * receiver may also be a query generation builds from a known text
- * (`generationQuery`), whose construction runs none.
- */
+/** Whether a call's receiver and arguments run no code (`hasEffects`). */
 function operandsRunNoCode(call: IrExpression, reads: boolean): boolean {
     if (call.kind !== "call") return false;
     const receiver =
         call.callee.kind === "intrinsic" ? call.callee.receiver : undefined;
-    const built = receiver && unview(receiver);
-    const queryBuilt =
-        built?.kind === "new-intrinsic" &&
-        generationQuery(built) !== undefined &&
-        built.arguments.every((argument) => !hasEffects(argument.value, reads));
     return (
-        (!receiver || queryBuilt || !hasEffects(receiver, reads)) &&
+        (!receiver || !hasEffects(receiver, reads)) &&
         call.arguments.every((argument) => !hasEffects(argument.value, reads))
     );
 }
@@ -4902,8 +4986,7 @@ function unrollLiteralForEach(program: IrProgram): boolean {
  */
 function unrollLiteralMap(program: IrProgram): boolean {
     let nextId = freshLocalId(program);
-    let nextFunctionId =
-        Math.max(-1, ...program.functions.map((fn) => fn.id)) + 1;
+    let nextFunctionId = freshFunctionId(program.functions);
     const unrolled: { call: IrExpression; from: IrFunction }[] = [];
     // The lists an async function's awaited or returned `Promise.all` takes whole.
     const awaitedLists = new Set<IrExpression>();
@@ -5513,12 +5596,8 @@ function inlinedHelper(
     )
         return false;
     // Straight-line: no return, or one, its last statement's.
-    let readsThis = false;
-    walker((expression) => {
-        if (expression.kind === "this") readsThis = true;
-    }).block(fn.body);
     return (
-        !readsThis &&
+        !readsThis(fn) &&
         (returnedLast(fn) !== undefined ||
             !fn.body.statements.some(containsReturn)) &&
         [
@@ -6300,16 +6379,6 @@ export function returnedLast(
     return before.some(containsReturn)
         ? undefined
         : { before, returned: last.value };
-}
-
-/** A nested statement can return from this function; a closure cannot. */
-function containsReturn(statement: IrStatement): boolean {
-    return (
-        statement.kind === "return" ||
-        nestedBlocks(statement).some((block) =>
-            block.statements.some(containsReturn),
-        )
-    );
 }
 
 /** A `JSON.parse` result, as the generation value it is. */
@@ -9609,14 +9678,22 @@ export function dropUnreachedFunctions(
         if ("statements" in value) walk.block(value);
         else walk.expression(value);
     }
-    if (handlers.length === 0) return;
+    dropUnreached(program, handlers);
+}
+
+/** Removes those of `functions`, and of what they reach, that nothing left in the program references. */
+export function dropUnreached(
+    program: IrProgram,
+    functions: readonly IrFunction[],
+): void {
+    if (functions.length === 0) return;
     // A class's members run through its instances and its class, which no
     // call by name reaches: they stand, with what they reach.
     const kept = reachedFunctions([
         ...programRoots(program),
         ...program.functions.filter((fn) => fn.owner !== undefined),
     ]);
-    const gone = reachedFunctions(handlers);
+    const gone = reachedFunctions(functions);
     program.functions = program.functions.filter(
         (fn) => kept.has(fn) || !gone.has(fn),
     );
@@ -10375,37 +10452,6 @@ export function assignedValueRead(
     return reads.get(read);
 }
 
-/** The blocks a statement holds directly. */
-export function nestedBlocks(statement: IrStatement): IrBlock[] {
-    switch (statement.kind) {
-        case "block":
-        case "labeled":
-        case "loop":
-        case "for-of":
-        case "for-in":
-            return [statement.body];
-        case "if":
-            return statement.otherwise
-                ? [statement.then, statement.otherwise]
-                : [statement.then];
-        case "switch":
-            return statement.cases.map((each) => each.body);
-        case "try":
-            return [
-                statement.body,
-                ...(statement.handler ? [statement.handler] : []),
-                ...(statement.finalizer ? [statement.finalizer] : []),
-            ];
-        case "expression":
-        case "declare":
-        case "break":
-        case "continue":
-        case "return":
-        case "throw":
-            return [];
-    }
-}
-
 /** The library calls browser instrumentation makes, which run nothing of the program's. */
 const INSTRUMENTATION_CALLS: ReadonlySet<string> = new Set([
     "performance.now",
@@ -10761,51 +10807,49 @@ function withPassedParameters(
 }
 
 /**
- * Drops the surface canvas parameters (`surfaceCanvasLocals`) and the
- * argument each call site passes them; whether any went.
+ * Drops the parameters among `locals`, each of a function the program only
+ * calls directly, and the argument each call site passes them; whether any
+ * went.
  */
-function dropSurfaceParameters(
+function dropParameters(
     program: IrProgram,
-    surfaces: ReadonlySet<IrLocal>,
+    locals: ReadonlySet<IrLocal>,
 ): boolean {
     const dropped = new Map<IrFunction, readonly number[]>();
     for (const fn of program.functions) {
         const indices = fn.parameters.flatMap((parameter, index) =>
-            surfaces.has(parameter.local) ? [index] : [],
+            locals.has(parameter.local) ? [index] : [],
         );
         if (indices.length === 0) continue;
         dropped.set(fn, indices);
         const kept = fn.parameters.filter(
-            (parameter) => !surfaces.has(parameter.local),
+            (parameter) => !locals.has(parameter.local),
         );
         fn.parameters.splice(0, fn.parameters.length, ...kept);
     }
     if (dropped.size === 0) return false;
-    // A call rebuilt here is not entered: a call to a dropping function in
-    // its arguments is rebuilt by the next pass, each call once.
-    const rebuilt = new Set<ts.Node>();
-    for (let changed = true; changed;) {
-        changed = false;
-        for (const fn of program.functions)
-            rewriteFunction(fn, (expression) => {
-                if (
-                    expression.kind !== "call" ||
-                    expression.callee.kind !== "function" ||
-                    rebuilt.has(expression.node)
-                )
-                    return undefined;
-                const indices = dropped.get(expression.callee.function);
-                if (!indices) return undefined;
-                rebuilt.add(expression.node);
-                changed = true;
-                return {
-                    ...expression,
-                    arguments: expression.arguments.filter(
-                        (_, index) => !indices.includes(index),
-                    ),
-                };
-            });
+    for (const fn of program.functions) {
+        const kept = fn.captures.filter((local) => !locals.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
     }
+    // A call replaced is not entered: what it still passes is rewritten here.
+    const { expression: rewrite, rewriteOf } = rewriter((expression) => {
+        if (expression.kind !== "call" || expression.callee.kind !== "function")
+            return undefined;
+        const { callee } = expression;
+        const indices = dropped.get(callee.function);
+        if (!indices) return undefined;
+        return {
+            ...expression,
+            callee: callee.receiver
+                ? { ...callee, receiver: rewrite(callee.receiver) }
+                : callee,
+            arguments: expression.arguments
+                .filter((_, index) => !indices.includes(index))
+                .map((each) => ({ ...each, value: rewrite(each.value) })),
+        };
+    });
+    for (const fn of program.functions) rewriteOf(fn);
     return true;
 }
 
@@ -11259,15 +11303,6 @@ function isInstrumentationWrite(
     );
 }
 
-/** The global object (`window`, `globalThis`) read as a value, through views. */
-function isGlobalObject(expression: IrExpression): boolean {
-    const global = unview(expression);
-    return (
-        global.kind === "global" &&
-        (global.name === "window" || global.name === "globalThis")
-    );
-}
-
 /**
  * `element.on<type> = listener` on an element held by a local never
  * reassigned, the handler stored once and never read or cleared: the
@@ -11423,7 +11458,7 @@ function wrapPinnedOperationValues(
         )
             return undefined;
         const fn: IrFunction = {
-            id: program.functions.length,
+            id: freshFunctionId(program.functions),
             name: operation,
             declaration,
             parameters: [],
@@ -11540,7 +11575,7 @@ function foldTopLevelWindowIdentity(program: IrProgram): void {
         rewriteFunction(fn, (expression) => {
             if (
                 expression.kind !== "binary" ||
-                !["===", "!==", "==", "!="].includes(expression.operator) ||
+                !EQUALITY_OPERATORS.has(expression.operator) ||
                 !windowName(expression.left) ||
                 !windowName(expression.right)
             )
@@ -11557,110 +11592,319 @@ function foldTopLevelWindowIdentity(program: IrProgram): void {
 }
 
 /**
- * A read of a member of the global object no library declares and the
- * program never writes (`(globalThis as { __DEMO_ENGINE_KB?: number })
- * .__DEMO_ENGINE_KB`, a value a browser page injects): natively nothing
- * defines it, so it reads undefined. A
- * program handing the global object to a call may define any member: then
- * none is folded. So is a local declared with the global object
- * (`const w = window as unknown as Pickers`) whose every read is a member
- * read: its declaration then holds nothing any read takes. Whether it
- * folded anything.
+ * A local declared once with the global object (`const w = window as unknown
+ * as Hooks`), or a parameter each call of its function passes it
+ * (`installHooks(window as unknown as Hooks)`), read only for members no
+ * library declares: each read is the global object, whose name says so.
+ * Whether it replaced any.
  */
-function foldUnwrittenGlobalExpandos(program: IrProgram): boolean {
-    const memberReads = new Map<IrLocal, number>();
+function inlineGlobalAliases(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const aliases = new Map<IrLocal, IrExpression>();
     for (const fn of program.functions)
         for (const local of fn.locals) {
             const initializer = localInitializer(local);
             if (initializer && isGlobalObject(initializer))
-                memberReads.set(local, 0);
+                aliases.set(local, initializer);
         }
-    const reads = new Map<IrLocal, number>();
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            // A member read, or a member's call (`w.showSaveFilePicker()`).
-            const object =
-                expression.kind === "property"
-                    ? unview(expression.object)
-                    : expression.kind === "call" &&
-                        expression.callee.kind === "method"
-                      ? unview(expression.callee.receiver)
-                      : undefined;
-            if (object?.kind === "local" && memberReads.has(object.local))
-                memberReads.set(
-                    object.local,
-                    memberReads.get(object.local)! + 1,
-                );
-            if (
-                expression.kind === "local" &&
-                memberReads.has(expression.local)
-            )
-                reads.set(
-                    expression.local,
-                    (reads.get(expression.local) ?? 0) + 1,
-                );
-        });
-    const aliases = new Set(
-        [...memberReads].flatMap(([local, count]) =>
-            count === (reads.get(local) ?? 0) ? [local] : [],
-        ),
-    );
-    const globalObject = (expression: IrExpression): boolean => {
-        const read = unview(expression);
-        return (
-            isGlobalObject(read) ||
-            (read.kind === "local" && aliases.has(read.local))
-        );
+    /** The global object `value` names, itself or through an alias. */
+    const named = (value: IrExpression | undefined) => {
+        const read = value && unview(value);
+        return read?.kind === "local"
+            ? aliases.get(read.local)
+            : value && isGlobalObject(value)
+              ? value
+              : undefined;
     };
-    const written = new Set<string>();
-    let handedOn = false;
+    const direct = directCalls(program);
+    // The reads of an alias passed as another, a parameter.
+    const passes = new Map<IrExpression, IrLocal>();
+    for (let size = -1; size !== aliases.size;) {
+        size = aliases.size;
+        for (const [fn, calls] of direct)
+            fn.parameters.forEach(({ local, rest, initializer }, index) => {
+                if (rest || initializer || local.reassigned) return;
+                if (aliases.has(local)) return;
+                const passed = calls.map((call) =>
+                    call.kind === "call" &&
+                    call.arguments
+                        .slice(0, index + 1)
+                        .every((argument) => !argument.spread)
+                        ? call.arguments[index]?.value
+                        : undefined,
+                );
+                const global = named(passed[0]);
+                if (!global || !passed.every(named)) return;
+                aliases.set(local, global);
+                for (const each of passed) passes.set(unview(each!), local);
+            });
+    }
+    if (aliases.size === 0) return;
+    const members = new Set<IrExpression>();
+    const member = (object: IrExpression, name: string): void => {
+        const read = unview(object);
+        if (read.kind !== "local" || !aliases.has(read.local)) return;
+        const property = checker.getPropertyOfType(
+            checker.getNonNullableType(object.type),
+            name,
+        );
+        if (!property || !declaredIn(property, "default-lib", "dom", "webgpu"))
+            members.add(read);
+    };
+    const others = new Set<IrLocal>();
+    const reads = new Set<IrExpression & { kind: "local" }>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (
-                expression.kind === "assign" &&
-                expression.target.kind === "property" &&
-                globalObject(expression.target.object)
+            if (expression.kind === "property")
+                member(expression.object, expression.name);
+            else if (expression.kind === "call") {
+                if (expression.callee.kind === "method")
+                    member(expression.callee.receiver, expression.callee.name);
+            } else if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update" ||
+                    expression.kind === "delete") &&
+                expression.target.kind === "property"
             )
-                written.add(expression.target.name);
+                member(expression.target.object, expression.target.name);
             else if (
-                (expression.kind === "call" || expression.kind === "new") &&
-                expression.arguments.some((argument) =>
-                    isGlobalObject(argument.value),
-                )
+                expression.kind === "local" &&
+                aliases.has(expression.local)
             )
-                handedOn = true;
+                reads.add(expression);
         });
-    if (handedOn) return false;
+    // A parameter kept takes its argument, a read of the alias passed.
+    for (let size = -1; size !== others.size;) {
+        size = others.size;
+        for (const read of reads) {
+            const parameter = passes.get(read);
+            if (parameter ? others.has(parameter) : !members.has(read))
+                others.add(read.local);
+        }
+    }
+    for (const local of others) aliases.delete(local);
+    if (aliases.size === 0) return;
     const declarations = new Set(
-        [...aliases].map((local) => localInitializer(local)!),
+        [...aliases.keys()].map((local) => localInitializer(local)),
     );
-    let folded = false;
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) => {
-            if (declarations.has(expression)) {
-                folded = true;
+            if (declarations.has(expression))
                 return {
                     node: expression.node,
                     type: expression.type,
                     kind: "constant",
                     value: undefined,
                 };
+            const alias =
+                expression.kind === "local"
+                    ? aliases.get(expression.local)
+                    : undefined;
+            return alias && { ...alias, node: expression.node };
+        });
+    dropParameters(program, new Set(aliases.keys()));
+}
+
+/**
+ * The members of the global object no library declares, which only the
+ * program names: natively nothing else defines one. One it never writes
+ * (`(globalThis as { __DEMO_ENGINE_KB?: number }).__DEMO_ENGINE_KB`, a value
+ * a browser page injects) reads undefined. One it writes and reads
+ * (`(window as Hooks).ccPerf = { track }`) is a variable of the program's
+ * top level, undefined until it is written, held as any other is.
+ *
+ * None is where the global object is held as another type than its own, save
+ * one whose every value is read only for members it names, or a member of it
+ * named at run time. Nor is one stored through another object,
+ * which the global object may be; nor a variable one a startup script, which
+ * runs before the program, names, nor one named on another object, called on
+ * the global object, removed, or read by its own store. Whether it settled
+ * any.
+ */
+function settleGlobalExpandos(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    const reads = new Map<string, IrExpression[]>();
+    const written = new Set<string>();
+    const excluded = new Set<string>();
+    const named = new Set<IrExpression>();
+    const viewed = new Set<IrExpression>();
+    // What another view reads (`window as unknown as Hooks`).
+    const reviewed = new Set<IrExpression>();
+    let namedAtRunTime = false;
+    const startup = new Set(
+        program.startup.map((fn) => fn.declaration.getSourceFile()),
+    );
+    /** The name of the global object's member `place` is, if one. */
+    const member = (
+        fn: IrFunction,
+        place: IrPlace | IrExpression,
+    ): string | undefined => {
+        if (place.kind === "element" && isGlobalObject(place.object))
+            namedAtRunTime = true;
+        if (place.kind !== "property") return undefined;
+        if (!isGlobalObject(place.object)) {
+            excluded.add(place.name);
+            return undefined;
+        }
+        named.add(unview(place.object));
+        if (startup.has(fn.declaration.getSourceFile()))
+            excluded.add(place.name);
+        return place.name;
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "view" && isGlobalObject(expression)) {
+                viewed.add(expression);
+                reviewed.add(expression.value);
+            } else if (
+                expression.kind === "assign" ||
+                expression.kind === "update" ||
+                expression.kind === "delete"
+            ) {
+                const { target } = expression;
+                const name = member(fn, target);
+                if (target.kind === "property") written.add(target.name);
+                // Its target is read as well, with no expression of its own.
+                if (
+                    name !== undefined &&
+                    (expression.kind !== "assign" || expression.operator)
+                )
+                    excluded.add(name);
+            } else if (
+                expression.kind === "property" ||
+                expression.kind === "element"
+            ) {
+                const name = member(fn, expression);
+                if (name === undefined) return;
+                const known = reads.get(name);
+                if (known) known.push(expression);
+                else reads.set(name, [expression]);
+            } else if (expression.kind === "binary") {
+                if (
+                    expression.operator === "in" &&
+                    isGlobalObject(expression.right)
+                )
+                    namedAtRunTime = true;
+            } else if (expression.kind === "call") {
+                const { callee } = expression;
+                if (callee.kind === "method") excluded.add(callee.name);
+                if (
+                    "receiver" in callee &&
+                    callee.receiver &&
+                    isGlobalObject(callee.receiver)
+                )
+                    named.add(unview(callee.receiver));
+                // `Object.keys(window)` and the like name every member.
+                if (
+                    callee.kind === "intrinsic" &&
+                    /^(Object|Reflect|JSON)\./.test(callee.name) &&
+                    expression.arguments.some(({ value }) =>
+                        isGlobalObject(value),
+                    )
+                )
+                    namedAtRunTime = true;
             }
+        });
+    if (namedAtRunTime || reads.size === 0) return false;
+    // The types a place holds the global object as; an index signature's
+    // names members at run time.
+    const held = new Set<ts.Type>();
+    for (const view of viewed) {
+        if (named.has(unview(view)) || reviewed.has(view)) continue;
+        if (
+            !(view.type.flags & ts.TypeFlags.Object) ||
+            checker.getIndexInfosOfType(view.type).length > 0
+        )
+            return false;
+        held.add(view.type);
+    }
+    if (held.size > 0) {
+        const values = new Set<IrExpression>();
+        const owners = new Set<IrExpression>();
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (held.has(expression.type) && !isGlobalObject(expression))
+                    values.add(expression);
+                const place =
+                    expression.kind === "assign" ||
+                    expression.kind === "update" ||
+                    expression.kind === "delete"
+                        ? expression.target
+                        : expression;
+                if (place.kind === "property") owners.add(place.object);
+            });
+        if ([...values].some((value) => !owners.has(value))) return false;
+    }
+    const variables = new Map<string, IrLocal>();
+    let id = freshLocalId(program);
+    for (const [name, [first, ...others]] of reads) {
+        if (!written.has(name) || excluded.has(name)) continue;
+        // One type every read has and undefined fits, else any value.
+        const typed =
+            others.every((other) => other.type === first!.type) &&
+            checker.isTypeAssignableTo(checker.getUndefinedType(), first!.type);
+        variables.set(name, {
+            id: id++,
+            name,
+            type: typed ? first!.type : checker.getUnknownType(),
+            declaration: first!.node,
+            function: program.entry,
+            captured: false,
+            reassigned: true,
+        });
+    }
+    let folded = false;
+    for (const fn of program.functions) {
+        const variable = (
+            place: IrPlace | IrExpression,
+        ): IrLocal | undefined => {
+            const local =
+                place.kind === "property" && isGlobalObject(place.object)
+                    ? variables.get(place.name)
+                    : undefined;
+            if (local && fn !== program.entry) {
+                local.captured = true;
+                if (!fn.captures.includes(local)) fn.captures.push(local);
+            }
+            return local;
+        };
+        const replace = (
+            expression: IrExpression,
+        ): IrExpression | undefined => {
+            const { node, type } = expression;
+            const assigned = expression.kind === "assign";
+            const local = variable(assigned ? expression.target : expression);
+            if (local)
+                return assigned
+                    ? {
+                          ...expression,
+                          target: { kind: "local", local },
+                          value: rewriter(replace).expression(expression.value),
+                      }
+                    : { node, type, kind: "local", local };
             if (
                 expression.kind !== "property" ||
-                !globalObject(expression.object) ||
+                !isGlobalObject(expression.object) ||
                 written.has(expression.name)
             )
                 return undefined;
             folded = true;
-            return {
-                node: expression.node,
-                type: expression.type,
-                kind: "constant",
-                value: undefined,
-            };
-        });
-    return folded;
+            return { node, type, kind: "constant", value: undefined };
+        };
+        rewriteFunction(fn, replace);
+    }
+    program.entry.locals.push(...variables.values());
+    program.entry.body.statements.unshift(
+        ...[...variables.values()].map((local): IrStatement => ({
+            kind: "declare",
+            local,
+        })),
+    );
+    return folded || variables.size > 0;
 }
 
 /** The names of the global object's members the program reads (the frontend lowers only expandos). */

@@ -2341,11 +2341,13 @@ export function operation(
             state.sceneManifest.reachedNodeParticles.nativeProvider = true;
             state.preparedCalls.set(
                 call,
-                preparedCall(
-                    preparedKey(name),
-                    (_engine, operands) =>
-                        spelledOperand(call, name, operands)(0).cpp,
-                ),
+                preparedCall(preparedKey(name), (_engine, operands) => {
+                    const given = spelledOperand(call, name, operands)(0);
+                    return (
+                        given.typedArrayProvider?.("f32") ??
+                        given.fail("its provider is held in no form here.")
+                    );
+                }),
             );
             return {
                 kind: "particle-provider",
@@ -2428,12 +2430,13 @@ export function operation(
             state.preparedCalls.set(
                 call,
                 preparedCall(preparedKey(name, set), (_engine, operands) => {
+                    // The callback `withNodeParticleEmitterProvider` is spelled as.
                     const callback = spelledOperand(
                         call,
                         name,
                         operands,
                     )(3).cpp;
-                    return `[&](const auto& provider) { ${NATIVE_NODE_PARTICLES.initializeCpp(set, "provider", NATIVE_NODE_PARTICLES.sampleCpp("provider"))}; return bbl::ir::Value(); }(bbl::ir::f32_array_callback(${callback}))`;
+                    return `[&](const auto& provider) { ${NATIVE_NODE_PARTICLES.initializeCpp(set, "provider", NATIVE_NODE_PARTICLES.sampleCpp("provider"))}; return bbl::ir::Value(); }(${callback})`;
                 }),
             );
             return { kind: "particle-set", set };

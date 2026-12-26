@@ -96,6 +96,10 @@ async function main(): Promise<void> {
         samples: 1,
         size: { canvas: halfCanvas },
     } as unknown as Parameters<typeof createRenderTarget>[0]);
+    const proxied = (lbl: string, format: GPUTextureFormat): ReturnType<typeof createRenderTarget> =>
+        createRenderTarget({ lbl, format, samples: 1, size: { canvas: halfCanvas } } as unknown as Parameters<typeof createRenderTarget>[0]);
+    const proxiedColor = proxied("proxied-color", "rgba16float");
+    const proxiedMarch = proxied("proxied-march", "rgba16float");
     const boxedHalf = makeTarget(engine, { bufferSize: postBufSize });
     const boxedEngine = makeTarget(engine, {});
     void staticHalf;
@@ -105,6 +109,8 @@ async function main(): Promise<void> {
     void structFixed;
     void structScaled;
     void canvasProxy;
+    void proxiedColor;
+    void proxiedMarch;
     void boxedHalf;
     void boxedEngine;
     registerScene(scene);
@@ -136,6 +142,11 @@ void main();
     // native-struct { width, height } (structFixed) and { canvas: halfCanvas }
     // (canvasProxy) lower direct extents via bbl::render_target_dimension without boxing.
     assert.match(cpp, /bbl::render_target_dimension\(/);
+    // The proxy's getters are called where the engine reads its extents.
+    assert.doesNotMatch(
+        cpp,
+        /bbl::render_target_dimension\((?:(?!render_target_dimension).)*bbl::ir::Value\(\)/,
+    );
     const wired =
         cpp.match(
             /resolve_surface_size = bbl::resolve_surface_render_target_size/g,

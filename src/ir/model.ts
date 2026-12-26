@@ -1,4 +1,4 @@
-import type ts from "typescript";
+import ts from "typescript";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import type { ResourceKind } from "../compiler/data-types/handles.js";
 import { babylonPackages } from "../compiler/symbols.js";
@@ -64,12 +64,96 @@ export interface IrLayout {
     readonly fields: IrField[];
     /** The class whose instances take this layout. */
     readonly class?: IrClass;
+    /** The type plain data is read as, which no literal makes: the storage analysis states its struct. */
+    readonly data?: ts.Type;
 }
 
 export interface IrField {
     readonly name: string;
     /** The type the program declares or infers for the field at its creation site. */
     readonly type: ts.Type;
+}
+
+const GETTER_FIELD = "get ";
+
+/**
+ * The field of a literal standing for a proxy holding the object it is a
+ * proxy of (`spellLiteralProxies`).
+ */
+export const PROXIED_FIELD = "proxied object";
+
+/** The property `Symbol.iterator` names, as the run time spells it. */
+export const ITERATOR_FIELD = "@@iterator";
+
+/** The name a property has as a field: the checker names `Symbol.iterator`'s after the symbol (`__@iterator@12`). */
+export function fieldNameOf(property: string): string {
+    return property.startsWith("__@iterator@") ? ITERATOR_FIELD : property;
+}
+
+/** Whether a field is no string key of the object: its slot alone tells whether the object has it. */
+export function isHiddenField(name: string): boolean {
+    return (
+        name === PROXIED_FIELD ||
+        name === ITERATOR_FIELD ||
+        getterProperty(name) !== undefined
+    );
+}
+
+/**
+ * The field of a literal's layout holding, as a function, its getter of
+ * property `name` (`callLiteralMembers`): the property's own field is
+ * never set.
+ */
+export function getterField(name: string): string {
+    return `${GETTER_FIELD}${name}`;
+}
+
+/** The fields of a literal its members after the one at `index` set, whatever that one gives them. */
+export function fieldsSetAfter(
+    literal: IrExpression & { kind: "object-members" },
+    index: number,
+): ReadonlySet<string> {
+    return new Set(
+        literal.members
+            .slice(index + 1)
+            .flatMap((member) =>
+                member.kind === "field"
+                    ? [literal.layout.fields[member.field]!.name]
+                    : [],
+            ),
+    );
+}
+
+/** A literal's member that copies the properties of an object. */
+export type IrCopy = Extract<IrObjectMember, { kind: "spread" | "rest" }>;
+
+export function isCopy(member: IrObjectMember): member is IrCopy {
+    return member.kind === "spread" || member.kind === "rest";
+}
+
+/** Whether `member` leaves the property the layout field `field` holds, or its getter, out of what it copies. */
+export function leavesOut(member: IrCopy, field: string): boolean {
+    return (
+        member.kind === "rest" &&
+        member.excluded.includes(getterProperty(field) ?? field)
+    );
+}
+
+/** The property the getter field `field` runs for; undefined for another field. */
+export function getterProperty(field: string): string | undefined {
+    return field.startsWith(GETTER_FIELD)
+        ? field.slice(GETTER_FIELD.length)
+        : undefined;
+}
+
+/** Whether a literal holds the getter of property `name` as a function. */
+export function hasGetterField(layout: IrLayout, name: string): boolean {
+    return layout.fields.some((field) => field.name === getterField(name));
+}
+
+/** Whether a literal has a field that is no property of the object. */
+export function hasHiddenField(layout: IrLayout): boolean {
+    return layout.fields.some((field) => isHiddenField(field.name));
 }
 
 export interface IrClass {
@@ -467,6 +551,8 @@ export type IrExpression = IrNode &
               readonly name: string;
               /** Whether the link is `o?.name`: see `optional-chain`. */
               readonly optional: boolean;
+              /** Whether the object is known to hold no getter field of the name (`getterField`). */
+              readonly withoutGetter?: true;
           }
         | {
               readonly kind: "element";
@@ -621,18 +707,6 @@ export type IrExpression = IrNode &
               readonly rest: boolean;
           }
         /**
-         * `rest` in `const { a, ...rest } = o`: a new object of `value`'s own
-         * enumerable properties whose keys `excluded` does not name, in
-         * `value`'s order. `layout.fields` are the properties the rest's
-         * type names.
-         */
-        | {
-              readonly kind: "object-rest";
-              readonly layout: IrLayout;
-              readonly value: IrExpression;
-              readonly excluded: readonly string[];
-          }
-        /**
          * `delete o.k`, `delete o[k]`: removes the object's own property
          * (a TypeError where it cannot, in strict code); its value is true.
          */
@@ -646,6 +720,8 @@ export type IrExpression = IrNode &
         | {
               readonly kind: "array";
               readonly elements: readonly IrArgument[];
+              /** The type of an array the compiler makes, which its node is not the literal of. */
+              readonly made?: ts.Type;
           }
         | { readonly kind: "closure"; readonly function: IrFunction }
         | {
@@ -858,9 +934,22 @@ export interface IrNativeStruct {
         readonly unset?: true;
         /** Whether no literal, store or spread ever writes the field (always undefined). */
         readonly neverSet?: true;
+        /** Whether nothing writes the field once its object is made. */
+        readonly fixed?: true;
     }[];
     /** A tuple's (its fields its indices): the length its literals share. */
     readonly length?: number;
+    /**
+     * Whether each object keeps its own keys in their order, where dynamic
+     * code reads them and its fields alone do not tell them: literals order
+     * them differently, or give `undefined` to a field another lacks.
+     */
+    readonly keyed?: true;
+    /**
+     * Whether each object knows if it is frozen: one is, and a store by name,
+     * the only kind that may reach it then, throws.
+     */
+    readonly frozen?: true;
 }
 
 /**
@@ -882,16 +971,49 @@ export type IrClosedMethodTarget =
 /** What the whole-program storage analysis decided, which emission spells. */
 export interface IrStorage {
     representation(value: IrStored): IrRepresentation;
+    /**
+     * What a literal or a library call makes, where the operation it is given
+     * to takes a dynamic value: the native object it boxes for it.
+     */
+    made(value: IrExpression): IrRepresentation | undefined;
+    /** Each native kind a dynamic place holds boxed; none where it may hold anything else. */
+    boxed(value: IrExpression): readonly IrRepresentation[];
+    /** Each native kind a dynamic place may hold boxed, beside anything else. */
+    mayBox(value: IrExpression): readonly IrRepresentation[];
     /** Closed-set polymorphic method targets for a method call site, if proven closed. */
     closedMethodTargets(
         call: IrExpression,
     ): readonly IrClosedMethodTarget[] | undefined;
     /** Whether a single-target closed method call is sealed (no runtime cache/guard needed). */
     sealedMethod(call: IrExpression): boolean;
+    /**
+     * What a read of a native struct's field always gives where none of the
+     * objects it reads has that field given an allocation: the absent value
+     * its type admits, undefined where it may be another value.
+     */
+    absentRead(
+        read: IrExpression & { kind: "property" },
+    ): "null" | "undefined" | undefined;
+    /** Whether an optional call never runs: nothing gives the field it calls a function, and it evaluates no argument. */
+    uncalled(call: IrExpression): boolean;
+    /** The functions the field a method call names holds. */
+    fieldFunctions(call: IrExpression): readonly IrFunction[];
+    /** How a native closure is given the `this` it reads; none for a value. */
+    receiver(fn: IrFunction): IrRepresentation | undefined;
     /** Whether `fn` is only invoked via closed-set method dispatch (parameters/return need not box). */
     closedMethodOnly(fn: IrFunction): boolean;
     /** Whether `fn` is proven never invoked dynamically (direct/closed calls only, even if boxed as a value). */
     neverCalledDynamically(fn: IrFunction): boolean;
+    /** Whether a dynamic place holds the native function `fn` boxed: what it takes and returns crosses `bbl::ir::Value`. */
+    boxedFunction(fn: IrFunction): boolean;
+    /** Whether a native `fn` carries an identity: it is compared, kept in a set, or boxed. */
+    identifiedFunction(fn: IrFunction): boolean;
+    /** Whether a native local is boxed at `read`, for the operation that takes it. */
+    boxedRead(read: IrExpression): boolean;
+    /** The values a spread of `value` gives one by one, where its type says how many (`spreadLanes`). */
+    spreadLanes(
+        value: IrExpression,
+    ): readonly { readonly optional: boolean }[] | undefined;
     /** Whether `fn` is reachable at run time (direct/closed calls from entry, or potentially invoked dynamically). */
     reachable(fn: IrFunction): boolean;
     /** Whether `fn` is a literal-field closure target of a closed-set method call (emits tagged closure). */
@@ -906,6 +1028,8 @@ export interface IrStorage {
     ): readonly IrClosedMethodTarget[] | undefined;
     /** Whether `fn` is a closure target of a speculative guarded call (emits tagged closure, keeps dynamic wrapper). */
     speculativeClosure(fn: IrFunction): boolean;
+    /** The `function-ref` holding a closure and those of its signature its places share. */
+    functionReference(fn: IrFunction): IrRepresentation | undefined;
     /**
      * The creation-site layouts whose objects can be the value, in id
      * order. Objects are shaped at run time and read through their shape;
@@ -913,6 +1037,22 @@ export interface IrStorage {
      * never reshaped.
      */
     layouts(value: IrStored): readonly IrLayout[];
+    /** Whether the library call `value`, spelled generically, makes a dynamic array its result converts into a native one. */
+    converted(value: IrExpression): boolean;
+    /** How many of the values a call of several closures is given one of those it reaches takes; undefined where not known. */
+    taken(args: readonly IrArgument[]): number | undefined;
+    /** How many parameters the functions `value` may be have at most; undefined where it may be one the analysis does not follow. */
+    parametersOf(value: IrExpression): number | undefined;
+    /** Whether none of the literals and instances `value` holds has a field `name`. */
+    lacksField(value: IrStored, name: string): boolean;
+    /** Whether a spread of `value` gives a field `name`: a literal it holds has one, or its type says so of a document. */
+    givesField(value: IrExpression, name: string): boolean;
+    /** Whether an expression's type names the field `name` of the objects it holds, or says nothing of their fields. */
+    namesField(value: IrExpression, name: string): boolean;
+    /** Whether no object the program makes is ever in field `name` of the literals and instances `value` holds. */
+    holdsNoObject(value: IrStored, name: string): boolean;
+    /** Whether `value`, whose type names only objects, is given none anywhere: null or undefined where it is read. */
+    holdsNothing(value: IrExpression): boolean;
     /**
      * Whether a property or element read of a number, which may be the
      * undefined of a missing key, is held as a number, its undefined NaN:
@@ -965,6 +1105,16 @@ export type IrObjectMember =
       }
     /** `...value`: copies its own enumerable properties; null or undefined copies none. */
     | { readonly kind: "spread"; readonly value: IrExpression }
+    /**
+     * What makes `rest` in `const { a, ...rest } = value`: copies the
+     * own enumerable properties of `value` that `excluded` does not name; a
+     * TypeError where it is null or undefined.
+     */
+    | {
+          readonly kind: "rest";
+          readonly value: IrExpression;
+          readonly excluded: readonly string[];
+      }
     /** `[key]: value` with a key only the run time knows: sets that key. */
     | {
           readonly kind: "keyed";
@@ -988,6 +1138,21 @@ export interface IrArgument {
 export function unview(expression: IrExpression): IrExpression {
     return expression.kind === "view" ? unview(expression.value) : expression;
 }
+
+/** Whether `expression` is a value the program asserts present (`x!`), which nothing checks at run time. */
+export function assertedPresent(expression: IrExpression): boolean {
+    return (
+        expression.kind === "view" && ts.isNonNullExpression(expression.node)
+    );
+}
+
+/** The operators that compare two values for equality. */
+export const EQUALITY_OPERATORS: ReadonlySet<string> = new Set([
+    "===",
+    "!==",
+    "==",
+    "!=",
+]);
 
 /** The sole non-spread argument of `Object.freeze(value)`, or undefined otherwise. */
 export function frozenArgument(
@@ -1034,12 +1199,28 @@ export function freshLocalId(program: IrProgram): number {
     return highest + 1;
 }
 
+/** A function id no function of the program uses yet. */
+export function freshFunctionId(functions: readonly IrFunction[]): number {
+    let highest = -1;
+    for (const fn of functions) highest = Math.max(highest, fn.id);
+    return highest + 1;
+}
+
 /** Whether `expression` (through views) is a `null` or `undefined` constant. */
 export function isNullishConstant(expression: IrExpression): boolean {
     const read = unview(expression);
     return (
         read.kind === "constant" &&
         (read.value === null || read.value === undefined)
+    );
+}
+
+/** The global object (`window`, `globalThis`) read as a value, through views. */
+export function isGlobalObject(expression: IrExpression): boolean {
+    const global = unview(expression);
+    return (
+        global.kind === "global" &&
+        (global.name === "window" || global.name === "globalThis")
     );
 }
 

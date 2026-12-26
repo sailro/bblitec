@@ -90,7 +90,7 @@ import {
     mapMethodCall,
     mappedValueOf,
     materialPluginsStore,
-    member,
+    propertyMember,
     nativeRandomStore,
     nodeInputStore,
     particle2DOriginStore,
@@ -140,7 +140,6 @@ import {
     RECORDED_STORES,
     recordEngineMsaaSamples,
     refuseUnknownOperation,
-    returnedValues,
     runsInPlace,
     sameReached,
     sceneValue,
@@ -198,7 +197,12 @@ import {
 } from "./model.js";
 import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
-import { rewriteFunction, walker, walkFunction } from "./walk.js";
+import {
+    returnedValues,
+    rewriteFunction,
+    walker,
+    walkFunction,
+} from "./walk.js";
 
 /** Records any reached shader material variants on `value`. */
 function recordMaterialExprVariants(
@@ -288,7 +292,7 @@ function expression(
                             state.walk.boundValue,
                         ))
                     entitiesList(state, each, value);
-            const m = member(state, owner, value.name);
+            const m = propertyMember(state, owner, value);
             if (m) return m;
             const fetched = fetchedUrlOf(state, value);
             return fetched !== undefined
@@ -3029,7 +3033,7 @@ function boundValue(
 ): Reached | undefined {
     const read = unview(value);
     if (read.kind === "property")
-        return member(state, boundValue(state, read.object), read.name);
+        return propertyMember(state, boundValue(state, read.object), read);
     if (read.kind === "element")
         return elementOf(boundValue(state, read.object));
     if (read.kind === "this") return thisInstance(state, read);
@@ -3778,10 +3782,10 @@ function runtimeValueInner(
                   runtimeValue(state, localInitializer(read.local)));
     }
     if (read.kind === "property") {
-        const field = member(
+        const field = propertyMember(
             state,
             runtimeValue(state, read.object),
-            read.name,
+            read,
         );
         if (field) return field;
         // A field of an object literal the object holds, or a program

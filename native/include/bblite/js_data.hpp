@@ -133,6 +133,11 @@ struct ClampedByte {
     constexpr operator std::uint8_t() const { return value; }
 };
 
+/** A byte is its own ToUint8Clamp. */
+[[nodiscard]] constexpr ClampedByte to_uint8_clamp(std::uint8_t value) {
+    return ClampedByte{value};
+}
+
 /** ToUint8Clamp. */
 [[nodiscard]] inline ClampedByte to_uint8_clamp(double value) {
     if (!(value > 0.0))
@@ -557,7 +562,8 @@ public:
             return (*values_)[index];
         return view_load(index);
     }
-    void store(std::size_t index, T value) {
+    /** Stores into the elements every handle of the array shares, changing none of the handles. */
+    void store(std::size_t index, T value) const {
         if (!view_) [[likely]] {
             (*values_)[index] = value;
             return;
@@ -638,7 +644,7 @@ private:
         std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
         return result;
     }
-    BBLITE_NOINLINE void view_store(std::size_t index, T value) {
+    BBLITE_NOINLINE void view_store(std::size_t index, T value) const {
         if (index >= view_size())
             throw std::runtime_error("TypedArray view write exceeds its length.");
         std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
@@ -802,6 +808,9 @@ struct RefBase : Node {
     std::size_t owners() const noexcept override { return count; }
     std::weak_ptr<const void> weak_owner() const noexcept override {
         return identity ? std::weak_ptr<const void>(identity->strong) : std::weak_ptr<const void>{};
+    }
+    const void* identity_address() const noexcept override {
+        return identity ? identity->strong.get() : nullptr;
     }
     void retain() noexcept {
         if (count == 0 || count == std::numeric_limits<std::uint32_t>::max()) [[unlikely]]
@@ -1553,13 +1562,18 @@ template <typename Vector, typename Fill>
 
 } // namespace detail
 
+/** What an `Array<T>` keeps its elements in; an element type may specialize it. */
+template <typename T> struct ArrayStorage {
+    using type = std::conditional_t<std::is_same_v<T, bool>, std::deque<T>, std::vector<T>>;
+};
+
 /**
  * JavaScript Array storage. Copying an Array copies the reference, not its
  * elements; explicit array-producing operations construct a fresh wrapper.
  */
 template <typename T> class Array {
 public:
-    using Storage = std::conditional_t<std::is_same_v<T, bool>, std::deque<T>, std::vector<T>>;
+    using Storage = typename ArrayStorage<T>::type;
     using value_type = T;
     using iterator = typename Storage::iterator;
     using const_iterator = typename Storage::const_iterator;
@@ -1577,30 +1591,30 @@ public:
     }
     [[nodiscard]] const std::shared_ptr<Storage>& retained_storage() const { return values_; }
 
-    [[nodiscard]] std::size_t size() const { return values_->size(); }
-    [[nodiscard]] bool empty() const { return values_->empty(); }
+    [[nodiscard]] std::size_t size() const { return counted().size(); }
+    [[nodiscard]] bool empty() const { return counted().empty(); }
     [[nodiscard]] T* data()
         requires(!std::is_same_v<T, bool>)
     {
-        return values_->data();
+        return current().data();
     }
     [[nodiscard]] const T* data() const
         requires(!std::is_same_v<T, bool>)
     {
-        return values_->data();
+        return current().data();
     }
-    [[nodiscard]] iterator begin() { return values_->begin(); }
-    [[nodiscard]] iterator end() { return values_->end(); }
-    [[nodiscard]] const_iterator begin() const { return values_->begin(); }
-    [[nodiscard]] const_iterator end() const { return values_->end(); }
-    [[nodiscard]] T& operator[](std::size_t index) { return (*values_)[index]; }
-    [[nodiscard]] const T& operator[](std::size_t index) const { return (*values_)[index]; }
-    [[nodiscard]] T& at(std::size_t index) { return values_->at(index); }
-    [[nodiscard]] const T& at(std::size_t index) const { return values_->at(index); }
-    [[nodiscard]] T& front() { return values_->front(); }
-    [[nodiscard]] const T& front() const { return values_->front(); }
-    [[nodiscard]] T& back() { return values_->back(); }
-    [[nodiscard]] const T& back() const { return values_->back(); }
+    [[nodiscard]] iterator begin() { return current().begin(); }
+    [[nodiscard]] iterator end() { return counted().end(); }
+    [[nodiscard]] const_iterator begin() const { return current().begin(); }
+    [[nodiscard]] const_iterator end() const { return counted().end(); }
+    [[nodiscard]] T& operator[](std::size_t index) { return current(index)[index]; }
+    [[nodiscard]] const T& operator[](std::size_t index) const { return current(index)[index]; }
+    [[nodiscard]] T& at(std::size_t index) { return current(index).at(index); }
+    [[nodiscard]] const T& at(std::size_t index) const { return current(index).at(index); }
+    [[nodiscard]] T& front() { return current().front(); }
+    [[nodiscard]] const T& front() const { return current().front(); }
+    [[nodiscard]] T& back() { return current().back(); }
+    [[nodiscard]] const T& back() const { return current().back(); }
     void push_back(const T& value) {
         reserve_for_push();
         values_->push_back(value);
@@ -1609,7 +1623,7 @@ public:
         reserve_for_push();
         values_->push_back(std::move(value));
     }
-    void pop_back() { values_->pop_back(); }
+    void pop_back() { changed().pop_back(); }
     void reserve(std::size_t count) {
         if constexpr (!std::is_same_v<T, bool>) {
             values_->reserve(count);
@@ -1620,6 +1634,7 @@ public:
     void append_range(const Array& items) {
         if (items.empty())
             return;
+        static_cast<void>(changed());
         if (identity() == items.identity()) {
             const Storage copied(*items.values_);
             reserve_additional(copied.size());
@@ -1629,30 +1644,61 @@ public:
         reserve_additional(items.size());
         values_->insert(values_->end(), items.begin(), items.end());
     }
-    template <typename... Items> void append_values(Items&&... items) {
+    template <typename... Items> void append_values(Items&&... items) const {
         if constexpr (sizeof...(Items) > 0) {
+            static_cast<void>(changed());
             std::array<T, sizeof...(Items)> staged{T(std::forward<Items>(items))...};
             reserve_additional(staged.size());
             for (auto& item : staged)
                 values_->push_back(std::move(item));
         }
     }
-    void resize(std::size_t count) { values_->resize(count); }
-    void clear() { values_->clear(); }
-    iterator erase(iterator position) { return values_->erase(position); }
-    iterator erase(iterator first, iterator last) { return values_->erase(first, last); }
+    void resize(std::size_t count) { changed().resize(count); }
+    void clear() { changed().clear(); }
+    iterator erase(iterator position) { return changed().erase(position); }
+    iterator erase(iterator first, iterator last) { return changed().erase(first, last); }
     template <typename Iterator> iterator insert(iterator position, Iterator first, Iterator last) {
-        return values_->insert(position, first, last);
+        return changed().insert(position, first, last);
     }
     iterator insert(iterator position, std::initializer_list<T> values) {
-        return values_->insert(position, values);
+        return changed().insert(position, values);
     }
 
     [[nodiscard]] bool operator==(const Array& other) const { return values_ == other.values_; }
     [[nodiscard]] const void* identity() const { return values_.get(); }
     void gc_trace(const TraceVisitor& visitor) const { visitor(values_); }
+    /** Refuses an array that reads its elements from another one (`ArrayMirror`): a store through a reference is lost. */
+    void require_owned() const { static_cast<void>(changed()); }
 
 private:
+    // A document's array read as a native one (`ArrayMirror`) reads its
+    // elements from it, and is changed through it alone.
+    static constexpr bool mirrors = requires(Storage& storage) { storage.mirror; };
+    Storage& counted() const {
+        if constexpr (mirrors)
+            if (values_->mirror) [[unlikely]]
+                values_->refresh_size();
+        return *values_;
+    }
+    Storage& current() const {
+        if constexpr (mirrors)
+            if (values_->mirror) [[unlikely]]
+                values_->refresh();
+        return *values_;
+    }
+    Storage& current(std::size_t index) const {
+        if constexpr (mirrors)
+            if (values_->mirror) [[unlikely]]
+                values_->refresh(index);
+        return *values_;
+    }
+    Storage& changed() const {
+        if constexpr (mirrors)
+            if (values_->mirror) [[unlikely]]
+                throw NamedError("TypeError", "Cannot change an array of plain data once the "
+                                              "program holds it as an array of its type");
+        return *values_;
+    }
     template <typename... Args> static std::shared_ptr<Storage> make_storage(Args&&... args) {
         if constexpr (gc_traceable<T> || std::is_same_v<T, bool>) {
             return make_gc_shared_if<gc_traceable<T>, Storage>(std::forward<Args>(args)...);
@@ -1680,7 +1726,7 @@ private:
     // allocation per push for the first four pushes. Start at a small
     // fixed capacity instead, so a short-lived list is one allocation.
     static constexpr std::size_t initial_push_capacity = 8;
-    void reserve_additional(std::size_t extra) {
+    void reserve_additional(std::size_t extra) const {
         if constexpr (!std::is_same_v<T, bool>) {
             const std::size_t size = values_->size();
             const std::size_t max_size = values_->max_size();
@@ -1696,6 +1742,7 @@ private:
         }
     }
     void reserve_for_push() {
+        static_cast<void>(changed());
         if constexpr (!std::is_same_v<T, bool>) {
             if (values_->capacity() == 0) {
                 values_->reserve(initial_push_capacity);
@@ -1781,6 +1828,7 @@ template <typename T>
     if constexpr (!std::default_initializable<T>) {
         return ArrayAppendSlot<T>(target, index);
     } else {
+        target.require_owned();
         if (index >= target.size()) {
             if (index == std::numeric_limits<std::size_t>::max()) {
                 // The sentinel `array_index` maps every unrepresentable double
@@ -2448,11 +2496,21 @@ namespace gc {
 template <typename T> struct Traceable<Arguments<T>> : Traceable<T> {};
 } // namespace gc
 
-/** JavaScript arithmetic converts undefined to NaN and null to zero. */
-[[nodiscard]] inline double
-number_from_optional(const Nullable<double>& value,
-                     double absent = std::numeric_limits<double>::quiet_NaN()) {
-    return value.has_value() ? *value : absent;
+/** ToNumber of a number or an absent value held natively: undefined (an empty optional) is NaN, null zero. */
+[[nodiscard]] inline double held_number(Undefined) noexcept {
+    return std::numeric_limits<double>::quiet_NaN();
+}
+[[nodiscard]] inline double held_number(Null) noexcept { return 0.0; }
+template <typename T>
+    requires std::is_arithmetic_v<T>
+[[nodiscard]] double held_number(T value) noexcept {
+    return static_cast<double>(value);
+}
+template <typename T> [[nodiscard]] double held_number(const std::optional<T>& value) noexcept {
+    return value ? held_number(*value) : held_number(Undefined{});
+}
+template <typename... T> [[nodiscard]] double held_number(const std::variant<T...>& value) {
+    return std::visit([](const auto& held) { return held_number(held); }, value);
 }
 
 /**
@@ -2732,6 +2790,14 @@ template <typename T> struct ValueHash {
             return ValueHash<std::remove_cvref_t<decltype(value.identity())>>{}(value.identity());
         } else if constexpr (requires { value.key_hash(); }) {
             return value.key_hash();
+        } else if constexpr (detail::is_variant_v<T>) {
+            return std::visit(
+                [](const auto& held) {
+                    return ValueHash<std::remove_cvref_t<decltype(held)>>{}(held);
+                },
+                value);
+        } else if constexpr (std::is_same_v<T, Undefined> || std::is_same_v<T, Null>) {
+            return sizeof(T) + std::is_same_v<T, Null>;
         } else {
             return std::hash<T>{}(value);
         }
@@ -3165,7 +3231,8 @@ private:
 public:
     using Entry = std::pair<K, V>;
 
-    Map() = default;
+    // Its storage traces its entries, whose types may still be incomplete where a map is a member.
+    Map() {} // NOLINT(modernize-use-equals-default)
     Map(std::initializer_list<Entry> entries) {
         for (const Entry& entry : entries)
             set(entry.first, entry.second);
@@ -3242,8 +3309,8 @@ using WeakIdentity = std::weak_ptr<const void>;
 
 /**
  * A WeakMap key: either a GC-traced heap object's weak identity (ephemeron)
- * or a type-erased value identity (e.g. an engine handle) whose entry lasts
- * with the collection.
+ * or a type-erased value identity (an engine handle's, a native function's)
+ * whose entry lasts with the collection.
  */
 struct WeakKey {
     struct ValueKey {
@@ -3251,10 +3318,9 @@ struct WeakKey {
         std::size_t hash = 0;
         std::shared_ptr<const void> data;
         bool (*equals)(const void*, const void*) = nullptr;
-        void (*trace)(const void*, const TraceVisitor&) = nullptr;
 
         [[nodiscard]] bool operator==(const ValueKey& other) const {
-            return type == other.type && equals && other.equals &&
+            return type == other.type && hash == other.hash && equals && other.equals &&
                    equals(data.get(), other.data.get());
         }
     };
@@ -3285,13 +3351,17 @@ struct WeakKey {
             raw_ptr = token->get();
         }
     }
-    [[nodiscard]] static WeakKey
-    from_value(const std::type_info* type, std::size_t hash, std::shared_ptr<const void> data,
-               bool (*equals)(const void*, const void*),
-               void (*trace)(const void*, const TraceVisitor&) = nullptr) {
+    [[nodiscard]] static WeakKey from_value(const std::type_info* type, std::size_t hash,
+                                            std::shared_ptr<const void> data,
+                                            bool (*equals)(const void*, const void*)) {
         WeakKey key;
-        key.value = ValueKey{type, hash, std::move(data), equals, trace};
+        key.value = ValueKey{type, hash, std::move(data), equals};
         return key;
+    }
+    /** A function's, by the identity every value holding it shares (`next_callback_identity`). */
+    [[nodiscard]] static WeakKey from_identity(std::size_t identity) {
+        return from_value(&typeid(WeakKey), identity, nullptr,
+                          [](const void*, const void*) { return true; });
     }
     [[nodiscard]] bool is_value() const { return value.has_value(); }
     [[nodiscard]] bool valid() const {
@@ -3443,8 +3513,8 @@ template <typename V> class WeakMap {
                                   });
             }
             for (const auto& [key, value] : value_entries) {
-                if (key.trace)
-                    key.trace(key.data.get(), visitor);
+                // Every holder of the key shares its data: one managed node.
+                visitor(key.data);
                 visitor(value);
             }
         }
@@ -3889,7 +3959,8 @@ private:
 public:
     using Slot = typename Base::Slot;
 
-    Set() = default;
+    // As a map's: its members' type may still be incomplete.
+    Set() {} // NOLINT(modernize-use-equals-default)
     Set(std::initializer_list<T> values) {
         for (const T& value : values)
             add(value);
@@ -4564,6 +4635,25 @@ struct NumberPart {
     double value;
 };
 
+/** A number operand that may be absent, which then joins as `absent`. */
+struct OptionalNumberPart {
+    OptionalNumberPart(const std::optional<double>& value, std::string_view absent)
+        : value(value), absent(absent) {}
+    std::optional<double> value;
+    std::string_view absent;
+};
+
+/** The text of a string operand that may be absent, which then joins as `absent`; read in place. */
+[[nodiscard]] inline std::string_view text_or(const std::optional<std::string>& value,
+                                              std::string_view absent) {
+    return value ? std::string_view(*value) : absent;
+}
+/** The text of a boolean operand that may be absent, which then joins as `absent`. */
+[[nodiscard]] inline std::string_view text_or(const std::optional<bool>& value,
+                                              std::string_view absent) {
+    return value ? std::string_view(*value ? "true" : "false") : absent;
+}
+
 /** Whether `part` begins with a lone low surrogate that would join `tail`'s trailing lone high one (WTF-8). */
 [[nodiscard]] inline bool joins_lone_surrogates(std::string_view tail, std::string_view part) {
     const auto size = tail.size();
@@ -4597,6 +4687,12 @@ inline void concat_append(std::string& target, NumberPart part) {
     NumberTextBuffer buffer;
     target.append(format_number(part.value, buffer));
 }
+inline void concat_append(std::string& target, const OptionalNumberPart& part) {
+    if (part.value)
+        concat_append(target, NumberPart(*part.value));
+    else
+        concat_append(target, part.absent);
+}
 
 /**
  * One operand of a short concatenation copied into its stack buffer at
@@ -4620,10 +4716,17 @@ inline void concat_append(std::string& target, NumberPart part) {
     return true;
 }
 
+[[nodiscard]] inline bool concat_spell(char*& out, const char* begin, const char* end,
+                                       const OptionalNumberPart& part) {
+    return part.value ? concat_spell(out, begin, end, NumberPart(*part.value))
+                      : concat_spell(out, begin, end, part.absent);
+}
+
 // A long concatenation's reservation: its text operands, and room for the
 // longest number spelling (25 characters) per number.
 [[nodiscard]] inline std::size_t concat_size(std::string_view part) { return part.size(); }
 [[nodiscard]] inline std::size_t concat_size(NumberPart) { return 25; }
+[[nodiscard]] inline std::size_t concat_size(const OptionalNumberPart&) { return 25; }
 
 template <typename... Parts> [[nodiscard]] inline std::string concat(const Parts&... parts) {
     // A short result -- a key such as "-3,12" -- is assembled in one stack
@@ -6454,6 +6557,39 @@ template <typename T>
     return array_index_checked(std::as_const(values), index, site);
 }
 
+/** `array_index_checked` of the array or typed array of numbers a variant holds. */
+template <typename... Containers>
+[[nodiscard]] inline double array_index_checked(const std::variant<Containers...>& values,
+                                                double index, const char* site) {
+    return std::visit(
+        [&](const auto& held) {
+            return static_cast<double>(array_index_checked(held, index, site));
+        },
+        values);
+}
+template <typename... Containers>
+[[nodiscard]] inline double array_index_checked(std::variant<Containers...>& values, double index,
+                                                const char* site) {
+    return array_index_checked(std::as_const(values), index, site);
+}
+
+/**
+ * `values[index] = value` of the array or typed array of numbers a variant
+ * holds: an array grows to the index, a typed array drops a store out of
+ * its range.
+ */
+template <typename... Containers>
+inline void number_index_write(std::variant<Containers...>& values, double index, double value) {
+    std::visit(
+        [&](auto& held) {
+            if constexpr (requires { held.store(std::size_t{}, {}); })
+                typed_array_write(held, index, value);
+            else
+                array_index_write(held, array_index(index)) = value;
+        },
+        values);
+}
+
 /**
  * The store form of `array_index_checked` for fixed-length storage
  * (typed arrays and tuples). JavaScript drops an out-of-range typed
@@ -7098,7 +7234,7 @@ template <typename Values>
 template <typename Values, typename Numbers>
 inline void typed_array_store_numbers(Values values, const Numbers& numbers) {
     for (std::size_t index = 0; index < numbers.size() && index < values.size(); ++index)
-        values.store(index, static_cast<typename Values::value_type>(numbers[index]));
+        values.store(index, numeric_store_value<typename Values::value_type>(numbers[index]));
 }
 
 /** `%TypedArray%.prototype.sort()`: stable numeric order, -0 before +0, NaN last. */

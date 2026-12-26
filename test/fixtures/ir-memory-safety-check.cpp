@@ -51,6 +51,75 @@ void check_view_properties() {
     assert(weak.expired());
 }
 
+/** Freezing keeps an object on a shape its like share, which no write cache holds. */
+void check_frozen_shapes() {
+    const Shape& shape = Shape::literal({"frozen_a", "frozen_b"});
+    const auto made = [&] { return make_object(shape, {Value(1.0), Value(2.0)}); };
+    const Value first = object_freeze(made());
+    const Value second = object_freeze(made());
+    assert((*first.get_if<ObjectRef>())->shape == (*second.get_if<ObjectRef>())->shape);
+    assert(object_is_frozen(first) && object_is_frozen(second) && !object_is_frozen(made()));
+
+    // One cache serves a site's read and its write (`o.frozen_a += 1`).
+    PropertyCache cache;
+    assert(to_number(get(first, "frozen_a", cache)) == 1.0);
+    set(first, "frozen_a", Value(9.0), cache, Strictness::sloppy);
+    set(first, "frozen_c", Value(9.0), cache, Strictness::sloppy);
+    assert(!remove(first, "frozen_b", Strictness::sloppy));
+    set_field(first, shape, 0, "frozen_a", Value(9.0), Strictness::sloppy);
+    assert(to_number(get(first, "frozen_a", cache)) == 1.0);
+    assert(!has_own(first, "frozen_c") && has_own(first, "frozen_b"));
+    const Value open = made();
+    set(open, "frozen_a", Value(9.0), cache);
+    assert(to_number(get(open, "frozen_a", cache)) == 9.0);
+
+    // An object in dictionary mode is frozen in place.
+    const Value own = made();
+    assert(remove(own, "frozen_b"));
+    static_cast<void>(object_freeze(own));
+    set(own, "frozen_a", Value(9.0), cache, Strictness::sloppy);
+    assert(object_is_frozen(own) && to_number(get(own, "frozen_a")) == 1.0);
+}
+
+/** An element store releases what it replaces last: it may own the array and the stored value. */
+void check_element_store_ownership() {
+    js::WeakIdentity weak;
+    const Object* owner = nullptr;
+    {
+        const Value made = make_object(Shape::literal({"list", "text"}),
+                                       {Value(), Value(std::string("released with its owner"))});
+        const ObjectRef& reference = *made.get_if<ObjectRef>();
+        reference->slots[0] = Value(Array<Value>{made});
+        weak = reference.weak_identity();
+        owner = &*reference;
+    }
+    // Only the array's element owns the object, and only the object the array.
+    assert(!weak.expired());
+    ir::detail::store_element(*owner->slots[0].get_if<Array<Value>>(), 0.0, owner->slots[1]);
+    assert(weak.expired());
+
+    // Growing past the end moves the elements the stored value may be one of.
+    Array<Value> grown{Value(std::string("an element that owns its characters"))};
+    ir::detail::store_element(grown, 40.0, std::as_const(grown)[0]);
+    assert(grown.size() == 41 && to_string(grown[40]) == to_string(grown[0]));
+    assert(grown[20].is<Hole>());
+}
+
+/** A site reads the lengths of typed arrays, then of other objects, through one cache. */
+void check_typed_length_cache() {
+    PropertyCache cache;
+    const Value two = typed_value_from<float>(Array<double>{1.0, 2.0});
+    const Value three = typed_value_from<float>(Array<double>{1.0, 2.0, 3.0});
+    const Value object = make_object(Shape::literal({"length"}), {Value(7.0)});
+    for (int pass = 0; pass < 2; ++pass) {
+        assert(to_number(get(two, "length", cache)) == 2.0);
+        assert(to_number(get_in(three, "length", cache)) == 3.0);
+        assert(to_number(get(object, "length", cache)) == 7.0);
+    }
+    set(two, "length", Value(9.0), cache, Strictness::sloppy);
+    assert(to_number(get(two, "length", cache)) == 2.0);
+}
+
 void check_cpp1_concurrent_realms_and_restarts() {
     static const Class widget_class{"Widget", nullptr, {}, {}, nullptr, {}};
     static const PrivateName static_secret{"#secret", &widget_class, true,
@@ -115,6 +184,9 @@ void check_cpp1_concurrent_realms_and_restarts() {
                 {
                     const js::RealmScope realm;
                     check_view_properties();
+                    check_frozen_shapes();
+                    check_element_store_ownership();
+                    check_typed_length_cache();
                     const Value cls = class_value(widget_class);
                     const double expected = static_cast<double>(id * 100 + round);
                     private_define(cls, static_secret, Value(expected));
@@ -193,6 +265,19 @@ void check_cpp2_ir_weak_collections() {
         assert(collection_has(lights, box_engine(ClusteredLightHandle{7, {2}, false})));
         assert(!collection_has(lights, box_engine(ClusteredLightHandle{7, {3}, false})));
         assert(!collection_has(lights, box_engine(ClusteredLightHandle{7, {2}, true})));
+
+        // Weak maps sharing one box as their key own what it holds once.
+        const Value engine = box_engine(StoredEngine(std::make_shared<Engine>()));
+        const Value tracked = make_literal();
+        js::WeakMap<double> widths, heights, depths;
+        widths.set(weak_key_identity(tracked), 0.0);
+        widths.set(weak_key_identity(engine), 1.0);
+        heights.set(weak_key_identity(engine), 2.0);
+        depths.set(weak_key_identity(engine), 3.0);
+        static_cast<void>(js::collect_cycles());
+        assert(widths.get(weak_key_identity(engine)) == 1.0);
+        assert(heights.get(weak_key_identity(engine)) == 2.0);
+        assert(depths.get(weak_key_identity(engine)) == 3.0);
 
         // EngineObject keys remain supported in IR WeakMap/WeakSet.
         const Value mesh_key = box_engine(MeshHandle{3, 1});
@@ -670,7 +755,7 @@ void check_cpp9_object_slots_and_tagged_closure_retention() {
                 &tag_a, Env{counter}, [](auto&, Value, Args) -> Value { return Value(-1.0); }))),
             prop_cache);
         MethodCache method_cache;
-        const auto resolved = resolve_tagged_method(obj, "step", method_cache);
+        const auto resolved = resolve_method(obj, "step", method_cache);
         auto env = calls_tagged_closure<Env>(resolved, &tag_a);
         assert(env);
         // Overwrite the property while `env` is active; `env->counter` must remain valid.
@@ -779,6 +864,77 @@ void check_cpp10_boxed_mesh_lease_and_weak_identity() {
     assert(js::gc::registry.weak_maps == 0);
 }
 
+/** A native object a mesh takes as its parent: the pin's `IWorldMatrixProvider`. */
+struct HostProvider {
+    js::TypedArray<float> world_matrix;
+    double version = 0.0;
+};
+std::optional<Value> native_get(const js::Ref<HostProvider>& host, std::string_view key) {
+    if (key == "worldMatrix")
+        return box_native(host->world_matrix);
+    if (key == "worldMatrixVersion")
+        return Value(host->version);
+    return std::nullopt;
+}
+void native_keys(const js::Ref<HostProvider>&, std::vector<std::string_view>& keys) {
+    keys.insert(keys.end(), {"worldMatrix", "worldMatrixVersion"});
+}
+
+void check_mesh_provider_parents() {
+    {
+        const js::RealmScope realm;
+        Engine engine;
+        const auto reads = install_engine_object_reads(engine);
+        const MeshHandle mesh = store_mesh_record(engine, MeshRecord{});
+        const Value boxed = box_engine(mesh);
+        const auto host_at = [](double x) {
+            auto host = js::make_ref<HostProvider>(HostProvider{js::TypedArray<float>(16)});
+            js::typed_array_write(host->world_matrix, 12.0, x);
+            return host;
+        };
+        const auto place = [&](const Value& parent) {
+            PropertyCache cache;
+            set(boxed, "parent", parent, cache);
+            assert(mesh_parent_value(engine, mesh) == parent);
+            return handle_at(engine.meshes, mesh).provider_world()[12];
+        };
+        const auto preview = host_at(3.0);
+        const auto built = host_at(7.0);
+        // Each object is another parent, whether the program holds it natively or dynamically.
+        assert(place(box_native(preview)) == 3.0f);
+        assert(place(box_native(built)) == 7.0f);
+        const Value dynamic = make_object(Shape::literal({"worldMatrix", "worldMatrixVersion"}),
+                                          {box_native(preview->world_matrix), Value(0.0)});
+        assert(place(dynamic) == 3.0f);
+        // The same object again is an unchanged parent, whichever box holds it.
+        assert(place(box_native(built)) == 7.0f);
+        const auto version = handle_at(engine.meshes, mesh).transform_version;
+        assert(place(box_native(built)) == 7.0f);
+        assert(handle_at(engine.meshes, mesh).transform_version == version);
+        PropertyCache cache;
+        set(boxed, "parent", Value(js::Null{}), cache);
+        assert(mesh_parent_value(engine, mesh) == Value(js::Null{}));
+        assert(!handle_at(engine.meshes, mesh).provider_object);
+    }
+    assert(js::gc::registry.nodes.empty());
+}
+
+/** A program's lists reach the engine whichever way it holds them. */
+void check_native_uniform_lists() {
+    const js::RealmScope realm;
+    const auto lanes_of = [](const Value& value) {
+        const UniformLanes lanes = uniform_lanes(value);
+        return std::vector<float>(lanes.f32_data(), lanes.f32_data() + lanes.size());
+    };
+    const std::vector<float> expected{1.0f, 2.0f, 3.0f};
+    assert(lanes_of(box_native(js::Array<double>{1.0, 2.0, 3.0})) == expected);
+    assert(lanes_of(make_array({Value(1.0), Value(2.0), Value(3.0)})) == expected);
+    js::TypedArray<double> wide(3);
+    for (std::size_t lane = 0; lane < 3; ++lane)
+        js::typed_array_write(wide, static_cast<double>(lane), static_cast<double>(lane) + 1.0);
+    assert(lanes_of(box_native(wide)) == expected);
+}
+
 } // namespace
 
 int main() {
@@ -792,6 +948,8 @@ int main() {
     check_cpp8_value_variant_lifecycle();
     check_cpp9_object_slots_and_tagged_closure_retention();
     check_cpp10_boxed_mesh_lease_and_weak_identity();
+    check_mesh_provider_parents();
+    check_native_uniform_lists();
     std::cout << "ok\n";
     return 0;
 }

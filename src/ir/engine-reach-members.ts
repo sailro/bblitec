@@ -2058,6 +2058,20 @@ export function member(
                                                 : undefined;
 }
 
+/** What a property read holds, `owner` its object where the reach knows it (`member`): every scene has an image processing. */
+export function propertyMember(
+    state: ReachState,
+    owner: Reached | undefined,
+    read: IrExpression & { kind: "property" },
+): Reached | undefined {
+    return owner === undefined &&
+        read.name === "imageProcessing" &&
+        engineHandleKind(state.checker.getNonNullableType(read.object.type)) ===
+            "scene"
+        ? { kind: "image-processing" }
+        : member(state, owner, read.name);
+}
+
 function reparentsRoots(state: ReachState): boolean {
     return (state.rootReparenting ??= state.program.functions.some((fn) => {
         let moves = false;
@@ -3666,7 +3680,7 @@ function runtimeChoices(
     if (read.kind === "conditional") return each([read.then, read.otherwise]);
     if (read.kind === "property") {
         const fields = runtimeChoices(state, read.object, know, seen)?.map(
-            (owner) => member(state, owner, read.name),
+            (owner) => propertyMember(state, owner, read),
         );
         return fields?.every((field) => field !== undefined)
             ? fields.flatMap((field) => field ?? [])

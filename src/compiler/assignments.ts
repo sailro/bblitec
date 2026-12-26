@@ -375,6 +375,15 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
     },
     {
         kind: "material",
+        materialFamily: "standard",
+        property: "ambientColor",
+        collection: "materials",
+        field: "ambient_color",
+        value: "color3",
+        simpleOnly: true,
+    },
+    {
+        kind: "material",
         materialFamily: "standard-or-pbr",
         property: "alpha",
         collection: "materials",

@@ -1,5 +1,6 @@
 import ts from "typescript";
-import { libraryName } from "./symbols.js";
+import { typedArrayClassElementCpp } from "./data-types/typed-arrays.js";
+import { declaredInDefaultLibrary, libraryName } from "./symbols.js";
 
 /**
  * What a value of one member of a type is at run time. `void` is its own
@@ -53,6 +54,21 @@ export function valueKindOf(member: ts.Type): ValueKind {
 export function valueKinds(type: ts.Type): ReadonlySet<ValueKind> {
     if ((type.flags & ts.TypeFlags.Never) !== 0) return new Set();
     return new Set(unionMembers(type).map(valueKindOf));
+}
+
+/**
+ * Whether values of two types may be of one kind. `never`, the type of an
+ * empty list's elements and of a value asserted so to pass anywhere, is of any.
+ */
+export function shareKind(one: ts.Type, other: ts.Type): boolean {
+    const [left, right] = [valueKinds(one), valueKinds(other)];
+    return (
+        left.size === 0 ||
+        right.size === 0 ||
+        left.has("unknown") ||
+        right.has("unknown") ||
+        [...left].some((kind) => right.has(kind))
+    );
 }
 
 /** Whether every value of a type is of one of `kinds`. */
@@ -309,6 +325,111 @@ export function arrayElementType(
     );
 }
 
+/** Whether a type says nothing of its values: `unknown`, `any`, `object`, `{}`. */
+export function tellsNothing(checker: ts.TypeChecker, type: ts.Type): boolean {
+    return (
+        (type.flags &
+            (ts.TypeFlags.Any |
+                ts.TypeFlags.Unknown |
+                ts.TypeFlags.NonPrimitive)) !==
+            0 ||
+        checker.isTypeAssignableTo(checker.getUnknownType(), type) ||
+        ((type.flags & ts.TypeFlags.Object) !== 0 &&
+            checker.getPropertiesOfType(type).length === 0 &&
+            checker.getSignaturesOfType(type, ts.SignatureKind.Call).length ===
+                0 &&
+            checker.getIndexInfosOfType(type).length === 0)
+    );
+}
+
+/**
+ * Whether a type leaves open what objects it has: it tells nothing of them,
+ * or is a record or a list of such (`Record<string, unknown>`, `any[][]`).
+ */
+export function isOpenType(checker: ts.TypeChecker, type: ts.Type): boolean {
+    const seen = new Set<ts.Type>();
+    const open = (held: ts.Type | undefined): boolean => {
+        if (!held || seen.has(held)) return false;
+        seen.add(held);
+        return (
+            tellsNothing(checker, held) ||
+            open(checker.getIndexTypeOfType(held, ts.IndexKind.String)) ||
+            open(checker.getIndexTypeOfType(held, ts.IndexKind.Number))
+        );
+    };
+    return open(type);
+}
+
+/**
+ * Whether a type names objects of the program by more than `of`, a type it is
+ * given as, does: every property of `of`, and others; or lists of such.
+ */
+export function saysMore(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    of: ts.Type,
+): boolean {
+    const own = checker.getNonNullableType(type);
+    const asked = checker.getNonNullableType(of);
+    if (own === asked) return false;
+    if (checker.isArrayType(own) && checker.isArrayType(asked)) {
+        const [element] = checker.getTypeArguments(own as ts.TypeReference);
+        const [named] = checker.getTypeArguments(asked as ts.TypeReference);
+        return !!element && !!named && saysMore(checker, element, named);
+    }
+    const isStruct = (each: ts.Type): boolean =>
+        (each.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) !==
+            0 &&
+        !checker.isArrayLikeType(each) &&
+        !declaredInDefaultLibrary(each.getSymbol()) &&
+        checker.getSignaturesOfType(each, ts.SignatureKind.Call).length === 0 &&
+        checker.getIndexInfosOfType(each).length === 0;
+    if (!isStruct(own) || !isStruct(asked)) return false;
+    const names = checker.getPropertiesOfType(asked);
+    return (
+        names.length > 0 &&
+        checker.getPropertiesOfType(own).length > names.length
+    );
+}
+
+/** A kind of list a type names: an array, or one class of typed arrays; undefined for another type. */
+function listKind(checker: ts.TypeChecker, type: ts.Type): string | undefined {
+    if (checker.isArrayType(type) || checker.isTupleType(type)) return "Array";
+    const name = type.getSymbol()?.getName();
+    return name !== undefined && typedArrayClassElementCpp(name) !== undefined
+        ? name
+        : undefined;
+}
+
+/** Whether a type is one kind of list alone. */
+export const isOneList = (checker: ts.TypeChecker, type: ts.Type): boolean =>
+    listKind(checker, type) !== undefined;
+
+/**
+ * Whether a type leaves open what kind of list it takes: anything numbers
+ * index (`ArrayLike<number>`, `{ [index: number]: number }`), or lists of
+ * several kinds (`Float32Array | number[]`).
+ */
+export function takesAnyList(checker: ts.TypeChecker, type: ts.Type): boolean {
+    const members = type.isUnion() ? type.types : [type];
+    const kinds = new Set<string>();
+    for (const member of members) {
+        const kind = listKind(checker, member);
+        const indexes = checker.getIndexInfosOfType(member);
+        if (kind !== undefined) kinds.add(kind);
+        else if (
+            indexes.length === 1 &&
+            (indexes[0]!.keyType.flags & ts.TypeFlags.Number) !== 0 &&
+            checker
+                .getPropertiesOfType(member)
+                .every((property) => property.getName() === "length")
+        )
+            return true;
+        else return false;
+    }
+    return kinds.size > 1;
+}
+
 /** A tuple type's elements: each one's type and its required/optional/rest/variadic flags. */
 function tupleElements(
     checker: ts.TypeChecker,
@@ -345,6 +466,24 @@ export function fixedTupleElements(
         (element) => (element.flags & ts.ElementFlags.Required) !== 0,
     )
         ? elements.map((element) => element.type)
+        : undefined;
+}
+
+/**
+ * The values a spread of a value of `type` gives one by one: each element of a
+ * tuple type with no rest or variadic one, an optional one's undefined where
+ * the tuple ends before it. Undefined where the type does not say how many.
+ */
+export function spreadLanes(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): readonly { type: ts.Type; optional: boolean }[] | undefined {
+    const elements = boundedTupleElements(checker, type);
+    return elements?.length
+        ? elements.map((element) => ({
+              type: element.type,
+              optional: (element.flags & ts.ElementFlags.Optional) !== 0,
+          }))
         : undefined;
 }
 
@@ -471,6 +610,34 @@ export function nullability(type: ts.Type): Nullability {
         undefined: (flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0,
         void: (flags & ts.TypeFlags.Void) !== 0,
     };
+}
+
+/** The absent values a value may be. */
+export type Absent = "none" | "null" | "undefined" | "both";
+
+/** Whether a type says nothing of what it holds. */
+export const untyped = (type: ts.Type): boolean =>
+    (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+
+/**
+ * The absent values a type admits: both for one that says nothing of what it
+ * holds, those of its constraint for a type parameter (`X extends Host |
+ * undefined`).
+ */
+export function absentOf(type: ts.Type): Absent {
+    if (untyped(type)) return "both";
+    const constraint = type.isTypeParameter()
+        ? type.getConstraint()
+        : undefined;
+    if (constraint && !untyped(constraint)) return absentOf(constraint);
+    const { null: hasNull, undefined: hasUndefined } = nullability(type);
+    return hasNull && hasUndefined
+        ? "both"
+        : hasNull
+          ? "null"
+          : hasUndefined
+            ? "undefined"
+            : "none";
 }
 
 /** An object type, or an intersection of them (`{ committed: true } & Moved`), which is one object. */

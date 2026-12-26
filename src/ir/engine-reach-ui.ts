@@ -10,6 +10,7 @@ import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import {
     deploymentAssetSource,
+    deploymentLocation,
     packagedModuleUrl,
 } from "../compiler/deployment.js";
 import { domInstanceOfCpp } from "../compiler/dom-targets.js";
@@ -103,6 +104,8 @@ import {
     UNKNOWN_AT_GENERATION,
     unview,
     windowNavigation,
+    keepsQuery,
+    staysAtQuery,
     withoutPathValues,
 } from "./engine.js";
 import { IR_DOCUMENT_ROOTS } from "./intrinsics.js";
@@ -369,13 +372,18 @@ const ELEMENT_QUERIES: ReadonlySet<string> = new Set([
  * (`parseAuthoredMarkup`), each attribute lowered by
  * `lowerUiAttributeLiteral`. A link of
  * this browsing context navigates, as `location.assign` does: in a window
- * application, whose page then reads its location at run time
- * (`RuntimeSearchParamsRequired`, which lowers the program again).
+ * application, whose page then reads its location at run time where the
+ * link leads to another query (`RuntimeSearchParamsRequired`, which lowers
+ * the program again).
  */
 function authoredMarkupNodes(
     html: string,
     context: UiStaticMarkupContext,
-    location: { readonly realm: boolean; readonly runtime: boolean },
+    location: {
+        readonly realm: boolean;
+        readonly runtime: boolean;
+        readonly href: string;
+    },
 ): UiAuthoredMarkupNode[] {
     const lower = (node: UiAuthoredMarkupNode): UiAuthoredMarkupNode => {
         if (node.kind !== "element") return node;
@@ -391,7 +399,11 @@ function authoredMarkupNodes(
                 context.fail(
                     "with a link, which navigates the window, outside a window application is not reached yet.",
                 );
-            if (!location.runtime) throw new RuntimeSearchParamsRequired(true);
+            if (
+                !location.runtime &&
+                !staysAtQuery(attributes.href, location.href)
+            )
+                throw new RuntimeSearchParamsRequired(true);
         }
         return {
             ...node,
@@ -461,8 +473,7 @@ function pageElementId(expression: IrExpression): string | undefined {
  * in the retained tree a run-time query walks, which answers only a query
  * of a created element no such markup may be inside (`retainedSubtrees`);
  * another element query refuses in a program storing markup. A link's
- * href or a store to the window's location navigates: the page then reads
- * its location at run time.
+ * href or a store to the window's location navigates.
  */
 function reachInnerMarkup(
     program: IrProgram,
@@ -487,6 +498,8 @@ function reachInnerMarkup(
         readonly location: {
             readonly realm: boolean;
             readonly runtime: boolean;
+            /** The document's URL at generation. */
+            readonly href: string;
             readonly linkNavigation: (engine: string) => string;
             /** The host page's elements that have an id: each id's tag (`hostUiTags`). */
             readonly hostTags: ReadonlyMap<string, string>;
@@ -495,14 +508,13 @@ function reachInnerMarkup(
 ): void {
     const stores: (IrExpression & { kind: "assign" })[] = [];
     const adjacentCalls: (IrExpression & { kind: "call" })[] = [];
-    /** A navigation of the window: in a window application, whose page then reads its location at run time. */
+    /** A navigation of the window, in a window application, as `navigatesToAnotherQuery` checked. */
     const navigates = (site: ts.Node): void => {
         if (!location.realm)
             refuse(
                 site,
                 "A navigation of the window (a link's href, a store to its location, location.assign) outside a window application is not reached yet.",
             );
-        if (!location.runtime) throw new RuntimeSearchParamsRequired(true);
     };
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -925,14 +937,15 @@ function reachInnerMarkup(
         const sites = changed.get(owner) ?? [];
         if (sites.length === 0) return true;
         if (fn !== owner.function) return false;
+        const declaration = ts.getOriginalNode(fn.declaration);
         const loop = ts.findAncestor(
             query,
             (node) =>
-                node === fn.declaration || ts.isIterationStatement(node, false),
+                node === declaration || ts.isIterationStatement(node, false),
         );
         if (
             loop &&
-            loop !== fn.declaration &&
+            loop !== declaration &&
             (owner.declaration.pos < loop.pos ||
                 owner.declaration.end > loop.end)
         )
@@ -1563,47 +1576,35 @@ export function fetchedBytesFiles(
  * style attributes, `innerHTML` markup lowering, gamepad member checks,
  * `instanceof` DOM checks, and host-page markup binding.
  */
-/**
- * Fast pre-check over lowered IR: whether the program performs a window
- * navigation (`windowNavigation`) that requires `runtimeLocationSearch`, so
- * `lowerIrProgram` starts with `runtimeLocation: true` instead of running
- * `frontendProgram` and `engineStage` twice.
- */
-export function hasWindowNavigationInIr(
-    program: IrProgram,
-    checker: ts.TypeChecker,
-    hostUi: Parameters<typeof hostUiTags>[0],
-): boolean {
-    const hostTags = hostUiTags(hostUi);
-    let found = false;
-    for (const fn of program.functions) {
-        if (found) break;
-        walkFunction(fn, (expression) => {
-            if (found) return;
-            if (
-                windowNavigation(expression, checker, (object) =>
-                    hostTags.get(pageElementId(object) ?? ""),
-                )
-            )
-                found = true;
-        });
-    }
-    return found;
+/** The document's URL with the query generation starts it at. */
+function generationHref(options: ReachState["options"]): string {
+    return deploymentLocation(
+        { ...options, runtimeLocationSearch: false },
+        "href",
+    )!;
 }
 
 /**
- * Fast pre-check before `reachOnce`: whether a realm program performs a window
- * navigation (`windowNavigation`) that requires `runtimeLocationSearch`, so
- * `withRuntimeLocation` restarts immediately instead of after the full reach.
+ * Whether a realm program whose query generation folded navigates to
+ * another query (`keepsQuery`): it is lowered again, reading its location at
+ * run time, before the full reach.
  */
-export function hasWindowNavigationInRealm(state: ReachState): boolean {
+export function navigatesToAnotherQuery(state: ReachState): boolean {
     if (!state.facts.realm || state.options.runtimeLocationSearch === true)
         return false;
-    return hasWindowNavigationInIr(
-        state.program,
-        state.checker,
-        state.options.hostPage?.hostUi,
-    );
+    const { checker } = state;
+    const hostTags = hostUiTags(state.options.hostPage?.hostUi);
+    const href = generationHref(state.options);
+    return state.program.functions.some((fn) => {
+        let found = false;
+        walkFunction(fn, (expression) => {
+            found ||=
+                windowNavigation(expression, checker, (object) =>
+                    hostTags.get(pageElementId(object) ?? ""),
+                ) !== undefined && !keepsQuery(expression, href);
+        });
+        return found;
+    });
 }
 
 export function reachUiPostPasses(state: ReachState): {
@@ -2023,6 +2024,7 @@ export function reachUiPostPasses(state: ReachState): {
         location: {
             realm: state.facts.realm,
             runtime: state.options.runtimeLocationSearch === true,
+            href: generationHref(state.options),
             linkNavigation: (engine) =>
                 linkNavigationInstallCpp(engine, state.options),
             hostTags: hostUiTags(state.options.hostPage?.hostUi),

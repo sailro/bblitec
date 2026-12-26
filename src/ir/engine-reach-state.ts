@@ -101,7 +101,6 @@ import {
     localInitializer,
     localsStoredThrough,
     loopIterable,
-    nestedBlocks,
     numberLanes,
     objectFields,
     programRoots,
@@ -127,7 +126,7 @@ import type {
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import { stringAlternatives } from "./string-alternatives.js";
-import { walker, walkFunction } from "./walk.js";
+import { nestedBlocks, returnedValues, walker, walkFunction } from "./walk.js";
 
 /** A render target descriptor's signature, which the passes that render into it read. */
 export type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
@@ -782,19 +781,6 @@ export const LIST_READS: ReadonlySet<string> = new Set(
 export function isWorkerGlobal(value: IrExpression): boolean {
     const global = heldValue(value);
     return global.kind === "global" && global.name === "self";
-}
-
-/** The values a program function's `return` statements return. */
-export function returnedValues(fn: IrFunction): IrExpression[] {
-    const returns: IrExpression[] = [];
-    walker(
-        () => undefined,
-        (statement) => {
-            if (statement.kind === "return" && statement.value)
-                returns.push(statement.value);
-        },
-    ).block(fn.body);
-    return returns;
 }
 
 /** The members a gamepad's snapshot holds (`gamepad_value`), by its interface. */

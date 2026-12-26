@@ -149,6 +149,8 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
         mutable std::shared_ptr<const void> weak_id;
         std::weak_ptr<const void> identity_override;
         bool has_identity_override = false;
+        /** Whether `identity` is another function value's, which this one is the same function as. */
+        bool shares_identity = false;
 
         explicit Body(std::size_t id) noexcept : identity(id) {}
         Body(std::size_t id, std::weak_ptr<const void> override_owner) noexcept
@@ -160,6 +162,7 @@ template <typename R, typename... Args> class Callback<R(Args...)> {
         virtual bool present() const = 0;
 
         std::weak_ptr<const void> weak_owner() const noexcept override { return weak_id; }
+        const void* identity_address() const noexcept override { return weak_id.get(); }
 
         [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
             if (has_identity_override)
@@ -349,10 +352,14 @@ public:
 
     template <typename F>
         requires(!std::is_same_v<std::remove_cvref_t<F>, Callback>)
-    Callback(F&& body) : Callback(next_callback_identity(), std::forward<F>(body)) {}
+    Callback(F&& body)
+        : body_(
+              Callable<std::decay_t<F>>::create(next_callback_identity(), std::forward<F>(body))) {}
     template <typename F>
     Callback(std::size_t identity, F&& body)
-        : body_(Callable<std::decay_t<F>>::create(identity, std::forward<F>(body))) {}
+        : body_(Callable<std::decay_t<F>>::create(identity, std::forward<F>(body))) {
+        body_->shares_identity = true;
+    }
     template <typename F>
     Callback(std::size_t identity, F&& body, std::weak_ptr<const void> identity_owner)
         : body_(Callable<std::decay_t<F>>::create(identity, std::forward<F>(body),
@@ -376,6 +383,8 @@ public:
     [[nodiscard]] std::weak_ptr<const void> weak_identity() const {
         return body_ ? body_->weak_identity() : std::weak_ptr<const void>{};
     }
+    /** Whether other values hold the same function, which only `identity` then tells. */
+    [[nodiscard]] bool shares_identity() const noexcept { return body_ && body_->shares_identity; }
     template <typename Environment>
     [[nodiscard]] Environment* tagged_environment(const void* tag) const noexcept {
         return body_ && body_->closure_tag_ == tag ? static_cast<Environment*>(body_->closure_env_)
@@ -448,15 +457,16 @@ template <typename Env> struct FunctionEnv final : FunctionEnvBase {
     }
 };
 
-template <typename Sig> class FunctionRef;
+template <typename Sig, typename Kind = void> class FunctionRef;
 
 /**
  * Typed callable for places holding several closures sharing one C++ signature:
  * direct function-pointer invocation (no virtual call, no Value/Array boxing),
  * GC-traced environment when capturing, zero heap allocation when stateless,
- * and JS-accurate reference identity.
+ * and JS-accurate reference identity. `Kind` names the signature a program
+ * gives them, whose dynamic form it defines (`boxed_function`).
  */
-template <typename R, typename... Args> class FunctionRef<R(Args...)> {
+template <typename R, typename... Args, typename Kind> class FunctionRef<R(Args...), Kind> {
 public:
     using Trampoline = R (*)(void*, Args...);
 
@@ -519,6 +529,16 @@ public:
         return out;
     }
 
+    /** One calling `call`, which outlives it and every copy: it keeps nothing alive. */
+    template <typename Call> [[nodiscard]] static FunctionRef borrowed(const Call& call) noexcept {
+        FunctionRef out;
+        out.raw_env_ = const_cast<Call*>(std::addressof(call));
+        out.trampoline_ = +[](void* env, Args... args) -> R {
+            return (*static_cast<const Call*>(env))(std::forward<Args>(args)...);
+        };
+        return out;
+    }
+
     R operator()(Args... args) const {
         if (!trampoline_)
             throw_not_a_function();
@@ -547,9 +567,18 @@ private:
     std::size_t identity_ = 0;
 };
 
+/** A function made for one call that keeps no copy of it: on the stack, its captures read where they are. */
+template <typename Function, typename Call> struct BorrowedFunction {
+    Call call;
+    operator Function() const& noexcept { return Function::borrowed(call); }
+};
+template <typename Function, typename Call>
+[[nodiscard]] BorrowedFunction<Function, Call> borrow_function(Call call) {
+    return {std::move(call)};
+}
+
 namespace gc {
-template <typename R, typename... Args>
-struct Traceable<FunctionRef<R(Args...)>> : std::true_type {};
+template <typename Sig, typename Kind> struct Traceable<FunctionRef<Sig, Kind>> : std::true_type {};
 } // namespace gc
 
 /** Native stored functions already own their lexical receiver. A bound function has fresh

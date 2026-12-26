@@ -6,6 +6,7 @@ import { createCompilerProgram } from "../src/compiler/program.js";
 import type { IrExpression, IrLayout, IrLocal } from "../src/ir/model.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { compileIrSource } from "../src/ir/compile.js";
+import { spellLiteralProxies } from "../src/ir/literal-proxies.js";
 import { analyzeStorage, representationOf } from "../src/ir/storage.js";
 import { walkFunction } from "../src/ir/walk.js";
 
@@ -162,7 +163,7 @@ const unrelated = { x: -1 };
     }
 });
 
-test("overlapping wide mixed groups escape every allocation, including a new last word", () => {
+test("overlapping wide mixed groups stay native, held boxed where they mix, including a new last word", () => {
     const calls = Array.from(
         { length: 75 },
         (_, i) =>
@@ -181,15 +182,19 @@ ${calls.join("\n")}`,
         resolve("wide-mixed.ts"),
     );
     const ir = lowerProgram(program, checker, sourceFile);
-    const objects = analyzeStorage(ir, checker)
-        .report()
-        .filter((line) => line.startsWith("allocation\tobject literal"));
-    assert.equal(objects.length, calls.length);
-    for (const line of objects)
-        assert.match(line, /\theld with values of another kind$/);
+    const report = analyzeStorage(ir, checker).report();
+    assert.deepEqual(
+        report.filter((line) => line.startsWith("allocation\tobject literal")),
+        [],
+    );
+    for (const name of ["a", "b", "c"])
+        assert.ok(
+            report.some((line) => line.startsWith(`boxed\t${name} at `)),
+            name,
+        );
 });
 
-test("mixed fields and tuple slots escape all members, including values after the conflict", () => {
+test("mixed fields hold native members boxed, including values after the conflict", () => {
     const { program, checker, sourceFile } = createCompilerProgram(
         `interface Entry { cell: unknown }
 function accept(row: Entry) { return row.cell; }
@@ -202,23 +207,16 @@ pair([d, 0]); pair([e, 1]); pair([[1], 2]); pair([f, 3]);`,
     );
     const ir = lowerProgram(program, checker, sourceFile);
     const report = analyzeStorage(ir, checker).report();
-    for (const slot of ["field cell", "tuple slot 0"]) {
-        const mixed = report.filter((line) =>
-            line.endsWith(`\t${slot} holds values of several kinds`),
-        );
-        assert.equal(
-            mixed.filter((line) =>
-                line.startsWith("allocation\tobject literal"),
-            ).length,
-            3,
-            slot,
-        );
-        assert.equal(
-            mixed.filter((line) => line.startsWith("allocation\tarray")).length,
-            1,
-            slot,
-        );
-    }
+    assert.deepEqual(
+        report.filter((line) => line.startsWith("allocation\t")),
+        [],
+    );
+    assert.equal(
+        report.filter((line) =>
+            line.endsWith("\tfield cell holds values of several kinds"),
+        ).length,
+        4,
+    );
 });
 
 test("a union of primitives is a native variant; an untagged mix is dynamic; a nullable object keeps its absence", () => {
@@ -323,8 +321,8 @@ console.log(grid.at(1), points.length, shown);
         points.kind === "typed-array" ? points.element.kind : undefined,
         "struct",
     );
-    // A literal a library operation reads is a dynamic object.
-    assert.notEqual(held("shown").kind, "struct");
+    // One a library operation reads is boxed there, native elsewhere.
+    assert.equal(held("shown").kind, "struct");
 });
 
 test("holds a closure only called and handed on as its cells; others are boxed", () => {
@@ -400,7 +398,8 @@ test("reports why storage holds each value dynamically", () => {
 const specs: Spec[] = [[1, /a/], [2, /b/]];
 const label: string | RegExp = Math.random() > 0.5 ? "x" : /a/;
 const point = { x: 1 };
-console.log(specs.length, label, point.x, point);
+const kept: unknown = Math.random() > 0.5 ? point : [1];
+console.log(specs.length, label, point.x, kept === point);
 `,
         fileName,
     );
@@ -412,17 +411,17 @@ console.log(specs.length, label, point.x, point);
     // An array mixing primitives and objects has no one native element kind.
     assert.match(
         shown,
-        /^allocation\tarray at ir-storage\.ts:2:24\tits elements are of no one native kind$/m,
+        /^allocation\tarray at ir-storage\.ts:2:24\tits elements are of no one native kind: stored .*$/m,
     );
     // A local's type mixing an untracked library object with a primitive.
     assert.match(
         shown,
         /^local\tlabel at ir-storage\.ts:3:7\tits type, string \| RegExp$/m,
     );
-    // An object given to a use native code does not spell.
+    // An object held beside values of other kinds, boxed there.
     assert.match(
         shown,
-        /^allocation\tobject literal at ir-storage\.ts:4:15\ta use native code does not spell: local in CallExpression console\.log at ir-storage\.ts:5:\d+$/m,
+        /^boxed\tkept at ir-storage\.ts:5:7: object literal at ir-storage\.ts:4:15 and 1 more\theld in a variant whose type is any or unknown$/m,
     );
 });
 
@@ -674,6 +673,22 @@ console.log(acquire(0).name);
     );
 });
 
+test("a value that is an object literal or an engine object holds the literal boxed", () => {
+    const emitted = compileIrSource(
+        `import { createEngine, type EngineContext } from "babylon-lite";
+interface Size { width: number; height: number }
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+function area(target: EngineContext, given?: Size | EngineContext): number {
+    const size = given ?? target;
+    return ("canvas" in size) ? 0 : (size as Size).width * (size as Size).height;
+}
+console.log(area(engine, { width: 3, height: 4 }), area(engine));
+`,
+        { fileName: resolve("ir-storage-literal-or-engine.ts") },
+    );
+    assert.match(emitted.cpp, /bbl::ir::box_native\(/);
+});
+
 test("engine handle property reads on dynamically held handle fields stay native without box/unbox round-trips", () => {
     const fileName = resolve("ir-storage-dynamic-handle-field.ts");
     const source = `import { createBox, createEngine, type Material, type Mesh } from "babylon-lite";
@@ -783,10 +798,15 @@ console.log(total, state.xs[0], state.count);
     const report = storage.report().join("\n");
     assert.doesNotMatch(report, /reshaped.*accum/);
     const emitted = compileIrSource(source, { fileName });
-    assert.match(emitted.cpp, /bbl::ir::calls_method\(/);
-    assert.match(emitted.cpp, /bbl::ir::calls_tagged_closure</);
-    assert.match(emitted.cpp, /bbl::js::make_tagged_closure\(/);
-    assert.doesNotMatch(emitted.cpp, /bbl::ir::call_method\(/);
+    // Each member of the set by its own struct: no method looked up by name.
+    assert.match(
+        emitted.cpp,
+        /std::visit\(\[&\]\(const auto& object\) -> double \{[^\n]*return f\d+_RealDriver_step\(object, /,
+    );
+    assert.doesNotMatch(
+        emitted.cpp,
+        /(?:call_method|resolve_method|calls_tagged_closure|make_tagged_closure)\b/,
+    );
 });
 
 test("lowers non-empty Record<string, V> to native Dictionary, arrow-this classes to structs, and dynamic array HOFs to direct lambdas", () => {
@@ -959,7 +979,9 @@ void assignAsync();
     const edgeEmitted = compileIrSource(edgeSource, {
         fileName: "native-assign-edges-d3.ts",
     });
-    assert.match(edgeEmitted.cpp, /->f0_a = t\d+->f0_a/);
+    // The source's list stays native: its copy into a dynamic field is boxed.
+    assert.match(edgeEmitted.cpp, /js::Array<double> f0_a;/);
+    assert.match(edgeEmitted.cpp, /->f0_a = bbl::ir::box_native\(t\d+->f0_a\)/);
     assert.match(edgeEmitted.cpp, /t\d+\.has_value\(\) && \(\*t\d+\)/);
 
     // Unsafe Object.assign sources (spread literal, mixed tracked+untracked, top/generic types)
@@ -1298,7 +1320,7 @@ console.log(env.score(sim, 0), boxes.get(sim)?.touch(sim) ?? 0);
     assert.equal(storage.closedMethodOnly(pairClass.construct), true);
 
     const emitted = compileIrSource(source, { fileName });
-    assert.match(emitted.cpp, /Closed class constructor called dynamically/);
+    assert.doesNotMatch(emitted.cpp, /_PairBox\(.*bbl::ir::unbox_native</);
     assert.match(emitted.cpp, /void construct_\d+_PairBox\(.*Ref<native_/);
 
     // Negative soundness cases: constructor must NOT be closedMethodOnly.
@@ -1559,7 +1581,7 @@ console.log(pick(0, { alpha: 1, beta: 2, gamma: 3 }), pickAllSame(1, { alpha: 4 
     assert.equal(
         (
             dedup.cpp.match(
-                /record_value\(l3_bag, std::string\("alpha"\)\)/g,
+                /record_(?:value|find)\(l3_bag, std::string\("alpha"\)\)/g,
             ) ?? []
         ).length,
         1,
@@ -1568,7 +1590,7 @@ console.log(pick(0, { alpha: 1, beta: 2, gamma: 3 }), pickAllSame(1, { alpha: 4 
     assert.equal(
         (
             dedup.cpp.match(
-                /record_value\(l1_bag, std::string\("alpha"\)\)/g,
+                /record_(?:value|find)\(l1_bag, std::string\("alpha"\)\)/g,
             ) ?? []
         ).length,
         1,
@@ -1603,7 +1625,7 @@ console.log(obj["a"], obj["extra"]);
     assert.match(distinct.cpp, /if \(l1_mode == 2\.0\) return/);
 });
 
-test("emits direct native_element_unbox<T> for asserted native array and typed array reads", () => {
+test("reads an element asserted present of a native array or typed array without a value between", () => {
     const source = `
 const f32 = new Float32Array([1, 2]);
 const nums = [3, 4];
@@ -1623,8 +1645,10 @@ sumReads(0);
     const emitted = compileIrSource(source, {
         fileName: "native-element-unbox-d6.ts",
     });
-    assert.match(emitted.cpp, /bbl::ir::native_element_unbox<double>\(/);
-    assert.match(emitted.cpp, /bbl::ir::native_element_unbox<std::string>\(/);
+    assert.equal(
+        emitted.cpp.match(/bbl::ir::native_element_present\(/g)?.length,
+        3,
+    );
     assert.doesNotMatch(
         emitted.cpp,
         /bbl::ir::unbox<double>\(bbl::ir::native_element\(/,
@@ -1635,7 +1659,7 @@ sumReads(0);
     );
 });
 
-test("omits dead call_resolved_tagged fallback on sealed closedMethodCall sites while keeping it on unsealed sites", () => {
+test("omits dead call_resolved_method fallback on sealed closedMethodCall sites while keeping it where a primitive may be the receiver", () => {
     const sealedSource = `
 function runSealed(scale: number): number {
     let bias = scale;
@@ -1653,18 +1677,15 @@ console.log(runSealed(2));
     const sealed = compileIrSource(sealedSource, {
         fileName: resolve("sealed-closed-method-d6.ts"),
     });
-    assert.match(sealed.cpp, /calls_tagged_closure</);
-    assert.match(sealed.cpp, /bbl::ir::field_in\(/);
-    assert.doesNotMatch(sealed.cpp, /bbl::ir::MethodCache\b/);
-    assert.doesNotMatch(sealed.cpp, /bbl::ir::resolve_tagged_method\(/);
-    assert.match(
+    // One native object: its method's body called directly.
+    assert.match(sealed.cpp, /self->f\d+_tag/);
+    assert.doesNotMatch(
         sealed.cpp,
-        /Unexpected receiver in closed-set interface method call/,
+        /calls_tagged_closure<|bbl::ir::MethodCache\b|resolve_method\(|call_resolved_method\(/,
     );
-    assert.doesNotMatch(sealed.cpp, /call_resolved_tagged\(/);
 
     // Multi-target closedMethodCall whose receiver is sealed across all targets
-    // also omits the dead call_resolved_tagged fallback (D7b Pass 3b).
+    // also omits the dead call_resolved_method fallback (D7b Pass 3b).
     const sealedPolySource = `
 interface Calc { tag: number; compute(x: number): number; }
 function runSealedPoly(c: Calc, x: number): number {
@@ -1683,13 +1704,13 @@ console.log(runSealedPoly(w1, 3), runSealedPoly(w2, 4));
         sealedPoly.cpp,
         /Unexpected receiver in closed-set interface method call/,
     );
-    assert.doesNotMatch(sealedPoly.cpp, /call_resolved_tagged\(/);
+    assert.doesNotMatch(sealedPoly.cpp, /call_resolved_method\(/);
 
-    // An unsealed receiver (e.g. spread-called parameter) must keep the dynamic
-    // call_resolved_tagged fallback.
-    const unsealedSource = `
+    // Receivers a tuple spreads are followed too: the field's closure is read
+    // natively, not looked up by name.
+    const spreadSource = `
 interface Calc { tag: number; compute(x: number): number; }
-function runUnsealed(c: Calc, x: number): number {
+function runSpread(c: Calc, x: number): number {
     return c.compute(x);
 }
 let bias = 1;
@@ -1698,16 +1719,20 @@ const w2: Calc = { tag: 2, compute(x: number) { return x * 2 + bias + this.tag; 
 bias += 1;
 const args1: [Calc, number] = [w1, 3];
 const args2: [Calc, number] = [w2, 4];
-console.log(runUnsealed(...args1), runUnsealed(...args2));
+console.log(runSpread(...args1), runSpread(...args2));
 `;
-    const unsealed = compileIrSource(unsealedSource, {
-        fileName: resolve("unsealed-closed-method-d6.ts"),
+    const spread = compileIrSource(spreadSource, {
+        fileName: resolve("spread-closed-method-d6.ts"),
     });
-    assert.match(unsealed.cpp, /call_resolved_tagged\(/);
+    assert.match(
+        spread.cpp,
+        /calls_tagged_closure<\w+>\(object->f\d+_compute, /,
+    );
+    assert.doesNotMatch(spread.cpp, /call_resolved_method\(/);
 
     // Object-or-primitive union receiver must NOT be treated as sealed even
     // when only one object layout reaches it, because primitive values need
-    // the dynamic call_resolved_tagged fallback.
+    // the dynamic call_resolved_method fallback.
     const primUnionSource = `
 function runPrimUnion(cond: boolean): string {
     let cap = 1;
@@ -1933,7 +1958,7 @@ console.log(c.run(5));
     const thisSealed = compileIrSource(thisSealedSource, {
         fileName: resolve("this-sealed-method-d7b.ts"),
     });
-    assert.doesNotMatch(thisSealed.cpp, /call_resolved_tagged\(/);
+    assert.doesNotMatch(thisSealed.cpp, /call_resolved_method\(/);
 });
 
 test("degrades T | null locals on string-literal union struct index and Map<string, number | undefined> entry reads", () => {
@@ -2051,11 +2076,9 @@ console.log(sum);
     const compiled = compileIrSource(sealedSource, {
         fileName: resolve("sealed-expanded-d8a.ts"),
     });
-    assert.doesNotMatch(compiled.cpp, /call_resolved_tagged\(/);
+    assert.doesNotMatch(compiled.cpp, /call_resolved_method\(/);
 
-    // Dead tagged-closure thunk elision: a closed-method-only literal method
-    // stored on a dynamic interface receiver still gets a tagged closure, but
-    // its unreachable dynamic thunk body is elided.
+    // A literal's method among a class's: each called by its receiver's struct.
     const thunkSource = `
 interface Stepper { step(x: number): number; }
 class RealStepper implements Stepper {
@@ -2070,9 +2093,10 @@ console.log(runStep(new RealStepper()), runStep(litStepper));
     const thunkCompiled = compileIrSource(thunkSource, {
         fileName: resolve("dead-thunk-elision-d8a.ts"),
     });
-    assert.match(
+    assert.match(thunkCompiled.cpp, /std::visit\(/);
+    assert.doesNotMatch(
         thunkCompiled.cpp,
-        /Non-dynamically-called closure invoked dynamically\./,
+        /make_tagged_closure|call_resolved_method|resolve_method/,
     );
 
     // Soundness counterexamples: leaked parent property and for-of over dynamic
@@ -2266,12 +2290,14 @@ test("hoists repeated pure selector property reads lazily inside bbl_select_N wh
             (_, i) => `opts.csm && opts.mode === ${i} ? ${i + 1} : `,
         ).join("") + "0";
     const pureSource = `
-interface MatOpts { csm?: boolean; mode: number; }
+interface MatOpts { id?: number; csm?: boolean; mode: number; }
 function choose(opts: MatOpts): number {
     return ${pureChain};
 }
 const a = { csm: true, mode: 5 };
 const b = { id: 1, mode: 12, csm: true };
+if (Math.random() > 2) Object.defineProperty(a, String(a), { value: 1 });
+if (Math.random() > 2) Object.defineProperty(b, String(b), { value: 1 });
 console.log(choose(a), choose(b), a, b);
 `;
     const pure = compileIrSource(pureSource, {
@@ -2413,7 +2439,7 @@ console.log(runParams(true), runParams(false));
     });
     assert.match(
         paramsEmitted.cpp,
-        /bbl::js::FunctionRef<double\(std::optional<double>\)>/,
+        /bbl::js::FunctionRef<double\(std::optional<double>\), callable_\d+>/,
     );
     assert.match(
         paramsEmitted.cpp,
@@ -2453,7 +2479,7 @@ console.log(runRetOpt(true), runRetOpt(false));
     });
     assert.match(
         retOptEmitted.cpp,
-        /bbl::js::FunctionRef<std::optional<double>\(double\)>/,
+        /bbl::js::FunctionRef<std::optional<double>\(double\), callable_\d+>/,
     );
     assert.doesNotMatch(retOptEmitted.cpp, /bbl::ir::call\(/);
 
@@ -2489,7 +2515,10 @@ console.log(runRetVoid(true), runRetVoid(false));
     const retVoidEmitted = compileIrSource(retVoidSource, {
         fileName: resolve("fnref-ret-void-d8b.ts"),
     });
-    assert.match(retVoidEmitted.cpp, /bbl::js::FunctionRef<void\(double\)>/);
+    assert.match(
+        retVoidEmitted.cpp,
+        /bbl::js::FunctionRef<void\(double\), callable_\d+>/,
+    );
     assert.doesNotMatch(retVoidEmitted.cpp, /bbl::ir::call\(/);
 
     // Soundness counterexample 1: recursive FunctionRef cycle MUST still escape.
@@ -2522,7 +2551,7 @@ runCycle(true);
         "function-ref",
     );
 
-    // Soundness counterexample 2: T + optional<null, T> MUST NOT widen to optional<undefined, T>.
+    // T + optional<null, T> widens to optional<null, T>, never to optional<undefined, T>.
     const nullMixSource = `
 function runNullMix(flag: boolean): number {
     const k: (x: number) => number | null = flag
@@ -2546,7 +2575,13 @@ console.log(runNullMix(true), runNullMix(false));
         .flatMap((fn) => fn.locals)
         .find((local) => local.name === "k");
     assert.ok(kLocal);
-    assert.notEqual(nullMixStorage.representation(kLocal).kind, "function-ref");
+    const nullMixRep = nullMixStorage.representation(kLocal);
+    assert.equal(nullMixRep.kind, "function-ref");
+    assert.deepEqual(nullMixRep.result, {
+        kind: "optional",
+        absent: "null",
+        value: { kind: "number" },
+    });
 });
 
 test("keeps structs native across Object.assign on tracked ArraySite elements with OOB TypeError guard (D8b)", () => {
@@ -2585,7 +2620,7 @@ console.log(resetSlot(0));
     assert.match(emitted.cpp, /->f0_x = t\d+->f0_x;/);
     assert.doesNotMatch(emitted.cpp, /bbl::ir::assign\(/);
 
-    // Soundness counterexample: untracked / dynamic source still escapes.
+    // A parsed source is read as the struct the elements stay.
     const unsafeSource = `
 function makeState(x: number) {
     return { x };
@@ -2612,7 +2647,7 @@ console.log(resetUnsafe(0, '{"x":9}'));
         .flatMap((fn) => fn.locals)
         .find((local) => local.name === "states");
     assert.ok(unsafeStates);
-    assert.notEqual(
+    assert.equal(
         unsafeStorage.representation(unsafeStates).kind,
         "typed-array",
     );
@@ -2717,7 +2752,7 @@ console.log(runMaybe(true, undefined), runMaybe(false, 5));
     assert.notEqual(storage.representation(fLocal).kind, "function-ref");
 });
 
-test("converts optional-struct FunctionRef parameter to undefined-absent struct via value_or (D8b regression)", () => {
+test("passes an omitted struct parameter of a FunctionRef as an absent struct (D8b regression)", () => {
     const source = `
 interface Box { v: number; }
 function runStructOpt(flag: boolean): number {
@@ -2744,7 +2779,7 @@ console.log(runStructOpt(true), runStructOpt(false));
     const emitted = compileIrSource(source, {
         fileName: resolve("fnref-optional-struct-default.ts"),
     });
-    assert.match(emitted.cpp, /\.value_or\(/);
+    assert.match(emitted.cpp, /FunctionRef<double\(bbl::js::Ref<native_\d+>\)/);
     assert.doesNotMatch(emitted.cpp, /bbl::ir::present_optional\(a0,/);
 });
 
@@ -2812,57 +2847,6 @@ void main();
     const getFn = thisIr.functions.find((fn) => fn.name === "get");
     assert.ok(getFn);
     assert.equal(thisStorage.settled(getFn), undefined);
-});
-
-test("leaks closed-method objects assigned to untracked targets, pushed to untracked arrays, or returned from leaked callbacks", () => {
-    const source = `
-interface Runner { run(): number; }
-function runViaAssign(sink: Record<string, unknown>, flag: boolean): number {
-    const obj: Runner = { run() { return 1; } };
-    if (flag) sink.item = obj;
-    return obj.run();
-}
-function runViaPush(sink: unknown[], flag: boolean): number {
-    const obj: Runner = { run() { return 2; } };
-    if (flag) sink.push(obj);
-    return obj.run();
-}
-function runViaCallback(register: (cb: () => unknown) => void): number {
-    let direct: Runner | undefined;
-    register(() => {
-        const obj: Runner = { run() { return 3; } };
-        direct = obj;
-        return obj;
-    });
-    return direct ? direct.run() : 0;
-}
-const box: Record<string, unknown> = JSON.parse("{}");
-const list: unknown[] = JSON.parse("[]");
-console.log(runViaAssign(box, true), runViaPush(list, true));
-runViaCallback((cb) => { console.log((cb() as Runner).run()); });
-`;
-    const prog = createCompilerProgram(
-        source,
-        resolve("leaked-allocations-closed-methods.ts"),
-    );
-    const ir = lowerProgram(prog.program, prog.checker, prog.sourceFile);
-    const storage = analyzeStorage(ir, prog.checker);
-    const runners = ir.functions.filter((fn) => fn.name === "run");
-    assert.equal(runners.length, 3);
-    for (const runner of runners) {
-        assert.equal(
-            storage.closedMethodOnly(runner),
-            false,
-            `runner ${runner.id} must not be closedMethodOnly after leaking`,
-        );
-    }
-    const emitted = compileIrSource(source, {
-        fileName: resolve("leaked-allocations-closed-methods.ts"),
-    });
-    assert.doesNotMatch(
-        emitted.cpp,
-        /Non-dynamically-called closure invoked dynamically\./,
-    );
 });
 
 test("keeps TypedArray keys native in WeakMap and WeakSet without Value boxing (D9 Pass 1)", () => {
@@ -3404,9 +3388,9 @@ function spreadBoxable(k: string, flag: boolean): unknown {
     dict["x"] = 10;
     const out1 = { ...s, [k]: 99 };
     const out2 = { ...dict, [k]: 42 };
-    // Unboxable nested native Set must still escape when spread into dynamic literal.
-    const unboxable = { seen: new Set<number>([1, 2, 3]) };
-    const out3 = { ...unboxable, [k]: 7 };
+    // A nested native Set is boxed where the dynamic literal takes it.
+    const nested = { seen: new Set<number>([1, 2, 3]) };
+    const out3 = { ...nested, [k]: 7 };
     // Mixing explicit undefined and lacked on same field must escape for JS own-key parity.
     const mixed = flag ? { a: undefined as number | undefined, b: 1 } : { b: 2 };
     const out4 = { ...mixed, [k]: 3 };
@@ -3430,24 +3414,24 @@ console.log(spreadBoxable("z", true));
         storage.representation(fn.locals.find((l) => l.name === "dict")!).kind,
         "typed-dictionary",
     );
-    // `unboxable`'s non-boxable Set field escapes to dynamic Value while the
-    // outer struct remains native; `mixed` escapes to dynamic object because
-    // it mixes explicit `undefined` with a lacked field.
     assert.equal(
-        storage.representation(fn.locals.find((l) => l.name === "unboxable")!)
+        storage.representation(fn.locals.find((l) => l.name === "nested")!)
             .kind,
         "struct",
     );
+    // `mixed` mixes an explicit `undefined` with a lacked field: each of its
+    // objects keeps its own keys.
     assert.equal(
         storage.representation(fn.locals.find((l) => l.name === "mixed")!).kind,
-        "object",
+        "struct",
     );
 
     const emitted = compileIrSource(source, {
         fileName: resolve("native-spread-dynamic-d10.ts"),
     });
     assert.match(emitted.cpp, /bbl::ir::record_keys\(/);
-    assert.match(emitted.cpp, /bbl::ir::Value f0_seen\{\};/);
+    assert.match(emitted.cpp, /bbl::js::Set<double> f0_seen;/);
+    assert.match(emitted.cpp, /"seen", bbl::ir::box_native\(/);
 });
 
 test("does not union unrelated closures through non-callable unknown places while keeping FunctionRef (D10 Pass 5)", () => {
@@ -3556,6 +3540,8 @@ console.log(spreadNestedNullish(true, "z"));
     // `s` is inside the `&&` left operand of `??`, so the nested nullish
     // spread falls back to dynamic `define_spread` and escapes cleanly.
     assert.equal(storage.representation(sLocal).kind, "object");
+    // The checker drops `fallback` from the type of what is spread
+    // (`false | { a }`): no type tells how its object is held there.
     assert.equal(storage.representation(fallbackLocal).kind, "object");
 
     const emitted = compileIrSource(source, {
@@ -3564,7 +3550,7 @@ console.log(spreadNestedNullish(true, "z"));
     assert.match(emitted.cpp, /bbl::ir::define_spread\(/);
 });
 
-test("escapes struct with post-construction assignment to a lacked field before dynamic spread (D10 Pass 4)", () => {
+test("spreads a struct with post-construction assignment to a lacked field into a dynamic literal (D10 Pass 4)", () => {
     const source = `
 function spreadAssignedLacked(flag: boolean, k: string): unknown {
     const s: { a?: number; b: number } = flag ? { a: 1, b: 2 } : { b: 2 };
@@ -3583,12 +3569,16 @@ console.log(spreadAssignedLacked(false, "z"));
     const fn = ir.functions.find((f) => f.name === "spreadAssignedLacked")!;
     const sLocal = fn.locals.find((l) => l.name === "s")!;
 
-    assert.equal(storage.representation(sLocal).kind, "object");
+    assert.equal(storage.representation(sLocal).kind, "struct");
 
     const emitted = compileIrSource(source, {
         fileName: resolve("assigned-lacked-dynamic-spread-d10.ts"),
     });
-    assert.match(emitted.cpp, /bbl::ir::define_spread\(/);
+    // Its own keys tell the dynamic literal which fields to copy.
+    assert.match(
+        emitted.cpp,
+        /bbl::ir::define_spread\(t\d+, bbl::ir::box_native\(/,
+    );
 });
 
 test("short-circuits ??/||/&& over neverSet struct fields without refusing native struct fallback (D10 Pass 4 regression)", () => {
@@ -3824,5 +3814,117 @@ console.log(lookup(map, "a"), lookup(undefined, "a"));
     assert.match(
         emitted.cpp,
         /bbl::ir::record_find\(bbl::ir::present_optional\(/,
+    );
+});
+
+test("a place typed as a primitive holds no object, and `a && b` gives no object of `a`", () => {
+    const source = `
+interface Entry { id: string; height: number }
+const catalog: Entry[] = [{ id: "door", height: 3 }, { id: "gate", height: 5 }];
+function byId(id: string): Entry | undefined { return catalog.find((each) => each.id === id); }
+function first<T>(values: readonly T[]): T { return values[0]!; }
+interface Pose { x: number }
+interface Mount { pose?: Pose; list: number[] }
+const mounts: Mount[] = [{ pose: { x: 4 }, list: [1, 2] }, { list: [] }];
+const name: string = first(["door"]);
+const pose: Pose = first([{ x: 9 }]);
+const scale: number = first([2]);
+function height(kind: string | undefined): number {
+    const entry = (kind && byId(kind)) || byId("gate");
+    return entry ? entry.height * scale : 0;
+}
+function reach(at: number): number {
+    const mount = mounts[at];
+    const pose = mount && mount.pose;
+    const x = pose && pose.x;
+    const size = mount && mount.list && mount.list.length;
+    return (x ?? 100) + (size ?? 1000);
+}
+console.log(height(name), height(undefined), pose.x, reach(0), reach(1), reach(7));
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve("primitive-places.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const report = analyzeStorage(ir, checker).report();
+    assert.deepEqual(
+        report.filter((line) =>
+            /^allocation\t(object literal|array)/.test(line),
+        ),
+        [],
+    );
+    compileIrSource(source, { fileName: resolve("primitive-places.ts") });
+});
+
+test("an object rest is a native copy without the fields its pattern names", () => {
+    const source = `
+interface Deps { base: number; label?: string; on: (n: number) => number; tag?: string; list: number[] }
+function make(deps: Deps): { run: (n: number) => number; tag?: string; list: number[] } {
+    const { base, label = "none", ...rest } = deps;
+    const made = { ...rest, twice: base * 2 };
+    return { run: (n) => made.on(n) + made.twice + label.length, tag: made.tag, list: made.list };
+}
+const one = make({ base: 1, on: (n) => n + 1, list: [1, 2] });
+const two = make({ base: 2, label: "two", on: (n) => n * 3, tag: "t", list: [3] });
+console.log(one.run(4), one.tag, two.run(5), two.tag, two.list.length);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve("object-rest.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    assert.deepEqual(
+        analyzeStorage(ir, checker)
+            .report()
+            .filter((line) => /^(allocation|boxed)\t/.test(line)),
+        [],
+    );
+    compileIrSource(source, { fileName: resolve("object-rest.ts") });
+});
+
+test("a proxy stays a native literal beside getters of the same names on other objects", () => {
+    const program = (accessors: string) => `
+interface House { cx: number; name: string }
+const make = (at: number) => ({ get cx() { return at; }, get name() { return "other"; } });
+const other = make(3);
+const save: House = { cx: 1, name: "a" };
+${accessors}
+const live = { x: 5 };
+const view = new Proxy(save, {
+    get(target, key) {
+        if (key === "cx") return live.x;
+        return target[key as keyof House];
+    },
+    set() { return false; },
+    deleteProperty() { return false; },
+    defineProperty() { return false; },
+}) as Readonly<House>;
+console.log(view.cx, view.name, save.cx, other.cx, other.name);
+`;
+    const proxies = (source: string): number => {
+        const { program, checker, sourceFile } = createCompilerProgram(
+            source,
+            resolve("proxied-literal.ts"),
+        );
+        const ir = lowerProgram(program, checker, sourceFile);
+        spellLiteralProxies(ir, checker);
+        let found = 0;
+        for (const fn of ir.functions)
+            walkFunction(fn, (value) => {
+                if (value.kind === "new-intrinsic" && value.name === "Proxy")
+                    found++;
+            });
+        return found;
+    };
+    assert.equal(proxies(program("")), 0);
+    // A copy would run the getter the program defines on the object itself.
+    assert.equal(
+        proxies(
+            program(
+                `Object.defineProperty(save, "name", { get: () => "defined", enumerable: true });`,
+            ),
+        ),
+        1,
     );
 });

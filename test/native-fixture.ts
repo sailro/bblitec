@@ -1499,6 +1499,19 @@ function prepareGeneratedProgram(
     };
 }
 
+/** `cpp` with the platform's locale functions when its `features` reach them. */
+export function withLocaleSupport(
+    cpp: string,
+    features: readonly string[],
+): string {
+    if (!features.includes("data:locale")) return cpp;
+    const implementation = resolve("native/src/pal_locale.cpp").replaceAll(
+        "\\",
+        "/",
+    );
+    return `#include <bblite/pal_locale.hpp>\n${cpp}\n#pragma comment(lib, "icu.lib")\n#include "${implementation}"\n`;
+}
+
 /**
  * Compiles one generated translation unit in `artifacts/<name>` with the
  * fixture's own `flags`, its preamble precompiled (`precompiledPreamble`),

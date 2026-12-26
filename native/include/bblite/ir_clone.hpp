@@ -60,6 +60,16 @@ template <> struct CloneCodec<ir::Value> {
             writer.replace(id, std::move(clone));
             return id;
         }
+        if (const auto* object = value.get_if<ir::EngineObject>()) {
+            if (const auto* view = object->get_if<DataView>())
+                return clone_write(writer, *view);
+            if (object->kind() != ir::detail::NativeKind::handle) {
+                const auto [id, fresh] = writer.remember(object->address());
+                if (fresh)
+                    writer.replace(id, writer.take(write(writer, *object->plain())));
+                return id;
+            }
+        }
 #if BBLITE_WORKERS
         if (const auto* object = value.get_if<ir::EngineObject>()) {
             if (const auto* canvas = object->get_if<Canvas>())

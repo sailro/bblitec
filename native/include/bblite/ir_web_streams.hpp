@@ -97,17 +97,17 @@ inline void append_body_bytes(std::string& out, const Value& part, std::size_t m
         if (const auto* held = host->get_if<pal::HttpHeaders>())
             return held->copy();
     auto headers = pal::HttpHeaders::mutable_list();
-    if (const auto* pairs = value.get_if<Array<Value>>()) {
-        for (const Value& entry : *pairs) {
-            const auto* pair = entry.get_if<Array<Value>>();
-            if (!pair || pair->size() != 2)
+    if (is_array(value)) {
+        for (const Value& entry : array_of(value)) {
+            const Array<Value> pair = is_array(entry) ? array_of(entry) : Array<Value>{};
+            if (pair.size() != 2)
                 throw js::NamedError("TypeError",
                                      std::string(what) + ": invalid Headers sequence entry.");
-            headers.append(to_string((*pair)[0]), to_string((*pair)[1]));
+            headers.append(to_string(pair[0]), to_string(pair[1]));
         }
         return headers;
     }
-    if (value.is<ObjectRef>()) {
+    if (is_program_object(value)) {
         const Value entries = object_entries(value, false);
         if (const auto* list = entries.get_if<Array<Value>>()) {
             for (const Value& entry : *list) {
@@ -197,12 +197,11 @@ inline const Class response_class{"Response",
 [[nodiscard]] inline Value make_blob(const Value& parts, const Value& options) {
     std::string bytes;
     if (!parts.is<Undefined>()) {
-        const auto* list = parts.get_if<Array<Value>>();
-        if (!list)
+        if (is_nullish(parts) || parts.is<bool>() || parts.is<double>() || parts.is<std::string>())
             throw js::NamedError("TypeError", "Failed to construct 'Blob': The provided value "
                                               "cannot be converted to a sequence.");
-        for (std::size_t index = 0; index < list->size(); ++index)
-            detail::append_body_bytes(bytes, (*list)[index], js::maximum_blob_bytes,
+        for (const Value& part : collect(parts))
+            detail::append_body_bytes(bytes, part, js::maximum_blob_bytes,
                                       "Blob exceeds the native 64 MiB payload bound.");
     }
     std::string type;

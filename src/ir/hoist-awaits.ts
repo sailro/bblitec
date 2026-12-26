@@ -16,6 +16,7 @@ import {
     type IrPlace,
     type IrProgram,
     type IrStatement,
+    isCopy,
 } from "./model.js";
 import { walker } from "./walk.js";
 
@@ -376,13 +377,13 @@ export function hoistNestedAwaits(
                     const members = hoistThrough(
                         expr.members,
                         (m) =>
-                            (m.kind === "field" && containsAwait(m.value)) ||
-                            (m.kind === "spread" && containsAwait(m.value)) ||
+                            ((m.kind === "field" || isCopy(m)) &&
+                                containsAwait(m.value)) ||
                             (m.kind === "keyed" &&
                                 (containsAwait(m.key) ||
                                     containsAwait(m.value))),
                         (m) => {
-                            if (m.kind === "field" || m.kind === "spread")
+                            if (m.kind === "field" || isCopy(m))
                                 return {
                                     ...m,
                                     value: hoistValue(m.value, out),
@@ -502,12 +503,48 @@ export function hoistNestedAwaits(
                         break;
                     case "block":
                     case "labeled":
-                    case "loop":
                         statements.push({
                             ...stmt,
                             body: lowerBlock(stmt.body),
                         });
                         break;
+                    case "loop": {
+                        const body = lowerBlock(stmt.body);
+                        const { test, ...untested } = stmt;
+                        if (!test || stmt.testAfter || !containsAwait(test)) {
+                            statements.push({ ...stmt, body });
+                            break;
+                        }
+                        // The statements the test's awaits need run each
+                        // time it does: at the start of the body.
+                        const before: IrStatement[] = [];
+                        const tested = lowerExpr(test, before, true);
+                        statements.push(
+                            before.length === 0
+                                ? { ...stmt, test: tested, body }
+                                : {
+                                      ...untested,
+                                      body: {
+                                          ...body,
+                                          statements: [
+                                              ...before,
+                                              {
+                                                  kind: "if",
+                                                  test: tested,
+                                                  then: { statements: [] },
+                                                  otherwise: {
+                                                      statements: [
+                                                          { kind: "break" },
+                                                      ],
+                                                  },
+                                              },
+                                              ...body.statements,
+                                          ],
+                                      },
+                                  },
+                        );
+                        break;
+                    }
                     case "for-of":
                         statements.push({
                             ...stmt,

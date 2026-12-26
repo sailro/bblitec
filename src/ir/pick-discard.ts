@@ -28,9 +28,14 @@ import {
     frozenArgument,
     unview,
     type IrExpression,
+    type IrLocal,
     type IrProgram,
+    isCopy,
+    leavesOut,
 } from "./model.js";
+import { memo } from "./memo.js";
 import { refuse } from "./refusal.js";
+import { walkFunction } from "./walk.js";
 import {
     bindCallArguments,
     closedBuilder,
@@ -356,6 +361,61 @@ function guard<T>(
     inputs.set(source, fields);
 }
 
+/** What a program does with the object a local is declared with. */
+interface BuiltLocal {
+    made: boolean;
+    shared: boolean;
+    reads: number;
+    /** The reads naming a part of the object, or returning it. */
+    known: number;
+}
+
+function builtLocals(program: IrProgram): (local: IrLocal) => BuiltLocal {
+    const built = new Map<IrLocal, BuiltLocal>();
+    const of = (local: IrLocal): BuiltLocal =>
+        memo(built, local, () => ({
+            made: false,
+            shared: false,
+            reads: 0,
+            known: 0,
+        }));
+    const partOf = (whole: IrExpression): void => {
+        const read = unview(whole);
+        if (read.kind === "local") of(read.local).known++;
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                if (value.kind === "local") {
+                    const facts = of(value.local);
+                    facts.reads++;
+                    if (fn !== value.local.function) facts.shared = true;
+                } else if (
+                    value.kind === "property" ||
+                    value.kind === "element"
+                )
+                    partOf(value.object);
+                else if (
+                    value.kind === "assign" &&
+                    (value.target.kind === "property" ||
+                        value.target.kind === "element")
+                )
+                    partOf(value.target.object);
+            },
+            (statement) => {
+                if (statement.kind === "return" && statement.value)
+                    partOf(statement.value);
+                else if (statement.kind === "declare" && statement.initializer)
+                    of(statement.local).made = [
+                        "object",
+                        "object-members",
+                    ].includes(unview(statement.initializer).kind);
+            },
+        );
+    return of;
+}
+
 /** Match writes against actual creation sites, not structurally compatible TS types. */
 export function validatePickInputs(
     program: IrProgram,
@@ -423,6 +483,20 @@ export function validatePickInputs(
         }
         return undefined;
     }
+    let built: ReturnType<typeof builtLocals> | undefined;
+    /**
+     * Whether a write is to an object its function still builds: held by one
+     * local of the function, given as a whole by its `return`s alone, so that
+     * nothing reads the object before its last write.
+     */
+    const fillsNewObject = (object: IrExpression): boolean => {
+        const written = unview(object);
+        if (written.kind !== "local" || written.local.reassigned) return false;
+        const { made, shared, reads, known } = (built ??= builtLocals(program))(
+            written.local,
+        );
+        return made && !shared && reads === known;
+    };
     // Only refine the receiver of a write that can reach a guarded field.
     for (const { object, name } of writes) {
         for (const target of targets(object)) {
@@ -436,6 +510,7 @@ export function validatePickInputs(
                 continue;
             const exact = exactReceivers(object);
             if (exact?.length && !exact.includes(target)) continue;
+            if (fillsNewObject(object)) break;
             return refuse(
                 object.node,
                 "pickAsync cannot compose a mutated discard rule.",
@@ -513,7 +588,9 @@ export function reachPickOptions(
             let sets = false;
             for (let i = source.members.length - 1; i >= 0 && !sets; --i) {
                 const member = source.members[i]!;
-                if (member.kind === "spread") sets = collect(member.value);
+                if (isCopy(member))
+                    sets =
+                        !leavesOut(member, "discard") && collect(member.value);
                 else if (member.kind === "keyed")
                     return refuse(
                         source.node,

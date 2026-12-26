@@ -1,0 +1,92 @@
+/** Object literals of the IR: their layouts, their members and what they read. */
+import type ts from "typescript";
+import { fieldNameOf, unview } from "./model.js";
+import type {
+    IrExpression,
+    IrField,
+    IrLayout,
+    IrLocal,
+    IrObjectMember,
+} from "./model.js";
+import { walker } from "./walk.js";
+
+/** A new literal layout of `fields`, created at `site`, added to `layouts`. */
+export function addLiteralLayout(
+    layouts: IrLayout[],
+    site: ts.Node,
+    fields: IrField[],
+): IrLayout {
+    const layout: IrLayout = {
+        id: layouts.length,
+        site,
+        kind: "literal",
+        fields,
+    };
+    layouts.push(layout);
+    return layout;
+}
+
+/** The properties a type names, in the checker's order, as layout fields. */
+export function typeFields(checker: ts.TypeChecker, type: ts.Type): IrField[] {
+    return checker.getPropertiesOfType(type).map((property) => ({
+        name: fieldNameOf(property.name),
+        type: checker.getTypeOfSymbol(property),
+    }));
+}
+
+/** The field of `layout` named `name`, added with `type` where it has none. */
+export function fieldSlot(
+    { fields }: IrLayout,
+    name: string,
+    type: ts.Type,
+): number {
+    const known = fields.findIndex((each) => each.name === name);
+    return known < 0 ? fields.push({ name, type }) - 1 : known;
+}
+
+/** A literal and its members, none for another expression. */
+export function literalMembers(value: IrExpression):
+    | {
+          readonly layout: IrLayout;
+          readonly members: readonly IrObjectMember[];
+      }
+    | undefined {
+    const literal = unview(value);
+    return literal.kind === "object"
+        ? {
+              layout: literal.layout,
+              members: literal.fields.map((each, field) => ({
+                  kind: "field",
+                  field,
+                  value: each,
+              })),
+          }
+        : literal.kind === "object-members"
+          ? literal
+          : undefined;
+}
+
+/** A literal's fields by name, none where it has other members. */
+export function namedFields(
+    value: IrExpression,
+): ReadonlyMap<string, IrExpression> | undefined {
+    const literal = literalMembers(value);
+    if (!literal) return undefined;
+    const named = new Map<string, IrExpression>();
+    for (const member of literal.members) {
+        if (member.kind !== "field") return undefined;
+        named.set(literal.layout.fields[member.field]!.name, member.value);
+    }
+    return named;
+}
+
+/** The locals an expression reads, those the closures it makes capture included. */
+export function usedLocals(value: IrExpression): ReadonlySet<IrLocal> {
+    const used = new Set<IrLocal>();
+    walker((each) => {
+        if (each.kind === "local") used.add(each.local);
+        else if (each.kind === "closure")
+            for (const local of each.function.captures) used.add(local);
+    }).expression(value);
+    return used;
+}

@@ -64,15 +64,24 @@ export function lowerScreenshotReadback(
         );
     const lowerer = new PinnedNumericLowerer(file, {
         bindings: new Map<string, PinnedBinding>([
-            ["width", { cpp: "width", type: "scalar" }],
-            ["height", { cpp: "height", type: "scalar" }],
-            ["bytesPerRow", { cpp: "bytes_per_row", type: "scalar" }],
+            ["width", { cpp: "width", type: "index" }],
+            ["height", { cpp: "height", type: "index" }],
+            ["bytesPerRow", { cpp: "bytes_per_row", type: "index" }],
             ["bgra", { cpp: "bgra", type: "bool" }],
-            ["src", { cpp: "src", type: "u8" }],
+            [
+                "src",
+                {
+                    cpp: "src",
+                    type: "u8",
+                    // The byte itself: the store takes it without a double between.
+                    indexedRead: (owner, index) =>
+                        `${owner}[static_cast<std::size_t>(${index})]`,
+                },
+            ],
             [
                 "out",
                 {
-                    cpp: "out",
+                    cpp: "texels",
                     type: "u8",
                     mutable: true,
                     // A Uint8ClampedArray store converts by ToUint8Clamp.
@@ -82,6 +91,7 @@ export function lowerScreenshotReadback(
             ],
         ]),
         calls: new Map(),
+        integerIndices: true,
     });
     const size = lowerer.expression(allocation.arguments[0]!);
     const unpack = lowerer.statement(rows, "    ");
@@ -105,11 +115,12 @@ std::uint32_t screenshot_bytes_per_row(double width) {
 
 js::U8CArray unpack_screenshot(
     std::span<const std::uint8_t> src,
-    double width,
-    double height,
-    double bytes_per_row,
+    std::int64_t width,
+    std::int64_t height,
+    std::int64_t bytes_per_row,
     bool bgra) {
     js::U8CArray out(gpu_size(${size}));
+    const std::span<js::ClampedByte> texels(out.data(), out.size());
 ${unpack.join("\n")}
     return out;
 }

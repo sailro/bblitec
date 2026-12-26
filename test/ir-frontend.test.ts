@@ -237,8 +237,8 @@ const square = Square.unit();
 square.describe();
 `),
         [
-            "layout L0 class Shape:c0 ir-frontend.ts:1:1 { sides: number, name: string }",
-            "layout L1 class Square:c1 ir-frontend.ts:6:1 { sides: number, name: string, size: number }",
+            "layout L0 class Shape:c0 ir-frontend.ts:1:1 { name: string, sides: number }",
+            "layout L1 class Square:c1 ir-frontend.ts:6:1 { name: string, sides: number, size: number }",
             "class Square:c1 layout L1 extends Shape:c0 construct Square.constructor@3",
             "  method area = Square.area@4",
             "  static unit = Square.unit#0",
@@ -384,11 +384,11 @@ const { a, ...others } = merged;
 counter.double = 4;
 `),
         [
-            "layout L1 literal ir-frontend.ts:2:16 { b: string, c: boolean, a: number }",
+            "layout L1 literal ir-frontend.ts:2:16 { a: number, b: string, c: boolean }",
             "layout L3 literal ir-frontend.ts:4:12 { b: string, c: boolean }",
             '  declare merged#1 = object-members(L1, ...local(base#0), b: constant("y"), c: constant(true))',
             "  declare counter#2 = object-members(L2, n: constant(1), double: accessor(get double@1, set double@2))",
-            "  declare others#5 = object-rest(L3, local(tmp#3), -a)",
+            "  declare others#5 = object-members(L3, ...rest(local(tmp#3), -a))",
             "  assign(property(local(counter#2), double), constant(4))",
             "  return binary(*, property(this, n), constant(2))",
         ],

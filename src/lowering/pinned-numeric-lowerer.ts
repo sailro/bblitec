@@ -776,6 +776,13 @@ export interface PinnedNumericScope {
     /** Keep source numeric loop values when callers do not guarantee integral bounds. */
     loopVariableType?: "index" | "scalar";
     /**
+     * Keep sums and products of `index` bindings and whole literals in
+     * `std::int64_t`, as constants and as element indices: for a body whose
+     * indices are exact integers (a texel walk), whose loop then compiles to
+     * integer addressing. The caller guarantees they stay in range.
+     */
+    integerIndices?: true;
+    /**
      * How a `{ x, y, z }` object literal spells the native record it is.
      *
      * The pin passes small positional records around by value -- a point
@@ -2333,6 +2340,14 @@ export class PinnedNumericLowerer {
                 );
                 continue;
             }
+            const integer = isConst
+                ? this.integerIndex(initializer)
+                : undefined;
+            if (integer !== undefined) {
+                this.bindLocal(declaration.name, { cpp, type: "index" });
+                lines.push(`${indent}const std::int64_t ${cpp} = ${integer};`);
+                continue;
+            }
             // A local the pin initializes with a truth (a literal, a
             // comparison, a join of truths) is a boolean, and stays one:
             // `||=` onto it is a logical store, not a value selection.
@@ -2625,7 +2640,7 @@ export class PinnedNumericLowerer {
                         );
                     return owner.indexedStore(
                         owner.cpp,
-                        this.expression(target.argumentExpression),
+                        this.elementIndex(target),
                         this.expression(expression.right),
                     );
                 }
@@ -3863,10 +3878,44 @@ export class PinnedNumericLowerer {
         return this.fail(unwrapped, "assignment target");
     }
 
+    /**
+     * `expression` as `std::int64_t` arithmetic under `integerIndices`: a sum
+     * or product of `index` bindings and whole literals.
+     */
+    private integerIndex(expression: ts.Expression): string | undefined {
+        if (!this.scope.integerIndices) return undefined;
+        const node = unwrapExpression(expression);
+        if (ts.isNumericLiteral(node))
+            return Number.isSafeInteger(Number(node.text))
+                ? node.text
+                : undefined;
+        if (ts.isIdentifier(node)) {
+            const binding = this.binding(node);
+            return binding?.type === "index" ? binding.cpp : undefined;
+        }
+        if (!ts.isBinaryExpression(node)) return undefined;
+        const operator =
+            node.operatorToken.kind === ts.SyntaxKind.PlusToken
+                ? "+"
+                : node.operatorToken.kind === ts.SyntaxKind.AsteriskToken
+                  ? "*"
+                  : undefined;
+        const left = operator && this.integerIndex(node.left);
+        const right = left && this.integerIndex(node.right);
+        return right && `(${left} ${operator} ${right})`;
+    }
+
+    private elementIndex(expression: ts.ElementAccessExpression): string {
+        return (
+            this.integerIndex(expression.argumentExpression) ??
+            this.expression(expression.argumentExpression)
+        );
+    }
+
     private elementAccess(expression: ts.ElementAccessExpression): string {
         const binding = this.elementOwner(expression);
         if (!binding) this.fail(expression, "element access owner");
-        const index = this.expression(expression.argumentExpression);
+        const index = this.elementIndex(expression);
         if (binding.indexedRead) return binding.indexedRead(binding.cpp, index);
         if (binding.type === "f64-list")
             return jsNumberAt(binding.cpp, `static_cast<double>(${index})`);
