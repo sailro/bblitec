@@ -493,11 +493,16 @@ export function engineStage(
         program,
         (expression) => engineCallName(expression) !== undefined,
     );
+    // What generation reads of the program's locals (a created element's tag,
+    // a style sheet's text) is their initializers, and of its parameters what
+    // each call site passes: a pass that changed the program records them
+    // again for the next ones.
+    const recordValues = (): void => {
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    };
     // A page without an engine runs on the window's document: a program
     // holding one of its elements is a realm program.
-    // What generation reads of its locals (a created element's tag, a
-    // style sheet's text) is their initializers, and of its parameters
-    // what each call site passes.
     if (!engine) {
         if (!pageRealm) dropEntryReporter(program, checker);
         let dispatches = false;
@@ -515,8 +520,7 @@ export function engineStage(
                 });
         }
         hoistNestedAwaits(program, checker);
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
+        recordValues();
         const realm =
             pageRealm ||
             messaging ||
@@ -547,8 +551,7 @@ export function engineStage(
     hoistEngineArguments(program);
     // Before the awaits settle: a fetch it folds awaits nothing any more,
     // nor does a branch generation does not take (a debug import).
-    recordLocalInitializers(program);
-    recordParameterArguments(program, checker);
+    recordValues();
     const foldedEarly = [
         foldGltfProducers(program, checker),
         foldVideoProducers(program, checker),
@@ -556,8 +559,7 @@ export function engineStage(
         foldModuleRelativeAssets(program, checker),
     ].some(Boolean);
     if (foldedEarly) {
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
+        recordValues();
     }
     foldPackagedFetches(program, compileOptions);
     foldTopLevelWindowIdentity(program);
@@ -567,8 +569,7 @@ export function engineStage(
     applyPinnedHandleMemberRules(program, checker, "expression");
     pruneSettledBranches(program);
     if (unrollLiteralMap(program)) {
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
+        recordValues();
         pruneSettledBranches(program);
     }
     const helpers = pageRealm
@@ -598,11 +599,6 @@ export function engineStage(
     unpackDestructuredArrays(program);
     inlineEngineAliases(program);
     inlineGlobalAliases(program, checker);
-    // What a pass that changed the program leaves the next ones to read.
-    const recordValues = () => {
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
-    };
     recordValues();
     if (unrollDocumentLoops(program, checker)) recordValues();
     if (unrollParticleSystemLoops(program, checker)) recordValues();
@@ -631,8 +627,7 @@ export function engineStage(
     flattenLiteralSpreads(program);
     splitCreationCases(program, checker);
     // The split replaced creations locals are declared with.
-    recordLocalInitializers(program);
-    recordParameterArguments(program, checker);
+    recordValues();
     const generationOnly = nodeBlockLoaderFunctions(program);
     // A worker application's programs run on their realms' loops, and a
     // program that navigates the window is a window application.
@@ -664,8 +659,7 @@ export function engineStage(
     // Once the erasures dropped what only instrumentation held; a branch
     // on a member it folds is settled.
     if (settleGlobalExpandos(program, checker)) {
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
+        recordValues();
         pruneSettledBranches(program);
     }
     const canvasReadyGate = realm && writesCanvasReady(program, canvases);
