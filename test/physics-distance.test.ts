@@ -1,28 +1,18 @@
 import assert from "node:assert/strict";
-import HavokPhysics from "@babylonjs/havok";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
 import test from "node:test";
 import {
-    nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
-    physicsBulletSiblingSources,
-    runNativeFixtureCompiler,
+    runBulletFixture,
 } from "./native-fixture.js";
+import { loadPinnedHavok } from "./pinned-havok.js";
 
 const tools = optionalNativeFixtureTools();
 test(
     "radial constraints preserve measured limit correction, predicted anchors and mixed Cartesian rows",
     { skip: !tools },
     async () => {
-        const havok = await HavokPhysics({
-            wasmBinary: new Uint8Array(
-                readFileSync(
-                    "node_modules/@babylonjs/havok/lib/esm/HavokPhysics.wasm",
-                ),
-            ).buffer,
-        });
+        const havok = await loadPinnedHavok();
         const cases = [-0.5, 0, 0.5].flatMap((child) =>
             [-0.5, 0, 0.5].map((parent) => ({
                 parent,
@@ -110,40 +100,15 @@ test(
             havok.HP_Shape_Release(shape);
             havok.HP_World_Release(world);
         }
-        const output = resolve("artifacts/physics-distance");
-        mkdirSync(output, { recursive: true });
-        writeFileSync(
-            join(output, "havok.json"),
-            JSON.stringify(observations, null, 2) + "\n",
-        );
-        writeFileSync(join(output, "radial-cases.inc"), checks.join("\n"));
-        const executable = join(output, "check.exe");
-        runNativeFixtureCompiler(tools!, [
-            "/O2",
-            "/DBBLITE_HAS_PHYSICS_CONSTRAINTS=1",
-            `/Fo:${output}\\`,
-            `/Fe:${executable}`,
-            "/I",
-            "native/src",
-            "/I",
-            output,
-            `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
-            "test/fixtures/physics-distance-check.cpp",
-            ...physicsBulletSiblingSources,
-            "/link",
-            `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
-            "BulletDynamics.lib",
-            "BulletCollision.lib",
-            "LinearMath.lib",
-        ]);
-        const result = execFileSync(executable, {
-            encoding: "utf8",
-            env: {
-                ...tools!.environment,
-                PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools!.environment.PATH ?? ""}`,
-            },
+        const result = runBulletFixture(tools!, "physics-distance", {
+            flags: ["/DBBLITE_HAS_PHYSICS_CONSTRAINTS=1"],
+            headers: { "radial-cases.inc": checks.join("\n") },
         });
         assert.match(result, /physics-distance: ok/);
-        writeFileSync(join(output, "measurements.txt"), result);
+        writeFileSync(
+            "artifacts/physics-distance/havok.json",
+            JSON.stringify(observations, null, 2) + "\n",
+        );
+        writeFileSync("artifacts/physics-distance/measurements.txt", result);
     },
 );

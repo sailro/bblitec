@@ -238,7 +238,7 @@ const sharedGpuUnits = [
 ] as const;
 
 /** Sibling units of `pal_physics_bullet.cpp`, for fixtures that `#include` it. */
-export const physicsBulletSiblingSources = [
+const physicsBulletSiblingSources = [
     "native/src/pal_physics_bullet_constraints.cpp",
     "native/src/pal_physics_bullet_queries.cpp",
     "native/src/pal_physics_bullet_shapes.cpp",
@@ -1457,55 +1457,51 @@ export function runLabSoundFixture(options: {
     });
 }
 
+export interface BulletFixtureOptions {
+    /** One of several builds of a fixture, in `artifacts/<name>-<variant>`. */
+    variant?: string;
+    flags?: readonly string[];
+    /** Generated headers the fixture includes by file name. */
+    headers?: Readonly<Record<string, string>>;
+    /** Include folders and units of the build's own folder, by path in it. */
+    generated?: {
+        readonly includes: readonly string[];
+        readonly sources: readonly string[];
+    };
+    env?: NodeJS.ProcessEnv;
+    onStderr?: (text: string) => void;
+}
+
 /**
- * Compiles `test/fixtures/<name>-check.cpp`, which includes the Bullet PAL
- * and the `physics.cpp` that `features` generate, in `artifacts/<name>`
- * (`<name>-<variant>` for one of several builds of a fixture) with those
- * features' physics macros, any further `flags`, and the generated `headers`
- * it includes by file name, then runs it. Returns its stdout.
+ * Compiles `test/fixtures/<name>-check.cpp`, which includes the Bullet PAL,
+ * in `artifacts/<name>`, then runs it. Returns its stdout.
  */
-export function runGeneratedPhysicsFixture(
+export function runBulletFixture(
     tools: WindowsBuildTools,
     name: string,
-    features: readonly Feature[],
-    options: {
-        variant?: string;
-        flags?: readonly string[];
-        headers?: Readonly<Record<string, string>>;
-        onStderr?: (text: string) => void;
-    } = {},
+    options: BulletFixtureOptions = {},
 ): string {
     const output = writeFixtureHeaders(
         options.variant ? `${name}-${options.variant}` : name,
         options.headers ?? {},
     );
-    emitUpstreamGenerated(output, [
-        "core",
-        "camera:free",
-        "renderer:scene",
-        ...features,
-    ]);
     const executable = join(output, "check.exe");
     runNativeFixtureCompiler(tools, [
         "/O2",
-        ...featureMacroFlags(
-            features.filter((feature) => feature.startsWith("physics:")),
-        ),
         ...(options.flags ?? []),
         `/Fo:${output}\\`,
         `/Fe:${executable}`,
-        "/I",
-        "native/src",
-        "/I",
-        output,
-        "/I",
-        join(output, "upstream/include"),
-        "/I",
-        join(output, "upstream/src"),
+        ...[
+            "native/src",
+            output,
+            ...(options.generated?.includes ?? []).map((path) =>
+                join(output, path),
+            ),
+        ].flatMap((path) => ["/I", path]),
         `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
         `test/fixtures/${name}-check.cpp`,
         ...physicsBulletSiblingSources,
-        join(output, "upstream/src/scene_core.cpp"),
+        ...(options.generated?.sources ?? []).map((path) => join(output, path)),
         "/link",
         `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
         "BulletDynamics.lib",
@@ -1516,9 +1512,42 @@ export function runGeneratedPhysicsFixture(
         timeoutMs: 60000,
         env: {
             ...tools.environment,
+            ...options.env,
             PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools.environment.PATH ?? ""}`,
         },
         ...(options.onStderr ? { onStderr: options.onStderr } : {}),
+    });
+}
+
+/**
+ * `runBulletFixture` for a fixture that also includes the `physics.cpp`
+ * `features` generate, with those features' physics macros.
+ */
+export function runGeneratedPhysicsFixture(
+    tools: WindowsBuildTools,
+    name: string,
+    features: readonly Feature[],
+    options: Omit<BulletFixtureOptions, "generated" | "env"> = {},
+): string {
+    emitUpstreamGenerated(
+        resolve(
+            "artifacts",
+            options.variant ? `${name}-${options.variant}` : name,
+        ),
+        ["core", "camera:free", "renderer:scene", ...features],
+    );
+    return runBulletFixture(tools, name, {
+        ...options,
+        flags: [
+            ...featureMacroFlags(
+                features.filter((feature) => feature.startsWith("physics:")),
+            ),
+            ...(options.flags ?? []),
+        ],
+        generated: {
+            includes: ["upstream/include", "upstream/src"],
+            sources: ["upstream/src/scene_core.cpp"],
+        },
     });
 }
 

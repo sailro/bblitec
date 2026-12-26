@@ -1,18 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
 import test from "node:test";
 import { jsonArray, jsonNumbers, jsonObject } from "./json.js";
-import HavokPhysics from "@babylonjs/havok";
 import type { HP_BodyId, Vector3 } from "@babylonjs/havok";
 import {
-    nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
-    physicsBulletSiblingSources,
-    runNativeFixtureCompiler,
+    runBulletFixture,
 } from "./native-fixture.js";
+import { loadPinnedHavok } from "./pinned-havok.js";
 
 const tools = optionalNativeFixtureTools();
 
@@ -20,34 +15,13 @@ test(
     "shape collectors preserve Havok capsule features, mesh edges, body identity and filters",
     { skip: !tools },
     async () => {
-        const output = resolve("artifacts/physics-collectors");
-        mkdirSync(output, { recursive: true });
-        const executable = join(output, "physics-collectors-check.exe");
-        runNativeFixtureCompiler(tools!, [
-            "/O2",
-            "/DBBLITE_HAS_PHYSICS_CHARACTER=1",
-            "/DBBLITE_HAS_PHYSICS_TRIGGER=1",
-            `/Fo:${output}\\`,
-            `/Fe:${executable}`,
-            "/I",
-            "native/src",
-            `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
-            "test/fixtures/physics-collectors-check.cpp",
-            ...physicsBulletSiblingSources,
-            "/link",
-            `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
-            "BulletDynamics.lib",
-            "BulletCollision.lib",
-            "LinearMath.lib",
-        ]);
         const captured = jsonObject(
             JSON.parse(
-                execFileSync(executable, {
-                    encoding: "utf8",
-                    env: {
-                        ...tools!.environment,
-                        PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools!.environment.PATH ?? ""}`,
-                    },
+                runBulletFixture(tools!, "physics-collectors", {
+                    flags: [
+                        "/DBBLITE_HAS_PHYSICS_CHARACTER=1",
+                        "/DBBLITE_HAS_PHYSICS_TRIGGER=1",
+                    ],
                 }),
             ),
         );
@@ -58,14 +32,7 @@ test(
             defaultMasses: jsonNumbers(captured.defaultMasses),
         };
         const native = actual.queries;
-        const require = createRequire(import.meta.url);
-        const hp = await HavokPhysics({
-            wasmBinary: new Uint8Array(
-                readFileSync(
-                    require.resolve("@babylonjs/havok/lib/esm/HavokPhysics.wasm"),
-                ),
-            ).buffer,
-        });
+        const hp = await loadPinnedHavok();
         const world = hp.HP_World_Create()[1];
         const capsule = hp.HP_Shape_CreateCapsule(
             [0, 0.3, 0],
@@ -186,7 +153,7 @@ test(
         );
         const maxError = Math.max(...errors.flat(2));
         writeFileSync(
-            join(output, "comparison.json"),
+            "artifacts/physics-collectors/comparison.json",
             JSON.stringify({ native, reference, maxError }, null, 2) + "\n",
         );
         assert(maxError < 1e-5, `Collector feature error ${maxError}`);
@@ -196,7 +163,7 @@ test(
                 Math.max(1, referenceMasses[i]!),
         );
         writeFileSync(
-            join(output, "mass-properties.json"),
+            "artifacts/physics-collectors/mass-properties.json",
             JSON.stringify(
                 {
                     actual: actual.defaultMasses,

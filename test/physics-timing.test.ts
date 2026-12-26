@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import test from "node:test";
-import HavokPhysics, { type HP_WorldId } from "@babylonjs/havok";
+import type { HP_WorldId } from "@babylonjs/havok";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedPhysicsFixture,
 } from "./native-fixture.js";
+import { loadPinnedHavok } from "./pinned-havok.js";
 import { createPinnedScene, type PinnedScene } from "./pinned-scene.js";
 
 const tools = optionalNativeFixtureTools();
@@ -16,13 +15,7 @@ test(
     "native physics and pinned Havok consume equal time at 60 and 240 fps",
     { skip: !tools },
     async () => {
-        const require = createRequire(import.meta.url);
-        const wasmBinary = new Uint8Array(
-            readFileSync(
-                require.resolve("@babylonjs/havok/lib/esm/HavokPhysics.wasm"),
-            ),
-        ).buffer;
-        const hknp = await HavokPhysics({ wasmBinary });
+        const hknp = await loadPinnedHavok();
         interface World {
             _hkWorld: HP_WorldId;
         }

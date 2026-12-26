@@ -1,51 +1,24 @@
 import { jsonNumbers, jsonArray } from "./json.js";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
 import test from "node:test";
-import HavokPhysics from "@babylonjs/havok";
 import type { HP_BodyId } from "@babylonjs/havok";
 import {
-    nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
-    physicsBulletSiblingSources,
-    runNativeFixtureCompiler,
+    runBulletFixture,
 } from "./native-fixture.js";
+import { loadPinnedHavok } from "./pinned-havok.js";
 
 const tools = optionalNativeFixtureTools();
 test(
     "initial overlap recovery stays bounded across depth, timestep, mass and motion type",
     { skip: !tools },
     async () => {
-        const directory = resolve("artifacts/physics-contact-recovery");
-        mkdirSync(directory, { recursive: true });
-        const executable = join(directory, "check.exe");
-        runNativeFixtureCompiler(tools!, [
-            "/O2",
-            `/Fo:${directory}\\`,
-            `/Fe:${executable}`,
-            "/I",
-            "native/src",
-            `/external:I${nativeFixtureVcpkgRoot}/include/bullet`,
-            "test/fixtures/physics-contact-recovery-check.cpp",
-            ...physicsBulletSiblingSources,
-            "/link",
-            `/LIBPATH:${nativeFixtureVcpkgRoot}/lib`,
-            "BulletDynamics.lib",
-            "BulletCollision.lib",
-            "LinearMath.lib",
-        ]);
         const run = (batched: boolean): number[][][] =>
             jsonArray(
                 JSON.parse(
-                    execFileSync(executable, {
-                        encoding: "utf8",
-                        timeout: 30000,
+                    runBulletFixture(tools!, "physics-contact-recovery", {
                         env: {
-                            ...tools!.environment,
-                            PATH: `${nativeFixtureVcpkgRoot}/bin;${tools!.environment.PATH ?? ""}`,
                             BBLITE_PHYSICS_THREADS: "4",
                             ...(batched
                                 ? { BBLITE_TEST_BATCHED_CONTACTS: "1" }
@@ -56,14 +29,7 @@ test(
             ).map((row3) => jsonArray(row3).map(jsonNumbers));
         const actual = run(false);
         const batched = run(true);
-        const require = createRequire(import.meta.url);
-        const hp = await HavokPhysics({
-            wasmBinary: new Uint8Array(
-                readFileSync(
-                    require.resolve("@babylonjs/havok/lib/esm/HavokPhysics.wasm"),
-                ),
-            ).buffer,
-        });
+        const hp = await loadPinnedHavok();
         const cases: {
             motion: string;
             mass: number;
@@ -153,7 +119,7 @@ test(
             ),
         );
         writeFileSync(
-            join(directory, "report.json"),
+            "artifacts/physics-contact-recovery/report.json",
             JSON.stringify(
                 { cases, batched, maxPositionError, maxBatchedPositionError },
                 null,
