@@ -13,6 +13,7 @@ import {
     functionOwner,
     writeSites,
 } from "../compiler/syntax.js";
+import { memo } from "./memo.js";
 import type { IrExpression } from "./model.js";
 
 type Tested = "number" | "string" | "boolean" | "bigint";
@@ -61,6 +62,7 @@ export class TestedReads {
     private readonly assigned = new WeakMap<ts.Node, ReadonlySet<string>>();
 
     private readonly quietFunctions = new Map<ts.Node, boolean>();
+    private readonly guards = new Map<ts.Node, readonly ts.IfStatement[]>();
     /** The properties the program writes by name (`.name`), and the types of the objects it writes by key. */
     private writes:
         | {
@@ -283,6 +285,20 @@ export class TestedReads {
         };
     }
 
+    /** The statements of a list that leave it where their test holds. */
+    private guardsOf(
+        list: ts.Block | ts.SourceFile | ts.CaseOrDefaultClause,
+    ): readonly ts.IfStatement[] {
+        return memo(this.guards, list, () =>
+            list.statements.filter(
+                (statement): statement is ts.IfStatement =>
+                    ts.isIfStatement(statement) &&
+                    !statement.elseStatement &&
+                    leaves(statement.thenStatement),
+            ),
+        );
+    }
+
     /** The kind proven of `read` by what runs in `at` before its part `child`, and the test that proves it. */
     private before(
         read: ts.Expression,
@@ -309,16 +325,10 @@ export class TestedReads {
             ts.isSourceFile(at) ||
             ts.isCaseOrDefaultClause(at)
         )
-            for (const statement of at.statements) {
-                if (statement === child) return undefined;
-                if (
-                    ts.isIfStatement(statement) &&
-                    !statement.elseStatement &&
-                    leaves(statement.thenStatement)
-                ) {
-                    const found = proof(statement.expression, false);
-                    if (found) return found;
-                }
+            for (const guard of this.guardsOf(at)) {
+                if (guard.pos >= child.pos) return undefined;
+                const found = proof(guard.expression, false);
+                if (found) return found;
             }
         return undefined;
     }
