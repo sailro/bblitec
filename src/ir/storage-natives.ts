@@ -978,81 +978,125 @@ export function analyzeNativeAllocations(
     for (const place of misnamed)
         boxPlace(place, "asserted to be of a type it does not meet");
     for (const [container, why] of redefined) escapeAll([container], why);
-    // Each array given another container's elements (a spread, `concat`,
-    // `Array.from`, the part `splice`, `slice` or `filter` takes): the
-    // container native code follows, if one, and the expression giving it.
-    const elementSpreads: {
-        readonly target: ArraySite;
-        readonly source: ElementSite | undefined;
+    // Each array or set given another container's elements (a spread,
+    // `concat`, `Array.from`, `new Set`, the part `splice`, `slice` or
+    // `filter` takes), and those given some no expression names.
+    const elementCopies: {
+        readonly target: ArraySite | SetSite;
         readonly value: IrExpression;
+        /** Whether a set gives its members, which `concat` holds as itself. */
+        readonly takesSets: boolean;
     }[] = [];
-    const spreadInto = (
+    const unnamedCopies = new Set<ArraySite | SetSite>();
+    const copyInto = (
         targets: readonly Allocation[],
         value: IrExpression,
+        takesSets = true,
     ): void => {
-        const iter = mapIteration(value);
-        const held = holds(iter?.receiver ?? value).filter(
-            (each) => !isJsonSite(each),
-        );
-        const sources = held.map((each) =>
-            iter
-                ? iteratedSite(iter.part, each)
-                : isArraySite(each) || isSetSite(each)
-                  ? each
-                  : undefined,
-        );
-        const given = new Set<ElementSite | undefined>(sources);
-        if (sources.length === 0 || untracked(iter?.receiver ?? value))
-            given.add(undefined);
         for (const target of targets)
-            if (isArraySite(target))
-                for (const source of given)
-                    elementSpreads.push({ target, source, value });
+            if (isArraySite(target) || isSetSite(target))
+                elementCopies.push({ target, value, takesSets });
     };
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
-            if (value.kind !== "array" && value.kind !== "call") return;
-            const made = sites.get(value.node);
             if (value.kind === "array") {
-                for (const each of value.elements)
-                    if (each.spread && made) spreadInto([made], each.value);
+                const made = sites.get(value.node);
+                if (made)
+                    for (const each of value.elements)
+                        if (each.spread) copyInto([made], each.value);
                 return;
             }
-            if (value.callee.kind !== "intrinsic") return;
+            if (value.kind === "new-intrinsic") {
+                const made =
+                    value.name === "Set" ? setSites.get(value.node) : undefined;
+                const [given] = value.arguments;
+                if (!made || !given) return;
+                if (given.spread) unnamedCopies.add(made);
+                else if (!isNullishConstant(unview(given.value)))
+                    copyInto([made], given.value);
+                return;
+            }
+            if (value.kind !== "call" || value.callee.kind !== "intrinsic")
+                return;
             const { name, receiver: on } = value.callee;
-            const plain = value.arguments.filter((each) => !each.spread);
-            if (name === "Array.prototype.concat" && on && made) {
-                spreadInto([made], on);
-                for (const each of plain)
-                    if (holds(each.value).some(isArraySite))
-                        spreadInto([made], each.value);
-            } else if (
-                name === "Array.from" &&
-                made &&
-                value.arguments.length === 1 &&
-                plain.length === 1
-            )
-                spreadInto([made], plain[0]!.value);
-            else if (
-                on &&
-                made &&
-                (name === "Array.prototype.splice" ||
-                    name === "Array.prototype.slice" ||
+            const made = sites.get(value.node);
+            if (name === "Array.from" && made) {
+                const [first, ...rest] = value.arguments;
+                if (!first || first.spread || rest.length > 0)
+                    unnamedCopies.add(made);
+                else copyInto([made], first.value);
+            }
+            if (!on) {
+                if (name === "Array.prototype.concat" && made)
+                    unnamedCopies.add(made);
+                return;
+            }
+            const spreads = value.arguments.filter((each) => each.spread);
+            switch (name) {
+                case "Array.prototype.concat":
+                    if (!made) break;
+                    if (spreads.length > 0) unnamedCopies.add(made);
+                    copyInto([made], on, false);
+                    for (const each of value.arguments) {
+                        const type = checker.getNonNullableType(
+                            each.value.type,
+                        );
+                        if (
+                            !each.spread &&
+                            (checker.isArrayType(type) ||
+                                checker.isTupleType(type) ||
+                                holds(each.value).some(isArraySite))
+                        )
+                            copyInto([made], each.value, false);
+                    }
+                    break;
+                case "Array.prototype.filter":
                     // One a type predicate filters is no longer what it was.
-                    (name === "Array.prototype.filter" &&
+                    if (
+                        made &&
                         arrayElementType(checker, value.type) ===
-                            arrayElementType(checker, on.type)))
-            )
-                spreadInto([made], on);
-            if (
-                on &&
-                (name === "Array.prototype.push" ||
-                    name === "Array.prototype.unshift" ||
-                    name === "Array.prototype.splice")
-            )
-                for (const each of value.arguments)
-                    if (each.spread) spreadInto(holds(on), each.value);
+                            arrayElementType(checker, on.type)
+                    )
+                        copyInto([made], on);
+                    break;
+                case "Array.prototype.slice":
+                    if (made) copyInto([made], on);
+                    break;
+                case "Array.prototype.splice":
+                    if (made) copyInto([made], on);
+                // falls through
+                case "Array.prototype.push":
+                case "Array.prototype.unshift":
+                    for (const each of spreads)
+                        copyInto(holds(on).filter(isArraySite), each.value);
+                    break;
+                case "Set.prototype.add":
+                    if (spreads.length > 0)
+                        for (const held of holds(on))
+                            if (isSetSite(held)) unnamedCopies.add(held);
+                    break;
+            }
         });
+    // The container native code follows each array is given the elements
+    // of, if one, and the expression giving it.
+    const elementSpreads = elementCopies.flatMap(({ target, value }) => {
+        if (!isArraySite(target)) return [];
+        const iter = mapIteration(value);
+        const from = iter?.receiver ?? value;
+        const sources = new Set<ElementSite | undefined>(
+            holds(from)
+                .filter((each) => !isJsonSite(each))
+                .map((each) =>
+                    iter
+                        ? iteratedSite(iter.part, each)
+                        : isArraySite(each) || isSetSite(each)
+                          ? each
+                          : undefined,
+                ),
+        );
+        if (sources.size === 0 || untracked(from)) sources.add(undefined);
+        return [...sources].map((source) => ({ target, source, value }));
+    });
     // Before uniting any values, check the entire slot: a differing kind
     // makes all of it dynamic, including the places after the conflict.
     const uniteSlots = (
@@ -5985,121 +6029,16 @@ export function analyzeNativeAllocations(
         (IrStatement & { kind: "for-of" })[]
     >();
     const enclosingFunction = new Map<IrExpression, IrFunction>();
-    // Track element containers (ArraySite / SetSite) that receive elements via
-    // spreads, `new Set(iterable)`, `Array.from`, or `Array.prototype.concat`
-    // so `sealedElementContainer` rejects any container fed by an unsealed or
-    // untracked source.
-    const taintedElementContainers = new Set<ArraySite | SetSite>();
-    const containerDeps = new Map<
-        ArraySite | SetSite,
-        Array<{ readonly expr: IrExpression; readonly allowSet: boolean }>
-    >();
-    const addContainerDep = (
-        target: ArraySite | SetSite,
-        expr: IrExpression,
-        allowSet: boolean,
-    ): void => {
-        let list = containerDeps.get(target);
-        if (!list) containerDeps.set(target, (list = []));
-        list.push({ expr, allowSet });
-    };
+    // `sealedElementContainer` rejects a container given the elements of an
+    // unsealed or untracked one, by the container given them.
+    const copiesInto = new Map<Allocation, (typeof elementCopies)[number][]>();
+    for (const copy of elementCopies)
+        memo(copiesInto, copy.target, () => []).push(copy);
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expr) => {
                 if (expr.kind === "this") enclosingFunction.set(expr, fn);
-                if (expr.kind === "array") {
-                    const target = sites.get(expr.node);
-                    if (target)
-                        for (const elem of expr.elements)
-                            if (elem.spread)
-                                addContainerDep(target, elem.value, true);
-                } else if (
-                    expr.kind === "new-intrinsic" &&
-                    expr.name === "Set" &&
-                    expr.arguments.length > 0
-                ) {
-                    const target = setSites.get(expr.node);
-                    if (target) {
-                        const first = expr.arguments[0]!;
-                        if (first.spread) taintedElementContainers.add(target);
-                        else if (!isNullishConstant(unview(first.value)))
-                            addContainerDep(target, first.value, true);
-                    }
-                } else if (
-                    expr.kind === "call" &&
-                    expr.callee.kind === "intrinsic"
-                ) {
-                    const name = expr.callee.name;
-                    if (name === "Array.from") {
-                        const target = sites.get(expr.node);
-                        if (target) {
-                            if (
-                                expr.arguments.length !== 1 ||
-                                expr.arguments[0]!.spread
-                            )
-                                taintedElementContainers.add(target);
-                            else
-                                addContainerDep(
-                                    target,
-                                    expr.arguments[0]!.value,
-                                    true,
-                                );
-                        }
-                    } else if (name === "Array.prototype.concat") {
-                        const target = sites.get(expr.node);
-                        if (target) {
-                            if (!expr.callee.receiver)
-                                taintedElementContainers.add(target);
-                            else
-                                addContainerDep(
-                                    target,
-                                    expr.callee.receiver,
-                                    false,
-                                );
-                            for (const arg of expr.arguments) {
-                                if (arg.spread) {
-                                    taintedElementContainers.add(target);
-                                } else {
-                                    const argNonNull =
-                                        checker.getNonNullableType(
-                                            arg.value.type,
-                                        );
-                                    if (
-                                        checker.isArrayType(argNonNull) ||
-                                        checker.isTupleType(argNonNull) ||
-                                        holds(arg.value).some(isArraySite)
-                                    )
-                                        addContainerDep(
-                                            target,
-                                            arg.value,
-                                            false,
-                                        );
-                                }
-                            }
-                        }
-                    } else if (
-                        (name === "Array.prototype.push" ||
-                            name === "Array.prototype.unshift" ||
-                            name === "Array.prototype.splice") &&
-                        expr.callee.receiver
-                    ) {
-                        for (const arg of expr.arguments) {
-                            if (!arg.spread) continue;
-                            for (const held of holds(expr.callee.receiver))
-                                if (isArraySite(held))
-                                    addContainerDep(held, arg.value, true);
-                        }
-                    } else if (
-                        name === "Set.prototype.add" &&
-                        expr.callee.receiver &&
-                        expr.arguments.some((a) => a.spread)
-                    ) {
-                        for (const held of holds(expr.callee.receiver))
-                            if (isSetSite(held))
-                                taintedElementContainers.add(held);
-                    }
-                }
                 if (
                     expr.kind === "closure" &&
                     !neverCalledDynamically.has(expr.function) &&
@@ -6173,7 +6112,7 @@ export function analyzeNativeAllocations(
         if (!isArraySite(alloc) && !(allowSet && isSetSite(alloc)))
             return false;
         if (
-            taintedElementContainers.has(alloc) ||
+            unnamedCopies.has(alloc) ||
             leakedAllocations.has(alloc) ||
             undecided(alloc.element) ||
             alloc.element.values.length === 0 ||
@@ -6182,12 +6121,12 @@ export function analyzeNativeAllocations(
         )
             return false;
         visitingContainers.add(alloc);
-        const deps = containerDeps.get(alloc) ?? [];
-        const depsOk = deps.every(({ expr, allowSet: depAllowSet }) => {
-            const iter = mapIteration(expr);
+        const copies = copiesInto.get(alloc) ?? [];
+        const depsOk = copies.every(({ value, takesSets }) => {
+            const iter = mapIteration(value);
             if (iter && iter.part !== "members") return false;
-            const sourceExpr = iter ? iter.receiver : expr;
-            const sourceAllowSet = iter ? true : depAllowSet;
+            const sourceExpr = iter ? iter.receiver : value;
+            const sourceAllowSet = iter ? true : takesSets;
             if (
                 untracked(sourceExpr) ||
                 !receiverIsSealed(sourceExpr, visiting, visitingContainers)
