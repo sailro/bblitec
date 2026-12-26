@@ -16,6 +16,7 @@
  */
 import ts from "typescript";
 import { keyIndex } from "../compiler/syntax.js";
+import { TypeUnifier } from "../compiler/type-arguments.js";
 import {
     isOneList,
     isOpenType,
@@ -24,6 +25,7 @@ import {
     takesAnyList,
 } from "../compiler/type-facts.js";
 import { dropUnreached } from "./engine.js";
+import { memo } from "./memo.js";
 import {
     engineCallName,
     freshFunctionId,
@@ -80,11 +82,6 @@ export const nodeOfType = (node: ts.Node, type: ts.Type): ts.Node =>
 interface ResolvedSignature extends ts.Signature {
     readonly mapper?: unknown;
 }
-interface SignatureArguments {
-    getTypeArgumentsForResolvedSignature(
-        signature: ts.Signature,
-    ): readonly ts.Type[] | undefined;
-}
 
 /** Where a local is declared. */
 interface Declaration {
@@ -126,7 +123,7 @@ function instantiation(
 
 /** The type arguments of a call of `fn`. */
 function typesOfCall(
-    checker: ts.TypeChecker & Partial<SignatureArguments>,
+    checker: ts.TypeChecker,
     call: ts.Node,
     fn: IrFunction,
 ): GivenTypes | undefined {
@@ -139,7 +136,7 @@ function typesOfCall(
         signature.getDeclaration() !== ts.getOriginalNode(fn.declaration)
     )
         return undefined;
-    const given = checker.getTypeArgumentsForResolvedSignature?.(signature);
+    const given = checker.getTypeArgumentsForResolvedSignature(signature);
     return (
         given && {
             arguments: given,
@@ -172,28 +169,14 @@ function typesOfValue(
     const signature = checker.getSignatureFromDeclaration(declaration);
     if (!asked || another || !signature) return undefined;
     const sources = signature.typeParameters ?? [];
-    const found = new Map<ts.Type, ts.Type>();
-    const infer = (own: ts.Type, given: ts.Type): void => {
-        if (sources.some((each) => each === own)) {
-            if (!found.has(own)) found.set(own, given);
-            return;
-        }
-        if (!isReference(own) || !isReference(given)) return;
-        if (own.target !== given.target) return;
-        const types = checker.getTypeArguments(given);
-        checker
-            .getTypeArguments(own)
-            .forEach((each, index) => infer(each, types[index]!));
-    };
-    signature.parameters.forEach((parameter, index) => {
-        const given = asked.parameters[index];
-        if (given)
-            infer(
-                checker.getTypeOfSymbol(parameter),
-                checker.getTypeOfSymbol(given),
-            );
-    });
-    const targets = sources.map((each) => found.get(each));
+    const found = new Map<ts.Symbol, ts.Type>();
+    const unifier = new TypeUnifier(
+        checker,
+        new Set(sources.map((each) => each.symbol)),
+        found,
+    );
+    unifier.unifyParameters(signature, asked);
+    const targets = sources.map((each) => found.get(each.symbol));
     if (!targets.every((each) => each !== undefined)) return undefined;
     return {
         arguments: targets,
@@ -204,9 +187,6 @@ function typesOfValue(
         }),
     };
 }
-
-const isReference = (type: ts.Type): type is ts.TypeReference =>
-    ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0;
 
 /** The copies of one function: past them, as where one calls itself with ever other types, calls keep the function. */
 const MAX_COPIES = 64;
@@ -244,33 +224,30 @@ export function specializeGenerics(
     const { layouts } = program;
     let localId = freshLocalId(program);
 
-    // Each function's own and those declared in it.
     const byDeclaration = new Map(
         functions.map((fn) => [fn.declaration, fn] as const),
     );
-    const within = new Map<IrFunction, IrFunction[]>();
-    for (const fn of functions)
-        for (
-            let at: ts.Node | undefined = fn.declaration;
-            at !== undefined;
-            at = at.parent
-        ) {
-            const outer = byDeclaration.get(at);
-            if (!outer) continue;
-            const inner = within.get(outer);
-            if (inner) inner.push(fn);
-            else within.set(outer, [fn]);
-        }
-    const holdsClass = new Set<IrFunction>();
-    for (const { declaration } of program.classes)
+    /** The functions a declaration stands in, its own included. */
+    const enclosing = (declaration: ts.Node): IrFunction[] => {
+        const found: IrFunction[] = [];
         for (
             let at: ts.Node | undefined = declaration;
             at !== undefined;
             at = at.parent
         ) {
             const outer = byDeclaration.get(at);
-            if (outer) holdsClass.add(outer);
+            if (outer) found.push(outer);
         }
+        return found;
+    };
+    /** Each function's own and those declared in it. */
+    const within = new Map<IrFunction, IrFunction[]>();
+    for (const fn of functions)
+        for (const outer of enclosing(fn.declaration))
+            memo(within, outer, (): IrFunction[] => []).push(fn);
+    const holdsClass = new Set(
+        program.classes.flatMap(({ declaration }) => enclosing(declaration)),
+    );
     /** Whether a parameter's type says nothing of the object it takes. */
     const isOpen = ({ local, rest }: IrParameter): boolean =>
         !rest && isOpenType(checker, checker.getNonNullableType(local.type));
@@ -293,7 +270,8 @@ export function specializeGenerics(
     // The parameters of type `string` an object is read or written under,
     // in their function or in one it passes them to.
     const keys = new Set<IrLocal>();
-    const passed: [IrLocal, IrLocal][] = [];
+    /** The parameters of type `string` a call passes on, by the one it gives them to. */
+    const givenTo = new Map<IrLocal, IrLocal[]>();
     const isKey = (local: IrLocal): boolean => keys.has(local);
     for (const fn of functions) {
         const keyed = (index: IrExpression): void => {
@@ -316,23 +294,19 @@ export function specializeGenerics(
             value.arguments.forEach((argument, index) => {
                 const read = unview(argument.value);
                 const into = parameters[index]?.local;
-                if (read.kind === "local" && into && !argument.spread)
-                    passed.push([read.local, into]);
+                if (
+                    read.kind === "local" &&
+                    into &&
+                    !argument.spread &&
+                    isStringParameter(read.local)
+                )
+                    memo(givenTo, into, (): IrLocal[] => []).push(read.local);
             });
         });
     }
-    for (let grew = true; grew;) {
-        grew = false;
-        for (const [given, into] of passed)
-            if (
-                keys.has(into) &&
-                !keys.has(given) &&
-                isStringParameter(given)
-            ) {
-                keys.add(given);
-                grew = true;
-            }
-    }
+    // The loop visits the keys it adds too.
+    for (const key of keys)
+        for (const given of givenTo.get(key) ?? []) keys.add(given);
 
     const copyable = new Map<IrFunction, boolean>();
     // An engine operation is one site of the scene, whatever calls it.
@@ -364,22 +338,14 @@ export function specializeGenerics(
 
     // Where each local a closure initializes is declared.
     const declared = new Map<IrLocal, Declaration>();
-    const recordDeclarations = (fn: IrFunction): void => {
-        const visit = (block: IrBlock): void => {
-            for (const statement of block.statements)
-                if (statement.kind === "declare")
-                    declared.set(statement.local, { block, statement });
-        };
-        visit(fn.body);
-        walkFunction(
-            fn,
-            () => {},
-            (statement) => {
-                for (const block of nestedBlocks(statement)) visit(block);
-            },
-        );
+    const recordDeclarations = (block: IrBlock): void => {
+        for (const statement of block.statements) {
+            if (statement.kind === "declare")
+                declared.set(statement.local, { block, statement });
+            nestedBlocks(statement).forEach(recordDeclarations);
+        }
     };
-    functions.forEach(recordDeclarations);
+    for (const { body } of functions) recordDeclarations(body);
 
     const copies = new Map<
         IrFunction,
@@ -546,7 +512,7 @@ export function specializeGenerics(
                     };
             });
             own.body.statements.push(...each.body.statements.map(treeOf));
-            recordDeclarations(own);
+            recordDeclarations(own.body);
             work.push({ fn: own, instantiate });
         }
         const result = functionOf(fn);
@@ -632,6 +598,15 @@ export function specializeGenerics(
     const replaced = new Set<IrFunction>();
     /** The local holding each copy of a closure a local holds. */
     const holders = new Map<IrLocal, Map<IrFunction, IrLocal>>();
+    /** The functions that use each holder of a local that is not theirs. */
+    const users = new Map<IrLocal, Set<IrFunction>>();
+    /** The functions that capture each local, read once all the copies are made. */
+    const capturing = new Map<IrLocal, IrFunction[]>();
+    edits.push(() => {
+        for (const fn of functions)
+            for (const local of fn.captures)
+                memo(capturing, local, (): IrFunction[] => []).push(fn);
+    });
     /** `read`, in `user`, of the copy a use of the closure it holds gives types to. */
     const readOfCopy = (
         use: IrExpression,
@@ -675,12 +650,13 @@ export function specializeGenerics(
         // The user, and each function between it and the local's own,
         // captures the copy where it does the closure.
         const captured = holder;
-        if (user !== local.function) {
+        const known = memo(users, captured, () => new Set<IrFunction>());
+        if (user !== local.function && !known.has(user)) {
+            known.add(user);
             captured.captured = true;
             edits.push(() => {
-                for (const each of functions)
+                for (const each of capturing.get(local) ?? [])
                     if (
-                        each.captures.includes(local) &&
                         !each.captures.includes(captured) &&
                         encloses(each, user)
                     )

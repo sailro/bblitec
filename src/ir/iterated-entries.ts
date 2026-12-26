@@ -24,6 +24,7 @@ import type {
 import {
     arrayElementType,
     fixedTupleElements,
+    isTypeReference,
     presentMembers,
     unionMembers,
 } from "../compiler/type-facts.js";
@@ -51,13 +52,10 @@ function mapEntryType(
             .getTypeOfSymbol(entries)
             .getCallSignatures()[0]
             ?.getReturnType();
-    return iterator && isReference(iterator)
+    return iterator && isTypeReference(iterator)
         ? checker.getTypeArguments(iterator)[0]
         : undefined;
 }
-
-const isReference = (type: ts.Type): type is ts.TypeReference =>
-    (type.flags & ts.TypeFlags.Object) !== 0 && "target" in type;
 
 /** What `value` iterates: a map's entries, or an array's pairs. */
 function iteratedEntries(

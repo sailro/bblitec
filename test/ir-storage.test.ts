@@ -7,6 +7,7 @@ import type { IrExpression, IrLayout, IrLocal } from "../src/ir/model.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { spellLiteralProxies } from "../src/ir/literal-proxies.js";
+import { specializeGenerics } from "../src/ir/specialize.js";
 import { analyzeStorage, representationOf } from "../src/ir/storage.js";
 import { walkFunction } from "../src/ir/walk.js";
 
@@ -3927,4 +3928,32 @@ console.log(view.cx, view.name, save.cx, other.cx, other.name);
         ),
         1,
     );
+});
+
+test("a generic function given as a value has the types an optional or a member of its parameter tells", () => {
+    const source = `
+interface House { id: number; rooms: number }
+interface Animal { id: number; name: string }
+function kept<T extends { id: number }>(row: T | undefined): T[] { return row ? [{ ...row }] : []; }
+function opened<T extends { id: number }>(box: { readonly held: T }): T { return { ...box.held }; }
+const houses: (House | undefined)[] = [{ id: 1, rooms: 3 }];
+const animals: (Animal | undefined)[] = [{ id: 5, name: "Tom" }];
+console.log(houses.map(kept)[0]![0]!.rooms, animals.map(kept)[0]![0]!.name);
+const homes: { readonly held: House }[] = [{ held: { id: 7, rooms: 2 } }];
+const pets: { readonly held: Animal }[] = [{ held: { id: 8, name: "Rex" } }];
+console.log(homes.map(opened)[0]!.rooms, pets.map(opened)[0]!.name);
+`;
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve("generic-values.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    specializeGenerics(ir, checker);
+    const returned = (name: string): string[] =>
+        ir.functions
+            .filter((fn) => fn.name === name)
+            .map((fn) => checker.typeToString(fn.returnType))
+            .sort();
+    assert.deepEqual(returned("kept"), ["Animal[]", "House[]"]);
+    assert.deepEqual(returned("opened"), ["Animal", "House"]);
 });
