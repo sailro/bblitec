@@ -295,13 +295,13 @@ import {
     walker,
     walkFunction,
 } from "./walk.js";
+import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import { findStackStructs, type StackStructs } from "./stack-structs.js";
 import {
     calledFunction,
     constantIndex,
     directCallback,
     dynamicArrayCallback,
-    isReduce,
     isLengthOnlyObject,
     isNoOpSpreadSource,
     mapEntryPairs,
@@ -315,7 +315,6 @@ import {
     presentEngineHandleKind,
 } from "./storage.js";
 import {
-    COLLECTION_FOR_EACH,
     classesByDeclaration,
     enclosingClassOfArrow,
     isStaticNumberType,
@@ -22499,16 +22498,19 @@ class ProgramEmitter {
                 read.kind === "closure" &&
                 read.function === callback
             ) {
-                const reduces = isReduce(name);
-                const reduceAcc = reduces
-                    ? directDynamicArray
-                        ? "value"
-                        : result !== "void"
-                          ? result
-                          : args[1]
-                            ? this.heldOf(args[1].value)
-                            : "value"
-                    : undefined;
+                const role =
+                    ELEMENT_CALLBACK_ROLES.get(name) ??
+                    refuse(node, `The callback of ${name} is not spelled yet.`);
+                const reduceAcc =
+                    role.returns !== "accumulator"
+                        ? undefined
+                        : directDynamicArray
+                          ? "value"
+                          : result !== "void"
+                            ? result
+                            : args[1]
+                              ? this.heldOf(args[1].value)
+                              : "value";
                 const returned = held(this.resultRepresentation(callback));
                 // The list a `flatMap` callback returns, which the result
                 // takes the elements of.
@@ -22524,35 +22526,28 @@ class ProgramEmitter {
                     cpp: this.directLambda(
                         callback,
                         elementHeld,
-                        reduces
+                        role.returns === "accumulator"
                             ? reduceAcc!
-                            : name === "Array.prototype.flatMap"
+                            : role.returns === "list"
                               ? directDynamicArray
                                   ? "value"
                                   : chunk
-                              : name === "Array.prototype.map" || !receiver
+                              : role.returns === "element"
                                 ? directDynamicArray
                                     ? "value"
                                     : (elementsOf(result) ?? "value")
-                                : name === "Array.prototype.forEach" ||
-                                    COLLECTION_FOR_EACH.has(name)
-                                  ? "void"
-                                  : name === "Array.prototype.sort"
-                                    ? "number"
-                                    : "truthy",
+                                : role.returns,
                         scope,
                         argument.value.node,
-                        name === "Array.prototype.sort" ||
-                            name === "Set.prototype.forEach"
+                        role.second === "element"
                             ? elementHeld
-                            : name === "Map.prototype.forEach"
+                            : role.second === "key"
                               ? entriesOf(receiver!.held)!.key
                               : undefined,
                         reduceAcc,
                     ),
                     held:
-                        name === "Array.prototype.flatMap" &&
-                        !directDynamicArray
+                        role.returns === "list" && !directDynamicArray
                             ? chunk
                             : "value",
                     node: argument.value.node,

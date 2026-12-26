@@ -52,7 +52,6 @@ export {
     constantIndex,
     directCallback,
     dynamicArrayCallback,
-    isReduce,
     engineHandleKind,
     functionIndex,
     helperReadHandle,

@@ -26,6 +26,7 @@ import {
     READ_PACKAGED_ARRAY_BUFFER,
     WINDOW_HOOK,
 } from "./synthetic-intrinsics.js";
+import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import type { IrArgument, IrExpression, IrFunction } from "./model.js";
 import {
     defineHostAccessor,
@@ -868,35 +869,9 @@ function nativeElements(
     );
 }
 
-/**
- * The native array methods calling their first argument back with each
- * element, by how their result is held (undefined: as the callback decides).
- */
-const NATIVE_ARRAY_CALLBACKS = [
-    ["forEach", "void"],
-    ["some", "boolean"],
-    ["every", "boolean"],
-    ["findIndex", "number"],
-    ["find", undefined],
-    ["filter", undefined],
-    ["map", undefined],
-    ["sort", undefined],
-] as const;
-
-/** The index of the callback a native array method calls with each element (`NATIVE_ARRAY_CALLBACKS` or `reduce`/`reduceRight`), where it takes one. */
-export function nativeArrayCallbackIndex(name: string): number | undefined {
-    if (
-        name === "Array.prototype.reduce" ||
-        name === "Array.prototype.reduceRight"
-    )
-        return 0;
-    return name === "Array.prototype.flatMap" ||
-        NATIVE_ARRAY_CALLBACKS.some(
-            ([method]) => `Array.prototype.${method}` === name,
-        )
-        ? 0
-        : undefined;
-}
+/** The index of the callback a native array method calls with each element, where it takes one. */
+export const nativeArrayCallbackIndex = (name: string): number | undefined =>
+    ELEMENT_CALLBACK_ROLES.get(name)?.native ? 0 : undefined;
 
 /**
  * The statement appending every item `source` gives to the native array
@@ -1205,25 +1180,39 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                   };
         },
     ]),
-    ...NATIVE_ARRAY_CALLBACKS.map(([method, result]): [string, Speller] => [
+    [
+        "Array.prototype.sort",
+        (call, spelling) => {
+            // Undefined elements are put last, never compared.
+            const last =
+                optionalOf(nativeElements(call, spelling))?.absent ===
+                "undefined"
+                    ? "<true>"
+                    : "";
+            // Without a comparator: by the elements' text.
+            const [compare] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: compare
+                    ? `bbl::ir::native_sort${last}(${call.receiver!.cpp}, ${compare.cpp})`
+                    : `bbl::ir::native_sort_text${last}(${call.receiver!.cpp})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
+    // Each by how its result is held (undefined: as the callback decides).
+    ...(
+        [
+            ["forEach", "void"],
+            ["some", "boolean"],
+            ["every", "boolean"],
+            ["findIndex", "number"],
+            ["find", undefined],
+            ["filter", undefined],
+            ["map", undefined],
+        ] as const
+    ).map(([method, result]): [string, Speller] => [
         `Array.prototype.${method}`,
         (call, spelling) => {
-            if (method === "sort") {
-                // Undefined elements are put last, never compared.
-                const last =
-                    optionalOf(nativeElements(call, spelling))?.absent ===
-                    "undefined"
-                        ? "<true>"
-                        : "";
-                // Without a comparator: by the elements' text.
-                const [compare] = plainArguments(call, spelling, 0, 1);
-                return {
-                    cpp: compare
-                        ? `bbl::ir::native_sort${last}(${call.receiver!.cpp}, ${compare.cpp})`
-                        : `bbl::ir::native_sort_text${last}(${call.receiver!.cpp})`,
-                    held: call.receiver!.held,
-                };
-            }
             const [callback] = plainArguments(call, spelling, 1, 1);
             if (
                 method === "find" &&

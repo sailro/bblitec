@@ -30,6 +30,7 @@ import {
     ITERATOR_FIELD,
 } from "./model.js";
 import { primitiveType } from "./effects.js";
+import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import { outermostWrapper } from "../compiler/syntax.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import {
@@ -710,42 +711,25 @@ export const arrayElement = (value: Allocation): FlowNode | undefined =>
             ? value.value
             : undefined;
 
-/**
- * The array methods that call their callback with each element, with the
- * analyses that follow each: `element`, the handle a callback's first
- * parameter takes from the elements; `tracked`, the native receiver a call
- * keeps tracked. The non-invoking pass follows them all.
- */
-const ELEMENT_CALLBACK_METHODS = [
-    { method: "forEach", element: true, tracked: true },
-    { method: "map", element: true, tracked: true },
-    { method: "filter", element: true, tracked: true },
-    { method: "some", element: true, tracked: true },
-    { method: "every", element: true, tracked: true },
-    { method: "find", element: true, tracked: true },
-    { method: "findIndex", element: true, tracked: true },
-    { method: "flatMap", element: true, tracked: false },
-    { method: "findLast", element: false, tracked: false },
-    { method: "findLastIndex", element: false, tracked: false },
-] as const;
-
-const elementCallbacks = (
-    follows: (row: (typeof ELEMENT_CALLBACK_METHODS)[number]) => boolean,
+const followedCallbacks = (
+    ...follows: readonly ("call" | "element" | "tracked")[]
 ): ReadonlySet<string> =>
     new Set(
-        ELEMENT_CALLBACK_METHODS.filter(follows).map(
-            ({ method }) => `Array.prototype.${method}`,
+        [...ELEMENT_CALLBACK_ROLES].flatMap(([name, role]) =>
+            role.follows && follows.includes(role.follows) ? [name] : [],
         ),
     );
 
 /** Every array method whose callback is called with each element. */
-export const CALLBACK_RECEIVER_INTRINSICS = elementCallbacks(() => true);
-/** The ones whose callback's first parameter takes the element's handle. */
-export const ELEMENT_CALLBACKS = elementCallbacks(({ element }) => element);
-/** The ones that keep a tracked native receiver tracked. */
-export const TRACKED_ELEMENT_CALLBACKS = elementCallbacks(
-    ({ tracked }) => tracked,
+export const CALLBACK_RECEIVER_INTRINSICS = followedCallbacks(
+    "call",
+    "element",
+    "tracked",
 );
+/** The ones whose callback's first parameter takes the element's handle. */
+export const ELEMENT_CALLBACKS = followedCallbacks("element", "tracked");
+/** The ones that keep a tracked native receiver tracked. */
+export const TRACKED_ELEMENT_CALLBACKS = followedCallbacks("tracked");
 
 export const isElementSite = (value: Allocation): value is ElementSite =>
     isArraySite(value) ||
@@ -1101,7 +1085,7 @@ export function callbackArgument(
 
 /** Whether an operation gives its callback what it accumulates first. */
 export const isReduce = (name: string): boolean =>
-    name === "Array.prototype.reduce" || name === "Array.prototype.reduceRight";
+    ELEMENT_CALLBACK_ROLES.get(name)?.returns === "accumulator";
 
 /**
  * The closure a call creates for a native operation to call directly with
