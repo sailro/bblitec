@@ -1143,6 +1143,13 @@ interface Operand extends Spelled {
     readonly assigns?: ReadonlySet<IrLocal>;
 }
 
+/** A native struct's field (`structField`). */
+interface StructField {
+    readonly field: IrNativeStruct["fields"][number];
+    readonly index: number;
+    readonly cpp: string;
+}
+
 /** A value a call is given (`givenArguments`). */
 interface GivenArgument {
     /** The argument giving it, and its place among the call's. */
@@ -2096,6 +2103,11 @@ class ProgramEmitter {
     private readonly shapeNames = new Map<IrLayout, string>();
     /** The native structs storage holds object literals in, by id. */
     private readonly nativeStructs: ReadonlyMap<number, IrNativeStruct>;
+    /** Their fields by name (`structField`). */
+    private readonly structFields = new Map<
+        number,
+        ReadonlyMap<string, StructField>
+    >();
     /** The readers of the native records read by index (`recordRead`), by struct. */
     private readonly recordReaders = new Map<number, string>();
     private readonly shapeDefinitions: {
@@ -3961,11 +3973,9 @@ class ProgramEmitter {
         name: string,
         node: ts.Node,
     ): Spelled & { readonly present: string } {
-        const { fields } = this.nativeStruct(id);
-        const index = fields.findIndex((each) => each.name === name);
-        const field = fields[index]!;
+        const { field, cpp: member } = this.structField(id, name)!;
         const kind = this.storedHeld(field.representation);
-        const cpp = `${object}->${nativeFieldName(name, index)}`;
+        const cpp = `${object}->${member}`;
         return {
             ...this.valueCall(
                 { cpp, held: kind, node, effects: true, constant: false },
@@ -3992,13 +4002,12 @@ class ProgramEmitter {
     /** The statements deleting property `name` of a native literal's `object`: none where it never has it. */
     private fieldRemoval(id: number, name: string, object: string): string {
         const struct = this.nativeStruct(id);
-        const index = struct.fields.findIndex((each) => each.name === name);
-        const field = struct.fields[index];
+        const own = this.structField(id, name);
         const removal =
-            !field || isElidedNeverSetField(struct, field)
+            !own || isElidedNeverSetField(struct, own.field)
                 ? ""
-                : field.unset
-                  ? `${struct.keyed ? `bbl::ir::remove_key(${object}->keys_, ${stringLiteral(name)}); ` : ""}${object}->${nativeFieldName(name, index)} = {};`
+                : own.field.unset
+                  ? `${struct.keyed ? `bbl::ir::remove_key(${object}->keys_, ${stringLiteral(name)}); ` : ""}${object}->${own.cpp} = {};`
                   : `throw bbl::ir::Unsupported(${stringLiteral(`A delete of the property ${name}, which its type says every object has.`)});`;
         return struct.frozen && removal !== ""
             ? `if (${object}->frozen_) throw bbl::js::NamedError("TypeError", ${stringLiteral(`Cannot delete property '${name}' of #<Object>`)}); ${removal}`
@@ -5013,20 +5022,9 @@ class ProgramEmitter {
                     const structId = structOf(unwrapped);
                     if (structId !== undefined) {
                         const struct = this.nativeStruct(structId);
-                        const matched = keys.map((key) => {
-                            const fieldIndex = struct.fields.findIndex(
-                                (each) => each.name === String(key),
-                            );
-                            return fieldIndex >= 0
-                                ? {
-                                      field: struct.fields[fieldIndex]!,
-                                      cpp: nativeFieldName(
-                                          struct.fields[fieldIndex]!.name,
-                                          fieldIndex,
-                                      ),
-                                  }
-                                : undefined;
-                        });
+                        const matched = keys.map((key) =>
+                            this.structField(structId, String(key)),
+                        );
                         if (matched.every((f) => f !== undefined)) {
                             const present = this.presentNative(
                                 spelled,
@@ -5121,26 +5119,19 @@ class ProgramEmitter {
                         );
                         const record = this.temporary();
                         const property = (name: string): SpelledField => {
-                            const fieldIndex = struct.fields.findIndex(
-                                (each) => each.name === name,
-                            );
-                            if (fieldIndex < 0)
+                            const own = this.structField(structId, name);
+                            if (
+                                !own ||
+                                isElidedNeverSetField(struct, own.field)
+                            )
                                 return {
                                     cpp: UNDEFINED_VALUE_CPP,
                                     orAbsent: (_p, absent) => absent,
                                     fail: (message) =>
                                         refuse(expression.node, message),
                                 };
-                            const field = struct.fields[fieldIndex]!;
-                            if (isElidedNeverSetField(struct, field))
-                                return {
-                                    cpp: UNDEFINED_VALUE_CPP,
-                                    orAbsent: (_p, absent) => absent,
-                                    fail: (message) =>
-                                        refuse(expression.node, message),
-                                };
-                            const read = `${record}->${nativeFieldName(field.name, fieldIndex)}`;
-                            const fieldHeld = held(field.representation);
+                            const read = `${record}->${own.cpp}`;
+                            const fieldHeld = held(own.field.representation);
                             return {
                                 cpp: read,
                                 ...(fieldHeld === "number"
@@ -13185,10 +13176,12 @@ class ProgramEmitter {
                             held: held(this.resultRepresentation(getter)),
                         };
                     const structMeta = this.nativeStruct(sid);
-                    const fieldMeta = structMeta.fields.find(
-                        (f) => f.name === name,
-                    );
-                    if (isNeverSet(structMeta, fieldMeta))
+                    if (
+                        isNeverSet(
+                            structMeta,
+                            this.structField(sid, name)?.field,
+                        )
+                    )
                         return {
                             cppType: this.heldType(m),
                             expr: UNDEFINED_VALUE_CPP,
@@ -13244,17 +13237,21 @@ class ProgramEmitter {
             // A field read at once reads its object in place.
             const from = object.borrowed ?? object.cpp;
             const structMeta = this.nativeStruct(struct);
-            const fieldMeta = structMeta.fields.find((f) => f.name === name);
+            const fieldMeta = this.structField(struct, name)?.field;
             // An engine operation's own read of a getter every object has:
             // the program's reads call it as a method (`callLiteralMembers`).
-            const accessor = getterField(name);
+            const accessor = this.structField(struct, getterField(name));
             if (
                 (!fieldMeta || fieldMeta.neverSet) &&
-                structMeta.fields.some(
-                    (each) => each.name === accessor && !each.unset,
-                )
+                accessor &&
+                !accessor.field.unset
             )
-                return this.nativeGetterRead(struct, from, accessor, node);
+                return this.nativeGetterRead(
+                    struct,
+                    from,
+                    accessor.field.name,
+                    node,
+                );
             if (isNeverSet(structMeta, fieldMeta)) {
                 if (structMeta.absent !== "none") {
                     const temp = this.temporary();
@@ -13428,14 +13425,8 @@ class ProgramEmitter {
                     const struct = structOf(native);
                     if (struct !== undefined) {
                         const meta = this.nativeStruct(struct);
-                        const field = meta.fields.find(
-                            (each) => each.name === name,
-                        );
-                        if (
-                            meta.fields.some(
-                                (each) => getterProperty(each.name) === name,
-                            )
-                        )
+                        const field = this.structField(struct, name)?.field;
+                        if (this.structField(struct, getterField(name)))
                             return undefined;
                         if (
                             !this.nativeAccessor(struct, name)?.get &&
@@ -14654,7 +14645,7 @@ class ProgramEmitter {
         const meta = this.nativeStruct(struct);
         const reads = [...names].map((name) => {
             const field = this.nativeField(struct, name, node);
-            const own = meta.fields.find((each) => each.name === name);
+            const own = this.structField(struct, name)?.field;
             const read = `${object}->${field.cpp}`;
             const named = `if (key == ${stringLiteral(name)})`;
             if (own && isElidedNeverSetField(meta, own))
@@ -16299,9 +16290,7 @@ class ProgramEmitter {
                         .map((field) => field.name),
                 );
                 const defines = ordered.map((fieldName) => {
-                    const fieldMeta = structMeta.fields.find(
-                        (field) => field.name === fieldName,
-                    )!;
+                    const { field } = this.structField(structId, fieldName)!;
                     const read = this.nativeField(structId, fieldName, node);
                     const access = `${tmp}->${read.cpp}`;
                     const defineCall = (
@@ -16309,7 +16298,7 @@ class ProgramEmitter {
                         valHeld: Held,
                     ): string =>
                         `bbl::ir::define(${object}, ${stringLiteral(fieldName)}, ${this.convert(valCpp, valHeld, "value", node)}, ${this.cache("PropertyCache")});`;
-                    if (!fieldMeta.unset) return defineCall(access, read.held);
+                    if (!field.unset) return defineCall(access, read.held);
                     const opt = optionalOf(read.held);
                     if (opt?.absent === "undefined")
                         return `if (${access}.has_value()) { ${defineCall(`*${access}`, opt.value)} }`;
@@ -17024,12 +17013,26 @@ class ProgramEmitter {
         };
     }
 
+    /** A native struct's field by name, its place among them and its member. */
+    private structField(struct: number, name: string): StructField | undefined {
+        let fields = this.structFields.get(struct);
+        if (!fields) {
+            fields = new Map(
+                this.nativeStruct(struct).fields.map((field, index) => [
+                    field.name,
+                    { field, index, cpp: nativeFieldName(field.name, index) },
+                ]),
+            );
+            this.structFields.set(struct, fields);
+        }
+        return fields.get(name);
+    }
+
     /** Whether a store of field `name` may add its key to an object that keeps them (`IrNativeStruct.keyed`). */
     private addsKey(struct: number, name: string): boolean {
-        const { keyed, fields } = this.nativeStruct(struct);
         return (
-            keyed === true &&
-            fields.some((each) => each.name === name && each.unset)
+            this.nativeStruct(struct).keyed === true &&
+            this.structField(struct, name)?.field.unset === true
         );
     }
 
@@ -17039,17 +17042,13 @@ class ProgramEmitter {
         name: string,
         node: ts.Node,
     ): { readonly cpp: string; readonly held: Held } {
-        const fields = this.nativeStruct(struct).fields;
-        const index = fields.findIndex((field) => field.name === name);
-        if (index < 0)
-            return refuse(
+        const { cpp, field } =
+            this.structField(struct, name) ??
+            refuse(
                 node,
                 `The native struct of this object has no field '${name}'.`,
             );
-        return {
-            cpp: nativeFieldName(name, index),
-            held: this.storedHeld(fields[index]!.representation),
-        };
+        return { cpp, held: this.storedHeld(field.representation) };
     }
 
     /**
@@ -17572,7 +17571,7 @@ class ProgramEmitter {
                 const member = this.nativeField(struct, entry.name, node);
                 return {
                     member,
-                    order: fields.findIndex((each) => each.name === entry.name),
+                    order: this.structField(struct, entry.name)!.index,
                     cpp: this.expression(entry.value, member.held, scope),
                 };
             }),
@@ -19458,11 +19457,10 @@ class ProgramEmitter {
                 const method = this.structClass(id)?.methods.get(name);
                 if (method) return { held: member, method };
                 const struct = this.nativeStruct(id);
-                const { fields } = struct;
-                const index = fields.findIndex((each) => each.name === name);
-                if (isNeverSet(struct, fields[index])) return { held: member };
-                if (index < 0) return undefined;
-                const given = this.storedHeld(fields[index]!.representation);
+                const own = this.structField(id, name);
+                if (isNeverSet(struct, own?.field)) return { held: member };
+                if (!own) return undefined;
+                const given = this.storedHeld(own.field.representation);
                 const closure = closureOf(given);
                 return given === "value" ||
                     functionRefOf(given) !== undefined ||
@@ -19471,7 +19469,7 @@ class ProgramEmitter {
                     ? {
                           held: member,
                           field: {
-                              cpp: `object->${nativeFieldName(name, index)}`,
+                              cpp: `object->${own.cpp}`,
                               held: given,
                           },
                       }
@@ -20932,9 +20930,7 @@ class ProgramEmitter {
                     const at = constantIndex(link.index);
                     if (
                         at !== undefined &&
-                        this.nativeStruct(record).fields.some(
-                            ({ name }) => name === String(at),
-                        )
+                        this.structField(record, String(at))
                     ) {
                         const field = this.nativeField(
                             record,
