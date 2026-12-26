@@ -3332,13 +3332,15 @@ export function analyzeNativeAllocations(
         }
         return spreadLists.get(root) ?? [];
     };
+    /** What a spread of `value` gives, as its type says. */
+    const spreadElementType = (value: IrExpression): ts.Type | undefined =>
+        arrayElementType(checker, value.type) ??
+        collectionPartType(checker, value.type, "members");
     /** The primitive elements a spread of a value held dynamically gives, each checked to be its type's; undefined for others. */
     const spreadPrimitive = (
         value: IrExpression,
     ): NativeElement | undefined => {
-        const type =
-            arrayElementType(checker, value.type) ??
-            collectionPartType(checker, value.type, "members");
+        const type = spreadElementType(value);
         const element = type && representationOf(checker, type, bakedVideos);
         if (element?.kind === "optional") {
             const kind = primitiveKindOf(element.value);
@@ -3346,6 +3348,13 @@ export function analyzeNativeAllocations(
         }
         return element && isPrimitiveRep(element)
             ? { kind: "held", representation: element }
+            : undefined;
+    };
+    /** The absent values a spread of `value` gives where its type names nothing else. */
+    const absentOnly = (value: IrExpression): Absent | undefined => {
+        const type = spreadElementType(value);
+        return type && presentMembers(type).length === 0
+            ? absentOf(type)
             : undefined;
     };
     /**
@@ -3468,6 +3477,12 @@ export function analyzeNativeAllocations(
             (each) => placeStores.get(each.element) ?? [],
         );
         const spreadElems: NativeElement[] = [];
+        const absences = new Set<Absent>(
+            sitesOf.flatMap((each) => [
+                madeAbsent(each),
+                ...storedAbsences(each.element),
+            ]),
+        );
         for (const each of sitesOf) {
             const call = isArraySite(each) && converted.get(each);
             if (!call) continue;
@@ -3505,6 +3520,12 @@ export function analyzeNativeAllocations(
             const from = source && find(source);
             // Its own elements, or a cycle's, add no kind.
             if (from && visiting.has(from as ElementSite)) continue;
+            // One of absent values only (`map(() => undefined)`) adds those.
+            const nothing = absentOnly(value);
+            if (nothing) {
+                absences.add(nothing);
+                continue;
+            }
             const native = from && !escaped.has(from) && isElementSite(from);
             const given = native
                 ? elementKind(from, visiting)
@@ -3525,12 +3546,6 @@ export function analyzeNativeAllocations(
         if (objects || isArraySite(root)) {
             const groupSet = new Set<Allocation>();
             const primKinds = new Set<PrimitiveKind>();
-            const absences = new Set<Absent>(
-                sitesOf.flatMap((each) => [
-                    madeAbsent(each),
-                    ...storedAbsences(each.element),
-                ]),
-            );
             let unspelled: [string, IrExpression?] | undefined;
             /** Adds the kinds of a value of primitives only; false for another. */
             const holdPrimitives = (given: IrRepresentation): boolean => {
@@ -3562,12 +3577,7 @@ export function analyzeNativeAllocations(
                 if (value.kind === "group") groupSet.add(value.group);
                 else if (value.kind !== "held")
                     unspelled = ["a spread of several kinds"];
-                // Beside others, one a library call fills with optionals
-                // (`rows.map((row) => row.name)`) is not native.
-                else if (
-                    (objects && value.representation.kind === "optional") ||
-                    !holdElement(value.representation)
-                )
+                else if (!holdElement(value.representation))
                     unspelled = ["a spread of objects"];
             }
             if (spreadElems.length === 0) {
