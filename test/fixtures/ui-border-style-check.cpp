@@ -312,7 +312,8 @@ int run() {
         auto frame = pal::record_ui_rml_frame(runtime, 640, 480);
         frame.operations.insert(frame.operations.begin(),
                                 {pal::UiRenderOperation::Kind::ResetLayer, 0, 0});
-        const auto pixels = pal::snapshot_ui_layer(frame, {}, 0, 0, 0, 640, 480);
+        pal::UiSnapshotScratch scratch;
+        const auto pixels = pal::snapshot_ui_layer(frame, {}, 0, 0, 0, 640, 480, scratch);
         const auto alpha = [&](int x, int y) { return pixels[(y * 640 + x) * 4 + 3]; };
         check(alpha(320, 240) == 0, "a viewport-sized spread leaves the border box clear");
         for (const int x : {1, 320, 638})

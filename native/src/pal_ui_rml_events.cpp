@@ -403,6 +403,11 @@ bool UiRmlRuntime::sync_hover_states(std::vector<std::uint32_t>* changed_indices
         }
         return changed;
     }
+    const std::uint64_t revision = Rml::Element::GetPseudoClassRevision();
+    if (!interaction_states_pending && interaction_states_revision == revision)
+        return false;
+    interaction_states_pending = false;
+    interaction_states_revision = revision;
     for (const auto index : connected_indices) {
         if (connected_indices_dirty &&
             (index >= reachable_scratch.size() || !reachable_scratch[index]))

@@ -3047,6 +3047,7 @@ void UiRmlRuntime::ensure_connected_indices_clean() {
 }
 
 void UiRmlRuntime::sync_tree() {
+    interaction_states_pending = true;
     svg_ancestor_index.valid = false;
     ensure_projection_size();
     if (engine.ui_document_roots.active()) {

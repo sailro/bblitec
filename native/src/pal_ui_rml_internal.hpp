@@ -17,6 +17,9 @@
 #include <bblite/js_url.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/pal_image.hpp>
+#if BBLITE_WORKERS
+#include <bblite/pal_native_workers.hpp>
+#endif
 #include <bblite/pal_system_fonts.hpp>
 
 #include <bit>
@@ -1456,6 +1459,9 @@ public:
 
     Rml::TextureHandle SaveLayerAsTexture() override;
 
+    /** Before the pixels of the saved layers are read: the snapshots still deferred end. */
+    void finish_snapshots();
+
     void ReleaseTexture(Rml::TextureHandle handle) override;
 
     Rml::CompiledShaderHandle CompileShader(const Rml::String& name,
@@ -1646,7 +1652,15 @@ private:
     // Bit-exact LRU cache for untextured SaveLayerAsTexture snapshots (primarily RmlUi box shadows).
     ByteLruCache<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> saved_layer_cache{
         16u * 1024u * 1024u};
-    UiSnapshotScratch snapshot_scratch;
+#if BBLITE_WORKERS
+    /** The saved layers the native workers render while the frame is recorded. */
+    std::vector<NativeBatchWork<std::function<void(std::size_t)>>> pending_snapshots;
+    std::size_t pending_snapshot_pixels = 0;
+#endif
+    /** The pixels of a slice of the frame (`slice_ui_layer`), which `finish_snapshots` awaits. */
+    std::shared_ptr<const std::vector<std::uint8_t>> defer_snapshot(UiRenderFrame slice, int left,
+                                                                    int top, std::uint32_t width,
+                                                                    std::uint32_t height);
     std::vector<UiRenderVertex> clip_vertices_scratch;
     std::vector<UiClipTriangle> clip_pieces_scratch;
     std::vector<std::size_t> clip_candidates_scratch;
@@ -2951,6 +2965,10 @@ struct UiRmlRuntime {
     bool has_styled_scrollbars = false;
     bool last_sync_had_form_state_dirty = false;
     bool input_pseudo_states_dirty = false;
+    /** Whether the projection may have changed the elements `sync_hover_states` last visited. */
+    bool interaction_states_pending = true;
+    /** The pseudo-classes it last read (`Rml::Element::GetPseudoClassRevision`). */
+    std::uint64_t interaction_states_revision = 0;
     bool private_style_rules_dirty = true;
     bool any_private_rule_uses_has = false;
     bool any_hover_has_non_ancestor = false;

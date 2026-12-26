@@ -54,6 +54,7 @@ int main() {
     recorder.RenderToClipMask(Rml::ClipMaskOperation::SetInverse, hole, {});
     recorder.RenderGeometry(blue, {}, {});
     const auto saved = recorder.SaveLayerAsTexture();
+    recorder.finish_snapshots();
     recorder.PopLayer();
     recorder.EnableClipMask(false);
     assert(saved && recorder.frame.draws.empty() && recorder.frame.operations.empty() &&

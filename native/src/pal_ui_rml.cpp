@@ -790,6 +790,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
         tree_changed && !media_changed && !viewport_changed && runtime.sync_text_updates();
     const bool inline_only = tree_changed && !text_only && !media_changed && !viewport_changed &&
                              !style_sheet_changed && runtime.sync_inline_updates();
+    if (inline_only && runtime.inline_touched_interaction_state)
+        runtime.interaction_states_pending = true;
     if (media_changed || viewport_changed)
         runtime.private_style_rules_dirty = true;
     const bool had_inline_size_containers =

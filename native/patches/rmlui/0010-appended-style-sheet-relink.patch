@@ -1,32 +1,5 @@
-Extend a document's compiled style sheet in place when its new style sheet container appends sheets to the current one: elements whose rules are unchanged find the same definition again, and the layout cache stays until an element already styled takes another definition.
+Extend a document's compiled style sheet in place when its new style sheet container appends sheets to the current one: elements whose rules are unchanged find the same definition again and keep their layout.
 
-diff --git a/Include/RmlUi/Core/Element.h b/Include/RmlUi/Core/Element.h
-index 01e7b4a..2d70bfa 100644
---- a/Include/RmlUi/Core/Element.h
-+++ b/Include/RmlUi/Core/Element.h
-@@ -803,6 +803,8 @@ private:
- 
- 	OwnedElementList children;
- 	int num_non_dom_children;
-+	// The count of style sheet extensions of the owner document at the last definition lookup of this element.
-+	uint32_t style_sheet_extensions_seen = 0;
- 
- 	// Defines which box area to use for clipping; this is usually padding, but may be content.
- 	BoxArea clip_area;
-diff --git a/Include/RmlUi/Core/ElementDocument.h b/Include/RmlUi/Core/ElementDocument.h
-index 7819eaf..663e2d3 100644
---- a/Include/RmlUi/Core/ElementDocument.h
-+++ b/Include/RmlUi/Core/ElementDocument.h
-@@ -166,6 +166,9 @@ private:
- 
- 	SharedPtr<StyleSheetContainer> style_sheet_container;
- 
-+	// Counts the times the compiled style sheet was extended in place, which keeps the layout cache.
-+	uint32_t style_sheet_extensions = 0;
-+
- 	Context* context;
- 
- 	bool modal;
 diff --git a/Include/RmlUi/Core/StyleSheet.h b/Include/RmlUi/Core/StyleSheet.h
 index 02ec500..59941dd 100644
 --- a/Include/RmlUi/Core/StyleSheet.h
@@ -82,38 +55,17 @@ index 262bd1e..3d61c72 100644
  	MediaBlockList media_blocks;
  
  	StyleSheet* compiled_style_sheet = nullptr;
-diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
-index cac9397..67667a9 100644
---- a/Source/Core/Element.cpp
-+++ b/Source/Core/Element.cpp
-@@ -3108,7 +3108,15 @@ void Element::UpdateDefinition()
- 		dirty_child_definitions = true;
- 		dirty_child_def_tail_only = false;
- 
--		GetStyle()->UpdateDefinition();
-+		const bool changed = GetStyle()->UpdateDefinition();
-+		if (owner_document)
-+		{
-+			// An element already styled that leaves the definition it had before the style sheet was extended was laid out
-+			// with it: the layout cache goes, as with a rebuilt style sheet.
-+			if (changed && !computed_values_are_default_initialized && style_sheet_extensions_seen != owner_document->style_sheet_extensions)
-+				++owner_document->full_layout_epoch;
-+			style_sheet_extensions_seen = owner_document->style_sheet_extensions;
-+		}
- 	}
- 
- 	if (dirty_child_definitions)
 diff --git a/Source/Core/ElementDocument.cpp b/Source/Core/ElementDocument.cpp
-index 7ee4229..121dbb6 100644
+index 7ee4229..77f3d95 100644
 --- a/Source/Core/ElementDocument.cpp
 +++ b/Source/Core/ElementDocument.cpp
-@@ -281,9 +281,21 @@ void ElementDocument::SetStyleSheetContainer(SharedPtr<StyleSheetContainer> _sty
+@@ -281,9 +281,18 @@ void ElementDocument::SetStyleSheetContainer(SharedPtr<StyleSheetContainer> _sty
  	if (style_sheet_container == _style_sheet_container)
  		return;
  
 +	// A container appending style sheets to the one this document alone holds extends its compiled sheet. Every element then
-+	// looks up its definition again: unchanged rules give the same definition, which keeps its properties. The layout cache
-+	// stays too, until an element already styled takes another definition (Element::UpdateDefinition).
++	// looks up its definition again: unchanged rules give the same definition, which keeps its properties and its layout.
++	// An element that takes another definition invalidates its own layout through the properties that differ.
 +	const bool extended = context && style_sheet_container && _style_sheet_container && style_sheet_container.use_count() == 1 &&
 +		_style_sheet_container->ExtendCompiledStyleSheet(*style_sheet_container, context);
 +
@@ -121,53 +73,12 @@ index 7ee4229..121dbb6 100644
  
 -	DirtyMediaQueries();
 +	if (extended)
-+	{
-+		++style_sheet_extensions;
 +		DirtyDefinition(Element::DirtyNodes::Self);
-+	}
 +	else
 +		DirtyMediaQueries();
  }
  
  void ElementDocument::ReloadStyleSheet()
-diff --git a/Source/Core/ElementStyle.cpp b/Source/Core/ElementStyle.cpp
-index 0d49bcd..d8ab93f 100644
---- a/Source/Core/ElementStyle.cpp
-+++ b/Source/Core/ElementStyle.cpp
-@@ -619,7 +619,7 @@ void ElementStyle::ApplyInlineChange(const PropertyIdSet& changed, const Functio
- 	}
- }
- 
--void ElementStyle::UpdateDefinition()
-+bool ElementStyle::UpdateDefinition()
- {
- 	RMLUI_ZoneScoped;
- 
-@@ -690,7 +690,10 @@ void ElementStyle::UpdateDefinition()
- 		DirtyProperties(changed_properties);
- 		dirty_variables.insert(std::make_move_iterator(changed_variables.begin()), std::make_move_iterator(changed_variables.end()));
- 		dirty_var_shorthands.insert(changed_shorthands.begin(), changed_shorthands.end());
-+		return true;
- 	}
-+
-+	return false;
- }
- 
- bool ElementStyle::SetPseudoClass(const String& pseudo_class, bool activate, bool override_class)
-diff --git a/Source/Core/ElementStyle.h b/Source/Core/ElementStyle.h
-index f9458ba..8c27e9a 100644
---- a/Source/Core/ElementStyle.h
-+++ b/Source/Core/ElementStyle.h
-@@ -27,7 +27,8 @@ public:
- 	ElementStyle(Element* element);
- 
- 	/// Update this definition if required
--	void UpdateDefinition();
-+	/// @return True if the element took another definition.
-+	bool UpdateDefinition();
- 
- 	/// Sets or removes a pseudo-class on the element.
- 	/// @param[in] pseudo_class The pseudo class to activate or deactivate.
 diff --git a/Source/Core/StyleSheet.cpp b/Source/Core/StyleSheet.cpp
 index f375210..950698c 100644
 --- a/Source/Core/StyleSheet.cpp

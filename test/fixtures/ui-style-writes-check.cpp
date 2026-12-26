@@ -247,6 +247,26 @@ int main() {
         assert(std::abs(card_a_raw->GetAbsoluteOffset(Rml::BoxArea::Border).y -
                         card_b_raw->GetAbsoluteOffset(Rml::BoxArea::Border).y) < 1.f);
         assert(std::abs(card_a_raw->GetBox().GetSize(Rml::BoxArea::Border).x - 100.f) < 1.f);
+
+        // A sheet appended after a layout lays out again what its rules reach: the boxes
+        // around the element it matches and the ones after them.
+        const auto outer = ui_create_element(engine, "div");
+        const auto leaf = ui_create_element(engine, "div");
+        const auto after = ui_create_element(engine, "div");
+        ui_set_attribute(engine, leaf, "class", "leaf");
+        ui_append_child(engine, outer, leaf);
+        ui_append_to_root(engine, outer);
+        ui_append_to_root(engine, after);
+        update();
+        const float card_top = top(card_a);
+        assert(top(after) == top(outer));
+        const auto appended = ui_create_element(engine, "style");
+        ui_add_class_style(engine, appended, "leaf", "height:31px;");
+        ui_append_to_root(engine, appended);
+        update();
+        assert(runtime.projected_elements.at(outer.value).element->GetClientHeight() == 31.f);
+        assert(top(after) - top(outer) == 31.f);
+        assert(top(card_a) == card_top);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();
