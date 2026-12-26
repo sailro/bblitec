@@ -598,6 +598,8 @@ export interface IntrinsicOperand {
     readonly held: Held;
     /** A receiver read the call reads in place (`Spelled.borrowed`). */
     readonly borrowed?: string;
+    /** What reads the array element it is (`Spelled.element`). */
+    readonly element?: string;
     /** The source node of an IR `await` emitted while spelling this operand, if any. */
     readonly awaitNode?: ts.Node;
     readonly spread: boolean;

@@ -6705,6 +6705,7 @@ class ProgramEmitter {
         const inner = this.unwrapNativeHeld(spelled.held);
         if (heldEquals(inner, spelled.held)) return spelled;
         return {
+            ...this.borrowedElement(spelled, inner, node),
             cpp: this.convertSpelled(spelled, inner, node),
             held: inner,
         };
@@ -6717,6 +6718,7 @@ class ProgramEmitter {
         const { element, ...rest } = spelled;
         return {
             ...rest,
+            ...this.borrowedElement(spelled, inner, node),
             cpp: this.convertSpelled(spelled, inner, node),
             held: inner,
         };
@@ -6925,11 +6927,22 @@ class ProgramEmitter {
                 from === "value" &&
                 heldEquals(present(source.held), present(to))
             )
-                return this.conversion(source.cpp, source.held, to, node);
+                return this.conversion(
+                    source.cpp,
+                    source.held,
+                    to,
+                    node,
+                    undefined,
+                    source.element,
+                );
         }
         const converted = this.conversion(cpp, from, to, node, absent, element);
         if (known && converted.length <= REVERSIBLE_CHARACTERS)
-            this.conversions.set(converted, { cpp, held: from });
+            this.conversions.set(converted, {
+                cpp,
+                held: from,
+                ...(element ? { element } : {}),
+            });
         return converted;
     }
 
@@ -6948,7 +6961,7 @@ class ProgramEmitter {
     /** What each short conversion to or from a dynamic value was made of, by its C++. */
     private readonly conversions = new Map<
         string,
-        { readonly cpp: string; readonly held: Held }
+        Pick<Spelled, "cpp" | "held" | "element">
     >();
 
     /** A native value just boxed, before its box; another as it is. */
@@ -11844,6 +11857,11 @@ class ProgramEmitter {
                 ? natural.absent
                 : undefined;
         const targetOptional = optionalOf(kind);
+        // An element's read boxed, then taken back as it was (`conversions`).
+        const source =
+            natural.held === "value"
+                ? this.conversions.get(natural.cpp)
+                : undefined;
         const throws =
             natural.throws === true ||
             (kind !== "value" &&
@@ -11866,6 +11884,9 @@ class ProgramEmitter {
                       : this.convertSpelled(natural, kind, expression.node),
             held: kind,
             ...this.borrowedElement(natural, kind, expression.node),
+            ...(source?.element && heldEquals(source.held, kind)
+                ? { element: source.element }
+                : {}),
             ...(absent !== undefined ? { absent } : {}),
             ...(throws ? { throws: true as const } : {}),
             ...awaited,
@@ -21251,6 +21272,7 @@ class ProgramEmitter {
                     target,
                     node,
                     absentOfConstant(operand.constant),
+                    operand.element,
                 ),
             string: (operand) => this.stringOf(operand, node),
             number: (operand) => this.numeric(operand, node),
@@ -22569,6 +22591,9 @@ class ProgramEmitter {
                 cpp,
                 held: operand.held,
                 ...(operand.awaitNode ? { awaitNode: operand.awaitNode } : {}),
+                ...(operand.element && cpp === operand.cpp
+                    ? { element: operand.element }
+                    : {}),
                 spread: argument?.spread ?? false,
                 constant: argument ? constantOf(argument.value) : undefined,
                 ...(known !== UNKNOWN_AT_GENERATION &&
