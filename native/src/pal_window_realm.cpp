@@ -2494,6 +2494,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         std::shared_ptr<WindowPresenter> presenter;
         const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
         FrameRateProfile ui_frame_rate("ui-fps");
+        FrameRateProfile window_frame_rate("window-fps");
         // A frame budget or capture bounds the run: a clock that stops ticking fails it.
         WindowFrameClock compositor_clock(cpu_profile, capture_frame_count != 0 ||
                                                            frame_options.frame_budget() > 0);
@@ -3899,6 +3900,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         !did_present || canvas_readiness_pending || canvas_capture.has_value();
                     if (did_present) {
                         has_presented = true;
+                        window_frame_rate.complete(presented);
                         if (ui_frame_changed)
                             ui_frame_rate.complete(presented);
                         ui_geometry_upload_pending =

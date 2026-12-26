@@ -14,6 +14,7 @@ param(
     [string]$FreetypeRoot = "",
     [switch]$StaticRuntime,
     [switch]$MinSize,
+    [switch]$Speed,
     [switch]$EnableSvg,
     [ValidateRange(0, 1024)][int]$Jobs = 0,
     [string]$CMake = $env:CMAKE_COMMAND
@@ -31,12 +32,15 @@ if ($IosSdk) {
 } elseif ($IosArchitecture) { throw '-IosArchitecture requires -IosSdk.' }
 if ($StaticRuntime -and -not $IsWindows) { throw "-StaticRuntime selects the Windows shipping CRT." }
 if ($MinSize -and -not $IsLinux -and -not $IsMacOS) { throw "-MinSize selects Unix shipping; use -StaticRuntime on Windows." }
+if ($Speed -and -not $StaticRuntime) { throw "-Speed selects the optimization of -StaticRuntime." }
 $minimalBuild = $StaticRuntime -or $MinSize
 # Development keeps one complete artifact. Shipping selects SVG only when
 # the generated scene reaches ui:inline-svg.
 $rmlSvgEnabled = -not $minimalBuild -or $EnableSvg
 $rmlSvgSetting = if ($rmlSvgEnabled) { "ON" } else { "OFF" }
 $staticSuffix = if ($EnableSvg) { "-static-svg" } else { "-static" }
+# The artifact of a build compiled for speed (BBLITE_MINSIZE_CODE=OFF).
+if ($Speed) { $staticSuffix += "-speed" }
 if (-not $Workspace) {
     $Workspace = if ($minimalBuild) {
         ".cache\rmlui$staticSuffix"
@@ -135,10 +139,11 @@ $configureArguments = @(
     "-DRMLUI_INSTALL_RUNTIME_DEPENDENCIES=OFF"
 )
 if ($StaticRuntime) {
+    $optimization = if ($Speed) { "/O2 /Ob2" } else { "/O1 /Ob1" }
     $configureArguments += @(
         '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>',
-        '-DCMAKE_CXX_FLAGS_RELEASE=/O1 /Ob1 /DNDEBUG /Gw /GL',
-        '-DCMAKE_C_FLAGS_RELEASE=/O1 /Ob1 /DNDEBUG /Gw /GL'
+        "-DCMAKE_CXX_FLAGS_RELEASE=$optimization /DNDEBUG /Gw /GL",
+        "-DCMAKE_C_FLAGS_RELEASE=$optimization /DNDEBUG /Gw /GL"
     )
 }
 # The development artifact is built with the compiler the development

@@ -911,7 +911,12 @@ option(
     "Enable link-time optimization in BBLITE_MINSIZE builds"
     ON
 )
-if(BBLITE_MINSIZE)
+option(
+    BBLITE_MINSIZE_CODE
+    "Compile BBLITE_MINSIZE builds for size; OFF keeps their trimmed dependencies and compiles for speed"
+    ON
+)
+if(BBLITE_MINSIZE AND BBLITE_MINSIZE_CODE)
     # The link-time optimization switches of each toolchain, empty when
     # BBLITE_MINSIZE_LTO is off.
     set(BBLITE_LTO_COMPILE "")
@@ -1006,6 +1011,11 @@ if(MSVC)
     # address space explicitly; pages remain demand-committed. One option
     # for both Microsoft-ABI compilers, whose linker is the same.
     target_link_options(bblite_native PRIVATE /STACK:8388608)
+    # A shipped application opens no console window of its own. Its output still
+    # reaches a caller that redirects it, and `main` stays the entry point.
+    if(BBLITE_MINSIZE)
+        target_link_options(bblite_native PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+    endif()
 endif()
 
 # Every prebuilt dependency artifact this tree consumes must carry the source
@@ -1102,16 +1112,24 @@ if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID MATCH
     if(BBLITE_NATIVE_CACHE_ACTIVE)
         set(BBLITE_SHARED_PCH ON)
     else()
+        if(BBLITE_PCH_EXCEPTION_TYPES)
+            # The record is force-included in the unit that creates the PCH too,
+            # before the types it names: it is empty until the PCH is loaded.
+            set(_bblite_pch_loaded "${CMAKE_CURRENT_BINARY_DIR}/bblite_pch_loaded.hpp")
+            file(CONFIGURE OUTPUT "${_bblite_pch_loaded}" CONTENT "#define BBLITE_PCH_LOADED 1\n")
+            list(APPEND BBLITE_PCH_HEADERS "${_bblite_pch_loaded}")
+        endif()
         target_precompile_headers(bblite_pal_common PRIVATE ${BBLITE_PCH_HEADERS})
         target_precompile_headers(bblite_native REUSE_FROM bblite_pal_common)
         if(BBLITE_PCH_EXCEPTION_TYPES)
-            set(_bblite_exc_text "// Forced-include exception copy-constructor record for clang-cl PCH.\n")
+            set(_bblite_exc_text "// Forced-include exception copy-constructor record for clang-cl PCH.\n#ifdef BBLITE_PCH_LOADED\n")
             set(_bblite_exc_index 0)
             foreach(_bblite_exc_type IN LISTS BBLITE_PCH_EXCEPTION_TYPES)
                 string(APPEND _bblite_exc_text
                     "inline void bblite_pch_thrown_${_bblite_exc_index}(const ${_bblite_exc_type}& value) { throw value; }\n")
                 math(EXPR _bblite_exc_index "${_bblite_exc_index} + 1")
             endforeach()
+            string(APPEND _bblite_exc_text "#endif\n")
             set(_bblite_exc_file "${CMAKE_CURRENT_BINARY_DIR}/bblite_pch_exceptions.hpp")
             set(_bblite_exc_existing "")
             if(EXISTS "${_bblite_exc_file}")
