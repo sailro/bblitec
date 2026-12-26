@@ -24,6 +24,9 @@ const TESTED: ReadonlySet<string> = new Set<Tested>([
     "boolean",
     "bigint",
 ]);
+/** What a test leaves a value to be: of one of these kinds. */
+type Proof = ReadonlySet<Tested | "null" | "undefined">;
+
 /** The library's own tests that answer true to a number alone. */
 const NUMBER_TESTS: ReadonlySet<string> = new Set([
     "isFinite",
@@ -36,17 +39,21 @@ const skipParentheses = (node: ts.Expression): ts.Expression =>
         ? skipParentheses(node.expression)
         : node;
 
-/** The property a node names by a constant key, and the object it reads it of. */
+/** The property a node names by a constant key, and the object it reads it of; `chained`, by an optional chain too. */
 function propertyOf(
     node: ts.Node,
+    chained = false,
 ): { readonly object: ts.Expression; readonly name: string } | undefined {
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken)
+    if (
+        ts.isPropertyAccessExpression(node) &&
+        (chained || !node.questionDotToken)
+    )
         return {
             object: skipParentheses(node.expression),
             name: node.name.text,
         };
     return ts.isElementAccessExpression(node) &&
-        !node.questionDotToken &&
+        (chained || !node.questionDotToken) &&
         ts.isStringLiteralLike(node.argumentExpression)
         ? {
               object: skipParentheses(node.expression),
@@ -56,8 +63,8 @@ function propertyOf(
 }
 
 export class TestedReads {
-    private readonly known = new WeakMap<ts.Node, Tested | null>();
-    private readonly predicates = new Map<ts.Node, Tested | null>();
+    private readonly known = new WeakMap<ts.Node, Proof | null>();
+    private readonly predicates = new Map<ts.Node, Proof | null>();
     /** The variables the program assigns, and the properties each function does, by name. */
     private readonly assigned = new WeakMap<ts.Node, ReadonlySet<string>>();
 
@@ -78,6 +85,17 @@ export class TestedReads {
 
     /** The primitive kind a test proves `value` of, undefined where none does. */
     kind(value: IrExpression): Tested | undefined {
+        const [kind, ...others] = this.kinds(value) ?? [];
+        return kind !== undefined &&
+            others.length === 0 &&
+            kind !== "null" &&
+            kind !== "undefined"
+            ? kind
+            : undefined;
+    }
+
+    /** The kinds a test proves `value` of one of (`v === null || typeof v === "string"`), undefined where none does. */
+    kinds(value: IrExpression): Proof | undefined {
         if (value.kind !== "local" && value.kind !== "property")
             return undefined;
         if (value.kind === "local" && value.local.reassigned) return undefined;
@@ -98,17 +116,20 @@ export class TestedReads {
         return known ?? undefined;
     }
 
-    /** Whether two expressions read the same variable, or the same property of it. */
-    private same(left: ts.Expression, right: ts.Expression): boolean {
-        if (ts.isIdentifier(left))
+    /**
+     * Whether what a test asks of is the variable `read` reads, or the same
+     * property of it: `a?.b` is `a.b` wherever that read answers.
+     */
+    private same(asked: ts.Expression, read: ts.Expression): boolean {
+        if (ts.isIdentifier(asked))
             return (
-                ts.isIdentifier(right) &&
-                left.text === right.text &&
-                declaredSymbol(this.checker, left) ===
-                    declaredSymbol(this.checker, right)
+                ts.isIdentifier(read) &&
+                asked.text === read.text &&
+                declaredSymbol(this.checker, asked) ===
+                    declaredSymbol(this.checker, read)
             );
-        const one = propertyOf(left);
-        const other = propertyOf(right);
+        const one = propertyOf(asked, true);
+        const other = propertyOf(read);
         return (
             !!one &&
             !!other &&
@@ -178,8 +199,8 @@ export class TestedReads {
         return known;
     }
 
-    /** The kind the tests that ran before `read` prove it of. */
-    private provenAt(read: ts.Expression): Tested | undefined {
+    /** The kinds the tests that ran before `read` prove it of. */
+    private provenAt(read: ts.Expression): Proof | undefined {
         const scope = functionOwner(read);
         if (this.changes(read, scope)) return undefined;
         const variable = ts.isIdentifier(read);
@@ -193,7 +214,7 @@ export class TestedReads {
             const proof = this.before(read, child, at);
             if (proof)
                 return variable || !this.changedSince(proof.test, read, scope)
-                    ? proof.kind
+                    ? proof.kinds
                     : undefined;
         }
         return undefined;
@@ -299,15 +320,15 @@ export class TestedReads {
         );
     }
 
-    /** The kind proven of `read` by what runs in `at` before its part `child`, and the test that proves it. */
+    /** The kinds proven of `read` by what runs in `at` before its part `child`, and the test that proves it. */
     private before(
         read: ts.Expression,
         child: ts.Node,
         at: ts.Node,
-    ): { readonly kind: Tested; readonly test: ts.Expression } | undefined {
+    ): { readonly kinds: Proof; readonly test: ts.Expression } | undefined {
         const proof = (test: ts.Expression, truth: boolean) => {
-            const kind = this.proves(test, truth, read);
-            return kind && { kind, test };
+            const kinds = this.proves(test, truth, read);
+            return kinds && { kinds, test };
         };
         if (ts.isBinaryExpression(at) && at.right === child)
             return at.operatorToken.kind ===
@@ -333,12 +354,12 @@ export class TestedReads {
         return undefined;
     }
 
-    /** The kind `test`, having answered `truth`, proves `read` of. */
+    /** The kinds `test`, having answered `truth`, proves `read` of. */
     private proves(
         test: ts.Expression,
         truth: boolean,
         read: ts.Expression,
-    ): Tested | undefined {
+    ): Proof | undefined {
         const node = skipParentheses(test);
         if (
             ts.isPrefixUnaryExpression(node) &&
@@ -353,19 +374,23 @@ export class TestedReads {
                 // Each part answered so, or only one of them did.
                 if (both === truth)
                     return left ?? this.proves(node.right, truth, read);
-                return left && left === this.proves(node.right, truth, read)
-                    ? left
-                    : undefined;
+                const right = left && this.proves(node.right, truth, read);
+                return right && new Set([...left, ...right]);
             }
             const equality = equalityOperator(operator);
+            if (!equality || equality.negated === truth) return undefined;
             const asked = skipParentheses(node.left);
-            return equality &&
-                equality.negated !== truth &&
-                ts.isTypeOfExpression(asked) &&
+            if (this.same(asked, read)) {
+                const absent = absentKind(skipParentheses(node.right));
+                return absent && !equality.loose
+                    ? new Set([absent])
+                    : undefined;
+            }
+            return ts.isTypeOfExpression(asked) &&
                 this.same(skipParentheses(asked.expression), read) &&
                 ts.isStringLiteralLike(node.right) &&
                 TESTED.has(node.right.text)
-                ? (node.right.text as Tested)
+                ? new Set([node.right.text as Tested])
                 : undefined;
         }
         if (!truth || !ts.isCallExpression(node)) return undefined;
@@ -380,7 +405,7 @@ export class TestedReads {
             callee.expression.text === "Number"
         )
             return at === 0 && NUMBER_TESTS.has(callee.name.text)
-                ? "number"
+                ? new Set(["number"])
                 : undefined;
         const declaration =
             this.checker.getResolvedSignature(node)?.declaration;
@@ -393,11 +418,11 @@ export class TestedReads {
             : undefined;
     }
 
-    /** The kind a function that returns true proves its `parameter` of. */
+    /** The kinds a function that returns true proves its `parameter` of. */
     private predicate(
         parameter: ts.ParameterDeclaration,
         name: ts.Identifier,
-    ): Tested | undefined {
+    ): Proof | undefined {
         const known = this.predicates.get(parameter);
         if (known !== undefined) return known ?? undefined;
         this.predicates.set(parameter, null);
@@ -411,13 +436,22 @@ export class TestedReads {
                 : only && others.length === 0 && ts.isReturnStatement(only)
                   ? only.expression
                   : undefined;
-        const kind =
+        const kinds =
             returned && !this.assignments(fn).has(name.text)
                 ? this.proves(returned, true, name)
                 : undefined;
-        this.predicates.set(parameter, kind ?? null);
-        return kind;
+        this.predicates.set(parameter, kinds ?? null);
+        return kinds;
     }
+}
+
+/** The absent value a node names. */
+function absentKind(node: ts.Expression): "null" | "undefined" | undefined {
+    return node.kind === ts.SyntaxKind.NullKeyword
+        ? "null"
+        : ts.isIdentifier(node) && node.text === "undefined"
+          ? "undefined"
+          : undefined;
 }
 
 /** Whether nothing after `statement` runs once it did. */
