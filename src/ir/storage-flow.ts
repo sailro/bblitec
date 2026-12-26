@@ -2,6 +2,7 @@ import ts from "typescript";
 
 import { isStaticMember } from "../compiler/class-members.js";
 import { pinnedMatrix } from "../compiler/data-types.js";
+import { LIBRARY_CALL_FACTS } from "../compiler/library-call-facts.js";
 import { declaredInDefaultLibrary, libraryName } from "../compiler/symbols.js";
 import { keyIndex } from "../compiler/syntax.js";
 import { namedFields } from "./literals.js";
@@ -172,10 +173,10 @@ const NUMERIC_OPERATORS: ReadonlySet<string> = new Set([
 function nativeAsyncCandidates(
     program: IrProgram,
     checker: ts.TypeChecker,
-): {
-    readonly awaitedOnly: ReadonlySet<IrFunction>;
-    readonly nativeAsync: ReadonlySet<IrFunction>;
-} {
+): Pick<
+    StorageFlowResult,
+    "awaited" | "awaitedOnly" | "nativeAsync" | "returnsPromise"
+> {
     const awaited = new Set<IrExpression>();
     const called: [IrExpression & { kind: "call" }, IrFunction][] = [];
     const closureHeld = new Set<IrFunction>();
@@ -265,7 +266,7 @@ function nativeAsyncCandidates(
     const awaitedOnly = new Set(
         [...nativeAsync].filter((fn) => !heldAsValue.has(fn)),
     );
-    return { awaitedOnly, nativeAsync };
+    return { awaited, awaitedOnly, nativeAsync, returnsPromise };
 }
 
 /**
@@ -330,13 +331,34 @@ function testedValues(program: IrProgram): Set<object> {
     return tested;
 }
 
+/** A local declared with a value, and that value. */
+type Declaration = readonly [IrLocal, IrExpression];
+
+/** The program's locals declared with a value, in its order. */
+function declarationsOf(program: IrProgram): readonly Declaration[] {
+    const declarations: Declaration[] = [];
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "declare" && statement.initializer)
+                    declarations.push([statement.local, statement.initializer]);
+            },
+        );
+    return declarations;
+}
+
 /**
  * The `for...of` locals the program reads only at index 0 or 1 (`for
  * (const [key, value] of map)`), directly or through one local its read
  * declares (the destructuring's), each with the iterable its loop takes:
  * over a native map, a copy of each entry's key and value.
  */
-function mapEntryLoops(program: IrProgram): Map<IrLocal, IrExpression> {
+function mapEntryLoops(
+    program: IrProgram,
+    declarations: readonly Declaration[],
+): Map<IrLocal, IrExpression> {
     const loops = new Map<IrLocal, IrExpression>();
     const indexed = new Set<IrExpression>();
     // Each local declared with a loop local's read, and that read.
@@ -362,26 +384,13 @@ function mapEntryLoops(program: IrProgram): Map<IrLocal, IrExpression> {
                     loops.set(statement.local, statement.iterable);
             },
         );
-    for (const fn of program.functions)
-        walkFunction(
-            fn,
-            () => undefined,
-            (statement) => {
-                const read =
-                    statement.kind === "declare" && statement.initializer
-                        ? unview(statement.initializer)
-                        : undefined;
-                if (
-                    statement.kind === "declare" &&
-                    read?.kind === "local" &&
-                    loops.has(read.local) &&
-                    plain(statement.local)
-                ) {
-                    aliases.set(statement.local, read.local);
-                    aliasReads.add(read);
-                }
-            },
-        );
+    for (const [local, initializer] of declarations) {
+        const read = unview(initializer);
+        if (read.kind === "local" && loops.has(read.local) && plain(local)) {
+            aliases.set(local, read.local);
+            aliasReads.add(read);
+        }
+    }
     const entries = new Map(loops);
     for (const [alias, loop] of aliases) {
         const iterable = loops.get(loop);
@@ -566,26 +575,18 @@ const ARRAY_STORES: ReadonlySet<string> = new Set([
     "unshift",
 ]);
 
-/** Library operations that neither keep, call nor change what they are given. */
-const KEEPING_NOTHING_INTRINSICS: ReadonlySet<string> = new Set([
-    "Array.isArray",
+/** Library methods that neither keep, call nor change what they are given. */
+const KEEPING_NOTHING_METHODS: ReadonlySet<string> = new Set([
     "Array.prototype.includes",
     "Array.prototype.indexOf",
     "Array.prototype.join",
     "Array.prototype.lastIndexOf",
-    "Boolean",
-    "JSON.stringify",
     "Map.prototype.clear",
     "Map.prototype.delete",
     "Map.prototype.has",
-    "Number",
-    "Object.hasOwn",
-    "Object.is",
-    "Object.isFrozen",
     "Set.prototype.clear",
     "Set.prototype.delete",
     "Set.prototype.has",
-    "String",
     "WeakMap.prototype.delete",
     "WeakMap.prototype.has",
     "WeakSet.prototype.delete",
@@ -595,8 +596,15 @@ const KEEPING_NOTHING_INTRINSICS: ReadonlySet<string> = new Set([
     "console.info",
     "console.log",
     "console.warn",
-    "structuredClone",
 ]);
+/** Whether a library operation neither keeps, calls nor changes what it is given. */
+const keepsNothing = (name: string): boolean => {
+    const facts = LIBRARY_CALL_FACTS.get(name);
+    return (
+        KEEPING_NOTHING_METHODS.has(name) ||
+        (facts?.arguments === "reads" && facts.result === "computed")
+    );
+};
 /**
  * Library operations and constructors that may change the objects they are
  * given or give them back (`Object.defineProperty`, `event.detail`): any
@@ -627,9 +635,14 @@ type FlowKey = IrExpression | IrLocal | IrPrivateName;
 export interface StorageFlowResult {
     /** The functions a call the flow follows, or code outside the program, may run: only their bodies flow. */
     readonly entered: ReadonlySet<IrFunction>;
+    /** What an `await` takes directly. */
+    readonly awaited: ReadonlySet<IrExpression>;
     readonly awaitedOnly: ReadonlySet<IrFunction>;
     readonly nativeAsync: ReadonlySet<IrFunction>;
+    /** The functions a `return` of which may give a promise. */
+    readonly returnsPromise: ReadonlySet<IrFunction>;
     readonly entryLoops: ReadonlyMap<IrLocal, IrExpression>;
+    /** What only a test reads (`testedValues`): it holds nothing together. */
     readonly tested: ReadonlySet<object>;
     readonly numericOperands: ReadonlySet<IrExpression>;
     readonly nodes: ReadonlyMap<FlowKey, FlowNode>;
@@ -763,7 +776,7 @@ export function reshapeAssignTargets(
  * locals declared with the result that type.
  */
 function outsideItsType(
-    program: IrProgram,
+    declarations: readonly Declaration[],
     checker: ts.TypeChecker,
 ): (value: IrExpression | IrLocal) => boolean {
     const locals = new Set<IrLocal>();
@@ -779,43 +792,42 @@ function outsideItsType(
                       read.type,
                   );
     };
-    for (const fn of program.functions)
-        walkFunction(
-            fn,
-            () => {},
-            (statement) => {
-                if (statement.kind !== "declare" || !statement.initializer)
-                    return;
-                const { declaration } = statement.local;
-                if (
-                    ts.isVariableDeclaration(declaration) &&
-                    !declaration.type &&
-                    outside(statement.initializer)
-                )
-                    locals.add(statement.local);
-            },
-        );
+    for (const [local, initializer] of declarations)
+        if (
+            ts.isVariableDeclaration(local.declaration) &&
+            !local.declaration.type &&
+            outside(initializer)
+        )
+            locals.add(local);
     return outside;
 }
 
-/**
- * Builds and solves the whole-program inclusion-based flow graph to a fixed
- * point, recording reshaped layouts, field slot stores, spreads, and site
- * maps for downstream representation and native-allocation analysis.
- */
+/** `solveStorageFlow` with all the storage analysis asks of it. */
 export function buildStorageFlow(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): StorageFlowResult {
-    const { awaitedOnly, nativeAsync } = nativeAsyncCandidates(
-        program,
-        checker,
-    );
-    const entryLoops = mapEntryLoops(program);
-    /** What only a test reads (`testedValues`): it holds nothing together. */
-    const tested = testedValues(program);
-    const numericOperands = lenientNumberReads(program, checker);
-    const isOutsideItsType = outsideItsType(program, checker);
+    return solveStorageFlow(program, checker).finish();
+}
+
+/**
+ * Builds and solves the whole-program inclusion-based flow graph to a fixed
+ * point: what each place holds, which is all a rewrite of the program asks.
+ * `finish` finds the rest, recording reshaped layouts, field slot stores,
+ * spreads, and site maps for downstream representation and native-allocation
+ * analysis.
+ */
+export function solveStorageFlow(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): Pick<StorageFlowResult, "nodes" | "fields"> & {
+    readonly finish: () => StorageFlowResult;
+} {
+    const asyncFacts = nativeAsyncCandidates(program, checker);
+    const { nativeAsync } = asyncFacts;
+    const declarations = declarationsOf(program);
+    const entryLoops = mapEntryLoops(program, declarations);
+    const isOutsideItsType = outsideItsType(declarations, checker);
     /** What a map entry's index 0 and index 1 read, by its loop's iterable (`entryLoops`). */
     const entryParts = new Map<IrExpression, readonly [FlowNode, FlowNode]>();
     const nodes = new Map<FlowKey, FlowNode>();
@@ -865,40 +877,34 @@ export function buildStorageFlow(
         }
     };
     /**
-     * What a place's type asks of an object. A read of a union narrowed to
-     * some of its members may give the others still: a call may have stored
-     * one since the test that narrowed it, but in a local no other function
-     * writes.
+     * What a place's type asks of an object, and whether the objects it holds
+     * are all the browser's or the engine's (`isHostType`). A read of a union
+     * narrowed to some of its members may give the others still: a call may
+     * have stored one since the test that narrowed it, but in a local no
+     * other function writes.
      */
-    const keyDemand = (key: FlowKey): ObjectDemand | undefined => {
-        if ("declaration" in key) return demandOf(key.type);
-        if (!("node" in key)) return undefined;
+    const toldBy = (
+        key: IrExpression | IrLocal,
+    ): {
+        readonly demand: ObjectDemand | undefined;
+        readonly host: boolean;
+    } => {
+        const told = (type: ts.Type | undefined, otherwise?: ts.Type) => ({
+            demand:
+                type && (demandOf(type) ?? (otherwise && demandOf(otherwise))),
+            host: isHostType(type ?? key.type),
+        });
+        if (!("node" in key)) return told(key.type);
         if (
             key.kind === "local" &&
             !(key.local.reassigned && key.local.captured)
         )
-            return demandOf(key.type) ?? demandOf(key.local.type);
+            return told(key.type, key.local.type);
         const declared = declaredReadType(key);
-        if (!declared) return undefined;
-        return (
-            demandOf(declared) ??
-            (declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
-                ? demandOf(key.type)
-                : undefined)
-        );
-    };
-    /** Whether the objects a place holds are all the browser's or the engine's (`isHostType`), as `keyDemand` reads its type. */
-    const hostKey = (key: FlowKey): boolean => {
-        if (!("type" in key)) return false;
-        const type =
-            "node" in key &&
-            !(
-                key.kind === "local" &&
-                !(key.local.reassigned && key.local.captured)
-            )
-                ? declaredReadType(key)
-                : key.type;
-        return isHostType(type ?? key.type);
+        const tells =
+            !declared ||
+            !(declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+        return told(declared, tells ? undefined : key.type);
     };
     /** Whether `type` is a call's that gives nothing, an optional one's (`f?.()`) too. */
     const isVoid = (type: ts.Type): boolean => {
@@ -911,19 +917,21 @@ export function buildStorageFlow(
             )
         );
     };
-    const node = (key: FlowKey): FlowNode => {
-        return memo(nodes, key, () => {
-            const typed = !("type" in key) || !isOutsideItsType(key);
+    const node = (key: FlowKey): FlowNode =>
+        memo(nodes, key, () => {
+            if (!("type" in key)) return new FlowNode();
+            const typed = !isOutsideItsType(key);
+            const { demand, host } = toldBy(key);
+            const read = "node" in key;
             const made = new FlowNode(
-                typed ? keyDemand(key) : undefined,
-                "node" in key,
-                typed && "type" in key ? shapeOf(key.type) : undefined,
-                hostKey(key),
+                typed ? demand : undefined,
+                read,
+                typed ? shapeOf(key.type) : undefined,
+                host,
             );
-            if ("node" in key && isVoid(key.type)) made.unread = true;
+            if (read && isVoid(key.type)) made.unread = true;
             return made;
         });
-    };
     const field = (layout: IrLayout, name: string): FlowNode => {
         const key = `${layout.id}.${name}`;
         return memo(fields, key, () => {
@@ -2330,6 +2338,12 @@ export function buildStorageFlow(
             settle(returned(fn), site.element);
             return site;
         });
+    /** The promise the direct call `at` of a native async function gives. */
+    const awaitedPromise = (at: ts.Node, fn: IrFunction): PromiseSite => {
+        const site = promiseSite(at, fn);
+        flow(returned(fn), site.element);
+        return site;
+    };
 
     const generators = new Map<IrFunction, IteratorSite>();
     const generatorSite = (fn: IrFunction): IteratorSite =>
@@ -2422,13 +2436,14 @@ export function buildStorageFlow(
     /**
      * Binds a call's arguments to `fn`'s parameters and its result to
      * `result`; an async function's result is its promise, which settles
-     * to what it returns.
+     * to what it returns: `promise`, by default the one of every dynamic call.
      */
     const call = (
         fn: IrFunction,
         args: readonly FlowNode[],
         result: FlowNode,
         self?: FlowNode,
+        promise = asyncPromise,
     ): void => {
         enter(fn);
         fn.parameters.forEach((parameter, index) => {
@@ -2445,7 +2460,7 @@ export function buildStorageFlow(
         if (relays(fn)) relayed(fn, args, result);
         else if (!fn.async) flow(returned(fn), result);
         if (fn.generator) add(result, generatorSite(fn));
-        else if (fn.async) add(result, asyncPromise(fn));
+        else if (fn.async) add(result, promise(fn));
         if (self && takesReceiver(fn)) flow(self, receiver(fn));
     };
     /** Whether a function reads the object it is called on: one that does not holds no two together. */
@@ -3604,28 +3619,16 @@ export function buildStorageFlow(
     ): void {
         switch (target.kind) {
             case "function":
-                if (
-                    target.function.async &&
-                    nativeAsync.has(target.function) &&
-                    at.kind === "call" &&
-                    !at.optional
-                ) {
-                    const site = promiseSite(at.node, target.function);
-                    call(
-                        target.function,
-                        args,
-                        new FlowNode(),
-                        target.receiver && expression(target.receiver, fn),
-                    );
-                    flow(returned(target.function), site.element);
-                    add(result, site);
-                    return;
-                }
                 call(
                     target.function,
                     args,
                     result,
                     target.receiver && expression(target.receiver, fn),
+                    nativeAsync.has(target.function) &&
+                        at.kind === "call" &&
+                        !at.optional
+                        ? (called) => awaitedPromise(at.node, called)
+                        : undefined,
                 );
                 return;
             case "keyed-method":
@@ -4374,7 +4377,7 @@ export function buildStorageFlow(
                 return;
             }
         }
-        if (KEEPING_NOTHING_INTRINSICS.has(name)) markUnknown(result);
+        if (keepsNothing(name)) markUnknown(result);
         else if (self && ITERATOR_INTRINSICS.test(name))
             iterators.set(at, { name, container: self });
         else if (engineReads(at)) {
@@ -4637,179 +4640,188 @@ export function buildStorageFlow(
         drain();
     }
 
-    // `Object.assign(target, ...sources)` reshapes `target` unless every source
-    // is a non-spread, non-reshaped literal layout whose own keys (and concrete
-    // checked type's keys, with no index signature or top/generic type) are
-    // already own keys of `target`. Run to a fixed point because reshaping a
-    // source can reshape a downstream target.
-    const spreadLayouts = new Set(spreads.map(([layout]) => layout));
-    const UNSAFE_ASSIGN_SOURCE_FLAGS =
-        ts.TypeFlags.Any |
-        ts.TypeFlags.Unknown |
-        ts.TypeFlags.NonPrimitive |
-        ts.TypeFlags.TypeParameter |
-        ts.TypeFlags.Conditional |
-        ts.TypeFlags.IndexedAccess |
-        ts.TypeFlags.Substitution;
-    const sourceTypeFitsTarget = (
-        type: ts.Type,
-        targetFieldNames: ReadonlySet<string>,
-    ): boolean => {
-        const members = presentMembers(type);
-        if (members.length === 0) return false;
-        return members.every((member) => {
-            if (member.flags & UNSAFE_ASSIGN_SOURCE_FLAGS) return false;
-            if (
-                checker.getIndexTypeOfType(member, ts.IndexKind.String) ||
-                checker.getIndexTypeOfType(member, ts.IndexKind.Number)
-            )
-                return false;
-            const props = checker.getPropertiesOfType(member);
-            return (
-                props.length > 0 &&
-                props.every((prop) => targetFieldNames.has(prop.getName()))
-            );
-        });
-    };
-    // A target whose type names all its properties takes what a call gives it by name.
-    const assignedByName = new Set<IrLayout>();
-    reshapeAssignTargets(
-        objectAssigns,
-        reshaped,
-        (layout, why) => {
-            if (closed(layout)) assignedByName.add(layout);
-            else reshaped.set(layout, why);
-        },
-        (target, source, literals) => {
-            const targetFieldNames = new Set(target.fields.map((f) => f.name));
-            return (
-                sourceTypeFitsTarget(source.type, targetFieldNames) &&
-                literals.every(
-                    (s) =>
-                        !spreadLayouts.has(s) &&
-                        lacking(s).length === 0 &&
-                        s.fields.every((f) => targetFieldNames.has(f.name)),
+    return { nodes, fields, finish };
+
+    /** What only the storage analysis asks of the solved graph. */
+    function finish(): StorageFlowResult {
+        // `Object.assign(target, ...sources)` reshapes `target` unless every source
+        // is a non-spread, non-reshaped literal layout whose own keys (and concrete
+        // checked type's keys, with no index signature or top/generic type) are
+        // already own keys of `target`. Run to a fixed point because reshaping a
+        // source can reshape a downstream target.
+        const spreadLayouts = new Set(spreads.map(([layout]) => layout));
+        const UNSAFE_ASSIGN_SOURCE_FLAGS =
+            ts.TypeFlags.Any |
+            ts.TypeFlags.Unknown |
+            ts.TypeFlags.NonPrimitive |
+            ts.TypeFlags.TypeParameter |
+            ts.TypeFlags.Conditional |
+            ts.TypeFlags.IndexedAccess |
+            ts.TypeFlags.Substitution;
+        const sourceTypeFitsTarget = (
+            type: ts.Type,
+            targetFieldNames: ReadonlySet<string>,
+        ): boolean => {
+            const members = presentMembers(type);
+            if (members.length === 0) return false;
+            return members.every((member) => {
+                if (member.flags & UNSAFE_ASSIGN_SOURCE_FLAGS) return false;
+                if (
+                    checker.getIndexTypeOfType(member, ts.IndexKind.String) ||
+                    checker.getIndexTypeOfType(member, ts.IndexKind.Number)
                 )
-            );
-        },
-    );
+                    return false;
+                const props = checker.getPropertiesOfType(member);
+                return (
+                    props.length > 0 &&
+                    props.every((prop) => targetFieldNames.has(prop.getName()))
+                );
+            });
+        };
+        // A target whose type names all its properties takes what a call gives it by name.
+        const assignedByName = new Set<IrLayout>();
+        reshapeAssignTargets(
+            objectAssigns,
+            reshaped,
+            (layout, why) => {
+                if (closed(layout)) assignedByName.add(layout);
+                else reshaped.set(layout, why);
+            },
+            (target, source, literals) => {
+                const targetFieldNames = new Set(
+                    target.fields.map((f) => f.name),
+                );
+                return (
+                    sourceTypeFitsTarget(source.type, targetFieldNames) &&
+                    literals.every(
+                        (s) =>
+                            !spreadLayouts.has(s) &&
+                            lacking(s).length === 0 &&
+                            s.fields.every((f) => targetFieldNames.has(f.name)),
+                    )
+                );
+            },
+        );
 
-    for (const layout of assignedByName) storedByName(layout);
+        for (const layout of assignedByName) storedByName(layout);
 
-    for (const place of foreign) {
-        place.foreign = true;
-        for (const target of place.targets ?? []) foreign.add(target);
-    }
-
-    /** The places of the containers and structs, each with the type that says what it holds. */
-    function* statedPlaces(): Iterable<readonly [FlowNode, ts.Type]> {
-        for (const site of sites.values()) {
-            const type = arraySiteElementType(checker, site);
-            if (type) yield [site.element, type];
+        for (const place of foreign) {
+            place.foreign = true;
+            for (const target of place.targets ?? []) foreign.add(target);
         }
-        for (const site of dictionarySites.values()) {
-            const type = dictionaryValueType(checker, site);
-            if (type) yield [site.element, type];
-        }
-        for (const layout of program.layouts)
-            for (const { name, type } of layout.fields) {
-                const place = fields.get(`${layout.id}.${name}`);
-                if (place) yield [place, type];
+
+        /** The places of the containers and structs, each with the type that says what it holds. */
+        function* statedPlaces(): Iterable<readonly [FlowNode, ts.Type]> {
+            for (const site of sites.values()) {
+                const type = arraySiteElementType(checker, site);
+                if (type) yield [site.element, type];
             }
-    }
-    /** The places of what the containers hold. */
-    function* elementPlaces(): Iterable<FlowNode> {
-        for (const site of [
-            ...sites.values(),
-            ...dictionarySites.values(),
-            ...setSites.values(),
-            ...mapSites.values(),
-        ]) {
-            yield site.element;
-            if ("keys" in site && typeof site.keys === "object")
-                yield site.keys.element;
+            for (const site of dictionarySites.values()) {
+                const type = dictionaryValueType(checker, site);
+                if (type) yield [site.element, type];
+            }
+            for (const layout of program.layouts)
+                for (const { name, type } of layout.fields) {
+                    const place = fields.get(`${layout.id}.${name}`);
+                    if (place) yield [place, type];
+                }
         }
-        for (const { slots } of sites.values()) yield* slots?.values() ?? [];
+        /** The places of what the containers hold. */
+        function* elementPlaces(): Iterable<FlowNode> {
+            for (const site of [
+                ...sites.values(),
+                ...dictionarySites.values(),
+                ...setSites.values(),
+                ...mapSites.values(),
+            ]) {
+                yield site.element;
+                if ("keys" in site && typeof site.keys === "object")
+                    yield site.keys.element;
+            }
+            for (const { slots } of sites.values())
+                yield* slots?.values() ?? [];
+        }
+        followAbsences(
+            nodes,
+            returns,
+            settled,
+            [...sites.values()]
+                .filter(keepsHoles)
+                .map(({ element }) => element),
+            [...statedPlaces()],
+            elementPlaces(),
+        );
+
+        // A function's layouts are those its calls return.
+        const storedNode = (value: IrStored): FlowNode | undefined =>
+            "body" in value
+                ? returns.get(value)
+                : "layout" in value && "field" in value
+                  ? fields.get(`${value.layout.id}.${value.field.name}`)
+                  : nodes.get(value);
+
+        return {
+            entered,
+            records: new Set(records.keys()),
+            removed,
+            assignedByName,
+            ...asyncFacts,
+            entryLoops,
+            tested: testedValues(program),
+            numericOperands: lenientNumberReads(program, checker),
+            nodes,
+            fields,
+            givenProperties: [...givenProperties.values()].flatMap(
+                ({ named, rest }) => [rest, ...named.values()],
+            ),
+            returns,
+            receivers,
+            sites,
+            typedSites,
+            dictionarySites,
+            ownWindow,
+            setSites,
+            mapSites,
+            jsonSites,
+            parsedTypes,
+            promiseSites,
+            storesOf: (layout, name) => {
+                const slot = fields.get(`${layout.id}.${name}`);
+                return (slot && slotStores.get(slot)) ?? [];
+            },
+            reshaped,
+            // One holding what each such place admits narrows to it there; any
+            // other holds values the analysis does not see.
+            untold: new Set(
+                [...declinedBy].flatMap(([from, readers]) =>
+                    [...readers].every((into) => {
+                        const admitted = new Set(into.values);
+                        return from.values.some((value) => admitted.has(value));
+                    })
+                        ? []
+                        : [from],
+                ),
+            ),
+            redefined,
+            misassigned,
+            // One some of its objects meet narrows to them.
+            misnamed: new Set([
+                ...mistyped,
+                ...[...assertions].flatMap(([result, { viewed, misnames }]) =>
+                    misnames && (result.mistyped || result.values.length === 0)
+                        ? [viewed]
+                        : [],
+                ),
+            ]),
+            spreads,
+            objectAssigns,
+            field,
+            lacking,
+            storedNames,
+            fieldsOf,
+            fieldType,
+            keyedFields,
+            storedNode,
+        };
     }
-    followAbsences(
-        nodes,
-        returns,
-        settled,
-        [...sites.values()].filter(keepsHoles).map(({ element }) => element),
-        [...statedPlaces()],
-        elementPlaces(),
-    );
-
-    // A function's layouts are those its calls return.
-    const storedNode = (value: IrStored): FlowNode | undefined =>
-        "body" in value
-            ? returns.get(value)
-            : "layout" in value && "field" in value
-              ? fields.get(`${value.layout.id}.${value.field.name}`)
-              : nodes.get(value);
-
-    return {
-        entered,
-        records: new Set(records.keys()),
-        removed,
-        assignedByName,
-        awaitedOnly,
-        nativeAsync,
-        entryLoops,
-        tested,
-        numericOperands,
-        nodes,
-        fields,
-        givenProperties: [...givenProperties.values()].flatMap(
-            ({ named, rest }) => [rest, ...named.values()],
-        ),
-        returns,
-        receivers,
-        sites,
-        typedSites,
-        dictionarySites,
-        ownWindow,
-        setSites,
-        mapSites,
-        jsonSites,
-        parsedTypes,
-        promiseSites,
-        storesOf: (layout, name) => {
-            const slot = fields.get(`${layout.id}.${name}`);
-            return (slot && slotStores.get(slot)) ?? [];
-        },
-        reshaped,
-        // One holding what each such place admits narrows to it there; any
-        // other holds values the analysis does not see.
-        untold: new Set(
-            [...declinedBy].flatMap(([from, readers]) =>
-                [...readers].every((into) => {
-                    const admitted = new Set(into.values);
-                    return from.values.some((value) => admitted.has(value));
-                })
-                    ? []
-                    : [from],
-            ),
-        ),
-        redefined,
-        misassigned,
-        // One some of its objects meet narrows to them.
-        misnamed: new Set([
-            ...mistyped,
-            ...[...assertions].flatMap(([result, { viewed, misnames }]) =>
-                misnames && (result.mistyped || result.values.length === 0)
-                    ? [viewed]
-                    : [],
-            ),
-        ]),
-        spreads,
-        objectAssigns,
-        field,
-        lacking,
-        storedNames,
-        fieldsOf,
-        fieldType,
-        keyedFields,
-        storedNode,
-    };
 }

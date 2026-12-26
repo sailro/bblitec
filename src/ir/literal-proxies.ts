@@ -32,7 +32,7 @@ import type {
 } from "./model.js";
 import { endedChain } from "./optional-links.js";
 import { unionMembers } from "../compiler/type-facts.js";
-import { buildStorageFlow, type StorageFlowResult } from "./storage-flow.js";
+import { solveStorageFlow, type StorageFlowResult } from "./storage-flow.js";
 import { isDictionarySite, isLayout } from "./storage-types.js";
 import { readsThis, rewriter, walkFunction } from "./walk.js";
 
@@ -217,7 +217,7 @@ export function spellLiteralProxies(
 ): void {
     const candidates = literalProxies(program, checker);
     if (candidates.length === 0) return;
-    const { nodes, fields } = buildStorageFlow(program, checker);
+    const { nodes, fields } = solveStorageFlow(program, checker);
     const byNode = new Map(
         candidates.map((each) => [each.construction.node, each]),
     );

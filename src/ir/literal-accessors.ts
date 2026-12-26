@@ -32,7 +32,7 @@ import type {
 } from "./model.js";
 import { memo } from "./memo.js";
 import { endedChain } from "./optional-links.js";
-import { buildStorageFlow } from "./storage-flow.js";
+import { solveStorageFlow } from "./storage-flow.js";
 import {
     engineHandleKind,
     isLayout,
@@ -139,7 +139,7 @@ export function callLiteralMembers(
         !someExpression(program, mayCallCollection)
     )
         return;
-    const { nodes } = buildStorageFlow(program, checker);
+    const { nodes } = solveStorageFlow(program, checker);
     const layoutsAt = (object: IrExpression): readonly IrLayout[] =>
         (nodes.get(object)?.values ?? []).filter(isLayout);
     const getterAt = (layout: IrLayout, name: string) =>

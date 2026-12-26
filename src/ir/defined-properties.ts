@@ -13,7 +13,7 @@ import {
     namedFields,
     usedLocals,
 } from "./literals.js";
-import { buildStorageFlow } from "./storage-flow.js";
+import { solveStorageFlow } from "./storage-flow.js";
 import { readsThis, walkFunction } from "./walk.js";
 import { frozenArgument, unview } from "./model.js";
 import type {
@@ -136,7 +136,7 @@ function writesOf(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): (layout: IrLayout, name: string, definedBy: IrExpression) => boolean {
-    const { nodes } = buildStorageFlow(program, checker);
+    const { nodes } = solveStorageFlow(program, checker);
     const writes: {
         readonly by: IrExpression;
         readonly object: IrExpression;
