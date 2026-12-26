@@ -3322,7 +3322,8 @@ export function solveStorageFlow(
                 break;
             case "array": {
                 const site = arraySite(value.node, value.made);
-                add(result, site);
+                // The literal is the array it makes, whatever its own type names.
+                hold(result, site);
                 const hasSpread = value.elements.some((each) => each.spread);
                 const elements = argumentNodes(value.elements);
                 if (!hasSpread) {

@@ -84,6 +84,12 @@ for (const save of saves) {
     );
 }
 
+// A list of anything holds a primitive beside another list.
+const inner: number[] = [2];
+const beside: unknown[] = [inner, 4];
+(beside[0] as unknown[]).push("t");
+console.log(inner.length, beside.length, JSON.stringify(beside));
+
 // One every object gives a number stays one.
 const own: Save[] = [{ level: 2, best: 1, seed: 1 }, { best: null, seed: 2 }];
 let sum = 0;
