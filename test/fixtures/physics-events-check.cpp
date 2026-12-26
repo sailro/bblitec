@@ -146,4 +146,26 @@ int main() {
     assert(stream.size() == 1 && stream[0].type == p::PhysicsCollisionEventType::finished);
     assert(stream[0].impulse == 0 && stream[0].collider_identity == contact.collider_identity);
     assert(stream[0].point_other == contact.point_other);
+
+    // A body created after its observer reports a real contact, by the instance it touches.
+    world.collision_callbacks.clear();
+    int reports = 0;
+    const double touching = TEST_THIN ? 1 : 0;
+    u::set_physics_body_transform(handle, ground, {touching * 10, 1.5, 0}, {0, 0, 0, 1});
+    const auto late = u::create_physics_body(handle, u::physics_node(bbl::MeshHandle{1}),
+                                             u::PhysicsMotionType::DYNAMIC, false);
+    u::set_physics_body_shape(handle, late, shape);
+    u::set_physics_body_mass(handle, late, 1);
+    u::set_physics_body_collision_events_enabled(handle, late, true);
+    u::on_physics_collision(handle, [&](const u::PhysicsCollisionInfo& info) {
+        ++reports;
+        const bool collides = info.collider == late;
+        assert(info.type == u::PhysicsCollisionType::STARTED && info.distance < 0);
+        assert((collides ? info.collided_against : info.collider) == ground);
+        assert((collides ? info.collider : info.collided_against) == late);
+        assert((collides ? info.collider_index : info.collided_against_index) == touching);
+        assert((collides ? info.collided_against_index : info.collider_index) == 0);
+    });
+    scene.before_render.front()(1000.0 / 60);
+    assert(reports == 1);
 }
