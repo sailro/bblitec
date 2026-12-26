@@ -1328,6 +1328,8 @@ interface ExecutableRunOptions {
     args?: readonly string[];
     env?: NodeJS.ProcessEnv;
     timeoutMs?: number;
+    /** Receives what a run that succeeds wrote to stderr. */
+    onStderr?: (text: string) => void;
 }
 
 function checkExecutableResult(
@@ -1365,13 +1367,15 @@ export function runFixtureExecutable(
         timeout: options.timeoutMs ?? 0,
         maxBuffer: 64 * 1024 * 1024,
     });
-    return checkExecutableResult(executable, {
+    const stdout = checkExecutableResult(executable, {
         status: result.status,
         signal: result.signal,
         stdout: result.stdout ?? "",
         stderr: result.stderr ?? "",
         ...(result.error ? { error: result.error } : {}),
     });
+    options.onStderr?.(result.stderr ?? "");
+    return stdout;
 }
 
 async function runFixtureExecutableAsync(
@@ -1450,6 +1454,71 @@ export function runLabSoundFixture(options: {
             SDL_AUDIODRIVER: "dummy",
             PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools.environment.PATH ?? ""}`,
         },
+    });
+}
+
+/**
+ * Compiles `test/fixtures/<name>-check.cpp`, which includes the Bullet PAL
+ * and the `physics.cpp` that `features` generate, in `artifacts/<name>`
+ * (`<name>-<variant>` for one of several builds of a fixture) with those
+ * features' physics macros, any further `flags`, and the generated `headers`
+ * it includes by file name, then runs it. Returns its stdout.
+ */
+export function runGeneratedPhysicsFixture(
+    tools: WindowsBuildTools,
+    name: string,
+    features: readonly Feature[],
+    options: {
+        variant?: string;
+        flags?: readonly string[];
+        headers?: Readonly<Record<string, string>>;
+        onStderr?: (text: string) => void;
+    } = {},
+): string {
+    const output = writeFixtureHeaders(
+        options.variant ? `${name}-${options.variant}` : name,
+        options.headers ?? {},
+    );
+    emitUpstreamGenerated(output, [
+        "core",
+        "camera:free",
+        "renderer:scene",
+        ...features,
+    ]);
+    const executable = join(output, "check.exe");
+    runNativeFixtureCompiler(tools, [
+        "/O2",
+        ...featureMacroFlags(
+            features.filter((feature) => feature.startsWith("physics:")),
+        ),
+        ...(options.flags ?? []),
+        `/Fo:${output}\\`,
+        `/Fe:${executable}`,
+        "/I",
+        "native/src",
+        "/I",
+        output,
+        "/I",
+        join(output, "upstream/include"),
+        "/I",
+        join(output, "upstream/src"),
+        `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
+        `test/fixtures/${name}-check.cpp`,
+        ...physicsBulletSiblingSources,
+        join(output, "upstream/src/scene_core.cpp"),
+        "/link",
+        `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
+        "BulletDynamics.lib",
+        "BulletCollision.lib",
+        "LinearMath.lib",
+    ]);
+    return runFixtureExecutable(executable, {
+        timeoutMs: 60000,
+        env: {
+            ...tools.environment,
+            PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools.environment.PATH ?? ""}`,
+        },
+        ...(options.onStderr ? { onStderr: options.onStderr } : {}),
     });
 }
 

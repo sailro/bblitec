@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
@@ -12,13 +10,10 @@ import {
     physicsHeightfieldModule,
 } from "../src/lowering/physics-heightfield-lowerer.js";
 import { importPinnedModuleWithExports } from "../src/pinned-shader-composer.js";
-import { emitUpstreamGenerated } from "../src/upstream-lower.js";
 import { UpstreamSourceStore } from "../src/upstream-source.js";
 import {
-    nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
-    physicsBulletSiblingSources,
-    runNativeFixtureCompiler,
+    runGeneratedPhysicsFixture,
 } from "./native-fixture.js";
 
 const store = new UpstreamSourceStore();
@@ -152,56 +147,20 @@ test(
             assert((result.data == std::vector<float>{${floats(expected.data)}}));
         }`);
             }
-        const output = resolve("artifacts/physics-heightfield");
-        mkdirSync(output, { recursive: true });
         // The fixture also drives a region's gravity, which is the
         // floating-origin module's arm.
-        emitUpstreamGenerated(output, [
-            "core",
-            "camera:free",
-            "renderer:scene",
-            "physics:world",
-            "physics:heightfield",
-            "physics:floating-origin",
-        ]);
-        writeFileSync(
-            join(output, "heightfield-ground-cases.inc"),
-            cases.join("\n"),
-        );
-        const executable = join(output, "check.exe");
-        runNativeFixtureCompiler(tools!, [
-            "/DBBLITE_PHYSICS_VIEWER=1",
-            "/O2",
-            "/DBBLITE_HAS_PHYSICS_HEIGHTFIELD=1",
-            "/DBBLITE_HAS_PHYSICS_FLOATING_ORIGIN=1",
-            `/Fo:${output}\\`,
-            `/Fe:${executable}`,
-            "/I",
-            "native/src",
-            "/I",
-            output,
-            "/I",
-            join(output, "upstream/include"),
-            "/I",
-            join(output, "upstream/src"),
-            `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
-            "test/fixtures/physics-heightfield-check.cpp",
-            ...physicsBulletSiblingSources,
-            join(output, "upstream/src/scene_core.cpp"),
-            "/link",
-            `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
-            "BulletDynamics.lib",
-            "BulletCollision.lib",
-            "LinearMath.lib",
-        ]);
-        const result = execFileSync(executable, {
-            encoding: "utf8",
-            env: {
-                ...tools!.environment,
-                PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools!.environment.PATH ?? ""}`,
+        const result = runGeneratedPhysicsFixture(
+            tools!,
+            "physics-heightfield",
+            ["physics:world", "physics:heightfield", "physics:floating-origin"],
+            {
+                flags: ["/DBBLITE_PHYSICS_VIEWER=1"],
+                headers: {
+                    "heightfield-ground-cases.inc": cases.join("\n"),
+                },
             },
-        });
+        );
         assert.match(result, /physics-heightfield: ok/);
-        writeFileSync(join(output, "measurements.txt"), result);
+        writeFileSync("artifacts/physics-heightfield/measurements.txt", result);
     },
 );
