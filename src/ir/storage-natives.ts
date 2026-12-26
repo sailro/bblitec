@@ -119,6 +119,9 @@ import {
     ownTypeAt,
 } from "./storage-types.js";
 
+/** A kind of primitive native code holds as itself. */
+type PrimitiveKind = ReturnType<typeof primitiveUnionMembers>[number];
+
 /** The value whose presence an expression asks: `typeof x`, `x ?? y`, `x === undefined`. */
 function presenceTested(value: IrExpression): IrExpression | undefined {
     if (value.kind === "unary" && value.operator === "typeof")
@@ -2851,7 +2854,7 @@ export function analyzeNativeAllocations(
                     });
     const primitiveKindOf = (
         rep: IrRepresentation,
-    ): "number" | "string" | "boolean" | "bigint" | undefined =>
+    ): PrimitiveKind | undefined =>
         rep.kind === "number" ||
         rep.kind === "string" ||
         rep.kind === "boolean" ||
@@ -3293,34 +3296,37 @@ export function analyzeNativeAllocations(
             arrayElementType(checker, value.type) ??
             collectionPartType(checker, value.type, "members");
         const element = type && representationOf(checker, type, bakedVideos);
-        if (element?.kind === "optional")
-            return absentPrimitive([element.value], element.absent);
+        if (element?.kind === "optional") {
+            const kind = primitiveKindOf(element.value);
+            return kind && primitiveElement([kind], element.absent);
+        }
         return element && isPrimitiveRep(element)
             ? { kind: "held", representation: element }
             : undefined;
     };
     /**
-     * An element of one primitive kind that may be absent: an optional is
-     * undefined where it is empty, and a variant tells null apart.
+     * An element of primitive kinds that may be absent: one kind is an
+     * optional, undefined where it is empty, and a variant tells several
+     * kinds, or null, apart.
      */
-    const absentPrimitive = (
-        kinds: readonly IrRepresentation[],
+    const primitiveElement = (
+        kinds: readonly PrimitiveKind[],
         absent: Absent,
-    ): NativeElement | undefined => {
-        const [representation] = kinds;
-        const kind = representation && primitiveKindOf(representation);
-        if (kinds.length !== 1 || absent === "none" || !kind) return undefined;
-        const value = { kind: "held", representation: { kind } } as const;
-        return absent === "undefined"
-            ? { kind: "optional", absent, value }
-            : {
-                  kind: "held",
-                  representation: {
-                      kind: "variant",
-                      members: [{ kind }],
-                      absent,
-                  },
-              };
+    ): NativeElement => {
+        const members = [...kinds].sort().map((kind) => ({ kind }));
+        const [only] = members;
+        if (
+            members.length > 1 ||
+            !only ||
+            absent === "null" ||
+            absent === "both"
+        )
+            return {
+                kind: "held",
+                representation: { kind: "variant", members, absent },
+            };
+        const value = { kind: "held", representation: only } as const;
+        return absent === "none" ? value : { kind: "optional", absent, value };
     };
     // The native arrays operations spelled generically make, each a new
     // dynamic array nothing else holds, whose elements it is made of.
@@ -3351,78 +3357,6 @@ export function analyzeNativeAllocations(
             place,
             () => new Set((placeStores.get(place) ?? []).flatMap(absencesOf)),
         );
-    /**
-     * The element of arrays holding one primitive kind, or an absent value:
-     * by what is stored in them, or, never stored, by their type.
-     */
-    const absentPrimitives = (
-        arrays: readonly ElementSite[],
-        stores: readonly IrExpression[],
-        spreads: readonly NativeElement[],
-    ): NativeElement | undefined => {
-        const kinds = new Map<string, IrRepresentation>();
-        const absences = new Set<Absent>();
-        const holdKinds = (each: IrRepresentation): boolean =>
-            (each.kind === "optional"
-                ? [each.value]
-                : each.kind === "variant"
-                  ? each.members
-                  : [each]
-            ).every((value) => {
-                const kind = primitiveKindOf(value);
-                if (kind) kinds.set(kind, value);
-                return kind !== undefined;
-            });
-        const hold = (each: IrRepresentation): boolean => {
-            if (each.kind === "optional" || each.kind === "variant")
-                absences.add(each.absent);
-            return holdKinds(each);
-        };
-        const stored = (store: IrExpression): boolean =>
-            parts(store).every((part) => {
-                const read = unview(part);
-                if (read.kind === "constant" && read.value == null) return true;
-                const given = representation(part);
-                return holdKinds(
-                    primitiveKindOf(given) !== undefined
-                        ? given
-                        : representationOf(checker, part.type, bakedVideos),
-                );
-            });
-        const spelled =
-            stores.length > 0 || spreads.length > 0
-                ? stores.every(stored) &&
-                  spreads.every((each) => {
-                      const value =
-                          each.kind === "optional" ? each.value : each;
-                      if (each.kind === "optional") absences.add(each.absent);
-                      return (
-                          value.kind === "held" && hold(value.representation)
-                      );
-                  })
-                : arrays.every((each) => {
-                      const element =
-                          isArraySite(each) &&
-                          arraySiteElementType(checker, each);
-                      return (
-                          element &&
-                          hold(representationOf(checker, element, bakedVideos))
-                      );
-                  });
-        for (const each of arrays) {
-            absences.add(madeAbsent(each));
-            for (const absent of storedAbsences(each.element))
-                absences.add(absent);
-        }
-        absences.delete("none");
-        const [absent = "none"] = absences;
-        return spelled
-            ? absentPrimitive(
-                  [...kinds.values()],
-                  absences.size > 1 ? "both" : absent,
-              )
-            : undefined;
-    };
     /** What a container's type says it holds. */
     const declaredElement = (each: ElementSite): ts.Type | undefined =>
         isDictionarySite(each)
@@ -3542,12 +3476,35 @@ export function analyzeNativeAllocations(
                     value,
                 );
         }
-        if (
-            held.length > 0 ||
-            spreadElems.some((each) => each.kind !== "held")
-        ) {
+        const objects =
+            held.length > 0 || spreadElems.some((each) => each.kind !== "held");
+        if (objects || isArraySite(root)) {
             const groupSet = new Set<Allocation>();
+            const primKinds = new Set<PrimitiveKind>();
+            const absences = new Set<Absent>(
+                sitesOf.flatMap((each) => [
+                    madeAbsent(each),
+                    ...storedAbsences(each.element),
+                ]),
+            );
             let unspelled: [string, IrExpression?] | undefined;
+            /** Adds the kinds of a value of primitives only; false for another. */
+            const holdPrimitives = (given: IrRepresentation): boolean => {
+                if (!isPrimitiveRep(given)) return false;
+                for (const each of given.kind === "optional"
+                    ? [given.value]
+                    : given.kind === "variant"
+                      ? given.members
+                      : [given])
+                    primKinds.add(primitiveKindOf(each)!);
+                return true;
+            };
+            /** As `holdPrimitives`, with the absent values it names. */
+            const holdElement = (given: IrRepresentation): boolean => {
+                if (given.kind === "optional" || given.kind === "variant")
+                    absences.add(given.absent);
+                return holdPrimitives(given);
+            };
             for (const each of held) {
                 if (!isCandidate(each)) {
                     unspelled = [describeAllocation(each)];
@@ -3555,218 +3512,149 @@ export function analyzeNativeAllocations(
                 }
                 groupSet.add(find(each));
             }
-            const primKinds = new Set<
-                "number" | "string" | "boolean" | "bigint"
-            >();
-            let hasNull = false;
-            let hasUndefined = false;
-            const mayBeAbsent = (absent: Absent): void => {
-                if (absent === "null" || absent === "both") hasNull = true;
-                if (absent === "undefined" || absent === "both")
-                    hasUndefined = true;
-            };
-            for (const each of sitesOf) {
-                mayBeAbsent(madeAbsent(each));
-                for (const absent of storedAbsences(each.element))
-                    mayBeAbsent(absent);
-            }
-            for (const spreadElem of spreadElems) {
-                if (spreadElem.kind === "group") {
-                    groupSet.add(spreadElem.group);
-                } else if (
-                    spreadElem.kind === "optional" &&
-                    spreadElem.value.kind === "group"
-                ) {
-                    groupSet.add(spreadElem.value.group);
-                    mayBeAbsent(spreadElem.absent);
-                } else if (
-                    spreadElem.kind === "held" ||
-                    (spreadElem.kind === "optional" &&
-                        spreadElem.value.kind === "held")
-                ) {
-                    const given =
-                        spreadElem.kind === "optional"
-                            ? spreadElem.value
-                            : spreadElem;
-                    const held =
-                        given.kind === "held"
-                            ? given.representation
-                            : undefined;
-                    for (const each of held?.kind === "variant"
-                        ? held.members
-                        : [held]) {
-                        const kind = each && primitiveKindOf(each);
-                        if (kind) primKinds.add(kind);
-                        else unspelled = ["a spread of objects"];
-                    }
-                    if (held?.kind === "variant") mayBeAbsent(held.absent);
-                    if (spreadElem.kind === "optional")
-                        mayBeAbsent(spreadElem.absent);
-                } else {
+            for (const each of spreadElems) {
+                if (each.kind === "optional") absences.add(each.absent);
+                const value = each.kind === "optional" ? each.value : each;
+                if (value.kind === "group") groupSet.add(value.group);
+                else if (value.kind !== "held")
                     unspelled = ["a spread of several kinds"];
-                }
-            }
-            // Primitives an operation gives one of them, which no store says.
-            if (
-                sitesOf.some(
-                    ({ element }) =>
-                        !spreadElems.length &&
-                        (element.primitive || element.demand?.length === 0) &&
-                        element.values.length === 0 &&
-                        !placeStores.get(element)?.length,
+                // Beside others, one a library call fills with optionals
+                // (`rows.map((row) => row.name)`) is not native.
+                else if (
+                    (objects && value.representation.kind === "optional") ||
+                    !holdElement(value.representation)
                 )
-            )
-                return none("primitives no store names");
-            for (const store of stores) {
-                for (const part of parts(store)) {
-                    if (holds(part).length > 0) {
-                        // Held dynamically, it may be any value its type
-                        // does not name.
+                    unspelled = ["a spread of objects"];
+            }
+            if (spreadElems.length === 0) {
+                // Primitives an operation gives one of them, which no store says.
+                if (
+                    objects &&
+                    sitesOf.some(
+                        ({ element }) =>
+                            (element.primitive ||
+                                element.demand?.length === 0) &&
+                            element.values.length === 0 &&
+                            !placeStores.get(element)?.length,
+                    )
+                )
+                    return none("primitives no store names");
+                // Never stored, those of an array are what its type names.
+                if (!objects && stores.length === 0)
+                    for (const each of sitesOf) {
+                        const element = declaredElement(each);
                         if (
-                            opaque.has(nodes.get(part)!) &&
-                            (part.type.flags &
-                                (ts.TypeFlags.Any |
-                                    ts.TypeFlags.Unknown |
-                                    ts.TypeFlags.TypeParameter)) !==
-                                0
-                        )
-                            unspelled = ["a value held dynamically", part];
-                        for (const pk of primitiveUnionMembers(
-                            checker,
-                            part.type,
-                        ))
-                            primKinds.add(pk);
-                        continue;
-                    }
-                    const c = unview(part);
-                    if (c.kind === "constant" && c.value == null) continue;
-                    const rep = representationOf(
-                        checker,
-                        part.type,
-                        bakedVideos,
-                    );
-                    const kind = primitiveKindOf(rep);
-                    const valueKind =
-                        rep.kind === "optional"
-                            ? primitiveKindOf(rep.value)
-                            : undefined;
-                    const memberKinds =
-                        rep.kind === "variant"
-                            ? rep.members.map(primitiveKindOf)
-                            : [];
-                    if (kind) {
-                        primKinds.add(kind);
-                    } else if (rep.kind === "optional" && valueKind) {
-                        primKinds.add(valueKind);
-                    } else if (
-                        rep.kind === "variant" &&
-                        memberKinds.every((each) => each !== undefined)
-                    ) {
-                        for (const each of memberKinds) primKinds.add(each);
-                    } else {
-                        // Plain data is read as one of the objects.
-                        if (
-                            !isDataType(checker, part.type) ||
-                            !sitesOf.every(
-                                ({ element }) =>
-                                    element.values.length === 0 ||
-                                    readsData(element),
+                            !element ||
+                            !holdElement(
+                                representationOf(checker, element, bakedVideos),
                             )
                         )
-                            unspelled = ["a value beside objects", part];
+                            unspelled = ["never stored"];
                     }
+            }
+            for (const part of stores.flatMap(parts)) {
+                if (objects && holds(part).length > 0) {
+                    // Held dynamically, it may be any value its type
+                    // does not name.
+                    if (
+                        opaque.has(nodes.get(part)!) &&
+                        (part.type.flags &
+                            (ts.TypeFlags.Any |
+                                ts.TypeFlags.Unknown |
+                                ts.TypeFlags.TypeParameter)) !==
+                            0
+                    )
+                        unspelled = ["a value held dynamically", part];
+                    for (const kind of primitiveUnionMembers(
+                        checker,
+                        part.type,
+                    ))
+                        primKinds.add(kind);
+                    continue;
                 }
+                if (isNullishConstant(unview(part))) continue;
+                const given = representation(part);
+                if (
+                    !holdPrimitives(
+                        primitiveKindOf(given)
+                            ? given
+                            : representationOf(checker, part.type, bakedVideos),
+                    ) &&
+                    // Plain data is read as one of the objects.
+                    !(
+                        objects &&
+                        isDataType(checker, part.type) &&
+                        sitesOf.every(
+                            ({ element }) =>
+                                element.values.length === 0 ||
+                                readsData(element),
+                        )
+                    )
+                )
+                    unspelled = ["a value beside objects", part];
             }
-            if (unspelled) return none(...unspelled);
-            const variantAbsent: "none" | "null" | "undefined" | "both" =
-                hasNull && hasUndefined
-                    ? "both"
-                    : hasNull
-                      ? "null"
-                      : hasUndefined
-                        ? "undefined"
-                        : "none";
+            if (unspelled && objects) return none(...unspelled);
+            absences.delete("none");
+            const [only = "none"] = absences;
+            const absent = absences.size > 1 ? "both" : only;
             if (
+                !unspelled &&
                 groupSet.size === 0 &&
-                primKinds.size === 1 &&
-                !hasNull &&
-                !hasUndefined
-            ) {
-                const [prim] = primKinds;
+                primKinds.size > 0 &&
+                // One kind in an array may be absent, and several beside others.
+                (absent === "none" ||
+                    (primKinds.size === 1 ? isArraySite(root) : objects))
+            )
+                return primitiveElement([...primKinds], absent);
+            if (objects) {
+                if (groupSet.size === 1 && primKinds.size === 0) {
+                    const [group] = groupSet;
+                    const value = { kind: "group", group: group! } as const;
+                    if (absent === "none") return value;
+                    return isSetSite(root)
+                        ? none("one kind or absence")
+                        : { kind: "optional", absent, value };
+                }
+                if (!isArraySite(root)) return none("several kinds");
+                const groupsList = [...groupSet];
+                if (groupsList.some(isJsonSite))
+                    return none(
+                        `parsed JSON beside ${[...primKinds, ...groupsList.filter((each) => !isJsonSite(each)).map(describeAllocation)].join(" and ")}`,
+                    );
+                if (groupsList.filter(isFunction).length > 1)
+                    return none("several closures beside others");
+                // Ensure all native groups in the variant have distinct native kinds.
+                const seenKinds = new Set<string>();
+                for (const g of groupsList) {
+                    const nk = nativeKind(g);
+                    if (seenKinds.has(nk))
+                        return none("two groups of one kind");
+                    seenKinds.add(nk);
+                }
+                const variantMembers: (
+                    | {
+                          readonly kind: "held";
+                          readonly representation: IrRepresentation;
+                      }
+                    | { readonly kind: "group"; readonly group: Allocation }
+                )[] = [
+                    ...[...primKinds].sort().map((k) => ({
+                        kind: "held" as const,
+                        representation: { kind: k },
+                    })),
+                    ...groupsList.map((group) => ({
+                        kind: "group" as const,
+                        group,
+                    })),
+                ];
+                if (variantMembers.length < 2) return none("one kind alone");
                 return {
-                    kind: "held",
-                    representation: { kind: prim! },
+                    kind: "variant",
+                    members: variantMembers,
+                    absent,
                 };
             }
-            if (groupSet.size === 0 && primKinds.size >= 2) {
-                return {
-                    kind: "held",
-                    representation: {
-                        kind: "variant",
-                        members: [...primKinds]
-                            .sort()
-                            .map((k) => ({ kind: k })),
-                        absent: variantAbsent,
-                    },
-                };
-            }
-            if (groupSet.size === 1 && primKinds.size === 0) {
-                const [group] = groupSet;
-                const value = { kind: "group", group: group! } as const;
-                if (variantAbsent === "none") return value;
-                return isSetSite(root)
-                    ? none("one kind or absence")
-                    : { kind: "optional", absent: variantAbsent, value };
-            }
-            if (!isArraySite(root)) return none("several kinds");
-            const absentKind =
-                groupSet.size === 0 &&
-                absentPrimitive(
-                    [...primKinds].map((kind) => ({ kind })),
-                    variantAbsent,
-                );
-            if (absentKind) return absentKind;
-            const groupsList = [...groupSet];
-            if (groupsList.some(isJsonSite))
-                return none(
-                    `parsed JSON beside ${[...primKinds, ...groupsList.filter((each) => !isJsonSite(each)).map(describeAllocation)].join(" and ")}`,
-                );
-            if (groupsList.filter(isFunction).length > 1)
-                return none("several closures beside others");
-            // Ensure all native groups in the variant have distinct native kinds.
-            const seenKinds = new Set<string>();
-            for (const g of groupsList) {
-                const nk = nativeKind(g);
-                if (seenKinds.has(nk)) return none("two groups of one kind");
-                seenKinds.add(nk);
-            }
-            const variantMembers: (
-                | {
-                      readonly kind: "held";
-                      readonly representation: IrRepresentation;
-                  }
-                | { readonly kind: "group"; readonly group: Allocation }
-            )[] = [
-                ...[...primKinds].sort().map((k) => ({
-                    kind: "held" as const,
-                    representation: { kind: k },
-                })),
-                ...groupsList.map((group) => ({
-                    kind: "group" as const,
-                    group,
-                })),
-            ];
-            if (variantMembers.length < 2) return none("one kind alone");
-            return {
-                kind: "variant",
-                members: variantMembers,
-                absent: variantAbsent,
-            };
         }
-        const absent = isArraySite(root)
-            ? absentPrimitives(sitesOf, stores, spreadElems)
-            : undefined;
-        if (absent) return absent;
         // The one primitive or handle kind every store gives, or, never stored,
         // the one its type names.
         const helds = new Map<string, IrRepresentation>();
@@ -3821,47 +3709,6 @@ export function analyzeNativeAllocations(
         );
         for (const each of spreadElems)
             if (each.kind === "held") kinds.add(key(each.representation));
-        // A primitive-union array (`(number | string)[]`) widens mixed primitive
-        // stores cleanly to a native tagged variant element.
-        if (
-            isArraySite(root) &&
-            kinds.size > 1 &&
-            [...kinds].every(
-                (each) =>
-                    each === "number" ||
-                    each === "string" ||
-                    each === "boolean" ||
-                    each.startsWith("variant:none:"),
-            )
-        ) {
-            const primMembers = new Set<"number" | "string" | "boolean">();
-            for (const each of kinds) {
-                if (
-                    each === "number" ||
-                    each === "string" ||
-                    each === "boolean"
-                )
-                    primMembers.add(each);
-                else
-                    for (const part of each
-                        .slice("variant:none:".length)
-                        .split("|"))
-                        if (
-                            part === "number" ||
-                            part === "string" ||
-                            part === "boolean"
-                        )
-                            primMembers.add(part);
-            }
-            return {
-                kind: "held",
-                representation: {
-                    kind: "variant",
-                    members: [...primMembers].sort().map((kind) => ({ kind })),
-                    absent: "none",
-                },
-            };
-        }
         // Scene nodes given as several of their handles (a mesh and a
         // transform node, a node asserted to be a mesh) are held as the one
         // the container's type names, each checked to be it.
