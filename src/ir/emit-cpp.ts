@@ -13851,6 +13851,8 @@ class ProgramEmitter {
                                 },
                                 elements,
                                 node,
+                                undefined,
+                                `(${values}, ${key}`,
                             ),
                         }
                       : undefined;
