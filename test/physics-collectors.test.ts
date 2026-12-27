@@ -153,7 +153,7 @@ test(
         );
         const maxError = Math.max(...errors.flat(2));
         writeFileSync(
-            "artifacts/physics-collectors/comparison.json",
+            "artifacts/physics-collectors-check/comparison.json",
             JSON.stringify({ native, reference, maxError }, null, 2) + "\n",
         );
         assert(maxError < 1e-5, `Collector feature error ${maxError}`);
@@ -163,7 +163,7 @@ test(
                 Math.max(1, referenceMasses[i]!),
         );
         writeFileSync(
-            "artifacts/physics-collectors/mass-properties.json",
+            "artifacts/physics-collectors-check/mass-properties.json",
             JSON.stringify(
                 {
                     actual: actual.defaultMasses,

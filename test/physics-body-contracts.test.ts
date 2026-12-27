@@ -205,7 +205,7 @@ test(
                 hp.HP_Shape_Release(hull);
             }
             writeFileSync(
-                "artifacts/physics-body-contracts/comparison.json",
+                "artifacts/physics-body-contracts-check/comparison.json",
                 JSON.stringify(
                     { actual, expected: { impulses: expected, convex } },
                     null,

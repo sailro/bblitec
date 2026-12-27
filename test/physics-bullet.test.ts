@@ -276,7 +276,7 @@ test(
             ),
         );
         writeFileSync(
-            "artifacts/physics-queries/comparison.json",
+            "artifacts/physics-queries-check/comparison.json",
             JSON.stringify({ native, reference, errors }, null, 2) + "\n",
         );
         assert(

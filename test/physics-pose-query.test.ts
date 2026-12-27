@@ -163,7 +163,7 @@ test(
             }),
         );
         writeFileSync(
-            "artifacts/physics-pose-query/comparison.json",
+            "artifacts/physics-pose-query-check/comparison.json",
             JSON.stringify({ actual, expected, errors }, null, 2),
         );
         assert(

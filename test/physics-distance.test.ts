@@ -106,9 +106,12 @@ test(
         });
         assert.match(result, /physics-distance: ok/);
         writeFileSync(
-            "artifacts/physics-distance/havok.json",
+            "artifacts/physics-distance-check/havok.json",
             JSON.stringify(observations, null, 2) + "\n",
         );
-        writeFileSync("artifacts/physics-distance/measurements.txt", result);
+        writeFileSync(
+            "artifacts/physics-distance-check/measurements.txt",
+            result,
+        );
     },
 );

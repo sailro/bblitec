@@ -119,7 +119,7 @@ test(
             ),
         );
         writeFileSync(
-            "artifacts/physics-contact-recovery/report.json",
+            "artifacts/physics-contact-recovery-check/report.json",
             JSON.stringify(
                 { cases, batched, maxPositionError, maxBatchedPositionError },
                 null,

@@ -161,6 +161,9 @@ test(
             },
         );
         assert.match(result, /physics-heightfield: ok/);
-        writeFileSync("artifacts/physics-heightfield/measurements.txt", result);
+        writeFileSync(
+            "artifacts/physics-heightfield-check/measurements.txt",
+            result,
+        );
     },
 );
