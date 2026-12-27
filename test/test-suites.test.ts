@@ -58,10 +58,11 @@ test("a test names every C++ fixture", (t) => {
         "folder/whole.cpp",
         "project/check.cpp",
         "project/CMakeLists.txt",
+        "beside.cpp",
     ]) {
         const path = join(directory, "fixtures", file);
         mkdirSync(dirname(path), { recursive: true });
-        writeFileSync(path, "");
+        writeFileSync(path, file.endsWith(".txt") ? '"../beside.cpp"' : "");
     }
     writeFileSync(
         join(directory, "direct.test.ts"),
@@ -74,6 +75,11 @@ test("a test names every C++ fixture", (t) => {
     writeFileSync(
         join(directory, "helper.test.ts"),
         'runBulletFixture(tools, "ran");',
+    );
+    assert.deepEqual(unnamedFixtures(directory), unnamed);
+    writeFileSync(
+        join(directory, "helper.test.ts"),
+        'await runRmlUiFixtures(t, "suite", ["ran"]);',
     );
     assert.deepEqual(unnamedFixtures(directory), unnamed);
     assert.deepEqual(
