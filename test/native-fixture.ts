@@ -1395,6 +1395,21 @@ async function runFixtureExecutableAsync(
 }
 
 /**
+ * Compiles one unit to an object in `output`, cached on its own: a fixture's
+ * edit does not recompile the PAL units it links, and fixtures with the same
+ * `flags` share them.
+ */
+function compileUnit(
+    tools: WindowsBuildTools,
+    output: string,
+    source: string,
+    flags: readonly string[],
+): string {
+    runNativeFixtureCompiler(tools, [...flags, "/c", source, `/Fo:${output}/`]);
+    return join(output, `${basename(source, ".cpp")}.obj`);
+}
+
+/**
  * Compiles a LabSound fixture in `output` (its `source`, any further
  * `sources`, and with `webPlatform` the web platform seam's units) against
  * the pinned LabSound and SDL, then runs it there on SDL's dummy audio
@@ -1417,16 +1432,19 @@ export function runLabSoundFixture(options: {
             "A LabSound fixture needs the native compiler and LabSound.",
         );
     const executable = join(options.output, "check.exe");
-    runNativeFixtureCompiler(tools, [
+    const flags = [
         "/O2",
         ...(options.flags ?? []),
-        `/Fo:${options.output}/`,
-        `/Fe:${executable}`,
         "/I",
         "native/src",
         `/external:I${join(labSound, "include")}`,
+    ];
+    const fixture = readFileSync(options.source, "utf8");
+    const objects = [
         options.source,
-        ...audioLabSoundSiblingSources,
+        ...audioLabSoundSiblingSources.filter(
+            (source) => !fixture.includes(`#include "${basename(source)}"`),
+        ),
         ...(options.sources ?? []),
         ...(options.webPlatform
             ? [
@@ -1435,6 +1453,20 @@ export function runLabSoundFixture(options: {
                   "native/src/pal.cpp",
               ]
             : []),
+    ].map((source) =>
+        compileUnit(
+            tools,
+            options.output,
+            source,
+            // Only the fixture includes what its test generates.
+            source === options.source
+                ? ["/I", options.output, ...flags]
+                : flags,
+        ),
+    );
+    runNativeFixtureCompiler(tools, [
+        `/Fe:${executable}`,
+        ...objects,
         "/link",
         `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
         `/LIBPATH:${join(labSound, "lib")}`,
@@ -1457,65 +1489,102 @@ export function runLabSoundFixture(options: {
     });
 }
 
-export interface BulletFixtureOptions {
-    /** One of several builds of a fixture, in `artifacts/<name>-<variant>`. */
+export interface NativeFixtureOptions extends ExecutableRunOptions {
+    /** One of several builds of a fixture, in `artifacts/<folder>/<variant>`. */
     variant?: string;
     flags?: readonly string[];
-    /** Generated headers the fixture includes by file name. */
-    headers?: Readonly<Record<string, string>>;
-    /** Include folders and units of the build's own folder, by path in it. */
-    generated?: {
-        readonly includes: readonly string[];
-        readonly sources: readonly string[];
+    /** C++ ahead of the fixture in its unit: pinned bodies, a program it drives. */
+    prelude?: string;
+    /** Generated files by path in the build's folder, its first include folder; a `.cpp` one is compiled. */
+    files?: Readonly<Record<string, string>>;
+    /** Features whose upstream tree the build's folder gets, and the units of `upstream/src` it compiles. */
+    upstream?: {
+        readonly features: readonly Feature[];
+        readonly sources?: readonly string[];
     };
-    env?: NodeJS.ProcessEnv;
-    onStderr?: (text: string) => void;
+    /** Include folders and units beside the fixture's own, from the repository's root. */
+    includes?: readonly string[];
+    sources?: readonly string[];
+    /** Libraries of the development vcpkg by file name; a path, any other's. */
+    libraries?: readonly string[];
 }
 
 /**
- * Compiles `test/fixtures/<name>-check.cpp`, which includes the Bullet PAL,
- * in `artifacts/<name>`, then runs it. Returns its stdout.
+ * Compiles `test/fixtures/<fixture>.cpp` in `artifacts/<fixture>` against
+ * the PAL's sources, then runs it with vcpkg's libraries on its path.
+ * Returns its stdout.
  */
-export function runBulletFixture(
+export function runNativeFixture(
     tools: WindowsBuildTools,
-    name: string,
-    options: BulletFixtureOptions = {},
+    fixture: string,
+    options: NativeFixtureOptions = {},
 ): string {
     const output = writeFixtureHeaders(
-        options.variant ? `${name}-${options.variant}` : name,
-        options.headers ?? {},
+        options.variant ? join(fixture, options.variant) : fixture,
+        options.files ?? {},
     );
+    if (options.upstream)
+        emitUpstreamGenerated(output, [...options.upstream.features]);
     const executable = join(output, "check.exe");
+    let source = `test/fixtures/${fixture}.cpp`;
+    if (options.prelude !== undefined) {
+        const included = resolve(source).replaceAll("\\", "/");
+        source = join(output, "prelude.cpp");
+        writeFileSync(source, `${options.prelude}\n#include "${included}"\n`);
+    }
     runNativeFixtureCompiler(tools, [
-        "/O2",
         ...(options.flags ?? []),
         `/Fo:${output}\\`,
         `/Fe:${executable}`,
         ...[
-            "native/src",
             output,
-            ...(options.generated?.includes ?? []).map((path) =>
-                join(output, path),
-            ),
+            ...(options.upstream
+                ? ["upstream/include", "upstream/src"].map((path) =>
+                      join(output, path),
+                  )
+                : []),
+            "native/src",
+            ...(options.includes ?? []),
         ].flatMap((path) => ["/I", path]),
-        `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
-        `test/fixtures/${name}-check.cpp`,
-        ...physicsBulletSiblingSources,
-        ...(options.generated?.sources ?? []).map((path) => join(output, path)),
+        source,
+        ...Object.keys(options.files ?? {})
+            .filter((file) => file.endsWith(".cpp"))
+            .map((file) => join(output, file)),
+        ...(options.upstream?.sources ?? []).map((file) =>
+            join(output, "upstream/src", file),
+        ),
+        ...(options.sources ?? []),
         "/link",
         `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
-        "BulletDynamics.lib",
-        "BulletCollision.lib",
-        "LinearMath.lib",
+        ...(options.libraries ?? []),
     ]);
     return runFixtureExecutable(executable, {
         timeoutMs: 60000,
+        ...options,
         env: {
             ...tools.environment,
             ...options.env,
-            PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools.environment.PATH ?? ""}`,
+            PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${options.env?.PATH ?? tools.environment.PATH ?? ""}`,
         },
-        ...(options.onStderr ? { onStderr: options.onStderr } : {}),
+    });
+}
+
+/** `runNativeFixture` of `<name>-check.cpp`, which includes the Bullet PAL. */
+export function runBulletFixture(
+    tools: WindowsBuildTools,
+    name: string,
+    options: NativeFixtureOptions = {},
+): string {
+    return runNativeFixture(tools, `${name}-check`, {
+        ...options,
+        flags: ["/O2", ...(options.flags ?? [])],
+        includes: [join(nativeFixtureVcpkgRoot, "include/bullet")],
+        sources: physicsBulletSiblingSources,
+        libraries: [
+            "BulletDynamics.lib",
+            "BulletCollision.lib",
+            "LinearMath.lib",
+        ],
     });
 }
 
@@ -1527,15 +1596,8 @@ export function runGeneratedPhysicsFixture(
     tools: WindowsBuildTools,
     name: string,
     features: readonly Feature[],
-    options: Omit<BulletFixtureOptions, "generated" | "env"> = {},
+    options: Omit<NativeFixtureOptions, "upstream"> = {},
 ): string {
-    emitUpstreamGenerated(
-        resolve(
-            "artifacts",
-            options.variant ? `${name}-${options.variant}` : name,
-        ),
-        ["core", "camera:free", "renderer:scene", ...features],
-    );
     return runBulletFixture(tools, name, {
         ...options,
         flags: [
@@ -1544,9 +1606,9 @@ export function runGeneratedPhysicsFixture(
             ),
             ...(options.flags ?? []),
         ],
-        generated: {
-            includes: ["upstream/include", "upstream/src"],
-            sources: ["upstream/src/scene_core.cpp"],
+        upstream: {
+            features: ["core", "camera:free", "renderer:scene", ...features],
+            sources: ["scene_core.cpp"],
         },
     });
 }
@@ -1679,7 +1741,7 @@ export async function runGeneratedProgramAsync(
 
 /**
  * Writes the headers a fixture includes from its generated folder,
- * `artifacts/<name>`, each by file name; returns that folder.
+ * `artifacts/<name>`, each by its path there; returns that folder.
  */
 export function writeFixtureHeaders(
     name: string,
@@ -1687,8 +1749,11 @@ export function writeFixtureHeaders(
 ): string {
     const directory = resolve("artifacts", name);
     mkdirSync(directory, { recursive: true });
-    for (const [file, text] of Object.entries(headers))
-        writeFileSync(join(directory, file), text);
+    for (const [file, text] of Object.entries(headers)) {
+        const path = join(directory, file);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, text);
+    }
     return directory;
 }
 
@@ -1876,25 +1941,15 @@ function buildRmlUiFixture(
         `/external:I${join(rml, "include")}`,
         `/external:I${join(rml, "Backends")}`,
     ];
-    // Cache each unit separately. A fixture edit must not recompile the
-    // PAL, but feature macros and include paths still distinguish its objects.
-    const compile = (source: string, flags: readonly string[]): string => {
-        runNativeFixtureCompiler(tools, [
-            "/O2",
-            ...flags,
-            "/c",
-            source,
-            `/Fo:${output}/`,
-        ]);
-        return join(output, `${basename(source, ".cpp")}.obj`);
-    };
+    const compile = (source: string, flags: readonly string[]): string =>
+        compileUnit(tools, output, source, ["/O2", ...flags]);
     const shared = [
         "native/src/pal_system_fonts.cpp",
         join(rml, "Backends/RmlUi_Platform_SDL.cpp"),
     ].map((source) => compile(source, rmlFlags));
     // The shared harnesses include the UI unit for their callers.
     const includesUiRml =
-        /#include\s+"(?:pal_ui_rml\.cpp|window-host-fixture\.hpp|[^"]*ui-suite-fixture\.hpp)"/.test(
+        /#include\s+"(?:pal_ui_rml\.cpp|(?:window-host|engine-realm)-fixture\.hpp|[^"]*ui-suite-fixture\.hpp)"/.test(
             readFileSync(fixtureSource, "utf8"),
         );
     const flags = [

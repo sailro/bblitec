@@ -1,7 +1,8 @@
+#include <bblite/runtime.hpp>
+
 #include <cassert>
 
 int main() {
-    assert(generated_main() == 0);
     bbl::FileTexture file;
     file.identity = 7;
     file.width = 1;

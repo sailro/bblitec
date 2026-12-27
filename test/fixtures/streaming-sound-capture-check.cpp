@@ -1,4 +1,4 @@
-// The lowered streaming-sound family (test/streaming-sounds.test.ts writes
+// The lowered streaming-sound family (test/audio-capture.test.ts writes
 // it) over the real LabSound PAL, rendered offline between its calls: a
 // packaged WAVE media element preloaded to its canplaythrough, played,
 // re-volumed, paused, resumed, stopped and disposed; a URL list whose first
@@ -8,7 +8,7 @@
 #include "pal_audio_labsound.cpp"
 #include "labsound-fixture.hpp"
 
-#include "../../artifacts/streaming-sound-capture/library.hpp"
+#include "library.hpp"
 
 #include <bblite/pal_event_loop.hpp>
 #include <bblite/pal_packaged_responses.hpp>

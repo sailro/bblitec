@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+    mkdirSync,
     mkdtempSync,
     readFileSync,
     readdirSync,
@@ -7,9 +8,9 @@ import {
     writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { testSuites } from "./test-suites.js";
+import { testSuites, unnamedFixtures } from "./test-suites.js";
 
 test("focused suites partition every test and follow subprocess helpers through cycles", (t) => {
     const directory = mkdtempSync(join(tmpdir(), "test-suites-"));
@@ -42,5 +43,42 @@ test("focused suites partition every test and follow subprocess helpers through 
     assert.match(
         readFileSync(join(root, "package.json"), "utf8"),
         /dist\/test\/\*\.test\.js/,
+    );
+});
+
+test("a test names every C++ fixture", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "test-fixtures-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const file of [
+        "whole.cpp",
+        "stem-check.cpp",
+        "ran-check.cpp",
+        "comment-check.cpp",
+        "folder/named.cpp",
+        "folder/whole.cpp",
+        "project/check.cpp",
+        "project/CMakeLists.txt",
+    ]) {
+        const path = join(directory, "fixtures", file);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, "");
+    }
+    writeFileSync(
+        join(directory, "direct.test.ts"),
+        `// comment-check.cpp
+        read("test/fixtures/whole.cpp", "stem-check", "ran");
+        read("test/fixtures/folder/named.cpp", "test/fixtures/project");`,
+    );
+    const unnamed = ["comment-check.cpp", "folder/whole.cpp"];
+    assert.deepEqual(unnamedFixtures(directory), [...unnamed, "ran-check.cpp"]);
+    writeFileSync(
+        join(directory, "helper.test.ts"),
+        'runBulletFixture(tools, "ran");',
+    );
+    assert.deepEqual(unnamedFixtures(directory), unnamed);
+    assert.deepEqual(
+        unnamedFixtures(resolve(import.meta.dirname, "../../test")),
+        [],
+        "Run each fixture from a test, or delete it.",
     );
 });

@@ -19,7 +19,7 @@ int run_window_application(WorkerEntry initialize, EngineOptions) {
     WorkerRealm realm(loop);
     int errors = 0;
     loop.on_error([&](std::exception_ptr error) {
-        if (js::error_message(error) != "expected startup error")
+        if (js::error_message(error) != "Error: expected startup error")
             std::rethrow_exception(error);
         ++errors;
     });

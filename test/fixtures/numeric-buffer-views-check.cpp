@@ -1,16 +1,10 @@
+#include <bblite/runtime.hpp>
+
+#define main generated_scene_main
+#include "program.hpp"
+#undef main
 #include <cassert>
 #include <iostream>
-
-namespace bbl {
-Engine create_engine(EngineOptions) { return {}; }
-static int observed_uploads = 0;
-template <class Data>
-void observe_upload(Engine& engine, StorageBufferHandle handle, const Data& data, double offset) {
-    update_storage_buffer(engine, handle, data, offset);
-    const auto& stored = engine.storage_buffers[handle.value].bytes;
-    assert(stored.size() == 16 && stored[0] == 7 + observed_uploads++ * 2);
-}
-} // namespace bbl
 
 template <class Read> void contiguous_refused(Read read) {
     bool refused = false;
@@ -26,7 +20,17 @@ template <class Read> void contiguous_refused(Read read) {
 int main() {
     using namespace bbl::js;
     assert(generated_scene_main() == 0);
-    assert(bbl::observed_uploads == 2);
+    {
+        // An upload through a view of the whole buffer reads its bytes, not the view it came from.
+        bbl::Engine engine;
+        U8Array bytes(16);
+        const auto storage = bbl::create_storage_buffer(engine, bytes, "views");
+        const F32Array owner(bytes.buffer(), 4, 0);
+        bytes.store(0, 7);
+        bbl::update_storage_buffer(engine, storage, U8Array(owner.buffer()), 0.0);
+        const auto& stored = engine.storage_buffers[storage.value].bytes;
+        assert(stored.size() == 16 && stored[0] == 7);
+    }
     ArrayBuffer buffer(std::vector<std::uint8_t>(24));
     F32Array view(buffer, 4, 3);
     F32Array owned{1, 2, 3};

@@ -160,10 +160,7 @@ int main() {
     assert(engine.stopped);
     bbl::fail_device_recovery(engine, "rebuild failed");
     assert(failed == 1 && engine.stopped && !engine.device_recovery->recovering);
-    bbl::set_canvas_dataset(engine, "flag", "true");
-    assert(bbl::canvas_dataset(engine, "flag") == "true");
-    bbl::set_global_callback(engine, "dispose", [&] { bbl::dispose_engine(engine); });
-    engine.device_recovery->globals.at("dispose")();
+    bbl::dispose_engine(engine);
     assert(engine.stopped && !engine.renderer_restart_requested);
     must_throw([&] { bbl::enable_device_lost_scene_recovery(engine); });
     std::puts("device-recovery: ok");

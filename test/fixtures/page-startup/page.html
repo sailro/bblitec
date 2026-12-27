@@ -1,0 +1,28 @@
+<!doctype html>
+<html><head><title>Ordered startup</title></head><body>
+<section id="parent"><div id="before"></div>
+<script>(function () {
+    var parent = document.getElementById("parent");
+    var before = document.getElementById("before");
+    if (!parent || !before || !parent.contains(before)) throw new Error("missing prefix");
+    if (document.getElementById("after")) throw new Error("future element visible");
+    document.body.dataset.order = "S";
+    Promise.resolve().then(function () {
+        if (document.getElementById("after")) throw new Error("microtask saw future element");
+        if (document.body.dataset.order !== "S") throw new Error("initial script order");
+        document.body.dataset.order = "SM";
+    });
+})();</script>
+<div id="after"></div></section>
+<script>(function () {
+    if (document.body.dataset.order !== "SM") throw new Error("microtask order");
+    document.body.dataset.order = "SME";
+    throw new Error("expected startup error");
+})();</script>
+<script>(function () {
+    if (!document.getElementById("after")) throw new Error("missing later element");
+    if (document.body.dataset.order !== "SME") throw new Error("error continuation order");
+    document.body.dataset.order = "SMEN";
+})();</script>
+<script type="module" src="/entry.ts"></script>
+</body></html>

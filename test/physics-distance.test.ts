@@ -102,7 +102,7 @@ test(
         }
         const result = runBulletFixture(tools!, "physics-distance", {
             flags: ["/DBBLITE_HAS_PHYSICS_CONSTRAINTS=1"],
-            headers: { "radial-cases.inc": checks.join("\n") },
+            files: { "radial-cases.inc": checks.join("\n") },
         });
         assert.match(result, /physics-distance: ok/);
         writeFileSync(

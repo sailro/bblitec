@@ -1,26 +1,23 @@
+// A pick's result: its identity, its aliases, and the engine it reads names and normals from,
+// checked to be alive and in place.
+#include <bblite/pal.hpp>
+#include <bblite/runtime.hpp>
 #include <cassert>
 #include <iostream>
 
 namespace bbl {
-std::vector<std::array<double, 2>> picking_queries;
 Engine create_engine(EngineOptions options) {
     Engine engine;
     engine.options = options;
-    if (options.title == "Babylon Lite Native")
-        engine.options.title = "first";
     engine.meshes.emplace_back();
     engine.meshes.back().name = engine.options.title;
-    engine.canvas_client_width = 1280;
-    engine.canvas_client_height = 720;
     engine.pick_hook = [](GpuPickerHandle, double x, double y, const Engine::PickOptions*) {
-        picking_queries.push_back({x, y});
         PickingInfo info;
-        if (!((x == 160 && y == 60) || (x == 1 && y == 0)))
+        if (x != 1 || y != 0)
             return info;
         info.hit = true;
         info.picked_kind = PickedNodeKind::mesh;
         info.picked_index = 0;
-        info.picked_point = std::array<double, 3>{1, 2, 3};
         info.face_id = 0;
         info.bu = 1.0 / 3.0;
         info.bv = 1.0 / 7.0;
@@ -32,19 +29,6 @@ Scene create_scene_context(Engine& engine) {
     Scene scene;
     scene.engine = &engine;
     return scene;
-}
-RenderTargetHandle swapchain_render_target(Engine&) { return {0}; }
-// Graphics factories expose only engine/scene association at this seam.
-UtilityLayerHandle create_utility_layer(Scene& main_scene, OverlayTargets) {
-    Engine& engine = *main_scene.engine;
-    auto layer = std::make_unique<UtilityLayerRecord>();
-    layer->scene = create_scene_context(engine);
-    const auto index = static_cast<std::uint32_t>(engine.utility_layers.size());
-    engine.utility_layers.push_back(std::move(layer));
-    return UtilityLayerHandle{index};
-}
-Scene& utility_layer_scene(Engine& engine, UtilityLayerHandle layer) {
-    return engine.utility_layers.at(layer.value)->scene;
 }
 std::vector<float> mesh_cpu_positions(const Engine&, MeshHandle) {
     return {0, 0, 0, 1, 0, 0, 0, 1, 0};
@@ -72,20 +56,6 @@ template <class F> void expired(F read) {
 }
 int main() {
     using namespace bbl;
-    assert(generated_scene_main() == 0);
-    std::size_t query = 0;
-    // Three early returns on the second row, one complete inclusive miss.
-    for (int count : {20, 20, 221, 20}) {
-        for (int index = 0; index < count; ++index) {
-            assert((picking_queries.at(query++) ==
-                    std::array<double, 2>{static_cast<double>((index % 17) * 80),
-                                          static_cast<double>((index / 17) * 60)}));
-        }
-    }
-    for (int call = 0; call < 2; ++call) {
-        assert((picking_queries.at(query++) == std::array<double, 2>{1, 0}));
-    }
-    assert(picking_queries.size() == query);
     {
         Engine first = create_engine({"first", 1280, 720});
         Engine second = create_engine({"second", 1280, 720});

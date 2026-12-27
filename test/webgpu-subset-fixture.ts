@@ -78,7 +78,7 @@ export async function compileLibraryShaders(
 const dawnRoot = resolve("artifacts/tools/dawn");
 
 /** One backend's fixture build: its sources, includes and defines, and its run's arguments. */
-export interface WebGpuFixture {
+export interface GpuBackendFixture {
     readonly output: string;
     readonly sources: readonly string[];
     readonly includes: readonly string[];
@@ -91,14 +91,14 @@ export interface WebGpuFixture {
 }
 
 /**
- * A WebGPU-subset fixture built and run on one backend: Dawn links its own
- * build, SDL_GPU the vcpkg SDL and the compiled stages; undefined where the
- * backend's tools are absent. Returns its result lines.
+ * A fixture built and run on one backend: Dawn links its own build, SDL_GPU
+ * the vcpkg SDL and the compiled stages; undefined where the backend's tools
+ * are absent. Returns what it prints.
  */
-export function runWebGpuFixture(
+export function runGpuBackendFixture(
     backend: "dawn" | "sdl",
-    fixture: WebGpuFixture,
-): Map<string, string> | undefined {
+    fixture: GpuBackendFixture,
+): string | undefined {
     const tools = optionalNativeFixtureTools(false);
     if (
         !tools ||
@@ -115,7 +115,6 @@ export function runWebGpuFixture(
             ? ["/DBBLITE_HAS_DAWN=1", `/external:I${join(dawnRoot, "include")}`]
             : ["/DBBLITE_VISUAL_CAPTURE=0"]),
         `/I${resolve("native/src")}`,
-        `/I${resolve("test/fixtures/webgpu-subset")}`,
         ...fixture.includes.map((include) => `/I${include}`),
         `/Fo:${fixture.output}/`,
         `/Fe:${executable}`,
@@ -125,23 +124,33 @@ export function runWebGpuFixture(
         `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
         ...(fixture.libraries ?? []),
     ]);
-    return resultLines(
-        runFixtureExecutable(executable, {
-            args: fixture.args ?? [],
-            timeoutMs: fixture.timeoutMs ?? 120000,
-            env: {
-                ...process.env,
-                ...(fixture.shaders
-                    ? { BBLITE_GPU_SHADER_DIR: fixture.shaders }
-                    : {}),
-                PATH: [
-                    ...(dawn ? [join(dawnRoot, "bin")] : []),
-                    join(nativeFixtureVcpkgRoot, "bin"),
-                    process.env.PATH ?? "",
-                ].join(";"),
-            },
-        }),
-    );
+    return runFixtureExecutable(executable, {
+        args: fixture.args ?? [],
+        timeoutMs: fixture.timeoutMs ?? 120000,
+        env: {
+            ...process.env,
+            ...(fixture.shaders
+                ? { BBLITE_GPU_SHADER_DIR: fixture.shaders }
+                : {}),
+            PATH: [
+                ...(dawn ? [join(dawnRoot, "bin")] : []),
+                join(nativeFixtureVcpkgRoot, "bin"),
+                process.env.PATH ?? "",
+            ].join(";"),
+        },
+    });
+}
+
+/** `runGpuBackendFixture` with the WebGPU-subset harness: its result lines. */
+export function runWebGpuFixture(
+    backend: "dawn" | "sdl",
+    fixture: GpuBackendFixture,
+): Map<string, string> | undefined {
+    const output = runGpuBackendFixture(backend, {
+        ...fixture,
+        includes: [resolve("test/fixtures/webgpu-subset"), ...fixture.includes],
+    });
+    return output === undefined ? undefined : resultLines(output);
 }
 
 /** The fixture's result lines, keyed by their first word. */

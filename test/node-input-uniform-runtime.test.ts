@@ -1,12 +1,30 @@
+import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import { executeModuleGraph } from "../src/executed-module-graph.js";
+import { isRecord, jsonValue } from "../src/json-fields.js";
 import { LoweringContext } from "../src/lowering/context.js";
+import { FactoryLowerer } from "../src/lowering/factory-lowerer.js";
+import { meshFeaturesHeader } from "../src/lowering/mesh-attribute-features.js";
+import { lowerMeshMaterialSetter } from "../src/lowering/mesh-material-setter.js";
 import { lowerNodeInputScalarSetter } from "../src/lowering/node-input-uniform-lowerer.js";
+import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
+import {
+    nodeVariantStageStems,
+    pinnedNodeVariantsHeader,
+} from "../src/pinned-node-material-cpp.js";
+import { composeNodeMaterial } from "../src/pinned-node-material.js";
+import {
+    materialTextureSlotsHeader,
+    pinnedSharedVariantDecls,
+} from "../src/pinned-pbr-variant-cpp.js";
+import { inlineCpp } from "./generated-cpp.js";
 import {
     cppFunction,
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    runNativeFixture,
 } from "./native-fixture.js";
 
 test("Dawn node draw buffers refresh each changed owner once while scalar slots retain source rounding", (t) => {
@@ -78,4 +96,118 @@ test("Dawn node draw buffers refresh each changed owner once while scalar slots 
     runGeneratedProgram(tools, "node-input-uniform-runtime", code, {
         timeoutMs: 10000,
     });
+});
+
+test("a scene binds each node material's own input slots, which outlive their engine", async (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native compiler required");
+        return;
+    }
+    const context = new LoweringContext();
+    const factory = new FactoryLowerer(context);
+    const provenance = "input lifecycle";
+    const textured = await composeNodeMaterial(
+        await executeModuleGraph({
+            modulePath:
+                "corpus/babylon-lite/lab/lite/src/shared/scene149-nme.ts",
+            exportName: "SCENE149_NME_JSON",
+        }),
+        provenance,
+        { pinnedBlockLoader: "geometry" },
+    );
+    const numeric = await composeNodeMaterial(
+        jsonValue(
+            JSON.parse(
+                readFileSync(
+                    "corpus/babylon-lite/lab/public/playroom/shaders/rugShader.json",
+                    "utf8",
+                ),
+            ),
+            isRecord,
+            "rug graph",
+        ),
+        provenance,
+    );
+    const solid = factory.lowerFileTextureFactory().source;
+    const scene = new SceneLowerer(context).lowerCore({
+        nodeMaterials: true,
+    }).source;
+    const upstream = {
+        "node_variants.hpp": inlineCpp(
+            pinnedNodeVariantsHeader(
+                provenance,
+                [textured, numeric].map((composed, index) => ({
+                    index,
+                    ...nodeVariantStageStems(index),
+                    composed,
+                })),
+                [],
+            ),
+        ),
+        "pinned_variant_bindings.hpp": pinnedSharedVariantDecls(
+            context,
+            provenance,
+        ),
+        "pinned_mesh_features.hpp": meshFeaturesHeader(context),
+        "material_texture_slots.hpp": inlineCpp(
+            materialTextureSlotsHeader(
+                {
+                    transmission: false,
+                    transmissionMap: false,
+                    thicknessMap: false,
+                    clearcoat: false,
+                    sheen: false,
+                    iridescence: false,
+                    lightmap: false,
+                    metallicReflectanceMap: false,
+                    reflectanceMap: false,
+                    specularGlossiness: false,
+                    occlusionUv2: false,
+                    standardBump: false,
+                    standardReflection: false,
+                    clusteredLights: false,
+                    vat: false,
+                    vatInstances: false,
+                },
+                [],
+                provenance,
+            ),
+        ),
+    };
+    const printed = runNativeFixture(tools, "node-input-lifecycle", {
+        flags: ["/O2"],
+        files: {
+            ...Object.fromEntries(
+                Object.entries(upstream).map(([file, header]) => [
+                    `bblite/upstream/${file}`,
+                    header,
+                ]),
+            ),
+            "node_factory.hpp": factory.lowerNodeMaterialFactory().source,
+            "lifecycle.hpp": `#include <bblite/js_aggregate_error.hpp>
+namespace bbl {
+${[
+    lowerMeshMaterialSetter(context),
+    cppFunction(solid, "SolidTexture create_solid_texture("),
+    ...[
+        "void require_scene_engine(",
+        "std::uint32_t material_family_bit(",
+        "std::uint32_t scene_material_families(",
+        "Scene create_scene_context(Engine&",
+        "void add_to_scene(Scene& scene, MeshHandle",
+        "void drain_scene_deferred_builders(",
+        "void register_scene(",
+        "void unregister_scene(",
+        "void retire_scene_shadow_states(",
+        "void throw_scene_disposal_failures(",
+        "template<class Cleanup>\nvoid dispose_scene_callbacks(",
+        "void dispose_scene(",
+    ].map((signature) => cppFunction(scene, signature)),
+].join("\n")}
+}
+`,
+        },
+    });
+    assert.match(printed, /node-input-lifecycle: ok/);
 });

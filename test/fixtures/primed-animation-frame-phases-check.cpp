@@ -1,5 +1,7 @@
+#include <bblite/runtime.hpp>
+
 #define main generated_main
-#include "primed.hpp"
+#include "program.hpp"
 #undef main
 #include <bblite/pal_texture_texels.hpp>
 #include <cassert>
@@ -16,6 +18,8 @@ void run_interval_callbacks(Engine&) {}
 } // namespace bbl
 namespace bbl::pal {
 double performance_milliseconds() { return 16.0; }
+double monotonic_milliseconds() { return 16.0; }
+std::string environment_variable(const char*) { return {}; }
 // Execute the real conductor, with GPU work replaced by the observing scene.
 #include "dispatch.hpp"
 } // namespace bbl::pal

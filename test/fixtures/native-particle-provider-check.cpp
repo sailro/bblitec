@@ -34,18 +34,10 @@ void animate_native_node_particle_system(int set, int system, double ratio) {
 void set_native_node_particle_scalar(int set, int system, std::string_view name, double value) {
     assert(set == 0 && system == 0 && name == "updateSpeed" && value == 0);
 }
-double native_node_particle_alive(int set, int system) {
-    assert(set == 0 && system == 0);
-    return 0;
-}
-double native_node_particle_capacity(int set, int system) {
-    assert(set == 0 && system == 0);
-    return 640;
-}
 } // namespace bbl::upstream
 
 #define main generated_main
-#include "provider.hpp"
+#include "program.hpp"
 #undef main
 
 namespace bbl {

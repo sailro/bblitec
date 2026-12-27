@@ -46,7 +46,7 @@ test(
                 "physics-container",
                 ["physics:world", "physics:container"],
                 {
-                    headers: {
+                    files: {
                         "pinned_errors.hpp": `#include <string>\n${pinnedErrorsCpp(
                             {
                                 singular_parent: pinnedError(
@@ -171,7 +171,7 @@ test(
                 tools!,
                 "physics-hinge",
                 ["physics:world", "physics:constraints"],
-                { headers: { "constraint-axis-cases.inc": cases.join("\n") } },
+                { files: { "constraint-axis-cases.inc": cases.join("\n") } },
             ),
             /physics-hinge: ok/,
         );

@@ -1,5 +1,7 @@
+#include <bblite/runtime.hpp>
+
 #define main generated_grid_main
-#include "grid.hpp"
+#include "program.hpp"
 #undef main
 #include "mesh-material-setter.hpp"
 #include <cassert>

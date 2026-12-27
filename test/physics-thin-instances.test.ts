@@ -168,7 +168,7 @@ test(
                 "physics:character-controller",
             ],
             {
-                headers: {
+                files: {
                     "pinned_thin.hpp": await pinnedTransforms(),
                     "pinned_errors.hpp": pinnedErrorsCpp({
                         singular_carrier: pinnedError(

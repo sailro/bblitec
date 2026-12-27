@@ -5,9 +5,10 @@
 // ApplicationErrors over the loop (it reports what none handles).
 // FIXTURE_APPLICATION_TIMEOUT_MS closes the loop after that long, reporting
 // "application did not finish" on stderr. FIXTURE_DEVICE_PIXEL_RATIO gives
-// the realm a Window's devicePixelRatio. FIXTURE_APPLICATION_READY runs
-// synchronous host input before teardown, while the entry's bindings live.
-// FIXTURE_APPLICATION_CLOSED runs there too, once the program closed the loop itself.
+// the realm a Window's devicePixelRatio. FIXTURE_APPLICATION_READY is
+// the host input, a task after the entry's, which then closes the realm: the program does not.
+// FIXTURE_APPLICATION_CLOSED runs once the loop closed, while the entry's bindings live.
+// FIXTURE_HOST_SERVICES is the realm's HostServices.
 #include <bblite/pal_window_realm.hpp>
 #include <bblite/pal_worker.hpp>
 #ifdef FIXTURE_APPLICATION_ERRORS
@@ -30,7 +31,11 @@ bool window_on_application_error(bool rejection, std::uint64_t identity,
 int run_window_application(WorkerEntry initialize, EngineOptions) {
     const js::RealmScope scope;
     EventLoop loop;
+#ifdef FIXTURE_HOST_SERVICES
+    WorkerRealm realm(loop, "", FIXTURE_HOST_SERVICES);
+#else
     WorkerRealm realm(loop);
+#endif
 #ifdef FIXTURE_DEVICE_PIXEL_RATIO
     realm.provide_host_accessor(HostAccessor::device_pixel_ratio,
                                 [] { return double{FIXTURE_DEVICE_PIXEL_RATIO}; });
@@ -50,13 +55,21 @@ int run_window_application(WorkerEntry initialize, EngineOptions) {
         },
         FIXTURE_APPLICATION_TIMEOUT_MS);
 #endif
+#ifdef FIXTURE_APPLICATION_READY
+    bool driven = false;
     loop.run([&] {
         initialize(realm);
-#ifdef FIXTURE_APPLICATION_READY
-        FIXTURE_APPLICATION_READY();
-        loop.close();
-#endif
+        loop.post([&] {
+            FIXTURE_APPLICATION_READY();
+            driven = true;
+            loop.close();
+        });
     });
+    if (!driven)
+        throw std::logic_error("The page closed before its host input.");
+#else
+    loop.run([&] { initialize(realm); });
+#endif
 #ifdef FIXTURE_APPLICATION_CLOSED
     FIXTURE_APPLICATION_CLOSED();
 #endif

@@ -5,6 +5,7 @@
 #include "pal_dawn_adapter.hpp"
 #endif
 
+#include <bblite/pal_worker.hpp>
 #include <cassert>
 #include <memory>
 #include <stdexcept>
@@ -95,22 +96,25 @@ struct SelectedDevice {
 };
 } // namespace
 
-#define main generated_main
-#include "program.hpp"
-#undef main
-
 namespace bbl::pal {
 struct DeviceServices final : HostServices {
     const SelectedDevice graphics;
     const void* graphics_identity() const override { return &graphics; }
     std::optional<GpuAdapterInfo> graphics_adapter_info() const override { return graphics.info; }
 };
-int run_window_application(WorkerEntry initialize, EngineOptions) {
-    const js::RealmScope scope;
-    EventLoop loop;
-    WorkerRealm realm(loop, "", std::make_shared<DeviceServices>());
-    loop.run([&] { initialize(realm); });
-    return 0;
-}
 } // namespace bbl::pal
-int main() { return generated_main(); }
+#define FIXTURE_HOST_SERVICES std::make_shared<DeviceServices>()
+#include "realm-application-fixture.hpp"
+
+// Never called: it would link the retained UI, which this page has none of.
+#define main inline generated_main
+#include "program.hpp"
+#undef main
+
+int main() try {
+    return bbl::pal::run_window_application(
+        [](bbl::pal::WorkerRealm&) { bbl::ir::start_entry(&bbl_program::entry); }, {});
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
+}

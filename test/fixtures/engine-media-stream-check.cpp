@@ -1,4 +1,4 @@
-// The lowered engine media-stream tap (test/spatial-sounds.test.ts writes the
+// The lowered engine media-stream tap (test/audio-capture.test.ts writes the
 // library) over the real LabSound PAL: a looped constant-level sound plays
 // through an engine whose master output is at half, the tap's stream feeds a
 // second context, and both renders are measured. Prints one line per step.
@@ -6,7 +6,7 @@
 #include "pal_audio_labsound.cpp"
 #include "labsound-fixture.hpp"
 
-#include "../../artifacts/engine-media-stream-capture/library.hpp"
+#include "library.hpp"
 
 #include <bblite/pal_event_loop.hpp>
 #include <bblite/pal_packaged_responses.hpp>

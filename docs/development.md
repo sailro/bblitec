@@ -253,7 +253,8 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
   tested; composition decisions go to `render_capabilities.hpp`. Guards are plain `#if X`; undefined names are errors
   (`-Wundef`, MSVC `/we4668`). Sources are UTF-8 (MSVC needs `/utf-8`).
 - Native fixtures (`test/native-fixture.ts`) take `bblite_core`'s standard and options from `native/CMakeLists.txt` and
-  refuse fixtures that restate them. Successful builds are cached in `artifacts/native-fixture-cache/` (30 days);
+  refuse fixtures that restate them. A test names every `.cpp` of `test/fixtures` (`test/test-suites.test.ts`).
+  Successful builds are cached in `artifacts/native-fixture-cache/` (30 days);
   `BBLITE_FIXTURE_CACHE=0` disables it. `BBLITE_FIXTURE_CACHE_STATS=1` prints per-process hits, misses, bypasses,
   publication counts and compiler time. RmlUi fixtures reuse individual PAL objects when flags and inputs match.
   Generated programs (`runGeneratedProgram`) precompile their leading

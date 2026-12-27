@@ -1,4 +1,4 @@
-// The lowered audio library's mixer surface (test/audio-mixer.test.ts writes
+// The lowered audio library's mixer surface (test/audio-capture.test.ts writes
 // it) over the real LabSound PAL, rendered offline between its calls: a
 // looped constant-level WAVE sound routed through two nested buses, each
 // bus's volume set and ramped, then a bus disposed; a sound panned across
@@ -10,7 +10,7 @@
 #include "pal_audio_labsound.cpp"
 #include "labsound-fixture.hpp"
 
-#include "../../artifacts/audio-mixer-capture/library.hpp"
+#include "library.hpp"
 
 #include <bblite/pal_event_loop.hpp>
 #include <bblite/pal_packaged_responses.hpp>

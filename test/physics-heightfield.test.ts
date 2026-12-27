@@ -155,7 +155,7 @@ test(
             ["physics:world", "physics:heightfield", "physics:floating-origin"],
             {
                 flags: ["/DBBLITE_PHYSICS_VIEWER=1"],
-                headers: {
+                files: {
                     "heightfield-ground-cases.inc": cases.join("\n"),
                 },
             },
