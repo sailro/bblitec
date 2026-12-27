@@ -15870,7 +15870,7 @@ window.addEventListener("resize", () => draw(canvas, target));
     );
     assert.match(
         cpp,
-        /bbl::ir::property_animation_owner\(\w+, "position\.x", retain\)/,
+        /bbl::ir::property_animation_owner\(bbl::ir::get\(std::get<0>\(environment\), "position", caches\[0\]\), "position\.x", retain\)/,
     );
     assert.match(
         cpp,
