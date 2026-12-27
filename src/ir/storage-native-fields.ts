@@ -25,6 +25,7 @@ import {
     type ArraySite,
     type ElementSite,
     parsedMemberType,
+    primitiveKindOf,
     type FlowNode,
     type NativeElement,
     type NativeField,
@@ -35,17 +36,6 @@ export interface SpreadCopy {
     readonly object: IrExpression;
     readonly name: string;
     readonly set: boolean;
-}
-
-function isPrimitiveRepresentation(
-    held: IrRepresentation,
-): held is { readonly kind: "number" | "string" | "boolean" | "bigint" } {
-    return (
-        held.kind === "number" ||
-        held.kind === "string" ||
-        held.kind === "boolean" ||
-        held.kind === "bigint"
-    );
 }
 
 /**
@@ -436,10 +426,8 @@ export function resolveNativeStructFields(
                 typed.kind === "optional" && typed.absent === "undefined"
                     ? typed.value
                     : typed;
-            if (
-                isPrimitiveRepresentation(candidate) &&
-                provenOptionalPrimitive(read, candidate.kind)
-            )
+            const kind = primitiveKindOf(candidate);
+            if (kind && provenOptionalPrimitive(read, kind))
                 return heldKey({
                     kind: "optional",
                     value: candidate,

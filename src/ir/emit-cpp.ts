@@ -9205,7 +9205,7 @@ class ProgramEmitter {
             // The engine answers the dynamic reads of the engine objects the
             // program holds as values while it lives (`install_engine_object_reads`).
             const created = this.outlivesCreation(local)
-                ? `${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(std::make_shared<bbl::Engine>(${value})); auto& ${name} = *${STORED_ENGINE_HANDLE_CPP};`
+                ? `${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(std::make_shared<bbl::Engine>(${value})); [[maybe_unused]] auto& ${name} = *${STORED_ENGINE_HANDLE_CPP};`
                 : `auto ${name} = ${value}; ${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(${name});`;
             return `${created} const auto ${name}_reads = bbl::ir::install_engine_object_reads(*${STORED_ENGINE_HANDLE_CPP}, &${STORED_ENGINE_HANDLE_CPP});`;
         }
@@ -18346,14 +18346,14 @@ class ProgramEmitter {
         // The operand each argument read by lanes is, evaluated where it
         // stands among the others.
         const tuples = new Map<number, number>();
+        const whole = new Set(
+            given.filter(({ lane }) => !lane).map(({ from }) => from),
+        );
         let reached = 0;
         const reach = (end: number): void => {
             for (; reached < end; reached++) {
                 const { value, spread } = args[reached]!;
-                const whole = given.some(
-                    (each) => each.from === reached && !each.lane,
-                );
-                if (!spread || whole) continue;
+                if (!spread || whole.has(reached)) continue;
                 const { tuple, once } = this.spreadOperand(value, scope);
                 if (once) bindOnce.add(operands.length);
                 tuples.set(reached, operands.length);

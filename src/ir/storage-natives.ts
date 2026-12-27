@@ -87,6 +87,9 @@ import {
     isNoOpSpreadSource,
     IMPLICIT_CALL_FIELDS,
     isHosted,
+    isPrimitiveRep,
+    primitiveKindOf,
+    type PrimitiveKind,
     isPromiseSite,
     isSetSite,
     isTypedSite,
@@ -120,7 +123,6 @@ import {
 } from "./storage-types.js";
 
 /** A kind of primitive native code holds as itself. */
-type PrimitiveKind = ReturnType<typeof primitiveUnionMembers>[number];
 
 /** The value whose presence an expression asks: `typeof x`, `x ?? y`, `x === undefined`. */
 function presenceTested(value: IrExpression): IrExpression | undefined {
@@ -2896,19 +2898,6 @@ export function analyzeNativeAllocations(
                         name,
                         set: explicitFields.get(literal)!.has(name),
                     });
-    const primitiveKindOf = (
-        rep: IrRepresentation,
-    ): PrimitiveKind | undefined =>
-        rep.kind === "number" ||
-        rep.kind === "string" ||
-        rep.kind === "boolean" ||
-        rep.kind === "bigint"
-            ? rep.kind
-            : undefined;
-    const isPrimitiveRep = (rep: IrRepresentation): boolean =>
-        primitiveKindOf(rep) !== undefined ||
-        (rep.kind === "optional" && isPrimitiveRep(rep.value)) ||
-        (rep.kind === "variant" && rep.members.every(isPrimitiveRep));
     const isPrimitiveStore = (value: IrExpression): boolean =>
         parts(value).every(
             (part) =>
@@ -3358,7 +3347,7 @@ export function analyzeNativeAllocations(
             : undefined;
     };
     /**
-     * An element of primitive kinds that may be absent: one kind is an
+     * An element of primitive kinds, one at least, that may be absent: one kind is an
      * optional, undefined where it is empty, and a variant tells several
      * kinds, or null, apart.
      */
@@ -3367,18 +3356,12 @@ export function analyzeNativeAllocations(
         absent: Absent,
     ): NativeElement => {
         const members = [...kinds].sort().map((kind) => ({ kind }));
-        const [only] = members;
-        if (
-            members.length > 1 ||
-            !only ||
-            absent === "null" ||
-            absent === "both"
-        )
+        if (members.length > 1 || absent === "null" || absent === "both")
             return {
                 kind: "held",
                 representation: { kind: "variant", members, absent },
             };
-        const value = { kind: "held", representation: only } as const;
+        const value = { kind: "held", representation: members[0]! } as const;
         return absent === "none" ? value : { kind: "optional", absent, value };
     };
     // The native arrays operations spelled generically make, each a new

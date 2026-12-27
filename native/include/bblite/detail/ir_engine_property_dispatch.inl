@@ -617,21 +617,52 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
             return Value(Array<Value>{});
         return engine_array(ui_element_children(ui_engine, ui, key == "children"));
     }
-    if (key == "firstChild" || key == "lastChild" || key == "firstElementChild" || key == "lastElementChild" || key == "nextSibling" || key == "previousSibling" || key == "nextElementSibling" || key == "previousElementSibling") {
+    if (key == "firstElementChild") {
         if (!handle_find(ui_engine.ui_elements, ui))
             return Value(Null{});
-        static constexpr std::pair<std::string_view, UiTreeRead> reads[] = {
-            {"firstChild", UiTreeRead::FirstNode},
-            {"lastChild", UiTreeRead::LastNode},
-            {"firstElementChild", UiTreeRead::FirstChild},
-            {"lastElementChild", UiTreeRead::LastChild},
-            {"nextSibling", UiTreeRead::NextNode},
-            {"previousSibling", UiTreeRead::PreviousNode},
-            {"nextElementSibling", UiTreeRead::NextSibling},
-            {"previousElementSibling", UiTreeRead::PreviousSibling},
-        };
-        const auto* read = std::find_if(std::begin(reads), std::end(reads), [&](const auto& row) { return row.first == key; });
-        const auto found = ui_tree_element(ui_engine, ui, read->second);
+        const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::FirstChild);
+        return found ? box_engine(*found) : Value(Null{});
+    }
+    if (key == "lastElementChild") {
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Null{});
+        const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::LastChild);
+        return found ? box_engine(*found) : Value(Null{});
+    }
+    if (key == "previousElementSibling") {
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Null{});
+        const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::PreviousSibling);
+        return found ? box_engine(*found) : Value(Null{});
+    }
+    if (key == "nextElementSibling") {
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Null{});
+        const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::NextSibling);
+        return found ? box_engine(*found) : Value(Null{});
+    }
+    if (key == "firstChild") {
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Null{});
+        const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::FirstNode);
+        return found ? box_engine(*found) : Value(Null{});
+    }
+    if (key == "lastChild") {
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Null{});
+        const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::LastNode);
+        return found ? box_engine(*found) : Value(Null{});
+    }
+    if (key == "previousSibling") {
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Null{});
+        const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::PreviousNode);
+        return found ? box_engine(*found) : Value(Null{});
+    }
+    if (key == "nextSibling") {
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Null{});
+        const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::NextNode);
         return found ? box_engine(*found) : Value(Null{});
     }
     if (key == "nodeType") {
@@ -770,10 +801,26 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ui_element_has(std::string_view key) {
-    static constexpr std::array<std::string_view, 56> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "inputMode", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "parentElement", "parentNode", "children", "childNodes", "firstChild", "lastChild", "firstElementChild", "lastElementChild", "nextSibling", "previousSibling", "nextElementSibling", "previousElementSibling", "nodeType", "dispatchEvent", "setPointerCapture", "releasePointerCapture", "hasPointerCapture", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "clientWidth", "clientHeight", "getBoundingClientRect"}};
+    static constexpr std::array<std::string_view, 52> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "inputMode", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "parentElement", "parentNode", "children", "childNodes", "firstElementChild", "lastElementChild", "previousElementSibling", "nextElementSibling", "firstChild", "lastChild", "previousSibling", "nextSibling", "nodeType", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "clientWidth", "clientHeight", "getBoundingClientRect"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;
+#if BBLITE_HAS_DOM_INPUT && BBLITE_WEB_OBJECTS
+    if (key == "dispatchEvent")
+        return true;
+#endif
+#if BBLITE_HAS_DOM_INPUT
+    if (key == "setPointerCapture")
+        return true;
+#endif
+#if BBLITE_HAS_DOM_INPUT
+    if (key == "releasePointerCapture")
+        return true;
+#endif
+#if BBLITE_HAS_DOM_INPUT
+    if (key == "hasPointerCapture")
+        return true;
+#endif
     return false;
 }
 

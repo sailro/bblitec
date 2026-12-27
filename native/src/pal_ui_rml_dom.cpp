@@ -1305,8 +1305,14 @@ js::Nullable<std::string> ui_dataset_value(Engine& engine, UiElementHandle eleme
 }
 
 std::string ui_document_url(std::string url, std::string_view deployment) {
-    // A relative, data: or blob: URL is already the document's own.
-    if (!url.starts_with("http:") && !url.starts_with("https:"))
+    // A relative, data: or blob: URL is already the document's own. A URL's leading spaces and
+    // the case of its scheme say nothing.
+    const auto start = std::find_if(url.begin(), url.end(), [](char character) {
+        return static_cast<unsigned char>(character) > ' ';
+    });
+    const std::string scheme = js::string_lower(
+        std::string(start, start + std::min<std::ptrdiff_t>(6, url.end() - start)));
+    if (!scheme.starts_with("http:") && scheme != "https:")
         return url;
     try {
         const js::Url absolute(url);

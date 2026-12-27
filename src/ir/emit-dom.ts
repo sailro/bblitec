@@ -7,6 +7,7 @@ import {
     UI_FORM_VALUE_TAGS,
     UI_IDL_ATTRIBUTES,
     uiInputModeCpp,
+    uiTreeReadCpp,
     UI_LINK_TAGS,
     UI_REFLECTED_ATTRIBUTES,
     uiCanvasSizeCpp,
@@ -71,7 +72,6 @@ import {
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
-import { uiTreeReadCpp } from "../compiler/properties.js";
 import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import type {
     AuthoredAlternative,
@@ -172,8 +172,9 @@ function isCanvasElement(object: EngineOperand): boolean {
 /**
  * An element's boolean states: a form control's `checked` and `selected`, and the boolean
  * attributes it reflects on any element (`hidden`), on a form control
- * (`disabled`) or on a details element (`open`); each with the tags it
- * requires (none for any element) and the refusal of another.
+ * (`disabled`), on a details element (`open`) or on a video (`loop`), whose
+ * media state without a decoder (docs/fidelity.md) is native; each with the
+ * tags it requires (none for any element) and the refusal of another.
  */
 const ELEMENT_BOOLEANS: ReadonlyMap<string, ElementBoolean> = new Map<
     string,
@@ -209,22 +210,13 @@ const ELEMENT_BOOLEANS: ReadonlyMap<string, ElementBoolean> = new Map<
         "open",
         { tags: ["details"], refusal: "UI open requires a details element." },
     ],
-]);
-
-/**
- * A video element's booleans: the attributes it reflects and, without a
- * decoder (docs/fidelity.md), its native media state.
- */
-const VIDEO_BOOLEANS: ReadonlyMap<string, ElementBoolean> = new Map<
-    string,
-    ElementBoolean
->([
-    ["autoplay", {}],
-    ["controls", {}],
-    ["loop", {}],
+    ["autoplay", { tags: ["video"] }],
+    ["controls", { tags: ["video"] }],
+    ["loop", { tags: ["video"] }],
     [
         "muted",
         {
+            tags: ["video"],
             read: (engine, element) =>
                 `bbl::ui_video_muted(${engine}, ${element})`,
             write: (engine, element, on) =>
@@ -234,6 +226,7 @@ const VIDEO_BOOLEANS: ReadonlyMap<string, ElementBoolean> = new Map<
     [
         "paused",
         {
+            tags: ["video"],
             read: (engine, element) =>
                 `bbl::ui_video_paused(${engine}, ${element})`,
         },
@@ -241,19 +234,19 @@ const VIDEO_BOOLEANS: ReadonlyMap<string, ElementBoolean> = new Map<
 ]);
 
 /**
- * One of `ELEMENT_BOOLEANS`: the tags it requires and the refusal of
- * another (none: any element), and its native read and write where it is
- * no reflected boolean attribute.
+ * One of `ELEMENT_BOOLEANS`: the tags it requires (none: any element) and
+ * the refusal of another (none: it is no such boolean of another), and its
+ * native read and write where it is no reflected boolean attribute.
  */
 type ElementBoolean = (
-    | { readonly tags: readonly string[]; readonly refusal: string }
+    | { readonly tags: readonly string[]; readonly refusal?: string }
     | { readonly tags?: undefined; readonly refusal?: undefined }
 ) & {
     readonly read?: (engine: string, element: string) => string;
     readonly write?: (engine: string, element: string, on: string) => string;
 };
 
-/** An element boolean of `name` on an element view, its tags checked (`ELEMENT_BOOLEANS`), or a video's. */
+/** An element boolean of `name` on an element view, its tags checked (`ELEMENT_BOOLEANS`). */
 function elementBoolean(
     view: string,
     name: string,
@@ -261,12 +254,12 @@ function elementBoolean(
     refuse: (message: string) => never,
 ): ElementBoolean | undefined {
     if (view !== "element") return undefined;
-    const flag =
-        ELEMENT_BOOLEANS.get(name) ??
-        (isVideo(object) ? VIDEO_BOOLEANS.get(name) : undefined);
-    const tag = flag?.tags && declaredTag(object);
-    if (flag?.tags && tag !== undefined && !flag.tags.includes(tag))
-        refuse(flag.refusal);
+    const flag = ELEMENT_BOOLEANS.get(name);
+    if (!flag?.tags) return flag;
+    if (flag.refusal === undefined)
+        return declaresTags(object, flag.tags) ? flag : undefined;
+    const tag = declaredTag(object);
+    if (tag !== undefined && !flag.tags.includes(tag)) refuse(flag.refusal);
     return flag;
 }
 
@@ -361,12 +354,16 @@ function videoRead(
             // No source ever loads: the playback position stays at 0, the
             // media never ends and its duration is unknown.
             return attribute.value === "ended"
-                ? { cpp: "false", primitive: "boolean" }
+                ? {
+                      cpp: `(static_cast<void>(${element}), false)`,
+                      primitive: "boolean",
+                  }
                 : {
-                      cpp:
+                      cpp: `(static_cast<void>(${element}), ${
                           attribute.value === "currentTime"
                               ? "0.0"
-                              : "std::numeric_limits<double>::quiet_NaN()",
+                              : "std::numeric_limits<double>::quiet_NaN()"
+                      })`,
                       primitive: "number",
                   };
         default:

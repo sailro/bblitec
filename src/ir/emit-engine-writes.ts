@@ -75,10 +75,10 @@ import {
     fieldLocation,
     fieldValueKind,
     helperStoreCpp,
-    uiTreeReadCpp,
 } from "../compiler/properties.js";
 import {
     uiSetTextCpp,
+    uiTreeReadCpp,
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import { recordAt } from "../compiler/record-access.js";

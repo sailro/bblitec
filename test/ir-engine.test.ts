@@ -176,6 +176,15 @@ main().catch(${handler});`,
     const recovering = staged(program("() => { void recover(); }"));
     assert.equal(recovering.facts.realm, true);
     assert.match(recovering.dump, /Promise\.prototype\.catch/);
+    // `then`'s second argument is a rejection handler too.
+    const second = staged(
+        program("() => {}").replace(
+            "main().catch(() => {});",
+            "main().then(undefined, () => { void recover(); });",
+        ),
+    );
+    assert.equal(second.facts.realm, true);
+    assert.match(second.dump, /Promise\.prototype\.then/);
 });
 
 test("takes for the entry wrapper the asynchronous call that runs the engine", () => {

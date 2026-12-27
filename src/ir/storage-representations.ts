@@ -52,6 +52,7 @@ import {
     isJsonSite,
     isLayout,
     isMapSite,
+    isPrimitiveRep,
     isPromiseSite,
     isSetSite,
     isTypedSite,
@@ -681,7 +682,7 @@ export function createRepresentationResolver(
                                     returnsDynamicHandle(value)) ||
                                 (!value.async &&
                                     !value.generator &&
-                                    heldPrimitive(result) &&
+                                    isPrimitiveRep(result) &&
                                     kinds.resultStrays(value) &&
                                     returnsForeign(value))
                               ? { kind: "dynamic" }
@@ -918,7 +919,7 @@ export function createRepresentationResolver(
             return { kind: "dynamic" };
         }
         if (
-            heldPrimitive(checked) &&
+            isPrimitiveRep(checked) &&
             (value.kind === "local"
                 ? unchecked.has(value.local) && kinds.mayStray(value)
                 : kinds.strays(value) && passesForeign(value))
@@ -930,11 +931,6 @@ export function createRepresentationResolver(
             ? { kind: "dynamic" }
             : checked;
     };
-
-    /** Whether a representation holds a primitive as its kind, or one of several, absent or not. */
-    const heldPrimitive = (held: IrRepresentation): boolean =>
-        unboxed(held.kind === "optional" ? held.value : held) ||
-        (held.kind === "variant" && held.members.every(unboxed));
 
     /** The kinds a value held so may be of. */
     const heldKinds = (held: IrRepresentation): readonly string[] => [
@@ -1774,7 +1770,7 @@ export function createRepresentationResolver(
             ...fn.locals,
         ]))
             if (
-                heldPrimitive(
+                isPrimitiveRep(
                     representationOf(checker, local.type, bakedVideos),
                 ) &&
                 kinds.localStrays(local)

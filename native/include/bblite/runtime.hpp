@@ -5974,7 +5974,7 @@ struct BrowserFileRecord {
     std::vector<std::uint8_t> bytes;
     std::string display_name;
     /** The program's FileList of this selection (`project_once`). */
-    std::any projection;
+    mutable std::any projection;
 
 private:
     std::shared_ptr<BrowserFileStorage> storage;

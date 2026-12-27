@@ -52,14 +52,21 @@ namespace detail {
         &detail::adapter_object);
 }
 
-/** `navigator.gpu`. */
+/** `navigator.gpu`, the realm's one object. */
 [[nodiscard]] inline Value navigator_gpu() {
-    static const Shape& shape = Shape::literal({"requestAdapter"});
-    return make_object(
-        shape,
-        {Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Args args) -> Value {
-            return request_adapter(argument(args, 0));
-        })))});
+    struct GpuObject {
+        Value made;
+    };
+    Value& made = js::realm_scratch<GpuObject>().made;
+    if (made.is<Undefined>()) {
+        static const Shape& shape = Shape::literal({"requestAdapter"});
+        made = make_object(
+            shape,
+            {Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value, Args args) -> Value {
+                return request_adapter(argument(args, 0));
+            })))});
+    }
+    return made;
 }
 
 } // namespace bbl::ir

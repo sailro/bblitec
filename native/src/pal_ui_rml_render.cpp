@@ -1693,7 +1693,9 @@ UiRenderRecorder::make_texture_handle(std::shared_ptr<const std::vector<std::uin
                                       Rml::Vector2i dimensions) {
     if (cpu.enabled) {
         ++cpu.sample.textures;
-        cpu.sample.texture_bytes += rgba->size();
+        // A deferred snapshot's pixels are still being written.
+        cpu.sample.texture_bytes +=
+            static_cast<std::size_t>(dimensions.x) * static_cast<std::size_t>(dimensions.y) * 4;
     }
     auto texture = std::make_unique<Texture>();
     texture->id = next_texture_id++;
@@ -1744,12 +1746,13 @@ void UiRenderRecorder::finish_snapshots() {
 #if BBLITE_WORKERS
     if (pending_snapshots.empty())
         return;
-    const UiCpuProfile::Timer timer(cpu, cpu.sample.snapshot_ms);
     pending_snapshot_pixels = 0;
     // The last ones are the least likely to have a worker yet.
     auto snapshots = std::exchange(pending_snapshots, {});
     for (; !snapshots.empty(); snapshots.pop_back())
         snapshots.back().finish();
+    // Keeps the emptied storage.
+    pending_snapshots.swap(snapshots);
 #endif
 }
 
@@ -2220,7 +2223,10 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     }
     localize_ui_layers(runtime.render_interface.frame);
     runtime.render_interface.append_composite_quad();
-    runtime.render_interface.finish_snapshots();
+    {
+        const UiCpuProfile::Timer timer(cpu, cpu.sample.snapshot_ms);
+        runtime.render_interface.finish_snapshots();
+    }
     if (cpu.enabled) {
         const auto& sample = cpu.sample;
 #if defined(_WIN32)

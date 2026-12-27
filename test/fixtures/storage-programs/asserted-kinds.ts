@@ -98,4 +98,39 @@ for (const save of own) {
     if (level !== undefined) sum += level * 2;
 }
 console.log(sum);
+
+// A test of a value where another replaces it tells nothing of its kind.
+const chosen = (value: string | null): string => {
+    const text = value || "none";
+    return typeof text;
+};
+// What a value of any type was made of stays its kind where a type names another.
+const relabelled = (): string => {
+    const raw: unknown = "text";
+    const count = raw as number;
+    const copy: number = count;
+    return typeof copy;
+};
+// A private method and the one a class extends take what an assertion gives them.
+class Reader {
+    protected kind(value: number): string {
+        return typeof value;
+    }
+}
+class Checked extends Reader {
+    #own(value: boolean): string {
+        return typeof value;
+    }
+    read(save: unknown): string {
+        const { level, done } = save as Required<Save>;
+        return `${this.#own(done)} ${super.kind(level)}`;
+    }
+}
+// A parameter named undefined is no absent value.
+const same = (undefined: unknown, value: unknown): string =>
+    value === undefined ? show(value) : "other";
+const checked = new Checked();
+for (const save of saves)
+    console.log(chosen((save as Save).name as string | null), checked.read(save));
+console.log(relabelled(), same("a", "a"), same(1, "a"));
 export {};

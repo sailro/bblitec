@@ -82,6 +82,6 @@ toast("g3", night ? undefined : "/assets/ui/red.png");
 const preload = new Image();
 preload.onload = () => record(preload.naturalHeight === 4 ? "P" : "x");
 preload.onerror = () => record("x");
-// An absolute URL on the deployment's origin loads its path.
-preload.src = location.origin + appUrl(night ? "/assets/ui/red.png" : "/assets/ui/green.png");
+// An absolute URL on the deployment's origin loads its path, however its scheme and host are spelled.
+preload.src = " " + location.origin.toUpperCase() + appUrl(night ? "/assets/ui/red.png" : "/assets/ui/green.png");
 export {};

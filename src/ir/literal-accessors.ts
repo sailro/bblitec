@@ -39,6 +39,7 @@ import {
     isMapSite,
     isSetSite,
     tellsNoFields,
+    type Allocation,
 } from "./storage-types.js";
 import {
     readsThis,
@@ -391,16 +392,15 @@ export function callLiteralMembers(
         const { receiver, name: method, optional } = value.callee;
         const place = nodes.get(receiver);
         if (!place || place.unknown || place.primitive) return;
-        const [name, ...others] = new Set(
-            place.values.map((held) =>
-                isSetSite(held)
-                    ? collectionOperation("Set", method)
-                    : isMapSite(held) && !held.weak
-                      ? collectionOperation("Map", method)
-                      : undefined,
-            ),
-        );
-        if (!name || others.length > 0) return;
+        const operation = (held: Allocation): string | undefined =>
+            isSetSite(held)
+                ? collectionOperation("Set", method)
+                : isMapSite(held) && !held.weak
+                  ? collectionOperation("Map", method)
+                  : undefined;
+        const name = place.values[0] && operation(place.values[0]);
+        if (!name || !place.values.every((held) => operation(held) === name))
+            return;
         return calling(value, { kind: "intrinsic", name, receiver, optional });
     };
     const replace = (value: IrExpression): IrExpression | undefined => {

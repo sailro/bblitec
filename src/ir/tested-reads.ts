@@ -7,7 +7,7 @@
  * nothing of a value: only a test that ran does.
  */
 import ts from "typescript";
-import { declaredSymbol } from "../compiler/symbols.js";
+import { absentLiteral, declaredSymbol } from "../compiler/symbols.js";
 import {
     equalityOperator,
     functionOwner,
@@ -381,7 +381,10 @@ export class TestedReads {
             if (!equality || equality.negated === truth) return undefined;
             const asked = skipParentheses(node.left);
             if (this.same(asked, read)) {
-                const absent = absentKind(skipParentheses(node.right));
+                const absent = absentLiteral(
+                    this.checker,
+                    skipParentheses(node.right),
+                );
                 return absent && !equality.loose
                     ? new Set([absent])
                     : undefined;
@@ -443,15 +446,6 @@ export class TestedReads {
         this.predicates.set(parameter, kinds ?? null);
         return kinds;
     }
-}
-
-/** The absent value a node names. */
-function absentKind(node: ts.Expression): "null" | "undefined" | undefined {
-    return node.kind === ts.SyntaxKind.NullKeyword
-        ? "null"
-        : ts.isIdentifier(node) && node.text === "undefined"
-          ? "undefined"
-          : undefined;
 }
 
 /** Whether nothing after `statement` runs once it did. */

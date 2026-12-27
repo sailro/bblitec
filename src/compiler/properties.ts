@@ -3160,32 +3160,3 @@ export const TOUCH_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
         ...eventMembers(TOUCH_EVENT_LISTS, "touch-list"),
         ...eventMembers(MODIFIER_FIELDS, "boolean"),
     ]);
-
-/** `element.<name>` of a tree read (`parentNode`): the `std::optional` element; undefined for another member. */
-export function uiTreeReadCpp(
-    engine: string,
-    element: string,
-    name: string,
-): string | undefined {
-    const read = UI_TREE_READS.get(name);
-    return (
-        read &&
-        `bbl::ui_tree_element(${engine}, ${element}, bbl::UiTreeRead::${read})`
-    );
-}
-
-/** Element tree reads and their `bbl::UiTreeRead` arms. */
-const UI_TREE_READS: ReadonlyMap<string, string> = new Map([
-    ["parentElement", "Parent"],
-    // A retained element's parent node is an element: the document node
-    // above the root element is not one the native tree holds.
-    ["parentNode", "Parent"],
-    ["firstElementChild", "FirstChild"],
-    ["lastElementChild", "LastChild"],
-    ["previousElementSibling", "PreviousSibling"],
-    ["nextElementSibling", "NextSibling"],
-    ["firstChild", "FirstNode"],
-    ["lastChild", "LastNode"],
-    ["previousSibling", "PreviousNode"],
-    ["nextSibling", "NextNode"],
-]);

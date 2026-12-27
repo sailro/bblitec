@@ -16,6 +16,7 @@ import {
 import {
     UI_CHILD_COLLECTIONS,
     UI_REFLECTED_ATTRIBUTES,
+    UI_TREE_READS,
     uiInputModeCpp,
 } from "./ui-operations.js";
 
@@ -717,36 +718,18 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         ],
         has: "always",
     },
-    {
-        keys: [
-            "firstChild",
-            "lastChild",
-            "firstElementChild",
-            "lastElementChild",
-            "nextSibling",
-            "previousSibling",
-            "nextElementSibling",
-            "previousElementSibling",
-        ],
-        getBody: [
-            "if (!handle_find(ui_engine.ui_elements, ui))",
-            "    return Value(Null{});",
-            "static constexpr std::pair<std::string_view, UiTreeRead> reads[] = {",
-            '    {"firstChild", UiTreeRead::FirstNode},',
-            '    {"lastChild", UiTreeRead::LastNode},',
-            '    {"firstElementChild", UiTreeRead::FirstChild},',
-            '    {"lastElementChild", UiTreeRead::LastChild},',
-            '    {"nextSibling", UiTreeRead::NextNode},',
-            '    {"previousSibling", UiTreeRead::PreviousNode},',
-            '    {"nextElementSibling", UiTreeRead::NextSibling},',
-            '    {"previousElementSibling", UiTreeRead::PreviousSibling},',
-            "};",
-            "const auto* read = std::find_if(std::begin(reads), std::end(reads), [&](const auto& row) { return row.first == key; });",
-            "const auto found = ui_tree_element(ui_engine, ui, read->second);",
-            "return found ? box_engine(*found) : Value(Null{});",
-        ],
-        has: "always",
-    },
+    ...[...UI_TREE_READS]
+        .filter(([, read]) => read !== "Parent")
+        .map(([name, read]): DynamicPropertyEntry => ({
+            keys: [name],
+            getBody: [
+                "if (!handle_find(ui_engine.ui_elements, ui))",
+                "    return Value(Null{});",
+                `const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::${read});`,
+                "return found ? box_engine(*found) : Value(Null{});",
+            ],
+            has: "always",
+        })),
     {
         keys: ["nodeType"],
         getBody: [
@@ -941,7 +924,12 @@ function keyCondition(keys: readonly string[]): string {
     return keys.map((k) => `key == ${stringLiteral(k)}`).join(" || ");
 }
 
-function renderKeyLookupFn(name: string, keys: readonly string[]): string {
+/** Whether `key` is one of `keys`, or of a `guarded` property the build has. */
+function renderKeyLookupFn(
+    name: string,
+    keys: readonly string[],
+    guarded: readonly DynamicPropertyEntry[] = [],
+): string {
     const entries = keys.map((k) => stringLiteral(k)).join(", ");
     return [
         `[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ${name}(std::string_view key) {`,
@@ -949,6 +937,12 @@ function renderKeyLookupFn(name: string, keys: readonly string[]): string {
         "    for (const std::string_view candidate : kKeys)",
         "        if (key == candidate)",
         "            return true;",
+        ...guarded.flatMap((entry) => [
+            `#if ${entry.guard}`,
+            `    if (${keyCondition(entry.keys)})`,
+            "        return true;",
+            "#endif",
+        ]),
         "    return false;",
         "}",
     ].join("\n");
@@ -1224,7 +1218,10 @@ export function renderEnginePropertyDispatch(): string {
         "",
         renderKeyLookupFn(
             "ui_element_has",
-            alwaysHasKeys(UI_ELEMENT_PROPERTIES),
+            alwaysHasKeys(UI_ELEMENT_PROPERTIES.filter(({ guard }) => !guard)),
+            UI_ELEMENT_PROPERTIES.filter(
+                ({ guard, has }) => guard && has === "always",
+            ),
         ),
         "",
         "BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,",

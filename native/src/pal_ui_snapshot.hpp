@@ -681,6 +681,10 @@ struct UiCompositeAlignment {
  */
 [[nodiscard]] inline std::optional<UiRenderFrame>
 slice_ui_layer(const UiRenderFrame& frame, const UiFrameCheckpoint& start, std::uint32_t layer) {
+    const auto first_draw = frame.draws.begin() + static_cast<std::ptrdiff_t>(start.draws);
+    if (std::any_of(first_draw, frame.draws.end(),
+                    [](const auto& draw) { return draw.texture_id != 0; }))
+        return std::nullopt;
     UiRenderFrame slice;
     slice.width = frame.width;
     slice.height = frame.height;
@@ -689,8 +693,7 @@ slice_ui_layer(const UiRenderFrame& frame, const UiFrameCheckpoint& start, std::
                           frame.vertices.end());
     slice.indices.assign(frame.indices.begin() + static_cast<std::ptrdiff_t>(start.indices),
                          frame.indices.end());
-    slice.draws.assign(frame.draws.begin() + static_cast<std::ptrdiff_t>(start.draws),
-                       frame.draws.end());
+    slice.draws.assign(first_draw, frame.draws.end());
     slice.composites.assign(frame.composites.begin() +
                                 static_cast<std::ptrdiff_t>(start.composites),
                             frame.composites.end());
@@ -708,8 +711,7 @@ slice_ui_layer(const UiRenderFrame& frame, const UiFrameCheckpoint& start, std::
         if (!rebase(index, start.vertices))
             return std::nullopt;
     for (auto& draw : slice.draws)
-        if (draw.texture_id != 0 || !rebase(draw.layer, layer) ||
-            !rebase(draw.first_index, start.indices))
+        if (!rebase(draw.layer, layer) || !rebase(draw.first_index, start.indices))
             return std::nullopt;
     for (auto& composite : slice.composites)
         if (!rebase(composite.source, layer) || !rebase(composite.destination, layer) ||

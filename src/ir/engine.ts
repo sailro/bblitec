@@ -9585,13 +9585,18 @@ function settleEntryWrapper(
         // Every await must settle, or none is: the function stays async,
         // its call as written (a realm program), and so does one whose
         // rejection handler goes on with the engine instead of reporting.
-        const recovers =
-            uncaught !== voided &&
-            voided.kind === "call" &&
-            voided.arguments.some((argument) => {
-                const handler = callbackFunction(argument.value, program);
-                return handler !== undefined && reachesEngineOperation(handler);
-            });
+        const recovers = [
+            ...(uncaught !== voided && voided.kind === "call"
+                ? voided.arguments
+                : []),
+            // `.then(onFulfilled, onRejected)`.
+            ...(call !== uncaught && uncaught?.kind === "call"
+                ? uncaught.arguments.slice(1)
+                : []),
+        ].some((argument) => {
+            const handler = callbackFunction(argument.value, program);
+            return handler !== undefined && reachesEngineOperation(handler);
+        });
         const settled =
             settle && !recovers ? settleAwaits(fn, checker) : undefined;
         if (!settled) return { function: fn, settled: [] };

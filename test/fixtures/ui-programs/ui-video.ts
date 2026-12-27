@@ -15,6 +15,12 @@ video.poster = "/poster.png";
 video.src = "/clip.mp4";
 document.body.append(video);
 record(video.paused && !video.ended && video.currentTime === 0 && Number.isNaN(video.duration) ? "p" : "x");
+// A read of the state it holds without a decoder still runs what finds the element.
+let finds = 0;
+const found = <T extends HTMLElement>(element: T): T => { finds++; return element; };
+const zero = found(video).currentTime === 0 && !found(video).ended && Number.isNaN(found(video).duration);
+found(document.createElement("input")).setCustomValidity("");
+record(zero && finds === 4 ? "r" : "x");
 // muted is the element's state, which its content attribute does not reflect.
 record(video.muted && !video.hasAttribute("muted") && video.loop && video.controls && !video.autoplay ? "m" : "x");
 record(video.preload === "none" && video.width === 160 && video.height === 90 ? "w" : "x");

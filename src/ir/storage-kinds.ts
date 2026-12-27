@@ -14,12 +14,10 @@ import {
     type ValueKind,
 } from "../compiler/type-facts.js";
 import {
-    classMethod,
     EQUALITY_OPERATORS,
     isNullishConstant,
     leavesOut,
     unview,
-    type IrCallee,
     type IrExpression,
     type IrFunction,
     type IrLayout,
@@ -30,7 +28,6 @@ import { memo } from "./memo.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import {
     constantIndex,
-    isFunction,
     isHosted,
     isJsonSite,
     isLayout,
@@ -126,31 +123,8 @@ export function createValueKinds(
         if (value) memo(given, place, (): IrExpression[] => []).push(value);
     };
     /** The program's functions a call may run, those it knows of. */
-    const called = (callee: IrCallee): readonly IrFunction[] => {
-        switch (callee.kind) {
-            case "function":
-                return [callee.function];
-            case "value":
-                return (nodes.get(callee.value)?.values ?? []).filter(
-                    isFunction,
-                );
-            case "method":
-                return (nodes.get(callee.receiver)?.values ?? []).flatMap(
-                    (each) => {
-                        if (!isLayout(each)) return [];
-                        const method = classMethod(each.class, callee.name);
-                        return method
-                            ? [method]
-                            : (
-                                  flow.fields.get(`${each.id}.${callee.name}`)
-                                      ?.values ?? []
-                              ).filter(isFunction);
-                    },
-                );
-            default:
-                return [];
-        }
-    };
+    const called = (call: IrExpression): Iterable<IrFunction> =>
+        flow.callTargets.get(call) ?? [];
     const pass = (
         fn: IrFunction,
         args: (IrExpression & { kind: "call" })["arguments"],
@@ -176,7 +150,7 @@ export function createValueKinds(
                 )
                     give(value.target.local, value.value);
                 else if (value.kind === "call")
-                    for (const callee of called(value.callee))
+                    for (const callee of called(value))
                         pass(callee, value.arguments);
                 else if (value.kind === "new" && value.class.construct)
                     pass(value.class.construct, value.arguments);
@@ -315,11 +289,12 @@ export function createValueKinds(
         if ("layout" in place) return fieldKinds(place);
         const type = "body" in place ? place.returnType : place.type;
         let kinds = 0;
-        // The checker matched what the types say.
+        // The checker matched what the types say, where both say something.
         for (const value of given.get(place) ?? [])
-            kinds |= untyped(value.type)
-                ? kindsOf(value)
-                : kindsOf(value) & ~kindsOfType(value.type);
+            kinds |=
+                untyped(type) || untyped(value.type)
+                    ? kindsOf(value)
+                    : kindsOf(value) & ~kindsOfType(value.type);
         if ("body" in place) return kinds;
         // What a caller, a loop or a `catch` the walk does not see gives.
         const seen =
@@ -368,10 +343,8 @@ export function createValueKinds(
             case "optional-chain":
                 return kindsOf(value.value);
             case "call": {
-                const functions = called(value.callee);
-                if (functions.length === 0) return kindsOfType(value.type);
                 let kinds = kindsOfType(value.type);
-                for (const fn of functions)
+                for (const fn of called(value))
                     if (!(
                         fn.async ||
                         fn.generator ||
@@ -407,7 +380,7 @@ export function createValueKinds(
      * test of its presence. What only uses a value as its type says takes it
      * checked to be so.
      */
-    function observedKinds(): ReadonlyMap<IrExpression | Place, number> {
+    function observedKinds(): (subject: IrExpression | Place) => number {
         const observed = new Map<IrExpression | Place, number>();
         const pendingSlots: [Place, number][] = [];
         /** Whether `subject` was not known to be told `kinds` of. */
@@ -438,7 +411,7 @@ export function createValueKinds(
                     observe(value.value, kinds);
                     break;
                 case "call":
-                    for (const fn of called(value.callee))
+                    for (const fn of called(value))
                         if (!fn.async && !fn.generator) tell(fn, kinds);
                     break;
                 case "logical":
@@ -460,10 +433,12 @@ export function createValueKinds(
                     break;
             }
         };
-        // A value tested where it is read is told from any other there.
+        // A value tested where it is read is told from any other there, which
+        // says nothing of what it is read from.
+        const testedHere = new Set<IrExpression | Place>();
         const test = (value: IrExpression, kinds: number): void => {
             observe(value, kinds);
-            observed.set(value, ANY);
+            testedHere.add(value);
         };
         const compare = (one: IrExpression, other: IrExpression): void =>
             test(one, isNullishConstant(other) ? BITS.null : ANY);
@@ -506,11 +481,13 @@ export function createValueKinds(
             const [place, kinds] = next;
             for (const value of given.get(place) ?? []) observe(value, kinds);
         }
-        return observed;
+        return (subject) =>
+            testedHere.has(subject) ? ANY : (observed.get(subject) ?? 0);
     }
     /** Runs `ask` until what the places it reads are of is found. */
     const settled = (ask: () => number): number => {
-        ask();
+        const first = ask();
+        if (pending.length === 0) return first;
         for (let place = pending.pop(); place !== undefined;) {
             finding = place;
             const kinds = find(place);
@@ -529,7 +506,7 @@ export function createValueKinds(
         ask: () => number,
         type: ts.Type,
     ): boolean => {
-        const told = (observed.get(subject) ?? 0) & ~kindsOfType(type);
+        const told = observed(subject) & ~kindsOfType(type);
         return told !== 0 && (settled(ask) & told) !== 0;
     };
     return {

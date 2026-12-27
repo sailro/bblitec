@@ -46,8 +46,7 @@ inline void revoke_object_url(const Value& url) {
     const js::FileList files = js::input_files(engine, input);
     if (files.length() == 0)
         return Value(Array<Value>{});
-    static_cast<void>(js::browser_file_record(engine, files.first));
-    BrowserFileRecord& file = *files.first.get();
+    const BrowserFileRecord& file = js::browser_file_record(engine, files.first);
     return pal::project_once<Value>(file.projection, [&] {
         return Value(
             Array<Value>{blob_value(js::Blob::from_bytes(file.bytes, "", file.display_name))});

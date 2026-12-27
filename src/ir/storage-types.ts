@@ -1341,17 +1341,36 @@ export function dictionaryValueType(
     return indexType;
 }
 
-/** Whether a representation holds its value unboxed (a primitive, or a non-undefined primitive variant). */
-export function unboxed(representation: IrRepresentation): boolean {
-    if (["number", "string", "boolean", "bigint"].includes(representation.kind))
-        return true;
+export type PrimitiveKind = "number" | "string" | "boolean" | "bigint";
+
+/** The kind of a representation that is one primitive's; undefined for another. */
+export function primitiveKindOf(
+    held: IrRepresentation,
+): PrimitiveKind | undefined {
+    return held.kind === "number" ||
+        held.kind === "string" ||
+        held.kind === "boolean" ||
+        held.kind === "bigint"
+        ? held.kind
+        : undefined;
+}
+
+/** Whether a representation holds a primitive as its kind, or one of several, absent or not. */
+export function isPrimitiveRep(held: IrRepresentation): boolean {
     return (
-        representation.kind === "variant" &&
-        (representation.absent === "none" ||
-            representation.absent === "null") &&
-        representation.members.every((member) =>
-            ["number", "string", "boolean", "bigint"].includes(member.kind),
-        )
+        primitiveKindOf(held) !== undefined ||
+        (held.kind === "optional" && isPrimitiveRep(held.value)) ||
+        (held.kind === "variant" && held.members.every(isPrimitiveRep))
+    );
+}
+
+/** Whether a representation holds its value unboxed (a primitive, or a non-undefined primitive variant). */
+export function unboxed(held: IrRepresentation): boolean {
+    return (
+        primitiveKindOf(held) !== undefined ||
+        (held.kind === "variant" &&
+            (held.absent === "none" || held.absent === "null") &&
+            isPrimitiveRep(held))
     );
 }
 
@@ -1570,8 +1589,8 @@ export function matchesNarrowedType(
 export function primitiveUnionMembers(
     checker: ts.TypeChecker,
     type: ts.Type,
-): readonly ("number" | "string" | "boolean" | "bigint")[] {
-    const found = new Set<"number" | "string" | "boolean" | "bigint">();
+): readonly PrimitiveKind[] {
+    const found = new Set<PrimitiveKind>();
     for (const member of presentMembers(type)) {
         const k = heldKind(checker, member);
         if (

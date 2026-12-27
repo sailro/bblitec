@@ -650,6 +650,8 @@ export interface StorageFlowResult {
     /** The properties the program gives library objects, held in dynamic objects. */
     readonly givenProperties: readonly FlowNode[];
     readonly returns: ReadonlyMap<IrFunction, FlowNode>;
+    /** The program's functions each call may run, those it knows of. */
+    readonly callTargets: ReadonlyMap<IrExpression, ReadonlySet<IrFunction>>;
     readonly receivers: ReadonlyMap<IrFunction, FlowNode>;
     /** Each array by the node making it, those of parsed JSON by their type. */
     readonly sites: ReadonlyMap<ts.Node | ts.Type, ArraySite>;
@@ -838,6 +840,7 @@ export function solveStorageFlow(
     const nodes = new Map<FlowKey, FlowNode>();
     const fields = new Map<string, FlowNode>();
     const returns = new Map<IrFunction, FlowNode>();
+    const callTargets = new Map<IrExpression, Set<IrFunction>>();
     const receivers = new Map<IrFunction, FlowNode>();
     const sites = new Map<ts.Node | ts.Type, ArraySite>();
     const pending: FlowNode[] = [];
@@ -2441,6 +2444,7 @@ export function solveStorageFlow(
      * Binds a call's arguments to `fn`'s parameters and its result to
      * `result`; an async function's result is its promise, which settles
      * to what it returns: `promise`, by default the one of every dynamic call.
+     * `at` is the program's call that runs it.
      */
     const call = (
         fn: IrFunction,
@@ -2448,8 +2452,10 @@ export function solveStorageFlow(
         result: FlowNode,
         self?: FlowNode,
         promise = asyncPromise,
+        at?: IrExpression,
     ): void => {
         enter(fn);
+        if (at) memo(callTargets, at, () => new Set<IrFunction>()).add(fn);
         fn.parameters.forEach((parameter, index) => {
             const into = node(parameter.local);
             if (parameter.rest) {
@@ -3593,11 +3599,13 @@ export function solveStorageFlow(
         args: readonly FlowNode[],
         result: FlowNode,
         self?: FlowNode,
+        at?: IrExpression,
     ): void {
         whenUnknown(held, () => unfollowed(result, args));
         rule(held, (called) => {
             // A call of another object throws.
-            if (isFunction(called)) call(called, args, result, self);
+            if (isFunction(called))
+                call(called, args, result, self, undefined, at);
         });
     }
 
@@ -3607,12 +3615,13 @@ export function solveStorageFlow(
         name: string,
         args: readonly FlowNode[],
         result: FlowNode,
+        at?: IrExpression,
     ): void {
         const self = new FlowNode();
         add(self, layout);
         const found = classMethod(layout.class, name);
-        if (found) call(found, args, result, self);
-        else callHeld(field(layout, name), args, result, self);
+        if (found) call(found, args, result, self, undefined, at);
+        else callHeld(field(layout, name), args, result, self, at);
     }
 
     function callee(
@@ -3634,6 +3643,7 @@ export function solveStorageFlow(
                         !at.optional
                         ? (called) => awaitedPromise(at.node, called)
                         : undefined,
+                    at,
                 );
                 return;
             case "keyed-method":
@@ -3644,14 +3654,14 @@ export function solveStorageFlow(
                 const self = expression(target.receiver, fn);
                 const member = target.name.member;
                 if (member.kind === "method") {
-                    call(member.function, args, result, self);
+                    call(member.function, args, result, self, undefined, at);
                     return;
                 }
                 const held = new FlowNode();
                 if (member.kind === "accessor") {
                     if (member.get) call(member.get, [], held, self);
                 } else flow(node(target.name), held);
-                callHeld(held, args, result, self);
+                callHeld(held, args, result, self, at);
                 return;
             }
             case "super-library":
@@ -3664,16 +3674,24 @@ export function solveStorageFlow(
                         args,
                         new FlowNode(),
                         receiver(fn),
+                        undefined,
+                        at,
                     );
                 return;
             case "super-method": {
                 const self = expression(target.receiver, fn);
                 const found = classMethod(target.class, target.name);
-                if (found) call(found, args, result, self);
+                if (found) call(found, args, result, self, undefined, at);
                 return;
             }
             case "value": {
-                callHeld(expression(target.value, fn), args, result);
+                callHeld(
+                    expression(target.value, fn),
+                    args,
+                    result,
+                    undefined,
+                    at,
+                );
                 return;
             }
             case "method": {
@@ -3699,12 +3717,19 @@ export function solveStorageFlow(
                             args,
                             result,
                             self,
+                            at,
                         );
                         return;
                     }
                     const index = keyIndex(target.name);
                     if (isArraySite(allocation) && index !== undefined) {
-                        callHeld(itemAt(allocation, index), args, result, self);
+                        callHeld(
+                            itemAt(allocation, index),
+                            args,
+                            result,
+                            self,
+                            at,
+                        );
                         return;
                     }
                     if (takesProperty(allocation, target.name)) {
@@ -3713,6 +3738,7 @@ export function solveStorageFlow(
                             args,
                             result,
                             self,
+                            at,
                         );
                         return;
                     }
@@ -3739,7 +3765,7 @@ export function solveStorageFlow(
                         else unfollowed(result, args);
                         return;
                     }
-                    callMethod(allocation, target.name, args, result);
+                    callMethod(allocation, target.name, args, result, at);
                 });
                 return;
             }
@@ -4780,6 +4806,7 @@ export function solveStorageFlow(
                 ({ named, rest }) => [rest, ...named.values()],
             ),
             returns,
+            callTargets,
             receivers,
             sites,
             typedSites,

@@ -9,9 +9,9 @@ UI_FIXTURE(ui_video) {
     // The members read back; play() rejected after the error event; the failed source
     // rejected a second play() at once; load() without src left it paused.
     const auto& log = ui_element(engine, ui_get_element_by_id(engine, "log")).text;
-    if (log != "pmwu|ENnl")
+    if (log != "prmwu|ENnl")
         std::fprintf(stderr, "log: %s\n", log.c_str());
-    check(log == "pmwu|ENnl", "video element members and play()");
+    check(log == "prmwu|ENnl", "video element members and play()");
     pal::UiRmlRuntime runtime(engine, window, 640, 480);
     pal::update_ui_rml_runtime(runtime, 640, 480);
     auto* raw = runtime.projected_elements.at(ui_get_element_by_id(engine, "clip").value).element;

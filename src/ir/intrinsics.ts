@@ -2930,7 +2930,7 @@ function uiRows(): [string, Speller][] {
             (call, spelling) => {
                 const [msg] = plainArguments(call, spelling, 1, 1);
                 return {
-                    cpp: `static_cast<void>(${spelling.convert(msg!, "string")})`,
+                    cpp: `(static_cast<void>(${call.receiver!.cpp}), static_cast<void>(${spelling.convert(msg!, "string")}))`,
                     held: "void",
                 };
             },

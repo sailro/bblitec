@@ -76,12 +76,6 @@ private:
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
                static_cast<unsigned char>(c) >= 0x80;
     }
-    static std::string lowercase(std::string value) {
-        for (char& c : value)
-            if (c >= 'A' && c <= 'Z')
-                c = static_cast<char>(c - 'A' + 'a');
-        return value;
-    }
     bool skip_space() {
         const auto start = position_;
         while (!at_end() && is_space(peek()))
@@ -116,22 +110,7 @@ private:
             ++position_;
         if (code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
             code = 0xFFFD;
-        const auto byte = [&](std::uint32_t value) { out += static_cast<char>(value); };
-        if (code < 0x80) {
-            byte(code);
-        } else if (code < 0x800) {
-            byte(0xC0 | code >> 6);
-            byte(0x80 | (code & 0x3F));
-        } else {
-            if (code < 0x10000) {
-                byte(0xE0 | code >> 12);
-            } else {
-                byte(0xF0 | code >> 18);
-                byte(0x80 | (code >> 12 & 0x3F));
-            }
-            byte(0x80 | (code >> 6 & 0x3F));
-            byte(0x80 | (code & 0x3F));
-        }
+        js::unicode_case::append_utf8(out, code);
     }
     std::string identifier() {
         if (!at_identifier())
@@ -191,7 +170,7 @@ private:
         test.kind = UiSelectorTestKind::Equals;
         test.value = text_or_identifier();
         skip_space();
-        const std::string flag = at_identifier() ? lowercase(identifier()) : std::string{};
+        const std::string flag = at_identifier() ? js::string_lower(identifier()) : std::string{};
         if (!flag.empty() && flag != "i" && flag != "s")
             invalid();
         skip_space();
@@ -222,7 +201,7 @@ private:
     void formula(UiSelectorTest& test) {
         skip_space();
         for (const auto& [name, b] : {std::pair{std::string_view("even"), 0}, {"odd", 1}})
-            if (lowercase(text_.substr(position_, name.size())) == name) {
+            if (js::string_lower(text_.substr(position_, name.size())) == name) {
                 position_ += name.size();
                 test.a = 2;
                 test.b = b;
@@ -255,7 +234,7 @@ private:
         ++position_;
         if (peek() == ':')
             unsupported("a pseudo-element");
-        const std::string name = lowercase(identifier());
+        const std::string name = js::string_lower(identifier());
         using Kind = UiSelectorTestKind;
         static constexpr std::pair<std::string_view, Kind> plain[] = {
             {"hover", Kind::Hover},
@@ -318,7 +297,7 @@ private:
             formula(test);
             skip_space();
             if (at_identifier()) {
-                if (lowercase(identifier()) == "of")
+                if (js::string_lower(identifier()) == "of")
                     unsupported("an ':nth-*()' of a selector");
                 invalid();
             }
@@ -326,7 +305,7 @@ private:
             test.alternatives = nested_list(*nested);
         } else {
             skip_space();
-            test.value = lowercase(text_or_identifier());
+            test.value = js::string_lower(text_or_identifier());
             skip_space();
             if (peek() == ',')
                 unsupported("several languages");

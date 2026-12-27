@@ -11,6 +11,35 @@ export const UI_CHILD_COLLECTIONS: readonly string[] = [
     "childNodes",
 ];
 
+/** Element tree reads and their `bbl::UiTreeRead` arms. */
+export const UI_TREE_READS: ReadonlyMap<string, string> = new Map([
+    ["parentElement", "Parent"],
+    // A retained element's parent node is an element: the document node
+    // above the root element is not one the native tree holds.
+    ["parentNode", "Parent"],
+    ["firstElementChild", "FirstChild"],
+    ["lastElementChild", "LastChild"],
+    ["previousElementSibling", "PreviousSibling"],
+    ["nextElementSibling", "NextSibling"],
+    ["firstChild", "FirstNode"],
+    ["lastChild", "LastNode"],
+    ["previousSibling", "PreviousNode"],
+    ["nextSibling", "NextNode"],
+]);
+
+/** `element.<name>` of a tree read (`parentNode`): the `std::optional` element; undefined for another member. */
+export function uiTreeReadCpp(
+    engine: string,
+    element: string,
+    name: string,
+): string | undefined {
+    const read = UI_TREE_READS.get(name);
+    return (
+        read &&
+        `bbl::ui_tree_element(${engine}, ${element}, bbl::UiTreeRead::${read})`
+    );
+}
+
 export function isUiChildCollection(name: string): boolean {
     return UI_CHILD_COLLECTIONS.includes(name);
 }
@@ -587,17 +616,21 @@ export const UI_REFLECTED_ATTRIBUTES: ReadonlyMap<
     ],
 ]);
 
-/** The `inputmode` keywords (HTML), its missing and invalid states both reading "". */
-const UI_INPUT_MODES = [
-    "none",
-    "text",
-    "tel",
-    "url",
-    "email",
-    "numeric",
-    "decimal",
-    "search",
-];
+/** The `inputmode` attribute (HTML), its missing and invalid states both reading "". */
+const UI_INPUT_MODE = {
+    kind: "enumerated",
+    attribute: "inputmode",
+    keywords: [
+        "none",
+        "text",
+        "tel",
+        "url",
+        "email",
+        "numeric",
+        "decimal",
+        "search",
+    ],
+} satisfies UiIdlAttribute;
 
 /** An enumerated attribute's read, limited to its keywords in ASCII lowercase. */
 export function uiEnumeratedAttributeCpp(
@@ -627,10 +660,7 @@ export function uiEnumeratedAttributeCpp(
 
 /** `inputMode`'s read. */
 export function uiInputModeCpp(engine: string, element: string): string {
-    return uiEnumeratedAttributeCpp(engine, element, {
-        attribute: "inputmode",
-        keywords: UI_INPUT_MODES,
-    });
+    return uiEnumeratedAttributeCpp(engine, element, UI_INPUT_MODE);
 }
 
 /**
@@ -731,16 +761,7 @@ export const UI_IDL_ATTRIBUTES: ReadonlyMap<string, readonly UiIdlAttribute[]> =
         ],
         ["draggable", [{ kind: "draggable" }]],
         ["spellcheck", [{ kind: "spellcheck" }]],
-        [
-            "inputMode",
-            [
-                {
-                    kind: "enumerated",
-                    attribute: "inputmode",
-                    keywords: UI_INPUT_MODES,
-                },
-            ],
-        ],
+        ["inputMode", [UI_INPUT_MODE]],
         [
             "preload",
             [
