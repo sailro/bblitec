@@ -1811,22 +1811,32 @@ export function buildNativeFixture(
     runNativeFixtureCompiler(tools, [...objects, `/Fe${executable}`]);
 }
 
-/** Build a retained-UI fixture against the same pinned library and platform fonts. */
-export function runRmlUiFixture(
+export interface RmlUiFixtureOptions {
+    imageDecoder?: boolean;
+    includeDirectories?: readonly string[];
+    /** Feature macros and build options beyond the harness defaults. */
+    macros?: Readonly<Record<string, 0 | 1>>;
+    /** Flags of the check's own unit, which the PAL units' cached builds leave out. */
+    checkFlags?: readonly string[];
+}
+
+/**
+ * Builds a retained-UI check, `fixtureSource`, in `artifacts/<name>` against
+ * the pinned library and platform fonts. Returns the run of its executable,
+ * which prints nothing, or undefined with `t` skipped where the build's
+ * tools are missing.
+ */
+function buildRmlUiFixture(
     t: TestContext,
     name: string,
-    options: {
-        imageDecoder?: boolean;
-        includeDirectories?: readonly string[];
-        /** Feature macros and build options beyond the harness defaults. */
-        macros?: Readonly<Record<string, 0 | 1>>;
-    } = {},
-): void {
+    fixtureSource: string,
+    options: RmlUiFixtureOptions,
+): ((...args: string[]) => void) | undefined {
     const tools = optionalNativeFixtureTools();
     const rml = nativeFixtureLibrary("rmlui");
     if (!tools || !rml) {
         t.skip("The native compiler and pinned RmlUi library are required.");
-        return;
+        return undefined;
     }
     const output = resolve("artifacts", name);
     mkdirSync(output, { recursive: true });
@@ -1853,10 +1863,9 @@ export function runRmlUiFixture(
         "native/src/pal_system_fonts.cpp",
         join(rml, "Backends/RmlUi_Platform_SDL.cpp"),
     ].map((source) => compile(source, rmlFlags));
-    const fixtureSource = `test/fixtures/${name}-check.cpp`;
-    // The Window presentation harness includes the UI unit for its callers.
+    // The shared harnesses include the UI unit for their callers.
     const includesUiRml =
-        /#include\s+"(?:pal_ui_rml\.cpp|window-host-fixture\.hpp)"/.test(
+        /#include\s+"(?:pal_ui_rml\.cpp|window-host-fixture\.hpp|[^"]*ui-suite-fixture\.hpp)"/.test(
             readFileSync(fixtureSource, "utf8"),
         );
     const flags = [
@@ -1878,7 +1887,14 @@ export function runRmlUiFixture(
             : []),
         // The UI unit links the image unit, as `ui:rml` does.
         "native/src/pal_image.cpp",
-    ].map((source) => compile(source, flags));
+    ].map((source) =>
+        compile(
+            source,
+            source === fixtureSource
+                ? [...flags, ...(options.checkFlags ?? [])]
+                : flags,
+        ),
+    );
     runNativeFixtureCompiler(tools, [
         `/Fe:${executable}`,
         ...objects,
@@ -1894,15 +1910,79 @@ export function runRmlUiFixture(
         "dwrite.lib",
         "user32.lib",
     ]);
-    assert.equal(
-        runFixtureExecutable(executable, {
-            env: {
-                ...tools.environment,
-                PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools.environment.PATH ?? ""}`,
-            },
-        }),
-        "",
+    const env = {
+        ...tools.environment,
+        PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools.environment.PATH ?? ""}`,
+    };
+    return (...args) =>
+        assert.equal(runFixtureExecutable(executable, { args, env }), "");
+}
+
+/** Runs the retained-UI fixture `test/fixtures/<name>-check.cpp`. */
+export function runRmlUiFixture(
+    t: TestContext,
+    name: string,
+    options: RmlUiFixtureOptions = {},
+): void {
+    buildRmlUiFixture(t, name, `test/fixtures/${name}-check.cpp`, options)?.();
+}
+
+/** A fixture of a suite, with the program it runs, if any: its C++ and its manifest's features. */
+export interface RmlUiSuiteFixture {
+    readonly name: string;
+    readonly program?: {
+        readonly cpp: string;
+        readonly features: readonly string[];
+    };
+}
+
+/**
+ * Builds the retained-UI fixtures `test/fixtures/<name>-check.cpp`, each on
+ * `ui-suite-fixture.hpp`, in one executable, then runs each alone in a
+ * subtest of its name; its files are in `artifacts/<name>`.
+ */
+export async function runRmlUiFixtures(
+    t: TestContext,
+    suite: string,
+    fixtures: readonly RmlUiSuiteFixture[],
+    options: RmlUiFixtureOptions = {},
+): Promise<void> {
+    const identifier = (name: string): string => name.replaceAll("-", "_");
+    // A program's includes stay outside its namespace, which its own names need.
+    const programs = fixtures.flatMap(({ name, program }) => {
+        if (program === undefined) return [];
+        const include = /^#include .*$/gm;
+        return [
+            ...(program.cpp.match(include) ?? []),
+            `namespace ${identifier(name)}_program {`,
+            program.cpp.replace(include, ""),
+            "}",
+        ];
+    });
+    const directory = resolve("artifacts", suite);
+    mkdirSync(directory, { recursive: true });
+    const source = join(directory, "check.cpp");
+    writeFileSync(
+        source,
+        [
+            '#include "../../test/fixtures/ui-suite-fixture.hpp"',
+            ...programs,
+            ...fixtures.map(
+                ({ name }) =>
+                    `#include "../../test/fixtures/${name}-check.cpp"`,
+            ),
+            "",
+        ].join("\n"),
     );
+    const run = buildRmlUiFixture(t, suite, source, {
+        ...options,
+        checkFlags: irRuntimeMacroFlags(
+            fixtures.flatMap(({ program }) => program?.features ?? []),
+        ),
+    });
+    if (!run) return;
+    for (const { name } of fixtures)
+        await t.test(name, () => run(identifier(name), `artifacts/${name}`));
 }
 
 /**

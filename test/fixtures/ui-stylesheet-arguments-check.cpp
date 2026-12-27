@@ -1,34 +1,10 @@
-#define main generated_main
-#include "../../artifacts/ui-stylesheet-arguments/program.hpp"
-#undef main
-#include "pal_ui_rml.cpp"
-#include <cstdio>
+#include "ui-suite-fixture.hpp"
 
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-Engine& window_document_engine() {
-    static Engine document;
-    return document;
-}
-} // namespace bbl::pal
-#include "realm-application-fixture.hpp"
-
-int main() try {
+UI_FIXTURE(ui_stylesheet_arguments) {
+    using namespace ui_suite;
     using namespace bbl;
-    const auto check = [](bool pass, const char* message) {
-        if (!pass)
-            throw std::runtime_error(message);
-    };
-    check(generated_main() == 0, "program");
-    check(SDL_Init(SDL_INIT_VIDEO), "SDL initialization");
-    SDL_Window* window =
-        SDL_CreateWindow("UI stylesheet arguments fixture", 320, 240, SDL_WINDOW_HIDDEN);
-    check(window != nullptr, "Window creation");
-    {
+    run_program(ui_stylesheet_arguments_program::main, [&] {
+        const HiddenWindow window(320, 240);
         auto& engine = pal::window_document_engine();
         pal::UiRmlRuntime runtime(engine, window, 320, 240);
         pal::update_ui_rml_runtime(runtime, 320, 240);
@@ -51,11 +27,5 @@ int main() try {
         pal::update_ui_rml_runtime(runtime, 320, 240);
         check(painted("alert", 60, {0, 128, 0, 255}), "a refresh replaces its sheet");
         check(painted("calm", 30, {0, 0, 255, 255}), "a refresh keeps other sheets");
-    }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-    return 0;
-} catch (const std::exception& error) {
-    std::fprintf(stderr, "UI stylesheet arguments failure: %s\n", error.what());
-    return 1;
+    });
 }

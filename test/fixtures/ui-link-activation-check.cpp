@@ -1,13 +1,4 @@
-#include "pal_ui_rml.cpp"
-#include <cassert>
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
+#include "ui-suite-fixture.hpp"
 
 namespace {
 std::vector<std::string> navigations;
@@ -15,11 +6,10 @@ void navigate(const std::string& url) { navigations.push_back(url); }
 void refuse(const std::string& url) { throw std::runtime_error("location.assign refused " + url); }
 } // namespace
 
-int main() {
+UI_FIXTURE(ui_link_activation) {
+    using namespace ui_suite;
     using namespace bbl;
-    assert(SDL_Init(SDL_INIT_VIDEO));
-    SDL_Window* window = SDL_CreateWindow("UI link fixture", 640, 480, SDL_WINDOW_HIDDEN);
-    assert(window);
+    const HiddenWindow window(640, 480);
     {
         Engine engine;
         ui_set_link_navigation(engine, navigate);
@@ -84,6 +74,4 @@ int main() {
         }
         assert(refused);
     }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
 }

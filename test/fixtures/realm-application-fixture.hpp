@@ -7,6 +7,9 @@
 // "application did not finish" on stderr. FIXTURE_DEVICE_PIXEL_RATIO gives
 // the realm a Window's devicePixelRatio. FIXTURE_APPLICATION_READY runs
 // synchronous host input before teardown, while the entry's bindings live.
+// FIXTURE_APPLICATION_CLOSED runs there too, once the program closed the loop itself.
+#include <bblite/pal_window_realm.hpp>
+#include <bblite/pal_worker.hpp>
 #ifdef FIXTURE_APPLICATION_ERRORS
 #include <bblite/pal_application_errors.hpp>
 #endif
@@ -54,6 +57,9 @@ int run_window_application(WorkerEntry initialize, EngineOptions) {
         loop.close();
 #endif
     });
+#ifdef FIXTURE_APPLICATION_CLOSED
+    FIXTURE_APPLICATION_CLOSED();
+#endif
 #ifdef FIXTURE_APPLICATION_ERRORS
     fixture_application_errors = nullptr;
 #endif

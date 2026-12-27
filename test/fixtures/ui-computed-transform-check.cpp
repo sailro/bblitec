@@ -1,33 +1,9 @@
-#define main generated_main
-#include "../../artifacts/ui-computed-transform/program.hpp"
-#undef main
-#include "pal_ui_rml.cpp"
-#include <cmath>
-#include <cstdio>
+#include "ui-suite-fixture.hpp"
 
-namespace {
-double fixture_time = 0;
-}
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return fixture_time; }
-Engine& window_document_engine() {
-    static Engine document;
-    return document;
-}
-} // namespace bbl::pal
-#include "realm-application-fixture.hpp"
-
-int main() try {
+UI_FIXTURE(ui_computed_transform) {
+    using namespace ui_suite;
     using namespace bbl;
-    const auto check = [](bool pass, const char* message) {
-        if (!pass)
-            throw std::runtime_error(message);
-    };
+    ui_suite::time = 0;
     const auto expect = [&](const std::string& actual, const std::string& wanted,
                             const char* message) {
         if (actual != wanted) {
@@ -59,23 +35,19 @@ int main() try {
     }
     check(refused, "a matrix3d() with perspective terms refuses");
 
-    check(SDL_Init(SDL_INIT_VIDEO), "SDL initialization");
-    SDL_Window* window =
-        SDL_CreateWindow("UI computed transform fixture", 640, 480, SDL_WINDOW_HIDDEN);
-    check(window != nullptr, "Window creation");
-    {
-        auto& engine = pal::window_document_engine();
-        check(generated_main() == 0, "program");
+    const HiddenWindow window(640, 480);
+    auto& engine = pal::window_document_engine();
+    run_program(ui_computed_transform_program::main, [&] {
         const auto handle = [&](const char* id) { return ui_get_element_by_id(engine, id); };
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
         const auto at = [&](double milliseconds) {
-            fixture_time = milliseconds;
+            ui_suite::time = milliseconds;
             pal::update_ui_rml_runtime(runtime, 640, 480);
         };
         // RmlUi advances motion at most 100ms an update, so time moves in 50ms steps.
         const auto until = [&](double milliseconds) {
-            while (fixture_time < milliseconds)
-                at(std::min(fixture_time + 50, milliseconds));
+            while (ui_suite::time < milliseconds)
+                at(std::min(ui_suite::time + 50, milliseconds));
         };
         at(0);
         until(1000);
@@ -135,11 +107,5 @@ int main() try {
         check(moved("orbit", 9, -27), "the frozen matrix moves the element in CSS pixels");
         check(moved("affine", 10, 20), "a matrix3d() translation moves the element in CSS pixels");
         check(moved("pixels", 10, 20), "a translate() moves the element in CSS pixels");
-    }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-    return 0;
-} catch (const std::exception& error) {
-    std::fprintf(stderr, "UI computed transform failure: %s\n", error.what());
-    return 1;
+    });
 }

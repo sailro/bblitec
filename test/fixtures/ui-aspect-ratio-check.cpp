@@ -1,32 +1,9 @@
-#include "pal_ui_rml.cpp"
-#include <cassert>
+#include "ui-suite-fixture.hpp"
 
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
-
-namespace {
-void expectNear(float actual, float expected, const char* message) {
-    if (std::abs(actual - expected) > .1f) {
-        std::fprintf(stderr, "%s: %.3f expected %.3f\n", message, actual, expected);
-        throw std::runtime_error(message);
-    }
-}
-void check(bool condition, const char* message) {
-    if (!condition)
-        throw std::runtime_error(message);
-}
-} // namespace
-
-int main() try {
+UI_FIXTURE(ui_aspect_ratio) {
+    using namespace ui_suite;
     using namespace bbl;
-    assert(SDL_Init(SDL_INIT_VIDEO));
-    auto* window = SDL_CreateWindow("Aspect ratio fixture", 640, 480, SDL_WINDOW_HIDDEN);
-    assert(window);
+    const HiddenWindow window(640, 480);
     {
         Engine engine;
         const auto make = [&](const char* style) {
@@ -82,33 +59,33 @@ int main() try {
         const auto update = [&] { pal::update_ui_rml_runtime(runtime, 640, 480); };
         const auto size = [&](auto h) { return raw(h)->GetBox().GetSize(Rml::BoxArea::Border); };
         update();
-        expectNear(size(thumb).x, 320, "thumbnail fills its column");
-        expectNear(size(thumb).y, 180, "thumbnail height follows 16 / 9");
-        expectNear(raw(body)->GetAbsoluteOffset().y - raw(thumb)->GetAbsoluteOffset().y, 180,
-                   "the next column item follows the ratio height");
-        expectNear(size(stretched).x, 300, "a block stretches its auto width");
-        expectNear(size(stretched).y, 150, "the stretched width sets the height");
-        expectNear(size(bordered).y, 100, "border-box sizing relates border boxes");
-        expectNear(size(from_height).x, 150, "a definite height sets the auto width");
-        expectNear(size(capped).y, 120, "max-height clamps the ratio height");
-        expectNear(size(growing).y, 60, "visible content exceeds the automatic minimum");
-        expectNear(size(clipped).y, 25, "a scroll container keeps the ratio height");
-        expectNear(size(minimum).y, 25, "an authored min-height keeps the ratio height");
-        expectNear(size(stretched_item).x, 240, "a column stretches the item width");
-        expectNear(size(stretched_item).y, 120, "the stretched width sets the item height");
-        expectNear(size(centered).y, 187.5f, "a flex container takes the ratio height");
+        expect_near(size(thumb).x, 320, "thumbnail fills its column");
+        expect_near(size(thumb).y, 180, "thumbnail height follows 16 / 9");
+        expect_near(raw(body)->GetAbsoluteOffset().y - raw(thumb)->GetAbsoluteOffset().y, 180,
+                    "the next column item follows the ratio height");
+        expect_near(size(stretched).x, 300, "a block stretches its auto width");
+        expect_near(size(stretched).y, 150, "the stretched width sets the height");
+        expect_near(size(bordered).y, 100, "border-box sizing relates border boxes");
+        expect_near(size(from_height).x, 150, "a definite height sets the auto width");
+        expect_near(size(capped).y, 120, "max-height clamps the ratio height");
+        expect_near(size(growing).y, 60, "visible content exceeds the automatic minimum");
+        expect_near(size(clipped).y, 25, "a scroll container keeps the ratio height");
+        expect_near(size(minimum).y, 25, "an authored min-height keeps the ratio height");
+        expect_near(size(stretched_item).x, 240, "a column stretches the item width");
+        expect_near(size(stretched_item).y, 120, "the stretched width sets the item height");
+        expect_near(size(centered).y, 187.5f, "a flex container takes the ratio height");
 
         ui_set_style_property(engine, stretched, "aspect-ratio", "auto 1/3");
         update();
-        expectNear(size(stretched).y, 900, "auto && ratio applies to a non-replaced box");
+        expect_near(size(stretched).y, 900, "auto && ratio applies to a non-replaced box");
         ui_set_style_property(engine, stretched, "aspect-ratio", "1 / 0");
         update();
-        expectNear(size(stretched).y, 0, "a degenerate ratio behaves as auto");
+        expect_near(size(stretched).y, 0, "a degenerate ratio behaves as auto");
         ui_set_style_property(engine, stretched, "aspect-ratio", "");
         ui_set_style_property(engine, thumb, "width", "160px");
         update();
-        expectNear(size(stretched).y, 0, "removing the ratio restores content sizing");
-        expectNear(size(thumb).y, 90, "the ratio follows a live width");
+        expect_near(size(stretched).y, 0, "removing the ratio restores content sizing");
+        expect_near(size(thumb).y, 90, "the ratio follows a live width");
 
         auto grid = make("display:grid;width:100px;");
         ui_append_child(engine, grid, make("aspect-ratio:1;"));
@@ -139,10 +116,4 @@ int main() try {
         }
         check(refused, "a stretched definite row cross size refuses");
     }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-    return 0;
-} catch (const std::exception& error) {
-    std::fprintf(stderr, "Aspect ratio failure: %s\n", error.what());
-    return 1;
 }
