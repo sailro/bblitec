@@ -86,6 +86,17 @@ export function jsNumberPart(value: string): string {
     return `bbl::js::NumberPart(${value})`;
 }
 
+/** A concatenation's operand that may be absent, which then joins as `absent`. */
+export function jsOptionalPart(
+    value: string,
+    kind: "number" | "text",
+    absent: "null" | "undefined",
+): string {
+    return kind === "number"
+        ? `bbl::js::OptionalNumberPart(${value}, "${absent}")`
+        : `bbl::js::text_or(${value}, "${absent}")`;
+}
+
 export function jsBufferViewIndex(value: string): string {
     return `bbl::js::buffer_view_index(${value})`;
 }

@@ -101,7 +101,6 @@ import {
     localInitializer,
     localsStoredThrough,
     loopIterable,
-    nestedBlocks,
     numberLanes,
     objectFields,
     programRoots,
@@ -127,7 +126,7 @@ import type {
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import { stringAlternatives } from "./string-alternatives.js";
-import { walker, walkFunction } from "./walk.js";
+import { nestedBlocks, returnedValues, walker, walkFunction } from "./walk.js";
 
 /** A render target descriptor's signature, which the passes that render into it read. */
 export type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
@@ -782,19 +781,6 @@ export const LIST_READS: ReadonlySet<string> = new Set(
 export function isWorkerGlobal(value: IrExpression): boolean {
     const global = heldValue(value);
     return global.kind === "global" && global.name === "self";
-}
-
-/** The values a program function's `return` statements return. */
-export function returnedValues(fn: IrFunction): IrExpression[] {
-    const returns: IrExpression[] = [];
-    walker(
-        () => undefined,
-        (statement) => {
-            if (statement.kind === "return" && statement.value)
-                returns.push(statement.value);
-        },
-    ).block(fn.body);
-    return returns;
 }
 
 /** The members a gamepad's snapshot holds (`gamepad_value`), by its interface. */
@@ -1681,6 +1667,10 @@ export class ReachState {
      */
     readonly generated: Set<IrExpression>;
     readonly generationLocals: Set<IrLocal>;
+    /** Whether run order passed a `Math.random` override nothing restored yet. */
+    randomOverridden: boolean;
+    /** The locals saving `Math.random` where nothing overrides it: the built-in generator. */
+    readonly builtinRandomLocals: Set<IrLocal>;
     /**
      * The option values generation consumes whole, which no run spells (a
      * node material's block loader): the program functions only they
@@ -2146,6 +2136,8 @@ export class ReachState {
         this.engineCreation = {};
         this.generated = new Set<IrExpression>();
         this.generationLocals = new Set<IrLocal>();
+        this.randomOverridden = false;
+        this.builtinRandomLocals = new Set<IrLocal>();
         this.consumedOptions = new Set<IrExpression>();
         this.uboRestores = new Map<IrExpression, IrExpression[]>();
         this.restoredMarks = new Set<IrExpression>();

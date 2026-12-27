@@ -46,6 +46,7 @@ import {
     engineCallResult,
     gpuErrorListenerCpp,
     nativeCallbackCall,
+    recordListenerCpp,
     requireEngineCpp,
     spellArgument,
     spelledField,
@@ -432,7 +433,9 @@ export function emitEngineCall(
                                 },
                             ],
                         });
-                    return `bbl::ir::native_event_callback<${eventType}>(${operand.nativeCallback({ params: [{ type: "bbl::ir::Value", name: "event" }], args: [{ cpp: "event", held: "value" }] })}, [](const ${eventType}& record) { return ${parameter.value("record")}; })`;
+                    return recordListenerCpp(operand, eventType, (record) =>
+                        parameter.value(record),
+                    );
                 }
                 return operand.nativeCallback({
                     params: [{ type: "double", name: "arg0" }],
@@ -445,10 +448,12 @@ export function emitEngineCall(
                 return `bbl::ir::void_callback(${callbackCpp})`;
             // The function value the runtime calls with each event
             // record, as the program's value.
-            if (parameter.kind === "event-callback") {
-                const eventType = eventCallbackCpp(parameter);
-                return `bbl::ir::event_callback<${eventType}>(${callbackCpp}, [](const ${eventType}& record) { return ${parameter.value("record")}; })`;
-            }
+            if (parameter.kind === "event-callback")
+                return recordListenerCpp(
+                    operand,
+                    eventCallbackCpp(parameter),
+                    (record) => parameter.value(record),
+                );
             // The function value the runtime calls each frame with its delta.
             return `bbl::ir::frame_callback(${callbackCpp})`;
         }

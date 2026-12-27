@@ -1,5 +1,7 @@
+#include <bblite/runtime.hpp>
+
 #define main generated_scene_main
-#include "scene.hpp"
+#include "program.hpp"
 #undef main
 #include <cassert>
 #include <cstdio>
@@ -19,6 +21,12 @@ Scene create_scene_context(Engine& engine) {
 SpriteRenderTextureHandle create_sprite_render_texture(Engine&, double width, double height) {
     assert(width == 1 && height == 1);
     return {0};
+}
+SpriteAtlasHandle create_grid_sprite_atlas(Engine&, const FileTexture&, GridSpriteAtlasOptions) {
+    throw std::logic_error("The atlas is over the render texture.");
+}
+SpriteAtlasHandle create_grid_sprite_atlas(Engine&, const PixelsTexture&, GridSpriteAtlasOptions) {
+    throw std::logic_error("The atlas is over the render texture.");
 }
 SpriteAtlasHandle create_grid_sprite_atlas(Engine&, SpriteRenderTextureHandle texture,
                                            GridSpriteAtlasOptions options) {

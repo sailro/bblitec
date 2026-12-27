@@ -1,42 +1,10 @@
-#define main generated_main
-#include "../../artifacts/ui-grid-sheet-removal/program.hpp"
-#undef main
-#include "pal_ui_rml.cpp"
-#include <cassert>
+#include "ui-suite-fixture.hpp"
 
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-Engine& window_document_engine() {
-    static Engine document;
-    return document;
-}
-int run_window_application(WorkerEntry initialize, EngineOptions) {
-    const js::RealmScope scope;
-    EventLoop loop;
-    WorkerRealm realm(loop);
-    std::exception_ptr failure;
-    loop.on_error([&](std::exception_ptr error) {
-        failure = error;
-        loop.close();
-    });
-    loop.run([&] { initialize(realm); });
-    if (failure)
-        std::rethrow_exception(failure);
-    return 0;
-}
-} // namespace bbl::pal
-
-int main() {
+UI_FIXTURE(ui_grid_sheet_removal) {
+    using namespace ui_suite;
     using namespace bbl;
-    assert(generated_main() == 0);
-    assert(SDL_Init(SDL_INIT_VIDEO));
-    auto* window = SDL_CreateWindow("Stylesheet removal", 320, 240, SDL_WINDOW_HIDDEN);
-    assert(window);
-    {
+    run_program(ui_grid_sheet_removal_program::main, [&] {
+        const HiddenWindow window(320, 240);
         auto& engine = pal::window_document_engine();
         pal::UiRmlRuntime runtime(engine, window, 320, 240);
         const auto root = ui_get_element_by_id(engine, "tiles");
@@ -55,7 +23,5 @@ int main() {
         assert(runtime.projected_elements.at(second.value).element == second_raw);
         assert(root_raw->GetDisplay() == Rml::Style::Display::Block);
         assert(first_raw->GetParentNode() == root_raw && second_raw->GetParentNode() == root_raw);
-    }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    });
 }

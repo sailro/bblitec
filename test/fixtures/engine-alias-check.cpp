@@ -1,5 +1,7 @@
 #include <bblite/runtime.hpp>
 
+#include "program.hpp"
+
 #include <stdexcept>
 
 namespace {

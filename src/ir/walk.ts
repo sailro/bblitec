@@ -116,7 +116,6 @@ export function walker(
                 break;
             case "regexp":
                 break;
-            case "object-rest":
             case "iterated":
                 expression(value.value);
                 break;
@@ -268,34 +267,30 @@ export function someExpression(
  * included: an expression `replace` answers for becomes the answer (not
  * entered); the expressions and statements holding one are rebuilt, each
  * block's statement replaced; every other expression keeps its identity.
- * A closure's body is its own function's.
+ * A closure's body is its own function's. `rebuilt` hears of each expression
+ * rebuilt around an answer, what is recorded on it staying the caller's to carry.
  */
 export function rewriteFunction(
     fn: IrFunction,
     replace: (expression: IrExpression) => IrExpression | undefined,
+    rebuilt?: (from: IrExpression, to: IrExpression) => void,
 ): void {
-    const { expression, block } = rewriter(replace);
-    fn.parameters.forEach((parameter, index) => {
-        const initializer =
-            parameter.initializer && expression(parameter.initializer);
-        if (initializer !== parameter.initializer)
-            fn.parameters[index] = {
-                ...parameter,
-                ...(initializer && { initializer }),
-            };
-    });
-    block(fn.body);
+    rewriter(replace, rebuilt).rewriteOf(fn);
 }
 
 /**
- * `rewriteFunction`'s rewrite of one expression (rebuilt where `replace`
- * answers for one it holds, else itself) and of one block, in place.
+ * `rewriteFunction`'s rewrite of one expression or one literal's member
+ * (rebuilt where `replace` answers for one it holds, else itself), and of
+ * one block or one function, in place.
  */
 export function rewriter(
     replace: (expression: IrExpression) => IrExpression | undefined,
+    rebuilt?: (from: IrExpression, to: IrExpression) => void,
 ): {
     readonly expression: (value: IrExpression) => IrExpression;
+    readonly member: (value: IrObjectMember) => IrObjectMember;
     readonly block: (value: IrBlock) => void;
+    readonly rewriteOf: (fn: IrFunction) => void;
 } {
     /** `values` each mapped, or `values` itself when none changed. */
     function each<T>(values: readonly T[], map: (value: T) => T): readonly T[] {
@@ -376,6 +371,7 @@ export function rewriter(
                     : { ...value, key, value: inner };
             }
             case "field":
+            case "rest":
             case "spread": {
                 const inner = expression(value.value);
                 return inner === value.value
@@ -389,6 +385,12 @@ export function rewriter(
     const expression = (value: IrExpression): IrExpression => {
         const replaced = replace(value);
         if (replaced) return replaced;
+        const next = withChildren(value);
+        if (next !== value) rebuilt?.(value, next);
+        return next;
+    };
+    /** An expression over its children's rewrites: itself when none changed. */
+    const withChildren = (value: IrExpression): IrExpression => {
         switch (value.kind) {
             case "property":
             case "private":
@@ -469,7 +471,6 @@ export function rewriter(
                     ? value
                     : { ...value, receiver };
             }
-            case "object-rest":
             case "iterated":
             case "optional-chain":
             case "await":
@@ -627,7 +628,18 @@ export function rewriter(
             if (next !== child) statements[i] = next;
         }
     };
-    return { expression, block };
+    const rewriteOf = (fn: IrFunction): void => {
+        fn.parameters.forEach((parameter, index) => {
+            const initializer = optional(parameter.initializer);
+            if (initializer !== parameter.initializer)
+                fn.parameters[index] = {
+                    ...parameter,
+                    ...(initializer && { initializer }),
+                };
+        });
+        block(fn.body);
+    };
+    return { expression, member, block, rewriteOf };
 }
 
 /**
@@ -646,4 +658,91 @@ export function substituteLocals(
         }
         return undefined;
     }).expression(expression);
+}
+
+/** Whether a function reads its own `this`. */
+export const readsThis = (fn: IrFunction): boolean => {
+    let found = false;
+    walkFunction(fn, (value) => {
+        if (value.kind === "this") found = true;
+    });
+    return found;
+};
+
+/** The blocks a statement holds directly. */
+export function nestedBlocks(statement: IrStatement): IrBlock[] {
+    switch (statement.kind) {
+        case "block":
+        case "labeled":
+        case "loop":
+        case "for-of":
+        case "for-in":
+            return [statement.body];
+        case "if":
+            return statement.otherwise
+                ? [statement.then, statement.otherwise]
+                : [statement.then];
+        case "switch":
+            return statement.cases.map((each) => each.body);
+        case "try":
+            return [
+                statement.body,
+                ...(statement.handler ? [statement.handler] : []),
+                ...(statement.finalizer ? [statement.finalizer] : []),
+            ];
+        case "expression":
+        case "declare":
+        case "break":
+        case "continue":
+        case "return":
+        case "throw":
+            return [];
+    }
+}
+
+/** A nested statement can return from this function; a closure cannot. */
+export function containsReturn(statement: IrStatement): boolean {
+    return (
+        statement.kind === "return" ||
+        nestedBlocks(statement).some((block) =>
+            block.statements.some(containsReturn),
+        )
+    );
+}
+
+/** Whether a statement leaves the function on every path, by a return or a throw. */
+export function leavesFunction(statement: IrStatement): boolean {
+    switch (statement.kind) {
+        case "return":
+        case "throw":
+            return true;
+        case "block":
+            return !mayFallThrough(statement.body);
+        case "if":
+            return (
+                statement.otherwise !== undefined &&
+                !mayFallThrough(statement.then) &&
+                !mayFallThrough(statement.otherwise)
+            );
+        default:
+            return false;
+    }
+}
+
+/** Whether a body may end without a return or a throw. */
+export function mayFallThrough(block: IrBlock): boolean {
+    return !block.statements.some(leavesFunction);
+}
+
+/** The values a program function's `return` statements return. */
+export function returnedValues(fn: IrFunction): IrExpression[] {
+    const returns: IrExpression[] = [];
+    walker(
+        () => undefined,
+        (statement) => {
+            if (statement.kind === "return" && statement.value)
+                returns.push(statement.value);
+        },
+    ).block(fn.body);
+    return returns;
 }

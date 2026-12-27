@@ -165,6 +165,8 @@ function startGenerationBrowserHost(
             ),
         ],
         {
+            // It outlives the generation, whose directory it must not hold.
+            cwd: tmpdir(),
             detached: true,
             stdio: "ignore",
             windowsHide: true,

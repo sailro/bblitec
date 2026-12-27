@@ -1487,6 +1487,7 @@ void set_mesh_world_matrix_provider(
     record.provider_world = std::move(world);
     record.provider_version = std::move(version);
     record.provider_identity = identity;
+    record.provider_object.reset();
     record.provider_seen_version.reset();
     record.provider_world_snapshot.reset();
     mark_mesh_dirty(engine, mesh);

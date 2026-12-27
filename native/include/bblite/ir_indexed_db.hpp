@@ -127,8 +127,8 @@ inline Value idb_create_object_store(const Value& db, const std::string& name) {
 
 inline Value idb_transaction(const Value& db, const Value& stores, const Value& mode) {
     std::vector<std::string> names;
-    if (const auto* list = stores.get_if<Array<Value>>()) {
-        for (const auto& item : *list)
+    if (is_array(stores)) {
+        for (const auto& item : array_of(stores))
             names.push_back(to_string(item));
     } else {
         names.push_back(to_string(stores));

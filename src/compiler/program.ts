@@ -298,6 +298,32 @@ function importedNames(
     return bindings.elements.map(specifierSourceName);
 }
 
+/**
+ * Whether the program at `fileName` is written for an indexed read typed as
+ * one that may be absent: the `noUncheckedIndexedAccess` of its own
+ * `tsconfig.json`, the nearest above it (this compiler's own is not a
+ * program's).
+ */
+function checksIndexedAccess(fileName: string): boolean {
+    const path = ts.findConfigFile(dirname(fileName), (file) =>
+        ts.sys.fileExists(file),
+    );
+    if (
+        path === undefined ||
+        resolve(dirname(path)) === resolve(compilerRepositoryRoot())
+    )
+        return false;
+    const read = ts.readConfigFile(path, (file) => ts.sys.readFile(file)) as {
+        readonly config?: { readonly compilerOptions?: unknown };
+    };
+    return (
+        ts.convertCompilerOptionsFromJson(
+            read.config?.compilerOptions ?? {},
+            dirname(path),
+        ).options.noUncheckedIndexedAccess === true
+    );
+}
+
 export function createCompilerProgram(
     source: string,
     fileName: string,
@@ -389,6 +415,7 @@ export function createCompilerProgram(
         noEmit: true,
         skipLibCheck: true,
         strict: true,
+        noUncheckedIndexedAccess: checksIndexedAccess(rootName),
     };
     const defaultHost = ts.createCompilerHost(options, true);
     const host: ts.CompilerHost = {

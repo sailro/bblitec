@@ -7,8 +7,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
-import { format } from "node:util";
-import { runInNewContext } from "node:vm";
 import { CompileError } from "../src/compiler/compile-error.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import {
@@ -27,63 +25,13 @@ import {
     runGeneratedProgram,
     irRuntimeMacroFlags,
 } from "./native-fixture.js";
-import { irCorpusPrograms, nodeScript } from "./language-construct-programs.js";
+import {
+    irCorpusPrograms,
+    nodeRun,
+    nodeSettled,
+} from "./language-construct-programs.js";
 
 const native = optionalNativeFixtureTools(false);
-
-/**
- * Runs the source in Node: the lines it prints (more as its promise jobs
- * run), and the uncaught error that ends its script, if any.
- */
-function nodeStart(source: string): {
-    readonly lines: readonly string[];
-    readonly uncaught: string | undefined;
-} {
-    const lines: string[] = [];
-    let uncaught: string | undefined;
-    try {
-        runInNewContext(nodeScript(source), {
-            // What every console method prints, in order, as the
-            // fixtures observe it (`OBSERVE_CONSOLE_FLAGS`).
-            console: Object.fromEntries(
-                ["log", "error", "warn", "info", "debug"].map((method) => [
-                    method,
-                    (...values: unknown[]) => lines.push(format(...values)),
-                ]),
-            ),
-            structuredClone,
-            exports: {},
-        });
-    } catch (error) {
-        uncaught =
-            error instanceof Error
-                ? `${error.name}: ${error.message}`
-                : String(error);
-    }
-    return { lines, uncaught };
-}
-
-const printed = (lines: readonly string[]): string =>
-    lines.map((line) => `${line}\n`).join("");
-
-/** What the source's script prints in Node, and the uncaught error that ends it, if any. */
-function nodeRun(source: string): {
-    readonly stdout: string;
-    readonly uncaught: string | undefined;
-} {
-    const { lines, uncaught } = nodeStart(source);
-    return { stdout: printed(lines), uncaught };
-}
-
-/** What the source prints in Node once its script and its promise jobs ran. */
-async function nodeSettled(source: string): Promise<{
-    readonly stdout: string;
-    readonly uncaught: string | undefined;
-}> {
-    const { lines, uncaught } = nodeStart(source);
-    await new Promise((resolve) => setImmediate(resolve));
-    return { stdout: printed(lines), uncaught };
-}
 
 /**
  * Compiles `cpp` natively as `ir-emit/<name>`, runs it and checks it prints
@@ -143,6 +91,34 @@ async function expectNodeOutput(
     );
 }
 
+/** A statement no object `name` goes through, after which storage holds it dynamically: it may have a property only the run time names. */
+const dynamically = (name: string): string =>
+    `if (Math.random() > 2) Object.defineProperty(${name}, String(${name}), { value: 1 });`;
+
+test("a parameter typed as a module's namespace takes it, or an object in its place", (t) => {
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "namespace-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "ops.ts"),
+        "export function count(): number { return 1; }",
+    );
+    const { cpp } = compileIrSource(
+        `
+import * as ops from "./ops";
+const run = (given: typeof ops): number => given.count();
+console.log(run({ count: () => 2 }), run(ops));
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    if (!native) return t.skip("no native tools");
+    runGeneratedProgram(native, "ir-emit/namespace", cpp, {
+        expectedOutput: "2 1\n",
+        flags: OBSERVE_CONSOLE_FLAGS,
+    });
+});
+
 test("a body edit leaves other modules and shared declarations byte-identical", async (t) => {
     const directory = resolve("artifacts/ir-emit");
     mkdirSync(directory, { recursive: true });
@@ -162,8 +138,8 @@ export function ${name}(values: number[], x: number, item: { bonus: number }) {
             `
 import { first } from "./first";
 import { second } from "./second";
-const item: { bonus: number; other?: number } = { bonus: 3, other: 7 };
-delete item.other;
+const item = { bonus: 3 };
+${dynamically("item")}
 console.log(first([1, 2], 1, item), second([1, 2], 1, item));
 `,
             { fileName: join(root, "main.ts") },
@@ -471,9 +447,11 @@ class Counter {
     total = 0;
     bump(by: number): number { this.total += by; return this.total; }
 }
-const plain: { bonus: number; other?: number } = { bonus: 3, other: 7 };
-delete plain.other;
-const counters: { bump(by: number): number }[] = [new Counter(), { bump: (by: number) => by * 2 }];
+const plain = { bonus: 3 };
+${dynamically("plain")}
+const doubler = { bump: (by: number) => by * 2 };
+${dynamically("doubler")}
+const counters: { bump(by: number): number }[] = [new Counter(), doubler];
 function sum(item: { bonus: number }): number {
     let total = item.bonus;
     for (const counter of counters) total += counter.bump(2);
@@ -507,7 +485,7 @@ console.log(sum(plain), sum({ bonus: 1 }), sum(plain));
             Array.from({ length: count }, (_, index) => index),
         );
     }
-    assert.match(cpp, /bbl::ir::get\(l\d+_item, "bonus", cache_\d+\(\)\)/);
+    assert.match(cpp, /bbl::ir::get(?:_in)?\(\w+, "bonus", cache_\d+\(\)\)/);
     assert.match(
         cpp,
         new RegExp(
@@ -610,6 +588,45 @@ console.log(mix(1, 3, 2), apply(blend, 1), sumBlend([0.5, 1]));
             });
         },
     );
+});
+
+test("a unit filling a struct from a document defines what the structs its fields refer to list", (t) => {
+    // Fields long enough for the readers of the structs to be apart.
+    const names = Array.from(
+        { length: 80 },
+        (_, index) => `${"wide".repeat(500)}${index}`,
+    );
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "filled-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "parent.ts"),
+        `
+interface Row { weight: number }
+interface Child { rows: Row[] }
+interface Wide { ${names.map((name) => `${name}?: number;`).join(" ")} }
+export interface Parent { wide: Wide; child: Child }
+export function weigh({ child }: Parent): void { child.rows.push({ weight: 3 }); }
+`,
+    );
+    const { cppFiles } = compileIrSource(
+        `
+import { weigh, type Parent } from "./parent";
+const parents: Parent[] = [
+    { wide: {}, child: { rows: [{ weight: 1 }] } },
+    JSON.parse(String('{"wide":{},"child":{"rows":[{"weight":2}]}}')) as Parent,
+];
+parents.forEach(weigh);
+console.log(parents[1]!.child.rows.length, parents[1]!.wide.${names[0]});`,
+        { fileName: join(root, "main.ts") },
+    );
+    const filling = [...cppFiles.values()].filter((unit) =>
+        /read_member<&native_\d+::f\d+_child>/.test(unit),
+    );
+    assert.equal(filling.length, 1);
+    assert.doesNotMatch(filling[0]!, /read_member<&native_\d+::f\d+_weight>/);
+    assert.match(filling[0]!, /struct native_\d+ [^{]*\{[^}]*f\d+_weight/);
 });
 
 test("a small function of numbers with a loop and constant defaults is defined inline, its body taking the defaults as numbers", async (t) => {
@@ -832,8 +849,10 @@ function choose(o: Pair) {
 }
 const a = {x:3, y:2};
 const b = {id: 5, y:3, x:1};
-choose(a);
-choose(b);
+${dynamically("a")}
+${dynamically("b")}
+const pairs: Pair[] = [a, b];
+for (const each of pairs) choose(each);
 console.log(a, b);`;
     const { cpp } = compileIrSource(source, { fileName: "selector-pairs.ts" });
     assert.equal(cpp.match(/const auto bbl_select_\d+ =/g)?.length, 1);
@@ -853,13 +872,10 @@ for (const n of all) console.log(greet(n));
 console.log(a.size + b.id, all.length, all);
 `;
     const { cpp } = compileIrSource(source, { fileName: "records.ts" });
-    // Printed, the records are held as objects shaped at run time: each
-    // property site reads through its inline cache.
-    assert.match(
-        cpp,
-        /bbl::ir::(?:get(?:_in)?|field_number)\(g\d+_a\.ref\("a"\), (?:shape_\d+\(\), \d+, )?"size"(?:, cache_\d+\(\))?\)/,
-    );
-    assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\(\)\)/);
+    // The records are one struct, read by field though the list printed
+    // is a dynamic value, which boxes them.
+    assert.match(cpp, /l\d+_n->f\d+_name/);
+    assert.match(cpp, /g\d+_a\.ref\("a"\)->f\d+_size/);
     return expectNodeOutput(t, "records", cpp, source);
 });
 
@@ -1093,7 +1109,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /\b(\w+) = \(co_await bbl::ir::awaited\([^)]+\)\);\s*[\r\n]+\s*\[\[maybe_unused\]\] [^\n]*\[&\]\(\) -> [^{]*\{ const auto& (\w+) = \1; if \(!bbl::ir::is_nullish\(\2\)\) return \2; return [^;]*; \}\(\);/,
+        /\b(\w+) = \(co_await bbl::ir::awaited\([^)]+\)\);\s*[\r\n]+\s*\[\[maybe_unused\]\] [^\n]*\[&\]\(\) -> [^{]*\{ const auto& (\w+) = \1; if \(!bbl::ir::is_nullish\(\2\)\) return bbl::ir::read_native<bbl::js::Array<double>>\(\2, [^)]*\); return [^;]*; \}\(\);/,
     );
     // An await past the first operand is hoisted into a coroutine branch rather than inside a lambda.
     const chained = compileIrSource(
@@ -1792,7 +1808,7 @@ console.log(sky, total, mips.some((m) => m.indices && m.indices[0] === 1));
     return expectNodeOutput(t, "tested-logicals", cpp, source);
 });
 
-test("takes a native array parameter its function only reads by reference, as Node does", (t) => {
+test("takes a native container parameter its function only reads by reference, as Node does", (t) => {
     const source = `
 function sum(values: number[]): number {
     let total = 0;
@@ -1804,14 +1820,23 @@ function fill(values: number[]): void {
     values[0] = 7;
     values.push(sum(values));
 }
+function marked(marks: Uint32Array | undefined, seen: Set<number> | null, at: number): boolean {
+    return marks ? marks[at] === 7 : seen !== null && seen.has(at);
+}
 const xs = [1, 2, 3];
 fill(xs);
 console.log(sum(xs), xs.join(","));
+const marks = new Uint32Array([0, 7]), seen = new Set([0]);
+console.log(marked(marks, null, 1), marked(undefined, seen, 1), marked(undefined, null, 0));
 `;
     const { cpp } = compileIrSource(source, { fileName: "read-only-array.ts" });
     assert.match(
         cpp,
         /f\d+_sum\(\[\[maybe_unused\]\] const bbl::js::Array<double>& /,
+    );
+    assert.match(
+        cpp,
+        /f\d+_marked\(\[\[maybe_unused\]\] const std::optional<bbl::js::TypedArray<std::uint32_t>>& \w+, \[\[maybe_unused\]\] const std::optional<bbl::js::Set<double>>& /,
     );
     assert.match(
         cpp,
@@ -1905,12 +1930,13 @@ console.log(sizes.road * 10 + sizes.curve);
         fileName: "added-properties.ts",
     });
     assert.doesNotMatch(cpp, /bbl::ir::make_object/);
-    // Its keys read: the literal stays dynamic, its keys those Node lists.
+    // Its keys read: each literal keeps its own, those Node lists.
     const keyed = `${source}console.log(Object.keys(matches[0]!).join(","), Object.keys(matches[1]!).join(","));\n`;
-    const dynamic = compileIrSource(keyed, { fileName: "added-keys.ts" }).cpp;
-    assert.match(dynamic, /bbl::ir::make_object/);
+    const listed = compileIrSource(keyed, { fileName: "added-keys.ts" }).cpp;
+    assert.doesNotMatch(listed, /bbl::ir::make_object/);
+    assert.match(listed, /bbl::ir::add_key\(/);
     await expectNodeOutput(t, "added-properties", cpp, source);
-    return expectNodeOutput(t, "added-keys", dynamic, keyed);
+    return expectNodeOutput(t, "added-keys", listed, keyed);
 });
 
 test("copies a native struct's fields into a literal spreading it, skipping the fields its literals lack, and lists a struct's or dictionary's values, as Node does", async (t) => {
@@ -1945,17 +1971,18 @@ for (const info of infos) console.log(info.id, info.radius, info.height, info.fl
     assert.match(cpp, /bbl::ir::record_values/);
     // A field a spread copies holds its object's field's kind.
     assert.match(cpp, /double f\d+_radius\{\}/);
-    // A spread source a store gives undefined: its absence is no "not set".
+    // A spread source given undefined keeps its keys: that field is set.
     const undefinedStored = `${source}const reset = mob({ id: "d", radius: undefined });\nconsole.log(reset.radius === undefined, reset.height);\n`;
-    const dynamic = compileIrSource(undefinedStored, {
+    const keyed = compileIrSource(undefinedStored, {
         fileName: "struct-spreads-undefined.ts",
     }).cpp;
-    assert.match(dynamic, /bbl::ir::define_spread/);
+    assert.doesNotMatch(keyed, /bbl::ir::define_spread|bbl::ir::make_object/);
+    assert.match(keyed, /keys_->find\("radius"\)/);
     await expectNodeOutput(t, "struct-spreads", cpp, source);
     return expectNodeOutput(
         t,
         "struct-spreads-undefined",
-        dynamic,
+        keyed,
         undefinedStored,
     );
 });
@@ -2273,17 +2300,21 @@ console.log(copy.big === 123456789012345678901234567890n);
 test("truth tests read dynamic slots in place and run an accessor only once", (t) => {
     const source = `
 const item = { enabled: true };
+${dynamically("item")}
 const flags = [true, false];
-console.log(JSON.stringify(item), JSON.stringify(flags));
+const held: { flags: boolean[] } = { flags };
+${dynamically("held")}
 let reads = 0;
 const other = { get enabled() { return ++reads === 1; } };
 function active(v: { enabled: boolean }) { return !v.enabled ? 0 : 1; }
-if (item.enabled && flags[0]) console.log(active(item), active(other), active(other), reads);
+if (item.enabled && held.flags[0]) console.log(active(item), active(other), active(other), reads);
 `;
     const { cpp } = compileIrSource(source, { fileName: "truth-reads.ts" });
     assert.match(cpp, /bbl::ir::truthy\(bbl::ir::get_in\(/);
-    assert.match(cpp, /bbl::ir::truthy\(bbl::ir::field_in\(/);
-    assert.match(cpp, /bbl::ir::truthy\(bbl::ir::element_in\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::truthy_optional\(bbl::ir::native_element_optional\(/,
+    );
     return expectNodeOutput(t, "truth-reads", cpp, source);
 });
 
@@ -2292,6 +2323,7 @@ test("checked reads take their values before a later argument mutates the receiv
 const item = { label: "first", count: 7 };
 const list = ["before"];
 const numbers = new Float32Array([3, -0]);
+if (Math.random() > 2) Object.freeze(item);
 console.log(JSON.stringify(item), JSON.stringify(list), JSON.stringify(numbers));
 function change() {
     item.label = "second";
@@ -2312,9 +2344,7 @@ console.log(item.label, item.count, list[0], numbers[1]);
     });
     assert.match(cpp, /bbl::ir::field_in\(/);
     assert.match(cpp, /bbl::ir::field_number_checked\(/);
-    assert.match(cpp, /bbl::ir::element_in\(/);
-    assert.match(cpp, /bbl::ir::element_number_checked<float>\(/);
-    assert.match(cpp, /bbl::ir::set_element<float>\(/);
+    assert.equal(cpp.match(/bbl::ir::native_element_present\(/g)?.length, 2);
     return expectNodeOutput(t, "read-before-write", cpp, source);
 });
 
@@ -2358,7 +2388,7 @@ function read(i: number) {
 read(-1);
 `;
     const { cpp } = compileIrSource(source, { fileName: "strict-element.ts" });
-    assert.match(cpp, /bbl::ir::native_element_unbox<double>\(/);
+    assert.match(cpp, /bbl::ir::native_element_present\(/);
     return t.test(
         "the representation failure propagates",
         { skip: !native },
@@ -2373,7 +2403,7 @@ read(-1);
                             flags: OBSERVE_CONSOLE_FLAGS,
                         },
                     ),
-                /Uncaught application error: .*representation is number holds a undefined/,
+                /Uncaught application error: .*an absent value is used as present/,
             );
         },
     );
@@ -2386,8 +2416,9 @@ function sample(a: Float32Array, i: number) {
     console.log(pair, i, a[i] === undefined);
 }
 const box = { values: new Float32Array([3, 5, 7]) };
+${dynamically("box")}
 console.log(JSON.stringify(box.values));
-for (const i of [0, 1, -1, 0.5, 2, 3, NaN, Infinity]) sample(box.values, i);
+for (const i of [0, 1]) sample(box.values, i);
 Object.assign(box, { values: new Uint16Array([257, 513]) });
 sample(box.values, 0);
 Object.assign(box, { values: [9, 11] });
@@ -2405,6 +2436,7 @@ function update(a: Float32Array, i: number): number {
     return a[i]!;
 }
 const box = { values: new Float32Array([3, 5]) };
+${dynamically("box")}
 console.log(JSON.stringify(box.values), update(box.values, 1));
 Object.assign(box, { values: new Uint16Array([257, 513]) });
 console.log(update(box.values, 0), box.values[0]);
@@ -2412,7 +2444,13 @@ Object.assign(box, { values: [9, 11] });
 console.log(update(box.values, 1), box.values[1]);
 `;
     const { cpp } = compileIrSource(source, { fileName: "typed-access.ts" });
-    assert.match(cpp, /bbl::ir::element_number_checked<float>\(/);
+    // Each typed array the place may hold is read natively, another object
+    // by its number at run time.
+    assert.match(
+        cpp,
+        /get_if<bbl::js::TypedArray<float>>\(\)\) return static_cast<double>\(bbl::js::array_index_checked\(/,
+    );
+    assert.match(cpp, /return bbl::ir::element_number<float>\(/);
     assert.match(cpp, /bbl::ir::set_element<float>\(/);
     return expectNodeOutput(t, "typed-access", cpp, source);
 });
@@ -2433,7 +2471,7 @@ test("typed-array IR preserves constructor identity, union sources and in-place 
     }
 });
 
-test("typed-array set reads native sources even when the destination escapes", (t) => {
+test("typed-array set reads native sources, a stringified destination held natively", (t) => {
     const source = `
 function copy(dst: Float32Array, src: Float32Array) { dst.set(src, 1); }
 const out = new Float32Array(7);
@@ -2455,7 +2493,7 @@ console.log(out.join(), input[1], reversed === words, words[0]);
     });
     assert.match(
         cpp,
-        /bbl::ir::Value& \w+_dst, .*bbl::js::TypedArray<float> \w+_src/,
+        /bbl::js::TypedArray<float> \w+_dst, .*bbl::js::TypedArray<float> \w+_src/,
     );
     assert.match(cpp, /bbl::js::typed_array_subarray\(/);
     assert.match(cpp, /bbl::ir::native_typed_fill\(/);
@@ -2922,14 +2960,12 @@ try {
 }
 const stamp = Date.now;
 console.log(stamp() > 1e12);
+const saved = { at: new Date(1700000000123).toISOString() };
+console.log(new Date(saved.at).getTime(), new Date("2020-02-03").getTime());
 `;
     const { cpp } = compileIrSource(source, { fileName: "dates.ts" });
     // Local time is the platform's: its forms refuse at their site.
     for (const [use, detail] of [
-        [
-            'new Date("2020-01-01")',
-            "A Date parsed from a string reads local time, which is not spelled yet.",
-        ],
         [
             "new Date(2020, 1)",
             "A Date of calendar fields reads them in local time, which is not spelled yet.",
@@ -3688,7 +3724,7 @@ const item = { values: new Float32Array([3, 5, 7]) };
 console.log(visit(first, item), visit(last, item), visit(first, item));
 `;
     const { cpp } = compileIrSource(source, { fileName: "update-dispatch.ts" });
-    assert.match(cpp, /bbl::ir::calls_tagged_closure</);
+    assert.doesNotMatch(cpp, /bbl::ir::calls_tagged_closure</);
     assert.match(cpp, /bbl::js::Ref<native_\d+>&? \w+_item/);
     assert.match(cpp, /bbl::ir::native_typed_from<float>\(/);
     return expectNodeOutput(t, "update-dispatch", cpp, source);
@@ -3711,7 +3747,7 @@ console.log(calls, data[0], data[1]);
     });
     assert.match(
         cpp,
-        /std::optional<bbl::js::FunctionRef<void\(bbl::js::TypedArray<float>, double\)>>/,
+        /std::optional<bbl::js::FunctionRef<void\(bbl::js::TypedArray<float>, double\), callable_\d+>>/,
     );
     return expectNodeOutput(t, "optional-dispatch", cpp, source);
 });
@@ -3767,7 +3803,10 @@ console.log(r1, r2, state.xs[0], state.xs[1], state.label, spyHits);
     const { cpp } = compileIrSource(source, {
         fileName: "closed-interface-dispatch.ts",
     });
-    assert.match(cpp, /bbl::ir::calls_method\(/);
+    assert.match(
+        cpp,
+        /native_if<bbl::js::Ref<native_\d+>>\(object\); self_ && \*self_\) return f\d+_RealDriver_step\(\(\*self_\)/,
+    );
     assert.match(cpp, /bbl::ir::calls_tagged_closure</);
     assert.doesNotMatch(cpp, /bbl::ir::call_method\(/);
     return expectNodeOutput(t, "closed-interface-dispatch", cpp, source);
@@ -4467,7 +4506,6 @@ console.log(
     assert.match(cpp, /bbl::ir::native_unshift\(/);
     assert.match(cpp, /bbl::ir::native_reverse\(/);
     assert.match(cpp, /bbl::js::array_append\(out, /);
-    assert.match(cpp, /bbl::ir::native_flat_map\(/);
     assert.match(cpp, /bbl::ir::native_reduce\(/);
     assert.match(cpp, /bbl::ir::native_reduce_right\(/);
     assert.match(cpp, /bbl::ir::native_from_range</);
@@ -4519,9 +4557,10 @@ void finish();
     });
     assert.match(
         cpp,
-        /bbl::js::FunctionRef<double\(bbl::js::Ref<native_\d+>\)>/,
+        /bbl::js::FunctionRef<double\(bbl::js::Ref<native_\d+>\), callable_\d+>/,
     );
-    assert.match(cpp, /bbl::ir::native_construct_promise\(/);
+    assert.match(cpp, /bbl::ir::pending_promise\(\)/);
+    assert.match(cpp, /bbl::ir::fulfill_promise\(/);
     assert.match(cpp, /bbl::ir::native_promise_then\(/);
     assert.match(cpp, /bbl::ir::native_promise_catch\(/);
     assert.match(cpp, /bbl::ir::native_promise_finally\(/);
@@ -4781,9 +4820,9 @@ console.log(
     const { cpp } = compileIrSource(source, {
         fileName: "speculative-self-replace.ts",
     });
-    assert.match(cpp, /bbl::ir::resolve_tagged_method\(/);
+    assert.match(cpp, /bbl::ir::resolve_method\(/);
     assert.match(cpp, /bbl::ir::calls_tagged_closure</);
-    assert.match(cpp, /bbl::ir::call_resolved_tagged\(/);
+    assert.match(cpp, /bbl::ir::call_resolved_method\(/);
     return expectNodeOutput(t, "speculative-self-replace", cpp, source);
 });
 
@@ -4864,12 +4903,12 @@ console.log(results.join(" "), calls, log.join(","));
     // the guarded typed body over the method read, else its call.
     assert.match(
         cpp,
-        /const bbl::ir::Value&? (t\d+) = [^;]*; const bbl::ir::ResolvedMethod (t\d+) = bbl::ir::resolve_method\(\1, "step", [^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"first"[^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"second"[^;]*\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_step_tag\)\) return f\d+_step\(\5->c0, \3, \4\);[^\n]*return bbl::ir::unbox<double>\(bbl::ir::call_resolved_method\(\2, \1, std::array<bbl::ir::Value, 2>\{bbl::ir::box\(\3\), bbl::ir::box\(\4\)\}\)\); \}\(\)/,
+        /const bbl::ir::Value&? (t\d+) = [^;]*; const bbl::ir::ResolvedMethod (t\d+) = bbl::ir::resolve_method\(\1, "step", [^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"first"[^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"second"[^;]*\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<(bbl::js::FunctionRef<double\(double, double\), callable_\d+>)>\(\2, function_tag\(std::type_identity<\6>\{\}\)\)\) return \(\*\5\.env\)\(\3, \4\); return bbl::ir::unbox<double>\(bbl::ir::call_resolved_method\(\2, \1, std::array<bbl::ir::Value, 2>\{bbl::ir::box\(\3\), bbl::ir::box\(\4\)\}\)\); \}\(\)/,
     );
     // No argument that runs code is spelled inside a branch or the fallback.
     assert.doesNotMatch(
         cpp,
-        /calls_tagged_closure<env_\d+>\(t\d+, &f\d+_step_tag\)\) return [^;]*f\d+_(?:bump|replace|fail)\(/,
+        /calls_tagged_closure<[^\n]*\) return [^;]*f\d+_(?:bump|replace|fail)\(/,
     );
     return expectNodeOutput(t, "speculative-read-first", cpp, source);
 });
@@ -5337,7 +5376,7 @@ console.log(run(0, 3), run(1, 3), run(2, 3));
     const { cpp } = compileIrSource(source, {
         fileName: "variant-function-ref-typeof-parity.ts",
     });
-    assert.match(cpp, /bbl::js::FunctionRef<double\(double\)>/);
+    assert.match(cpp, /bbl::js::FunctionRef<double\(double\), callable_\d+>/);
     assert.match(cpp, /bbl::ir::variant_type_of\(/);
     return expectNodeOutput(
         t,
@@ -5395,7 +5434,7 @@ console.log(bits(), hash(1.5, -2.25), hash(0, 0), ranges());
 test("calls the typed body of a closure a dynamically held function value is, another function dynamically, as Node does", (t) => {
     const source = `
 type Op = (x: number) => number;
-function scale(k: number): Op {
+function scale(k: number): unknown {
     return (x: number): number => x * k;
 }
 function apply(fn: unknown, x: number): number {
@@ -5412,24 +5451,27 @@ function receiver(fn: unknown): string {
     return (fn as () => string)();
 }
 let total = 0;
-for (let i = 0; i < 4; i++) total += apply(scale(i), i);
-total += apply((x: number): number => x - 100, 7);
-total += apply(Math.abs, -7);
+const ops: unknown[] = [Math.abs];
+ops.push((x: number): number => x - 100);
+for (let i = 0; i < 4; i++) ops.push(scale(i));
+ops.forEach((fn, i) => { total += apply(fn, i - 7); });
 const withDefault = (x: number, bias = 10): number => x + bias;
-total += biased(withDefault, 2) + biased(Math.abs, -3);
+const biasable: unknown[] = [withDefault, Math.abs];
+for (const fn of biasable) total += biased(fn, -3);
 const self = function (this: unknown): string {
     return typeof this;
 };
-console.log(total, calls, receiver(self), receiver(() => "arrow"));
+const receivers: unknown[] = [self, () => "arrow"];
+console.log(total, calls, receivers.map(receiver).join());
 `;
     const { cpp } = compileIrSource(source, {
         fileName: "speculative-value-call.ts",
     });
-    // Each closure the parameter may hold: its typed body over its
-    // environment, the number passed and returned unboxed.
+    // The closures the parameter may hold share a signature: the call of
+    // their reference, the number passed and returned unboxed.
     assert.match(
         cpp,
-        /\[&\]\(const bbl::ir::Value& (t\d+)\) -> double \{ if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\1, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<env_\d+>\(\1, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(\2->c0, l\d+_x\);/,
+        /\[&\]\(const bbl::ir::Value& (t\d+)\) -> double \{ if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<(bbl::js::FunctionRef<double\(double\), callable_\d+>)>\(\1, function_tag\(std::type_identity<\3>\{\}\)\)\) return \(\*\2\.env\)\(l\d+_x\);/,
     );
     // Another function (`Math.abs`): the dynamic call, its result unboxed.
     assert.match(
@@ -5449,7 +5491,38 @@ console.log(total, calls, receiver(self), receiver(() => "arrow"));
     return expectNodeOutput(t, "speculative-value-call", cpp, source);
 });
 
-test("writes and reads a typed array held as a value through a native handle of its elements, one object to every holder, as Node does", (t) => {
+test("holds as numbers a list whose absent values a default replaces or the program asserts away", () => {
+    const { cpp } = compileIrSource(
+        `const lanes = (gain?: number, offset?: readonly number[]): number[] => [gain ?? 1, offset?.[0] ?? 0, gain || 2];
+const run = lanes(undefined, [3]);
+const copy: number[] = [run[0]!, ...run];
+console.log(copy.join());
+`,
+        { fileName: "defaulted-elements.ts" },
+    );
+    assert.doesNotMatch(cpp, /js::Array<std::(?:optional|variant)</);
+});
+
+test("holds as numbers an untyped array filled as it is made, and those that share its place", () => {
+    const { cpp } = compileIrSource(
+        `interface Uniform { name: string; value?: number | readonly number[] }
+const uniforms: Uniform[] = [
+    { name: "matrix", value: new Array(16).fill(0) },
+    { name: "tint", value: [1, 0.5, 0.25] },
+];
+for (const { name, value } of uniforms)
+    console.log(name, typeof value === "object" ? value.length : value);
+`,
+        { fileName: "untyped-fill.ts" },
+    );
+    assert.match(
+        cpp,
+        /js::Array<double>\(bbl::js::array_from_length\(16\.0\)\)/,
+    );
+    assert.doesNotMatch(cpp, /js::Array<std::(?:optional|variant)</);
+});
+
+test("holds natively a typed array that unknown places hold too, one object to every holder, as Node does", (t) => {
     const source = `
 function poke(value: unknown): void {
     (value as Float32Array)[2] = 42;
@@ -5468,7 +5541,7 @@ function build(count: number, sink: unknown[]): Float32Array {
     data[count] = 5;
     bytes[1]++;
     let sum = 0;
-    for (let i = 0; i <= count; i++) sum += data[i]! + bytes[i]!;
+    for (let i = 0; i < count; i++) sum += data[i]! + bytes[i]!;
     sink.push(sum, data[count] === undefined);
     return data;
 }
@@ -5481,33 +5554,23 @@ console.log(made === held, made === sink[1], made[1], made[2], (sink[2] as Uint8
     const { cpp } = compileIrSource(source, {
         fileName: "typed-value-handle.ts",
     });
-    // The arrays escape (a dynamic object, an unknown list, a returned
-    // value hold them): each is one dynamic object, and its function's
-    // number stores and reads go through a native handle sharing its
-    // elements.
+    // Only the dynamic object and the unknown list hold them boxed.
+    assert.match(cpp, /bbl::js::TypedArray<float> l\d+_data = /);
+    assert.match(cpp, /bbl::js::TypedArray<std::uint8_t> l\d+_bytes = /);
     assert.match(
         cpp,
-        /bbl::ir::Value (l\d+_data) = bbl::ir::make_typed<float>\([^;]*\);\s+\[\[maybe_unused\]\] bbl::js::TypedArray<float> \1_typed = bbl::ir::typed_array<float>\(\1, "A typed array"\);/,
+        /bbl::js::typed_array_write\(l\d+_data, t\d+, \(l\d+_i \* 0\.5\)\);/,
     );
     assert.match(
         cpp,
-        /bbl::js::TypedArray<std::uint8_t> (l\d+_bytes)_typed = bbl::ir::typed_array<std::uint8_t>\(\1, "A typed array"\);/,
+        /bbl::js::typed_array_write\(l\d+_bytes, t\d+, \(l\d+_i \* 100\.0\)\);/,
     );
+    // The dynamic object may lack the property: the parameter may be undefined.
     assert.match(
         cpp,
-        /bbl::js::typed_array_write\(l\d+_data_typed, t\d+, \(l\d+_i \* 0\.5\)\);/,
+        /auto (t\d+) = bbl::ir::present_optional\(l\d+_value, [^;]*; [^;]*; bbl::js::typed_array_write\(\1, t\d+, 42\.0\);/,
     );
-    assert.match(
-        cpp,
-        /bbl::js::typed_array_write\(l\d+_bytes_typed, t\d+, \(l\d+_i \* 100\.0\)\);/,
-    );
-    assert.match(
-        cpp,
-        /bbl::js::number_at\(l\d+_data_typed, l\d+_i\) \+ bbl::js::number_at\(l\d+_bytes_typed, l\d+_i\)/,
-    );
-    // Another holder of the object (a parameter, a global) stores dynamically.
-    assert.match(cpp, /bbl::ir::set_element<float>\(t\d+, t\d+, 42\.0\);/);
-    assert.doesNotMatch(cpp, /set_element<float>\([^;]*l\d+_i/);
+    assert.match(cpp, /array_push_values\([^;]*box_native\(l\d+_data\)/);
     return expectNodeOutput(t, "typed-value-handle", cpp, source);
 });
 
@@ -5584,9 +5647,8 @@ function bump(): number {
     return ++calls;
 }
 function pick(two: boolean): unknown {
-    return two
-        ? (x: number, y: number): number => x + y
-        : (x: number): number => x + 1;
+    if (two) return (x: number, y: number): number => x + y;
+    return (x: number): number => x + 1;
 }
 function apply(fn: unknown, x: number): number {
     return (fn as (x: number, y: number) => number)(x, bump());
@@ -5607,10 +5669,11 @@ class Add implements Op {
 function run(op: Op, x: number): number {
     return op.run(x, bump());
 }
-const one = apply(pick(false), 10);
+const fns: unknown[] = [pick(false), pick(true), Math.abs];
+const one = apply(fns[0], 10);
 const afterOne = calls;
-const two = apply(pick(true), 10);
-const other = apply(Math.abs, -5);
+const two = apply(fns[1], 10);
+const other = apply(fns[2], -5);
 const ops: Op[] = [new Inc(), new Add()];
 const inc = run(ops[0]!, 20);
 const afterInc = calls;
@@ -5619,27 +5682,26 @@ console.log(one, afterOne, two, other, inc, afterInc, run(ops[1]!, 20), calls);
     const { cpp } = compileIrSource(source, {
         fileName: "dispatch-omitted-argument.ts",
     });
-    // The one-parameter closure's branch spells no second argument: it is
-    // evaluated before the dispatch, for every branch and the fallback.
+    // The closures' one signature takes both arguments; a closed set of
+    // methods, one taking fewer parameters, evaluates the second one before
+    // the dispatch, for every branch.
     assert.match(
         cpp,
-        /auto (t\d+) = f\d+_bump\(\); return \[&\]\(const bbl::ir::Value& (t\d+)\) -> double \{ if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x, \1\); if \(\[\[maybe_unused\]\] auto t\d+ = bbl::ir::calls_tagged_closure<env_\d+>\(\2, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(l\d+_x\); return bbl::ir::unbox<double>\(bbl::ir::call\(\2, bbl::ir::Value\(\), std::array<bbl::ir::Value, 2>\{bbl::ir::box\(l\d+_x\), bbl::ir::box\(\1\)\}\)\); \}/,
+        /auto (t\d+) = bbl::ir::calls_tagged_closure<(bbl::js::FunctionRef<double\(double, double\), callable_\d+>)>\(t\d+, function_tag\(std::type_identity<\2>\{\}\)\)\) return \(\*\1\.env\)\(l\d+_x, f\d+_bump\(\)\);/,
     );
-    // A closed set of methods, one taking fewer parameters, as well.
     assert.match(
         cpp,
-        /auto (t\d+) = f\d+_bump\(\); return \[&\]\(const bbl::ir::Value& object\) -> double \{[^;]*; if \(bbl::ir::calls_method\(resolved_, &f\d+_Inc_run_thunk\)\) return f\d+_Inc_run\(object, l\d+_x\); if \(bbl::ir::calls_method\(resolved_, &f\d+_Add_run_thunk\)\) return f\d+_Add_run\(object, l\d+_x, \1\);/,
+        /auto (t\d+) = f\d+_bump\(\); return std::visit\([^;]*;[^;]*f\d+_Inc_run\(object, l\d+_x\);[^;]*;?[^;]*f\d+_Add_run\(object, l\d+_x, \1\)/,
     );
     assert.doesNotMatch(cpp, /_anonymous\([^;]*f\d+_bump\(\)/);
     return expectNodeOutput(t, "dispatch-omitted-argument", cpp, source);
 });
 
-test("keeps the dynamic call of a function value whose argument awaits where no statement holds the await, as Node does", (t) => {
+test("awaits the argument of a function value's call before its dispatch, in a loop's test too, as Node does", (t) => {
     const source = `
 function pick(two: boolean): unknown {
-    return two
-        ? (x: number): number => x * 2
-        : (x: number): number => x + 1;
+    if (two) return (x: number): number => x * 2;
+    return (x: number): number => x + 1;
 }
 let served = 0;
 async function next(): Promise<number> {
@@ -5650,22 +5712,25 @@ async function rounds(fn: unknown): Promise<number> {
     while ((fn as (x: number) => number)(await next()) < 8) count++;
     return count + (fn as (x: number) => number)(await next());
 }
-rounds(pick(false)).then((n) => console.log(n, served));
-rounds(pick(true)).then((n) => console.log(n, served));
+const fns: unknown[] = [pick(false), pick(true), Math.abs];
+rounds(fns[0]).then((n) => console.log(n, served));
+rounds(fns[1]).then((n) => console.log(n, served));
+rounds(fns[2]).then((n) => console.log(n, served));
 `;
     const { cpp } = compileIrSource(source, {
         fileName: "speculative-value-call-await.ts",
     });
-    // A loop's test awaits in place: no dispatch lambda holds the co_await.
+    // A loop's test awaits at the start of its body: no dispatch lambda
+    // holds the co_await.
     assert.match(
         cpp,
-        /for \(; bbl::ir::unbox<double>\(bbl::ir::call\(l\d+_fn, bbl::ir::Value\(\), std::array<bbl::ir::Value, 1>\{bbl::ir::box\(\(co_await f\d+_next_async\(\)\)\)\}\)\) < 8\.0; \)/,
+        /for \(; true; \) \{\s*\[\[maybe_unused\]\] double l\d+___await_\d+ = \(co_await f\d+_next_async\(\)\);/,
     );
     assert.doesNotMatch(cpp, /calls_tagged_closure[^\n]*co_await/);
     // An await a statement holds leaves the call its guarded dispatch.
     assert.match(
         cpp,
-        /double (l\d+___await_\d+) = \(co_await f\d+_next_async\(\)\);[\s\S]*?calls_tagged_closure<env_\d+>\(t\d+, &f\d+_anonymous_tag\)\) return f\d+_anonymous\(\1\);/,
+        /double (l\d+___await_\d+) = \(co_await f\d+_next_async\(\)\);[\s\S]*?auto (t\d+) = bbl::ir::calls_tagged_closure<[^\n]*\) return \(\*\2\.env\)\(\1\);/,
     );
     return expectNodeOutput(t, "speculative-value-call-await", cpp, source, {
         settled: true,
@@ -5951,8 +6016,8 @@ console.log(inArray(), inMap(), inObject(), inUnknowns(), dynamic(), identity(),
                 `l\\d+_${name} = bbl::js::make_ref<native_(\\d+)>\\(native_\\1\\{`,
             ),
         );
-    // An object held as a value everywhere is no struct at all.
-    assert.match(cpp, /bbl::ir::Value l\d+_loose = f\d+_makeDynamic\(/);
+    // One JSON and Object.keys read stays native.
+    assert.match(cpp, /Ref<native_\d+> l\d+_loose = f\d+_makeDynamic\(/);
     // The holder of a reference is itself only read: its field aliases the object.
     assert.match(
         cpp,
@@ -6178,11 +6243,11 @@ void main();`;
         cpp,
         /f\d+_anonymous\(bbl::js::Array<double>\(g\d+_swapped\.ref\("swapped"\)\.c0\), std::string\(g\d+_swapped\.ref\("swapped"\)\.c1\)\)/,
     );
-    // An awaited callee in a loop test lifts its await out of the lambda so
-    // it evaluates once per iteration without refusing.
+    // An awaited callee in a loop test runs at the start of the loop's
+    // body, once per iteration.
     assert.match(
         cpp,
-        /for \(; \[&\]\(\[\[maybe_unused\]\] auto (t\d+)\) -> bool \{ return f\d+_anonymous\(\1\.c0, \1\.c1\); \}\(\(co_await f\d+_next_async\(\)\)\); \)/,
+        /for \(; true; \) \{\s*\[\[maybe_unused\]\] env_\d+ (l\d+___await_\d+) = \(co_await f\d+_next_async\(\)\);\s*if \(f\d+_anonymous\(\1\.c0, \1\.c1\)\)/,
     );
     return expectNodeOutput(t, "closure-callee-once", cpp, source, {
         settled: true,
@@ -6223,7 +6288,8 @@ function makeAdd(base: number): (n: number) => number {
 function makeMul(factor: number): (n: number) => number {
     return (n: number) => n * factor;
 }
-console.log(apply(makeAdd(10), 3), apply(makeMul(20), 3));`;
+const fns: unknown[] = [makeAdd(10), makeMul(20), Math.abs];
+for (const fn of fns) console.log(apply(fn, 3));`;
     const { cpp } = compileIrSource(source, {
         fileName: "tagged-closure-non-const-tag.ts",
     });

@@ -17,6 +17,7 @@ import { doubleCpp, doubleLiteral, floatLiteral } from "../cpp-literals.js";
 import {
     GPU_ERROR_LISTENER,
     TYPED_ARRAY_ELEMENTS,
+    typedArrayElementCpp,
     typedBagCpp,
     VAT_HANDLE,
     type BagCallback,
@@ -292,6 +293,8 @@ export interface EngineOperand {
         count: number,
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
+    /** How many `lanes` an operand held as a native tuple has; undefined for another. */
+    readonly tupleLength?: () => number | undefined;
     /** A native `bbl::js::Array<Handle>` matching `kind` (`SpelledField.handleList`), undefined otherwise. */
     readonly handleList?: (kind: EngineObjectKind) => string | undefined;
     /**
@@ -624,6 +627,38 @@ export function vatHandleMethodCpp(
 }
 
 /**
+ * A program function the runtime calls with each of its `record`s, of C++
+ * `type`, as the program's `value` of it.
+ */
+export function recordListenerCpp(
+    listener: EngineOperand,
+    type: string,
+    value: (record: string) => string,
+): string {
+    const [name, callback] = listener.nativeCallback
+        ? [
+              "native_event_callback",
+              listener.nativeCallback({
+                  params: [{ type: "bbl::ir::Value", name: "event" }],
+                  args: [{ cpp: "event", held: "value" }],
+              }),
+          ]
+        : ["event_callback", listener.boxed?.() ?? listener.cpp];
+    return `bbl::ir::${name}<${type}>(${callback}, [](const ${type}& record) { return ${value("record")}; })`;
+}
+
+/** `SpelledField.typedArrayProvider` of the operand. */
+function typedArrayProviderCpp(
+    provider: EngineOperand,
+    element: TypedArrayElement,
+): string {
+    const cpp = typedArrayElementCpp(element);
+    return provider.nativeCallback
+        ? `bbl::js::Callback<bbl::js::TypedArray<${cpp}>()>(${provider.nativeCallback({ params: [], args: [], result: { kind: "typed", elementType: cpp } })})`
+        : `bbl::ir::typed_array_callback<${cpp}>(${provider.boxed?.() ?? provider.cpp})`;
+}
+
+/**
  * The engine's GPU device's `uncapturederror` listener (`GPU_ERROR_LISTENER`):
  * the program's function, called with each error as the event record it
  * reads (`bbl::ir::gpu_error_event`).
@@ -643,7 +678,11 @@ export function gpuErrorListenerCpp(
         return refuse(node, GPU_ERROR_LISTENER.refusal);
     return `${GPU_ERROR_LISTENER.cpp(
         device.cpp,
-        `bbl::ir::event_callback<std::string>(${listener.cpp}, [](const std::string& message) { return bbl::ir::gpu_error_event(message); })`,
+        recordListenerCpp(
+            listener,
+            "std::string",
+            (message) => `bbl::ir::gpu_error_event(${message})`,
+        ),
     )};`;
 }
 
@@ -1069,7 +1108,7 @@ export function spelledField(
     operation: string,
     callback?: (value: EngineOperand, member: BagCallback) => string,
 ): SpelledField {
-    const { elements, elementAt, lanes, entry } = operand;
+    const { elements, elementAt, lanes, tupleLength, entry } = operand;
     const field = operand.field ?? operand.record?.field;
     const fields = objectFields(operand.expression);
     const names = fields ? [...fields.keys()] : operand.record?.names;
@@ -1156,9 +1195,12 @@ export function spelledField(
               }
             : {}),
         ...(lanes ? { lanes } : {}),
+        ...(tupleLength ? { tupleLength } : {}),
         ...(operand.numberList ? { numberList: operand.numberList } : {}),
         ...(operand.handleList ? { handleList: operand.handleList } : {}),
         ...(operand.boxed ? { boxed: operand.boxed } : {}),
+        typedArrayProvider: (element: TypedArrayElement) =>
+            typedArrayProviderCpp(operand, element),
         ...(callback
             ? { callback: (member: BagCallback) => callback(operand, member) }
             : {}),

@@ -28,9 +28,10 @@ const writesFirst: LibraryCallFacts = {
 /**
  * The language library's statics and globals, by `libraryCallName`: one
  * table for the argument effects (parameter-effects.ts), what a result holds
- * (kept-values.ts) and which answers only convert their arguments
- * (evaluation-order.ts). A call it does not name may write its arguments and
- * hold them. Methods' result facts are {@link ARGUMENT_HOLDING_METHODS}.
+ * (kept-values.ts), which answers only convert their arguments
+ * (evaluation-order.ts) and which calls keep nothing (ir/storage-flow.ts). A
+ * call it does not name may write its arguments and hold them. Methods'
+ * result facts are {@link ARGUMENT_HOLDING_METHODS}.
  */
 export const LIBRARY_CALL_FACTS: ReadonlyMap<string, LibraryCallFacts> =
     new Map<string, LibraryCallFacts>([
@@ -73,7 +74,7 @@ export const LIBRARY_CALL_FACTS: ReadonlyMap<string, LibraryCallFacts> =
         ["Object.hasOwn", reads("computed")],
         ["Object.is", reads("computed")],
         ["Object.isExtensible", reads("holds")],
-        ["Object.isFrozen", reads("holds")],
+        ["Object.isFrozen", reads("computed")],
         ["Object.isSealed", reads("holds")],
         ["Object.keys", reads("computed")],
         ["Object.preventExtensions", writesFirst],

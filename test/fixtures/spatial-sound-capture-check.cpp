@@ -1,4 +1,4 @@
-// The lowered spatial static-sound library (test/spatial-sounds.test.ts
+// The lowered spatial static-sound library (test/audio-capture.test.ts
 // writes it) over the real LabSound PAL, rendered offline between its calls:
 // a constant-level WAVE sound is made spatial with the linear distance model
 // (full within 6, silent from 42), then moved around a listener. Prints one
@@ -7,7 +7,7 @@
 #include "pal_audio_labsound.cpp"
 #include "labsound-fixture.hpp"
 
-#include "../../artifacts/spatial-sound-capture/library.hpp"
+#include "library.hpp"
 
 #include <bblite/pal_event_loop.hpp>
 #include <bblite/pal_packaged_responses.hpp>

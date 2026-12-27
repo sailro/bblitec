@@ -90,7 +90,7 @@ import {
     mapMethodCall,
     mappedValueOf,
     materialPluginsStore,
-    member,
+    propertyMember,
     nativeRandomStore,
     nodeInputStore,
     particle2DOriginStore,
@@ -101,6 +101,8 @@ import {
     pushedElementOf,
     pushSites,
     randomOverride,
+    randomRead,
+    restoresBuiltinRandom,
     reachMemberFeature,
     recordedStore,
     recordMapSet,
@@ -140,7 +142,6 @@ import {
     RECORDED_STORES,
     recordEngineMsaaSamples,
     refuseUnknownOperation,
-    returnedValues,
     runsInPlace,
     sameReached,
     sceneValue,
@@ -198,7 +199,12 @@ import {
 } from "./model.js";
 import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
-import { rewriteFunction, walker, walkFunction } from "./walk.js";
+import {
+    returnedValues,
+    rewriteFunction,
+    walker,
+    walkFunction,
+} from "./walk.js";
 
 /** Records any reached shader material variants on `value`. */
 function recordMaterialExprVariants(
@@ -288,7 +294,7 @@ function expression(
                             state.walk.boundValue,
                         ))
                     entitiesList(state, each, value);
-            const m = member(state, owner, value.name);
+            const m = propertyMember(state, owner, value);
             if (m) return m;
             const fetched = fetchedUrlOf(state, value);
             return fetched !== undefined
@@ -862,19 +868,8 @@ function expression(
                 // `Math.random = original`: the generator a local saved
                 // before the seed, which generation restores; the local
                 // holds nothing at run time.
-                const saved = unview(value.value);
-                const original =
-                    saved.kind === "local" && !saved.local.reassigned
-                        ? localInitializer(saved.local)?.node
-                        : undefined;
-                if (
-                    saved.kind === "local" &&
-                    original &&
-                    ts.isPropertyAccessExpression(original) &&
-                    isDeterministicRandomRead(state.randomContext, original)
-                ) {
+                if (restoresBuiltinRandom(state, value)) {
                     recordDeterministicRandomRestore(state.randomContext);
-                    state.generationLocals.add(saved.local);
                     state.generated.add(value);
                     return undefined;
                 }
@@ -2070,10 +2065,29 @@ export function eraseGenerated(state: ReachState): void {
         const read = unview(value);
         return read.kind === "local" && state.generationLocals.has(read.local);
     };
+    // What the reach recorded on an expression, for emission, stays on the
+    // one rebuilt for it.
+    const carry = (from: IrExpression, to: IrExpression): void => {
+        const carried = <Recorded>(table: {
+            get(key: IrExpression): Recorded | undefined;
+            set(key: IrExpression, value: Recorded): unknown;
+        }): void => {
+            const recorded = table.get(from);
+            if (recorded !== undefined) table.set(to, recorded);
+        };
+        carried(state.prepared);
+        carried(state.preparedCalls);
+        carried(state.heldResults);
+        carried(state.runtimeMeshes);
+        carried(state.storeSpellings);
+        carried(state.taskTextures);
+        carried(state.taskTargets);
+        carried(state.pickInputs);
+        carried(state.keyedStores);
+    };
     const standIn = (call: IrExpression): IrExpression | undefined => {
-        const prepared =
-            call.kind === "call" ? state.preparedCalls.get(call) : undefined;
-        if (call.kind !== "call" || !prepared) return undefined;
+        if (call.kind !== "call" || !state.preparedCalls.has(call))
+            return undefined;
         if (!call.arguments.some((each) => consumed(each.value)))
             return undefined;
         const rebuilt: IrExpression = {
@@ -2092,7 +2106,7 @@ export function eraseGenerated(state: ReachState): void {
                     : each,
             ),
         };
-        state.preparedCalls.set(rebuilt, prepared);
+        carry(call, rebuilt);
         return rebuilt;
     };
     for (const fn of state.program.functions)
@@ -2166,7 +2180,8 @@ export function eraseGenerated(state: ReachState): void {
     // A prepared call reading a consumed local, wherever it stands (a
     // statement, an initializer, an assignment's value, a case split's
     // arm), takes its stand-in.
-    for (const fn of state.program.functions) rewriteFunction(fn, standIn);
+    for (const fn of state.program.functions)
+        rewriteFunction(fn, standIn, carry);
     // A mark other than a statement stores the arrays its material
     // holds again nowhere.
     for (const [mark, restores] of state.uboRestores)
@@ -2441,6 +2456,8 @@ function statement(
     else if (each.kind === "declare") {
         const reached = each.initializer && expression(state, each.initializer);
         if (reached) state.values.set(each.local, reached);
+        if (!state.randomOverridden && randomRead(state, each.initializer))
+            state.builtinRandomLocals.add(each.local);
         if (
             (each.initializer &&
                 (isDecodedDocument(each.initializer) ||
@@ -3029,7 +3046,7 @@ function boundValue(
 ): Reached | undefined {
     const read = unview(value);
     if (read.kind === "property")
-        return member(state, boundValue(state, read.object), read.name);
+        return propertyMember(state, boundValue(state, read.object), read);
     if (read.kind === "element")
         return elementOf(boundValue(state, read.object));
     if (read.kind === "this") return thisInstance(state, read);
@@ -3778,10 +3795,10 @@ function runtimeValueInner(
                   runtimeValue(state, localInitializer(read.local)));
     }
     if (read.kind === "property") {
-        const field = member(
+        const field = propertyMember(
             state,
             runtimeValue(state, read.object),
-            read.name,
+            read,
         );
         if (field) return field;
         // A field of an object literal the object holds, or a program

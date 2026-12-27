@@ -51,6 +51,7 @@ Rules:
 
 - Indexed `??` reads on numeric typed arrays and numeric views preserve missing-slot presence and lazy fallbacks.
 - Typed-array iteration retains its buffer owner and reads live elements on visit.
+- Array methods run on receivers of no static type (`JSON.parse(text).list.push(x)`), without a `thisArg`.
 - `Array.prototype.slice` on parsed documents and native array views copies outer slots and preserves nested identities.
 
 ## Assets and I/O

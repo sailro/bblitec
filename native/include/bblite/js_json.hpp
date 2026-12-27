@@ -413,6 +413,103 @@ struct JsonNativeArray {
 
 class JsonArrayView;
 
+/** The native objects an array or object of a document, or a dynamic one, was read as, one for each type. */
+class NativeTwins {
+public:
+    template <typename T> [[nodiscard]] const T* get() const noexcept {
+        for (const Base* twin = first_.get(); twin; twin = twin->next.get())
+            if (twin->tag == &type_tag<T>)
+                return &static_cast<const Held<T>*>(twin)->value;
+        return nullptr;
+    }
+    template <typename T> void add(T value) {
+        auto twin = std::make_unique<Held<T>>(std::move(value));
+        twin->next = std::move(first_);
+        first_ = std::move(twin);
+    }
+    template <typename T> void remove() {
+        for (auto* link = &first_; *link; link = &(*link)->next)
+            if ((*link)->tag == &type_tag<T>) {
+                const auto removed = std::exchange(*link, nullptr);
+                *link = std::move(removed->next);
+                return;
+            }
+    }
+    void gc_trace(const TraceVisitor& visitor) const {
+        for (const Base* twin = first_.get(); twin; twin = twin->next.get())
+            twin->trace(visitor);
+    }
+
+private:
+    // Writable, so /OPT:ICF folds no two types' tags onto one address.
+    template <typename T> static inline char type_tag = 0;
+    struct Base {
+        const void* tag;
+        std::unique_ptr<Base> next;
+        explicit Base(const void* type) noexcept : tag(type) {}
+        virtual ~Base() = default;
+        virtual void trace(const TraceVisitor& visitor) const = 0;
+    };
+    template <typename T> struct Held final : Base {
+        T value;
+        explicit Held(T held) : Base(&type_tag<T>), value(std::move(held)) {}
+        void trace(const TraceVisitor& visitor) const override { visitor(value); }
+    };
+    std::unique_ptr<Base> first_;
+};
+
+/** The native array or tuple a document's array was read as, which holds its elements from then on. */
+template <typename Member> struct ArrayMirror {
+    virtual ~ArrayMirror() = default;
+    [[nodiscard]] virtual std::size_t size() const = 0;
+    /** The element at `index`, given the one the document last held there. */
+    virtual void read(std::size_t index, Member& element) const = 0;
+    /** Stores the element at `index`, which it has. */
+    virtual void write(std::size_t index, const Member& element) = 0;
+    virtual void gc_trace(const TraceVisitor& visitor) const = 0;
+};
+
+/** The members of an array or object native ones are read from: a copy is of its members alone. */
+template <typename Member> struct TwinnedMembers : std::vector<Member> {
+    using std::vector<Member>::vector;
+    NativeTwins twins;
+    /** An array's: what reads and refuses a use of it (`js::Array`). */
+    std::unique_ptr<ArrayMirror<Member>> mirror;
+    void refresh_size() {
+        if (const auto count = mirror->size(); count != this->size())
+            this->resize(count);
+    }
+    void refresh(std::size_t index) {
+        refresh_size();
+        if (index < this->size())
+            mirror->read(index, (*this)[index]);
+    }
+    void refresh() {
+        refresh_size();
+        for (std::size_t index = 0; index < this->size(); ++index)
+            mirror->read(index, (*this)[index]);
+    }
+    TwinnedMembers() = default;
+    TwinnedMembers(std::vector<Member> members) : std::vector<Member>(std::move(members)) {}
+    TwinnedMembers(const TwinnedMembers& other) : std::vector<Member>(other) {}
+    TwinnedMembers(TwinnedMembers&& other) noexcept = default;
+    TwinnedMembers& operator=(const TwinnedMembers& other) {
+        std::vector<Member>::operator=(other);
+        return *this;
+    }
+    TwinnedMembers& operator=(TwinnedMembers&& other) noexcept = default;
+    ~TwinnedMembers() = default;
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor(static_cast<const std::vector<Member>&>(*this));
+        twins.gc_trace(visitor);
+        if (mirror)
+            mirror->gc_trace(visitor);
+    }
+};
+template <> struct ArrayStorage<JsonValue> {
+    using type = TwinnedMembers<JsonValue>;
+};
+
 class JsonValue {
 public:
     enum class Kind : std::uint8_t {
@@ -425,9 +522,9 @@ public:
         object,
     };
 
-    using Array = std::vector<JsonValue>;
+    using Array = TwinnedMembers<JsonValue>;
     using Entry = std::pair<std::string, JsonValue>;
-    using Object = std::vector<Entry>;
+    using Object = TwinnedMembers<Entry>;
 
     JsonValue() = default;
 
@@ -647,6 +744,21 @@ public:
         return {};
     }
 
+    /** Whether an owned object's property `key` is a slot (`property_value`). */
+    [[nodiscard]] bool own_accessor(std::string_view key) const {
+        return object_ && std::any_of(object_->begin(), object_->end(), [&](const Entry& entry) {
+                   return entry.first == key && entry.second.is_property_slot();
+               });
+    }
+
+    /** An owned array's elements; null for another value. */
+    [[nodiscard]] Array* own_elements() const noexcept { return array_.get(); }
+
+    /** What this array or object was read as natively; null for a value no document holds. */
+    [[nodiscard]] NativeTwins* twins() const noexcept {
+        return array_ ? &array_->twins : object_ ? &object_->twins : nullptr;
+    }
+
     [[nodiscard]] Kind kind() const { return kind_; }
     [[nodiscard]] bool is_undefined() const { return kind_ == Kind::undefined; }
     [[nodiscard]] bool is_null() const { return kind_ == Kind::null; }
@@ -717,7 +829,7 @@ public:
         const auto slot = static_cast<std::size_t>(index);
         if (static_cast<double>(slot) != index)
             return {};
-        return native_array_ ? native_array_->at(slot) : (*array_)[slot];
+        return native_array_ ? native_array_->at(slot) : bbl::js::Array<JsonValue>(array_)[slot];
     }
 
     [[nodiscard]] JsonValue get(std::string_view key) const {
@@ -799,10 +911,15 @@ public:
     void set(std::string_view key, JsonValue value) const {
         if (is_array()) {
             const auto index = json_property_index(key);
-            if (!array_ || !index || *index > array_->size())
+            if (array_ && array_->mirror)
+                array_->refresh_size();
+            if (!array_ || !index || *index > array_->size() ||
+                (array_->mirror && *index == array_->size()))
                 throw std::runtime_error(
                     "Dynamic array assignment requires an owned dense array index.");
-            if (*index == array_->size())
+            if (array_->mirror)
+                array_->mirror->write(*index, value);
+            else if (*index == array_->size())
                 array_->push_back(std::move(value));
             else
                 (*array_)[*index] = std::move(value);
@@ -1075,7 +1192,7 @@ private:
         entries.emplace_back(std::forward<Key>(key), std::move(value));
     }
     [[nodiscard]] std::size_t array_size() const {
-        return native_array_ ? native_array_->size() : array_->size();
+        return native_array_ ? native_array_->size() : bbl::js::Array<JsonValue>(array_).size();
     }
     [[nodiscard]] const void* array_identity() const {
         return native_array_ ? native_array_->identity() : array_.get();

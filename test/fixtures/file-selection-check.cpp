@@ -41,4 +41,7 @@ int run_window_application(WorkerEntry initialize, EngineOptions) {
 }
 } // namespace bbl::pal
 
-int main() { return generated_main(); }
+int main() try { return generated_main(); } catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
+}

@@ -1,49 +1,22 @@
-#define main generated_main
-#include "../../artifacts/ui-overlay-fade/program.hpp"
-#undef main
-#include "pal_ui_rml.cpp"
-#include <cmath>
-#include <cstdio>
+#include "ui-suite-fixture.hpp"
 
-namespace {
-double fixture_time = 1000;
-}
-
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return fixture_time; }
-Engine& window_document_engine() {
-    static Engine document;
-    return document;
-}
-void update_window_document(bool) {}
-} // namespace bbl::pal
-#include "realm-application-fixture.hpp"
-
-int main() try {
+UI_FIXTURE(ui_overlay_fade) {
+    using namespace ui_suite;
     using namespace bbl;
-    const auto check = [](bool pass, const char* message) {
-        if (!pass)
-            throw std::runtime_error(message);
-    };
-    check(SDL_Init(SDL_INIT_VIDEO), "SDL initialization");
-    SDL_Window* window = SDL_CreateWindow("UI overlay fade fixture", 1280, 720, SDL_WINDOW_HIDDEN);
-    check(window != nullptr, "Window creation");
+    ui_suite::time = 1000;
+    const HiddenWindow window(1280, 720);
     {
         auto& engine = pal::window_document_engine();
-        check(generated_main() == 0, "program");
+        check(ui_overlay_fade_program::main() == 0, "program");
         pal::UiRmlRuntime runtime(engine, window, 1280, 720);
         const auto overlay = ui_get_element_by_id(engine, "loadingOverlay");
         const auto fill = ui_get_element_by_id(engine, "loadingBarFill");
         // Frames every 16 ms up to `until`, as the display renders them.
         const auto frames_until = [&](double until) -> const pal::UiRenderFrame* {
             const pal::UiRenderFrame* frame = nullptr;
-            while (fixture_time < until) {
-                fixture_time += 16;
-                pal::set_ui_rml_time(runtime, fixture_time);
+            while (ui_suite::time < until) {
+                ui_suite::time += 16;
+                pal::set_ui_rml_time(runtime, ui_suite::time);
                 pal::update_ui_rml_runtime(runtime, 1280, 720);
                 frame = &pal::record_ui_rml_frame(runtime, 1280, 720);
             }
@@ -172,7 +145,7 @@ int main() try {
         ui_set_style_property(engine, group, "clip-path", "inset(2px)");
         for (const auto opacity : {"0.25", "0.5", "0.75"}) {
             ui_set_style_property(engine, group, "opacity", opacity);
-            const auto* separate = frames_until(fixture_time + 32);
+            const auto* separate = frames_until(ui_suite::time + 32);
             check(separate && separate->operations.empty() && separate->bounded_layers.empty(),
                   "non-overlapping clipped paint folds animated opacity into vertex alpha");
             const auto alpha = static_cast<std::uint8_t>(std::lround(std::stof(opacity) * 255));
@@ -187,7 +160,7 @@ int main() try {
         }
         ui_set_style_property(engine, group, "clip-path", "none");
         ui_set_style_property(engine, sibling, "left", "10px");
-        const auto* overlap = frames_until(fixture_time + 32);
+        const auto* overlap = frames_until(ui_suite::time + 32);
         check(overlap && overlap->bounded_layers.size() == 1 &&
                   overlap->bounded_layers.front().rect == PixelViewport{40, 30, 30, 20},
               "overlapping children retain their offset bounds, not the full page");
@@ -213,10 +186,4 @@ int main() try {
             frame.vertices[i].x += 10;
         check(!pal::ui_paint_overlaps(frame, 0), "shared triangle and box edges are not overlap");
     }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-    return 0;
-} catch (const std::exception& error) {
-    std::fprintf(stderr, "UI overlay fade failure: %s\n", error.what());
-    return 1;
 }

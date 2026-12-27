@@ -1,0 +1,99 @@
+const fail = (message: string): never => {
+    throw new Error(message);
+};
+const log: string[] = [];
+// The compiler spells no message box: the host shows the one a pointermove asks for.
+const button = document.createElement("button");
+function show(message: string): boolean {
+    button.dataset.message = message;
+    button.dispatchEvent(new PointerEvent("pointermove"));
+    return button.dataset.answer === "true";
+}
+function nameOf(error: unknown): string {
+    return error instanceof Error ? error.name : "unknown";
+}
+const root = document.documentElement;
+const listener = (): void => {
+    log.push("change:" + (document.fullscreenElement === root));
+};
+document.addEventListener("fullscreenchange", listener);
+const tick = (): Promise<void> =>
+    new Promise<void>((resolve) => setTimeout(resolve, 0));
+async function fullscreen(): Promise<void> {
+    if (document.fullscreenElement !== null) fail("initial fullscreen element");
+    await root.requestFullscreen();
+    log.push("resolved:" + (document.fullscreenElement === root));
+    await tick();
+    await root.requestFullscreen();
+    await tick();
+    show("escape");
+    for (let tries = 0; document.fullscreenElement !== null; tries++) {
+        if (tries > 2000) fail("Escape kept fullscreen");
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
+    await root.requestFullscreen();
+    await tick();
+    await document.exitFullscreen();
+    log.push("exited:" + (document.fullscreenElement === null));
+    await tick();
+    try {
+        await document.exitFullscreen();
+        fail("exit outside fullscreen");
+    } catch (error) {
+        log.push("exit:" + nameOf(error));
+    }
+    const panel = document.createElement("div");
+    document.body.append(panel);
+    try {
+        await panel.requestFullscreen();
+        fail("element fullscreen");
+    } catch (error) {
+        log.push("element:" + nameOf(error));
+    }
+    document.removeEventListener("fullscreenchange", listener);
+    await root.requestFullscreen();
+    await document.exitFullscreen();
+    await tick();
+    if (!show("fail-next")) fail("refusal");
+    try {
+        await root.requestFullscreen();
+        fail("refused fullscreen");
+    } catch (error) {
+        log.push(
+            "refused:" +
+                nameOf(error) +
+                ":" +
+                (document.fullscreenElement === null),
+        );
+    }
+    await tick();
+    const expected =
+        "resolved:true,change:true,change:false,change:true,exited:true,change:false,exit:TypeError,element:NotSupportedError,refused:TypeError:true";
+    if (log.join(",") !== expected || deleted !== 1)
+        fail("fullscreen sequence " + log.join(","));
+    show("done");
+    globalThis.close();
+}
+const rule = { do: { action: "move" } };
+const index = 0;
+let deleted = 0;
+button.id = "button";
+button.textContent = "Delete";
+button.style.cssText =
+    "position:absolute;left:20px;top:20px;width:80px;height:30px;";
+document.body.append(button);
+// A listener's confirmation waits on the display inside its input transaction.
+button.addEventListener("click", () => {
+    if (show(`Delete rule ${index + 1} (${rule.do.action})?`)) deleted++;
+    void fullscreen();
+});
+requestIdleCallback((deadline) => {
+    const left = deadline.timeRemaining();
+    if (deadline.didTimeout || !(left > 0 && left <= 50))
+        fail("idle deadline " + left);
+    // The click lands on the button once it is laid out.
+    if (button.getBoundingClientRect().width !== 80) fail("button layout");
+    show("click");
+});
+
+export {};

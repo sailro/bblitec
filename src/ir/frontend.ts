@@ -67,6 +67,13 @@ function assignmentChain(
     return targets.length > 1 ? { targets, value } : undefined;
 }
 
+/** What may give a place an object of a type: a literal, a class, an assertion. */
+type MadeObject =
+    | ts.ObjectLiteralExpression
+    | ts.ClassLikeDeclaration
+    | ts.AsExpression
+    | ts.TypeAssertion;
+
 /**
  * A file the frontend lowers: a program source, or a pinned or vendored
  * module compiling as program code (`pinned-program-sources.ts`).
@@ -78,8 +85,14 @@ function loweredSourceFile(file: ts.SourceFile): boolean {
             pinnedProgramSources().module(file.fileName) !== undefined)
     );
 }
+import { addLiteralLayout, typeFields } from "./literals.js";
+import { memo } from "./memo.js";
 import { sharedUpstreamStore } from "../upstream-source.js";
-import { arrayElementType } from "../compiler/type-facts.js";
+import {
+    arrayElementType,
+    stringLiteralValues,
+    absentOf,
+} from "../compiler/type-facts.js";
 import {
     absentLiteral,
     computedEnumMember,
@@ -101,6 +114,8 @@ import {
     libraryGlobal,
     libraryName,
     libraryStaticMember,
+    forwardedCallShape,
+    isLibraryStatic,
     namedMember,
     resolvedSymbol,
     valueSymbolOf,
@@ -143,6 +158,7 @@ import {
     sourceFunctionName,
     thisMember,
     unwrapExpression,
+    unwrapNonNull,
     writeSites,
     yieldDelegates,
     updateStep,
@@ -155,6 +171,7 @@ import { isRuntimeImport } from "../module-imports.js";
 import { BrowserHelperErasure } from "./browser-helpers.js";
 import { walkFunction } from "./walk.js";
 import { overwrittenDefinitions } from "./effects.js";
+import { fieldNameOf, ITERATOR_FIELD } from "./model.js";
 import type {
     IrAccessor,
     IrArgument,
@@ -366,6 +383,8 @@ class Frontend {
     private readonly thisStates = new Map<ts.Node, FunctionState>();
     /** The function declarations a program reads as values, not only calls. */
     private readonly functionValues = new Set<ts.Node>();
+    /** The names of the methods and function properties that read their own `this`; undefined, one no name tells. */
+    private readonly thisReaders = new Set<string | undefined>();
     /** `let` bindings of `for` heads: one binding per iteration, which a capturing closure would observe. */
     private readonly loopHeadLocals: { local: IrLocal; node: ts.Node }[] = [];
     /** The labels a `for` lowered per iteration jumps to: its loop's (break) and its body's (continue). */
@@ -748,11 +767,17 @@ class Frontend {
      * Whether an expression names a program module's namespace: a namespace
      * import (`import * as vec3`), a binding a re-export of one names
      * (`import { vec3 } from "mathcat"`), an awaited closed dynamic import
-     * (`(await import("./mod.js"))`), or a `const` local holding one whose
-     * reads are all property accesses.
+     * (`(await import("./mod.js"))`), a `const` local holding one whose
+     * reads are all property accesses, or a place typed as one
+     * (`options.commands` of type `typeof import("./commands")`), which holds
+     * no other object.
      */
     private namespaceImport(expression: ts.Expression): boolean {
-        if (this.closedDynamicImport(expression)) return true;
+        if (
+            this.closedDynamicImport(expression) ||
+            this.holdsNamespace(expression)
+        )
+            return true;
         if (!ts.isIdentifier(expression)) return false;
         const symbol = this.checker.getSymbolAtLocation(expression);
         if (
@@ -770,6 +795,90 @@ class Frontend {
             loweredSourceFile(module)
         );
     }
+
+    /** Whether reading `expression` does nothing but give a program module's namespace, its type says. */
+    private holdsNamespace(expression: ts.Expression): boolean {
+        const place = unwrapExpression(expression);
+        const reads = (at: ts.Expression): boolean => {
+            const read = unwrapExpression(at);
+            return (
+                ts.isIdentifier(read) ||
+                (ts.isPropertyAccessExpression(read) &&
+                    !ts.isOptionalChain(read) &&
+                    ((accessedPropertySymbol(this.checker, read)?.flags ?? 0) &
+                        ts.SymbolFlags.Accessor) ===
+                        0 &&
+                    reads(read.expression))
+            );
+        };
+        if (!reads(place)) return false;
+        const module = this.checker.getTypeAtLocation(expression).symbol;
+        return (
+            module !== undefined &&
+            (module.flags & ts.SymbolFlags.ValueModule) !== 0 &&
+            module.valueDeclaration !== undefined &&
+            ts.isSourceFile(module.valueDeclaration) &&
+            loweredSourceFile(module.valueDeclaration) &&
+            this.program.getSourceFile(module.valueDeclaration.fileName) !==
+                undefined &&
+            !this.standsForModule(module)
+        );
+    }
+
+    /**
+     * Whether an object the program makes may be held where `module`'s
+     * namespace is typed: a literal or a class with every value the module
+     * exports, or a value asserted to be of its type.
+     */
+    private standsForModule(module: ts.Symbol): boolean {
+        return memo(this.stoodModules, module, () => {
+            const exported = this.checker
+                .getExportsOfModule(module)
+                .filter(
+                    (each) =>
+                        (aliasTarget(this.checker, each).flags &
+                            ts.SymbolFlags.Value) !==
+                        0,
+                )
+                .map((each) => each.getName());
+            return this.madeObjects().some((made) => {
+                if (isTypeAssertion(made))
+                    return (
+                        this.checker.getTypeAtLocation(made).symbol === module
+                    );
+                const members = ts.isObjectLiteralExpression(made)
+                    ? made.properties
+                    : made.members;
+                if (
+                    members.length < exported.length &&
+                    !members.some(ts.isSpreadAssignment) &&
+                    !(ts.isClassLike(made) && made.heritageClauses)
+                )
+                    return false;
+                const type = this.checker.getTypeAtLocation(made);
+                return exported.every(
+                    (name) => type.getProperty(name) !== undefined,
+                );
+            });
+        });
+    }
+    private readonly stoodModules = new Map<ts.Symbol, boolean>();
+
+    /** The object literals, classes and type assertions of the lowered files. */
+    private madeObjects(): readonly MadeObject[] {
+        return (this.madeObjectNodes ??= this.program
+            .getSourceFiles()
+            .filter(loweredSourceFile)
+            .flatMap((file) =>
+                [...sourceFileNodes(file)].filter(
+                    (node): node is MadeObject =>
+                        ts.isObjectLiteralExpression(node) ||
+                        ts.isClassLike(node) ||
+                        isTypeAssertion(node),
+                ),
+            ));
+    }
+    private madeObjectNodes: readonly MadeObject[] | undefined;
 
     /**
      * The namespace object of a lowered program module: each value export
@@ -826,7 +935,7 @@ class Frontend {
             node,
             {
                 kind: "object",
-                layout: this.literalLayout(node, fields),
+                layout: addLiteralLayout(this.layouts, node, fields),
                 fields: values,
             },
             this.checker.getTypeOfSymbol(symbol),
@@ -844,9 +953,30 @@ class Frontend {
         return symbol ? this.moduleNamespaceObject(node, symbol) : undefined;
     }
 
-    /** Every function declaration a program file reads as a value (`xs.map(f)`), not only calls. */
+    /** Every function a program file reads as a value by its declared name (`xs.map(f)`), not only calls. */
     private findFunctionValues(file: ts.SourceFile): void {
         for (const node of sourceFileNodes(file)) {
+            if (
+                (ts.isMethodDeclaration(node) ||
+                    ts.isFunctionExpression(node) ||
+                    ts.isFunctionDeclaration(node)) &&
+                readsOwnThis(node)
+            ) {
+                const { parent } = node;
+                const name = ts.isMethodDeclaration(node)
+                    ? node.name
+                    : ts.isPropertyAssignment(parent)
+                      ? parent.name
+                      : ts.isBinaryExpression(parent) &&
+                          ts.isPropertyAccessExpression(parent.left)
+                        ? parent.left.name
+                        : undefined;
+                this.thisReaders.add(
+                    name && !ts.isComputedPropertyName(name)
+                        ? name.text
+                        : undefined,
+                );
+            }
             // A namespace's member read as a value (`export const clone =
             // vec4.clone`) reads the function it names.
             if (
@@ -892,7 +1022,8 @@ class Frontend {
                 }
             if (
                 declaration &&
-                ts.isFunctionDeclaration(declaration) &&
+                (ts.isFunctionDeclaration(declaration) ||
+                    ts.isFunctionExpression(declaration)) &&
                 loweredSourceFile(declaration.getSourceFile())
             )
                 this.functionValues.add(declaration);
@@ -999,6 +1130,48 @@ class Frontend {
             this.finish(state);
         });
         return ir;
+    }
+
+    /**
+     * A function expression that reads its own name as a value, as the
+     * call of a function whose `const` of that name holds it: each
+     * evaluation binds the one function it makes.
+     */
+    private selfNamedFunction(
+        node: ts.FunctionExpression,
+        name: ts.Identifier,
+    ): IrExpression {
+        let binder = this.functionsByDeclaration.get(name);
+        if (!binder) {
+            const made = this.shell(name.text, name, {
+                returnType: this.checker.getTypeAtLocation(node),
+                async: false,
+                generator: false,
+            });
+            const state = this.state(made, this.current);
+            this.within(state, undefined, () => {
+                const local = this.declareLocal(name, name);
+                made.body.statements.push(
+                    {
+                        kind: "declare",
+                        local,
+                        initializer: this.at(node, {
+                            kind: "closure",
+                            function: this.functionOf(node),
+                        }),
+                    },
+                    { kind: "return", value: this.read(local, node) },
+                );
+            });
+            this.current.pending.push(() => this.finish(state));
+            binder = made;
+        }
+        return this.at(node, {
+            kind: "call",
+            callee: { kind: "function", function: binder },
+            arguments: [],
+            optional: false,
+        });
     }
 
     private functionBody(
@@ -1672,13 +1845,19 @@ class Frontend {
             part = this.at(
                 slot.element,
                 {
-                    kind: "object-rest",
-                    layout: this.literalLayout(
+                    kind: "object-members",
+                    layout: addLiteralLayout(
+                        this.layouts,
                         slot.element,
-                        this.typeFields(type),
+                        typeFields(this.checker, type),
                     ),
-                    value: object,
-                    excluded: read.excluded,
+                    members: [
+                        {
+                            kind: "rest",
+                            value: object,
+                            excluded: read.excluded,
+                        },
+                    ],
                 },
                 type,
             );
@@ -1754,6 +1933,7 @@ class Frontend {
         }
         if (!slot.fallback) return part;
         const held = this.temporary(part, out);
+        const given = this.read(held, slot.element);
         return this.at(slot.element, {
             kind: "conditional",
             test: this.at(
@@ -1767,7 +1947,14 @@ class Frontend {
                 this.checker.getBooleanType(),
             ),
             then: this.expression(slot.fallback),
-            otherwise: this.read(held, slot.element),
+            // Tested: no longer the undefined its type still names.
+            otherwise:
+                absentOf(given.type) === "undefined"
+                    ? {
+                          ...given,
+                          type: this.checker.getNonNullableType(given.type),
+                      }
+                    : given,
         });
     }
 
@@ -2158,16 +2345,17 @@ class Frontend {
                 !isStaticMember(member) &&
                 !hasDeclareModifier(member),
         );
-        // A private field is no property: the layout holds the public ones.
-        for (const field of instanceFields)
-            if (!ts.isPrivateIdentifier(field.name))
-                addField(field.name, field);
         const parameterFields = (constructor?.parameters ?? []).filter(
             (parameter) =>
                 ts.isParameterPropertyDeclaration(parameter, parameter.parent),
         );
+        // A parameter's field is defined before the declared ones. A private
+        // field is no property: the layout holds the public ones.
         for (const parameter of parameterFields)
             addField(parameter.name, parameter);
+        for (const field of instanceFields)
+            if (!ts.isPrivateIdentifier(field.name))
+                addField(field.name, field);
         const layout: Mutable<IrLayout> = {
             id: this.layouts.length,
             site: declaration,
@@ -2437,6 +2625,16 @@ class Frontend {
             : undefined;
     }
 
+    /** The field a member of an object literal sets where the checker fixes it: a key's, or `Symbol.iterator`'s. */
+    private memberField(name: ts.PropertyName): string | undefined {
+        const symbol =
+            ts.isComputedPropertyName(name) &&
+            symbolPropertyKey(this.checker, name.expression);
+        return symbol && fieldNameOf(symbol) === ITERATOR_FIELD
+            ? ITERATOR_FIELD
+            : this.literalKey(name);
+    }
+
     /**
      * A (non-`const`) enum: a local holding its object, each member's
      * name keying its value and each numeric value keying its name back.
@@ -2508,7 +2706,7 @@ class Frontend {
                 declaration,
                 {
                     kind: "object",
-                    layout: this.literalLayout(declaration, fields),
+                    layout: addLiteralLayout(this.layouts, declaration, fields),
                     fields: values,
                 },
                 type,
@@ -2890,6 +3088,12 @@ class Frontend {
         if (isMemberAccess(node)) return this.access(node);
         if (ts.isCallExpression(node)) return this.call(node);
         if (ts.isNewExpression(node)) return this.construction(node);
+        if (
+            ts.isFunctionExpression(node) &&
+            node.name &&
+            this.functionValues.has(node)
+        )
+            return this.selfNamedFunction(node, node.name);
         if (ts.isArrowFunction(node) || ts.isFunctionExpression(node))
             return this.at(node, {
                 kind: "closure",
@@ -3122,16 +3326,6 @@ class Frontend {
         }
         if (declaration && ts.isEnumDeclaration(declaration))
             this.fail(node, "a const enum read as a value", node.text);
-        if (declaration && ts.isFunctionExpression(declaration)) {
-            const fn = this.functionsByDeclaration.get(declaration);
-            if (fn && fn === this.current.ir)
-                return this.at(node, { kind: "closure", function: fn });
-            this.fail(
-                node,
-                "a named function expression read by its own name",
-                node.text,
-            );
-        }
         // The checker's own `arguments` binding declares nothing.
         if (!symbol?.declarations?.length && node.text === "arguments") {
             if (
@@ -3227,7 +3421,7 @@ class Frontend {
     private objectLiteral(node: ts.ObjectLiteralExpression): IrExpression {
         const literalType = this.checker.getTypeAtLocation(node);
         const members = objectLiteralMembers(node, (name) =>
-            this.literalKey(name),
+            this.memberField(name),
         );
         for (const member of members)
             if (member.kind === "proto")
@@ -3237,7 +3431,11 @@ class Frontend {
         const fieldType = (key: string, at: ts.Node): ts.Type => {
             // A name the checker keys otherwise (`1n`) is its own symbol.
             const property =
-                this.checker.getPropertyOfType(literalType, key) ??
+                (key === ITERATOR_FIELD
+                    ? this.checker
+                          .getPropertiesOfType(literalType)
+                          .find((each) => fieldNameOf(each.name) === key)
+                    : this.checker.getPropertyOfType(literalType, key)) ??
                 (ts.isPropertyAssignment(at)
                     ? declaredSymbol(this.checker, at.name)
                     : undefined);
@@ -3284,10 +3482,21 @@ class Frontend {
                 fields.push({ name: key, type: fieldType(key, member.node) });
                 values.push(value(member));
             }
-            const layout = this.literalLayout(node, fields);
+            const layout = addLiteralLayout(this.layouts, node, fields);
             return this.at(node, { kind: "object", layout, fields: values });
         }
-        const layout = this.literalLayout(node, this.typeFields(literalType));
+        // The checker lists a spread's properties last to first: JavaScript
+        // makes each key where a member first sets it.
+        const made = this.madeKeys(node);
+        const layout = addLiteralLayout(
+            this.layouts,
+            node,
+            typeFields(this.checker, literalType).sort(
+                (left, right) =>
+                    (made.get(left.name) ?? made.size) -
+                    (made.get(right.name) ?? made.size),
+            ),
+        );
         const fieldIndex = (key: string, at: ts.Node): number => {
             const index = layout.fields.findIndex(
                 (field) => field.name === key,
@@ -3353,24 +3562,51 @@ class Frontend {
         });
     }
 
-    /** A new literal layout of `fields`, created at `site`. */
-    private literalLayout(site: ts.Node, fields: IrField[]): IrLayout {
-        const layout: IrLayout = {
-            id: this.layouts.length,
-            site,
-            kind: "literal",
-            fields,
+    /** The keys an object spread into a literal gives, each with its place in the order they are made. */
+    private madeKeys(value: ts.Expression): ReadonlyMap<string, number> {
+        const made = new Map<string, number>();
+        const make = (key: string): void => {
+            if (!made.has(key)) made.set(key, made.size);
         };
-        this.layouts.push(layout);
-        return layout;
-    }
-
-    /** The properties a type names, in the checker's order, as layout fields. */
-    private typeFields(type: ts.Type): IrField[] {
-        return this.checker.getPropertiesOfType(type).map((property) => ({
-            name: property.name,
-            type: this.checker.getTypeOfSymbol(property),
-        }));
+        const visit = (each: ts.Expression): void => {
+            const inner = unwrapExpression(each);
+            if (ts.isObjectLiteralExpression(inner))
+                for (const member of objectLiteralMembers(inner, (name) =>
+                    this.memberField(name),
+                )) {
+                    if (member.kind === "spread") visit(member.node.expression);
+                    else if (
+                        member.kind !== "proto" &&
+                        member.key !== undefined
+                    )
+                        make(member.key);
+                }
+            else if (ts.isConditionalExpression(inner)) {
+                visit(inner.whenTrue);
+                visit(inner.whenFalse);
+            } else if (
+                ts.isBinaryExpression(inner) &&
+                (inner.operatorToken.kind ===
+                    ts.SyntaxKind.AmpersandAmpersandToken ||
+                    inner.operatorToken.kind ===
+                        ts.SyntaxKind.QuestionQuestionToken ||
+                    inner.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+            ) {
+                visit(inner.left);
+                visit(inner.right);
+            } else {
+                const type = this.checker.getNonNullableType(
+                    this.checker.getTypeAtLocation(inner),
+                );
+                for (const part of type.isUnion() ? type.types : [type])
+                    for (const property of this.checker.getPropertiesOfType(
+                        part,
+                    ))
+                        make(fieldNameOf(property.name));
+            }
+        };
+        visit(value);
+        return made;
     }
 
     private access(
@@ -3461,7 +3697,8 @@ class Frontend {
                 node,
                 {
                     kind: "object",
-                    layout: this.literalLayout(
+                    layout: addLiteralLayout(
+                        this.layouts,
                         node,
                         entries.map(([name], index) => ({
                             name,
@@ -3658,7 +3895,11 @@ class Frontend {
             return this.at(node, {
                 kind: "logical",
                 operator: logical,
-                left: this.expression(node.left),
+                // `rows[at]! ?? rest` tests the element for the absence its
+                // `!` denies.
+                left: this.expression(
+                    logical === "&&" ? node.left : unwrapNonNull(node.left),
+                ),
                 right: this.expression(node.right),
             });
         const operator = BINARY_OPERATORS.find(
@@ -3781,6 +4022,52 @@ class Frontend {
     }
 
     /**
+     * Whether `callee` reads a member by a key whose names its type lists
+     * (`rows[kind]()`), none of them of a function that reads `this`: the
+     * call is the member's value's, on no receiver.
+     */
+    private callsThisFreeMember(callee: MemberAccess): boolean {
+        if (!ts.isElementAccessExpression(callee)) return false;
+        const names = stringLiteralValues(
+            this.checker.getTypeAtLocation(callee.argumentExpression),
+        );
+        if (
+            names === undefined ||
+            names.size === 0 ||
+            this.thisReaders.has(undefined)
+        )
+            return false;
+        const receiver = this.checker.getNonNullableType(
+            this.checker.getTypeAtLocation(callee.expression),
+        );
+        return [...names].every(
+            (name) =>
+                !this.thisReaders.has(name) &&
+                !this.checker
+                    .getPropertyOfType(receiver, name)
+                    ?.declarations?.some(declarationInDefaultLibrary),
+        );
+    }
+
+    /** `Object.prototype.hasOwnProperty.call(object, key)`: `Object.hasOwn(object, key)`. */
+    private asksOwnProperty(call: ts.CallExpression): boolean {
+        const forwarded = forwardedCallShape(this.checker, call);
+        const target =
+            forwarded?.method === "call" && call.arguments.length === 2
+                ? namedMember(this.checker, unwrapExpression(forwarded.target))
+                : undefined;
+        return (
+            target?.name === "hasOwnProperty" &&
+            isLibraryStatic(
+                this.checker,
+                unwrapExpression(target.expression),
+                "Object",
+                "prototype",
+            )
+        );
+    }
+
+    /**
      * What a call calls, and whether the call is `?.()`: skipped where the
      * function it calls is null or undefined. A method's or a library
      * method's own `optional` is its receiver link's `?.` (`o?.m()`). A
@@ -3857,6 +4144,15 @@ class Frontend {
                 },
                 optional,
             };
+        if (this.asksOwnProperty(call))
+            return {
+                callee: {
+                    kind: "intrinsic",
+                    name: "Object.hasOwn",
+                    optional: false,
+                },
+                optional: false,
+            };
         const statics = libraryStaticMember(this.checker, callee);
         if (statics)
             return {
@@ -3870,6 +4166,17 @@ class Frontend {
                     optional: false,
                 },
                 optional: false,
+            };
+        if (
+            callsArrayElement(this.checker, callee) ||
+            this.callsThisFreeMember(callee)
+        )
+            return {
+                callee: {
+                    kind: "value",
+                    value: this.expression(call.expression),
+                },
+                optional,
             };
         const member = namedMember(this.checker, callee);
         if (!member) {
@@ -4275,6 +4582,41 @@ function isImportMetaEnv(node: ts.Expression): boolean {
         ts.isPropertyAccessExpression(inner) &&
         inner.name.text === "env" &&
         isImportMeta(inner.expression)
+    );
+}
+
+/**
+ * Whether `callee` reads an array's element by its number, a function that
+ * reads no `this`: the call is the element's, on no receiver.
+ */
+function callsArrayElement(
+    checker: ts.TypeChecker,
+    callee: MemberAccess,
+): boolean {
+    if (!ts.isElementAccessExpression(callee)) return false;
+    const object = checker.getNonNullableType(
+        checker.getTypeAtLocation(callee.expression),
+    );
+    const key = checker.getTypeAtLocation(callee.argumentExpression);
+    if (
+        !checker.isArrayLikeType(object) ||
+        !(key.flags & ts.TypeFlags.NumberLike)
+    )
+        return false;
+    const signatures = checker
+        .getNonNullableType(checker.getTypeAtLocation(callee))
+        .getCallSignatures();
+    return (
+        signatures.length > 0 &&
+        signatures.every(({ declaration }) => {
+            if (!declaration || ts.isJSDocSignature(declaration)) return false;
+            const first = declaration.parameters[0]?.name;
+            return (
+                !ts.isMethodDeclaration(declaration) &&
+                !ts.isMethodSignature(declaration) &&
+                !(first && ts.isIdentifier(first) && first.text === "this")
+            );
+        })
     );
 }
 

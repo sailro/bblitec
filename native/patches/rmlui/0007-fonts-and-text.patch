@@ -273,7 +273,7 @@ index ea0628a..7e98b8f 100644
  	const FontMetrics& metrics = font_engine_interface->GetFontMetrics(font_face_handle);
  	const RenderBox render_box = element->GetRenderBox(element_data.paint_area);
 diff --git a/Source/Core/ElementText.cpp b/Source/Core/ElementText.cpp
-index fe1dd2e..2f44ddf 100644
+index fe1dd2e..acef8c0 100644
 --- a/Source/Core/ElementText.cpp
 +++ b/Source/Core/ElementText.cpp
 @@ -11,34 +11,96 @@
@@ -718,7 +718,7 @@ index fe1dd2e..2f44ddf 100644
  	generated_decoration = Style::TextDecoration::None;
  	geometry_dirty = false;
  }
-@@ -678,6 +865,19 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
+@@ -678,6 +865,18 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
  		}
  		else
  		{
@@ -730,8 +730,7 @@ index fe1dd2e..2f44ddf 100644
 +				const char32_t mapped =
 +					MapUnicodeCase(static_cast<char32_t>(codepoint), text_transformation == Style::TextTransform::Uppercase);
 +				token += StringUtilities::ToUTF8(static_cast<Character>(mapped));
-+				const char* next = StringUtilities::SeekForwardUTF8(token_begin, string_end);
-+				token_begin = (next > token_begin) ? next : (token_begin + 1);
++				token_begin = StringUtilities::SeekForwardUTF8(token_begin + 1, string_end);
 +				continue;
 +			}
 +

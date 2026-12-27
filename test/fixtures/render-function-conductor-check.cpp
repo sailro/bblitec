@@ -16,6 +16,7 @@ void run_interval_callbacks(Engine&) {}
 namespace bbl::pal {
 double performance_milliseconds() { return 16.0; }
 double monotonic_milliseconds() { return 16.0; }
+std::string environment_variable(const char*) { return {}; }
 void advance_performance_milliseconds(double) {}
 #include "dispatch.hpp"
 } // namespace bbl::pal

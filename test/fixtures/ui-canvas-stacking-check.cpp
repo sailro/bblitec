@@ -1,20 +1,10 @@
-#include "pal_ui_rml.cpp"
-#include <cassert>
+#include "ui-suite-fixture.hpp"
 
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
-
-int main() {
+UI_FIXTURE(ui_canvas_stacking) {
+    using namespace ui_suite;
     using namespace bbl;
     using namespace bbl::pal;
-    assert(SDL_Init(SDL_INIT_VIDEO));
-    auto* window = SDL_CreateWindow("Canvas stacking fixture", 320, 240, SDL_WINDOW_HIDDEN);
-    assert(window);
+    const HiddenWindow window(320, 240);
     {
         Engine engine;
         const auto background = ui_create_element(engine, "div");
@@ -92,6 +82,4 @@ int main() {
         assert(raw(second)->GetAbsoluteOffset(Rml::BoxArea::Border).x == 0.f);
         assert(raw(next)->GetAbsoluteOffset(Rml::BoxArea::Border).y > 25.f);
     }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
 }

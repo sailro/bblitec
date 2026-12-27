@@ -98,11 +98,6 @@ namespace bbl::ir {
     return Value(js::Null{});
 }
 
-namespace detail {
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE const void*
-remember_mesh_parent_provider(const Value& parent);
-} // namespace detail
-
 /**
  * `mesh.parent` read off a mesh handle: returns whichever parent lane is set
  * (mesh, transform node, light, or registered `IWorldMatrixProvider`), else null.
@@ -131,6 +126,24 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
     if (auto axis = get(options, "inline"); !axis.is<Undefined>())
         request.inline_axis = UiScrollIntoView::alignment(to_string(axis));
     ui_scroll_into_view(engine, node, request);
+}
+
+/** `element.focus(options)`: an absent `focusVisible` leaves the choice to the heuristic. */
+inline void focus_element(Engine& engine, UiElementHandle element, const Value& options) {
+    std::optional<bool> visible;
+    if (!is_nullish(options))
+        if (const Value named = get(options, "focusVisible"); !named.is<Undefined>())
+            visible = truthy(named);
+    ui_focus(engine, element, visible);
+}
+
+/** A query's root: the element a value holds, or `{}`, the document. */
+[[nodiscard]] inline UiElementHandle query_root(const Value& value) {
+    if (const auto* object = value.get_if<EngineObject>())
+        if (const auto* target = object->get_if<DomEventTargetValue>();
+            target && target->target.kind == DomEventTargetKind::Document)
+            return {};
+    return unbox_engine<UiElementHandle>(value, "an ui-element");
 }
 #endif
 
@@ -166,8 +179,8 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
             }
             result.ignore.push_back(item);
         };
-        if (const auto* entries = ignore.get_if<Array<Value>>()) {
-            for (const Value& entry : *entries)
+        if (is_array(ignore)) {
+            for (const Value& entry : array_of(ignore))
                 append(entry);
         } else {
             append(ignore);
@@ -314,11 +327,10 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
  * texture's texels and its frames.
  */
 [[nodiscard]] inline SpriteAtlasHandle sprite_atlas_of(Engine& engine, const Value& value) {
-    const auto* object = value.get_if<ObjectRef>();
-    if (!object)
+    if (!is_program_object(value))
         return unbox_engine<SpriteAtlasHandle>(value, "a sprite-atlas");
     auto& made = engine_ir_table<js::WeakMap<SpriteAtlasHandle>>(engine);
-    const js::WeakIdentity key = object->weak_identity();
+    const js::WeakKey key = weak_key_identity(value);
     if (const auto found = made.get(key))
         return *found;
     struct Caches {
@@ -490,35 +502,42 @@ public:
 ) {
     if (const auto* number = value.get_if<double>())
         return UniformLanes::make_scalar(*number);
-    if (const auto* values = value.get_if<Array<Value>>()) {
+    const auto* object = value.get_if<EngineObject>();
+    if (const auto* numbers = object ? object->get_if<js::Array<double>>() : nullptr) {
         UniformLanes lanes;
-        const std::size_t len = values->size();
+        const std::size_t len = numbers->size();
         float* dst = lanes.allocate_f32(len);
         for (std::size_t i = 0; i < len; ++i)
-            dst[i] = js::fround_f32(to_number((*values)[i]));
+            dst[i] = js::fround_f32(js::held_number((*numbers)[i]));
         return lanes;
     }
-    if (const auto* ref = value.get_if<ObjectRef>()) {
-        if (const auto* typed = detail::typed_numbers_of((*ref)->internal)) {
-            if (const auto* f32 = std::get_if<js::F32Array>(typed)) {
-                if (f32->owns_elements())
-                    return UniformLanes::make_borrowed_f32(f32->data(), f32->size());
-                const std::size_t len = f32->size();
-                UniformLanes lanes;
-                float* dst = lanes.allocate_f32(len);
-                if (const std::uint8_t* bytes = f32->view_bytes())
-                    std::memcpy(dst, bytes, len * sizeof(float));
-                return lanes;
-            }
-            const std::size_t len = detail::typed_length(*typed);
-            UniformLanes lanes;
+    if (is_array(value)) {
+        const Array<Value> values = array_of(value);
+        UniformLanes lanes;
+        const std::size_t len = values.size();
+        float* dst = lanes.allocate_f32(len);
+        for (std::size_t i = 0; i < len; ++i)
+            dst[i] = js::fround_f32(to_number(values[i]));
+        return lanes;
+    }
+    if (const auto* typed = detail::typed_values(value)) {
+        UniformLanes lanes;
+        if (const auto* f32 = std::get_if<js::F32Array>(typed)) {
+            if (f32->owns_elements())
+                return UniformLanes::make_borrowed_f32(f32->data(), f32->size());
+            const std::size_t len = f32->size();
             float* dst = lanes.allocate_f32(len);
-            detail::visit_typed_numbers(*typed, [&](const auto& arr) {
-                for (std::size_t i = 0; i < len; ++i)
-                    dst[i] = js::fround_f32(static_cast<double>(arr.load(i)));
-            });
+            if (const std::uint8_t* bytes = f32->view_bytes())
+                std::memcpy(dst, bytes, len * sizeof(float));
             return lanes;
         }
+        const std::size_t len = detail::typed_length(*typed);
+        float* dst = lanes.allocate_f32(len);
+        detail::visit_typed_numbers(*typed, [&](const auto& arr) {
+            for (std::size_t i = 0; i < len; ++i)
+                dst[i] = js::fround_f32(static_cast<double>(arr.load(i)));
+        });
+        return lanes;
     }
     throw Unsupported("A uniform's value other than a number or a list of numbers is not set.");
 }
@@ -793,6 +812,20 @@ install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) 
     return EngineObjectReadsScope(engine, reset_slot);
 }
 
+/**
+ * The object a record animation's `path` writes, by its identity (the mixer keys the property
+ * by it): a dynamic object, or a native struct whatever box holds it.
+ */
+[[nodiscard]] inline PropertyAnimationIdentity
+property_animation_owner(const Value& owner, std::string_view path, bool retain) {
+    if (const auto* object = owner.get_if<ObjectRef>())
+        return property_animation_identity(object->get(), *object, retain);
+    if (const auto* object = owner.get_if<EngineObject>())
+        return property_animation_identity(object->address(), *object, retain);
+    throw std::runtime_error("Property animation path '" + std::string(path) +
+                             "' requires an object owner.");
+}
+
 /** The document's boxed identity is also exposed by event targets and paths. */
 [[nodiscard]] inline Value document_object(Engine& engine) {
     return box_engine(dom_target_value(engine, DomEventTarget::document()));
@@ -932,19 +965,6 @@ struct TextureUvRecord {
     if (auto name = detail::scene_node_name(engine, node))
         return *std::move(name);
     throw Unsupported("An imported root without a node of its own has no name the engine answers.");
-}
-
-/** Unbox an IR Array<Value> of MeshHandle into std::vector<MeshHandle>. */
-[[nodiscard]] inline std::vector<MeshHandle> unbox_mesh_array(const Value& value) {
-    const auto* arr = value.get_if<Array<Value>>();
-    if (!arr)
-        throw js::NamedError("TypeError", "geometry meshes must be an array");
-    std::vector<MeshHandle> out;
-    out.reserve(arr->size());
-    for (const Value& elem : *arr) {
-        out.push_back(unbox_engine<MeshHandle>(elem, "a mesh"));
-    }
-    return out;
 }
 
 /** Standard material specular or opacity texture, boxed as FileTexture when present, else undefined. */
@@ -1090,10 +1110,9 @@ proxy_pointer_dispatchers(Engine& engine) {
  */
 [[nodiscard]] inline std::shared_ptr<PointerDragDispatcher>
 pointer_dispatcher(Engine& engine, const Value& canvas) {
-    const auto* object = canvas.get_if<ObjectRef>();
-    if (!object)
+    if (!is_program_object(canvas))
         return engine.canvas_pointer_dispatcher.lock();
-    if (const auto found = proxy_pointer_dispatchers(engine).get(object->weak_identity()))
+    if (const auto found = proxy_pointer_dispatchers(engine).get(weak_key_identity(canvas)))
         return *found;
     return nullptr;
 }
@@ -1106,8 +1125,7 @@ pointer_dispatcher(Engine& engine, const Value& canvas) {
  */
 [[nodiscard]] inline std::shared_ptr<PointerDragDispatcher>
 registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerHandle layer) {
-    const auto* object = canvas.get_if<ObjectRef>();
-    if (!object)
+    if (!is_program_object(canvas))
         return create_pointer_drag_dispatcher(engine, layer, true);
     if (auto known = pointer_dispatcher(engine, canvas))
         return known;
@@ -1132,7 +1150,7 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
                     Array<Value>{Value(std::string(events[index])), registered[index]}));
             }
         }));
-    proxy_pointer_dispatchers(engine).set(object->weak_identity(), dispatcher);
+    proxy_pointer_dispatchers(engine).set(weak_key_identity(canvas), dispatcher);
     return dispatcher;
 }
 
@@ -1349,19 +1367,27 @@ inline void write_camera_limits_value(const Value& limits, WriteFn&& write_fn) {
 }
 
 namespace detail {
+/** The program object held as a mesh's provider parent (`MeshRecord::provider_object`), or null. */
+[[nodiscard]] inline const Value* mesh_provider_object(const MeshRecord& record) {
+    return static_cast<const Value*>(record.provider_object.get());
+}
+
+[[nodiscard]] inline bool is_mesh_provider(const MeshRecord& record, const Value& parent) {
+    const Value* held = mesh_provider_object(record);
+    return held && *held == parent;
+}
+
 [[nodiscard]] inline std::function<std::array<float, 16>()>
-mesh_world_matrix_reader(const Value& parent) {
-    return [provider = parent]() -> std::array<float, 16> {
+mesh_world_matrix_reader(std::shared_ptr<const Value> parent) {
+    return [provider = std::move(parent)]() -> std::array<float, 16> {
         PropertyCache wm_cache;
-        const Value wm = get(provider, "worldMatrix", wm_cache);
-        if (const auto* wm_obj = wm.get_if<ObjectRef>()) {
-            if (const auto* typed = detail::typed_numbers_of((*wm_obj)->internal)) {
-                std::array<float, 16> matrix{};
-                for (std::size_t i = 0; i < 16; ++i)
-                    matrix[i] = static_cast<float>(
-                        to_number(detail::typed_element(*typed, static_cast<double>(i))));
-                return matrix;
-            }
+        const Value wm = get(*provider, "worldMatrix", wm_cache);
+        if (const auto* typed = detail::typed_values(wm)) {
+            std::array<float, 16> matrix{};
+            for (std::size_t i = 0; i < 16; ++i)
+                matrix[i] = static_cast<float>(
+                    to_number(detail::typed_element(*typed, static_cast<double>(i))));
+            return matrix;
         }
         std::array<float, 16> matrix{};
         for (std::size_t i = 0; i < 16; ++i)
@@ -1370,10 +1396,11 @@ mesh_world_matrix_reader(const Value& parent) {
     };
 }
 
-[[nodiscard]] inline std::function<double()> mesh_world_matrix_version_reader(const Value& parent) {
-    return [provider = parent]() -> double {
+[[nodiscard]] inline std::function<double()>
+mesh_world_matrix_version_reader(std::shared_ptr<const Value> parent) {
+    return [provider = std::move(parent)]() -> double {
         PropertyCache ver_cache;
-        return to_number(get(provider, "worldMatrixVersion", ver_cache));
+        return to_number(get(*provider, "worldMatrixVersion", ver_cache));
     };
 }
 } // namespace detail
@@ -1401,9 +1428,13 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
             return;
         }
     }
-    const void* identity = detail::remember_mesh_parent_provider(parent);
-    set_mesh_world_matrix_provider(engine, mesh, identity, detail::mesh_world_matrix_reader(parent),
-                                   detail::mesh_world_matrix_version_reader(parent));
+    if (detail::is_mesh_provider(handle_at(engine.meshes, mesh), parent))
+        return;
+    const auto provider = std::make_shared<const Value>(parent);
+    set_mesh_world_matrix_provider(engine, mesh, provider.get(),
+                                   detail::mesh_world_matrix_reader(provider),
+                                   detail::mesh_world_matrix_version_reader(provider));
+    handle_at(engine.meshes, mesh).provider_object = provider;
 }
 
 /** `AudioContext.prototype` exposing `setSinkId` when native audio is enabled. */

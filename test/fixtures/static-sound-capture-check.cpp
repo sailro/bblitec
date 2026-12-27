@@ -1,4 +1,4 @@
-// The lowered audio library (test/static-sounds.test.ts writes it) over the
+// The lowered audio library (test/audio-capture.test.ts writes it) over the
 // real LabSound PAL, rendered offline between its calls: the pin's engine is
 // created, a packaged WAVE sound is created, played, ramped down and
 // restored, the master volume ramped down and restored, and the sound
@@ -8,7 +8,7 @@
 #include "pal_audio_labsound.cpp"
 #include "labsound-fixture.hpp"
 
-#include "../../artifacts/static-sound-capture/library.hpp"
+#include "library.hpp"
 
 #include <bblite/pal_event_loop.hpp>
 #include <bblite/pal_packaged_responses.hpp>

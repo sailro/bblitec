@@ -1,10 +1,14 @@
 import ts from "typescript";
+import { TestedReads } from "./tested-reads.js";
 import { libraryName } from "../compiler/symbols.js";
 import {
     arrayElementType,
     stringLiteralValues,
+    absentOf,
+    type Absent,
 } from "../compiler/type-facts.js";
 import {
+    assertedPresent,
     engineCallName,
     type IrBlock,
     type IrExpression,
@@ -14,9 +18,11 @@ import {
     type IrProgram,
     type IrRepresentation,
     type IrStored,
+    isNullishConstant,
     unview,
 } from "./model.js";
-import { walkFunction } from "./walk.js";
+import { absentAt } from "./storage-absences.js";
+import { mayFallThrough, walkFunction } from "./walk.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import {
     isHandleKind,
@@ -25,14 +31,18 @@ import {
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import type { StorageFlowResult } from "./storage-flow.js";
+import { createValueKinds } from "./storage-kinds.js";
 import {
     isProvenOptionalPrimitive,
+    readsOptionalPrimitive,
     type ProvenOptionalPrimitiveContext,
 } from "./storage-native-fields.js";
 import {
+    assertsEngineObject,
     ELEMENT_CALLBACKS,
-    absentOf,
+    COLLECTION_FOR_EACH,
     calledFunction,
+    collectionPartType,
     constantIndex,
     engineHandleKind,
     helperReadHandle,
@@ -42,6 +52,7 @@ import {
     isJsonSite,
     isLayout,
     isMapSite,
+    isPrimitiveRep,
     isPromiseSite,
     isSetSite,
     isTypedSite,
@@ -49,9 +60,7 @@ import {
     objectEntriesOf,
     primitiveUnionMembers,
     representationOf,
-    setMemberType,
     unboxed,
-    type Absent,
     type Allocation,
     type FlowNode,
     type NativeField,
@@ -88,10 +97,10 @@ export function placeRepresentation(
     absent: Absent,
 ): IrRepresentation {
     if (absent === "none" || native.kind === "json") return native;
-    // A struct reference to none is null, undefined where the place
-    // also admits both: an optional reference. Another native value
-    // admitting both is an optional of an optional: none undefined, an
-    // inner none null.
+    // A struct reference to none is the absent value its group keeps; one
+    // that is also absent another way is an optional reference, whose none
+    // is the other value. Another native value admitting both is an
+    // optional of an optional: none undefined, an inner none null.
     if (native.kind === "struct") {
         if (absent === "both" && native.absent === "none")
             return {
@@ -99,13 +108,13 @@ export function placeRepresentation(
                 value: { kind: "optional", value: native, absent: "null" },
                 absent: "undefined",
             };
-        return absent === "both" || native.absent !== absent
-            ? {
-                  kind: "optional",
-                  value: native,
-                  absent: absent === "both" ? "undefined" : absent,
-              }
-            : native;
+        if (native.absent === absent) return native;
+        const other = native.absent === "undefined" ? "null" : "undefined";
+        return {
+            kind: "optional",
+            value: native,
+            absent: absent === "both" ? other : absent,
+        };
     }
     return absent === "both"
         ? {
@@ -149,17 +158,12 @@ export function createRepresentationResolver(
         tested,
         numericOperands,
         nodes,
-        fields,
         returns,
-        slotStores,
         fieldsOf,
         storedNode,
+        storesOf,
     } = flow;
 
-    const storesOf = (layout: IrLayout, name: string) => {
-        const slot = fields.get(`${layout.id}.${name}`);
-        return (slot && slotStores.get(slot)) ?? [];
-    };
     /** The one native object every store of a field slot produces (`producedHandle`). */
     const producedSlot = (layout: IrLayout, name: string) => {
         const stores = storesOf(layout, name);
@@ -261,8 +265,14 @@ export function createRepresentationResolver(
             const callback = expression.arguments[0]?.value;
             const element =
                 callee.kind === "intrinsic" && callee.receiver
-                    ? callee.name === "Set.prototype.forEach"
-                        ? setMemberType(checker, callee.receiver.type)
+                    ? COLLECTION_FOR_EACH.has(callee.name)
+                        ? collectionPartType(
+                              checker,
+                              callee.receiver.type,
+                              callee.name === "Map.prototype.forEach"
+                                  ? "values"
+                                  : "members",
+                          )
                         : ELEMENT_CALLBACKS.has(callee.name)
                           ? arrayElementType(checker, callee.receiver.type)
                           : undefined
@@ -306,6 +316,9 @@ export function createRepresentationResolver(
                 : checked;
     };
 
+    const testedReads = new TestedReads(checker, program.modules);
+    const kinds = createValueKinds(program, checker, flow, testedReads);
+
     // The native allocations, once decided (`analyzeNativeAllocations`, which
     // reads the representations it does not change).
     let nativeState: NativeGroups | undefined;
@@ -319,6 +332,7 @@ export function createRepresentationResolver(
         place: FlowNode | undefined,
         type: ts.Type,
         uncheckedNonNullLocal = false,
+        literal = false,
     ): IrRepresentation | undefined => {
         if (
             !nativeState ||
@@ -327,6 +341,7 @@ export function createRepresentationResolver(
             place.values.length === 0
         )
             return undefined;
+        if (nativeState.opaque.has(place)) return undefined;
         const allValues = place.values;
         const allMapped = allValues.map((value) =>
             isLayout(value) ||
@@ -342,21 +357,30 @@ export function createRepresentationResolver(
                 : undefined,
         );
         if (allMapped.some((root) => !root)) return undefined;
+        // A local given what a list may not hold is undefined then too.
+        const stated = literal ? "none" : absentAt(place, type);
+        const absent = !uncheckedNonNullLocal
+            ? stated
+            : stated === "none" || stated === "undefined"
+              ? "undefined"
+              : "both";
         const distinctRoots = new Set(allMapped as Allocation[]);
         const prims = primitiveUnionMembers(checker, type);
         if (distinctRoots.size === 1 && prims.length === 0) {
             const [root] = distinctRoots;
             const groupRep = groupRepresentationFn(root!);
-            const absent = uncheckedNonNullLocal
-                ? absentOf(type) === "null" || absentOf(type) === "both"
-                    ? "both"
-                    : "undefined"
-                : absentOf(type);
             return placeRepresentation(groupRep, absent);
         }
         // `JsonValue` natively carries JS primitives/null/undefined; never wrap
-        // it in a `std::variant` with primitives or other native kinds.
-        if ([...distinctRoots].some(isJsonSite)) return undefined;
+        // it in a `std::variant` with primitives or other native kinds. One
+        // read of parsed JSON that may be absent is the document's, null or
+        // undefined whatever its type says.
+        if ([...distinctRoots].some(isJsonSite))
+            return place.read &&
+                distinctRoots.size === 1 &&
+                absentOf(type) !== "none"
+                ? { kind: "json" }
+                : undefined;
         // Multi-root or native + primitive union: filter by narrowed `type`.
         const activeValues = allValues.filter((value) =>
             matchesNarrowedType(checker, value, type, fieldsOf),
@@ -367,11 +391,6 @@ export function createRepresentationResolver(
             if (!root) return undefined;
             activeRoots.add(root);
         }
-        const absent = uncheckedNonNullLocal
-            ? absentOf(type) === "null" || absentOf(type) === "both"
-                ? "both"
-                : "undefined"
-            : absentOf(type);
         if (activeRoots.size === 0 && prims.length > 0) {
             if (prims.length === 1) {
                 const kind = prims[0]!;
@@ -390,12 +409,7 @@ export function createRepresentationResolver(
         if (activeRoots.size === 1 && prims.length === 0) {
             const [root] = activeRoots;
             const groupRep = groupRepresentationFn(root!);
-            const singleAbsent = uncheckedNonNullLocal
-                ? absentOf(type) === "null" || absentOf(type) === "both"
-                    ? "both"
-                    : "undefined"
-                : absentOf(type);
-            return placeRepresentation(groupRep, singleAbsent);
+            return placeRepresentation(groupRep, absent);
         }
         if (activeRoots.size + prims.length >= 2) {
             const members: IrRepresentation[] = [];
@@ -419,15 +433,7 @@ export function createRepresentationResolver(
         let struct = representation(object);
         while (struct.kind === "optional") struct = struct.value;
         if (struct.kind !== "struct") return undefined;
-        if (!structFieldsById) {
-            structFieldsById = new Map();
-            for (const [layout, structSlots] of nativeState!.structFields)
-                structFieldsById.set(
-                    layout.id,
-                    new Map(structSlots.map((each) => [each.name, each])),
-                );
-        }
-        return structFieldsById.get(struct.id)?.get(name);
+        return getStructFieldsById()?.get(struct.id)?.get(name);
     };
 
     /**
@@ -452,6 +458,7 @@ export function createRepresentationResolver(
     const resultUnchecked = new Map<IrFunction, boolean>();
     const resultUndefined = new Map<IrFunction, boolean>();
     const resultDynamicHandle = new Map<IrFunction, boolean>();
+    const resultForeign = new Map<IrFunction, boolean>();
     const provenOptionalReturns = new Map<IrFunction, boolean>();
     const provenOptionalVisiting = new Set<IrFunction>();
     // Expressions enclosing a back edge must not cache its provisional answer.
@@ -465,6 +472,7 @@ export function createRepresentationResolver(
         resultUnchecked.clear();
         resultUndefined.clear();
         resultDynamicHandle.clear();
+        resultForeign.clear();
         provenOptionalReturns.clear();
     };
 
@@ -670,8 +678,13 @@ export function createRepresentationResolver(
                                       value: result,
                                   }
                                 : { kind: "dynamic" }
-                            : result.kind === "handle" &&
-                                returnsDynamicHandle(value)
+                            : (result.kind === "handle" &&
+                                    returnsDynamicHandle(value)) ||
+                                (!value.async &&
+                                    !value.generator &&
+                                    isPrimitiveRep(result) &&
+                                    kinds.resultStrays(value) &&
+                                    returnsForeign(value))
                               ? { kind: "dynamic" }
                               : result),
                 absent: "none",
@@ -682,6 +695,9 @@ export function createRepresentationResolver(
         // A logical expression only a test reads is its truth value.
         if ("kind" in value && value.kind === "logical" && tested.has(value))
             return { kind: "boolean" };
+        // A native local boxed for the operation reading it.
+        if ("kind" in value && nativeState?.boxedReads.has(value))
+            return { kind: "dynamic" };
         // An allocation storage holds natively.
         const place =
             nativeState && groupRepresentationFn
@@ -727,6 +743,9 @@ export function createRepresentationResolver(
                 place,
                 value.type,
                 nativeUnchecked,
+                // A literal is there, though generation gives one no type.
+                "kind" in value &&
+                    (value.kind === "array" || value.kind === "object"),
             );
             if (native) return native;
         }
@@ -761,9 +780,14 @@ export function createRepresentationResolver(
                 : (promotedOptional.get(value) ??
                       produced(value.type, producedLocals.get(value)));
         // A view (`!`, `as`) has no run-time effect: it holds its value as
-        // the value is held. A primitive the program asserts present
-        // (`buf[i]!`) is held unboxed, checked when it is read.
+        // the value is held, boxed where an operation takes it as a dynamic
+        // one. A primitive the program asserts present (`buf[i]!`) is held
+        // unboxed, checked when it is read.
         if (value.kind === "view") {
+            if (place?.values.length && nativeState?.opaque.has(place))
+                return { kind: "dynamic" };
+            if (assertsEngineObject(checker, value))
+                return representationOf(checker, value.type, bakedVideos);
             const inner = representation(value.value);
             if (ts.isNonNullExpression(value.node)) {
                 if (inner.kind === "optional") {
@@ -879,13 +903,86 @@ export function createRepresentationResolver(
                 )
                     return fnRep.result;
             }
+            // A read or a choice of the primitive, or of nothing, is held as
+            // one that may be absent.
+            const provenCtx = getProvenCtx();
+            if (
+                provenCtx !== undefined &&
+                isSinglePrimitive(checked) &&
+                readsOptionalPrimitive(provenCtx, value, checked.kind)
+            )
+                return {
+                    kind: "optional",
+                    absent: "undefined",
+                    value: checked,
+                };
             return { kind: "dynamic" };
         }
+        if (
+            isPrimitiveRep(checked) &&
+            (value.kind === "local"
+                ? unchecked.has(value.local) && kinds.mayStray(value)
+                : kinds.strays(value) && passesForeign(value))
+        )
+            return { kind: "dynamic" };
         return checked.kind === "handle" &&
             checked.absent === "none" &&
             handleMayBeAbsent(value)
             ? { kind: "dynamic" }
             : checked;
+    };
+
+    /** The kinds a value held so may be of. */
+    const heldKinds = (held: IrRepresentation): readonly string[] => [
+        ...(held.kind === "variant"
+            ? held.members.map(({ kind }) => kind)
+            : [held.kind === "optional" ? held.value.kind : held.kind]),
+        ...("absent" in held &&
+        (held.absent === "null" || held.absent === "both")
+            ? ["null"]
+            : []),
+    ];
+    /**
+     * Whether `value` is held as what may be of a kind its type does not
+     * name. A native place checked what it was given, so a read of one is of
+     * its type whatever an assertion gave it.
+     */
+    const heldForeign = (value: IrExpression): boolean => {
+        const held = representation(value);
+        if (held.kind === "dynamic" || held.kind === "json") return true;
+        const own = heldKinds(
+            representationOf(checker, value.type, bakedVideos),
+        );
+        return heldKinds(held).some((kind) => !own.includes(kind));
+    };
+    /** Whether an expression gives a value held so, or makes one. */
+    const passesForeign = (value: IrExpression): boolean => {
+        switch (value.kind) {
+            case "optional-chain":
+                return heldForeign(value.value);
+            case "logical":
+                return heldForeign(value.left) || heldForeign(value.right);
+            case "conditional":
+                return heldForeign(value.then) || heldForeign(value.otherwise);
+            case "assign":
+                return heldForeign(value.value);
+            case "sequence":
+                return heldForeign(value.expressions.at(-1)!);
+            case "property":
+                return !isGuaranteedPresentProperty(value);
+            case "element": {
+                const names = stringLiteralValues(value.index.type);
+                return !(
+                    names &&
+                    [...names].every(
+                        (name) =>
+                            nativeField(value.object, name)?.kind === "held",
+                    )
+                );
+            }
+            default:
+                return true;
+        }
     };
 
     /**
@@ -999,23 +1096,6 @@ export function createRepresentationResolver(
         );
     };
 
-    const mayFallThrough = (block: IrBlock): boolean => {
-        for (const statement of block.statements) {
-            if (statement.kind === "return" || statement.kind === "throw")
-                return false;
-            if (
-                statement.kind === "if" &&
-                statement.otherwise &&
-                !mayFallThrough(statement.then) &&
-                !mayFallThrough(statement.otherwise)
-            )
-                return false;
-            if (statement.kind === "block" && !mayFallThrough(statement.body))
-                return false;
-        }
-        return true;
-    };
-
     // A later return can make a whole cycle positive. A negative that
     // depends on a back edge is final only at the root. Keep the visited
     // set across sibling branches to avoid walking shared cycles per path.
@@ -1062,6 +1142,9 @@ export function createRepresentationResolver(
     const returnsDynamicHandle = summarizeReturns(
         resultDynamicHandle,
         (value) => representation(value).kind === "dynamic",
+    );
+    const returnsForeign = summarizeReturns(resultForeign, (value) =>
+        heldForeign(value),
     );
 
     /**
@@ -1212,6 +1295,36 @@ export function createRepresentationResolver(
         return false;
     };
 
+    /** Whether every native struct a dynamic place holds boxed holds the field read as the read's type says. */
+    const boxedFieldHeld = (
+        value: IrExpression & { readonly kind: "property" },
+    ): boolean => {
+        const place = storedNode(value.object);
+        if (
+            !nativeState ||
+            !place ||
+            place.values.length === 0 ||
+            place.unknown ||
+            nativeState.untrackedPlaces.has(place)
+        )
+            return false;
+        const read = representationOf(checker, value.type, bakedVideos);
+        const fieldsById = getStructFieldsById();
+        return place.values.every((each) => {
+            const root = nativeState!.groups.get(each);
+            const field =
+                root &&
+                isLayout(root) &&
+                fieldsById?.get(root.id)?.get(value.name);
+            return (
+                !!field &&
+                field.kind === "held" &&
+                isSinglePrimitive(field.representation) &&
+                field.representation.kind === read.kind
+            );
+        });
+    };
+
     const getStructFieldsById = () => {
         if (!structFieldsById && nativeState) {
             structFieldsById = new Map();
@@ -1244,6 +1357,12 @@ export function createRepresentationResolver(
     };
 
     const computeMayBeUnchecked = (value: IrExpression): boolean => {
+        const proven = testedReads.kind(value);
+        if (
+            proven !== undefined &&
+            representationOf(checker, value.type, bakedVideos).kind === proven
+        )
+            return false;
         // What a part passes on: a value that may be unchecked, whatever its
         // type (`last && same(last)` returns an absent `last`), or one held
         // dynamic though its checked type is unboxed.
@@ -1317,8 +1436,9 @@ export function createRepresentationResolver(
                     });
                     if (fieldsMatch) return false;
                 }
-                if (isGuaranteedPresentProperty(value)) return false;
-                return true;
+                return !(
+                    isGuaranteedPresentProperty(value) || boxedFieldHeld(value)
+                );
             }
             case "call":
                 if (value.optional) return true;
@@ -1531,10 +1651,15 @@ export function createRepresentationResolver(
         );
     };
 
-    /** A property or element read of a number whose consumer takes undefined as NaN. */
+    /**
+     * A property or element read of a number, or a value asserted present
+     * (`x!`, which nothing checks), whose consumer takes undefined as NaN.
+     */
     function lenient(value: IrExpression): boolean {
         return (
-            (value.kind === "element" || value.kind === "property") &&
+            (value.kind === "element" ||
+                value.kind === "property" ||
+                assertedPresent(value)) &&
             numericOperands.has(value) &&
             representationOf(checker, value.type, bakedVideos).kind === "number"
         );
@@ -1637,6 +1762,20 @@ export function createRepresentationResolver(
                 }
             },
         );
+    /** The locals the program tells values of other kinds than their type's from (`createValueKinds`). */
+    const strayLocals = new Set<IrLocal>();
+    for (const fn of program.functions)
+        for (const local of new Set([
+            ...fn.parameters.map((parameter) => parameter.local),
+            ...fn.locals,
+        ]))
+            if (
+                isPrimitiveRep(
+                    representationOf(checker, local.type, bakedVideos),
+                ) &&
+                kinds.localStrays(local)
+            )
+                strayLocals.add(local);
     // Decided once before the native allocations, which read it, and
     // again after, where a native struct's field read is no unchecked one.
     const decideUnchecked = (): void => {
@@ -1701,10 +1840,28 @@ export function createRepresentationResolver(
                 });
                 changed = true;
             };
+            for (const local of strayLocals)
+                if (
+                    !unchecked.has(local) &&
+                    kinds.given(local).some(heldForeign)
+                )
+                    demote(local);
             for (const [local, value] of stores) {
                 if (unchecked.has(local)) continue;
                 const held = produced(local.type, producedLocals.get(local));
                 const valueRep = representation(value);
+                // Only one kind of primitive is promoted to an optional.
+                if (unboxed(held) && held.kind === "variant") {
+                    if (
+                        isNullishConstant(value) ||
+                        valueRep.kind === "optional" ||
+                        valueRep.kind === "dynamic" ||
+                        (valueRep.kind === "variant" &&
+                            valueRep.absent !== "none")
+                    )
+                        demote(local);
+                    continue;
+                }
                 if (unboxed(held)) {
                     const primKind = held.kind as
                         "number" | "string" | "boolean" | "bigint";
@@ -1916,6 +2073,7 @@ export function createRepresentationResolver(
                 bakedVideos,
                 nodes,
                 untrackedPlaces: natives.untrackedPlaces,
+                opaque: natives.opaque,
                 variantPlaces: natives.variantPlaces,
                 holds: (expr) => nodes.get(expr)?.values ?? [],
                 groups: natives.groups,

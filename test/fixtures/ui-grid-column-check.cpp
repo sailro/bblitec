@@ -1,19 +1,9 @@
-#include "pal_ui_rml.cpp"
-#include <cassert>
+#include "ui-suite-fixture.hpp"
 
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
-
-int main() try {
+UI_FIXTURE(ui_grid_column) {
+    using namespace ui_suite;
     using namespace bbl;
-    assert(SDL_Init(SDL_INIT_VIDEO));
-    auto* window = SDL_CreateWindow("Grid column fixture", 640, 480, SDL_WINDOW_HIDDEN);
-    assert(window);
+    const HiddenWindow window(640, 480);
     {
         Engine engine;
         const auto make = [&](const char* tag, const char* style) {
@@ -61,7 +51,8 @@ int main() try {
         expect_near(raw(range)->GetBox().GetSize().x, 129);
         assert(raw(range) == range_identity && ui_element(engine, range).parent == grid);
     }
-    {
+    // A details element posts its toggle event.
+    on_event_loop([&] {
         Engine engine;
         const auto make = [&](const char* tag, const char* style) {
             const auto element = ui_create_element(engine, tag);
@@ -129,10 +120,5 @@ int main() try {
         ui_set_boolean_attribute(engine, details, "open", true);
         pal::update_ui_rml_runtime(runtime, 640, 480);
         expect_intrinsic(raw(range)->GetBox().GetSize().x, 180);
-    }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-} catch (const std::exception& error) {
-    std::fprintf(stderr, "Grid layout failed: %s\n", error.what());
-    return 1;
+    });
 }

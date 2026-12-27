@@ -1,17 +1,13 @@
-#define main generated_main
-#include "program.hpp"
-#undef main
+// The lowered node material factory and scene binding: each material's own input slots, and the
+// textures a scene's registration binds from them.
+#include <bblite/pal.hpp>
+#include <bblite/runtime.hpp>
 #include <cassert>
 #include <cstdio>
 #include "node_factory.hpp"
 #include "lifecycle.hpp"
 
-namespace bbl {
-Engine create_engine(EngineOptions) { return {}; }
-} // namespace bbl
-
 int main() {
-    assert(generated_main() == 0);
     {
         bbl::NodeInputHandle retained_scalar;
         {

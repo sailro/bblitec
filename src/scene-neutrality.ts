@@ -83,6 +83,7 @@ const imageCells = new Set([
  * | 231 | Dawn | differ under concurrent captures, worst MAD 0.000004, max 1 | byte-identical |
  * | 302 | Dawn | differ under mixed GPU load, worst MAD 0.000004, max 1 | byte-identical |
  * | 302 | SDL_GPU | differ under mixed GPU load, worst MAD 0.000012, max 1 | byte-identical |
+ * | 276 | Dawn | seven of eight runs differ, worst MAD 0.000001, max 1 | byte-identical |
  * | playroom | both | full/foreground 0.202--0.206 / 0.221--0.226 over five runs; canvas-only fixed at 1.102: the retained UI layer | n/a |
  *
  * The wobble is per scene AND per backend, not a property of either
@@ -112,6 +113,7 @@ const wobbleScenes: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     ["scene226", new Set(["dawn", "sdl_gpu"])],
     ["scene231", new Set(["dawn", "sdl_gpu"])],
     ["scene302", new Set(["dawn", "sdl_gpu"])],
+    ["scene276", new Set(["dawn"])],
     ["playroom", new Set(["dawn", "sdl_gpu"])],
     ["trogir-streaming", new Set(["dawn", "sdl_gpu"])],
 ]);

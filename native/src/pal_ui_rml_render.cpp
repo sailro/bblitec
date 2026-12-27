@@ -2,9 +2,6 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
-#if BBLITE_WORKERS
-#include <bblite/pal_native_workers.hpp>
-#endif
 #include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml_internal.hpp"
@@ -1696,7 +1693,9 @@ UiRenderRecorder::make_texture_handle(std::shared_ptr<const std::vector<std::uin
                                       Rml::Vector2i dimensions) {
     if (cpu.enabled) {
         ++cpu.sample.textures;
-        cpu.sample.texture_bytes += rgba->size();
+        // A deferred snapshot's pixels are still being written.
+        cpu.sample.texture_bytes +=
+            static_cast<std::size_t>(dimensions.x) * static_cast<std::size_t>(dimensions.y) * 4;
     }
     auto texture = std::make_unique<Texture>();
     texture->id = next_texture_id++;
@@ -1716,6 +1715,47 @@ Rml::TextureHandle UiRenderRecorder::GenerateTexture(Rml::Span<const Rml::byte> 
     return make_texture_handle(std::move(rgba), source_dimensions);
 }
 
+/** The buffers the snapshots of one thread reuse. */
+static UiSnapshotScratch& ui_snapshot_scratch() {
+    thread_local UiSnapshotScratch scratch;
+    return scratch;
+}
+
+std::shared_ptr<const std::vector<std::uint8_t>>
+UiRenderRecorder::defer_snapshot(UiRenderFrame slice, int left, int top, std::uint32_t width,
+                                 std::uint32_t height) {
+    auto rgba = std::make_shared<std::vector<std::uint8_t>>();
+    auto render = [slice = std::move(slice), rgba, left, top, width, height](std::size_t) {
+        *rgba = snapshot_ui_layer(slice, {}, 0, left, top, width, height, ui_snapshot_scratch());
+    };
+#if BBLITE_WORKERS
+    // Bounds the layers the workers hold at once.
+    constexpr std::size_t max_pending_pixels = 4u * 1024u * 1024u;
+    const std::size_t pixel_count = static_cast<std::size_t>(width) * height;
+    if (pending_snapshot_pixels + pixel_count > max_pending_pixels)
+        finish_snapshots();
+    pending_snapshot_pixels += pixel_count;
+    pending_snapshots.emplace_back(1, 1, std::move(render));
+#else
+    render(0);
+#endif
+    return rgba;
+}
+
+void UiRenderRecorder::finish_snapshots() {
+#if BBLITE_WORKERS
+    if (pending_snapshots.empty())
+        return;
+    pending_snapshot_pixels = 0;
+    // The last ones are the least likely to have a worker yet.
+    auto snapshots = std::exchange(pending_snapshots, {});
+    for (; !snapshots.empty(); snapshots.pop_back())
+        snapshots.back().finish();
+    // Keeps the emptied storage.
+    pending_snapshots.swap(snapshots);
+#endif
+}
+
 Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
     const UiCpuProfile::Timer timer(cpu, cpu.sample.snapshot_ms);
     if (cpu.enabled)
@@ -1726,150 +1766,28 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
     if (region.Width() <= 0 || region.Height() <= 0)
         return {};
     const auto& layer = layers.back();
-    const auto& cp = layer.checkpoint;
     const auto width = static_cast<std::uint32_t>(region.Width());
     const auto height = static_cast<std::uint32_t>(region.Height());
-    const std::uint32_t base_layer = layer.id;
-
-    // Build a bit-exact rebased key over the post-checkpoint recorded slice (refusing textured
-    // draws or external backdrops). RmlUi generates box-shadow layers at origin (0,0).
-    bool cacheable = static_cast<std::uint64_t>(width) * height <= 1024u * 1024u;
-    std::string cache_key;
-    if (cacheable) {
-        const auto append_raw = [&](const auto& value) {
-            cache_key.append(reinterpret_cast<const char*>(&value), sizeof(value));
-        };
-        const std::size_t v_count = frame.vertices.size() - cp.vertices;
-        const std::size_t i_count = frame.indices.size() - cp.indices;
-        const std::size_t d_count = frame.draws.size() - cp.draws;
-        const std::size_t c_count = frame.composites.size() - cp.composites;
-        const std::size_t o_count = frame.operations.size() - cp.operations;
-        const int origin_x = region.Left();
-        const int origin_y = region.Top();
-        const float origin_xf = static_cast<float>(origin_x);
-        const float origin_yf = static_cast<float>(origin_y);
-        cache_key.reserve(64 + v_count * 20 + i_count * 4 + d_count * 32 + c_count * 128 +
-                          o_count * 12);
-        append_raw(width);
-        append_raw(height);
-        append_raw(v_count);
-        append_raw(i_count);
-        append_raw(d_count);
-        append_raw(c_count);
-        append_raw(o_count);
-        for (std::size_t i = cp.draws; i < frame.draws.size() && cacheable; ++i) {
-            const auto& d = frame.draws[i];
-            if (d.texture_id != 0 || d.layer < base_layer || d.first_index < cp.indices) {
-                cacheable = false;
-                break;
-            }
-            const auto rel_first = static_cast<std::uint32_t>(d.first_index - cp.indices);
-            const auto rel_layer = d.layer - base_layer;
-            const int rel_scissor_x = d.scissor_x - origin_x;
-            const int rel_scissor_y = d.scissor_y - origin_y;
-            append_raw(rel_first);
-            append_raw(d.index_count);
-            append_raw(rel_scissor_x);
-            append_raw(rel_scissor_y);
-            append_raw(d.scissor_width);
-            append_raw(d.scissor_height);
-            append_raw(d.nearest_sampling);
-            append_raw(rel_layer);
-        }
-        for (std::size_t i = cp.operations; i < frame.operations.size() && cacheable; ++i) {
-            const auto& op = frame.operations[i];
-            if (op.before_draw < cp.draws || op.kind == UiRenderOperation::Kind::Backdrop) {
-                cacheable = false;
-                break;
-            }
-            const auto rel_before = static_cast<std::uint32_t>(op.before_draw - cp.draws);
-            std::uint32_t rel_index = 0;
-            if (op.kind == UiRenderOperation::Kind::ResetLayer) {
-                if (op.index < base_layer) {
-                    cacheable = false;
-                    break;
-                }
-                rel_index = op.index - base_layer;
-            } else {
-                if (op.index < cp.composites) {
-                    cacheable = false;
-                    break;
-                }
-                rel_index = static_cast<std::uint32_t>(op.index - cp.composites);
-            }
-            append_raw(op.kind);
-            append_raw(rel_before);
-            append_raw(rel_index);
-        }
-        for (std::size_t i = cp.composites; i < frame.composites.size() && cacheable; ++i) {
-            const auto& c = frame.composites[i];
-            if (c.source < base_layer || c.destination < base_layer || c.first_index < cp.indices) {
-                cacheable = false;
-                break;
-            }
-            const auto rel_src = c.source - base_layer;
-            const auto rel_dst = c.destination - base_layer;
-            const auto rel_first = static_cast<std::uint32_t>(c.first_index - cp.indices);
-            const int rel_left = c.left - origin_x;
-            const int rel_top = c.top - origin_y;
-            append_raw(rel_src);
-            append_raw(rel_dst);
-            append_raw(rel_first);
-            append_raw(c.index_count);
-            append_raw(rel_left);
-            append_raw(rel_top);
-            append_raw(c.width);
-            append_raw(c.height);
-            append_raw(c.blend);
-            const std::size_t f_count = c.filters.size();
-            append_raw(f_count);
-            for (const UiFilter& f : c.filters) {
-                append_raw(f.kind);
-                append_raw(f.matrix);
-                append_raw(f.offset);
-                append_raw(f.color);
-                append_raw(f.sigma);
-                append_raw(f.offset_x);
-                append_raw(f.offset_y);
-            }
-        }
-        for (std::size_t i = cp.vertices; i < frame.vertices.size() && cacheable; ++i) {
-            const auto& v = frame.vertices[i];
-            const float rel_x = v.x - origin_xf;
-            const float rel_y = v.y - origin_yf;
-            append_raw(rel_x);
-            append_raw(rel_y);
-            append_raw(v.red);
-            append_raw(v.green);
-            append_raw(v.blue);
-            append_raw(v.alpha);
-            append_raw(v.u);
-            append_raw(v.v);
-        }
-        for (std::size_t i = cp.indices; i < frame.indices.size() && cacheable; ++i) {
-            const std::uint32_t idx = frame.indices[i];
-            if (idx < cp.vertices) {
-                cacheable = false;
-                break;
-            }
-            const auto rel_idx = static_cast<std::uint32_t>(idx - cp.vertices);
-            append_raw(rel_idx);
-        }
-    }
-
+    const std::size_t pixel_count = static_cast<std::size_t>(width) * height;
     std::shared_ptr<const std::vector<std::uint8_t>> rgba;
-    if (cacheable) {
-        if (const auto* hit = saved_layer_cache.find(cache_key))
+    constexpr std::size_t max_deferred_pixels = 1024u * 1024u;
+    const UiLayerSlice slice(frame, layer.checkpoint, layer.id);
+    auto key = pixel_count <= max_deferred_pixels
+                   ? slice.key(region.Left(), region.Top(), width, height)
+                   : std::nullopt;
+    if (key) {
+        if (const auto* hit = saved_layer_cache.find(*key)) {
             rgba = *hit;
-    }
-    if (!rgba) {
-        auto pixels = snapshot_ui_layer(frame, cp, layer.id, region.Left(), region.Top(), width,
-                                        height, &snapshot_scratch);
-        rgba = std::make_shared<const std::vector<std::uint8_t>>(std::move(pixels));
-        if (cacheable) {
-            const std::size_t entry_bytes = rgba->size();
-            saved_layer_cache.put(std::move(cache_key), rgba, entry_bytes);
+        } else {
+            rgba = defer_snapshot(slice.copy(), region.Left(), region.Top(), width, height);
+            saved_layer_cache.put(std::move(*key), rgba, pixel_count * 4);
         }
+    } else {
+        // What it samples may be a snapshot still deferred.
+        finish_snapshots();
+        rgba = std::make_shared<const std::vector<std::uint8_t>>(
+            snapshot_ui_layer(frame, layer.checkpoint, layer.id, region.Left(), region.Top(), width,
+                              height, ui_snapshot_scratch()));
     }
     // The saved texture now owns these draws. Do not submit them again or
     // retain references to scratch textures in the completed GPU frame.
@@ -2305,6 +2223,10 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     }
     localize_ui_layers(runtime.render_interface.frame);
     runtime.render_interface.append_composite_quad();
+    {
+        const UiCpuProfile::Timer timer(cpu, cpu.sample.snapshot_ms);
+        runtime.render_interface.finish_snapshots();
+    }
     if (cpu.enabled) {
         const auto& sample = cpu.sample;
 #if defined(_WIN32)

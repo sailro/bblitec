@@ -9,6 +9,9 @@ type RuntimeLocationOptions = Pick<
 > &
     DeploymentOptions;
 
+type DocumentUrlOptions = RuntimeLocationOptions &
+    Pick<LoweringServices["options"], "runtimeLocationSearch">;
+
 /** The live query, read at run time from the realm host's location. */
 export function runtimeLocationSearchCpp(
     options: RuntimeLocationOptions,
@@ -26,19 +29,16 @@ export function runtimeLocationHrefCpp(
 /** The engine's link navigation: an activated link assigns the location (`window_location_assign`). */
 export function linkNavigationInstallCpp(
     engine: string,
-    options: RuntimeLocationOptions,
+    options: DocumentUrlOptions,
 ): string {
-    return `bbl::ui_set_link_navigation(${engine}, [](const std::string& url) { bbl::pal::window_location_assign(url, ${runtimeLocationHrefCpp(options)}); })`;
+    return `bbl::ui_set_link_navigation(${engine}, [](const std::string& url) { bbl::pal::window_location_assign(url, ${documentUrlCpp(options)}); })`;
 }
 
 /**
  * The document's URL, which relative links resolve against: the live href
  * where the program navigates its query, else the deployment's.
  */
-export function documentUrlCpp(
-    options: RuntimeLocationOptions &
-        Pick<LoweringServices["options"], "runtimeLocationSearch">,
-): string {
+export function documentUrlCpp(options: DocumentUrlOptions): string {
     return options.runtimeLocationSearch
         ? runtimeLocationHrefCpp(options)
         : stringLiteral(deploymentUrl(options).href + options.search);

@@ -1512,6 +1512,47 @@ export function nativeRandomStore(
     );
 }
 
+/** Whether an expression reads `Math.random` as a value. */
+export function randomRead(
+    state: ReachState,
+    value: IrExpression | undefined,
+): boolean {
+    return (
+        value !== undefined &&
+        ts.isPropertyAccessExpression(value.node) &&
+        isDeterministicRandomRead(state.randomContext, value.node)
+    );
+}
+
+/**
+ * Whether a `Math.random` store puts back the built-in generator a local
+ * saved, the local then read at generation only. Any other store is an
+ * override from there on.
+ */
+export function restoresBuiltinRandom(
+    state: ReachState,
+    store: IrExpression & { kind: "assign" },
+): boolean {
+    const saved = unview(store.value);
+    if (
+        saved.kind !== "local" ||
+        saved.local.reassigned ||
+        !randomRead(state, localInitializer(saved.local))
+    ) {
+        state.randomOverridden = true;
+        return false;
+    }
+    if (!state.builtinRandomLocals.has(saved.local))
+        refuse(
+            store.node,
+            "A Math.random saved while another function replaces it is not restored yet.",
+        );
+    state.generationLocals.add(saved.local);
+    // Out of run order, the override may still hold after it.
+    if (state.unorderedDepth === 0) state.randomOverridden = false;
+    return true;
+}
+
 /**
  * `Math.random = fn` in a program of native sets, which draw from it at
  * run time: the override installed there; `Math.random = original`,
@@ -1531,20 +1572,8 @@ export function randomOverride(
             store.node,
             "Math.random is replaced by an arrow function or not at all.",
         );
-    const saved = unview(store.value);
-    const original =
-        saved.kind === "local" && !saved.local.reassigned
-            ? localInitializer(saved.local)?.node
-            : undefined;
-    const restore =
-        saved.kind === "local" &&
-        original !== undefined &&
-        ts.isPropertyAccessExpression(original) &&
-        isDeterministicRandomRead(state.randomContext, original);
-    if (restore) {
-        state.generationLocals.add(saved.local);
-        state.runtimeConsumed.add(store.value);
-    }
+    const restore = restoresBuiltinRandom(state, store);
+    if (restore) state.runtimeConsumed.add(store.value);
     state.storeSpellings.set(store, {
         kind: STORE_SPELLING_KIND.randomOverride,
         restore,
@@ -2056,6 +2085,20 @@ export function member(
                                               : name === "meshes"
                                                 ? { kind: "runtime-meshes" }
                                                 : undefined;
+}
+
+/** What a property read holds, `owner` its object where the reach knows it (`member`): every scene has an image processing. */
+export function propertyMember(
+    state: ReachState,
+    owner: Reached | undefined,
+    read: IrExpression & { kind: "property" },
+): Reached | undefined {
+    return owner === undefined &&
+        read.name === "imageProcessing" &&
+        engineHandleKind(state.checker.getNonNullableType(read.object.type)) ===
+            "scene"
+        ? { kind: "image-processing" }
+        : member(state, owner, read.name);
 }
 
 function reparentsRoots(state: ReachState): boolean {
@@ -3666,7 +3709,7 @@ function runtimeChoices(
     if (read.kind === "conditional") return each([read.then, read.otherwise]);
     if (read.kind === "property") {
         const fields = runtimeChoices(state, read.object, know, seen)?.map(
-            (owner) => member(state, owner, read.name),
+            (owner) => propertyMember(state, owner, read),
         );
         return fields?.every((field) => field !== undefined)
             ? fields.flatMap((field) => field ?? [])

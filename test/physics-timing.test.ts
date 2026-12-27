@@ -1,18 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
 import test from "node:test";
-import HavokPhysics, { type HP_WorldId } from "@babylonjs/havok";
+import type { HP_WorldId } from "@babylonjs/havok";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
-import { emitUpstreamGenerated } from "../src/upstream-lower.js";
 import {
-    nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
-    physicsBulletSiblingSources,
-    runNativeFixtureCompiler,
+    runGeneratedPhysicsFixture,
 } from "./native-fixture.js";
+import { loadPinnedHavok } from "./pinned-havok.js";
 import { createPinnedScene, type PinnedScene } from "./pinned-scene.js";
 
 const tools = optionalNativeFixtureTools();
@@ -21,13 +15,7 @@ test(
     "native physics and pinned Havok consume equal time at 60 and 240 fps",
     { skip: !tools },
     async () => {
-        const require = createRequire(import.meta.url);
-        const wasmBinary = new Uint8Array(
-            readFileSync(
-                require.resolve("@babylonjs/havok/lib/esm/HavokPhysics.wasm"),
-            ),
-        ).buffer;
-        const hknp = await HavokPhysics({ wasmBinary });
+        const hknp = await loadPinnedHavok();
         interface World {
             _hkWorld: HP_WorldId;
         }
@@ -109,42 +97,9 @@ test(
                 }
             }
 
-        const output = resolve("artifacts/physics-timing-check");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, [
-            "core",
-            "camera:free",
-            "renderer:scene",
+        const stdout = runGeneratedPhysicsFixture(tools!, "physics-timing", [
             "physics:world",
         ]);
-        const executable = join(output, "physics-timing-check.exe");
-        runNativeFixtureCompiler(tools!, [
-            "/O2",
-            `/Fo:${output}\\`,
-            `/Fe:${executable}`,
-            "/I",
-            "native/src",
-            "/I",
-            join(output, "upstream/include"),
-            "/I",
-            join(output, "upstream/src"),
-            `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
-            "test/fixtures/physics-timing-check.cpp",
-            ...physicsBulletSiblingSources,
-            join(output, "upstream/src/scene_core.cpp"),
-            "/link",
-            `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
-            "BulletDynamics.lib",
-            "BulletCollision.lib",
-            "LinearMath.lib",
-        ]);
-        const stdout = execFileSync(executable, {
-            encoding: "utf8",
-            env: {
-                ...tools!.environment,
-                PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${tools!.environment.PATH ?? ""}`,
-            },
-        });
         const lines = stdout.trim().split(/\r?\n/);
         assert.equal(lines.length, reference.length);
         for (const [index, line] of lines.entries()) {

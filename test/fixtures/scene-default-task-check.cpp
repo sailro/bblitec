@@ -1,3 +1,5 @@
+#include <bblite/runtime.hpp>
+
 #define main generated_scene_main
 #include "program.hpp"
 #undef main

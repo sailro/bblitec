@@ -2,6 +2,9 @@
 
 #include <bblite/features/has_frame_graph_renderer.hpp>
 #include <bblite/ir_engine.hpp>
+#if BBLITE_HAS_DOM_INPUT && BBLITE_WEB_OBJECTS
+#include <bblite/ir_synthetic_events.hpp>
+#endif
 
 namespace bbl::ir::detail {
 
@@ -150,21 +153,6 @@ ui_handle_of(const EngineObject& object) {
 
 namespace bbl::ir::detail {
 
-[[nodiscard]] inline std::unordered_map<const void*, ObjectRef::Weak>&
-mesh_parent_providers() {
-    return js::realm_scratch<std::unordered_map<const void*, ObjectRef::Weak>>();
-}
-
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE const void*
-remember_mesh_parent_provider(const Value& parent) {
-    if (const auto* obj = parent.get_if<ObjectRef>()) {
-        const void* identity = obj->get();
-        mesh_parent_providers()[identity] = ObjectRef::Weak(*obj);
-        return identity;
-    }
-    return nullptr;
-}
-
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 scene_node_get(const EngineObject& object, std::string_view key) {
     if (const auto* lv = object.get_if<LiveVec3>())
@@ -229,6 +217,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         if (!target->engine || target->owner_lifetime.expired())
             throw Unsupported("The event's document has expired.");
         auto& document = *target->engine;
+        if (key == "ownerDocument")
+            return Value(Null{});
         if (key == "defaultView")
             return window_object();
         if (key == "hidden")
@@ -246,8 +236,10 @@ scene_node_get(const EngineObject& object, std::string_view key) {
             return box_engine(ui_document_root(document, UiDocumentPart::Body));
         if (key == "head")
             return box_engine(ui_document_root(document, UiDocumentPart::Head));
-        if (key == "activeElement")
-            return box_engine(ui_active_element(document));
+        if (key == "activeElement") {
+            const UiElementHandle active = ui_active_element(document);
+            return active.value != invalid_handle ? box_engine(active) : Value(Null{});
+        }
 #endif
     }
     Engine* engine = reads_engine().try_get();
@@ -338,8 +330,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
     return std::nullopt;
 }
 
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool>
-scene_node_has_key(bool mesh, std::string_view key) {
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool> scene_node_has_key(bool mesh,
+                                                                             std::string_view key) {
     if (key == "children" || key == "name" || key == "rotationQuaternion" || key == "parent")
         return true;
     if (key == "_gpu" || key == "material")
@@ -349,8 +341,8 @@ scene_node_has_key(bool mesh, std::string_view key) {
     return std::nullopt;
 }
 
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool>
-scene_node_has(const EngineObject& object, std::string_view key) {
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<bool> scene_node_has(const EngineObject& object,
+                                                                         std::string_view key) {
     if (object.get_if<LiveVec3>())
         return live_vec3_axis(key) >= 0 || js::object_prototype_has_property(key);
     if (object.get_if<StoredTexture>() || object.get_if<FileTexture>() ||
@@ -473,7 +465,7 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
                 handle_at(engine->meshes, *mesh).material = *mat;
                 return true;
             }
-            if (value.is<ObjectRef>()) {
+            if (is_program_object(value)) {
                 const MaterialHandle existing = handle_at(engine->meshes, *mesh).material;
                 MaterialRecord cloned =
                     (existing.value != invalid_handle && existing.value < engine->materials.size())
@@ -541,13 +533,14 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
                 mark_provider_child_dirty(*engine, *mesh);
                 return true;
             }
-            const void* identity = remember_mesh_parent_provider(value);
-            if (rec.provider_world && rec.provider_identity == identity)
+            if (is_mesh_provider(rec, value))
                 return true;
             unlink();
-            rec.provider_world = mesh_world_matrix_reader(value);
-            rec.provider_version = mesh_world_matrix_version_reader(value);
-            rec.provider_identity = identity;
+            const auto provider = std::make_shared<const Value>(value);
+            rec.provider_world = mesh_world_matrix_reader(provider);
+            rec.provider_version = mesh_world_matrix_version_reader(provider);
+            rec.provider_identity = provider.get();
+            rec.provider_object = provider;
             rec.provider_seen_version.reset();
             rec.provider_world_snapshot.reset();
             if (std::find(engine->provider_meshes.begin(), engine->provider_meshes.end(), *mesh) ==
@@ -588,13 +581,8 @@ namespace bbl::ir {
         return box_engine(rec.transform_parent);
     if (rec.light_parent.value != invalid_handle)
         return box_engine(rec.light_parent);
-    if (rec.provider_identity != nullptr) {
-        const auto& providers = detail::mesh_parent_providers();
-        if (const auto it = providers.find(rec.provider_identity); it != providers.end()) {
-            if (auto locked = it->second.lock())
-                return Value(std::move(locked));
-        }
-    }
+    if (const Value* provider = detail::mesh_provider_object(rec))
+        return *provider;
     return Value(Null{});
 }
 

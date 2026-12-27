@@ -9,7 +9,8 @@
 // The real Window host runs the generated program in a hidden window. The
 // platform's message boxes and fullscreen requests are recorded: each message
 // box answers by its text and drives the display (an Escape press, a replayed
-// click, a refused fullscreen request).
+// click, a refused fullscreen request). The host shows them itself, before the
+// program and as its button asks.
 namespace {
 struct ShownBox {
     std::string title;
@@ -108,9 +109,14 @@ static SDL_Window* hidden_window(const char* title, int width, int height, SDL_W
 #include "pal_media_query.cpp"
 #include "window-frame-unit-fixture.hpp"
 
+namespace bbl::pal {
+int fixture_run_window_application(WorkerEntry initialize, EngineOptions options);
+}
+#define run_window_application fixture_run_window_application
 #define main generated_main
 #include "../../artifacts/window-services/program.hpp"
 #undef main
+#undef run_window_application
 
 namespace bbl {
 void set_canvas_dataset(Engine&, std::string, std::string) {
@@ -157,6 +163,34 @@ struct ServicesPresenter final : WindowPresenter {
 std::shared_ptr<WindowPresenter> create_window_sdl_gpu_presenter(SDL_Window*) {
     return std::make_shared<ServicesPresenter>();
 }
+
+WorkerEntry program = nullptr;
+int fixture_run_window_application(WorkerEntry initialize, EngineOptions options) {
+    program = initialize;
+    return run_window_application(
+        [](WorkerRealm& realm) {
+            assert(!window_message_box(false, "plain"));
+            assert(window_message_box(true, "yes: proceed?"));
+            assert(!window_message_box(true, "no: stop?"));
+            assert(!window_message_box(true, ""));
+            assert(window_message_box(true, "switch: environment"));
+            assert(window_message_box(true, "environment accept"));
+            assert(!window_message_box(true, "environment dismiss"));
+            program(realm);
+            auto& engine = window_document_engine();
+            const auto button = ui_get_element_by_id(engine, "button");
+            on_dom_pointer(
+                engine, DomEventTarget::node(button.value), "pointermove", 0x7ace,
+                [&engine, button](const PlatformMouseEvent& event) {
+                    if (event.dom->trusted)
+                        return;
+                    const bool answer =
+                        window_message_box(true, ui_get_attribute(engine, button, "data-message"));
+                    ui_set_attribute(engine, button, "data-answer", answer ? "true" : "false");
+                });
+        },
+        std::move(options));
+}
 } // namespace bbl::pal
 
 int main() try {
@@ -167,13 +201,16 @@ int main() try {
         return 1;
     }
     const std::vector<std::pair<std::string, int>> expected{
-        {"plain", 1},     {"yes: proceed?", 2},
-        {"no: stop?", 2}, {"", 2},
-        {"5", 1},         {"undefined", 1},
-        {"", 2},          {"switch: environment", 2},
-        {"click", 1},     {"Delete rule 1 (move)?", 2},
-        {"escape", 1},    {"fail-next", 2},
-        {"done", 1},
+        {"plain", 1},
+        {"yes: proceed?", 2},
+        {"no: stop?", 2},
+        {"", 2},
+        {"switch: environment", 2},
+        {"click", 2},
+        {"Delete rule 1 (move)?", 2},
+        {"escape", 2},
+        {"fail-next", 2},
+        {"done", 2},
     };
     assert(shown.size() == expected.size());
     for (std::size_t index = 0; index < expected.size(); ++index) {

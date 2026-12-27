@@ -60,7 +60,7 @@ import {
 import {
     directoryUrls,
     fetchedBytesFiles,
-    hasWindowNavigationInRealm,
+    navigatesToAnotherQuery,
     patternUrls,
     reachUiPostPasses,
     urlStringsOf,
@@ -181,7 +181,7 @@ function reachOnce(
         },
         createReachWalkers,
     );
-    if (hasWindowNavigationInRealm(state))
+    if (navigatesToAnotherQuery(state))
         throw new RuntimeSearchParamsRequired(true);
     for (const fn of state.program.functions)
         if (fn.owner) {
@@ -734,6 +734,9 @@ function reachOnce(
                     if (expression.kind === "call")
                         for (const feature of intrinsicCallFeatures(
                             name,
+                            expression.callee.kind === "intrinsic"
+                                ? expression.callee.receiver
+                                : undefined,
                             expression.arguments,
                             state.checker,
                         ))
@@ -747,16 +750,19 @@ function reachOnce(
                             expression.node,
                         );
                     // A decode's decoders, those of the files its bytes may
-                    // be (`decodedAudioCodecs`).
-                    if (
+                    // be (`decodedAudioCodecs`); an Audio element's source is
+                    // any packaged one.
+                    const decodes =
                         name === "BaseAudioContext.prototype.decodeAudioData" &&
-                        expression.kind === "call"
-                    )
+                        expression.kind === "call";
+                    if (decodes || name === "Audio")
                         for (const codec of decodedAudioCodecs(
-                            fetchedBytesFiles(
-                                state,
-                                expression.arguments[0]?.value,
-                            ),
+                            decodes
+                                ? fetchedBytesFiles(
+                                      state,
+                                      expression.arguments[0]?.value,
+                                  )
+                                : undefined,
                             state.options.fileName,
                         ))
                             reachFeature(
@@ -1006,7 +1012,8 @@ function reachOnce(
         state.options.publicDir &&
         (state.features.has("platform:http") ||
             state.features.has("audio:static-sound") ||
-            state.features.has("audio:streaming-sound"))
+            state.features.has("audio:streaming-sound") ||
+            state.features.has("audio:media-element"))
     ) {
         const urls = state.mirrorPublicDirUrls("fetch");
         if (urls && urls.length > 0) {
@@ -1024,6 +1031,7 @@ function reachOnce(
                 const site =
                     state.featureSites.get("audio:static-sound") ??
                     state.featureSites.get("audio:streaming-sound") ??
+                    state.featureSites.get("audio:media-element") ??
                     state.featureSites.get("platform:http");
                 if (site && !state.featureSites.has("platform:packaged-fetch"))
                     state.featureSites.set("platform:packaged-fetch", site);

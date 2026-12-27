@@ -1,0 +1,17 @@
+const sheet = document.createElement("style");
+sheet.textContent = ".tiles{display:grid;grid-template-columns:repeat(2,24px);gap:3px}.cell{width:24px;height:24px;padding:0;border:none}";
+document.head.appendChild(sheet);
+const root = document.createElement("div");
+root.id = "tiles";
+root.className = "tiles";
+const first = document.createElement("button");
+first.id = "first";
+first.className = "cell";
+const second = document.createElement("button");
+second.id = "second";
+second.className = "cell";
+root.append(first, second);
+document.body.appendChild(root);
+first.addEventListener("click", () => { sheet.remove(); });
+globalThis.close();
+export {};

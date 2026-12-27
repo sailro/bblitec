@@ -55,15 +55,7 @@ export function determinedTypeArguments(
     const resolved = checker.getResolvedSignature(call);
     const declared = checker.getSignatureFromDeclaration(declaration);
     if (resolved && declared) {
-        declared.getParameters().forEach((parameter, index) => {
-            const actual = resolved.getParameters()[index];
-            if (actual) {
-                unify.unify(
-                    checker.getTypeOfSymbol(parameter),
-                    checker.getTypeOfSymbol(actual),
-                );
-            }
-        });
+        unify.unifyParameters(declared, resolved);
         unify.unify(declared.getReturnType(), resolved.getReturnType());
     }
     let instantiated: readonly ts.Type[] | undefined;
@@ -131,11 +123,10 @@ function mentionsTypeParameter(
     if ((type.flags & ts.TypeFlags.Object) === 0) {
         return false;
     }
-    const reference = type as ts.TypeReference;
     if (
-        (reference.objectFlags & ts.ObjectFlags.Reference) !== 0 &&
+        isTypeReference(type) &&
         checker
-            .getTypeArguments(reference)
+            .getTypeArguments(type)
             .some((argument) => mentionsTypeParameter(checker, argument, seen))
     ) {
         return true;
@@ -161,7 +152,7 @@ function referenceTarget(type: ts.Type): ts.Type | undefined {
 }
 
 /** Structural matching of a declared (parameterized) type against an instantiated one. */
-class TypeUnifier {
+export class TypeUnifier {
     /**
      * The (pattern, actual) pairs already matched, by type identity.
      * Scratch of one unification, discarded with it.
@@ -173,6 +164,19 @@ class TypeUnifier {
         private readonly symbols: ReadonlySet<ts.Symbol>,
         private readonly bindings: Map<ts.Symbol, ts.Type>,
     ) {}
+
+    /** Matches each parameter `pattern` declares with the one of `actual` in its place. */
+    public unifyParameters(pattern: ts.Signature, actual: ts.Signature): void {
+        const counterparts = actual.getParameters();
+        pattern.getParameters().forEach((parameter, index) => {
+            const counterpart = counterparts[index];
+            if (counterpart)
+                this.unify(
+                    this.checker.getTypeOfSymbol(parameter),
+                    this.checker.getTypeOfSymbol(counterpart),
+                );
+        });
+    }
 
     public unify(pattern: ts.Type, actual: ts.Type): void {
         if (pattern === actual) {
@@ -209,17 +213,13 @@ class TypeUnifier {
         ) {
             return;
         }
-        const patternReference = pattern as ts.TypeReference;
-        const actualReference = actual as ts.TypeReference;
         if (
-            (patternReference.objectFlags & ts.ObjectFlags.Reference) !== 0 &&
-            (actualReference.objectFlags & ts.ObjectFlags.Reference) !== 0 &&
-            patternReference.target === actualReference.target
+            isTypeReference(pattern) &&
+            isTypeReference(actual) &&
+            pattern.target === actual.target
         ) {
-            const patternArguments =
-                this.checker.getTypeArguments(patternReference);
-            const actualArguments =
-                this.checker.getTypeArguments(actualReference);
+            const patternArguments = this.checker.getTypeArguments(pattern);
+            const actualArguments = this.checker.getTypeArguments(actual);
             patternArguments.forEach((argument, index) => {
                 const counterpart = actualArguments[index];
                 if (counterpart) this.unify(argument, counterpart);
@@ -237,15 +237,7 @@ class TypeUnifier {
             "exact",
         )[0];
         if (patternSignature && actualSignature) {
-            patternSignature.getParameters().forEach((parameter, index) => {
-                const counterpart = actualSignature.getParameters()[index];
-                if (counterpart) {
-                    this.unify(
-                        this.checker.getTypeOfSymbol(parameter),
-                        this.checker.getTypeOfSymbol(counterpart),
-                    );
-                }
-            });
+            this.unifyParameters(patternSignature, actualSignature);
             this.unify(
                 patternSignature.getReturnType(),
                 actualSignature.getReturnType(),

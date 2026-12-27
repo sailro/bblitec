@@ -1,15 +1,7 @@
-#include <bblite/pal_canvas_pixels.hpp>
-
-#include <cassert>
-#include <cmath>
-#include <iostream>
-#include <limits>
-
-using namespace bbl;
-using namespace bbl::pal;
+#include "ui-suite-fixture.hpp"
 
 static void check_coverage(double start, double end) {
-    const auto bands = canvas_coverage_bands(start, end);
+    const auto bands = bbl::pal::canvas_coverage_bands(start, end);
     double area = 0.0;
     for (const auto& band : bands) {
         if (band.coverage == 0.0)
@@ -35,7 +27,9 @@ static void check_coverage(double start, double end) {
     }
 }
 
-int main() {
+UI_FIXTURE(ui_canvas_rectangle) {
+    using namespace bbl;
+    using namespace bbl::pal;
     for (const double start : {-3.9, -1.0, -0.25, 0.0, 0.1, 0.999, 3.0}) {
         for (const double width : {0.0001, 0.1, 0.75, 1.0, 1.8, 14.25}) {
             check_coverage(start, start + width);
@@ -160,5 +154,4 @@ int main() {
                     assert(surface.pixels[(row * 4 + column) * 4 + channel] == (cleared ? 0 : 255));
             }
     }
-    std::cout << "ui-canvas-rectangle-check: ok\n";
 }

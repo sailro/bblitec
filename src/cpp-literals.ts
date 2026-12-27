@@ -253,34 +253,48 @@ export const cppIdentifierPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * otherwise be read (or warned about) as one character.
  */
 export function stringLiteral(value: string): string {
-    const literal = JSON.stringify(value)
-        .replace(
-            /\\\\|\\u(d[89a-f][0-9a-f]{2}|0000)/gi,
-            (escape: string, unitText: string | undefined) => {
-                if (!unitText) return escape;
-                const unit = Number.parseInt(unitText, 16);
-                const bytes =
-                    unit === 0
-                        ? [0]
-                        : [
-                              0xe0 | (unit >> 12),
-                              0x80 | ((unit >> 6) & 0x3f),
-                              0x80 | (unit & 0x3f),
-                          ];
-                return bytes
-                    .map((byte) => `\\${byte.toString(8).padStart(3, "0")}`)
-                    .join("");
-            },
-        )
-        .split("\u2028")
-        .join("\\u2028")
-        .split("\u2029")
-        .join("\\u2029")
-        // No `??` survives to spell a trigraph: each `?` after a `?` escapes.
-        .replace(/(?<=\?)\?/g, "\\?");
+    const literal = quotedLiteral(value);
     return value.includes("\u0000")
         ? `std::string(${literal}, sizeof(${literal}) - 1)`
         : literal;
+}
+
+/** A string constant as a `std::string_view` of the program's own data. */
+export function stringViewLiteral(value: string): string {
+    const literal = quotedLiteral(value);
+    return value.includes("\u0000")
+        ? `std::string_view(${literal}, sizeof(${literal}) - 1)`
+        : `std::string_view(${literal})`;
+}
+
+function quotedLiteral(value: string): string {
+    return (
+        JSON.stringify(value)
+            .replace(
+                /\\\\|\\u(d[89a-f][0-9a-f]{2}|0000)/gi,
+                (escape: string, unitText: string | undefined) => {
+                    if (!unitText) return escape;
+                    const unit = Number.parseInt(unitText, 16);
+                    const bytes =
+                        unit === 0
+                            ? [0]
+                            : [
+                                  0xe0 | (unit >> 12),
+                                  0x80 | ((unit >> 6) & 0x3f),
+                                  0x80 | (unit & 0x3f),
+                              ];
+                    return bytes
+                        .map((byte) => `\\${byte.toString(8).padStart(3, "0")}`)
+                        .join("");
+                },
+            )
+            .split("\u2028")
+            .join("\\u2028")
+            .split("\u2029")
+            .join("\\u2029")
+            // No `??` survives to spell a trigraph: each `?` after a `?` escapes.
+            .replace(/(?<=\?)\?/g, "\\?")
+    );
 }
 
 /**

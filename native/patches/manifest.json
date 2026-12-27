@@ -109,7 +109,14 @@
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0010-appended-style-sheet-relink.patch",
-      "purpose": "Appended style sheets: a container that repeats the document's media blocks and appends to them extends the compiled style sheet in place, keeps the cached element definitions of unchanged node sets, and keeps the layout cache until an element already styled takes another definition",
+      "purpose": "Appended style sheets: a container that repeats the document's media blocks and appends to them extends the compiled style sheet in place and keeps the cached element definitions of unchanged node sets, so only the elements that take another definition are laid out again",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["all"]
+    },
+    {
+      "library": "rmlui",
+      "file": "native/patches/rmlui/0011-keyframe-variables.patch",
+      "purpose": "Keyframe variables: var() in a keyframe reads the element's inline custom properties too, and a changed one replaces the keys of the running animation in place",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

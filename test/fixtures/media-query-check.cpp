@@ -1,6 +1,8 @@
-#define main generated_main
+// Never called: it would link the retained UI, which this page has none of.
+#define main inline generated_main
 #include "../../artifacts/media-query/program.hpp"
 #undef main
+#include "pal_media_query.cpp"
 #include <cassert>
 
 namespace {
@@ -50,7 +52,7 @@ int run_window_application(WorkerEntry initialize, EngineOptions) {
 }
 } // namespace bbl::pal
 
-int main() {
+int main() try {
     using bbl::pal::MediaQueryList;
     MediaQueryList reduce(" (PREFERS-REDUCED-MOTION : REDUCE) ", read_ratio, read_motion);
     MediaQueryList inverse("(prefers-reduced-motion:no-preference)", read_ratio, read_motion);
@@ -138,5 +140,9 @@ int main() {
     reduced = false;
     ratio = 1;
     device_capabilities = {bbl::PointerPrecision::Fine, true};
-    assert(generated_main() == 0);
+    assert(bbl::pal::run_window_application(
+               [](bbl::pal::WorkerRealm&) { bbl::ir::start_entry(&bbl_program::entry); }, {}) == 0);
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
 }

@@ -1,21 +1,10 @@
-#include "pal_ui_rml.cpp"
-#include <cassert>
+#include "ui-suite-fixture.hpp"
 
-namespace bbl::pal {
-std::string asset_path(std::string_view) {
-    throw std::runtime_error("Unexpected fixture asset read");
-}
-std::string environment_variable(const char*) { return {}; }
-double performance_milliseconds() { return 0; }
-} // namespace bbl::pal
-
-int main() {
+UI_FIXTURE(ui_media_motion) {
+    using namespace ui_suite;
     using namespace bbl;
     static_cast<void>(pal::system_reduced_motion());
-    assert(SDL_Init(SDL_INIT_VIDEO));
-    SDL_Window* window =
-        SDL_CreateWindow("UI motion preference fixture", 640, 480, SDL_WINDOW_HIDDEN);
-    assert(window);
+    const HiddenWindow window(640, 480);
     {
         Engine engine;
         const auto sheet = ui_create_element(engine, "style");
@@ -92,6 +81,4 @@ int main() {
         ui_set_style_property(engine, html, "font-size", "10px");
         check(320, 120);
     }
-    SDL_DestroyWindow(window);
-    SDL_Quit();
 }

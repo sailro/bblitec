@@ -3,9 +3,11 @@ import { validateFileAccept } from "../compiler/browser-file.js";
 import {
     isUiChildCollection,
     UI_DISABLED_TAGS,
+    uiEnumeratedAttributeCpp,
     UI_FORM_VALUE_TAGS,
     UI_IDL_ATTRIBUTES,
     uiInputModeCpp,
+    uiTreeReadCpp,
     UI_LINK_TAGS,
     UI_REFLECTED_ATTRIBUTES,
     uiCanvasSizeCpp,
@@ -70,7 +72,6 @@ import {
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
-import { uiTreeReadCpp } from "../compiler/properties.js";
 import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import type {
     AuthoredAlternative,
@@ -171,8 +172,9 @@ function isCanvasElement(object: EngineOperand): boolean {
 /**
  * An element's boolean states: a form control's `checked` and `selected`, and the boolean
  * attributes it reflects on any element (`hidden`), on a form control
- * (`disabled`) or on a details element (`open`); each with the tags it
- * requires (none for any element) and the refusal of another.
+ * (`disabled`), on a details element (`open`) or on a video (`loop`), whose
+ * media state without a decoder (docs/fidelity.md) is native; each with the
+ * tags it requires (none for any element) and the refusal of another.
  */
 const ELEMENT_BOOLEANS: ReadonlyMap<string, ElementBoolean> = new Map<
     string,
@@ -208,15 +210,36 @@ const ELEMENT_BOOLEANS: ReadonlyMap<string, ElementBoolean> = new Map<
         "open",
         { tags: ["details"], refusal: "UI open requires a details element." },
     ],
+    ["autoplay", { tags: ["video"] }],
+    ["controls", { tags: ["video"] }],
+    ["loop", { tags: ["video"] }],
+    [
+        "muted",
+        {
+            tags: ["video"],
+            read: (engine, element) =>
+                `bbl::ui_video_muted(${engine}, ${element})`,
+            write: (engine, element, on) =>
+                `bbl::ui_video_set_muted(${engine}, ${element}, ${on})`,
+        },
+    ],
+    [
+        "paused",
+        {
+            tags: ["video"],
+            read: (engine, element) =>
+                `bbl::ui_video_paused(${engine}, ${element})`,
+        },
+    ],
 ]);
 
 /**
- * One of `ELEMENT_BOOLEANS`: the tags it requires and the refusal of
- * another (none: any element), and its native read and write where it is
- * no reflected boolean attribute.
+ * One of `ELEMENT_BOOLEANS`: the tags it requires (none: any element) and
+ * the refusal of another (none: it is no such boolean of another), and its
+ * native read and write where it is no reflected boolean attribute.
  */
 type ElementBoolean = (
-    | { readonly tags: readonly string[]; readonly refusal: string }
+    | { readonly tags: readonly string[]; readonly refusal?: string }
     | { readonly tags?: undefined; readonly refusal?: undefined }
 ) & {
     readonly read?: (engine: string, element: string) => string;
@@ -230,10 +253,13 @@ function elementBoolean(
     object: EngineOperand,
     refuse: (message: string) => never,
 ): ElementBoolean | undefined {
-    const flag = view === "element" ? ELEMENT_BOOLEANS.get(name) : undefined;
-    const tag = flag?.tags && declaredTag(object);
-    if (flag?.tags && tag !== undefined && !flag.tags.includes(tag))
-        refuse(flag.refusal);
+    if (view !== "element") return undefined;
+    const flag = ELEMENT_BOOLEANS.get(name);
+    if (!flag?.tags) return flag;
+    if (flag.refusal === undefined)
+        return declaresTags(object, flag.tags) ? flag : undefined;
+    const tag = declaredTag(object);
+    if (tag !== undefined && !flag.tags.includes(tag)) refuse(flag.refusal);
     return flag;
 }
 
@@ -291,6 +317,58 @@ function declaresTags(object: EngineOperand, tags: readonly string[]): boolean {
         declared !== undefined &&
         [...declared].every((tag) => tags.includes(tag))
     );
+}
+
+/** Whether an element is a video, which has members of its own (`VIDEO_BOOLEANS`, `videoRead`). */
+function isVideo(object: EngineOperand): boolean {
+    return declaresTags(object, ["video"]);
+}
+
+/** A video's member that is no boolean, by its IDL attribute; undefined for another. */
+function videoRead(
+    engine: string,
+    element: string,
+    name: string,
+    documentUrl: string,
+): EngineSpelled | undefined {
+    const attribute = UI_IDL_ATTRIBUTES.get(name)?.find((each) =>
+        each.tags?.includes("video"),
+    );
+    switch (attribute?.kind) {
+        case "url":
+            return {
+                cpp: `bbl::ui_get_url_attribute(${engine}, ${element}, ${stringLiteral(attribute.attribute)}, ${documentUrl})`,
+                primitive: "string",
+            };
+        case "enumerated":
+            return {
+                cpp: uiEnumeratedAttributeCpp(engine, element, attribute),
+                primitive: "string",
+            };
+        case "dimension":
+            return {
+                cpp: `bbl::ui_dimension_attribute(${engine}, ${element}, ${stringLiteral(name)})`,
+                primitive: "number",
+            };
+        case "readback":
+            // No source ever loads: the playback position stays at 0, the
+            // media never ends and its duration is unknown.
+            return attribute.value === "ended"
+                ? {
+                      cpp: `(static_cast<void>(${element}), false)`,
+                      primitive: "boolean",
+                  }
+                : {
+                      cpp: `(static_cast<void>(${element}), ${
+                          attribute.value === "currentTime"
+                              ? "0.0"
+                              : "std::numeric_limits<double>::quiet_NaN()"
+                      })`,
+                      primitive: "number",
+                  };
+        default:
+            return undefined;
+    }
 }
 
 /** Whether a created element is a file input: the program stores `type = "file"` on it, or a type generation does not know. */
@@ -422,6 +500,10 @@ export function uiElementRead(
                 uiHasAttributeCpp(engine, object.cpp, stringLiteral(name)),
             primitive: "boolean",
         };
+    const video = isVideo(object)
+        ? videoRead(engine, object.cpp, name, documentUrl)
+        : undefined;
+    if (video) return video;
     if (name === "value" && declaresTags(object, UI_FORM_VALUE_TAGS)) {
         // A created file input's value is not read as a form value.
         if (createdFileInput(object))
@@ -632,6 +714,8 @@ export interface UiElementStore {
     readonly compound: boolean;
     /** What the reach recorded of the store (`storeSpellings`), which the write narrows. */
     readonly spelling: StoreSpelling | undefined;
+    /** The document's URL (`documentUrlCpp`), which an img's absolute src is read against. */
+    readonly documentUrl: string;
     /** A link's navigation, installed before a link's href is stored (`linkNavigationInstallCpp`). */
     readonly linkNavigation: (engine: string) => string;
 }
@@ -849,6 +933,17 @@ export function uiElementWrite(store: UiElementStore): string | false {
             )
         };`;
     }
+    if ((name === "currentTime" || name === "volume") && isVideo(object))
+        refused(
+            `HTMLVideoElement.${name} writes are not lowered: a video element without a decoder plays nothing.`,
+        );
+    if ((name === "width" || name === "height") && isVideo(object))
+        return `bbl::ui_set_dimension_attribute(${engine}, ${object.cpp}, ${stringLiteral(name)}, ${
+            value.asNumber?.() ??
+            refused(
+                `A store of a value not held as a number to a video's ${name} is not spelled yet.`,
+            )
+        });`;
     // A download anchor: its object URL
     // (`URL.createObjectURL`'s) and its file name.
     if (
@@ -951,10 +1046,10 @@ export function uiElementWrite(store: UiElementStore): string | false {
             ? `static_cast<void>(${order});`
             : `${uiSetTabIndexCpp(engine, object.cpp, order)};`;
     }
-    // An img's src: use the reach-packaged literal when statically known, or
-    // pass the runtime URL string through to the UI element's src attribute.
+    // An img's src: the reach-packaged literal when statically known, else
+    // the run-time URL, its path where it is absolute on the document's origin.
     if (name === "src" && declaresTags(object, ["img"]))
-        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), imageSource && imageSource.literal !== undefined ? stringLiteral(imageSource.literal) : text())};`;
+        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), imageSource?.literal !== undefined ? stringLiteral(imageSource.literal) : `bbl::ui_document_url(${text()}, ${store.documentUrl})`)};`;
     if (name === "innerHTML" && authored !== undefined)
         return authoredMarkupCpp(engine, object.cpp, authored, text);
     if (

@@ -120,11 +120,6 @@ inline void offscreen_fill_rect(const Value& context, double x, double y, double
         pal::retain_canvas_fill_rect(canvas, x, y, w, h, color->alpha == 255);
 }
 
-inline Value image_data_record(Value data, double width, double height) {
-    static const Shape& shape = Shape::literal({"width", "height", "data"});
-    return make_object(shape, {Value(width), Value(height), std::move(data)});
-}
-
 inline Value make_image_data(const Value& first, double second, const Value& third) {
     if (const auto* size = first.get_if<double>()) {
         if (!third.is<Undefined>())

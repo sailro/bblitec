@@ -75,10 +75,10 @@ import {
     fieldLocation,
     fieldValueKind,
     helperStoreCpp,
-    uiTreeReadCpp,
 } from "../compiler/properties.js";
 import {
     uiSetTextCpp,
+    uiTreeReadCpp,
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import { recordAt } from "../compiler/record-access.js";
@@ -268,6 +268,19 @@ export function emitEngineWrite(
                 return `${assign(object.cpp, number())};`;
             case "boolean":
                 return `${assign(object.cpp, recordBoolean(value, name, node))};`;
+            case "string": {
+                const known = generationValue(value.expression);
+                return `${assign(
+                    object.cpp,
+                    typeof known === "string"
+                        ? stringLiteral(known)
+                        : (value.text?.() ??
+                              refuse(
+                                  node,
+                                  `A Web Audio ${name} not held as a string.`,
+                              )),
+                )};`;
+            }
             case "audio-buffer":
                 return `${assign(
                     object.cpp,
@@ -456,7 +469,7 @@ export function emitEngineWrite(
         const resolve = options.native.define("bbl_included_meshes", (each) =>
             includedMeshesDefinition(each, table),
         );
-        return `${recordAt(`${engine()}.lights`, object.cpp)}.included_meshes = ${resolve}(${value.cpp});`;
+        return `${recordAt(`${engine()}.lights`, object.cpp)}.included_meshes = ${resolve}(${value.boxed?.() ?? value.cpp});`;
     }
     if (object.handle === "camera" && name === ENGINE_MEMBER_DISPATCH.target)
         return cameraTargetWrite(

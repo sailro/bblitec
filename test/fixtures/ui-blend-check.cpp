@@ -52,7 +52,8 @@ int main() try {
                 assert(composite.blend == UiBlendMode::Normal || composite.blend == blend);
             frame.operations.insert(frame.operations.begin(),
                                     {pal::UiRenderOperation::Kind::ResetLayer, 0, 0});
-            const auto pixels = pal::snapshot_ui_layer(frame, {}, 0, 0, 0, 128, 128);
+            pal::UiSnapshotScratch scratch;
+            const auto pixels = pal::snapshot_ui_layer(frame, {}, 0, 0, 0, 128, 128, scratch);
             const auto* pixel = &pixels[(32 * 128 + x) * 4];
             for (int i = 0; i < 4; i++)
                 if (std::abs(pixel[i] - expected[i]) > 1) {

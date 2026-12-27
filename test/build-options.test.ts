@@ -368,6 +368,11 @@ test("minimal mode has dedicated MSVC and clang-cl size flags", () => {
     assert.match(block, /set\(BBLITE_LTO_COMPILE \/GL\)/);
     assert.match(block, /\/O1 \/Ob1 \$\{BBLITE_LTO_COMPILE\} \/Gw/);
     assert.match(block, /\/STACK:8388608/);
+    // A shipped Windows application opens without a console window.
+    assert.match(
+        block,
+        /if\(BBLITE_MINSIZE\)\s+target_link_options\(bblite_native PRIVATE \/SUBSYSTEM:WINDOWS \/ENTRY:mainCRTStartup\)/,
+    );
     // Generated units are warning-clean under MSVC too: the lowering emits
     // no unreachable fallthrough for LTCG to report as C4702.
     assert.doesNotMatch(cmake, /\/wd4702/);

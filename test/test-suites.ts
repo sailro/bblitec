@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, resolve, sep } from "node:path";
+import { dirname, posix, resolve, sep } from "node:path";
 import ts from "typescript";
 import { isRelativeSpecifier } from "../src/typescript-module-specifiers.js";
 
@@ -70,4 +70,49 @@ export function testSuites(directory: string): Record<TestSuite, string[]> {
         suites[suite].push(name);
     }
     return suites;
+}
+
+/**
+ * The C++ fixtures of `directory`'s `fixtures` folder no TypeScript file
+ * there names in a string. The file name, its extension optional, names a
+ * fixture; the path from `fixtures`, one in a subfolder; the subfolder's own
+ * path, every source of a CMake project and those beside it that it builds.
+ * Where the file runs fixtures by name (a `run*Fixture(s)` helper, or a
+ * `fixtures/${name}` path of its own), so does the file name without its
+ * `-check`.
+ */
+export function unnamedFixtures(directory: string): string[] {
+    const named = new Set<string>();
+    for (const file of readdirSync(directory)) {
+        if (!file.endsWith(".ts")) continue;
+        const text = readFileSync(resolve(directory, file), "utf8");
+        const composes = /\brun\w*Fixtures?\b|fixtures\/\$\{/.test(text);
+        for (const [, name] of text.matchAll(
+            /(?:["'`]|\bfixtures\/)([\w-]+(?:\/[\w-]+)?)(?:\.cpp)?["'`]/g,
+        )) {
+            named.add(name!);
+            if (composes) named.add(`${name}-check`);
+        }
+    }
+    const fixtures = resolve(directory, "fixtures");
+    for (const name of [...named]) {
+        const project = resolve(fixtures, name, "CMakeLists.txt");
+        if (!existsSync(project)) continue;
+        for (const [, source] of readFileSync(project, "utf8").matchAll(
+            /"\.\.\/([\w-]+)\.cpp"/g,
+        ))
+            named.add(source!);
+    }
+    return readdirSync(fixtures, { recursive: true, encoding: "utf8" })
+        .map((file) => file.replaceAll(sep, posix.sep))
+        .filter((file) => {
+            if (!file.endsWith(".cpp") || named.has(file.slice(0, -4)))
+                return false;
+            const folder = posix.dirname(file);
+            return !(
+                named.has(folder) &&
+                existsSync(resolve(fixtures, folder, "CMakeLists.txt"))
+            );
+        })
+        .sort();
 }

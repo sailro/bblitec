@@ -132,6 +132,17 @@ void check_shader_blocks() {
     block.gather = {{16, 0, 1}};
     assert(!block_is_shared_scene_matrix(block));
 }
+/** A lane that is absent is read ToNumber: undefined is NaN, null zero. */
+void check_absent_uniform_lanes() {
+    const js::Array<std::variant<js::Undefined, js::Null, double>> tagged{0.5, js::Undefined{},
+                                                                          js::Null{}};
+    const auto lanes = make_shader_uniform_input(tagged);
+    assert(lanes.size() == 3 && lanes.load(0) == .5);
+    assert(std::isnan(lanes.load(1)) && lanes.load(2) == 0);
+    const js::Array<std::optional<double>> unchecked{.25, std::nullopt};
+    const auto read = make_shader_uniform_input(unchecked);
+    assert(read.size() == 2 && read.load(0) == .25 && std::isnan(read.load(1)));
+}
 } // namespace bbl::pal
 int main() {
     using namespace bbl;
@@ -180,4 +191,5 @@ int main() {
            engine.meshes[1].transform_version == child_version + 1);
     check_shared_geometry();
     check_shader_blocks();
+    check_absent_uniform_lanes();
 }

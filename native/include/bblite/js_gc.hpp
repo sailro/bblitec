@@ -47,6 +47,7 @@ namespace bbl::js {
 class TraceVisitor;
 namespace gc {
 struct Node;
+class CycleGraph;
 struct Registry {
     std::vector<Node*> nodes;
     /** Registered nodes when the last collection finished; the cadence counts net growth past
@@ -60,10 +61,14 @@ struct Registry {
     unsigned frames_since_collection = 0;
     bool collecting = false;
     std::size_t weak_maps = 0; // Nonempty maps that require ephemeron tracing.
+    /** The collection under way, which learns of every node destroyed between two of its steps. */
+    CycleGraph* graph = nullptr;
     ~Registry() noexcept;
 };
 // Generated JavaScript values belong to the control thread, as Ref counts do.
 inline thread_local Registry registry;
+/** Takes a destroyed node out of the collection under way. */
+BBLITE_GC_INLINE void forget_graph_node(std::uint32_t graph_index) noexcept;
 
 struct Node {
     static constexpr std::uint32_t no_graph_index = ~std::uint32_t{0};
@@ -93,7 +98,11 @@ struct Node {
         linked = false;
         ++registry.total_detachments;
     }
-    virtual ~Node() { detach(); }
+    virtual ~Node() {
+        detach();
+        if (graph_index != no_graph_index) [[unlikely]]
+            forget_graph_node(graph_index);
+    }
     Node(const Node&) = delete;
     Node& operator=(const Node&) = delete;
     virtual void trace(const TraceVisitor&) const = 0;
@@ -101,10 +110,15 @@ struct Node {
     virtual std::size_t owners() const noexcept = 0;
     virtual void pin() noexcept = 0;
     virtual void unpin() noexcept = 0;
-    virtual std::weak_ptr<const void> shared_owner() const noexcept { return {}; }
-    virtual const std::weak_ptr<const void>* shared_owner_ptr() const noexcept { return nullptr; }
-    virtual std::weak_ptr<const void> weak_owner() const noexcept { return shared_owner(); }
-    virtual const void* payload_address() const noexcept { return nullptr; }
+    /** The control block of storage a `shared_ptr` owns; null for a counted node. */
+    virtual const std::weak_ptr<const void>* shared_owner() const noexcept { return nullptr; }
+    /** The identity a weak key names the node by. */
+    virtual std::weak_ptr<const void> weak_owner() const noexcept {
+        const auto* owner = shared_owner();
+        return owner ? *owner : std::weak_ptr<const void>{};
+    }
+    /** The address a `shared_ptr` or weak key to the node holds, if any can exist. */
+    virtual const void* identity_address() const noexcept { return nullptr; }
 };
 
 /** Intrusive single-threaded reference-counted GC node base. */
@@ -129,107 +143,48 @@ struct CountedNode : Node {
     void pin() noexcept override { retain(); }
     void unpin() noexcept override { release(); }
 };
-using SharedNodes = std::vector<std::pair<std::weak_ptr<const void>, Node*>>;
 
 template <typename Ptr>
 [[nodiscard]] inline bool same_shared_owner(const Ptr& ptr, const Node* node) noexcept {
-    if (const auto* id = node->shared_owner_ptr())
-        return !ptr.owner_before(*id) && !id->owner_before(ptr);
-    const auto id = node->shared_owner();
-    return !ptr.owner_before(id) && !id.owner_before(ptr);
+    const auto* id = node->shared_owner();
+    return id && !ptr.owner_before(*id) && !id->owner_before(ptr);
 }
-
-/** Flat open-addressed pointer map (`payload_address() -> Node*`) for O(1) GC edge resolution. */
-struct PayloadMap {
-    struct Slot {
-        const void* key = nullptr;
-        Node* value = nullptr;
-    };
-    std::vector<Slot> slots;
-    std::size_t mask = 0;
-    const std::vector<Node*>* source_nodes = nullptr;
-    mutable SharedNodes fallback_shared;
-    mutable bool fallback_built = false;
-
-    void reset(const std::vector<Node*>& nodes) {
-        std::size_t cap = 64;
-        const std::size_t need = nodes.size() * 2 + 8;
-        while (cap < need)
-            cap <<= 1;
-        slots.assign(cap, Slot{});
-        mask = cap - 1;
-        source_nodes = &nodes;
-        fallback_shared.clear();
-        fallback_built = false;
-    }
-    static std::size_t hash_ptr(const void* ptr) noexcept {
-        std::size_t x = reinterpret_cast<std::uintptr_t>(ptr);
-        x ^= x >> 33;
-        x *= 0xff51afd7ed558ccdULL;
-        x ^= x >> 33;
-        return x;
-    }
-    void insert(const void* key, Node* node) noexcept {
-        if (!key || slots.empty())
-            return;
-        std::size_t i = hash_ptr(key) & mask;
-        while (slots[i].key != nullptr) {
-            if (slots[i].key == key)
-                return;
-            i = (i + 1) & mask;
-        }
-        slots[i] = Slot{key, node};
-    }
-    [[nodiscard]] Node* find(const void* key) const noexcept {
-        if (!key || slots.empty())
-            return nullptr;
-        std::size_t i = hash_ptr(key) & mask;
-        while (slots[i].key != nullptr) {
-            if (slots[i].key == key)
-                return slots[i].value;
-            i = (i + 1) & mask;
-        }
-        return nullptr;
-    }
-    [[nodiscard]] BBLITE_GC_INLINE Node*
-    find_by_owner(const std::weak_ptr<const void>& owner) const;
-};
-
-BBLITE_GC_INLINE Node* find_shared_node(const SharedNodes& shared,
-                                        const std::weak_ptr<const void>& owner);
-BBLITE_GC_INLINE std::size_t collect_ephemerons();
-BBLITE_GC_INLINE std::size_t collect_strong_cycles();
 } // namespace gc
 
 /** Enumerates owning edges; traversing a reference never traverses its payload. */
 class TraceVisitor {
 public:
-    using Edge = void (*)(gc::Node*, void*);
     using Trace = void (*)(const void*, const TraceVisitor&);
     using Erase = void (*)(const void*, const std::weak_ptr<const void>&);
-    struct Discovery {
-        gc::Node* (*shared)(const std::weak_ptr<const void>&, const void*, Trace, void*);
-        void (*weak)(const std::weak_ptr<const void>&, const void*, Trace, const void*, Erase,
-                     void*);
+    /** The collection that records the edges. */
+    class Sink {
+    public:
+        /**
+         * Whether storage outside the registry is traced too. It cannot close a cycle by
+         * itself, but a weak entry's value can reach the entry's key through it.
+         */
+        bool follows_unregistered = false;
+        virtual void edge(gc::Node* node) = 0;
+        /** The registered node an address names, if it does. */
+        [[nodiscard]] virtual gc::Node* node_at(const void* address) const = 0;
+        /** An edge to other shared storage, `trace` being null where its type is not known. */
+        virtual void shared(const std::weak_ptr<const void>& owner, const void* value,
+                            Trace trace) = 0;
+        virtual void weak(const std::weak_ptr<const void>& key, const void* value, Trace trace,
+                          const void* owner, Erase erase) = 0;
+
+    protected:
+        ~Sink() = default;
     };
-    TraceVisitor(const gc::SharedNodes& shared, Edge edge, void* state = nullptr,
-                 const Discovery* discovery = nullptr, const gc::PayloadMap* payloads = nullptr)
-        : shared_(shared), edge_(edge), state_(state), discovery_(discovery), payloads_(payloads) {}
-    void edge(gc::Node* node) const {
-        if (node)
-            edge_(node, state_);
-    }
+    explicit TraceVisitor(Sink& sink) : sink_(sink) {}
     void reference(gc::Node* node) const {
-        if (node && (node->linked || discovery_))
-            edge(node);
+        if (node && (node->linked || sink_.follows_unregistered))
+            sink_.edge(node);
     }
     template <typename T>
     void ephemeron(const std::weak_ptr<const void>& key, const T& value, const void* owner,
                    Erase erase) const {
-        if (discovery_)
-            discovery_->weak(key, std::addressof(value), trace_value<T>, owner, erase, state_);
-        else
-            (*this)(value);
+        sink_.weak(key, std::addressof(value), trace_value<T>, owner, erase);
     }
     template <typename T> void operator()(const T& value) const {
         if constexpr (requires { gc_trace_edges(value, *this); }) {
@@ -245,35 +200,19 @@ public:
             return;
         if constexpr (requires { value->gc_bound_node(); }) {
             if (auto* node = value->gc_bound_node(); node && gc::same_shared_owner(value, node)) {
-                edge(node);
+                sink_.edge(node);
                 return;
             }
         }
-        if (payloads_) {
-            if (auto* node = payloads_->find(static_cast<const void*>(value.get()));
-                node && gc::same_shared_owner(value, node)) {
-                edge(node);
-                return;
-            }
+        if (auto* node = sink_.node_at(static_cast<const void*>(value.get()));
+            node && gc::same_shared_owner(value, node)) {
+            sink_.edge(node);
+            return;
         }
-        const std::weak_ptr<const void> owner(value);
-        if (payloads_) {
-            if (auto* node = payloads_->find_by_owner(owner)) {
-                edge(node);
-                return;
-            }
-        } else if (!shared_.empty()) {
-            if (auto* node = gc::find_shared_node(shared_, owner)) {
-                edge(node);
-                return;
-            }
-        }
-        if (discovery_) {
-            Trace trace = nullptr;
-            if constexpr (!std::is_void_v<T> && requires { sizeof(T); })
-                trace = trace_value<T>;
-            edge(discovery_->shared(owner, value.get(), trace, state_));
-        }
+        Trace trace = nullptr;
+        if constexpr (!std::is_void_v<T> && requires { sizeof(T); })
+            trace = trace_value<T>;
+        sink_.shared(value, value.get(), trace);
     }
     template <typename T> void operator()(const std::weak_ptr<T>&) const {}
     template <typename T> void operator()(const std::optional<T>& value) const {
@@ -346,11 +285,7 @@ private:
     void trace_tuple(const T& value, std::index_sequence<I...>) const {
         (trace_tuple_field<I>(value), ...);
     }
-    const gc::SharedNodes& shared_;
-    Edge edge_;
-    void* state_;
-    const Discovery* discovery_;
-    const gc::PayloadMap* payloads_;
+    Sink& sink_;
 };
 
 namespace gc {
@@ -426,11 +361,8 @@ template <typename T> struct SharedBlock final : Node {
     }
     void pin() noexcept override { retained = identity.lock(); }
     void unpin() noexcept override { auto release = std::move(retained); }
-    std::weak_ptr<const void> shared_owner() const noexcept override { return identity; }
-    const std::weak_ptr<const void>* shared_owner_ptr() const noexcept override {
-        return &identity;
-    }
-    const void* payload_address() const noexcept override { return std::addressof(value); }
+    const std::weak_ptr<const void>* shared_owner() const noexcept override { return &identity; }
+    const void* identity_address() const noexcept override { return std::addressof(value); }
 };
 } // namespace gc
 
@@ -893,7 +825,7 @@ BBLITE_GC_INLINE std::size_t managed_node_count() noexcept;
 
 /**
  * Periodically collects unreachable cycles at a frame boundary using a heap-scaled
- * growth threshold and bounded cadence.
+ * growth threshold and bounded cadence. A large heap is surveyed a slice per frame.
  */
 BBLITE_GC_INLINE void collect_at_frame_boundary();
 

@@ -1,51 +1,23 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
 import test from "node:test";
 import { jsonArray, jsonNumbers, jsonObject } from "./json.js";
-import HavokPhysics from "@babylonjs/havok";
 import type { Vector3 } from "@babylonjs/havok";
 import {
-    nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
-    physicsBulletSiblingSources,
-    runNativeFixtureCompiler,
+    runBulletFixture,
 } from "./native-fixture.js";
+import { loadPinnedHavok } from "./pinned-havok.js";
 
 const tools = optionalNativeFixtureTools();
 test(
     "teleport retains zero kinematic velocity and capsule box queries preserve rounded features",
     { skip: !tools },
     async () => {
-        const directory = resolve("artifacts/physics-pose-query");
-        mkdirSync(directory, { recursive: true });
-        const executable = join(directory, "check.exe");
-        runNativeFixtureCompiler(tools!, [
-            "/O2",
-            "/DBBLITE_HAS_PHYSICS_CHARACTER=1",
-            `/Fo:${directory}\\`,
-            `/Fe:${executable}`,
-            "/I",
-            "native/src",
-            `/external:I${nativeFixtureVcpkgRoot}/include/bullet`,
-            "test/fixtures/physics-pose-query-check.cpp",
-            ...physicsBulletSiblingSources,
-            "/link",
-            `/LIBPATH:${nativeFixtureVcpkgRoot}/lib`,
-            "BulletDynamics.lib",
-            "BulletCollision.lib",
-            "LinearMath.lib",
-        ]);
         const captured = jsonObject(
             JSON.parse(
-                execFileSync(executable, {
-                    encoding: "utf8",
-                    env: {
-                        ...tools!.environment,
-                        PATH: `${nativeFixtureVcpkgRoot}/bin;${tools!.environment.PATH ?? ""}`,
-                    },
+                runBulletFixture(tools!, "physics-pose-query", {
+                    flags: ["/DBBLITE_HAS_PHYSICS_CHARACTER=1"],
                 }),
             ),
         );
@@ -57,14 +29,7 @@ test(
                 jsonArray(row).map(jsonNumbers),
             ),
         };
-        const require = createRequire(import.meta.url);
-        const hp = await HavokPhysics({
-            wasmBinary: new Uint8Array(
-                readFileSync(
-                    require.resolve("@babylonjs/havok/lib/esm/HavokPhysics.wasm"),
-                ),
-            ).buffer,
-        });
+        const hp = await loadPinnedHavok();
         const expected: typeof actual = { teleports: [], boxQueries: [] };
         for (const dt of [1 / 60, 1 / 120, 1 / 240]) {
             const world = hp.HP_World_Create()[1],
@@ -198,7 +163,7 @@ test(
             }),
         );
         writeFileSync(
-            join(directory, "comparison.json"),
+            "artifacts/physics-pose-query-check/comparison.json",
             JSON.stringify({ actual, expected, errors }, null, 2),
         );
         assert(

@@ -242,7 +242,6 @@ import {
     knownOptionRecord,
     literalOf,
     localInitializer,
-    nestedBlocks,
     numberLanes,
     objectField,
     objectFields,
@@ -265,7 +264,7 @@ import {
 import type { IrBlock, IrExpression, IrLocal, IrStatement } from "./model.js";
 import { refuse } from "./refusal.js";
 import { closedGenerationValue, liftedUniformName } from "./shader-builders.js";
-import { walker } from "./walk.js";
+import { nestedBlocks, walker } from "./walk.js";
 
 /** A typed uniform of a shader material whose default only the run knows (`sceneShaderMaterial`). */
 export interface RuntimeShaderDefault {
@@ -2121,13 +2120,7 @@ export function uniformSlotWrite(
             ),
             (engine, [target, , value]) => {
                 const targetCpp = materialHandleCpp(target);
-                if (
-                    !lanes &&
-                    value &&
-                    slot.count > 1 &&
-                    !value.elements?.() &&
-                    (!typedLanes || !value.lanes)
-                ) {
+                if (!lanes && value && slot.count > 1 && !value.elements?.()) {
                     const fallback = value.lanes?.(slot.count) ?? undefined;
                     if (fallback) {
                         return shaderUniformSlotWriteCpp(
@@ -3966,18 +3959,25 @@ function nodeMaterialTextureNames(
     });
 }
 
-export function sceneEnvironment(
+/**
+ * What a scene's environment is so far, or each scene's of the program
+ * where `scene` may be any of them (`scenes.map(loadEnvironment)`).
+ */
+export function sceneEnvironments(
     state: ReachState,
     scene: Reached | undefined,
     node: ts.Node,
-): { textured: boolean; rotated: boolean } {
-    if (scene?.kind !== "scene")
+): { textured: boolean; rotated: boolean }[] {
+    const scenes = scene?.kind === "scene" ? [scene] : state.scenes;
+    if (scenes.length === 0)
         return refuse(node, "A scene the engine reach does not know.");
-    const known = state.environments.get(scene.value);
-    if (known) return known;
-    const fresh = { textured: false, rotated: false };
-    state.environments.set(scene.value, fresh);
-    return fresh;
+    return scenes.map(({ value }) => {
+        const known = state.environments.get(value);
+        if (known) return known;
+        const fresh = { textured: false, rotated: false };
+        state.environments.set(value, fresh);
+        return fresh;
+    });
 }
 
 /** A visible textured environment skybox a scene loads: refused after its rotation. */
@@ -3987,9 +3987,10 @@ export function texturedSkybox(
     node: ts.Node,
     refusal: string,
 ): void {
-    const environment = sceneEnvironment(state, scene, node);
-    if (environment.rotated) refuse(node, refusal);
-    environment.textured = true;
+    for (const environment of sceneEnvironments(state, scene, node)) {
+        if (environment.rotated) refuse(node, refusal);
+        environment.textured = true;
+    }
 }
 
 /**

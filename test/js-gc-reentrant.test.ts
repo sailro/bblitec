@@ -31,6 +31,11 @@ for (const [name, fixture, expected] of [
         "gc-ephemerons: ok",
     ],
     [
+        "GC surveys a large heap over frames while the program changes it",
+        "js-gc-survey-check",
+        "gc-survey: ok",
+    ],
+    [
         "GC shared storage preserves alignment and refuses allocation size overflow",
         "js-gc-allocation-check",
         "gc-allocation: ok",

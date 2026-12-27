@@ -1,11 +1,12 @@
 #define main generated_main
 #include "../../artifacts/dom-input/program.hpp"
 #undef main
-#include "../../artifacts/dom-input/focus.hpp"
+#include "../../artifacts/dom-input/scene.hpp"
 #include "pal_ui_rml.cpp"
 #include "pal_platform_events.hpp"
 #include "finger-events.hpp"
 #include <cassert>
+#include <cstdio>
 
 namespace bbl::pal {
 std::string asset_path(std::string_view) {
@@ -17,23 +18,146 @@ Engine& window_document_engine() {
     static Engine document;
     return document;
 }
-int run_window_application(WorkerEntry initialize, EngineOptions) {
-    const js::RealmScope scope;
-    EventLoop loop;
-    WorkerRealm realm(loop);
-    loop.run([&] { initialize(realm); });
-    return 0;
-}
 } // namespace bbl::pal
+// The host drives the page while its realm lives.
+void drive_page();
+#define FIXTURE_APPLICATION_READY drive_page
+#include "realm-application-fixture.hpp"
 
-int main() {
+namespace {
+/** The program's text control: its physical edits, and the move it keeps and dispatches again. */
+void text_control(bbl::Engine& engine, bbl::pal::UiRmlRuntime& runtime) {
     using namespace bbl;
-    assert(SDL_Init(SDL_INIT_VIDEO));
-    SDL_Window* window = SDL_CreateWindow("DOM input fixture", 640, 480, SDL_WINDOW_HIDDEN);
-    assert(window);
+    const auto physical = ui_get_element_by_id(engine, "physical");
+    const auto projected = [&](UiElementHandle handle) {
+        return runtime.projected_elements.at(handle.value).element;
+    };
+    auto* control = rmlui_dynamic_cast<Rml::ElementFormControl*>(projected(physical));
+    assert(control);
+    control->SetValue("native");
+    control->DispatchEvent("change", {});
+    // The Document's capture listener reads the edited value before the control's own listeners.
+    assert(ui_get_attribute(engine, physical, "data-order") == "DIC");
+    const auto dispatch = [&](PlatformMouseEvent event, const char* type) {
+        dispatch_dom_pointer(engine,
+                             dom_event(std::move(event), type, dom_ui_path(engine, physical)));
+    };
+    dispatch({.client_x = 77, .pointer_id = 15}, "pointermove");
+    dispatch({}, "pointerup");
+    assert(ui_get_attribute(engine, physical, "data-retained") == "yes");
+    dispatch({.delta_y = 100}, "wheel");
+    assert(ui_get_attribute(engine, physical, "data-wheel") == "1");
+    // A selection takes the focused control's whole value in its projection.
+    const auto field = ui_get_element_by_id(engine, "field");
+    ui_focus(engine, field);
+    ui_select_text(engine, field);
+    pal::update_ui_rml_runtime(runtime, 640, 480);
+    auto* input = rmlui_dynamic_cast<Rml::ElementFormControlInput*>(projected(field));
+    assert(input);
+    int start = -1, end = -1;
+    Rml::String selected;
+    input->GetSelection(&start, &end, &selected);
+    assert(start == 0 && end == 5 && selected == "hello");
+}
+
+bbl::UiElementHandle place(bbl::Engine& engine, const char* tag, const char* style) {
+    const auto element = bbl::ui_create_element(engine, tag);
+    bbl::ui_set_attribute(engine, element, "style", std::string("position:absolute;") + style);
+    bbl::ui_append_to_root(engine, element);
+    return element;
+}
+
+/** The topmost element under a point, whatever its pointer events and listeners. */
+void element_from_point(SDL_Window* window) {
+    using namespace bbl;
+    Engine engine;
+    const auto at = [&](double x, double y) { return ui_element_from_point(engine, x, y); };
+    const auto throws = [&]<class Error>(std::type_identity<Error>, double x) {
+        try {
+            static_cast<void>(at(x, 5));
+        } catch (const Error&) {
+            return true;
+        }
+        return false;
+    };
+    pal::update_engine_canvas_metrics(engine, 640, 480, 1, 1);
+    const auto panel = place(engine, "div", "left:20px;top:20px;width:200px;height:80px");
+    const auto button = place(engine, "button", "left:20px;top:20px;width:80px;height:40px");
+    place(engine, "div", "left:20px;top:20px;width:200px;height:80px;pointer-events:none");
+    on_dom_pointer(engine, DomEventTarget::node(button.value), "click", 1,
+                   [](const PlatformMouseEvent&) {});
+    // No display has laid the document out yet.
+    assert(throws(std::type_identity<std::logic_error>{}, 40));
+    pal::UiRmlRuntime runtime(engine, window, 640, 480);
+    pal::update_ui_rml_runtime(runtime, 640, 480);
+    assert(at(40, 40) == DomEventTarget::node(button.value));
+    assert(at(150, 60) == DomEventTarget::node(panel.value));
+    // The canvas is the page's background; without one the root element answers.
+    assert(at(300, 300) == DomEventTarget::canvas());
+    engine.dom_input->canvas_background = false;
+    assert(at(300, 300) ==
+           DomEventTarget::node(ui_document_root(engine, UiDocumentPart::Html).value));
+    engine.dom_input->canvas_background = true;
+    // Outside the viewport there is no element; its far edges are inside.
+    assert(!at(-1, 5) && !at(5, -1) && !at(641, 5) && !at(5, 481));
+    assert(at(640, 480) == DomEventTarget::canvas());
+    assert(throws(std::type_identity<js::NamedError>{}, std::numeric_limits<double>::quiet_NaN()));
+}
+
+/** An on<event> handler keeps its first position when replaced, and null removes it. */
+void event_handlers(SDL_Window* window) {
+    using namespace bbl;
+    Engine engine;
+    pal::update_engine_canvas_metrics(engine, 640, 480, 1, 1);
+    const auto button = place(engine, "button",
+                              "left:0;top:0;width:80px;height:40px;padding:4px;"
+                              "border:3px solid black;box-sizing:content-box");
+    const auto target = DomEventTarget::node(button.value);
+    std::string order;
+    int clicks = 0;
+    const auto listen = [&](std::size_t identity, auto callback) {
+        on_dom_pointer(engine, target, "click", identity,
+                       [callback](const PlatformMouseEvent&) { callback(); });
+    };
+    const auto handle = [&](auto callback) {
+        set_dom_pointer_handler(engine, target, "click",
+                                [callback](const PlatformMouseEvent&) { callback(); });
+    };
+    listen(1, [&] { order += 'A'; });
+    // Each handler replaces or removes itself during its own dispatch.
+    handle([&] {
+        order += 'H';
+        handle([&] {
+            order += 'I';
+            set_dom_pointer_handler(engine, target, "click", {});
+        });
+    });
+    listen(2, [&] {
+        order += 'B';
+        if (++clicks == 3)
+            handle([&] { order += 'J'; });
+    });
+    for (const char* expected : {"AHB", "AIB", "AB", "ABJ"}) {
+        order.clear();
+        ui_click(engine, button);
+        assert(order == expected);
+    }
+    pal::UiRmlRuntime runtime(engine, window, 640, 480);
+    static_cast<void>(ui_get_client_rect(engine, button));
+    pal::update_ui_rml_runtime(runtime, 640, 480);
+    const auto& rect = ui_element(engine, button).client_rect;
+    assert(rect.width == 88 && rect.height == 48);
+    assert(rect.offset_width == 94 && rect.offset_height == 54);
+}
+} // namespace
+
+SDL_Window* fixture_window = nullptr;
+
+void drive_page() {
+    using namespace bbl;
+    SDL_Window* window = fixture_window;
     {
         auto& engine = pal::window_document_engine();
-        assert(generated_main() == 0);
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
         pal::update_ui_rml_runtime(runtime, 640, 480);
         const auto button = ui_get_element_by_id(engine, "button"),
@@ -134,6 +258,17 @@ int main() {
         assert(!send(down));
         assert(!send(up));
         assert(clicks == 1);
+        text_control(engine, runtime);
+        // The Window's visibility is dispatched once per change.
+        const auto order = ui_element(engine, log).text;
+        for (const auto type :
+             {SDL_EVENT_WINDOW_MINIMIZED, SDL_EVENT_WINDOW_HIDDEN, SDL_EVENT_WINDOW_RESTORED}) {
+            SDL_Event shown{};
+            shown.type = type;
+            pal::handle_platform_event(shown, engine);
+            assert(engine.document_hidden == (type != SDL_EVENT_WINDOW_RESTORED));
+        }
+        assert(ui_element(engine, log).text == order + "VV");
         runtime.resizing = log;
         pal::end_withheld_ui_press(engine, down);
         assert(runtime.resizing.value == log.value);
@@ -358,6 +493,19 @@ int main() {
         assert(downs == 2 &&
                cancels == 0); // Raw canvas multi-touch remains available without wheel adaptation.
     }
-    SDL_DestroyWindow(window);
+    element_from_point(window);
+    event_handlers(window);
+}
+
+int main() try {
+    assert(SDL_Init(SDL_INIT_VIDEO));
+    fixture_window = SDL_CreateWindow("DOM input fixture", 640, 480, SDL_WINDOW_HIDDEN);
+    assert(fixture_window);
+    assert(generated_main() == 0);
+    SDL_DestroyWindow(fixture_window);
     SDL_Quit();
+    return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
 }

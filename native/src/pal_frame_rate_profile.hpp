@@ -11,7 +11,8 @@ namespace bbl::pal {
 
 /**
  * Wall time between completed frames, including event handling and presentation. `label` names the
- * frames counted: `fps` for an engine's, `ui-fps` for the page's.
+ * frames counted: `fps` for an engine's, `ui-fps` for the page's changes, `window-fps` for all the
+ * window shows.
  */
 class FrameRateProfile {
     const char* label_;

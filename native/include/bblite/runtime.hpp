@@ -16,6 +16,7 @@
 #include <bblite/gpu_sampler.hpp>
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -3825,11 +3826,14 @@ struct MeshRecord {
      * `worldMatrixVersion`. Both read through the program's own property
      * access; the world composes under `provider_world()` and
      * `refresh_world_matrix_providers` polls `provider_version()`. The
-     * identity is the object's, for the setter's unchanged-parent return.
+     * identity is the object's, for the setter's unchanged-parent return;
+     * `provider_object` is the program's own object (an `ir::Value`), what
+     * `mesh.parent` reads back, none for a camera.
      */
     std::function<std::array<float, 16>()> provider_world;
     std::function<double()> provider_version;
     const void* provider_identity = nullptr;
+    std::shared_ptr<const void> provider_object;
     std::optional<double> provider_seen_version;
     /** The provider's world read when its version last moved (the pin's cached world). */
     std::optional<std::array<float, 16>> provider_world_snapshot;
@@ -5413,200 +5417,8 @@ struct UiSelectorStep {
     UiSelectorRelation relation;
     std::vector<UiSelectorTest> tests;
 };
-/** Parses a CSS selector list (comma-separated compound selectors with combinators, tag/id/class/attribute/pseudo tests) at run time. */
-inline std::vector<std::vector<UiSelectorStep>> parse_ui_selector_list(const std::string& raw) {
-    std::vector<std::vector<UiSelectorStep>> out;
-    const std::size_t n = raw.size();
-    std::size_t i = 0;
-    auto skip_ws = [&]() {
-        while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r' ||
-                         raw[i] == '\f')) {
-            ++i;
-        }
-    };
-    auto is_ident = [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-               c == '-' || c == '_' || static_cast<unsigned char>(c) >= 0x80;
-    };
-    auto read_ident = [&]() {
-        std::string s;
-        while (i < n && is_ident(raw[i])) {
-            s.push_back(raw[i++]);
-        }
-        return s;
-    };
-    auto to_lower = [](std::string s) {
-        for (char& c : s) {
-            if (c >= 'A' && c <= 'Z')
-                c = static_cast<char>(c - 'A' + 'a');
-        }
-        return s;
-    };
-    while (i < n) {
-        skip_ws();
-        if (i >= n)
-            break;
-        std::vector<UiSelectorStep> chain;
-        UiSelectorRelation next_rel = UiSelectorRelation::Self;
-        while (i < n && raw[i] != ',') {
-            UiSelectorStep step{next_rel, {}};
-            bool consumed_any = false;
-            while (i < n && raw[i] != ',' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' &&
-                   raw[i] != '\r' && raw[i] != '>' && raw[i] != '+' && raw[i] != '~') {
-                const char c = raw[i];
-                if (c == '*') {
-                    ++i;
-                    consumed_any = true;
-                } else if (c == '#') {
-                    ++i;
-                    step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Id, read_ident(), {}});
-                    consumed_any = true;
-                } else if (c == '.') {
-                    ++i;
-                    step.tests.push_back(
-                        UiSelectorTest{UiSelectorTestKind::Class, read_ident(), {}});
-                    consumed_any = true;
-                } else if (c == '[') {
-                    ++i;
-                    skip_ws();
-                    std::string attr = to_lower(read_ident());
-                    skip_ws();
-                    if (i < n && raw[i] == '=') {
-                        ++i;
-                        skip_ws();
-                        std::string val;
-                        if (i < n && (raw[i] == '"' || raw[i] == '\'')) {
-                            const char q = raw[i++];
-                            while (i < n && raw[i] != q) {
-                                if (raw[i] == '\\' && i + 1 < n) {
-                                    ++i;
-                                }
-                                val.push_back(raw[i++]);
-                            }
-                            if (i < n && raw[i] == q)
-                                ++i;
-                        } else {
-                            while (i < n && raw[i] != ']' && raw[i] != ' ' && raw[i] != '\t') {
-                                val.push_back(raw[i++]);
-                            }
-                        }
-                        skip_ws();
-                        if (i < n && raw[i] == ']')
-                            ++i;
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Equals,
-                                                            std::move(attr), std::move(val)});
-                    } else {
-                        while (i < n && raw[i] != ']')
-                            ++i;
-                        if (i < n && raw[i] == ']')
-                            ++i;
-                        step.tests.push_back(
-                            UiSelectorTest{UiSelectorTestKind::Attribute, std::move(attr), {}});
-                    }
-                    consumed_any = true;
-                } else if (c == ':') {
-                    ++i;
-                    if (i < n && raw[i] == ':')
-                        ++i;
-                    const std::string pseudo = to_lower(read_ident());
-                    std::string arg;
-                    if (i < n && raw[i] == '(') {
-                        int depth = 1;
-                        ++i;
-                        while (i < n && depth > 0) {
-                            if (raw[i] == '(')
-                                ++depth;
-                            else if (raw[i] == ')')
-                                --depth;
-                            if (depth > 0)
-                                arg.push_back(raw[i]);
-                            ++i;
-                        }
-                    }
-                    if (pseudo == "hover")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Hover, {}, {}});
-                    else if (pseudo == "active")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Active, {}, {}});
-                    else if (pseudo == "focus")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Focus, {}, {}});
-                    else if (pseudo == "focus-visible")
-                        step.tests.push_back(
-                            UiSelectorTest{UiSelectorTestKind::FocusVisible, {}, {}});
-                    else if (pseudo == "focus-within")
-                        step.tests.push_back(
-                            UiSelectorTest{UiSelectorTestKind::FocusWithin, {}, {}});
-                    else if (pseudo == "disabled")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Disabled, {}, {}});
-                    else if (pseudo == "checked")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Checked, {}, {}});
-                    else if (pseudo == "root")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Root, {}, {}});
-                    else if (pseudo == "empty")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Empty, {}, {}});
-                    else if (pseudo == "scope")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::Scope, {}, {}});
-                    else if (pseudo == "only-child")
-                        step.tests.push_back(UiSelectorTest{UiSelectorTestKind::OnlyChild, {}, {}});
-                    else if (pseudo == "only-of-type")
-                        step.tests.push_back(
-                            UiSelectorTest{UiSelectorTestKind::OnlyOfType, {}, {}});
-                    else if (pseudo == "first-child")
-                        step.tests.push_back(
-                            UiSelectorTest{UiSelectorTestKind::NthChild, {}, {}, {}, 0, 1});
-                    else if (pseudo == "last-child")
-                        step.tests.push_back(
-                            UiSelectorTest{UiSelectorTestKind::NthLastChild, {}, {}, {}, 0, 1});
-                    else if (pseudo == "not")
-                        step.tests.push_back(UiSelectorTest{
-                            UiSelectorTestKind::Not, {}, {}, parse_ui_selector_list(arg)});
-                    else if (pseudo == "is")
-                        step.tests.push_back(UiSelectorTest{
-                            UiSelectorTestKind::Is, {}, {}, parse_ui_selector_list(arg)});
-                    else if (pseudo == "where")
-                        step.tests.push_back(UiSelectorTest{
-                            UiSelectorTestKind::Where, {}, {}, parse_ui_selector_list(arg)});
-                    consumed_any = true;
-                } else if (is_ident(c)) {
-                    step.tests.push_back(
-                        UiSelectorTest{UiSelectorTestKind::Tag, to_lower(read_ident()), {}});
-                    consumed_any = true;
-                } else {
-                    ++i;
-                    break;
-                }
-            }
-            if (consumed_any)
-                chain.push_back(std::move(step));
-            const bool saw_ws =
-                i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r');
-            skip_ws();
-            if (i >= n || raw[i] == ',')
-                break;
-            if (raw[i] == '>') {
-                next_rel = UiSelectorRelation::Child;
-                ++i;
-                skip_ws();
-            } else if (raw[i] == '+') {
-                next_rel = UiSelectorRelation::Next;
-                ++i;
-                skip_ws();
-            } else if (raw[i] == '~') {
-                next_rel = UiSelectorRelation::Following;
-                ++i;
-                skip_ws();
-            } else if (saw_ws) {
-                next_rel = UiSelectorRelation::Descendant;
-            } else {
-                break;
-            }
-        }
-        if (!chain.empty())
-            out.push_back(std::move(chain));
-        if (i < n && raw[i] == ',')
-            ++i;
-    }
-    return out;
-}
+#include <bblite/runtime/ui-selector-parser.hpp>
+
 enum class UiGeneratedPart : std::uint8_t { None, Before, After, Placeholder };
 enum class UiContentPartKind : std::uint8_t { Text, Attribute };
 struct UiContentPart {
@@ -5866,6 +5678,8 @@ struct UiElementRecord {
     std::uint64_t text_revision = 0;
     /** Static markup assigned through the reached element.innerHTML surface. */
     std::string inner_rml;
+    /** Its parsed innerHTML had comments, which its children leave out. */
+    bool omits_comments = false;
     FlatStringMap<std::string> attributes;
     /** The element's attribute list order: first added first, a removal drops its name. */
     std::vector<std::string> attribute_order;
@@ -6150,6 +5964,7 @@ struct BrowserFileRecord {
         storage->resize(bytes.size(), selected_bytes.size());
         bytes.swap(selected_bytes);
         display_name.swap(selected_display_name);
+        projection.reset();
     }
 
     [[nodiscard]] bool belongs_to(const std::shared_ptr<BrowserFileStorage>& owner) const noexcept {
@@ -6158,6 +5973,8 @@ struct BrowserFileRecord {
 
     std::vector<std::uint8_t> bytes;
     std::string display_name;
+    /** The program's FileList of this selection (`project_once`). */
+    mutable std::any projection;
 
 private:
     std::shared_ptr<BrowserFileStorage> storage;
@@ -10396,6 +10213,7 @@ inline void clear_mesh_world_matrix_provider(MeshRecord& record) {
     record.provider_world = {};
     record.provider_version = {};
     record.provider_identity = nullptr;
+    record.provider_object.reset();
     record.provider_seen_version.reset();
     record.provider_world_snapshot.reset();
 }

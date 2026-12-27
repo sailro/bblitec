@@ -1,5 +1,5 @@
 // HTMLAudioElement playback over the real LabSound PAL, rendered offline
-// between its calls (test/media-element-audio.test.ts runs it): an unrouted
+// between its calls (test/audio-capture.test.ts runs it): an unrouted
 // element plays to its session's default output and moves into the graph
 // when routed; a packaged ramp (sample value = position in seconds) plays,
 // pauses, resumes, seeks, ends and loops through createMediaElementSource;
@@ -7,6 +7,7 @@
 // application's shape. Prints one line per step.
 
 #include "pal_audio_labsound.cpp"
+#include "pal_audio_labsound_media.cpp"
 #include "labsound-fixture.hpp"
 
 #include <bblite/pal_event_loop.hpp>

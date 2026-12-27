@@ -480,6 +480,16 @@ public:
             helper.get();
         claims_->rethrow_failure();
     }
+    /**
+     * In place of `get`: the indices no worker claimed run here rather than wait behind the
+     * workers' queue, then the claimed ones end. A worker that had not started is withdrawn,
+     * and `finished` then does not run.
+     */
+    void finish() {
+        claims_->drain();
+        helpers_.clear();
+        claims_->rethrow_failure();
+    }
 
 private:
     // A worker runs it after publishing its result, so it holds none of the job's captures:

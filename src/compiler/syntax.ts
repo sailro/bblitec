@@ -116,6 +116,14 @@ export function unwrapTypePreserving(expression: ts.Expression): ts.Expression {
     return current;
 }
 
+/** Strip `!` too, where the value is tested for the absence it denies. */
+export function unwrapNonNull(expression: ts.Expression): ts.Expression {
+    let current = unwrapTypePreserving(expression);
+    while (ts.isNonNullExpression(current))
+        current = unwrapTypePreserving(current.expression);
+    return current;
+}
+
 /** Whether a node is grouping parentheses, which group without changing value or type. */
 export function isGroupingParentheses(
     node: ts.Node,

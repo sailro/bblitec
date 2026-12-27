@@ -170,6 +170,8 @@ public:
         return id;
     }
     void replace(CloneId id, CloneNode node) { nodes_.at(id) = std::move(node); }
+    /** A written node, for the identity it is really of (`replace`). */
+    [[nodiscard]] CloneNode take(CloneId id) { return std::move(nodes_.at(id)); }
 
     /** Reserve before traversing fields, preserving repeated and cyclic edges. */
     std::pair<CloneId, bool> remember(const void* identity,

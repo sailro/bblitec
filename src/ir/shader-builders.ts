@@ -170,7 +170,7 @@ export function closedBuilder(value: IrExpression):
         call.arguments.some((argument) => argument.spread)
     )
         return undefined;
-    const declaration = moduleScopeFunction(fn.declaration);
+    const declaration = moduleScopeFunction(ts.getOriginalNode(fn.declaration));
     if (
         !declaration ||
         fn.async ||

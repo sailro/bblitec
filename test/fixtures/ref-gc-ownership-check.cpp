@@ -17,12 +17,16 @@ std::size_t live_allocations() {
 }
 
 template <typename T> gc::Node* node_of(const Ref<T>& value) {
-    gc::Node* node = nullptr;
-    const gc::SharedNodes shared;
-    value.gc_trace(TraceVisitor(
-        shared, [](gc::Node* edge, void* output) { *static_cast<gc::Node**>(output) = edge; },
-        &node));
-    return node;
+    struct Edge final : TraceVisitor::Sink {
+        gc::Node* node = nullptr;
+        void edge(gc::Node* target) override { node = target; }
+        gc::Node* node_at(const void*) const override { return nullptr; }
+        void shared(const std::weak_ptr<const void>&, const void*, TraceVisitor::Trace) override {}
+        void weak(const std::weak_ptr<const void>&, const void*, TraceVisitor::Trace, const void*,
+                  TraceVisitor::Erase) override {}
+    } sink;
+    value.gc_trace(TraceVisitor(sink));
+    return sink.node;
 }
 
 void check_registry() {

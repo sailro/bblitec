@@ -57,7 +57,8 @@ Paths are relative to `generated/<id>/`.
 | `frontend.ts` | Checked TypeScript program to IR |
 | `engine.ts` | Generation folds: helper inlining, generation-time values, the browser host |
 | `engine-reach.ts`, `engine-reach-*.ts`, `engine-dispatch.ts` | Engine reach (features, scene records, assets) across state (`engine-reach-state.ts`), walkers (`engine-reach-walk.ts`), UI/DOM (`engine-reach-ui.ts`), materials/targets (`engine-reach-materials.ts`), member stores (`engine-reach-members.ts`), and render/scene operations (`engine-reach-ops-{render,scene}.ts`), plus typed reach/emission dispatch keys |
-| `storage.ts`, `storage-*.ts` | Whole-program storage: flow (`storage-flow.ts`), representations (`storage-representations.ts`), native allocation/field/use analysis (`storage-natives.ts`, `storage-native-fields.ts`, `storage-native-uses.ts`), shared types (`storage-types.ts`) |
+| `specialize.ts`, `copied-rows.ts`, `rest-tuples.ts`, `response-documents.ts`, `iterated-entries.ts`, `dictionary-literals.ts`, `direct-callbacks.ts`, `literal-proxies.ts`, `defined-properties.ts`, `literal-accessors.ts`, `settled-promises.ts` | IR rewrites before storage, in this order: each spells one construct as another storage already knows (its header says which). `created-functions.ts` makes their functions, `tested-reads.ts` types what a test proves |
+| `storage.ts`, `storage-*.ts` | Whole-program storage: flow (`storage-flow.ts`), representations (`storage-representations.ts`), the kinds a value may be of beside its type's (`storage-kinds.ts`), native allocation/field/use analysis (`storage-natives.ts`, `storage-native-fields.ts`, `storage-native-uses.ts`), places holding dynamic values (`storage-opaque.ts`), enumeration order (`storage-key-order.ts`), shared types (`storage-types.ts`) |
 | `emit-cpp.ts`, `emit-engine.ts`, `emit-engine-*.ts`, `emit-dom.ts`, `intrinsics.ts` | C++ emission; coordinated engine args/calls/reads/writes (`emit-engine-{args,calls,reads,writes}.ts`), document, and library operations |
 | `refusal.ts` | Refusals at a construct's site |
 | `compile.ts` | Entry (`compileIrSource`) and compile result |
@@ -68,6 +69,7 @@ Paths are relative to `generated/<id>/`.
 - Whole-program storage (`src/ir/storage.ts`, `ir_runtime.hpp`) assigns every value and place an `IrRepresentation`:
   - **Primitives**: exact `number`, `string`, `boolean`, and `bigint` values are held unboxed. Places admitting one absent value (`null` or `undefined`, not both) hold `std::optional` (or a nullable native struct reference).
   - **Native representations**: engine `handle` and `resource` values, plus allocations whose every use native code spells, are held natively without boxing — native `struct`s (object literals, class instances, and constant-indexed tuple literals; co-held literals merge into one struct with unset slots where absent unless keys are enumerated; fields initialized before any read omit initial `undefined`; struct fields hold primitives, native values, handles, or dynamic values per their stores), `typed-array`, `typed-numbers`, `DataView`, `typed-map` (`map-entry`), `typed-set`, `typed-dictionary`, and direct `closure`s (reading no `this`, only called or passed).
+  - **Boxed natives**: a place holding values of several kinds, or an operation native code does not spell, boxes the native value there (`bbl::ir::box_native`); the allocation stays native everywhere else. Reads give the native value back (`unbox_native`). Only an operation on the object itself that native code does not spell makes the allocation dynamic.
   - **Dynamic values**: all remaining values are `bbl::ir::Value`. Each dynamic object is one allocation with a runtime `Shape` (property names and slots) accessed through a site inline cache; shapes exceeding the property or transition cap switch to dictionary mode (`ir_runtime.hpp`). Class methods invoke their typed body directly where the site cache matches.
 - A construct the compiler does not lower or spell refuses at its site (`IrRefusal`); nothing falls back.
 - Pinned modules whose imports reach a vendored package (`lib/_chunks/vendor/`) that is source-available (the exact
@@ -104,7 +106,9 @@ Executables start with authored live defaults; parity and checks apply the regis
   `frame_tasks`) recycle generational slots. Resolve again after storage growth.
 - RAII owns locals; shared containers and `bbl::js::Ref<T>` keep JS identity.
 - Payloads that can own a traced edge join cycle collection at frame boundaries and teardown; others are reference
-  counted. Realm state, inline caches, and GC registries are thread-local and cleared on teardown.
+  counted. Past 2,048 nodes a frame surveys the heap for 0.25 ms at most (`gc::CycleGraph`); only the nodes the
+  finished survey left unmarked are then checked and cleared at once. Realm state, inline caches, and GC registries
+  are thread-local and cleared on teardown.
 - Non-atomic JS references stay on their realm. A platform event kept past its dispatch (closure, record, container) is
   an owned reference (`bbl::js::EventRef`, `BaseEventRef`) sharing identity, dispatch state and cancellation with
   every copy, so it reads the dispatch's final state; error and rejection events share theirs the same way.

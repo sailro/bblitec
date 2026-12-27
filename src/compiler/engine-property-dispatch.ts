@@ -16,6 +16,7 @@ import {
 import {
     UI_CHILD_COLLECTIONS,
     UI_REFLECTED_ATTRIBUTES,
+    UI_TREE_READS,
     uiInputModeCpp,
 } from "./ui-operations.js";
 
@@ -717,72 +718,35 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         ],
         has: "always",
     },
-    {
-        keys: [
-            "firstChild",
-            "lastChild",
-            "firstElementChild",
-            "lastElementChild",
-        ],
-        getBody: [
-            'const bool elements_only = (key == "firstElementChild" || key == "lastElementChild");',
-            'const bool from_end = (key == "lastChild" || key == "lastElementChild");',
-            "if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {",
-            "    const auto& kids = rec->children;",
-            "    for (std::size_t step = 0; step < kids.size(); ++step) {",
-            "        const UiElementHandle child = kids[from_end ? (kids.size() - 1 - step) : step];",
-            "        if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);",
-            '            child_rec && (!elements_only || child_rec->tag != "#text"))',
-            "            return box_engine(child);",
-            "    }",
-            "}",
-            "return Value(Null{});",
-        ],
-        has: "always",
-    },
-    {
-        keys: [
-            "nextSibling",
-            "previousSibling",
-            "nextElementSibling",
-            "previousElementSibling",
-        ],
-        getBody: [
-            'const bool elements_only = (key == "nextElementSibling" || key == "previousElementSibling");',
-            'const bool forward = (key == "nextSibling" || key == "nextElementSibling");',
-            "if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {",
-            "    const UiElementHandle parent = ui_tree_parent(*rec);",
-            "    if (const auto* parent_rec = handle_find(ui_engine.ui_elements, parent)) {",
-            "        const auto& kids = parent_rec->children;",
-            "        for (std::size_t i = 0; i < kids.size(); ++i) {",
-            "            if (kids[i] != ui)",
-            "                continue;",
-            "            if (forward) {",
-            "                for (std::size_t j = i + 1; j < kids.size(); ++j) {",
-            "                    if (const auto* sib = handle_find(ui_engine.ui_elements, kids[j]);",
-            '                        sib && (!elements_only || sib->tag != "#text"))',
-            "                        return box_engine(kids[j]);",
-            "                }",
-            "            } else {",
-            "                for (std::size_t j = i; j > 0; --j) {",
-            "                    if (const auto* sib = handle_find(ui_engine.ui_elements, kids[j - 1]);",
-            '                        sib && (!elements_only || sib->tag != "#text"))',
-            "                        return box_engine(kids[j - 1]);",
-            "                }",
-            "            }",
-            "            break;",
-            "        }",
-            "    }",
-            "}",
-            "return Value(Null{});",
-        ],
-        has: "always",
-    },
+    ...[...UI_TREE_READS]
+        .filter(([, read]) => read !== "Parent")
+        .map(([name, read]): DynamicPropertyEntry => ({
+            keys: [name],
+            getBody: [
+                "if (!handle_find(ui_engine.ui_elements, ui))",
+                "    return Value(Null{});",
+                `const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::${read});`,
+                "return found ? box_engine(*found) : Value(Null{});",
+            ],
+            has: "always",
+        })),
     {
         keys: ["nodeType"],
         getBody: [
             "const auto* rec = handle_find(ui_engine.ui_elements, ui);",
             'return Value(rec && rec->tag == "#text" ? 3.0 : 1.0);',
+        ],
+        has: "always",
+    },
+    {
+        keys: ["dispatchEvent"],
+        guard: "BBLITE_HAS_DOM_INPUT && BBLITE_WEB_OBJECTS",
+        getBody: [
+            "Engine* target_engine = &ui_engine;",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
+            "    return Value(dispatch_event(*target_engine, DomEventTarget::node(ui.value),",
+            "                                argument(args, 0)));",
+            "});",
         ],
         has: "always",
     },
@@ -830,8 +794,8 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["focus"],
         getBody: [
             "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args) -> Value {",
-            "    ui_focus(*target_engine, ui);",
+            "return ir::native_function([target_engine, ui](Args args) -> Value {",
+            "    focus_element(*target_engine, ui, argument(args, 0));",
             "    return Value();",
             "});",
         ],
@@ -960,7 +924,12 @@ function keyCondition(keys: readonly string[]): string {
     return keys.map((k) => `key == ${stringLiteral(k)}`).join(" || ");
 }
 
-function renderKeyLookupFn(name: string, keys: readonly string[]): string {
+/** Whether `key` is one of `keys`, or of a `guarded` property the build has. */
+function renderKeyLookupFn(
+    name: string,
+    keys: readonly string[],
+    guarded: readonly DynamicPropertyEntry[] = [],
+): string {
     const entries = keys.map((k) => stringLiteral(k)).join(", ");
     return [
         `[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ${name}(std::string_view key) {`,
@@ -968,6 +937,12 @@ function renderKeyLookupFn(name: string, keys: readonly string[]): string {
         "    for (const std::string_view candidate : kKeys)",
         "        if (key == candidate)",
         "            return true;",
+        ...guarded.flatMap((entry) => [
+            `#if ${entry.guard}`,
+            `    if (${keyCondition(entry.keys)})`,
+            "        return true;",
+            "#endif",
+        ]),
         "    return false;",
         "}",
     ].join("\n");
@@ -1243,7 +1218,10 @@ export function renderEnginePropertyDispatch(): string {
         "",
         renderKeyLookupFn(
             "ui_element_has",
-            alwaysHasKeys(UI_ELEMENT_PROPERTIES),
+            alwaysHasKeys(UI_ELEMENT_PROPERTIES.filter(({ guard }) => !guard)),
+            UI_ELEMENT_PROPERTIES.filter(
+                ({ guard, has }) => guard && has === "always",
+            ),
         ),
         "",
         "BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,",

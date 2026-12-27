@@ -232,6 +232,8 @@ export interface SpelledField {
         element: TypedArrayElement,
         what: string,
     ) => string | undefined;
+    /** A function the engine calls later with no argument for a typed array of `element`, as its native callback. */
+    readonly typedArrayProvider?: (element: TypedArrayElement) => string;
     /** A typed array the run may leave undefined, as storage holds it natively (`EngineOperand.optionalTypedArray`). */
     readonly optionalTypedArray?: (
         element: TypedArrayElement,
@@ -263,6 +265,8 @@ export interface SpelledField {
         count: number,
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
+    /** How many `lanes` a value held as a native tuple has; undefined for another. */
+    readonly tupleLength?: () => number | undefined;
     readonly field?: (name: string) => SpelledField | undefined;
     /** An object literal copying a value first, then setting its own fields (`EngineOperand.copied`). */
     readonly copied?: {
@@ -8482,7 +8486,7 @@ export const ENGINE_OPERATIONS = operations({
     /**
      * A native set's emitter provider (the engine reach's): its function
      * value, which the build it is passed to samples
-     * (`bbl::ir::f32_array_callback`); its options are the build's.
+     * (`SpelledField.typedArrayProvider`); its options are the build's.
      */
     withNodeParticleEmitterProvider: {
         features: ["particle:node"],
@@ -14722,15 +14726,19 @@ function shaderUniformWrite(): EngineOperation {
                 kind: "bag",
                 typedArrayElements: ["f32", "f64"],
                 spell: (value) => {
-                    const lanes = value.elements?.();
+                    const length = value.tupleLength?.();
+                    const lanes =
+                        length === undefined
+                            ? value
+                                  .elements?.()
+                                  .map((lane) =>
+                                      spelledNumber(lane, "A uniform lane"),
+                                  )
+                            : value.lanes?.(length);
                     // Another value as it is held, a dynamic one read as
                     // its lanes (`bbl::ir::uniform_lanes`).
                     return lanes
-                        ? uniformLanesCpp(
-                              lanes.map((lane) =>
-                                  spelledNumber(lane, "A uniform lane"),
-                              ),
-                          )
+                        ? uniformLanesCpp(lanes)
                         : `bbl::ir::uniform_lanes(${value.cpp})`;
                 },
             },

@@ -28,8 +28,8 @@ namespace bbl::upstream {
 /** `alignBytesPerRow`: the 256-byte multiple a `width`-pixel copy row takes. */
 std::uint32_t screenshot_bytes_per_row(double width);
 /** `finish`'s unpack: tightly packed RGBA8, top row first, alpha 255. */
-js::U8CArray unpack_screenshot(std::span<const std::uint8_t> src, double width, double height,
-                               double bytes_per_row, bool bgra);
+js::U8CArray unpack_screenshot(std::span<const std::uint8_t> src, std::int64_t width,
+                               std::int64_t height, std::int64_t bytes_per_row, bool bgra);
 } // namespace bbl::upstream
 
 namespace bbl::pal {

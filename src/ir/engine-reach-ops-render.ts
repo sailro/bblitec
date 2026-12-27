@@ -234,7 +234,7 @@ import {
     renderTextureSlot,
     runTimeTexture2DSettings,
     sceneDefaultRenderTask,
-    sceneEnvironment,
+    sceneEnvironments,
     scenePbrMaterialOf,
     sceneShaderMaterial,
     shadowGeneratorCpp,
@@ -6459,11 +6459,10 @@ export function reachRenderOperation(
                         return (
                             `bbl::enable_volumetric_fog_lights(${engine}, ${fogCpp}, ` +
                             `[&](const bbl::ir::Value& arr) { ` +
-                            `const auto* list = arr.get_if<bbl::ir::Array<bbl::ir::Value>>(); ` +
+                            `const auto list = bbl::ir::array_of(arr); ` +
                             `std::vector<bbl::VolumetricFogLightEntry> entries; ` +
-                            `if (list) { ` +
-                            `entries.reserve(list->size()); ` +
-                            `for (const auto& item : *list) { ` +
+                            `entries.reserve(list.size()); ` +
+                            `for (const auto& item : list) { ` +
                             `bbl::VolumetricFogLightEntry e{}; ` +
                             `e.light = bbl::ir::unbox_engine<bbl::LightHandle>(bbl::ir::get(item, "light"), "a volumetric fog light"); ` +
                             `const auto rs = bbl::ir::get(item, "radianceScale"); ` +
@@ -6474,7 +6473,7 @@ export function reachRenderOperation(
                             `const auto fo = bbl::ir::get(item, "falloff"); ` +
                             `e.falloff_physical = !bbl::ir::is_nullish(fo) && bbl::ir::to_string(fo) == "physical"; ` +
                             `entries.push_back(e); ` +
-                            `} } return entries; }(${lightsCpp}))`
+                            `} return entries; }(${lightsCpp}))`
                         );
                     },
                     {
@@ -7104,10 +7103,18 @@ export function reachRenderOperation(
         // The scene's Y rotation, in run order: refused where a visible
         // textured skybox loaded before it (`ENVIRONMENT_ROTATION`).
         case "setEnvironmentRotation": {
-            const environment = sceneEnvironment(state, args[0], call.node);
-            if (environment.textured)
-                refuse(call.node, ENVIRONMENT_ROTATION.texturedSkyboxRefusal);
-            environment.rotated = true;
+            for (const environment of sceneEnvironments(
+                state,
+                args[0],
+                call.node,
+            )) {
+                if (environment.textured)
+                    refuse(
+                        call.node,
+                        ENVIRONMENT_ROTATION.texturedSkyboxRefusal,
+                    );
+                environment.rotated = true;
+            }
             return undefined;
         }
         // The velocity of a geometry task's views, which composition reads
@@ -7213,12 +7220,12 @@ export function reachRenderOperation(
                             }),
                         );
                         const optsCpp = hasMeshes
-                            ? `[&]() { auto o = ${base}; o.meshes = bbl::ir::unbox_mesh_array(${
+                            ? `[&]() { auto o = ${base}; o.meshes = bbl::ir::engine_handles<bbl::MeshHandle>(${
                                   at(0).field?.("meshes")?.boxed?.() ??
                                   at(0).fail(
                                       "Geometry renderer task meshes must be an array.",
                                   )
-                              }); return o; }()`
+                              }, "a mesh"); return o; }()`
                             : base;
                         return geometryRendererTaskCpp(
                             engine,

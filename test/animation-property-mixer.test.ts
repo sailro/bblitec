@@ -36,12 +36,12 @@ int main() {
     auto owner = bbl::js::make_gc_shared<int>(42);
     const auto allocations = allocation_count;
     for (int index = 0; index < 10000; ++index) {
-        const auto identity = bbl::property_animation_identity(owner, false);
+        const auto identity = bbl::property_animation_identity(owner.get(), owner, false);
         assert(identity.key == owner.get() && !identity.owner);
     }
     assert(allocation_count == allocations);
     std::weak_ptr<int> weak = owner;
-    auto identity = bbl::property_animation_identity(owner);
+    auto identity = bbl::property_animation_identity(owner.get(), owner, true);
     assert(identity.owner);
     owner.reset();
     assert(!weak.expired());

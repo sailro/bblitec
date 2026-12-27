@@ -1,18 +1,25 @@
+import { typeInCopy } from "./specialize.js";
 import ts from "typescript";
 import { site } from "./print.js";
 import {
     arrayElementType,
     inheritsFrom,
     callSignatures,
-    nullability,
+    isOpenType,
     presentMembers,
+    PRIMITIVE_KINDS,
+    unionMembers,
     valueKindOf,
+    absentOf,
+    untyped,
+    type Absent,
 } from "../compiler/type-facts.js";
 import {
     classMethod,
     type IrBinaryOperator,
     type IrClass,
     type IrExpression,
+    type IrArgument,
     type IrFunction,
     type IrLayout,
     type IrLogicalOperator,
@@ -20,7 +27,11 @@ import {
     type IrRepresentation,
     localInitializer,
     unview,
+    ITERATOR_FIELD,
 } from "./model.js";
+import { primitiveType } from "./effects.js";
+import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
+import { outermostWrapper } from "../compiler/syntax.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import {
     NATIVE_MAP_INTRINSICS,
@@ -39,6 +50,7 @@ import {
 import { helperHandleRead } from "../compiler/properties.js";
 import {
     declaredIn,
+    declaredInDefaultLibrary,
     declaredInDomLibrary,
     libraryName,
 } from "../compiler/symbols.js";
@@ -47,8 +59,6 @@ import {
     domAudioHandleKind,
     platformHandleKind,
 } from "../compiler/data-types.js";
-
-export type Absent = "none" | "null" | "undefined" | "both";
 
 /**
  * What a value can be, as the analysis tracks it: an object of a layout, a
@@ -65,7 +75,8 @@ export type Allocation =
     | JsonSite
     | PromiseSite
     | EntriesArraySite
-    | EntriesSite;
+    | EntriesSite
+    | IteratorSite;
 
 /** What a native array or map holds: one primitive kind, one native group's values, or a variant. */
 export type NativeElement =
@@ -73,7 +84,7 @@ export type NativeElement =
     | { readonly kind: "group"; readonly group: Allocation }
     | {
           readonly kind: "optional";
-          readonly absent: "undefined";
+          readonly absent: Exclude<Absent, "none">;
           readonly value: NativeElement;
       }
     | {
@@ -98,6 +109,8 @@ export type NativeField =
           readonly kind: "value";
           /** What its stores give, by `fieldHeldKey` (`IrStorage.report`). */
           readonly stores: readonly string[];
+          /** How it is held if each dynamic value stored in it is what its type says. */
+          readonly typed?: IrRepresentation;
           /** A literal-only field lacked by some literal and never written anywhere. */
           readonly neverSet?: true;
       }
@@ -121,14 +134,26 @@ export interface NativeGroups {
     readonly groups: ReadonlyMap<Allocation, Allocation>;
     readonly elements: ReadonlyMap<ElementSite, NativeElement>;
     structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
+    /** The struct groups whose objects keep their own keys (`IrNativeStruct.keyed`). */
+    readonly keyedRoots: ReadonlySet<Allocation>;
+    /** The groups plain data may be read as, and those of what their objects hold. */
+    readonly dataRoots: ReadonlySet<Allocation>;
+    /** The structs whose objects know whether they are frozen (`IrNativeStruct.frozen`). */
+    readonly frozenRoots: ReadonlySet<Allocation>;
     /** Re-resolves native struct and tuple fields against the current representations. */
     readonly resolveStructFields: () => Map<IrLayout, NativeField[]>;
+    /**
+     * Holds unboxed what the closures of a `FunctionRef` take or give alike,
+     * where their signature said a value before the natives were bound;
+     * whether any did.
+     */
+    readonly refineFunctionRefs: () => boolean;
     /** A struct group's absent value, where a place may hold none. */
     readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
     /** Whether any layout in `layouts` may lack `name` when constructed (omitted or conditionally spread). */
     readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;
-    /** A map group's keys, or a set group's members: all strings, all numbers, or weak object keys. */
-    readonly keys: ReadonlyMap<MapSite, "string" | "number" | "weak">;
+    /** Whether nothing writes field `name` of objects of `layouts` once they are made. */
+    readonly fixed: (layouts: readonly IrLayout[], name: string) => boolean;
     /** The locals holding a closure every read calls directly. */
     readonly calledLocals: ReadonlySet<import("./model.js").IrLocal>;
     /** Why each allocation held dynamically is: the rule and the site that decided it. */
@@ -140,14 +165,22 @@ export interface NativeGroups {
         IrExpression,
         readonly import("./model.js").IrClosedMethodTarget[]
     >;
+    /** The optional calls that never run (`IrStorage.uncalled`). */
+    readonly uncalled: ReadonlySet<IrExpression>;
     /** Single-target closed method calls proven sealed (direct dispatch without MethodCache). */
     readonly sealedMethodCalls: ReadonlySet<IrExpression>;
     /** Functions only invoked through closed-set method dispatch. */
     readonly closedMethodOnly: ReadonlySet<IrFunction>;
     /** Functions proven never invoked dynamically (direct/closed calls only, even if boxed as a value). */
     readonly neverCalledDynamically: ReadonlySet<IrFunction>;
-    /** Functions reachable at run time (direct/closed calls from entry, or potentially invoked dynamically). */
-    readonly reachableFunctions: ReadonlySet<IrFunction>;
+    /** How many arguments the closures a call reaches take, by those it gives. */
+    readonly taken: ReadonlyMap<readonly IrArgument[], number>;
+    /** The native functions a dynamic place holds boxed: each has a dynamic form (`IrStorage.boxedFunction`). */
+    readonly boxedFunctions: ReadonlySet<IrFunction>;
+    /** The functions a native comparison or set tells apart (`IrStorage.identifiedFunction`). */
+    readonly comparedFunctions: ReadonlySet<IrFunction>;
+    /** The reads of a local boxed for the operation that takes them, the local itself native. */
+    readonly boxedReads: ReadonlySet<IrExpression>;
     /** Literal-field closure targets of closed-set method calls (need tagged closures). */
     readonly closedMethodClosures: ReadonlySet<IrFunction>;
     /** Speculative guarded closure targets for open method calls (never feed back into representation). */
@@ -168,8 +201,18 @@ export interface NativeGroups {
     readonly promises: ReadonlyMap<PromiseSite, NativeElement>;
     /** Places that may hold values untracked by the native allocation analysis. */
     readonly untrackedPlaces: ReadonlySet<FlowNode>;
+    /** The places holding dynamic values, their native allocations boxed, and why (`OpaquePlaces`). */
+    readonly opaque: ReadonlyMap<FlowNode, string>;
+    /** Each two allocations made one group, and what holds both. */
+    readonly unions: readonly (readonly [
+        Allocation,
+        Allocation,
+        FlowNode | string,
+    ])[];
     /** Places holding a native tagged variant of multiple native kinds or native + primitives. */
     readonly variantPlaces: ReadonlySet<FlowNode>;
+    /** The library calls spelled generically whose new array is converted into a native one. */
+    readonly converted: ReadonlySet<IrExpression>;
     /** Multi-closure groups unified into typed `bbl::js::FunctionRef<R(Args...)>` signatures. */
     readonly functionRefs: ReadonlyMap<
         IrFunction,
@@ -197,11 +240,15 @@ export interface TypedSite {
     readonly element: FlowNode;
 }
 
-/** A `Map` or `WeakMap` the program creates empty: `element` its values. */
+/**
+ * A `Map` or `WeakMap` the program creates: `element` its values, and a
+ * `Map`'s `keys` held as a set of their own (`SetSite.keys`).
+ */
 export interface MapSite {
     readonly kind: "map-site";
     readonly node: ts.Node;
     readonly element: FlowNode;
+    readonly keys?: SetSite;
     readonly weak?: true;
 }
 
@@ -213,6 +260,8 @@ export interface SetSite {
     readonly kind: "set-site";
     readonly node: ts.Node;
     readonly element: FlowNode;
+    /** The keys of the map `node` makes: no allocation of the program's own. */
+    readonly keys?: true;
 }
 
 /**
@@ -223,6 +272,8 @@ export interface SetSite {
 export interface DictionarySite {
     readonly kind: "dictionary-site";
     readonly node: ts.Node;
+    /** Its type, where it is one a record of anything is read as. */
+    readonly type?: ts.Type;
     readonly element: FlowNode;
 }
 
@@ -232,11 +283,15 @@ export interface JsonSite {
     readonly node: ts.Node;
 }
 
-/** A promise returned by a direct call to an async function, held natively as `bbl::js::Promise<T>`. */
+/**
+ * A promise returned by a direct call to an async function, held natively as
+ * `bbl::js::Promise<T>`, or one a library operation makes (`Promise.all`), of
+ * no function and held dynamically.
+ */
 export interface PromiseSite {
     readonly kind: "promise-site";
     readonly node: ts.Node;
-    readonly function: IrFunction;
+    readonly function: IrFunction | undefined;
     readonly element: FlowNode;
 }
 
@@ -255,6 +310,37 @@ export interface EntriesArraySite {
     readonly pairNode: FlowNode;
 }
 
+/**
+ * An iterator the program holds as a value (`() => map.values()`), or a
+ * generator: a library object, which gives `element` to what iterates it.
+ */
+export interface IteratorSite {
+    readonly kind: "iterator-site";
+    readonly node: ts.Node;
+    readonly element: FlowNode;
+}
+
+/** Whether an array is `new Array(length)`, made of holes. */
+export const madeOfHoles = (site: ArraySite): boolean =>
+    ts.isNewExpression(site.node) && site.node.arguments?.length === 1;
+
+/** The `made.fill(value)` an array made at `node` is filled whole by as it is made, which gives it back. */
+const filledBy = (node: ts.Node): ts.CallExpression | undefined => {
+    const { parent } = outermostWrapper(node);
+    return parent &&
+        ts.isPropertyAccessExpression(parent) &&
+        parent.name.text === "fill" &&
+        ts.isCallExpression(parent.parent) &&
+        parent.parent.expression === parent &&
+        parent.parent.arguments.length === 1
+        ? parent.parent
+        : undefined;
+};
+
+/** Whether an array made of holes keeps them: none one is filled by as it is made. */
+export const keepsHoles = (site: ArraySite): boolean =>
+    madeOfHoles(site) && !filledBy(site.node);
+
 /** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
 export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;
 
@@ -262,16 +348,240 @@ export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;
 export interface ArraySite {
     readonly kind: "array-site";
     readonly node: ts.Node;
+    /** Its type, where its node does not tell it (`arraySiteType`). */
+    readonly type?: ts.Type;
     readonly element: FlowNode;
     /** Per-index element slots for non-spread array literals (supports native object tuples). */
     slots?: Map<number, FlowNode>;
+    /** Whether it is one parsed JSON holds, read where a type says it is an array (`ParsedShape`). */
+    readonly parsed?: true;
 }
+
+/**
+ * What a place's type says parsed JSON is there: an array of its type, or an
+ * object, which the program's own ones held there too give their struct. The
+ * type of an empty array literal says nothing: the place it is stored in
+ * takes the document's.
+ */
+export type ParsedShape =
+    | { readonly kind: "empty" }
+    | { readonly kind: "array"; readonly type: ts.Type }
+    | { readonly kind: "object"; readonly type: ts.Type };
+
+export function parsedShape(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): ParsedShape | undefined {
+    const present = presentMembers(type);
+    const array = (member: ts.Type): boolean =>
+        checker.isArrayType(member) || checker.isTupleType(member);
+    if (present.length === 0) return undefined;
+    const held = checker.getNonNullableType(type);
+    if (present.every(array)) {
+        const element = arrayElementType(checker, held);
+        return element && element.flags & ts.TypeFlags.Never
+            ? { kind: "empty" }
+            : { kind: "array", type: held };
+    }
+    return present.every(
+        (member) =>
+            (member.flags &
+                (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) !==
+                0 &&
+            valueKindOf(member) === "object" &&
+            !array(member) &&
+            member.getCallSignatures().length === 0 &&
+            (parsedNames(checker, member).size > 0 ||
+                checker.getIndexInfosOfType(member).length > 0) &&
+            !(
+                member.isClassOrInterface() &&
+                declaredInDefaultLibrary(member.getSymbol())
+            ),
+    )
+        ? { kind: "object", type: held }
+        : undefined;
+}
+
+const dataTypes = new WeakMap<ts.Type, boolean>();
+
+/**
+ * Whether a type says all of its values: plain data, of primitives, arrays
+ * and objects of them. A value the analysis does not follow is read whole as
+ * one (`bbl::ir::read_native`). A member may be of a type that says nothing.
+ */
+export function isDataType(checker: ts.TypeChecker, type: ts.Type): boolean {
+    const known = dataTypes.get(type);
+    if (known !== undefined) return known;
+    // Seen again within itself, a type is data where the rest of it is.
+    const within = new Set<ts.Type>();
+    const data = (each: ts.Type): boolean => {
+        if (within.has(each)) return true;
+        within.add(each);
+        return unionMembers(each).every((member) => {
+            if (PRIMITIVE_KINDS.includes(valueKindOf(member))) return true;
+            if (
+                (member.flags &
+                    (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) ===
+                0
+            )
+                return (
+                    (member.flags &
+                        (ts.TypeFlags.TypeParameter |
+                            ts.TypeFlags.NonPrimitive |
+                            ts.TypeFlags.Instantiable)) ===
+                    0
+                );
+            if (checker.isArrayType(member) || checker.isTupleType(member))
+                return checker
+                    .getTypeArguments(member as ts.TypeReference)
+                    .every(data);
+            const symbol = member.getSymbol();
+            return (
+                member.getCallSignatures().length === 0 &&
+                member.getConstructSignatures().length === 0 &&
+                !(symbol && symbol.flags & ts.SymbolFlags.Class) &&
+                !(
+                    member.isClassOrInterface() &&
+                    declaredInDefaultLibrary(symbol)
+                ) &&
+                engineHandleKind(member) === undefined &&
+                checker
+                    .getPropertiesOfType(member)
+                    .every((each) => data(checker.getTypeOfSymbol(each))) &&
+                checker
+                    .getIndexInfosOfType(member)
+                    .every((each) => data(each.type))
+            );
+        });
+    };
+    const found = data(type);
+    dataTypes.set(type, found);
+    return found;
+}
+
+const dataLayouts = new WeakMap<IrProgram, Map<ts.Type, IrLayout>>();
+
+/** The layout of the struct plain data is read as where its type is `type`, first for the object `made`. */
+export function dataLayout(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    made: IrLayout | DictionarySite | { readonly node: ts.Node },
+): IrLayout {
+    let known = dataLayouts.get(program);
+    if (!known) {
+        known = new Map();
+        dataLayouts.set(program, known);
+    }
+    let layout = known.get(type);
+    if (!layout) {
+        layout = {
+            id: program.layouts.length,
+            site:
+                (type.aliasSymbol ?? type.getSymbol())?.declarations?.[0] ??
+                ("site" in made ? made.site : made.node).parent,
+            kind: "literal",
+            fields: [...parsedNames(checker, type)].map((name) => ({
+                name,
+                type: parsedMemberType(checker, type, name)!,
+            })),
+            data: type,
+        };
+        program.layouts.push(layout);
+        known.set(type, layout);
+    }
+    return layout;
+}
+
+/** The properties a document of a `ParsedShape`'s type may have: a symbol keys none. */
+export function parsedNames(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): ReadonlySet<string> {
+    return new Set(
+        unionMembers(type).flatMap((member) =>
+            checker
+                .getPropertiesOfType(member)
+                .map((each) => each.name)
+                .filter((name) => !name.startsWith("__@")),
+        ),
+    );
+}
+
+/** The type such a document gives property `name`, or its members under any key without one: the first that names it. */
+export function parsedMemberType(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    name?: string,
+): ts.Type | undefined {
+    for (const each of [type, ...unionMembers(type)]) {
+        const property =
+            name === undefined
+                ? undefined
+                : checker.getPropertyOfType(each, name);
+        const member = property
+            ? checker.getTypeOfSymbol(property)
+            : checker.getIndexTypeOfType(each, ts.IndexKind.String);
+        if (member) return member;
+    }
+    return undefined;
+}
+
+/**
+ * Whether parsed JSON of `type`, copied into a literal, gives its field
+ * `name`: a type that names what the document holds says which of them it
+ * may; one it does not name is checked to be absent where it is copied.
+ */
+export function documentNames(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    name: string,
+): boolean {
+    return (
+        parsedMemberType(checker, type, name) !== undefined ||
+        tellsNoFields(checker, type)
+    );
+}
+
+/** Whether a type tells nothing of the objects it has (`unknown`, a type parameter, `object`, or `never`, which a view alone gives one). */
+export function tellsNoFields(checker: ts.TypeChecker, type: ts.Type): boolean {
+    const members = presentMembers(type);
+    return (
+        members.length === 0 ||
+        members.some(
+            (member) =>
+                (member.flags & ts.TypeFlags.TypeParameter) !== 0 ||
+                isOpenType(checker, member),
+        )
+    );
+}
+
+/**
+ * What a type asks of an object: for each of its members that objects have,
+ * whether it is called and the properties it requires. No member: the type
+ * holds primitives only.
+ */
+export type ObjectDemand = readonly {
+    readonly callable: boolean;
+    readonly required: readonly string[];
+}[];
 
 /**
  * A set of allocations that flow into one place, and the constraints that
  * fire when it grows: copies into other nodes, and the property, element and
  * call rules that read what the set holds.
  */
+/** What runs for each object a place holds, for the expression `at`. */
+export interface FlowRule {
+    readonly fire: (value: Allocation) => void;
+    readonly at: IrExpression;
+}
+
+interface UnknownRule {
+    readonly fire: () => void;
+    readonly hosted: () => void;
+}
+
 export class FlowNode {
     /** Insertion order is observable in group selection and diagnostics. */
     readonly values: Allocation[] = [];
@@ -280,7 +590,50 @@ export class FlowNode {
     /** Last allocation checked against this monotonically growing index. */
     lastAllocationId = -1;
     targets?: Set<FlowNode>;
-    rules?: ((value: Allocation) => void)[];
+    rules?: FlowRule[];
+    /** The expression that may give it a value the flow does not follow: a library's, parsed data, what a caller outside the program gives. */
+    unknown?: IrExpression;
+    /** Whether that value may be an object of the program, not only one of the browser's or the engine's (`isHostType`), or data from outside. */
+    open = false;
+    /** Whether its type names the browser's or the engine's own objects alone. */
+    readonly host: boolean;
+    /** Whether it is an expression's value, which reads parsed JSON as it is, whatever its type. */
+    readonly read?: true;
+    /** Whether it is a call's typed void, whose result nothing reads. */
+    unread?: true;
+    /** Whether it may hold a primitive, where its type does not say what it holds (a type parameter). */
+    primitive?: true;
+    /** The absent values it may hold (`followAbsences`), where its type says nothing of them. */
+    absent?: Absent;
+    /** The absent values an assertion of a type without them hides, which reach it (`followAbsences`). */
+    asserted?: Absent;
+    /** What fires once it may be `unknown`: `hosted` while not `open`. */
+    whenUnknown?: UnknownRule[];
+
+    /** Whether an object the program makes may reach it by a call the flow does not follow: its struct is unknown there. */
+    foreign?: true;
+
+    /** Whether what it holds was stored under a key only the run time knows: a typed place takes of it what its own type describes. */
+    keyed?: true;
+
+    /** Whether it holds an object its type does not say. */
+    mistyped?: true;
+
+    /** The parsed JSON it holds, which gives the objects held with it their fields (`parsedShape`). */
+    parsed?: JsonSite[];
+    /** The arrays read from data it holds, where it is a place for arrays. */
+    parsedArrays?: ArraySite[];
+
+    /** `demand`: what the place's type asks of an object it holds; undefined for any object. */
+    constructor(
+        readonly demand?: ObjectDemand,
+        read = false,
+        readonly shape?: ParsedShape,
+        host = false,
+    ) {
+        if (read) this.read = true;
+        this.host = host;
+    }
 
     /** Prove containment for indexed sets only; small sets use the ordinary walk. */
     coveredBy(bits: readonly number[] | undefined): boolean {
@@ -290,6 +643,10 @@ export class FlowNode {
         return true;
     }
 }
+
+/** Whether every value a place holds besides those followed is the browser's or the engine's. */
+export const isHosted = (place: FlowNode | undefined): boolean =>
+    place?.unknown !== undefined && !place.open;
 
 export const isLayout = (value: Allocation): value is IrLayout =>
     "fields" in value;
@@ -315,6 +672,15 @@ export const isDictionarySite = (value: Allocation): value is DictionarySite =>
 export const isJsonSite = (value: Allocation): value is JsonSite =>
     "kind" in value && value.kind === "json-site";
 
+/** The members the run time calls of an object it converts, awaits or serializes. */
+export const IMPLICIT_CALL_FIELDS: ReadonlySet<string> = new Set([
+    "toString",
+    "valueOf",
+    "toJSON",
+    "then",
+    ITERATOR_FIELD,
+]);
+
 export const isPromiseSite = (value: Allocation): value is PromiseSite =>
     "kind" in value && value.kind === "promise-site";
 
@@ -326,42 +692,44 @@ export const isEntriesArraySite = (
 ): value is EntriesArraySite =>
     "kind" in value && value.kind === "entries-array-site";
 
-/**
- * The array methods that call their callback with each element, with the
- * analyses that follow each: `element`, the handle a callback's first
- * parameter takes from the elements; `tracked`, the native receiver a call
- * keeps tracked. The non-invoking pass follows them all.
- */
-const ELEMENT_CALLBACK_METHODS = [
-    { method: "forEach", element: true, tracked: true },
-    { method: "map", element: true, tracked: true },
-    { method: "filter", element: true, tracked: true },
-    { method: "some", element: true, tracked: true },
-    { method: "every", element: true, tracked: true },
-    { method: "find", element: true, tracked: true },
-    { method: "findIndex", element: true, tracked: true },
-    { method: "flatMap", element: true, tracked: false },
-    { method: "findLast", element: false, tracked: false },
-    { method: "findLastIndex", element: false, tracked: false },
-] as const;
+export const isIteratorSite = (value: Allocation): value is IteratorSite =>
+    "kind" in value && value.kind === "iterator-site";
 
-const elementCallbacks = (
-    follows: (row: (typeof ELEMENT_CALLBACK_METHODS)[number]) => boolean,
+/** What iterating an array, a set, an iterator or `Object.entries` gives; undefined for another object. */
+export const iteratedElement = (value: Allocation): FlowNode | undefined =>
+    isSetSite(value) || isIteratorSite(value)
+        ? value.element
+        : arrayElement(value);
+
+/** The elements of an array, those `Object.entries` makes included; undefined for another object. */
+export const arrayElement = (value: Allocation): FlowNode | undefined =>
+    isArraySite(value)
+        ? value.element
+        : isEntriesArraySite(value)
+          ? value.pairNode
+          : isEntriesSite(value)
+            ? value.value
+            : undefined;
+
+const followedCallbacks = (
+    ...follows: readonly ("call" | "element" | "tracked")[]
 ): ReadonlySet<string> =>
     new Set(
-        ELEMENT_CALLBACK_METHODS.filter(follows).map(
-            ({ method }) => `Array.prototype.${method}`,
+        [...ELEMENT_CALLBACK_ROLES].flatMap(([name, role]) =>
+            role.follows && follows.includes(role.follows) ? [name] : [],
         ),
     );
 
 /** Every array method whose callback is called with each element. */
-export const CALLBACK_RECEIVER_INTRINSICS = elementCallbacks(() => true);
-/** The ones whose callback's first parameter takes the element's handle. */
-export const ELEMENT_CALLBACKS = elementCallbacks(({ element }) => element);
-/** The ones that keep a tracked native receiver tracked. */
-export const TRACKED_ELEMENT_CALLBACKS = elementCallbacks(
-    ({ tracked }) => tracked,
+export const CALLBACK_RECEIVER_INTRINSICS = followedCallbacks(
+    "call",
+    "element",
+    "tracked",
 );
+/** The ones whose callback's first parameter takes the element's handle. */
+export const ELEMENT_CALLBACKS = followedCallbacks("element", "tracked");
+/** The ones that keep a tracked native receiver tracked. */
+export const TRACKED_ELEMENT_CALLBACKS = followedCallbacks("tracked");
 
 export const isElementSite = (value: Allocation): value is ElementSite =>
     isArraySite(value) ||
@@ -375,7 +743,7 @@ export function describeAllocation(value: Allocation): string {
         ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
         : isFunction(value)
           ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
-          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : isPromiseSite(value) ? "promise" : isEntriesArraySite(value) ? "Object.entries array" : isEntriesSite(value) ? "Object.entries pair" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
+          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : isJsonSite(value) ? "json" : isPromiseSite(value) ? "promise" : isEntriesArraySite(value) ? "Object.entries array" : isEntriesSite(value) ? "Object.entries pair" : isIteratorSite(value) ? "iterator" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
 }
 
 /**
@@ -534,6 +902,92 @@ export function mapIteration(iterable: IrExpression):
     return part && { receiver: call.callee.receiver, part };
 }
 
+/**
+ * One order of the keys of objects held together, in which each list of
+ * `lists` keeps its own; where two order a pair differently (`conflict`),
+ * the first list to name a key places it.
+ */
+export function keyOrder(lists: readonly (readonly string[])[]): {
+    readonly order: string[];
+    readonly conflict: boolean;
+} {
+    // What each key comes after, in the order the lists first name them.
+    const before = new Map<string, Set<string>>();
+    for (const list of lists)
+        list.forEach((key, index) => {
+            let after = before.get(key);
+            if (!after) before.set(key, (after = new Set()));
+            if (index > 0) after.add(list[index - 1]!);
+        });
+    const order = new Set<string>();
+    let conflict = false;
+    const placing = new Set<string>();
+    const place = (key: string): void => {
+        if (order.has(key)) return;
+        if (placing.has(key)) {
+            conflict = true;
+            return;
+        }
+        placing.add(key);
+        for (const each of before.get(key)!) place(each);
+        placing.delete(key);
+        order.add(key);
+    };
+    for (const key of before.keys()) place(key);
+    return { order: [...order], conflict };
+}
+
+/** `sub`'s names are in `order`, in its order. */
+export function followsOrder(
+    sub: readonly string[],
+    order: readonly string[],
+): boolean {
+    let at = 0;
+    for (const name of order) if (name === sub[at]) at++;
+    return at === sub.length;
+}
+
+/** The `forEach` of a set (its member twice) and of a map (a value and its key). */
+export const COLLECTION_FOR_EACH: ReadonlySet<string> = new Set([
+    "Set.prototype.forEach",
+    "Map.prototype.forEach",
+]);
+
+/** The container whose elements an iteration of `part` (`mapIteration`) over `held` gives; undefined for another container. */
+export function iteratedSite(
+    part: "keys" | "values" | "members",
+    held: Allocation,
+): MapSite | SetSite | undefined {
+    if (part === "members") return isSetSite(held) ? held : undefined;
+    if (!isMapSite(held) || held.weak) return undefined;
+    return part === "keys" ? held.keys : held;
+}
+
+/**
+ * Whether an object read is there wherever its type says so: not an array's
+ * or a dictionary's element read out of range, whose type leaves the absence
+ * out, nor a local made of one.
+ */
+export function surelyPresent(value: IrExpression): boolean {
+    const read = unview(value);
+    if (absentOf(value.type) !== "none" || read.kind === "element")
+        return false;
+    if (read.kind === "conditional")
+        return surelyPresent(read.then) && surelyPresent(read.otherwise);
+    if (read.kind === "logical")
+        return read.operator === "&&"
+            ? surelyPresent(read.right)
+            : surelyPresent(read.right) && absentOf(read.left.type) !== "none";
+    if (read.kind !== "local") return read.kind !== "property";
+    // A local that may be absent was tested where its type no longer is.
+    if (absentOf(read.type) !== "none") return false;
+    if (absentOf(read.local.type) !== "none") return true;
+    const made = read.local.reassigned
+        ? undefined
+        : localInitializer(read.local);
+    return made !== undefined && surelyPresent(made);
+}
+
 /** The argument of `Object.entries(object)`, when called with one non-spread argument. */
 export function objectEntriesOf(
     iterable: IrExpression,
@@ -597,21 +1051,19 @@ export function mapEntryPairs(
 }
 
 /**
- * The function a native array operation calls directly with each element
- * (its index second, or `(acc, element, index)` for `reduce`/`reduceRight`):
- * a closure the call creates (or a plain module function), passed to an array
- * method, `Set.prototype.forEach`, or `Array.from(source, f)`.
+ * The function a library operation is given to call with each value: an array
+ * method's, a set's or a map's `forEach`'s, or `Array.from(source, f)`'s.
  */
-export function directCallback(
+export function callbackArgument(
     call: IrExpression & { kind: "call" },
-): IrFunction | undefined {
-    const callee = call.callee;
+): { readonly value: IrExpression; readonly index: number } | undefined {
+    const { callee } = call;
     if (callee.kind !== "intrinsic") return undefined;
-    const isReduce =
-        callee.receiver !== undefined &&
-        (callee.name === "Array.prototype.reduce" ||
-            callee.name === "Array.prototype.reduceRight");
-    if (isReduce && (call.arguments.length !== 2 || call.arguments[1]!.spread))
+    // A `reduce` without its start calls with the first element as one.
+    if (
+        isReduce(callee.name) &&
+        (call.arguments.length !== 2 || call.arguments[1]!.spread)
+    )
         return undefined;
     const index =
         callee.name === "Array.from" &&
@@ -619,36 +1071,38 @@ export function directCallback(
         !call.arguments[0]?.spread
             ? 1
             : callee.receiver &&
-                callee.name === "Set.prototype.forEach" &&
+                COLLECTION_FOR_EACH.has(callee.name) &&
                 call.arguments.length === 1
               ? 0
               : callee.receiver
                 ? nativeArrayCallbackIndex(callee.name)
                 : undefined;
     const argument = index === undefined ? undefined : call.arguments[index];
-    const read =
-        argument && !argument.spread ? unview(argument.value) : undefined;
-    // A closure the call creates; or a module's function, read through its
-    // binding nothing reassigns, capturing module bindings alone.
-    const fn =
-        read?.kind === "closure"
-            ? read.function
-            : read?.kind === "local" &&
-                ts.isSourceFile(read.local.function.declaration)
-              ? calledFunction(read)
-              : undefined;
-    if (
-        !fn ||
-        (read?.kind === "local" &&
-            !fn.captures.every(
-                (local) => local.function === read.local.function,
-            ))
-    )
+    return argument && !argument.spread
+        ? { value: argument.value, index: index! }
+        : undefined;
+}
+
+/** Whether an operation gives its callback what it accumulates first. */
+export const isReduce = (name: string): boolean =>
+    ELEMENT_CALLBACK_ROLES.get(name)?.returns === "accumulator";
+
+/**
+ * The closure a call creates for a native operation to call directly with
+ * each element (its index second, or `(acc, element, index)` for a `reduce`).
+ * One given another function creates one too (`createCallbacks`).
+ */
+export function directCallback(
+    call: IrExpression & { kind: "call" },
+): IrFunction | undefined {
+    const given = callbackArgument(call);
+    const read = given && unview(given.value);
+    if (read?.kind !== "closure" || call.callee.kind !== "intrinsic")
         return undefined;
-    const maxParams = isReduce ? 3 : 2;
+    const fn = read.function;
     return !fn.async &&
         !fn.generator &&
-        fn.parameters.length <= maxParams &&
+        fn.parameters.length <= callbackParameters(call.callee.name) &&
         fn.parameters.every(
             (parameter) => !parameter.rest && !parameter.initializer,
         )
@@ -656,19 +1110,40 @@ export function directCallback(
         : undefined;
 }
 
+/** The parameters a native operation gives its callback, at most: an element and its index, after what a `reduce` accumulates. */
+export const callbackParameters = (name: string): number =>
+    isReduce(name) ? 3 : 2;
+
 /**
- * The value type of the string index signature (`Record<string, V>`) an
- * object literal's contextual type gives it, if one.
+ * The `directCallback` of an operation of an array held dynamically: one
+ * given the callback alone, or a `reduce` given its start too.
  */
-/** The members' type of a `Set` / `ReadonlySet` type, or undefined for another type. */
-export function setMemberType(
+export function dynamicArrayCallback(
+    call: IrExpression & { kind: "call" },
+): IrFunction | undefined {
+    if (call.callee.kind !== "intrinsic" || !call.callee.receiver)
+        return undefined;
+    const { name } = call.callee;
+    const given = isReduce(name) ? 2 : 1;
+    return nativeArrayCallbackIndex(name) !== undefined &&
+        call.arguments.length === given
+        ? directCallback(call)
+        : undefined;
+}
+
+/** The type of a set's members, or of a map's `keys` or `values`; undefined for another type. */
+export function collectionPartType(
     checker: ts.TypeChecker,
     type: ts.Type,
+    part: "members" | "keys" | "values",
 ): ts.Type | undefined {
-    const set = checker.getNonNullableType(type);
-    const name = set.getSymbol()?.getName();
-    return name === "Set" || name === "ReadonlySet"
-        ? checker.getTypeArguments(set as ts.TypeReference)[0]
+    const collection = checker.getNonNullableType(type);
+    const names =
+        part === "members" ? ["Set", "ReadonlySet"] : ["Map", "ReadonlyMap"];
+    return names.includes(collection.getSymbol()?.getName() ?? "")
+        ? checker.getTypeArguments(collection as ts.TypeReference)[
+              part === "values" ? 1 : 0
+          ]
         : undefined;
 }
 
@@ -744,12 +1219,111 @@ export function enclosingClassOfArrow(
     return undefined;
 }
 
+// The checker works a literal's type out again at each question; its many
+// readers ask for the same node.
+const ownTypes = new WeakMap<ts.Node, ts.Type>();
+const askedTypes = new WeakMap<ts.Expression, { readonly type?: ts.Type }>();
+
+/** The type of an expression, asked of the checker once. */
+export function ownTypeAt(checker: ts.TypeChecker, node: ts.Node): ts.Type {
+    let type = ownTypes.get(node);
+    if (!type)
+        ownTypes.set(
+            node,
+            (type = typeInCopy(node, checker.getTypeAtLocation(node))),
+        );
+    return type;
+}
+
+/** The type its context asks of an expression, asked of the checker once. */
+export function askedTypeAt(
+    checker: ts.TypeChecker,
+    node: ts.Expression,
+): ts.Type | undefined {
+    let known = askedTypes.get(node);
+    if (!known) {
+        const type = checker.getContextualType(node);
+        askedTypes.set(
+            node,
+            (known = type ? { type: typeInCopy(node, type) } : {}),
+        );
+    }
+    return known.type;
+}
+
+/**
+ * The type an array is made as: what its context asks of it (of what fills
+ * it as it is made, for one whose own type says nothing), else its own, as where a library's context says nothing of its elements (`flatMap`'s
+ * callback); undefined where its node has none (a rest parameter).
+ */
+export function arraySiteType(
+    checker: ts.TypeChecker,
+    { node, type }: Pick<ArraySite, "node" | "type">,
+): ts.Type | undefined {
+    if (type) return type;
+    if (!ts.isExpression(node)) return undefined;
+    const asked = askedTypeAt(checker, node);
+    if (asked && namesArray(checker, asked)) return asked;
+    const own = ownTypeAt(checker, node);
+    const element = arrayElementType(checker, own);
+    if (!element || !untyped(element)) return own;
+    const filled = askedTypeAt(checker, filledBy(node) ?? node);
+    const arrays = filled
+        ? presentMembers(filled).filter(
+              (member) =>
+                  checker.isArrayType(member) && namesArray(checker, member),
+          )
+        : [];
+    return arrays.length === 1 ? arrays[0] : own;
+}
+
+/** Whether a type is an array's that says what its elements are. */
+function namesArray(checker: ts.TypeChecker, type: ts.Type): boolean {
+    const element = arrayElementType(checker, type);
+    return (
+        element !== undefined && !(element.flags & ts.TypeFlags.TypeParameter)
+    );
+}
+
+/** The type of the elements an array's own node says it holds, whatever its context asks: that of an empty literal or of `new Array(n)`, which say none. */
+export function arraySiteElementType(
+    checker: ts.TypeChecker,
+    { node, type }: ArraySite,
+): ts.Type | undefined {
+    const own =
+        type ?? (ts.isExpression(node) ? ownTypeAt(checker, node) : undefined);
+    const element = own && arrayElementType(checker, own);
+    if (!element || !(element.flags & ts.TypeFlags.Never || untyped(element)))
+        return element;
+    const asked = arraySiteType(checker, { node });
+    return (asked && arrayElementType(checker, asked)) ?? element;
+}
+
+/**
+ * The value type of the string index signature (`Record<string, V>`) an
+ * object literal's contextual type gives it, or `Object.fromEntries` what it
+ * makes, if one.
+ */
 export function dictionaryValueType(
     checker: ts.TypeChecker,
-    node: ts.Node,
+    { node, type: read }: Pick<DictionarySite, "node" | "type">,
 ): ts.Type | undefined {
+    if (read) return checker.getIndexTypeOfType(read, ts.IndexKind.String);
+    // The dictionary a call of `Object.fromEntries` fills (`loopOverEntries`).
+    if (ts.isCallExpression(node))
+        return checker.getIndexInfoOfType(
+            ownTypeAt(checker, node),
+            ts.IndexKind.String,
+        )?.type;
+    // The rest of a destructured dictionary, but what the pattern names.
+    if (ts.isBindingElement(node) && node.dotDotDotToken) {
+        const rest = checker.getTypeAtLocation(node);
+        return checker.getPropertiesOfType(rest).length === 0
+            ? checker.getIndexTypeOfType(rest, ts.IndexKind.String)
+            : undefined;
+    }
     if (!ts.isObjectLiteralExpression(node)) return undefined;
-    const type = checker.getContextualType(node);
+    const type = askedTypeAt(checker, node);
     if (!type) return undefined;
     const nonNullable = checker.getNonNullableType(type);
     const indexType = checker.getIndexInfoOfType(
@@ -767,17 +1341,156 @@ export function dictionaryValueType(
     return indexType;
 }
 
-/** Whether a representation holds its value unboxed (a primitive, or a non-undefined primitive variant). */
-export function unboxed(representation: IrRepresentation): boolean {
-    if (["number", "string", "boolean", "bigint"].includes(representation.kind))
-        return true;
+export type PrimitiveKind = "number" | "string" | "boolean" | "bigint";
+
+/** The kind of a representation that is one primitive's; undefined for another. */
+export function primitiveKindOf(
+    held: IrRepresentation,
+): PrimitiveKind | undefined {
+    return held.kind === "number" ||
+        held.kind === "string" ||
+        held.kind === "boolean" ||
+        held.kind === "bigint"
+        ? held.kind
+        : undefined;
+}
+
+/** Whether a representation holds a primitive as its kind, or one of several, absent or not. */
+export function isPrimitiveRep(held: IrRepresentation): boolean {
     return (
-        representation.kind === "variant" &&
-        (representation.absent === "none" ||
-            representation.absent === "null") &&
-        representation.members.every((member) =>
-            ["number", "string", "boolean", "bigint"].includes(member.kind),
-        )
+        primitiveKindOf(held) !== undefined ||
+        (held.kind === "optional" && isPrimitiveRep(held.value)) ||
+        (held.kind === "variant" && held.members.every(isPrimitiveRep))
+    );
+}
+
+/** Whether a representation holds its value unboxed (a primitive, or a non-undefined primitive variant). */
+export function unboxed(held: IrRepresentation): boolean {
+    return (
+        primitiveKindOf(held) !== undefined ||
+        (held.kind === "variant" &&
+            (held.absent === "none" || held.absent === "null") &&
+            isPrimitiveRep(held))
+    );
+}
+
+/**
+ * What `type` asks of an object (`ObjectDemand`); undefined where a member
+ * asks nothing (`unknown`, a type parameter, `object`, all properties
+ * optional) or the type holds no present value: a read narrowed to `null`
+ * may be stale.
+ */
+export function objectDemand(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): ObjectDemand | undefined {
+    const present = presentMembers(type);
+    if (present.length === 0) return undefined;
+    const demand: ObjectDemand[number][] = [];
+    for (const member of present) {
+        if (primitiveType(member)) continue;
+        if (member.flags & ts.TypeFlags.TypeParameter) {
+            const constraint = checker.getBaseConstraintOfType(member);
+            const held = constraint && objectDemand(checker, constraint);
+            if (!held) return undefined;
+            demand.push(...held);
+            continue;
+        }
+        if (!(member.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)))
+            return undefined;
+        const callable =
+            member.getCallSignatures().length > 0 ||
+            member.getConstructSignatures().length > 0;
+        const required = checker
+            .getPropertiesOfType(member)
+            .filter((each) => !(each.flags & ts.SymbolFlags.Optional))
+            .map((each) => each.name)
+            // A brand no value has is one a cast gives any object.
+            .filter((name) => !name.startsWith("__@"));
+        if (!callable && required.length === 0) return undefined;
+        demand.push({ callable, required });
+    }
+    return demand;
+}
+
+/** A library object with the properties each allocation but a layout has. */
+function libraryPrototype(allocation: Allocation): object | undefined {
+    // `Function` declares the `prototype` a function has of its own.
+    if (isFunction(allocation)) return Object;
+    if (isArraySite(allocation)) return Array.prototype as object;
+    if (isMapSite(allocation))
+        return allocation.weak ? WeakMap.prototype : Map.prototype;
+    if (isSetSite(allocation)) return Set.prototype;
+    if (isPromiseSite(allocation)) return Promise.prototype;
+    if (isTypedSite(allocation))
+        return allocation.type === DATA_VIEW
+            ? DataView.prototype
+            : Uint8Array.prototype;
+    return undefined;
+}
+
+/** The library class whose methods a container of the program answers (`Map`). */
+export function containerClass(allocation: Allocation): string | undefined {
+    return isFunction(allocation) || isTypedSite(allocation)
+        ? undefined
+        : libraryPrototype(allocation)?.constructor.name;
+}
+
+/** Whether a library object has `name` only where the program gives it one (`fn.x = 1`): the library declares none. */
+export function takesProperty(allocation: Allocation, name: string): boolean {
+    const prototype = isFunction(allocation)
+        ? Function.prototype
+        : libraryPrototype(allocation);
+    return prototype !== undefined && !(name in prototype);
+}
+
+/** Whether `prototype` has the property the checker names `name` (`__@iterator@12` for a well-known symbol's). */
+export function hasLibraryProperty(prototype: object, name: string): boolean {
+    const symbol = /^__@(\w+)@/.exec(name)?.[1];
+    if (symbol === undefined) return name in prototype;
+    const key: unknown = Reflect.get(Symbol, symbol);
+    return typeof key === "symbol" && key in prototype;
+}
+
+/**
+ * Whether an object of `allocation` may be what a place's type demands: it
+ * has each required property of a member. `propertiesOf` a layout's
+ * properties, undefined where it may have others.
+ */
+export function meetsDemand(
+    allocation: Allocation,
+    demand: ObjectDemand,
+    propertiesOf: (layout: IrLayout) => ReadonlySet<string> | undefined,
+): boolean {
+    // A place of primitives holds no object, whatever parsed JSON gives it.
+    if (demand.length === 0) return false;
+    // Parsed JSON may be any value; an entries array is only iterated.
+    if (
+        isJsonSite(allocation) ||
+        isEntriesSite(allocation) ||
+        isEntriesArraySite(allocation) ||
+        isIteratorSite(allocation)
+    )
+        return true;
+    const called = isFunction(allocation);
+    const properties = isLayout(allocation)
+        ? propertiesOf(allocation)
+        : undefined;
+    const prototype = isLayout(allocation)
+        ? Object.prototype
+        : libraryPrototype(allocation);
+    return demand.some(({ callable, required }) =>
+        callable
+            ? called
+            : prototype === undefined ||
+              (isLayout(allocation) && properties === undefined) ||
+              required.every(
+                  (name) =>
+                      // A tuple's elements.
+                      (isArraySite(allocation) && /^\d+$/.test(name)) ||
+                      properties?.has(name) === true ||
+                      hasLibraryProperty(prototype, name),
+              ),
     );
 }
 
@@ -792,6 +1505,22 @@ export function matchesNarrowedType(
         return true;
     const present = presentMembers(type);
     if (present.length === 0) return false;
+    /** Whether `member` is an interface (`ArrayLike`, `{ has(key): boolean }`) the library object meets. */
+    const met = (member: ts.Type): boolean => {
+        const prototype = libraryPrototype(allocation);
+        return (
+            !/(Map|Set|Array)$/.test(libraryName(member) ?? "") &&
+            heldKind(checker, member) === "object" &&
+            prototype !== undefined &&
+            member
+                .getProperties()
+                .every(
+                    (prop) =>
+                        (prop.flags & ts.SymbolFlags.Optional) !== 0 ||
+                        hasLibraryProperty(prototype, prop.getName()),
+                )
+        );
+    };
     return present.some((member) => {
         if (isLayout(allocation)) {
             if (heldKind(checker, member) !== "object") return false;
@@ -823,14 +1552,16 @@ export function matchesNarrowedType(
             });
         }
         if (isArraySite(allocation))
-            return heldKind(checker, member) === "array";
-        if (isMapSite(allocation))
-            return (
-                member.getSymbol()?.getName() ===
-                (allocation.weak ? "WeakMap" : "Map")
-            );
-        if (isSetSite(allocation))
-            return member.getSymbol()?.getName() === "Set";
+            return heldKind(checker, member) === "array" || met(member);
+        if (isMapSite(allocation) || isSetSite(allocation)) {
+            const name = libraryName(member) ?? "";
+            const own = isSetSite(allocation)
+                ? ["Set", "ReadonlySet", "WeakSet"]
+                : allocation.weak
+                  ? ["WeakMap"]
+                  : ["Map", "ReadonlyMap"];
+            return own.includes(name) || met(member);
+        }
         if (isDictionarySite(allocation))
             return heldKind(checker, member) === "object";
         if (isTypedSite(allocation)) {
@@ -858,8 +1589,8 @@ export function matchesNarrowedType(
 export function primitiveUnionMembers(
     checker: ts.TypeChecker,
     type: ts.Type,
-): readonly ("number" | "string" | "boolean" | "bigint")[] {
-    const found = new Set<"number" | "string" | "boolean" | "bigint">();
+): readonly PrimitiveKind[] {
+    const found = new Set<PrimitiveKind>();
     for (const member of presentMembers(type)) {
         const k = heldKind(checker, member);
         if (
@@ -916,6 +1647,19 @@ export function isStaticNumberType(type: ts.Type): boolean {
     return (
         present.length > 0 &&
         present.every((member) => valueKindOf(member) === "number")
+    );
+}
+
+/** Whether `view` asserts a literal an engine object (a Texture2D of its GPU parts), which it then becomes. */
+export function assertsEngineObject(
+    checker: ts.TypeChecker,
+    view: IrExpression & { kind: "view" },
+): boolean {
+    return (
+        unview(view).kind === "object" &&
+        ["handle", "resource"].includes(
+            representationOf(checker, view.type).kind,
+        )
     );
 }
 
@@ -1068,7 +1812,7 @@ function computeRepresentationOf(
 /**
  * The native handle a value of a type is: an engine object's, a DOM
  * platform object's (`DOM_PLATFORM_HANDLES`), a Web Audio object's
- * (`domAudioHandleKind`; except media elements), or a DOM node's retained UI
+ * (`domAudioHandleKind`, an Audio element's included), or a DOM node's retained UI
  * element (`isUiElementHandleType`). An element's class list, style
  * declaration and dataset are its element's handle too: their operations
  * take the element.
@@ -1115,13 +1859,14 @@ function computeNativeHandleKind(
         return gpu;
     const platform = DOM_PLATFORM_HANDLES.get(libraryName(type.symbol) ?? "");
     if (platform) return platform;
-    // A Web Audio context, node, parameter or buffer.
+    // A Web Audio context, node, parameter or buffer, or an Audio element.
     const audio = domAudioHandleKind(type);
     if (
         audio === "audio-context" ||
         audio === "audio-node" ||
         audio === "audio-param" ||
         audio === "audio-buffer" ||
+        audio === "audio-element" ||
         audio === "media-stream" ||
         audio === "media-stream-track"
     )
@@ -1162,6 +1907,37 @@ export function presentEngineHandleKind(
     presentEngineHandleCache.set(type, result ?? null);
     return result;
 }
+
+/**
+ * Whether the objects of a type are the browser's or the engine's own, none
+ * one the program makes: a class of the document library or an engine handle.
+ */
+export function isHostType(type: ts.Type): boolean {
+    const objects = presentMembers(type).filter(
+        (member) => !PRIMITIVE_KINDS.includes(valueKindOf(member)),
+    );
+    return (
+        objects.length > 0 &&
+        objects.every(
+            (each) =>
+                engineHandleKind(each) !== undefined ||
+                (each.isIntersection()
+                    ? each.types.some(isHostClass)
+                    : isHostClass(each)),
+        )
+    );
+}
+
+/** Whether a type is an interface of the document or WebGPU library with a class of its name. */
+const isHostClass = (type: ts.Type): boolean => {
+    const symbol = type.getSymbol();
+    return (
+        symbol !== undefined &&
+        (symbol.flags & ts.SymbolFlags.Interface) !== 0 &&
+        (symbol.flags & ts.SymbolFlags.Variable) !== 0 &&
+        declaredIn(symbol, "dom", "webgpu")
+    );
+};
 
 /**
  * The engine object a type is: a pinned handle type, a pinned interface
@@ -1265,21 +2041,45 @@ export function functionIndex(program: IrProgram, fn: IrFunction): number {
     return index.get(fn) ?? -1;
 }
 
-/** Whether a type may be null, undefined, both or neither. */
-export function absentOf(type: ts.Type): Absent {
-    const { null: hasNull, undefined: hasUndefined } = nullability(type);
-    return hasNull && hasUndefined
-        ? "both"
-        : hasNull
-          ? "null"
-          : hasUndefined
-            ? "undefined"
-            : "none";
-}
-
 /** Whether the class of a layout's objects (or a base) declares an accessor `name`. */
 export function classAccessor(layout: IrLayout, name: string): boolean {
     for (let cls = layout.class; cls; cls = cls.base)
         if (cls.accessors.has(name)) return true;
     return false;
+}
+
+/**
+ * Whether the write at `at` of an object `made` makes runs before the object
+ * is frozen at `frozen`: all three in one function, in that order, and in no
+ * loop that runs again without making another object.
+ */
+export function writtenBeforeFrozen(
+    made: Allocation,
+    at: ts.Node,
+    frozen: ts.Node,
+): boolean {
+    if (isFunction(made)) return false;
+    const node = isLayout(made) ? made.site : made.node;
+    const body = (each: ts.Node): ts.Node | undefined =>
+        ts.findAncestor(each.parent, ts.isFunctionLike) ?? each.getSourceFile();
+    const within = (each: ts.Node, outer: ts.Node): boolean =>
+        each.getSourceFile() === outer.getSourceFile() &&
+        each.pos >= outer.pos &&
+        each.end <= outer.end;
+    const owner = body(frozen);
+    if (body(at) !== owner || body(node) !== owner) return false;
+    // The write ends with the statement it is in.
+    const written = ts.findAncestor(at, ts.isStatement);
+    if (!written || node.pos > at.pos || written.end > frozen.pos) return false;
+    for (
+        let loop = ts.findAncestor(frozen, (each) =>
+            ts.isIterationStatement(each, false),
+        );
+        loop && within(loop, owner!);
+        loop = ts.findAncestor(loop.parent, (each) =>
+            ts.isIterationStatement(each, false),
+        )
+    )
+        if (within(at, loop) && !within(node, loop)) return false;
+    return true;
 }

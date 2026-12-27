@@ -229,8 +229,6 @@ function expression(value: IrExpression): string {
                 .join("")})`;
         case "iterated":
             return `iterated(${expression(value.value)}, ${value.count}${value.rest ? ", ...rest" : ""})`;
-        case "object-rest":
-            return `object-rest(${layoutName(value.layout)}, ${expression(value.value)}${value.excluded.map((key) => `, -${key}`).join("")})`;
         case "delete":
             return `delete(${place(value.target)})`;
         case "optional-chain":
@@ -289,6 +287,8 @@ function objectMember(member: IrObjectMember, layout: IrLayout): string {
             return `${layout.fields[member.field]?.name}: ${expression(member.value)}`;
         case "spread":
             return `...${expression(member.value)}`;
+        case "rest":
+            return `...rest(${expression(member.value)}${member.excluded.map((key) => `, -${key}`).join("")})`;
         case "keyed":
             return `[${expression(member.key)}]: ${expression(member.value)}`;
         case "accessor":
@@ -381,8 +381,16 @@ function layoutName(layout: IrLayout): string {
     return `L${layout.id}`;
 }
 
+const sites = new WeakMap<ts.Node, string>();
+
 /** A node's source position: file, line, column. */
 export function site(node: ts.Node): string {
+    let known = sites.get(node);
+    if (known === undefined) sites.set(node, (known = position(node)));
+    return known;
+}
+
+function position(node: ts.Node): string {
     const file = node.getSourceFile();
     const { line, character } = file.getLineAndCharacterOfPosition(
         node.getStart(file),

@@ -23,7 +23,8 @@ struct Device final : bbl::pal::OffscreenDevice {
     bool supports_gpu_timestamps() const override { return true; }
     std::shared_ptr<bbl::pal::GpuTimestampQuerySet>
     create_gpu_timestamp_query_set(std::uint32_t count) override {
-        assert(count == 128);
+        // Two queries for each of 64 tasks, one more for each of 64 scopes.
+        assert(count == 192);
         ++created;
         return std::make_shared<QuerySet>();
     }

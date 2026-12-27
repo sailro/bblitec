@@ -85,6 +85,7 @@ import {
     type IrLocal,
     type IrProgram,
     type IrStatement,
+    isCopy,
 } from "./model.js";
 import { accessorNames, hasEffects, type AccessorReads } from "./effects.js";
 import {
@@ -1072,7 +1073,7 @@ function splitPathCreation(
             }
         } else {
             for (const member of options.members) {
-                if (member.kind === "spread") seeds.push(member.value);
+                if (isCopy(member)) seeds.push(member.value);
                 else if (member.kind === "field") {
                     const name = options.layout.fields[member.field]?.name;
                     if (name && !ignored.includes(name))
@@ -1907,7 +1908,7 @@ function knownParts(value: IrExpression, reads: AccessorReads): number {
             return at.members.reduce(
                 (sum, member) =>
                     sum +
-                    (member.kind === "field" || member.kind === "spread"
+                    (member.kind === "field" || isCopy(member)
                         ? spread(member.value)
                         : 0),
                 0,
@@ -2423,10 +2424,7 @@ function composedKnown(
     checker: ts.TypeChecker,
 ): boolean {
     const root = unview(options);
-    if (
-        root.kind === "object-members" &&
-        root.members.some((member) => member.kind === "spread")
-    )
+    if (root.kind === "object-members" && root.members.some(isCopy))
         return false;
     return paths.every((path) => {
         const part = optionAtPath(options, path);
@@ -5559,8 +5557,7 @@ function splitCreationsByCallSites(
                             );
                     } else if (options?.kind === "object-members") {
                         for (const member of options.members) {
-                            if (member.kind === "spread")
-                                seedArgs.push(member.value);
+                            if (isCopy(member)) seedArgs.push(member.value);
                             else if (member.kind === "field")
                                 pushField(
                                     options.layout.fields[member.field]?.name,
@@ -6328,11 +6325,9 @@ function substituteRecipeAccesses(
                 return {
                     ...e,
                     members: e.members.map((m) =>
-                        m.kind === "field"
+                        m.kind === "field" || isCopy(m)
                             ? { ...m, value: sub(m.value) }
-                            : m.kind === "spread"
-                              ? { ...m, value: sub(m.value) }
-                              : m,
+                            : m,
                     ),
                 };
             case "template":

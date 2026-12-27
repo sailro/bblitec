@@ -55,6 +55,17 @@ import {
 import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import { engineReach, type EngineReach } from "./engine-reach.js";
 import { bakeBrowserTextureCalls } from "./browser-textures.js";
+import { specializeGenerics } from "./specialize.js";
+import { copyRows } from "./copied-rows.js";
+import { createCallbacks } from "./direct-callbacks.js";
+import { parseResponses } from "./response-documents.js";
+import { loopOverEntries } from "./iterated-entries.js";
+import { fillDictionaries } from "./dictionary-literals.js";
+import { spellRestTuples } from "./rest-tuples.js";
+import { spellPromises } from "./settled-promises.js";
+import { callLiteralMembers } from "./literal-accessors.js";
+import { spellLiteralProxies } from "./literal-proxies.js";
+import { mergeDefinedProperties } from "./defined-properties.js";
 import { foldThinInstanceUploads } from "./thin-instance-uploads.js";
 import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
 import {
@@ -80,7 +91,6 @@ import { buildStorageFlow } from "./storage-flow.js";
 import { analyzeStorage } from "./storage.js";
 import { validatePickInputs } from "./pick-discard.js";
 import { registerSourceFiles } from "./shader-builders.js";
-import { hasWindowNavigationInIr } from "./engine-reach-ui.js";
 
 /** An entry through the IR pipeline before spelling: its program, storage, and result parts. */
 export interface IrCompilation {
@@ -139,42 +149,28 @@ function lowerIrProgram(
     options: CompileOptions,
     workers?: WorkerCompilation,
 ): IrCompilation {
-    const firstIr = frontendProgram(compiler, options);
-    const initialRuntimeLocation = hasWindowNavigationInIr(
-        firstIr,
-        compiler.checker,
-        options.hostPage?.hostUi,
-    );
-    return withRuntimeLocation(
-        (runtimeLocation) =>
-            lowerIr(
-                compiler,
-                runtimeLocation === initialRuntimeLocation
-                    ? firstIr
-                    : frontendProgram(compiler, options),
-                options,
-                runtimeLocation,
-                workers,
-            ),
-        initialRuntimeLocation,
+    return withRuntimeLocation((runtimeLocation) =>
+        lowerIr(
+            compiler,
+            frontendProgram(compiler, options),
+            options,
+            runtimeLocation,
+            workers,
+        ),
     );
 }
 
 /**
  * A lowering, its page's location folded at generation, or read at run
- * time where the program navigates (`RuntimeSearchParamsRequired`, which
- * the stage meeting a navigation throws): then lowered again from the
- * start.
+ * time where the program navigates to another query
+ * (`RuntimeSearchParamsRequired`, which the stage meeting the navigation
+ * throws): then lowered again from the start.
  */
-function withRuntimeLocation<T>(
-    lower: (runtimeLocation: boolean) => T,
-    initial = false,
-): T {
+function withRuntimeLocation<T>(lower: (runtimeLocation: boolean) => T): T {
     try {
-        return lower(initial);
+        return lower(false);
     } catch (error) {
-        if (initial || !(error instanceof RuntimeSearchParamsRequired))
-            throw error;
+        if (!(error instanceof RuntimeSearchParamsRequired)) throw error;
         return lower(true);
     }
 }
@@ -215,6 +211,16 @@ function lowerIr(
     workers?: WorkerCompilation,
 ): IrCompilation {
     registerSourceFiles(checker, program.getSourceFiles());
+    specializeGenerics(ir, checker);
+    copyRows(ir, checker);
+    spellRestTuples(ir, checker);
+    parseResponses(ir, checker);
+    loopOverEntries(ir, checker);
+    fillDictionaries(ir, checker);
+    createCallbacks(ir, checker);
+    spellLiteralProxies(ir, checker);
+    mergeDefinedProperties(ir, checker);
+    callLiteralMembers(ir, checker);
     const fileName = entryFileName(options);
     const resolved: IrEntryOptions = {
         ...entryOptions(options, fileName),
@@ -261,6 +267,7 @@ function lowerIr(
             bakedReadbacks,
         ),
     );
+    spellPromises(ir, checker);
     const flow = buildStorageFlow(ir, checker);
     refusalOrigin("engine", () =>
         validatePickInputs(ir, reach.pickInputs, flow),
@@ -390,19 +397,12 @@ function compileIrProgram(
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
             reached.ir = frontendProgram(compiler, options);
-            const useRuntimeLocation =
-                runtimeLocation ||
-                hasWindowNavigationInIr(
-                    reached.ir,
-                    compiler.checker,
-                    options.hostPage?.hostUi,
-                );
             return compileLowered(
                 lowerIr(
                     compiler,
                     reached.ir,
                     options,
-                    useRuntimeLocation,
+                    runtimeLocation,
                     workers,
                 ),
             );
@@ -438,6 +438,22 @@ function compileLowered(lowered: IrCompilation): CompileResult {
                     : undefined,
                 lowered.parts.source,
             );
+            if (report)
+                appendFileSync(
+                    report,
+                    emitted.undecided
+                        .map((each) => `undecided\t${each}\n`)
+                        .join(""),
+                );
+            // Each would throw where the program runs: storage alone decides.
+            if (emitted.undecided.length > 0)
+                refuse(
+                    lowered.ir.entry.declaration,
+                    `Storage did not decide what emission holds dynamically or as present (BBLITE_STORAGE_REPORT lists them): ${emitted.undecided
+                        .slice(0, 5)
+                        .map((each) => each.replaceAll("\t", " "))
+                        .join("; ")}.`,
+                );
             return {
                 cpp: emitted.cpp,
                 files: emitted.files,
@@ -497,6 +513,7 @@ function engineOriginated(
                 value,
                 spelling: options.storeSpellings.get(site),
                 linkNavigation: options.location.linkNavigation,
+                documentUrl: options.location.documentUrl,
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -631,6 +648,7 @@ function engineProgram(
         engineCreated: lowered.facts.realm ? [] : lowered.reach.hostUi,
         pageSurface: lowered.reach.pageSurface,
         ...(lowered.workers ? { workers: lowered.workers } : {}),
+        documentUrl: documentUrlCpp(window),
         ...(window.runtimeLocationSearch
             ? {
                   runtimeLocation: {
