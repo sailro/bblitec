@@ -189,7 +189,8 @@ import {
  *   an async function nothing else calls, each of whose awaits awaits an
  *   engine operation the native runtime completes before it returns,
  *   becomes a synchronous `main()`; its exceptions reach the native
- *   uncaught-error report, the handler's job in the browser.
+ *   uncaught-error report, the handler's job in the browser. A handler
+ *   that goes on with the engine keeps `main` as written, a realm program.
  * - The canvas a program finds is the PAL surface: an engine operation's
  *   canvas argument becomes `undefined`, its `dataset` writes are erased
  *   where they write instrumentation or the program reads none back, and
@@ -426,12 +427,16 @@ function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
     );
 }
 
-/** Retained elements and media handles need the Window; data jobs use its realm loop. */
+/**
+ * Retained elements, media handles and the GPU adapter need the Window; data
+ * jobs use its realm loop.
+ */
 function needsApplicationRealm(program: IrProgram): boolean {
     return someExpression(program, (expression) => {
         if (
             expression.kind === "global" &&
-            expression.windowUse === "event-target"
+            (expression.windowUse === "event-target" ||
+                expression.name === "navigator.gpu")
         )
             return true;
         if (
@@ -3044,7 +3049,8 @@ export function generationValue(
 
 /**
  * `typeof value` the native platform answers whatever the run: a global or
- * a canvas element's member with a known native type; undefined otherwise.
+ * a canvas element's member with a known native type, the canvas read without
+ * effects; undefined otherwise.
  */
 export function nativeTypeof(
     operand: IrExpression,
@@ -3056,7 +3062,8 @@ export function nativeTypeof(
     return read.kind === "property" &&
         CANVAS_FUNCTION_MEMBERS.has(read.name) &&
         read.object.type.getNonNullableType().getSymbol()?.name ===
-            "HTMLCanvasElement"
+            "HTMLCanvasElement" &&
+        !hasEffects(read.object, false)
         ? "function"
         : undefined;
 }
@@ -9571,12 +9578,22 @@ function settleEntryWrapper(
         if (
             !fn.async ||
             fn.generator ||
+            !reachesEngineOperation(fn) ||
             calledElsewhere(program, fn, call, helperArgs)
         )
             continue;
         // Every await must settle, or none is: the function stays async,
-        // its call as written (a realm program).
-        const settled = settle ? settleAwaits(fn, checker) : undefined;
+        // its call as written (a realm program), and so does one whose
+        // rejection handler goes on with the engine instead of reporting.
+        const recovers =
+            uncaught !== voided &&
+            voided.kind === "call" &&
+            voided.arguments.some((argument) => {
+                const handler = callbackFunction(argument.value, program);
+                return handler !== undefined && reachesEngineOperation(handler);
+            });
+        const settled =
+            settle && !recovers ? settleAwaits(fn, checker) : undefined;
         if (!settled) return { function: fn, settled: [] };
         // Its call yields what its promise held (`Promise<void>` is `void`).
         const awaited = checker.getAwaitedType(fn.returnType);

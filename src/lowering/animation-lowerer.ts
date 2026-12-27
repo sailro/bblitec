@@ -1917,6 +1917,10 @@ PropertyAnimationGroup create_property_animation_group(
     PropertyAnimationGroupOptions options) {
     PropertyAnimationManagerRecord& owner =
         bind_manager_engine(manager, engine);
+    // resolvePropertyBinding refuses a path whose owner is missing at creation.
+    for (const auto& target : targets)
+        if (target.resolve_object_identity)
+            static_cast<void>(target.resolve_object_identity(false));
     if (!(options.to_time > options.from_time)) {
         throw std::runtime_error(
             "Animation play range must have toTime greater than fromTime.");

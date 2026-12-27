@@ -267,13 +267,15 @@ export function someExpression(
  * included: an expression `replace` answers for becomes the answer (not
  * entered); the expressions and statements holding one are rebuilt, each
  * block's statement replaced; every other expression keeps its identity.
- * A closure's body is its own function's.
+ * A closure's body is its own function's. `rebuilt` hears of each expression
+ * rebuilt around an answer, what is recorded on it staying the caller's to carry.
  */
 export function rewriteFunction(
     fn: IrFunction,
     replace: (expression: IrExpression) => IrExpression | undefined,
+    rebuilt?: (from: IrExpression, to: IrExpression) => void,
 ): void {
-    rewriter(replace).rewriteOf(fn);
+    rewriter(replace, rebuilt).rewriteOf(fn);
 }
 
 /**
@@ -283,6 +285,7 @@ export function rewriteFunction(
  */
 export function rewriter(
     replace: (expression: IrExpression) => IrExpression | undefined,
+    rebuilt?: (from: IrExpression, to: IrExpression) => void,
 ): {
     readonly expression: (value: IrExpression) => IrExpression;
     readonly member: (value: IrObjectMember) => IrObjectMember;
@@ -382,6 +385,12 @@ export function rewriter(
     const expression = (value: IrExpression): IrExpression => {
         const replaced = replace(value);
         if (replaced) return replaced;
+        const next = withChildren(value);
+        if (next !== value) rebuilt?.(value, next);
+        return next;
+    };
+    /** An expression over its children's rewrites: itself when none changed. */
+    const withChildren = (value: IrExpression): IrExpression => {
         switch (value.kind) {
             case "property":
             case "private":

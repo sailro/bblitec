@@ -99,7 +99,7 @@ export function recordAnimationTargetCpp(
         closure(
             "bool retain) -> bbl::PropertyAnimationIdentity",
             owners.length,
-            `const bbl::ir::Value owner = ${owner}; const auto* object = owner.get_if<bbl::ir::ObjectRef>(); if (!object) throw std::runtime_error(${stringLiteral(`Property animation path '${path}' requires an object owner.`)}); return bbl::property_animation_identity(*object, retain);`,
+            `return bbl::ir::property_animation_owner(${owner}, ${stringLiteral(path)}, retain);`,
         ) +
         `}`
     );

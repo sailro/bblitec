@@ -1163,6 +1163,8 @@ struct ProjectedUiElement {
     bool click_listener_attached = false;
     bool had_pointer_listeners = false;
     bool branch_changed = false;
+    /** Its last metrics were read mid-animation: the update that ends it reads the final ones. */
+    bool metrics_animating = false;
     FlatStringMap<bool> event_listeners_attached;
     UiCachedCanvasState canvas_cache;
 };

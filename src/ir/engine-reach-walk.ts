@@ -101,6 +101,8 @@ import {
     pushedElementOf,
     pushSites,
     randomOverride,
+    randomRead,
+    restoresBuiltinRandom,
     reachMemberFeature,
     recordedStore,
     recordMapSet,
@@ -866,19 +868,8 @@ function expression(
                 // `Math.random = original`: the generator a local saved
                 // before the seed, which generation restores; the local
                 // holds nothing at run time.
-                const saved = unview(value.value);
-                const original =
-                    saved.kind === "local" && !saved.local.reassigned
-                        ? localInitializer(saved.local)?.node
-                        : undefined;
-                if (
-                    saved.kind === "local" &&
-                    original &&
-                    ts.isPropertyAccessExpression(original) &&
-                    isDeterministicRandomRead(state.randomContext, original)
-                ) {
+                if (restoresBuiltinRandom(state, value)) {
                     recordDeterministicRandomRestore(state.randomContext);
-                    state.generationLocals.add(saved.local);
                     state.generated.add(value);
                     return undefined;
                 }
@@ -2074,10 +2065,29 @@ export function eraseGenerated(state: ReachState): void {
         const read = unview(value);
         return read.kind === "local" && state.generationLocals.has(read.local);
     };
+    // What the reach recorded on an expression, for emission, stays on the
+    // one rebuilt for it.
+    const carry = (from: IrExpression, to: IrExpression): void => {
+        const carried = <Recorded>(table: {
+            get(key: IrExpression): Recorded | undefined;
+            set(key: IrExpression, value: Recorded): unknown;
+        }): void => {
+            const recorded = table.get(from);
+            if (recorded !== undefined) table.set(to, recorded);
+        };
+        carried(state.prepared);
+        carried(state.preparedCalls);
+        carried(state.heldResults);
+        carried(state.runtimeMeshes);
+        carried(state.storeSpellings);
+        carried(state.taskTextures);
+        carried(state.taskTargets);
+        carried(state.pickInputs);
+        carried(state.keyedStores);
+    };
     const standIn = (call: IrExpression): IrExpression | undefined => {
-        const prepared =
-            call.kind === "call" ? state.preparedCalls.get(call) : undefined;
-        if (call.kind !== "call" || !prepared) return undefined;
+        if (call.kind !== "call" || !state.preparedCalls.has(call))
+            return undefined;
         if (!call.arguments.some((each) => consumed(each.value)))
             return undefined;
         const rebuilt: IrExpression = {
@@ -2096,7 +2106,7 @@ export function eraseGenerated(state: ReachState): void {
                     : each,
             ),
         };
-        state.preparedCalls.set(rebuilt, prepared);
+        carry(call, rebuilt);
         return rebuilt;
     };
     for (const fn of state.program.functions)
@@ -2170,7 +2180,8 @@ export function eraseGenerated(state: ReachState): void {
     // A prepared call reading a consumed local, wherever it stands (a
     // statement, an initializer, an assignment's value, a case split's
     // arm), takes its stand-in.
-    for (const fn of state.program.functions) rewriteFunction(fn, standIn);
+    for (const fn of state.program.functions)
+        rewriteFunction(fn, standIn, carry);
     // A mark other than a statement stores the arrays its material
     // holds again nowhere.
     for (const [mark, restores] of state.uboRestores)
@@ -2445,6 +2456,8 @@ function statement(
     else if (each.kind === "declare") {
         const reached = each.initializer && expression(state, each.initializer);
         if (reached) state.values.set(each.local, reached);
+        if (!state.randomOverridden && randomRead(state, each.initializer))
+            state.builtinRandomLocals.add(each.local);
         if (
             (each.initializer &&
                 (isDecodedDocument(each.initializer) ||

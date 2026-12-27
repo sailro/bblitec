@@ -2373,6 +2373,20 @@ test("queries the document and elements by literal selectors as retained queries
     );
 });
 
+test("starts a query of a dynamic receiver at the element or document it holds, and focuses with its options", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const roots: ParentNode[] = [document, document.body];
+    const button = document.createElement("button");
+    button.focus({ focusVisible: roots.length > 1 });
+    console.log(roots[0]!.querySelector("a"), roots[1]!.querySelectorAll("b"));`),
+        { fileName: "dom-dynamic-query-root.ts" },
+    );
+    assert.match(cpp, /bbl::ui_query_element\(\w+, bbl::ir::query_root\(/);
+    assert.match(cpp, /bbl::ui_query_elements\(\w+, bbl::ir::query_root\(/);
+    assert.match(cpp, /bbl::ir::focus_element\(\w+, bbl_target, /);
+    assert.doesNotMatch(cpp, /bbl::ui_focus\(/);
+});
+
 test("removes a node, or a parent's child", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const list = document.createElement("ul");

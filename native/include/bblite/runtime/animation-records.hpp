@@ -54,8 +54,7 @@ template <class Owner> struct PropertyAnimationIdentityOwner {
 };
 
 template <class Owner>
-PropertyAnimationIdentity property_animation_identity(Owner owner, bool retain = true) {
-    const auto* key = owner.get();
+PropertyAnimationIdentity property_animation_identity(const void* key, Owner owner, bool retain) {
     if (!retain)
         return {key, {}};
     return {key, js::make_closure(PropertyAnimationIdentityOwner<Owner>{std::move(owner)},

@@ -4314,12 +4314,31 @@ class ProgramEmitter {
 
     /**
      * The program's one engine (`EngineFacts.engineLocal`) is a `bbl::Engine`
-     * local of the function creating it, which owns it; any other function
-     * (a closure, a frame callback) reaches it through the program's
+     * local of the function creating it, which owns it unless the engine
+     * outlives it (`outlivesCreation`); any other function (a closure, a
+     * frame callback) reaches it through the program's
      * `bbl::StoredEngine`, which throws once the engine is gone.
      */
     private isEngineLocal(local: IrLocal): boolean {
         return this.engineProgram?.facts.engineLocals.has(local) === true;
+    }
+
+    /**
+     * Whether the engine `local` holds is used past the function creating it,
+     * which another function starts: the program's `bbl::StoredEngine` owns
+     * it then, until the entry ends. A realm's always does.
+     */
+    private outlivesCreation(local: IrLocal): boolean {
+        if (this.engineProgram?.facts.realm) return false;
+        let starts = false;
+        walkFunction(
+            local.function,
+            () => undefined,
+            (statement) => {
+                starts ||= isEngineStartStatement(statement);
+            },
+        );
+        return !starts;
     }
 
     private scopedEngineLocal(scope: Scope | undefined): IrLocal | undefined {
@@ -9185,7 +9204,10 @@ class ProgramEmitter {
             this.engineBlock = this.openBlocks.at(-1);
             // The engine answers the dynamic reads of the engine objects the
             // program holds as values while it lives (`install_engine_object_reads`).
-            return `auto ${name} = ${value}; ${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(${name}); const auto ${name}_reads = bbl::ir::install_engine_object_reads(*${STORED_ENGINE_HANDLE_CPP}, &${STORED_ENGINE_HANDLE_CPP});`;
+            const created = this.outlivesCreation(local)
+                ? `${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(std::make_shared<bbl::Engine>(${value})); auto& ${name} = *${STORED_ENGINE_HANDLE_CPP};`
+                : `auto ${name} = ${value}; ${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(${name});`;
+            return `${created} const auto ${name}_reads = bbl::ir::install_engine_object_reads(*${STORED_ENGINE_HANDLE_CPP}, &${STORED_ENGINE_HANDLE_CPP});`;
         }
         const type = this.heldType(this.localHeld(local));
         if (this.globals.has(local))
@@ -9616,6 +9638,14 @@ class ProgramEmitter {
             resets.length > 0
                 ? [`bbl::ir::on_realm_exit([] { ${resets.join(" ")} });`]
                 : [];
+        if (
+            [...(this.engineProgram?.facts.engineLocals ?? [])].some((local) =>
+                this.outlivesCreation(local),
+            )
+        )
+            setup.push(
+                `const auto engine_release = bbl::js::finally([]() noexcept { ${STORED_ENGINE_HANDLE_CPP} = {}; });`,
+            );
         return [
             entry.async
                 ? "bbl::js::Promise<bbl::ir::Value> entry() {"
@@ -12613,7 +12643,12 @@ class ProgramEmitter {
                     ts.isMethodSignature(declaration) &&
                     declarationOrigin(declaration) === "dom"
                 )
-                    return { cpp: 'std::string("function")', held: "string" };
+                    return {
+                        cpp: hasEffects(tested.object, true)
+                            ? `(static_cast<void>(${this.unconverted(tested.object, scope).cpp}), std::string("function"))`
+                            : 'std::string("function")',
+                        held: "string",
+                    };
                 // `typeof ResizeObserver`: a Window interface native
                 // represents.
                 const represented =

@@ -113,6 +113,9 @@ template <class Fields>
 
 template <typename Dispatch>
 [[nodiscard]] bool dispatch_constructed_event(const Value& record, Dispatch dispatch) {
+    if (is_object_like(record) && !detail::internal_of<HostObject>(record))
+        throw Unsupported("Dispatching an event the platform made is not represented: its record "
+                          "is a snapshot.");
     const auto& event = detail::owned_event(record);
     const auto previous = detail::constructed_event;
     detail::constructed_event = {event.dom.get(), &record};

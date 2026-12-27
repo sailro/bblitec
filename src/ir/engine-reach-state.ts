@@ -1667,6 +1667,10 @@ export class ReachState {
      */
     readonly generated: Set<IrExpression>;
     readonly generationLocals: Set<IrLocal>;
+    /** Whether run order passed a `Math.random` override nothing restored yet. */
+    randomOverridden: boolean;
+    /** The locals saving `Math.random` where nothing overrides it: the built-in generator. */
+    readonly builtinRandomLocals: Set<IrLocal>;
     /**
      * The option values generation consumes whole, which no run spells (a
      * node material's block loader): the program functions only they
@@ -2132,6 +2136,8 @@ export class ReachState {
         this.engineCreation = {};
         this.generated = new Set<IrExpression>();
         this.generationLocals = new Set<IrLocal>();
+        this.randomOverridden = false;
+        this.builtinRandomLocals = new Set<IrLocal>();
         this.consumedOptions = new Set<IrExpression>();
         this.uboRestores = new Map<IrExpression, IrExpression[]>();
         this.restoredMarks = new Set<IrExpression>();

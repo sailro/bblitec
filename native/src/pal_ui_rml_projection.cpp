@@ -4255,7 +4255,9 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
         if (record.retired)
             return false;
         Rml::Element* element = projected_elements[index].element;
-        const bool animating = element && element->HasActiveAnimations();
+        const bool active = element && element->HasActiveAnimations();
+        const bool animating =
+            std::exchange(projected_elements[index].metrics_animating, active) || active;
         bool updated = false;
         // Computed values change with layout, dirty interaction state, or active animations on
         // this element; avoid re-serializing static computed styles on idle frames.

@@ -2367,14 +2367,23 @@ function uiRows(): [string, Speller][] {
                   }
                 : unmarkedQuery(root, closest)(call, spelling);
         };
+    /** Where a query starts; a dynamic receiver may hold the document (`query_root`). */
+    const queryRoot = (
+        root: "document" | "receiver",
+        call: IntrinsicCall,
+        spelling: IntrinsicSpelling,
+    ): string =>
+        root === "document"
+            ? "{}"
+            : call.receiver?.held === "value"
+              ? `bbl::ir::query_root(${call.receiver.cpp})`
+              : element(call.receiver, spelling, "A query's element");
     const unmarkedQuery =
         (root: "document" | "receiver", closest: boolean): Speller =>
         (call, spelling) => ({
             cpp: `bbl::ir::optional_engine(${uiQueryElementCpp(
                 domEngine(spelling),
-                root === "document"
-                    ? "{}"
-                    : element(call.receiver, spelling, "A query's element"),
+                queryRoot(root, call, spelling),
                 selectors(call, spelling),
                 closest,
             )})`,
@@ -2403,9 +2412,7 @@ function uiRows(): [string, Speller][] {
         (call, spelling) => ({
             cpp: `bbl::ir::engine_array(${uiQueryElementsCpp(
                 domEngine(spelling),
-                root === "document"
-                    ? "{}"
-                    : element(call.receiver, spelling, "A query's element"),
+                queryRoot(root, call, spelling),
                 selectors(call, spelling),
             )})`,
             held: "value",
@@ -2876,39 +2883,54 @@ function uiRows(): [string, Speller][] {
         ],
         // The canvas the engine draws to takes keyboard focus natively; a
         // retained UI element, a realm application's canvas included,
-        // through the UI's focus (`focusVisible` not spelled yet).
+        // through the UI's focus.
+        [
+            "HTMLOrSVGElement.prototype.focus",
+            (call, spelling) => {
+                const [argument] = plainArguments(call, spelling, 0, 1);
+                const options = argument && spelling.convert(argument, "value");
+                const engine = domEngine(spelling);
+                if (
+                    spelling.receiverInterface() === "HTMLCanvasElement" &&
+                    !spelling.realm()
+                ) {
+                    const focus = canvasFocusCpp(engine);
+                    return {
+                        cpp: options
+                            ? `(static_cast<void>(${options}), ${focus})`
+                            : focus,
+                        held: "void",
+                    };
+                }
+                const focus = (target: string): string =>
+                    options
+                        ? `bbl::ir::focus_element(${engine}, ${target}, ${options})`
+                        : uiFocusCpp(engine, target);
+                if (call.receiver?.held === "value") {
+                    return {
+                        cpp: `[&](const bbl::ir::Value& bbl_target) { if (const auto bbl_el = bbl::ir::engine_handle_if<bbl::UiElementHandle>(bbl_target)) { ${focus("*bbl_el")}; } }(${call.receiver.cpp})`,
+                        held: "void",
+                    };
+                }
+                const target = element(
+                    call.receiver,
+                    spelling,
+                    "A focused element",
+                );
+                return {
+                    cpp: options
+                        ? `[&](bbl::UiElementHandle bbl_target) { ${focus("bbl_target")}; }(${target})`
+                        : focus(target),
+                    held: "void",
+                };
+            },
+        ],
         [
             "HTMLInputElement.prototype.setCustomValidity",
             (call, spelling) => {
                 const [msg] = plainArguments(call, spelling, 1, 1);
                 return {
                     cpp: `static_cast<void>(${spelling.convert(msg!, "string")})`,
-                    held: "void",
-                };
-            },
-        ],
-        [
-            "HTMLOrSVGElement.prototype.focus",
-            (call, spelling) => {
-                plainArguments(call, spelling, 0, 1);
-                const engine = domEngine(spelling);
-                if (
-                    spelling.receiverInterface() === "HTMLCanvasElement" &&
-                    !spelling.realm()
-                ) {
-                    return { cpp: canvasFocusCpp(engine), held: "void" };
-                }
-                if (call.receiver?.held === "value") {
-                    return {
-                        cpp: `[&](const bbl::ir::Value& bbl_target) { if (const auto bbl_el = bbl::ir::engine_handle_if<bbl::UiElementHandle>(bbl_target)) { ${uiFocusCpp(engine, "*bbl_el")}; } }(${call.receiver.cpp})`,
-                        held: "void",
-                    };
-                }
-                return {
-                    cpp: uiFocusCpp(
-                        engine,
-                        element(call.receiver, spelling, "A focused element"),
-                    ),
                     held: "void",
                 };
             },
@@ -3563,10 +3585,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     ],
     [
         "navigator.gpu",
-        () => ({
-            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& info_shape = bbl::ir::Shape::literal({"vendor", "architecture", "device", "description"}); static const bbl::ir::Shape& adapter_shape = bbl::ir::Shape::literal({"info"}); static const bbl::ir::Shape& gpu_shape = bbl::ir::Shape::literal({"requestAdapter"}); return bbl::ir::make_object(gpu_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { const auto info = bbl::ir::make_object(info_shape, {bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("Native GPU"))}); return bbl::ir::promise_resolve(bbl::ir::make_object(adapter_shape, {info})); })))}); }())`,
-            held: "value",
-        }),
+        () => ({ cpp: "bbl::ir::navigator_gpu()", held: "value" }),
     ],
     [
         "navigator.clipboard",
@@ -3598,7 +3617,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                     ? `bbl::ir::promise_void(bbl::pal::window_clipboard_write(bbl::ir::to_string(bbl::ir::argument(args, 0))))`
                     : `bbl::ir::promise_resolve(bbl::ir::Value())`;
             return {
-                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& info_shape = bbl::ir::Shape::literal({"vendor", "architecture", "device", "description"}); static const bbl::ir::Shape& adapter_shape = bbl::ir::Shape::literal({"info"}); static const bbl::ir::Shape& gpu_shape = bbl::ir::Shape::literal({"requestAdapter"}); static const bbl::ir::Shape& clip_shape = bbl::ir::Shape::literal({"writeText", "readText"}); static const bbl::ir::Shape& nav_shape = bbl::ir::Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency", "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"}); const std::string lang = ${lang}; const auto gpu = bbl::ir::make_object(gpu_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { const auto info = bbl::ir::make_object(info_shape, {bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("")), bbl::ir::Value(std::string("native")), bbl::ir::Value(std::string("Native GPU"))}); return bbl::ir::promise_resolve(bbl::ir::make_object(adapter_shape, {info})); })))}); const auto clip = bbl::ir::make_object(clip_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); return bbl::ir::make_object(nav_shape, {bbl::ir::Value(${platform}), bbl::ir::Value(std::string("Mozilla/5.0 (Native) BabylonLite")), bbl::ir::Value(lang), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(lang)}), bbl::ir::Value(${cores}), bbl::ir::Value(${touch}), bbl::ir::Value(true), bbl::ir::Value(), gpu, clip}); }())`,
+                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& clip_shape = bbl::ir::Shape::literal({"writeText", "readText"}); static const bbl::ir::Shape& nav_shape = bbl::ir::Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency", "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"}); const std::string lang = ${lang}; const auto gpu = bbl::ir::navigator_gpu(); const auto clip = bbl::ir::make_object(clip_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); return bbl::ir::make_object(nav_shape, {bbl::ir::Value(${platform}), bbl::ir::Value(std::string("Mozilla/5.0 (Native) BabylonLite")), bbl::ir::Value(lang), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(lang)}), bbl::ir::Value(${cores}), bbl::ir::Value(${touch}), bbl::ir::Value(true), bbl::ir::Value(), gpu, clip}); }())`,
                 held: "value",
             };
         },
@@ -5868,12 +5887,16 @@ const WINDOW_LISTENER_NAMES: ReadonlySet<string> = new Set(
     WINDOW_LISTENER_ROWS.map(([name]) => name),
 );
 
-/** The IR runtime header each intrinsic row needs (`bblite/<header>`). */
-export const IR_INTRINSIC_HEADERS: ReadonlyMap<string, string> = new Map(
-    NATIVE_INTRINSIC_ROWS.flatMap((row): [string, string][] =>
+/** The IR runtime header each intrinsic needs (`bblite/<header>`). */
+export const IR_INTRINSIC_HEADERS: ReadonlyMap<string, string> = new Map([
+    ...NATIVE_INTRINSIC_ROWS.flatMap((row): [string, string][] =>
         row.header ? [[row.name, row.header]] : [],
     ),
-);
+    ...["navigator", "navigator.gpu"].map((name): [string, string] => [
+        name,
+        "ir_gpu_adapter.hpp",
+    ]),
+]);
 
 export const IR_BODY_HEADERS: ReadonlyMap<string, string> = new Map(
     NATIVE_INTRINSIC_ROWS.flatMap((row): [string, string][] =>
@@ -7538,15 +7561,19 @@ function webAudioRows(): NativeIntrinsicRow[] {
         }),
         ...(
             [
-                ["resume", "audio_resume"],
-                ["suspend", "audio_suspend"],
-                ["close", "audio_close_context"],
+                ["resume", "Resume", "audio_resume"],
+                ["suspend", "Suspend", "audio_suspend"],
+                ["close", "Close", "audio_close_context"],
             ] as const
-        ).map(([method, palFn]) =>
+        ).map(([method, action, operation]) =>
             row(`AudioContext.prototype.${method}`, (call, spelling) => {
                 plainArguments(call, spelling, 0, 0);
+                const handle = context(call, spelling);
                 return {
-                    cpp: `[&](const bbl::ir::Value ctx) -> bbl::ir::Value { if (const auto h = bbl::ir::engine_handle_if<bbl::pal::AudioContextHandle>(ctx)) bbl::pal::${palFn}(*h); return bbl::ir::promise_resolve(bbl::ir::Value()); }(${receiver(call, spelling, "value")})`,
+                    // A page's loop settles it once the device changed.
+                    cpp: spelling.realm()
+                        ? `bbl::ir::promise_void(bbl::pal::audio_context_transition(${handle}, bbl::pal::AudioContextAction::${action}))`
+                        : `(bbl::pal::${operation}(${handle}), bbl::ir::promise_resolve())`,
                     held: "value",
                 };
             }),

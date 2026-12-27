@@ -617,53 +617,36 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
             return Value(Array<Value>{});
         return engine_array(ui_element_children(ui_engine, ui, key == "children"));
     }
-    if (key == "firstChild" || key == "lastChild" || key == "firstElementChild" || key == "lastElementChild") {
-        const bool elements_only = (key == "firstElementChild" || key == "lastElementChild");
-        const bool from_end = (key == "lastChild" || key == "lastElementChild");
-        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
-            const auto& kids = rec->children;
-            for (std::size_t step = 0; step < kids.size(); ++step) {
-                const UiElementHandle child = kids[from_end ? (kids.size() - 1 - step) : step];
-                if (const auto* child_rec = handle_find(ui_engine.ui_elements, child);
-                    child_rec && (!elements_only || child_rec->tag != "#text"))
-                    return box_engine(child);
-            }
-        }
-        return Value(Null{});
-    }
-    if (key == "nextSibling" || key == "previousSibling" || key == "nextElementSibling" || key == "previousElementSibling") {
-        const bool elements_only = (key == "nextElementSibling" || key == "previousElementSibling");
-        const bool forward = (key == "nextSibling" || key == "nextElementSibling");
-        if (const auto* rec = handle_find(ui_engine.ui_elements, ui)) {
-            const UiElementHandle parent = ui_tree_parent(*rec);
-            if (const auto* parent_rec = handle_find(ui_engine.ui_elements, parent)) {
-                const auto& kids = parent_rec->children;
-                for (std::size_t i = 0; i < kids.size(); ++i) {
-                    if (kids[i] != ui)
-                        continue;
-                    if (forward) {
-                        for (std::size_t j = i + 1; j < kids.size(); ++j) {
-                            if (const auto* sib = handle_find(ui_engine.ui_elements, kids[j]);
-                                sib && (!elements_only || sib->tag != "#text"))
-                                return box_engine(kids[j]);
-                        }
-                    } else {
-                        for (std::size_t j = i; j > 0; --j) {
-                            if (const auto* sib = handle_find(ui_engine.ui_elements, kids[j - 1]);
-                                sib && (!elements_only || sib->tag != "#text"))
-                                return box_engine(kids[j - 1]);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        return Value(Null{});
+    if (key == "firstChild" || key == "lastChild" || key == "firstElementChild" || key == "lastElementChild" || key == "nextSibling" || key == "previousSibling" || key == "nextElementSibling" || key == "previousElementSibling") {
+        if (!handle_find(ui_engine.ui_elements, ui))
+            return Value(Null{});
+        static constexpr std::pair<std::string_view, UiTreeRead> reads[] = {
+            {"firstChild", UiTreeRead::FirstNode},
+            {"lastChild", UiTreeRead::LastNode},
+            {"firstElementChild", UiTreeRead::FirstChild},
+            {"lastElementChild", UiTreeRead::LastChild},
+            {"nextSibling", UiTreeRead::NextNode},
+            {"previousSibling", UiTreeRead::PreviousNode},
+            {"nextElementSibling", UiTreeRead::NextSibling},
+            {"previousElementSibling", UiTreeRead::PreviousSibling},
+        };
+        const auto* read = std::find_if(std::begin(reads), std::end(reads), [&](const auto& row) { return row.first == key; });
+        const auto found = ui_tree_element(ui_engine, ui, read->second);
+        return found ? box_engine(*found) : Value(Null{});
     }
     if (key == "nodeType") {
         const auto* rec = handle_find(ui_engine.ui_elements, ui);
         return Value(rec && rec->tag == "#text" ? 3.0 : 1.0);
     }
+#if BBLITE_HAS_DOM_INPUT && BBLITE_WEB_OBJECTS
+    if (key == "dispatchEvent") {
+        Engine* target_engine = &ui_engine;
+        return ir::native_function([target_engine, ui](Args args) -> Value {
+            return Value(dispatch_event(*target_engine, DomEventTarget::node(ui.value),
+                                        argument(args, 0)));
+        });
+    }
+#endif
 #if BBLITE_HAS_DOM_INPUT
     if (key == "setPointerCapture") {
         Engine* target_engine = &ui_engine;
@@ -697,8 +680,8 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #endif
     if (key == "focus") {
         Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args) -> Value {
-            ui_focus(*target_engine, ui);
+        return ir::native_function([target_engine, ui](Args args) -> Value {
+            focus_element(*target_engine, ui, argument(args, 0));
             return Value();
         });
     }
@@ -787,7 +770,7 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ui_element_has(std::string_view key) {
-    static constexpr std::array<std::string_view, 55> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "inputMode", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "parentElement", "parentNode", "children", "childNodes", "firstChild", "lastChild", "firstElementChild", "lastElementChild", "nextSibling", "previousSibling", "nextElementSibling", "previousElementSibling", "nodeType", "setPointerCapture", "releasePointerCapture", "hasPointerCapture", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "clientWidth", "clientHeight", "getBoundingClientRect"}};
+    static constexpr std::array<std::string_view, 56> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "inputMode", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "parentElement", "parentNode", "children", "childNodes", "firstChild", "lastChild", "firstElementChild", "lastElementChild", "nextSibling", "previousSibling", "nextElementSibling", "previousElementSibling", "nodeType", "dispatchEvent", "setPointerCapture", "releasePointerCapture", "hasPointerCapture", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "clientWidth", "clientHeight", "getBoundingClientRect"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;

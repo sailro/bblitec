@@ -127,6 +127,24 @@ inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& 
         request.inline_axis = UiScrollIntoView::alignment(to_string(axis));
     ui_scroll_into_view(engine, node, request);
 }
+
+/** `element.focus(options)`: an absent `focusVisible` leaves the choice to the heuristic. */
+inline void focus_element(Engine& engine, UiElementHandle element, const Value& options) {
+    std::optional<bool> visible;
+    if (!is_nullish(options))
+        if (const Value named = get(options, "focusVisible"); !named.is<Undefined>())
+            visible = truthy(named);
+    ui_focus(engine, element, visible);
+}
+
+/** A query's root: the element a value holds, or `{}`, the document. */
+[[nodiscard]] inline UiElementHandle query_root(const Value& value) {
+    if (const auto* object = value.get_if<EngineObject>())
+        if (const auto* target = object->get_if<DomEventTargetValue>();
+            target && target->target.kind == DomEventTargetKind::Document)
+            return {};
+    return unbox_engine<UiElementHandle>(value, "an ui-element");
+}
 #endif
 
 /** Convert the option bag without evaluating per-mesh callbacks until the pick. */
@@ -792,6 +810,20 @@ install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) 
     reads.set = &detail::scene_node_set;
     reads.equal = &detail::scene_node_equal;
     return EngineObjectReadsScope(engine, reset_slot);
+}
+
+/**
+ * The object a record animation's `path` writes, by its identity (the mixer keys the property
+ * by it): a dynamic object, or a native struct whatever box holds it.
+ */
+[[nodiscard]] inline PropertyAnimationIdentity
+property_animation_owner(const Value& owner, std::string_view path, bool retain) {
+    if (const auto* object = owner.get_if<ObjectRef>())
+        return property_animation_identity(object->get(), *object, retain);
+    if (const auto* object = owner.get_if<EngineObject>())
+        return property_animation_identity(object->address(), *object, retain);
+    throw std::runtime_error("Property animation path '" + std::string(path) +
+                             "' requires an object owner.");
 }
 
 /** The document's boxed identity is also exposed by event targets and paths. */

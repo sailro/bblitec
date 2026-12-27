@@ -953,7 +953,7 @@ class Frontend {
         return symbol ? this.moduleNamespaceObject(node, symbol) : undefined;
     }
 
-    /** Every function declaration a program file reads as a value (`xs.map(f)`), not only calls. */
+    /** Every function a program file reads as a value by its declared name (`xs.map(f)`), not only calls. */
     private findFunctionValues(file: ts.SourceFile): void {
         for (const node of sourceFileNodes(file)) {
             if (
@@ -1022,7 +1022,8 @@ class Frontend {
                 }
             if (
                 declaration &&
-                ts.isFunctionDeclaration(declaration) &&
+                (ts.isFunctionDeclaration(declaration) ||
+                    ts.isFunctionExpression(declaration)) &&
                 loweredSourceFile(declaration.getSourceFile())
             )
                 this.functionValues.add(declaration);
@@ -1129,6 +1130,48 @@ class Frontend {
             this.finish(state);
         });
         return ir;
+    }
+
+    /**
+     * A function expression that reads its own name as a value, as the
+     * call of a function whose `const` of that name holds it: each
+     * evaluation binds the one function it makes.
+     */
+    private selfNamedFunction(
+        node: ts.FunctionExpression,
+        name: ts.Identifier,
+    ): IrExpression {
+        let binder = this.functionsByDeclaration.get(name);
+        if (!binder) {
+            const made = this.shell(name.text, name, {
+                returnType: this.checker.getTypeAtLocation(node),
+                async: false,
+                generator: false,
+            });
+            const state = this.state(made, this.current);
+            this.within(state, undefined, () => {
+                const local = this.declareLocal(name, name);
+                made.body.statements.push(
+                    {
+                        kind: "declare",
+                        local,
+                        initializer: this.at(node, {
+                            kind: "closure",
+                            function: this.functionOf(node),
+                        }),
+                    },
+                    { kind: "return", value: this.read(local, node) },
+                );
+            });
+            this.current.pending.push(() => this.finish(state));
+            binder = made;
+        }
+        return this.at(node, {
+            kind: "call",
+            callee: { kind: "function", function: binder },
+            arguments: [],
+            optional: false,
+        });
     }
 
     private functionBody(
@@ -3045,6 +3088,12 @@ class Frontend {
         if (isMemberAccess(node)) return this.access(node);
         if (ts.isCallExpression(node)) return this.call(node);
         if (ts.isNewExpression(node)) return this.construction(node);
+        if (
+            ts.isFunctionExpression(node) &&
+            node.name &&
+            this.functionValues.has(node)
+        )
+            return this.selfNamedFunction(node, node.name);
         if (ts.isArrowFunction(node) || ts.isFunctionExpression(node))
             return this.at(node, {
                 kind: "closure",
@@ -3277,16 +3326,6 @@ class Frontend {
         }
         if (declaration && ts.isEnumDeclaration(declaration))
             this.fail(node, "a const enum read as a value", node.text);
-        if (declaration && ts.isFunctionExpression(declaration)) {
-            const fn = this.functionsByDeclaration.get(declaration);
-            if (fn && fn === this.current.ir)
-                return this.at(node, { kind: "closure", function: fn });
-            this.fail(
-                node,
-                "a named function expression read by its own name",
-                node.text,
-            );
-        }
         // The checker's own `arguments` binding declares nothing.
         if (!symbol?.declarations?.length && node.text === "arguments") {
             if (

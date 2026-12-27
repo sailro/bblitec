@@ -196,41 +196,6 @@ std::vector<std::array<std::string, 2>> ui_form_entries(Engine& engine, UiElemen
     return entries;
 }
 
-std::string ui_selector_value(std::string value, char quote) {
-    // The first character that can end the quoted string decides; CSS
-    // preprocessing turns CR and FF into line feeds.
-    const char ends[] = {'\n', '\r', '\f', '\\', quote};
-    const auto end = value.find_first_of(std::string_view(ends, sizeof ends));
-    const auto text = "'" + value + "'";
-    if (end != std::string::npos && value[end] != '\\' && value[end] != quote)
-        throw js::make_dom_exception("A selector attribute value " + text +
-                                         " holds a line break, which ends its quoted string: "
-                                         "the selector is not valid.",
-                                     "SyntaxError");
-    if (end != std::string::npos)
-        throw js::make_dom_exception(
-            "A selector attribute value " + text + " holds " +
-                (value[end] == '\\' ? std::string("a CSS escape") : "its own quote") +
-                ", which runtime selector text is not admitted to contain.",
-            "NotSupportedError");
-    if (value.find_first_of(std::string_view("\t\0", 2)) != std::string::npos)
-        throw js::make_dom_exception("A selector attribute value " + text +
-                                         " holds a tab or NUL, which runtime selector text is "
-                                         "not admitted to contain.",
-                                     "NotSupportedError");
-    return value;
-}
-
-std::size_t ui_selector_choice(std::string_view text,
-                               std::initializer_list<std::string_view> candidates) {
-    const auto found = std::find(candidates.begin(), candidates.end(), text);
-    if (found == candidates.end())
-        throw js::make_dom_exception("The selector '" + std::string(text) + "'" +
-                                         " is none of the literal selectors its type declares.",
-                                     "NotSupportedError");
-    return static_cast<std::size_t>(found - candidates.begin());
-}
-
 UiElementHandle ui_create_element(Engine& engine, std::string_view tag) {
     if (tag.empty()) {
         throw std::runtime_error("Native UI element tag cannot be empty.");
@@ -305,6 +270,14 @@ const UiElementRecord& ui_traversable(Engine& engine, UiElementHandle node) {
     return record;
 }
 
+/** An element's child nodes, its leaf text among them; those of markup with comments refuse. */
+const std::vector<UiElementHandle>& ui_child_nodes(Engine& engine, UiElementHandle node) {
+    if (ui_element(engine, node).omits_comments)
+        throw std::runtime_error("Child nodes of innerHTML with comments are not represented.");
+    static_cast<void>(ui_first_child_node(engine, node));
+    return ui_traversable(engine, node).children;
+}
+
 } // namespace
 
 std::optional<UiElementHandle> ui_svg_root(const Engine& engine, UiElementHandle element) {
@@ -326,14 +299,13 @@ js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle no
     if ((read == UiTreeRead::FirstNode || read == UiTreeRead::LastNode) &&
         ui_element(engine, node).tag == "#text")
         return std::nullopt;
-    if (nodes && (read == UiTreeRead::FirstNode || read == UiTreeRead::LastNode))
-        static_cast<void>(ui_first_child_node(engine, node));
     const auto element = [&](UiElementHandle candidate) {
         return nodes || ui_element(engine, candidate).tag != "#text";
     };
     if (read == UiTreeRead::FirstChild || read == UiTreeRead::LastChild ||
         read == UiTreeRead::FirstNode || read == UiTreeRead::LastNode) {
-        const auto& children = ui_traversable(engine, node).children;
+        const auto& children =
+            nodes ? ui_child_nodes(engine, node) : ui_traversable(engine, node).children;
         if (read == UiTreeRead::FirstChild || read == UiTreeRead::FirstNode) {
             const auto found = std::find_if(children.begin(), children.end(), element);
             return found == children.end() ? js::Nullable<UiElementHandle>{} : *found;
@@ -352,7 +324,8 @@ js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle no
         return std::nullopt;
     if (read == UiTreeRead::Parent)
         return parent;
-    const auto& siblings = ui_element(engine, parent).children;
+    const auto& siblings =
+        nodes ? ui_child_nodes(engine, parent) : ui_element(engine, parent).children;
     const auto at = std::find(siblings.begin(), siblings.end(), node);
     if (read == UiTreeRead::NextSibling || read == UiTreeRead::NextNode) {
         const auto found = std::find_if(std::next(at), siblings.end(), element);
@@ -366,10 +339,8 @@ double ui_child_count(Engine& engine, UiElementHandle node, bool elements_only) 
     if (ui_element(engine, node).tag == "#text")
         return 0;
     if (!elements_only)
-        static_cast<void>(ui_first_child_node(engine, node));
+        return static_cast<double>(ui_child_nodes(engine, node).size());
     const auto& children = ui_traversable(engine, node).children;
-    if (!elements_only)
-        return static_cast<double>(children.size());
     return static_cast<double>(std::count_if(children.begin(), children.end(), [&](auto child) {
         return ui_element(engine, child).tag != "#text";
     }));
@@ -380,9 +351,8 @@ js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle n
     js::Array<UiElementHandle> elements;
     if (ui_element(engine, node).tag == "#text")
         return elements;
-    if (!elements_only)
-        static_cast<void>(ui_first_child_node(engine, node));
-    for (const UiElementHandle child : ui_traversable(engine, node).children)
+    for (const UiElementHandle child :
+         elements_only ? ui_traversable(engine, node).children : ui_child_nodes(engine, node))
         if (!elements_only || ui_element(engine, child).tag != "#text")
             elements.push_back(child);
     return elements;
@@ -442,6 +412,7 @@ UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
         UiElementRecord& record = ui_element(engine, clone);
         record.svg_namespace = source.svg_namespace;
         record.text = source.text;
+        record.omits_comments = deep && source.omits_comments;
         record.attributes = source.attributes;
         record.attribute_order = source.attribute_order;
         record.checked = source.checked;
@@ -834,6 +805,7 @@ bool ui_prepare_content_replacement(Engine& engine, UiElementRecord& record) {
     if (queried_descendants)
         throw std::runtime_error(
             "Replacing queried innerHTML descendants requires an authored markup tree.");
+    record.omits_comments = false;
     return record.markup_owner.value != invalid_handle &&
            !std::exchange(record.markup_content_overridden, true);
 }
@@ -1003,6 +975,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
         }
         if (html.substr(lt).starts_with("<!--")) {
             const auto end = html.find("-->", lt + 4);
+            ui_element(engine, stack.back().handle).omits_comments = true;
             pos = end == std::string_view::npos ? n : end + 3;
             continue;
         }

@@ -7,6 +7,7 @@
 #include <bblite/ir_web_streams.hpp>
 #include <bblite/js_file.hpp>
 #include <bblite/pal_async_engine.hpp>
+#include <bblite/pal_projection.hpp>
 #include <bblite/pal_window_realm.hpp>
 
 #include <string>
@@ -38,16 +39,19 @@ inline void revoke_object_url(const Value& url) {
 
 #if BBLITE_HAS_UI
 /**
- * A selected File snapshots the display name and bytes, not a path or a live picker handle.
+ * `input.files`: a selection's one FileList and File, however often they are read. A selected
+ * File snapshots the display name and bytes, not a path or a live picker handle.
  */
 [[nodiscard]] inline Value input_files_value(Engine& engine, UiElementHandle input) {
     const js::FileList files = js::input_files(engine, input);
-    Array<Value> list;
-    if (files.length() > 0) {
-        const auto& file = js::browser_file_record(engine, files.first);
-        list.push_back(blob_value(js::Blob::from_bytes(file.bytes, "", file.display_name)));
-    }
-    return Value(std::move(list));
+    if (files.length() == 0)
+        return Value(Array<Value>{});
+    static_cast<void>(js::browser_file_record(engine, files.first));
+    BrowserFileRecord& file = *files.first.get();
+    return pal::project_once<Value>(file.projection, [&] {
+        return Value(
+            Array<Value>{blob_value(js::Blob::from_bytes(file.bytes, "", file.display_name))});
+    });
 }
 #endif
 

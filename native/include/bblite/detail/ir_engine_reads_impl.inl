@@ -2,6 +2,9 @@
 
 #include <bblite/features/has_frame_graph_renderer.hpp>
 #include <bblite/ir_engine.hpp>
+#if BBLITE_HAS_DOM_INPUT && BBLITE_WEB_OBJECTS
+#include <bblite/ir_synthetic_events.hpp>
+#endif
 
 namespace bbl::ir::detail {
 
@@ -214,6 +217,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         if (!target->engine || target->owner_lifetime.expired())
             throw Unsupported("The event's document has expired.");
         auto& document = *target->engine;
+        if (key == "ownerDocument")
+            return Value(Null{});
         if (key == "defaultView")
             return window_object();
         if (key == "hidden")
@@ -231,8 +236,10 @@ scene_node_get(const EngineObject& object, std::string_view key) {
             return box_engine(ui_document_root(document, UiDocumentPart::Body));
         if (key == "head")
             return box_engine(ui_document_root(document, UiDocumentPart::Head));
-        if (key == "activeElement")
-            return box_engine(ui_active_element(document));
+        if (key == "activeElement") {
+            const UiElementHandle active = ui_active_element(document);
+            return active.value != invalid_handle ? box_engine(active) : Value(Null{});
+        }
 #endif
     }
     Engine* engine = reads_engine().try_get();

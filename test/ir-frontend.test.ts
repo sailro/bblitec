@@ -819,6 +819,23 @@ compute({ alpha: 1 });
     );
 });
 
+test("binds the name a function expression reads as a value to the function each evaluation makes", () => {
+    assertLines(
+        lowered(`function make(): () => unknown {
+    return function self(): unknown {
+        return self;
+    };
+}
+make();
+`),
+        [
+            "  return call(function(self@2))",
+            "  declare self#0 = closure(self@3)",
+            "  captures self#0",
+        ],
+    );
+});
+
 test("visits static imports before dynamic imports so statically imported modules are not blamed on dynamic imports", () => {
     const dir = resolve("artifacts/test-tmp-module-order");
     mkdirSync(dir, { recursive: true });

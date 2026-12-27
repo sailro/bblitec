@@ -159,6 +159,49 @@ run({ precise: true }).catch(console.error);
     assert.ok(manifest.features.includes("renderer:high-precision-matrix"));
 });
 
+test("keeps an entry whose rejection handler goes on with the engine as written, a realm program", () => {
+    const program = (handler: string): string =>
+        engineProgram("").replace(
+            "main().catch(console.error);",
+            `async function recover(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    await startEngine(await createEngine(canvas));
+}
+main().catch(${handler});`,
+        );
+    // The native report does a reporter's job.
+    const reported = staged(program("console.error"));
+    assert.equal(reported.facts.realm, false);
+    assert.doesNotMatch(reported.dump, /Promise\.prototype\.catch/);
+    const recovering = staged(program("() => { void recover(); }"));
+    assert.equal(recovering.facts.realm, true);
+    assert.match(recovering.dump, /Promise\.prototype\.catch/);
+});
+
+test("takes for the entry wrapper the asynchronous call that runs the engine", () => {
+    const { facts } = staged(
+        engineProgram("").replace(
+            "main().catch(console.error);",
+            `async function check(): Promise<void> { throw new Error("expected"); }
+void check().catch(() => { document.title = "caught"; });
+main().catch(console.error);`,
+        ),
+    );
+    assert.equal(facts.entryWrapper?.name, "main");
+});
+
+test("runs what a method is read from where its typeof is generation's", () => {
+    const { cpp } = compileIrSource(
+        `let reads = 0;
+const context = new AudioContext();
+function inspect(): AudioContext { reads++; return context; }
+if (typeof inspect().createGain !== "function") throw new Error("missing");
+console.log(reads);`,
+        { fileName: "typeof-receiver.ts" },
+    );
+    assert.match(cpp, /static_cast<void>\(f\d+_inspect\(\)\)/);
+});
+
 test("keeps only the branch of a conditional expression generation settles", () => {
     const { dump } =
         staged(`import { createEngine, createFreeCamera, createArcRotateCamera, createSceneContext } from "babylon-lite";
@@ -15825,7 +15868,10 @@ window.addEventListener("resize", () => draw(canvas, target));
         cpp,
         /bbl::ir::set\(bbl::ir::get\(std::get<0>\(environment\), "position", caches\[0\]\), "x"/,
     );
-    assert.match(cpp, /bbl::property_animation_identity\(\*object, retain\)/);
+    assert.match(
+        cpp,
+        /bbl::ir::property_animation_owner\(\w+, "position\.x", retain\)/,
+    );
     assert.match(
         cpp,
         new RegExp(
@@ -17651,6 +17697,43 @@ main().catch(console.error);
         /auto \w+ = bbl::js::finally\(\[&\]\(\) \{ \w+\.run\(\); \}\);/,
     );
     assert.equal(nodeParticles?.sets[0]?.native, true);
+});
+
+test("refuses to restore a Math.random saved while another function replaces it", () => {
+    const program = (
+        saved: string,
+    ) => `import { buildNodeParticleSet, composeMat4, createEngine, createSceneContext, parseNodeParticleSource, withNodeParticleEmitterProvider } from "@babylonjs/lite";
+async function main(): Promise<void> {
+    const engine = await createEngine({});
+    const scene = createSceneContext(engine);
+    const matrix = composeMat4(0, 0, 0, 0, 0, 0, 1, 1, 1, 1);
+    await buildNodeParticleSet(engine, scene, parseNodeParticleSource({ blocks: [] }), withNodeParticleEmitterProvider(() => matrix, { emitter: { x: 0, y: 0, z: 0 } }));
+    ${saved}
+}
+void main();
+`;
+    // Restored, the built-in generator is what a later save holds again.
+    const { cpp } = compileIrSource(
+        program(
+            "const first = Math.random; Math.random = () => 0.5; Math.random = first; const second = Math.random; Math.random = () => 0.25; Math.random = second;",
+        ),
+        { fileName: "random-restored.ts" },
+    );
+    assert.equal(
+        cpp.split("bbl::js::set_random_override(bbl::js::Callback<double()>{})")
+            .length,
+        3,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(
+                    "Math.random = () => 0.5; const saved = Math.random; Math.random = () => 0.25; Math.random = saved;",
+                ),
+                { fileName: "random-replaced.ts" },
+            ),
+        /A Math\.random saved while another function replaces it is not restored yet\./,
+    );
 });
 
 const VAT_PREPARED_PROGRAM = (
