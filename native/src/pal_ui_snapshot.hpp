@@ -3,6 +3,7 @@
 #include "pal_ui_filter.hpp"
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 namespace bbl::pal {
@@ -675,90 +676,126 @@ struct UiCompositeAlignment {
     return {true, fast_blit};
 }
 
-/**
- * What was recorded since `start` as a frame of its own whose layer 0 is `layer`, or nothing
- * when it samples a texture or a backdrop, or reads what was recorded before.
- */
-[[nodiscard]] inline std::optional<UiRenderFrame>
-slice_ui_layer(const UiRenderFrame& frame, const UiFrameCheckpoint& start, std::uint32_t layer) {
-    const auto first_draw = frame.draws.begin() + static_cast<std::ptrdiff_t>(start.draws);
-    if (std::any_of(first_draw, frame.draws.end(),
-                    [](const auto& draw) { return draw.texture_id != 0; }))
-        return std::nullopt;
-    UiRenderFrame slice;
-    slice.width = frame.width;
-    slice.height = frame.height;
-    slice.layer_count = frame.layer_count - layer;
-    slice.vertices.assign(frame.vertices.begin() + static_cast<std::ptrdiff_t>(start.vertices),
-                          frame.vertices.end());
-    slice.indices.assign(frame.indices.begin() + static_cast<std::ptrdiff_t>(start.indices),
-                         frame.indices.end());
-    slice.draws.assign(first_draw, frame.draws.end());
-    slice.composites.assign(frame.composites.begin() +
-                                static_cast<std::ptrdiff_t>(start.composites),
-                            frame.composites.end());
-    slice.operations.assign(frame.operations.begin() +
-                                static_cast<std::ptrdiff_t>(start.operations),
-                            frame.operations.end());
-    // Whether `value` was recorded since `base`, which it becomes relative to.
-    const auto rebase = [](std::uint32_t& value, std::size_t base) {
+/** What was recorded since `start` read as a frame of its own whose layer 0 is `layer`. */
+class UiLayerSlice {
+public:
+    UiLayerSlice(const UiRenderFrame& frame, const UiFrameCheckpoint& start, std::uint32_t layer)
+        : frame_(frame), start_(start), layer_(layer) {}
+
+    /**
+     * The bit-exact identity of the pixels of the slice's region, wherever the region lies, or
+     * nothing when it samples a texture or a backdrop, or reads what was recorded before.
+     */
+    [[nodiscard]] std::optional<std::string> key(int left, int top, std::uint32_t width,
+                                                 std::uint32_t height) const {
+        const auto draws = since(frame_.draws, start_.draws);
+        if (std::any_of(draws.begin(), draws.end(),
+                        [](const UiRenderDraw& draw) { return draw.texture_id != 0; }))
+            return std::nullopt;
+        const auto vertices = since(frame_.vertices, start_.vertices);
+        const auto indices = since(frame_.indices, start_.indices);
+        const auto composites = since(frame_.composites, start_.composites);
+        const auto operations = since(frame_.operations, start_.operations);
+        std::string key;
+        key.reserve(64 + vertices.size() * 20 + indices.size() * 4 + draws.size() * 32 +
+                    composites.size() * 128 + operations.size() * 12);
+        const auto append = [&](const auto&... values) {
+            (key.append(reinterpret_cast<const char*>(&values), sizeof(values)), ...);
+        };
+        append(width, height, vertices.size(), indices.size(), draws.size(), composites.size(),
+               operations.size());
+        for (UiRenderDraw draw : draws) {
+            if (!rebase(draw))
+                return std::nullopt;
+            append(draw.first_index, draw.index_count, draw.scissor_x - left, draw.scissor_y - top,
+                   draw.scissor_width, draw.scissor_height, draw.nearest_sampling, draw.layer);
+        }
+        for (UiRenderOperation operation : operations) {
+            if (!rebase(operation))
+                return std::nullopt;
+            append(operation.kind, operation.before_draw, operation.index);
+        }
+        for (const UiLayerComposite& composite : composites) {
+            std::uint32_t source = composite.source, destination = composite.destination,
+                          first_index = composite.first_index;
+            if (!rebase(source, destination, first_index))
+                return std::nullopt;
+            append(source, destination, first_index, composite.index_count, composite.left - left,
+                   composite.top - top, composite.width, composite.height, composite.blend,
+                   composite.filters.size());
+            for (const UiFilter& filter : composite.filters)
+                append(filter.kind, filter.matrix, filter.offset, filter.color, filter.sigma,
+                       filter.offset_x, filter.offset_y);
+        }
+        for (const auto& vertex : vertices)
+            append(vertex.x - static_cast<float>(left), vertex.y - static_cast<float>(top),
+                   vertex.red, vertex.green, vertex.blue, vertex.alpha, vertex.u, vertex.v);
+        for (std::uint32_t index : indices) {
+            if (!rebase(index, start_.vertices))
+                return std::nullopt;
+            append(index);
+        }
+        return key;
+    }
+
+    /** The frame, for a slice that has a key. */
+    [[nodiscard]] UiRenderFrame copy() const {
+        const auto assign = [](auto& into, const auto& from) {
+            into.assign(from.begin(), from.end());
+        };
+        UiRenderFrame slice;
+        slice.width = frame_.width;
+        slice.height = frame_.height;
+        slice.layer_count = frame_.layer_count - layer_;
+        assign(slice.vertices, since(frame_.vertices, start_.vertices));
+        assign(slice.indices, since(frame_.indices, start_.indices));
+        assign(slice.draws, since(frame_.draws, start_.draws));
+        assign(slice.composites, since(frame_.composites, start_.composites));
+        assign(slice.operations, since(frame_.operations, start_.operations));
+        for (auto& index : slice.indices)
+            rebase(index, start_.vertices);
+        for (auto& draw : slice.draws)
+            rebase(draw);
+        for (auto& composite : slice.composites)
+            rebase(composite.source, composite.destination, composite.first_index);
+        for (auto& operation : slice.operations)
+            rebase(operation);
+        return slice;
+    }
+
+private:
+    const UiRenderFrame& frame_;
+    const UiFrameCheckpoint& start_;
+    std::uint32_t layer_;
+
+    template <class T>
+    [[nodiscard]] static std::span<const T> since(const std::vector<T>& recorded,
+                                                  std::size_t start) {
+        return std::span(recorded).subspan(start);
+    }
+    /** Whether `value` was recorded since `base`, which it becomes relative to. */
+    static bool rebase(std::uint32_t& value, std::size_t base) {
         if (value < base)
             return false;
         value -= static_cast<std::uint32_t>(base);
         return true;
-    };
-    for (auto& index : slice.indices)
-        if (!rebase(index, start.vertices))
-            return std::nullopt;
-    for (auto& draw : slice.draws)
-        if (!rebase(draw.layer, layer) || !rebase(draw.first_index, start.indices))
-            return std::nullopt;
-    for (auto& composite : slice.composites)
-        if (!rebase(composite.source, layer) || !rebase(composite.destination, layer) ||
-            !rebase(composite.first_index, start.indices))
-            return std::nullopt;
-    for (auto& operation : slice.operations)
-        if (operation.kind == UiRenderOperation::Kind::Backdrop ||
-            !rebase(operation.before_draw, start.draws) ||
-            !rebase(operation.index, operation.kind == UiRenderOperation::Kind::ResetLayer
-                                         ? layer
-                                         : start.composites))
-            return std::nullopt;
-    return slice;
-}
-
-/** The bit-exact identity of the pixels of a slice's region, wherever the region lies. */
-[[nodiscard]] inline std::string ui_layer_slice_key(const UiRenderFrame& slice, int left, int top,
-                                                    std::uint32_t width, std::uint32_t height) {
-    std::string key;
-    key.reserve(64 + slice.vertices.size() * 20 + slice.indices.size() * 4 +
-                slice.draws.size() * 32 + slice.composites.size() * 128 +
-                slice.operations.size() * 12);
-    const auto append = [&](const auto&... values) {
-        (key.append(reinterpret_cast<const char*>(&values), sizeof(values)), ...);
-    };
-    append(width, height, slice.vertices.size(), slice.indices.size(), slice.draws.size(),
-           slice.composites.size(), slice.operations.size());
-    for (const auto& draw : slice.draws)
-        append(draw.first_index, draw.index_count, draw.scissor_x - left, draw.scissor_y - top,
-               draw.scissor_width, draw.scissor_height, draw.nearest_sampling, draw.layer);
-    for (const auto& operation : slice.operations)
-        append(operation.kind, operation.before_draw, operation.index);
-    for (const auto& composite : slice.composites) {
-        append(composite.source, composite.destination, composite.first_index,
-               composite.index_count, composite.left - left, composite.top - top, composite.width,
-               composite.height, composite.blend, composite.filters.size());
-        for (const UiFilter& filter : composite.filters)
-            append(filter.kind, filter.matrix, filter.offset, filter.color, filter.sigma,
-                   filter.offset_x, filter.offset_y);
     }
-    for (const auto& vertex : slice.vertices)
-        append(vertex.x - static_cast<float>(left), vertex.y - static_cast<float>(top), vertex.red,
-               vertex.green, vertex.blue, vertex.alpha, vertex.u, vertex.v);
-    for (const std::uint32_t index : slice.indices)
-        append(index);
-    return key;
-}
+    bool rebase(UiRenderDraw& draw) const {
+        return rebase(draw.layer, layer_) && rebase(draw.first_index, start_.indices);
+    }
+    bool rebase(std::uint32_t& source, std::uint32_t& destination,
+                std::uint32_t& first_index) const {
+        return rebase(source, layer_) && rebase(destination, layer_) &&
+               rebase(first_index, start_.indices);
+    }
+    bool rebase(UiRenderOperation& operation) const {
+        return operation.kind != UiRenderOperation::Kind::Backdrop &&
+               rebase(operation.before_draw, start_.draws) &&
+               rebase(operation.index, operation.kind == UiRenderOperation::Kind::ResetLayer
+                                           ? layer_
+                                           : start_.composites);
+    }
+};
 
 inline std::vector<std::uint8_t> snapshot_ui_layer(const UiRenderFrame& frame,
                                                    const UiFrameCheckpoint& start,

@@ -1659,7 +1659,7 @@ private:
     std::vector<NativeBatchWork<std::function<void(std::size_t)>>> pending_snapshots;
     std::size_t pending_snapshot_pixels = 0;
 #endif
-    /** The pixels of a slice of the frame (`slice_ui_layer`), which `finish_snapshots` awaits. */
+    /** The pixels of a slice of the frame (`UiLayerSlice`), which `finish_snapshots` awaits. */
     std::shared_ptr<const std::vector<std::uint8_t>> defer_snapshot(UiRenderFrame slice, int left,
                                                                     int top, std::uint32_t width,
                                                                     std::uint32_t height);

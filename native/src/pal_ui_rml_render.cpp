@@ -1771,16 +1771,16 @@ Rml::TextureHandle UiRenderRecorder::SaveLayerAsTexture() {
     const std::size_t pixel_count = static_cast<std::size_t>(width) * height;
     std::shared_ptr<const std::vector<std::uint8_t>> rgba;
     constexpr std::size_t max_deferred_pixels = 1024u * 1024u;
-    auto slice = pixel_count <= max_deferred_pixels
-                     ? slice_ui_layer(frame, layer.checkpoint, layer.id)
-                     : std::nullopt;
-    if (slice) {
-        std::string key = ui_layer_slice_key(*slice, region.Left(), region.Top(), width, height);
-        if (const auto* hit = saved_layer_cache.find(key)) {
+    const UiLayerSlice slice(frame, layer.checkpoint, layer.id);
+    auto key = pixel_count <= max_deferred_pixels
+                   ? slice.key(region.Left(), region.Top(), width, height)
+                   : std::nullopt;
+    if (key) {
+        if (const auto* hit = saved_layer_cache.find(*key)) {
             rgba = *hit;
         } else {
-            rgba = defer_snapshot(std::move(*slice), region.Left(), region.Top(), width, height);
-            saved_layer_cache.put(std::move(key), rgba, pixel_count * 4);
+            rgba = defer_snapshot(slice.copy(), region.Left(), region.Top(), width, height);
+            saved_layer_cache.put(std::move(*key), rgba, pixel_count * 4);
         }
     } else {
         // What it samples may be a snapshot still deferred.

@@ -23,6 +23,7 @@ import {
     type IrLayout,
     type IrLocal,
     type IrProgram,
+    type IrStatement,
 } from "./model.js";
 import { memo } from "./memo.js";
 import type { StorageFlowResult } from "./storage-flow.js";
@@ -111,6 +112,126 @@ export interface ValueKinds {
     readonly resultStrays: (fn: IrFunction) => boolean;
 }
 
+/** What the tests of a program tell, collected as it is walked. */
+interface Observations {
+    readonly expression: (value: IrExpression) => void;
+    readonly statement: (statement: IrStatement) => void;
+    /** The kinds told of a value or a place, once the walk is over: `given` is what each place is given. */
+    readonly settle: (
+        given: (place: Place) => readonly IrExpression[],
+    ) => (subject: IrExpression | Place) => number;
+}
+
+/**
+ * The kinds the program tells from others of each value, by a test of it
+ * or of what it is given to: any by `typeof` or a comparison, null by a
+ * test of its presence. What only uses a value as its type says takes it
+ * checked to be so. `called` gives the functions a call may run.
+ */
+function createObservations(
+    called: (call: IrExpression) => Iterable<IrFunction>,
+): Observations {
+    const observed = new Map<IrExpression | Place, number>();
+    const pendingSlots: [Place, number][] = [];
+    /** Whether `subject` was not known to be told `kinds` of. */
+    const grows = (subject: IrExpression | Place, kinds: number) => {
+        const before = observed.get(subject) ?? 0;
+        if ((before | kinds) === before) return false;
+        observed.set(subject, before | kinds);
+        return true;
+    };
+    const tell = (place: Place, kinds: number): void => {
+        if (grows(place, kinds)) pendingSlots.push([place, kinds]);
+    };
+    const observe = (value: IrExpression, kinds: number): void => {
+        if (kinds === 0 || !grows(value, kinds)) return;
+        switch (value.kind) {
+            case "view":
+                observe(
+                    value.value,
+                    ts.isNonNullExpression(value.node)
+                        ? kinds & ~BITS.null
+                        : kinds,
+                );
+                break;
+            case "local":
+                tell(value.local, kinds);
+                break;
+            case "optional-chain":
+                observe(value.value, kinds);
+                break;
+            case "call":
+                for (const fn of called(value))
+                    if (!fn.async && !fn.generator) tell(fn, kinds);
+                break;
+            case "logical":
+                observe(value.left, kinds);
+                observe(value.right, kinds);
+                break;
+            case "conditional":
+                observe(value.then, kinds);
+                observe(value.otherwise, kinds);
+                break;
+            case "assign":
+                if (value.operator === undefined) observe(value.value, kinds);
+                break;
+            case "sequence":
+                observe(value.expressions.at(-1)!, kinds);
+                break;
+            default:
+                break;
+        }
+    };
+    // A value tested where it is read is told from any other there, which
+    // says nothing of what it is read from.
+    const testedHere = new Set<IrExpression | Place>();
+    const test = (value: IrExpression, kinds: number): void => {
+        observe(value, kinds);
+        testedHere.add(value);
+    };
+    const compare = (one: IrExpression, other: IrExpression): void =>
+        test(one, isNullishConstant(other) ? BITS.null : ANY);
+    return {
+        expression: (value) => {
+            if (value.kind === "unary") {
+                if (value.operator === "typeof") test(value.operand, ANY);
+                else if (value.operator === "!") test(value.operand, BITS.null);
+            } else if (value.kind === "binary") {
+                if (EQUALITY_OPERATORS.has(value.operator)) {
+                    compare(value.left, value.right);
+                    compare(value.right, value.left);
+                }
+            } else if (value.kind === "logical") test(value.left, BITS.null);
+            else if (value.kind === "conditional") test(value.test, BITS.null);
+            else if (
+                value.kind === "call" &&
+                value.callee.kind === "intrinsic" &&
+                TELLING.has(value.callee.name)
+            )
+                for (const each of value.arguments) test(each.value, ANY);
+        },
+        statement: (statement) => {
+            if (statement.kind === "if") test(statement.test, BITS.null);
+            else if (statement.kind === "loop" && statement.test)
+                test(statement.test, BITS.null);
+            else if (statement.kind === "switch")
+                test(statement.discriminant, ANY);
+        },
+        settle: (given) => {
+            for (
+                let next = pendingSlots.pop();
+                next;
+                next = pendingSlots.pop()
+            ) {
+                const [place, kinds] = next;
+                for (const value of given(place)) observe(value, kinds);
+            }
+            return (subject) =>
+                testedHere.has(subject) ? ANY : (observed.get(subject) ?? 0);
+        },
+    };
+}
+
 export function createValueKinds(
     program: IrProgram,
     checker: ts.TypeChecker,
@@ -135,12 +256,14 @@ export function createValueKinds(
                 give(local, args[index]?.value);
         });
     };
+    const observations = createObservations(called);
     for (const fn of program.functions) {
         for (const { local, initializer } of fn.parameters)
             give(local, initializer);
         walkFunction(
             fn,
             (value) => {
+                observations.expression(value);
                 if (
                     value.kind === "assign" &&
                     (value.target.kind === "local" ||
@@ -156,6 +279,7 @@ export function createValueKinds(
                     pass(value.class.construct, value.arguments);
             },
             (statement) => {
+                observations.statement(statement);
                 if (statement.kind === "declare")
                     give(statement.local, statement.initializer);
                 else if (statement.kind === "return") give(fn, statement.value);
@@ -374,116 +498,6 @@ export function createValueKinds(
                 return kindsOfType(value.type);
         }
     };
-    /**
-     * The kinds the program tells from others of each value, by a test of it
-     * or of what it is given to: any by `typeof` or a comparison, null by a
-     * test of its presence. What only uses a value as its type says takes it
-     * checked to be so.
-     */
-    function observedKinds(): (subject: IrExpression | Place) => number {
-        const observed = new Map<IrExpression | Place, number>();
-        const pendingSlots: [Place, number][] = [];
-        /** Whether `subject` was not known to be told `kinds` of. */
-        const grows = (subject: IrExpression | Place, kinds: number) => {
-            const before = observed.get(subject) ?? 0;
-            if ((before | kinds) === before) return false;
-            observed.set(subject, before | kinds);
-            return true;
-        };
-        const tell = (place: Place, kinds: number): void => {
-            if (grows(place, kinds)) pendingSlots.push([place, kinds]);
-        };
-        const observe = (value: IrExpression, kinds: number): void => {
-            if (kinds === 0 || !grows(value, kinds)) return;
-            switch (value.kind) {
-                case "view":
-                    observe(
-                        value.value,
-                        ts.isNonNullExpression(value.node)
-                            ? kinds & ~BITS.null
-                            : kinds,
-                    );
-                    break;
-                case "local":
-                    tell(value.local, kinds);
-                    break;
-                case "optional-chain":
-                    observe(value.value, kinds);
-                    break;
-                case "call":
-                    for (const fn of called(value))
-                        if (!fn.async && !fn.generator) tell(fn, kinds);
-                    break;
-                case "logical":
-                    observe(value.left, kinds);
-                    observe(value.right, kinds);
-                    break;
-                case "conditional":
-                    observe(value.then, kinds);
-                    observe(value.otherwise, kinds);
-                    break;
-                case "assign":
-                    if (value.operator === undefined)
-                        observe(value.value, kinds);
-                    break;
-                case "sequence":
-                    observe(value.expressions.at(-1)!, kinds);
-                    break;
-                default:
-                    break;
-            }
-        };
-        // A value tested where it is read is told from any other there, which
-        // says nothing of what it is read from.
-        const testedHere = new Set<IrExpression | Place>();
-        const test = (value: IrExpression, kinds: number): void => {
-            observe(value, kinds);
-            testedHere.add(value);
-        };
-        const compare = (one: IrExpression, other: IrExpression): void =>
-            test(one, isNullishConstant(other) ? BITS.null : ANY);
-        for (const fn of program.functions)
-            walkFunction(
-                fn,
-                (value) => {
-                    if (value.kind === "unary") {
-                        if (value.operator === "typeof")
-                            test(value.operand, ANY);
-                        else if (value.operator === "!")
-                            test(value.operand, BITS.null);
-                    } else if (value.kind === "binary") {
-                        if (EQUALITY_OPERATORS.has(value.operator)) {
-                            compare(value.left, value.right);
-                            compare(value.right, value.left);
-                        }
-                    } else if (value.kind === "logical")
-                        test(value.left, BITS.null);
-                    else if (value.kind === "conditional")
-                        test(value.test, BITS.null);
-                    else if (
-                        value.kind === "call" &&
-                        value.callee.kind === "intrinsic" &&
-                        TELLING.has(value.callee.name)
-                    )
-                        for (const each of value.arguments)
-                            test(each.value, ANY);
-                },
-                (statement) => {
-                    if (statement.kind === "if")
-                        test(statement.test, BITS.null);
-                    else if (statement.kind === "loop" && statement.test)
-                        test(statement.test, BITS.null);
-                    else if (statement.kind === "switch")
-                        test(statement.discriminant, ANY);
-                },
-            );
-        for (let next = pendingSlots.pop(); next; next = pendingSlots.pop()) {
-            const [place, kinds] = next;
-            for (const value of given.get(place) ?? []) observe(value, kinds);
-        }
-        return (subject) =>
-            testedHere.has(subject) ? ANY : (observed.get(subject) ?? 0);
-    }
     /** Runs `ask` until what the places it reads are of is found. */
     const settled = (ask: () => number): number => {
         const first = ask();
@@ -500,7 +514,7 @@ export function createValueKinds(
         }
         return ask();
     };
-    const observed = observedKinds();
+    const observed = observations.settle((place) => given.get(place) ?? []);
     const strays = (
         subject: IrExpression | IrLocal | IrFunction,
         ask: () => number,

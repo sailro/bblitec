@@ -334,31 +334,18 @@ function testedValues(program: IrProgram): Set<object> {
 /** A local declared with a value, and that value. */
 type Declaration = readonly [IrLocal, IrExpression];
 
-/** The program's locals declared with a value, in its order. */
-function declarationsOf(program: IrProgram): readonly Declaration[] {
-    const declarations: Declaration[] = [];
-    for (const fn of program.functions)
-        walkFunction(
-            fn,
-            () => undefined,
-            (statement) => {
-                if (statement.kind === "declare" && statement.initializer)
-                    declarations.push([statement.local, statement.initializer]);
-            },
-        );
-    return declarations;
-}
-
 /**
  * The `for...of` locals the program reads only at index 0 or 1 (`for
  * (const [key, value] of map)`), directly or through one local its read
  * declares (the destructuring's), each with the iterable its loop takes:
- * over a native map, a copy of each entry's key and value.
+ * over a native map, a copy of each entry's key and value. Beside them, the
+ * program's locals declared with a value, in its order.
  */
-function mapEntryLoops(
-    program: IrProgram,
-    declarations: readonly Declaration[],
-): Map<IrLocal, IrExpression> {
+function mapEntryLoops(program: IrProgram): {
+    readonly entryLoops: Map<IrLocal, IrExpression>;
+    readonly declarations: readonly Declaration[];
+} {
+    const declarations: Declaration[] = [];
     const loops = new Map<IrLocal, IrExpression>();
     const indexed = new Set<IrExpression>();
     // Each local declared with a loop local's read, and that read.
@@ -382,6 +369,8 @@ function mapEntryLoops(
                     plain(statement.local)
                 )
                     loops.set(statement.local, statement.iterable);
+                else if (statement.kind === "declare" && statement.initializer)
+                    declarations.push([statement.local, statement.initializer]);
             },
         );
     for (const [local, initializer] of declarations) {
@@ -409,7 +398,7 @@ function mapEntryLoops(
         });
     for (const local of entries.keys())
         if (failed.has(aliases.get(local) ?? local)) entries.delete(local);
-    return entries;
+    return { entryLoops: entries, declarations };
 }
 
 /**
@@ -832,8 +821,7 @@ export function solveStorageFlow(
 } {
     const asyncFacts = nativeAsyncCandidates(program, checker);
     const { nativeAsync } = asyncFacts;
-    const declarations = declarationsOf(program);
-    const entryLoops = mapEntryLoops(program, declarations);
+    const { entryLoops, declarations } = mapEntryLoops(program);
     const isOutsideItsType = outsideItsType(declarations, checker);
     /** What a map entry's index 0 and index 1 read, by its loop's iterable (`entryLoops`). */
     const entryParts = new Map<IrExpression, readonly [FlowNode, FlowNode]>();
