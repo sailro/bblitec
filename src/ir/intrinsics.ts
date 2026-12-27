@@ -2974,6 +2974,16 @@ function uiRows(): [string, Speller][] {
             },
         ],
         [
+            "Element.prototype.getAttributeNames",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ui_attribute_names(${domEngine(spelling)}, ${element(call.receiver, spelling, "getAttributeNames's element")})`,
+                    held: { kind: "array", element: "string" },
+                };
+            },
+        ],
+        [
             "Element.prototype.toggleAttribute",
             (call, spelling) => {
                 const [name, force] = plainArguments(call, spelling, 1, 2);

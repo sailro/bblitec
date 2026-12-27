@@ -513,6 +513,7 @@ function engineOriginated(
                 value,
                 spelling: options.storeSpellings.get(site),
                 linkNavigation: options.location.linkNavigation,
+                documentUrl: options.location.documentUrl,
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,

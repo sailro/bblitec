@@ -599,9 +599,38 @@ const UI_INPUT_MODES = [
     "search",
 ];
 
-/** inputMode reflects only its recognized keywords, in ASCII lowercase. */
+/** An enumerated attribute's read, limited to its keywords in ASCII lowercase. */
+export function uiEnumeratedAttributeCpp(
+    engine: string,
+    element: string,
+    {
+        attribute,
+        keywords,
+        missing,
+        empty,
+    }: Omit<Extract<UiIdlAttribute, { kind: "enumerated" }>, "kind">,
+): string {
+    const defaults =
+        empty !== undefined
+            ? [missing ?? "", empty]
+            : missing !== undefined
+              ? [missing]
+              : [];
+    return `bbl::ui_get_enumerated_attribute(${[
+        engine,
+        element,
+        stringLiteral(attribute),
+        `{${keywords.map((keyword) => stringLiteral(keyword)).join(", ")}}`,
+        ...defaults.map((keyword) => stringLiteral(keyword)),
+    ].join(", ")})`;
+}
+
+/** `inputMode`'s read. */
 export function uiInputModeCpp(engine: string, element: string): string {
-    return `bbl::ui_get_enumerated_attribute(${engine}, ${element}, "inputmode", {${UI_INPUT_MODES.map((keyword) => stringLiteral(keyword)).join(", ")}})`;
+    return uiEnumeratedAttributeCpp(engine, element, {
+        attribute: "inputmode",
+        keywords: UI_INPUT_MODES,
+    });
 }
 
 /**

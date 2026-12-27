@@ -19031,7 +19031,9 @@ class ProgramEmitter {
      * `Object.assign(object, options)` on an engine object: each of the
      * options' properties stored on it in order, as its own store would
      * (`EngineEmission.write`), the options an object literal or a local
-     * record of one shape; the object, boxed. Undefined for another call.
+     * record of one shape; the object, boxed. The object and the options
+     * that run code are read before the first store. Undefined for another
+     * call.
      */
     private engineObjectAssign(
         expression: IrExpression & { kind: "call" },
@@ -19052,9 +19054,31 @@ class ProgramEmitter {
                 node,
                 "Object.assign on an engine object takes one options record here.",
             );
-        const object = this.engineOperand(target.value, scope);
-        const options = this.engineOperand(source.value, scope);
         const fields = objectFields(source.value);
+        const bindings: EngineBinding[] = [];
+        let object = this.storeReceiver(
+            target.value,
+            source.value,
+            scope,
+            bindings,
+        );
+        if (bindings.length === 0 && this.expressionHasEffects(target.value)) {
+            const cpp = this.temporary();
+            bindings.push({
+                expression: target.value,
+                statements: [`const auto ${cpp} = ${object.cpp};`],
+            });
+            object = { ...object, cpp };
+        }
+        const options = this.engineOperand(
+            source.value,
+            scope,
+            bindings,
+            fields !== undefined &&
+                [...fields.values()]
+                    .slice(1)
+                    .some((value) => this.expressionHasEffects(value)),
+        );
         const names = fields ? [...fields.keys()] : options.record?.names;
         const field = options.field ?? options.record?.field;
         if (!names || !field)
@@ -19063,13 +19087,10 @@ class ProgramEmitter {
                 "Object.assign on an engine object of other than an object literal or a record of one shape is not spelled yet.",
             );
         const engine = this.engine(node, scope);
-        const evalOnce = this.expressionHasEffects(target.value);
-        const boundName = evalOnce ? this.temporary() : undefined;
-        const boundObject = boundName ? { ...object, cpp: boundName } : object;
         const stores = names.map((name) =>
             this.engineCpp(
                 engine.write(
-                    boundObject,
+                    object,
                     name,
                     field(name) ??
                         refuse(
@@ -19080,11 +19101,12 @@ class ProgramEmitter {
                 ),
             ),
         );
-        const prelude = boundName
-            ? `const auto ${boundName} = ${object.cpp}; `
-            : "";
+        const statements = [
+            ...bindings.flatMap((binding) => binding.statements),
+            ...stores,
+        ];
         return {
-            cpp: `[&]() -> bbl::ir::Value { ${prelude}${stores.join(" ")} return ${this.boxed({ cpp: boundObject.cpp, held: heldHandle(this.engineTypeOf(target.value)!) }, node)}; }()`,
+            cpp: `[&]() -> bbl::ir::Value { ${statements.join(" ")} return ${this.boxed({ cpp: object.cpp, held: heldHandle(this.engineTypeOf(target.value)!) }, node)}; }()`,
             held: "value",
         };
     }

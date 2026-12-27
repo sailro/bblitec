@@ -1332,13 +1332,16 @@ js::Nullable<std::string> ui_dataset_value(Engine& engine, UiElementHandle eleme
 }
 
 std::string ui_document_url(std::string url, std::string_view deployment) {
+    // A relative, data: or blob: URL is already the document's own.
+    if (!url.starts_with("http:") && !url.starts_with("https:"))
+        return url;
     try {
         const js::Url absolute(url);
         if (absolute.origin() == js::Url(deployment).origin() && absolute.username().empty() &&
             absolute.password().empty())
             return absolute.pathname() + absolute.search() + absolute.hash();
     } catch (const js::NamedError&) {
-        // A relative URL is already the document's own.
+        // An invalid URL fails where it loads.
         return url;
     }
     return url;
