@@ -392,7 +392,10 @@ export class PinnedProgram implements PinnedNames {
                 this.program.getSourceFile(file.fileName) === file
             )
                 return this.checker;
-            contractError(node, "The node is not part of the typed pinned program.");
+            contractError(
+                node,
+                "The node is not part of the typed pinned program.",
+            );
         }
         let checker = this.rooted.get(file);
         if (!checker) {

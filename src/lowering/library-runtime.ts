@@ -6,9 +6,7 @@
  */
 import ts from "typescript";
 import { type LoweringContext } from "./context.js";
-import {
-    pinnedEulerProxy,
-} from "./pinned-euler-proxy.js";
+import { pinnedEulerProxy } from "./pinned-euler-proxy.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,

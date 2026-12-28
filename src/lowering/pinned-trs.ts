@@ -70,9 +70,7 @@ function pinnedStoreOffset(
  * quaternion is `rotation_quaternion_of`'s, the record's one rotation
  * whichever lane was written last.
  */
-export function pinnedTrsComposition(
-    context: LoweringContext,
-): string {
+export function pinnedTrsComposition(context: LoweringContext): string {
     const compose = context.functionDeclaration(
         "src/math/compose-mat4-into-buffer.ts",
         "composeMat4IntoBuffer",

@@ -40,7 +40,10 @@ export function pixelViewportResolverCpp(
         ]),
     });
     if (site.rectangle.length !== 4)
-        context.contractError(site.scope, "Expected a pixel viewport's four lanes.");
+        context.contractError(
+            site.scope,
+            "Expected a pixel viewport's four lanes.",
+        );
     return `PixelViewport ${site.cppName}(
     const NormalizedViewport& viewport,
     std::uint32_t target_width,

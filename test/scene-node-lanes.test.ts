@@ -5,7 +5,10 @@ import test from "node:test";
 import { doubleLiteral, floatLiteral } from "../src/cpp-literals.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { emitUpstreamGenerated } from "../src/upstream-lower.js";
-import { optionalNativeFixtureTools, runNativeFixture } from "./native-fixture.js";
+import {
+    optionalNativeFixtureTools,
+    runNativeFixture,
+} from "./native-fixture.js";
 
 /**
  * A scene node's transform lanes and `setParent`, for a mesh and for a
@@ -56,7 +59,9 @@ class Script {
 
     public node(name: string, kind: "mesh" | "node"): this {
         this.nodes.set(name, this.create(name));
-        this.lines.push(`const SceneNodeHandle ${name} = make_${kind}(engine);`);
+        this.lines.push(
+            `const SceneNodeHandle ${name} = make_${kind}(engine);`,
+        );
         return this;
     }
 
@@ -143,7 +148,10 @@ function runScripts(name: string, statements: string): void {
                 "native/src/pal_gpu_shared.cpp",
                 "native/src/pal_gpu_images.cpp",
                 ...readdirSync(join(folder, "upstream/src"))
-                    .filter((unit) => unit.endsWith(".cpp") && unit !== "engine.cpp")
+                    .filter(
+                        (unit) =>
+                            unit.endsWith(".cpp") && unit !== "engine.cpp",
+                    )
                     .map((unit) => join(folder, "upstream/src", unit)),
             ],
         }),

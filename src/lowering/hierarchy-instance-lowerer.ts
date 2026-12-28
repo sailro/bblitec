@@ -361,7 +361,12 @@ export function lowerHierarchyInstancePoolFactory(
                     ...collectionBinding("meshes", meshElement),
                 });
                 lowerer.bindPorts(
-                    [["meshes.length", { cpp: "meshes.size()", type: "scalar" }]],
+                    [
+                        [
+                            "meshes.length",
+                            { cpp: "meshes.size()", type: "scalar" },
+                        ],
+                    ],
                     declaration.body!,
                 );
                 return [

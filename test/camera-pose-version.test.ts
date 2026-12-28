@@ -2,7 +2,10 @@ import test from "node:test";
 import { cameraChangeKeyHeader } from "../src/lowering/camera-change-key-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerGltfCamerasCpp } from "../src/lowering/gltf/cameras.js";
-import { optionalNativeFixtureTools, runNativeFixture } from "./native-fixture.js";
+import {
+    optionalNativeFixtureTools,
+    runNativeFixture,
+} from "./native-fixture.js";
 
 const tools = optionalNativeFixtureTools();
 
