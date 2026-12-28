@@ -35,7 +35,7 @@ template <auto Allocate> auto boundary_allocate() {
 #undef dtAllocNavMeshQuery
 #undef dtAllocCrowd
 #undef dtAllocTileCache
-#include "navigation_build_plan.hpp"
+#include "navigation_queries.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_set>
@@ -68,38 +68,37 @@ int main() try {
     const NavMeshGeometry ground{{-10, 0, -10, -10, 0, 10, 10, 0, 10, 10, 0, -10},
                                  {0, 1, 2, 0, 2, 3}};
     const NavMeshBuildParams params{};
-    const NavQueryDefaults& defaults = bbl::upstream::navigation_query_defaults;
+    const double max_nodes = bbl::upstream::navigation_query_max_nodes;
     const NavSoloBuild solo = bbl::upstream::solo_nav_mesh_build(ground, params);
     {
         auto keep = navigation_create_plugin();
-        navigation_create_solo_nav_mesh(keep, ground, solo, defaults);
+        navigation_create_solo_nav_mesh(keep, ground, solo, max_nodes);
         const auto stable_count = allocations.size();
         for (int iteration = 0; iteration < 100; ++iteration) {
             std::weak_ptr<NavigationPluginState> weak;
             {
                 auto plugin = navigation_create_plugin();
                 weak = plugin.ownership;
-                navigation_create_solo_nav_mesh(plugin, ground, solo, defaults);
+                navigation_create_solo_nav_mesh(plugin, ground, solo, max_nodes);
                 auto crowd = navigation_create_crowd(plugin, 4, 0.5f);
                 const NavAgentParams agent_params{0.2f, 1.8f, 8, 3, 4, 8, 1, 0, 0, 0};
                 const int agent = navigation_add_agent(crowd, 0, 0, 0, agent_params);
                 require(agent >= 0, "crowd could not place its agent");
                 plugin = {};
                 require(weak.expired(), "plugin leaked through a registry");
-                require(navigation_agent_goto(crowd, agent, {2, 0, 2}),
-                        "crowd lost its retained mesh");
+                bbl::upstream::agent_goto(crowd, agent, {2, 0, 2});
                 navigation_update_crowd(crowd, 0.1f);
-                require(navigation_agent_position(crowd, agent).has_value(),
-                        "crowd query lost its mesh");
+                const auto position = navigation_agent_position(crowd, agent);
+                require(position && position->x > 0, "crowd lost its retained mesh");
             }
             require(allocations.size() == stable_count,
                     "completed navigation session retained library allocations");
         }
-        require(!navigation_compute_path(keep, {-2, 0, -2}, {2, 0, 2}).empty(),
+        require(!bbl::upstream::nav_compute_path(keep, {-2, 0, -2}, {2, 0, 2}).empty(),
                 "releasing another plugin invalidated the survivor");
         auto crowd = navigation_create_crowd(keep, 4, 0.5f);
         std::weak_ptr<NavigationMeshState> old_mesh = keep.ownership->mesh;
-        navigation_create_solo_nav_mesh(keep, ground, solo, defaults);
+        navigation_create_solo_nav_mesh(keep, ground, solo, max_nodes);
         require(!old_mesh.expired(), "mesh rebuild invalidated an existing crowd");
         navigation_update_crowd(crowd, 0.1f);
         crowd = {};
@@ -108,7 +107,7 @@ int main() try {
         // Fail each PAL allocation in a solo build. A failed replacement
         // must release intermediates and preserve the previous query/mesh.
         boundary_allocations = 0;
-        navigation_create_solo_nav_mesh(keep, ground, solo, defaults);
+        navigation_create_solo_nav_mesh(keep, ground, solo, max_nodes);
         const unsigned build_allocations = boundary_allocations;
         for (unsigned failure = 1; failure <= build_allocations; ++failure) {
             const auto before = allocations.size();
@@ -117,7 +116,7 @@ int main() try {
             fail_boundary = failure;
             bool failed = false;
             try {
-                navigation_create_solo_nav_mesh(keep, ground, solo, defaults);
+                navigation_create_solo_nav_mesh(keep, ground, solo, max_nodes);
             } catch (const std::runtime_error&) {
                 failed = true;
             }
@@ -147,14 +146,14 @@ int main() try {
         tile_params.tile_size = 32;
         navigation_create_tile_cache_nav_mesh(
             plugin, ground, bbl::upstream::tile_cache_nav_mesh_build(ground, tile_params),
-            defaults);
+            max_nodes);
         const auto added = navigation_add_box_obstacle(plugin, {0, 0, 0}, {1, 2, 1}, 0);
         require(added.has_value(), "tile cache refused its first obstacle");
         const NavObstacleHandle obstacle = *added;
         navigation_remove_obstacle(plugin, obstacle);
         navigation_create_tile_cache_nav_mesh(
             plugin, ground, bbl::upstream::tile_cache_nav_mesh_build(ground, tile_params),
-            defaults);
+            max_nodes);
         bool refused = false;
         try {
             navigation_remove_obstacle(plugin, obstacle);
@@ -179,7 +178,7 @@ int main() try {
             auto full = navigation_create_plugin();
             navigation_create_tile_cache_nav_mesh(
                 full, ground, bbl::upstream::tile_cache_nav_mesh_build(ground, full_params),
-                defaults);
+                max_nodes);
             require(navigation_add_cylinder_obstacle(full, {0, 0, 0}, 1, 1).has_value(),
                     "tile cache refused an obstacle it had room for");
             require(!navigation_add_box_obstacle(full, {2, 0, 2}, {1, 1, 1}, 0).has_value(),
@@ -188,7 +187,7 @@ int main() try {
         boundary_allocations = 0;
         navigation_create_tile_cache_nav_mesh(
             plugin, ground, bbl::upstream::tile_cache_nav_mesh_build(ground, tile_params),
-            defaults);
+            max_nodes);
         const unsigned build_allocations = boundary_allocations;
         for (unsigned failure = 1; failure <= build_allocations; ++failure) {
             const auto before = allocations.size();
@@ -199,7 +198,7 @@ int main() try {
             try {
                 navigation_create_tile_cache_nav_mesh(
                     plugin, ground, bbl::upstream::tile_cache_nav_mesh_build(ground, tile_params),
-                    defaults);
+                    max_nodes);
             } catch (const std::runtime_error&) {
                 failed = true;
             }

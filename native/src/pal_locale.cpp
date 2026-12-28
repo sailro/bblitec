@@ -97,14 +97,14 @@ bool unicode_language_prefix(std::string_view tag) {
 
 std::string locale_id(const std::string& locale) {
     if (!unicode_language_prefix(locale))
-        throw std::runtime_error("Invalid language tag.");
+        throw js::NamedError("RangeError", "Invalid language tag.");
     const auto length = icu_length(locale.size());
     int32_t parsed = 0;
     auto result = icu_buffer<char>([&](char* output, int32_t capacity, UErrorCode* status) {
         return uloc_forLanguageTag(locale.c_str(), output, capacity, &parsed, status);
     });
     if (length == 0 || parsed != length)
-        throw std::runtime_error("Invalid language tag.");
+        throw js::NamedError("RangeError", "Invalid language tag.");
     return result;
 }
 
@@ -186,17 +186,17 @@ void validate_collation(const std::string& value) {
     for (const char character : value) {
         if (character == '-') {
             if (length < 3 || length > 8)
-                throw std::runtime_error("Invalid collation type.");
+                throw js::NamedError("RangeError", "Invalid collation type.");
             length = 0;
         } else if ((character >= 'a' && character <= 'z') ||
                    (character >= 'A' && character <= 'Z') ||
                    (character >= '0' && character <= '9')) {
             ++length;
         } else
-            throw std::runtime_error("Invalid collation type.");
+            throw js::NamedError("RangeError", "Invalid collation type.");
     }
     if (length < 3 || length > 8)
-        throw std::runtime_error("Invalid collation type.");
+        throw js::NamedError("RangeError", "Invalid collation type.");
 }
 
 /** The ICU locale a request list resolves to, and the requested tag that selected it. */
@@ -214,7 +214,7 @@ ResolvedLocale resolve_locale(const std::vector<std::string>& locales,
         requested.push_back(locale_id(locale));
     const auto matcher = locale_matcher.value_or("best fit");
     if (matcher != "lookup" && matcher != "best fit")
-        throw std::runtime_error("Invalid locale matcher.");
+        throw js::NamedError("RangeError", "Invalid locale matcher.");
     for (const auto& locale : requested) {
         auto matched = match_locale(locale, matcher == "lookup");
         if (!matched.empty())
@@ -228,12 +228,12 @@ IcuCollator open_collator(const std::vector<std::string>& locales,
     auto [id, selected] = resolve_locale(locales, options.locale_matcher);
     const auto usage = options.usage.value_or("sort");
     if (usage != "sort" && usage != "search")
-        throw std::runtime_error("Invalid collation usage.");
+        throw js::NamedError("RangeError", "Invalid collation usage.");
     if (options.collation)
         validate_collation(*options.collation);
     if (options.case_first && *options.case_first != "upper" && *options.case_first != "lower" &&
         *options.case_first != "false")
-        throw std::runtime_error("Invalid collation caseFirst.");
+        throw js::NamedError("RangeError", "Invalid collation caseFirst.");
     // Only ECMA-402's supported Unicode extension keys affect a Collator.
     for (const auto* key : {"colnumeric", "colcasefirst"}) {
         const auto value = keyword(selected, key);
@@ -259,7 +259,7 @@ IcuCollator open_collator(const std::vector<std::string>& locales,
                                                                          : UCOL_TERTIARY;
     if (sensitivity != "base" && sensitivity != "case" && sensitivity != "accent" &&
         sensitivity != "variant")
-        throw std::runtime_error("Invalid collation sensitivity.");
+        throw js::NamedError("RangeError", "Invalid collation sensitivity.");
     ucol_setAttribute(collator.get(), UCOL_STRENGTH, strength, &status);
     ucol_setAttribute(collator.get(), UCOL_CASE_LEVEL, sensitivity == "case" ? UCOL_ON : UCOL_OFF,
                       &status);
@@ -290,7 +290,7 @@ int32_t digit_option(const std::optional<double>& value, int32_t minimum, int32_
     if (!value)
         return fallback;
     if (std::isnan(*value) || *value < minimum || *value > maximum)
-        throw std::runtime_error("Number format digit option is out of range.");
+        throw js::NamedError("RangeError", "Number format digit option is out of range.");
     return static_cast<int32_t>(std::floor(*value));
 }
 
@@ -338,7 +338,7 @@ DigitSettings digit_settings(const std::optional<double>& minimum_integer_digits
             digits.minimum = *lower;
             digits.maximum = std::max(digits.maximum, *lower);
         } else if (*lower > *upper) {
-            throw std::runtime_error("Number format fraction digits are out of range.");
+            throw js::NamedError("RangeError", "Number format fraction digits are out of range.");
         } else {
             digits.minimum = *lower;
             digits.maximum = *upper;
@@ -358,7 +358,7 @@ IcuNumberFormat open_number_format(const std::vector<std::string>& locales,
     if (style == "currency" || style == "unit")
         throw std::runtime_error("Number format style '" + style + "' is not supported natively.");
     if (style != "decimal" && style != "percent")
-        throw std::runtime_error("Invalid number format style.");
+        throw js::NamedError("RangeError", "Invalid number format style.");
     const auto digits =
         digit_settings(options.minimum_integer_digits, options.minimum_fraction_digits,
                        options.maximum_fraction_digits, options.minimum_significant_digits,
@@ -371,7 +371,7 @@ IcuNumberFormat open_number_format(const std::vector<std::string>& locales,
     if (grouping == "true" || grouping == "false")
         grouping = "auto";
     if (!grouping.empty() && grouping != "always" && grouping != "auto" && grouping != "min2")
-        throw std::runtime_error("Invalid number format useGrouping.");
+        throw js::NamedError("RangeError", "Invalid number format useGrouping.");
     UErrorCode status = U_ZERO_ERROR;
     IcuNumberFormat format(unum_open(style == "percent" ? UNUM_PERCENT : UNUM_DECIMAL, nullptr, 0,
                                      id.c_str(), nullptr, &status),
@@ -466,7 +466,7 @@ PluralRules make_plural_rules(const std::vector<std::string>& locales,
     const auto id = resolve_locale(locales, options.locale_matcher).id;
     const auto type = options.type.value_or("cardinal");
     if (type != "cardinal" && type != "ordinal")
-        throw std::runtime_error("Invalid plural rules type.");
+        throw js::NamedError("RangeError", "Invalid plural rules type.");
     const auto digits =
         digit_settings(options.minimum_integer_digits, options.minimum_fraction_digits,
                        options.maximum_fraction_digits, options.minimum_significant_digits,
@@ -522,9 +522,9 @@ ListFormat make_list_format(const std::vector<std::string>& locales,
     const auto type = options.type.value_or("conjunction");
     const auto style = options.style.value_or("long");
     if (type != "conjunction" && type != "disjunction" && type != "unit")
-        throw std::runtime_error("Invalid list format type.");
+        throw js::NamedError("RangeError", "Invalid list format type.");
     if (style != "long" && style != "short" && style != "narrow")
-        throw std::runtime_error("Invalid list format style.");
+        throw js::NamedError("RangeError", "Invalid list format style.");
     UErrorCode status = U_ZERO_ERROR;
     std::shared_ptr<void> format(
         ulistfmt_openForType(id.c_str(),
@@ -569,7 +569,7 @@ std::string component_skeleton(const std::optional<std::string>& value, const ch
     for (const auto& [option, letters] : allowed)
         if (*value == option)
             return letters;
-    throw std::runtime_error(std::string("Invalid date-time option ") + name + ".");
+    throw js::NamedError("RangeError", std::string("Invalid date-time option ") + name + ".");
 }
 
 using IcuDateFormat = std::unique_ptr<UDateFormat, decltype(&udat_close)>;
@@ -647,7 +647,7 @@ IcuDateFormat open_date_format(const std::vector<std::string>& locales,
             ucal_getCanonicalTimeZoneID(requested.data(), icu_length(requested.size()), zone.data(),
                                         icu_length(zone.size()), &system, &status);
         if (U_FAILURE(status) || !system)
-            throw std::runtime_error("Invalid time zone specified.");
+            throw js::NamedError("RangeError", "Invalid time zone specified.");
         zone.resize(static_cast<std::size_t>(length));
     } else
         zone = js::string_code_units(*js::make_date_time_format());
@@ -711,7 +711,7 @@ std::string normalize_string(const std::string& value, const std::string& form) 
                              : form == "NFKD" ? unorm2_getNFKDInstance(&status)
                                               : nullptr;
     if (!normalizer)
-        throw std::runtime_error("Invalid normalization form.");
+        throw js::NamedError("RangeError", "Invalid normalization form.");
     check_icu(status);
     const auto input = js::string_code_units(value);
     const auto length = icu_length(input.size());

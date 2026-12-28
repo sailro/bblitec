@@ -24,11 +24,11 @@
 #include <bblite/features/has_physics_floating_origin.hpp>
 #include <bblite/features/has_physics_trigger.hpp>
 #include <bblite/features/physics_viewer.hpp>
+#include <bblite/pal_environment.hpp>
 #include "pal_physics_bullet_internal.hpp"
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <type_traits>
 
 #include <BulletCollision/Gimpact/btGImpactCollisionAlgorithm.h>
@@ -313,7 +313,7 @@ void collect_trigger_events(PhysicsWorldState& world_entry) {
 #endif
 
 void collect_collision_events(PhysicsWorldState& world_entry) {
-    std::unordered_map<std::uint64_t, ContactSnapshot> current;
+    std::unordered_map<std::uint64_t, PhysicsCollisionEvent> current;
     const int manifold_count = world_entry.dispatcher->getNumManifolds();
     for (int manifold_index = 0; manifold_index < manifold_count; ++manifold_index) {
         const btPersistentManifold* manifold =
@@ -341,7 +341,7 @@ void collect_collision_events(PhysicsWorldState& world_entry) {
             const btVector3 position = point.getPositionWorldOnB();
             const btVector3 other_position = point.getPositionWorldOnA();
             const btVector3 normal = point.m_normalWorldOnB;
-            ContactSnapshot& snapshot = current[key];
+            PhysicsCollisionEvent& snapshot = current[key];
             snapshot.point = {position.x(), position.y(), position.z()};
             snapshot.normal = {normal.x(), normal.y(), normal.z()};
             // Bullet's normal points outward from B, the first event body.
@@ -355,29 +355,17 @@ void collect_collision_events(PhysicsWorldState& world_entry) {
 
     world_entry.collision_events.clear();
     world_entry.collision_events.reserve(current.size() + world_entry.previous_contacts.size());
-    for (const auto& [key, snapshot] : current) {
-        world_entry.collision_events.push_back(PhysicsCollisionEvent{
-            world_entry.previous_contacts.contains(key) ? PhysicsCollisionEventType::continued
-                                                        : PhysicsCollisionEventType::started,
-            snapshot.point,
-            snapshot.normal,
-            snapshot.impulse,
-            snapshot.collider_identity,
-            snapshot.collided_against_identity,
-            snapshot.point_other,
-        });
+    for (auto& [key, contact] : current) {
+        contact.type = world_entry.previous_contacts.contains(key)
+                           ? PhysicsCollisionEventType::continued
+                           : PhysicsCollisionEventType::started;
+        world_entry.collision_events.push_back(contact);
     }
-    for (const auto& [key, snapshot] : world_entry.previous_contacts) {
+    for (auto& [key, contact] : world_entry.previous_contacts) {
         if (!current.contains(key)) {
-            world_entry.collision_events.push_back(PhysicsCollisionEvent{
-                PhysicsCollisionEventType::finished,
-                snapshot.point,
-                snapshot.normal,
-                0.0,
-                snapshot.collider_identity,
-                snapshot.collided_against_identity,
-                snapshot.point_other,
-            });
+            contact.type = PhysicsCollisionEventType::finished;
+            contact.impulse = 0.0;
+            world_entry.collision_events.push_back(contact);
         }
     }
     world_entry.previous_contacts = std::move(current);
@@ -1137,8 +1125,7 @@ PhysicsWorldHandle physics_world_create() {
                       ProfiledDynamicsWorld<ParallelBodyPassWorld<btDiscreteDynamicsWorld>>>(
                     entry.dispatcher.get(), entry.broadphase.get(), entry.solver.get(),
                     entry.configuration.get()));
-            if (const char* pairs = std::getenv("BBLITE_PHYSICS_PAIR_PROFILE");
-                pairs && pairs[0] == '1' && pairs[1] == '\0') {
+            if (read_environment_variable("BBLITE_PHYSICS_PAIR_PROFILE") == "1") {
                 entry.dispatcher->pair_profile = std::make_unique<CollisionPairProfile>();
                 entry.dispatcher->setNearCallback([](btBroadphasePair& pair,
                                                      btCollisionDispatcher& dispatcher,
@@ -1241,10 +1228,7 @@ void physics_world_release(PhysicsWorldHandle world) {
 }
 
 bool physics_cpu_profile_enabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("BBLITE_CPU_PROFILE");
-        return value && value[0] == '1' && value[1] == '\0';
-    }();
+    static const bool enabled = cpu_profile_enabled();
     return enabled;
 }
 
@@ -1471,8 +1455,8 @@ void physics_world_step(PhysicsWorldHandle world, double seconds) {
         // The trajectory instrument. A substituted solver cannot be gated by
         // MAD against a Havok golden at a moving pose, so what grades it is the
         // pose it produces per step. Read once: this is a per-frame path, and
-        // `getenv` takes a lock and scans the environment block.
-        static const bool trace = std::getenv("BBLITE_PHYSICS_TRACE") != nullptr;
+        // reading the environment takes a lock and scans its block.
+        static const bool trace = !read_environment_variable("BBLITE_PHYSICS_TRACE").empty();
         if (trace) {
             static int step_index = 0;
 #if BBLITE_HAS_PHYSICS_TRIGGER

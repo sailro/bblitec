@@ -16625,9 +16625,9 @@ await startEngine(engine);
     );
     assert.match(
         cpp,
-        /record\.controls_enabled = true; record\.controls_scene = /,
+        /bbl::attach_geospatial_controls\(.*, bbl::ir::controls_canvas\(.*\), .*, std::nullopt\)/,
     );
-    assert.ok(manifest.features.includes("camera:geospatial"));
+    assert.ok(manifest.features.includes("camera:geospatial-controls"));
     assert.throws(
         () =>
             compileIrSource(

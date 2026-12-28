@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+    copyFileSync,
     existsSync,
     mkdirSync,
     mkdtempSync,
@@ -187,6 +188,10 @@ function git { $global:LASTEXITCODE = 0 }
 `,
         );
         writeFileSync(script, source);
+        copyFileSync(
+            "tools/dawn-options.psm1",
+            join(directory, "dawn-options.psm1"),
+        );
         // The patch record comes from the real native/patch-identity.cmake.
         writeFileSync(
             cmake,

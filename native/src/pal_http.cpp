@@ -1,10 +1,10 @@
 #include <bblite/js_url.hpp>
+#include <bblite/pal_environment.hpp>
 #include <bblite/pal_http.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cstdlib>
 #include <mutex>
 #ifdef _WIN32
 #include "pal_win32_text.hpp"
@@ -46,22 +46,9 @@ std::string& stored_document_origin() {
 }
 
 std::string effective_document_origin() {
-#ifdef _WIN32
-    char* raw_override = nullptr;
-    std::size_t raw_size = 0;
-    if (_dupenv_s(&raw_override, &raw_size, "BBLITE_HTTP_ORIGIN") == 0 && raw_override) {
-        std::string override_str(raw_override);
-        std::free(raw_override);
-        if (const std::string parsed = http_origin_of(override_str); !parsed.empty())
-            return parsed;
-    }
-#else
-    if (const char* override_origin = std::getenv("BBLITE_HTTP_ORIGIN");
-        override_origin && *override_origin) {
-        if (const std::string parsed = http_origin_of(override_origin); !parsed.empty())
-            return parsed;
-    }
-#endif
+    if (const std::string origin = http_origin_of(read_environment_variable("BBLITE_HTTP_ORIGIN"));
+        !origin.empty())
+        return origin;
     std::lock_guard<std::mutex> lock(document_origin_mutex());
     return stored_document_origin();
 }
@@ -138,16 +125,11 @@ std::wstring wide(const std::string& value) {
     return std::move(*result);
 }
 
-std::string narrow(const wchar_t* value, int length) {
-    if (length == 0)
-        return {};
-    const auto count = WideCharToMultiByte(CP_UTF8, 0, value, length, nullptr, 0, nullptr, nullptr);
-    if (!count)
+std::string narrow(std::wstring_view value) {
+    auto result = wide_to_utf8(value);
+    if (!result)
         throw std::runtime_error("HTTP text conversion failed.");
-    std::string result(static_cast<std::size_t>(count), '\0');
-    if (!WideCharToMultiByte(CP_UTF8, 0, value, length, result.data(), count, nullptr, nullptr))
-        throw std::runtime_error("HTTP text conversion failed.");
-    return result;
+    return std::move(*result);
 }
 
 [[noreturn]] void transport_failure(DWORD error) {
@@ -282,7 +264,7 @@ std::shared_ptr<HttpHeaderList> raw_headers(HINTERNET request) {
     require(WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF,
                                 WINHTTP_HEADER_NAME_BY_INDEX, buffer.data(), &length,
                                 WINHTTP_NO_HEADER_INDEX));
-    const auto text = narrow(buffer.data(), static_cast<int>(length / sizeof(wchar_t)));
+    const auto text = narrow({buffer.data(), length / sizeof(wchar_t)});
     std::string_view rest(text);
     bool status_line = true;
     while (!rest.empty()) {
@@ -375,8 +357,7 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
         throw std::runtime_error("HTTP response has no URL.");
     std::vector<wchar_t> final_url(url_length / sizeof(wchar_t) + 1);
     require(WinHttpQueryOption(state.handle, WINHTTP_OPTION_URL, final_url.data(), &url_length));
-    head.url = narrow(final_url.data(),
-                      static_cast<int>(std::char_traits<wchar_t>::length(final_url.data())));
+    head.url = narrow(final_url.data());
     head.headers = raw_headers(state.handle);
     exchange.deliver_head(std::move(head));
     for (;;) {
@@ -391,7 +372,10 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
     }
     exchange.finish();
 #else
-    /** Process-wide connection, DNS and TLS session caches shared across transfers. */
+    /**
+     * Process-wide DNS and TLS session caches shared across transfers. Connections are not shared:
+     * libcurl does not support one connection cache used by several threads at a time.
+     */
     struct CurlShare {
         CURLSH* value = nullptr;
         std::array<std::mutex, CURL_LOCK_DATA_LAST> locks;
@@ -400,10 +384,10 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
                 throw std::runtime_error("HTTP initialization failed.");
             value = curl_share_init();
             if (!value)
-                throw std::runtime_error("HTTP connection cache allocation failed.");
+                throw std::runtime_error("HTTP cache allocation failed.");
             const auto share = [&](CURLSHoption option, auto argument) {
                 if (curl_share_setopt(value, option, argument) != CURLSHE_OK)
-                    throw std::runtime_error("HTTP connection cache option failed.");
+                    throw std::runtime_error("HTTP cache option failed.");
             };
             share(
                 CURLSHOPT_LOCKFUNC, +[](CURL*, curl_lock_data data, curl_lock_access, void* self) {
@@ -414,7 +398,6 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
                     static_cast<CurlShare*>(self)->locks[static_cast<std::size_t>(data)].unlock();
                 });
             share(CURLSHOPT_USERDATA, static_cast<void*>(this));
-            share(CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
             share(CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
             share(CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
         }

@@ -40,6 +40,16 @@ AudioNodeRecord& require_buffer_source(AudioNodeHandle source) {
     return *source.ownership;
 }
 
+/**
+ * LabSound takes a source's loop when it starts. An edit that would change what a source plays
+ * from then on is refused.
+ */
+void require_loop_edit_before_start(const AudioNodeRecord& source, const char* attribute) {
+    if (source.source->started && !source.source->completed)
+        throw std::runtime_error(std::string("Changing ") + attribute +
+                                 " of a started AudioBufferSourceNode is not supported natively.");
+}
+
 /** A context's buffer whose channels are the `frames` samples `channel_samples(index)` makes. */
 template <typename ChannelSamples>
 AudioBufferHandle make_audio_buffer(AudioContextHandle context, std::uint32_t channels,
@@ -70,11 +80,23 @@ AudioBufferHandle make_audio_buffer(AudioContextHandle context, std::uint32_t ch
 #endif
 
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
+/** A bus over `decoded`'s channels, which must outlive it. */
+std::unique_ptr<lab::AudioBus> channel_bus(DecodedAudioChannels& decoded) {
+    const auto channel_count = static_cast<int>(decoded.channels.size());
+    const auto frame_count = static_cast<int>(decoded.channels[0].size());
+    auto bus = std::make_unique<lab::AudioBus>(channel_count, frame_count, false);
+    bus->setSampleRate(decoded.sample_rate);
+    for (int ch = 0; ch < channel_count; ++ch)
+        bus->setChannelMemory(ch, decoded.channels[static_cast<std::size_t>(ch)].data(),
+                              frame_count);
+    return bus;
+}
+
 /**
- * Resample `source` (`decode_audio_pcm`) to `target_rate` using 4-point Catmull-Rom cubic interpolation,
- * bypassing conversion when the rates already match. Targets the common 44.1 kHz -> 48 kHz
- * upsampling path (no anti-aliasing pre-filter for high-ratio downsampling) and avoids
- * libsamplerate's high-tap sinc converter (~85% of worker CPU during startup MP3 decoding).
+ * `source` (`decode_audio_pcm`) at `target_rate`. A lower rate needs the low-pass filter of
+ * libsamplerate's sinc converter, which LabSound applies. A higher one interpolates by 4-point
+ * Catmull-Rom instead: the sinc converter takes ~85% of the worker CPU when a 44.1 kHz MP3 decodes
+ * at startup.
  */
 std::unique_ptr<DecodedAudioChannels>
 resample_audio_channels(std::unique_ptr<DecodedAudioChannels> source, float target_rate) {
@@ -86,6 +108,19 @@ resample_audio_channels(std::unique_ptr<DecodedAudioChannels> source, float targ
         if (target_rate > 0.0f)
             source->sample_rate = target_rate;
         return source;
+    }
+    if (source_rate > target_rate) {
+        const auto converted = lab::AudioBus::createBySampleRateConverting(
+            channel_bus(*source).get(), false, target_rate);
+        if (!converted || converted->length() <= 0)
+            return nullptr;
+        auto out = std::make_unique<DecodedAudioChannels>();
+        out->sample_rate = target_rate;
+        for (std::size_t ch = 0; ch < channel_count; ++ch) {
+            const float* samples = converted->channel(static_cast<int>(ch))->data();
+            out->channels.emplace_back(samples, samples + converted->length());
+        }
+        return out;
     }
     const double ratio = static_cast<double>(source_rate) / static_cast<double>(target_rate);
     const double scaled_len =
@@ -194,16 +229,10 @@ audio_decode_samples([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
         auto pcm = audio_decode_channels(bytes, sample_rate);
         if (!pcm || pcm->channels.empty() || pcm->channels[0].empty())
             return nullptr;
-        const auto channel_count = static_cast<int>(pcm->channels.size());
-        const auto frame_count = static_cast<int>(pcm->channels[0].size());
         auto decoded = std::make_shared<DecodedAudio>();
+        decoded->bus = channel_bus(*pcm);
+        // The bus keeps the channels' addresses, which moving the vectors preserves.
         decoded->channels = std::move(pcm->channels);
-        decoded->bus = std::make_unique<lab::AudioBus>(channel_count, frame_count, false);
-        decoded->bus->setSampleRate(pcm->sample_rate);
-        for (int ch = 0; ch < channel_count; ++ch) {
-            decoded->bus->setChannelMemory(
-                ch, decoded->channels[static_cast<std::size_t>(ch)].data(), frame_count);
-        }
         return decoded;
     } catch (...) {
         return nullptr;
@@ -398,7 +427,10 @@ void audio_set_loop_start(AudioNodeHandle source, double seconds) {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE
     if (!std::isfinite(seconds))
         throw js::NamedError("TypeError", "loopStart must be a finite number.");
-    require_buffer_source(source).source_loop_start = seconds;
+    auto& record = require_buffer_source(source);
+    if (record.source_loop && record.source_loop_start != seconds)
+        require_loop_edit_before_start(record, "loopStart");
+    record.source_loop_start = seconds;
 #else
     (void)source;
     (void)seconds;
@@ -410,7 +442,10 @@ void audio_set_loop_end(AudioNodeHandle source, double seconds) {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE
     if (!std::isfinite(seconds))
         throw js::NamedError("TypeError", "loopEnd must be a finite number.");
-    require_buffer_source(source).source_loop_end = seconds;
+    auto& record = require_buffer_source(source);
+    if (record.source_loop && record.source_loop_end != seconds)
+        require_loop_edit_before_start(record, "loopEnd");
+    record.source_loop_end = seconds;
 #else
     (void)source;
     (void)seconds;
@@ -420,7 +455,10 @@ void audio_set_loop_end(AudioNodeHandle source, double seconds) {
 
 void audio_set_loop(AudioNodeHandle source, bool enabled) {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE
-    require_buffer_source(source).source_loop = enabled;
+    auto& record = require_buffer_source(source);
+    if (record.source_loop != enabled)
+        require_loop_edit_before_start(record, "loop");
+    record.source_loop = enabled;
 #else
     (void)source;
     (void)enabled;

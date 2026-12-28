@@ -11,14 +11,13 @@ param(
 # and no built DXC. Without DAWN_USE_BUILT_DXC Dawn force-disables the
 # use_dxc toggle and compiles through FXC (d3dcompiler_47.dll), which
 # it resolves from the executable directory or System32 - so the
-# package ships no compiler DLLs at all. Parity note: FXC instead of
-# DXC carries the documented ~1 LSB deltas on lit surfaces
-# (docs/backends.md, "Shader compiler identity is the parity
-# linchpin"); the differential-gate library remains
+# package ships no compiler DLLs at all. FXC instead of DXC moves lit
+# surfaces by about 1 LSB, so parity is measured with the library of
 # tools/build-dawn.ps1.
 
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "bblite-tools.psm1") -Force
+Import-Module (Join-Path $PSScriptRoot "dawn-options.psm1") -Force
 $root = Get-RepositoryRoot
 $pin = Get-Content (Join-Path $root "upstream\tint.json") -Raw |
     ConvertFrom-Json
@@ -35,33 +34,21 @@ Sync-PatchedCheckout $source $pin.repository $pin.commit "Dawn" dawn @() $CMake 
 
 $generatorArguments = @(Use-WindowsNinjaToolchain -BuildDirectory $build -Toolchain Msvc)
 
+$dawnOptions = @(Get-DawnCommonOptions)
 & $CMake -S $source -B $build `
     @generatorArguments `
+    @dawnOptions `
     -DCMAKE_BUILD_TYPE=MinSizeRel `
     "-DCMAKE_INSTALL_PREFIX=$output" `
     '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>' `
     -DABSL_MSVC_STATIC_RUNTIME=ON `
     '-DCMAKE_CXX_FLAGS_MINSIZEREL=/O1 /Ob1 /DNDEBUG /Gw /Zc:inline' `
     '-DCMAKE_C_FLAGS_MINSIZEREL=/O1 /Ob1 /DNDEBUG /Gw' `
-    -DDAWN_FETCH_DEPENDENCIES=ON `
     -DDAWN_ENABLE_INSTALL=ON `
     -DDAWN_BUILD_MONOLITHIC_LIBRARY=STATIC `
-    -DDAWN_ENABLE_D3D11=OFF `
     -DDAWN_ENABLE_D3D12=ON `
     -DDAWN_ENABLE_VULKAN=OFF `
-    -DDAWN_ENABLE_NULL=OFF `
-    -DDAWN_ENABLE_DESKTOP_GL=OFF `
-    -DDAWN_ENABLE_OPENGLES=OFF `
-    -DDAWN_USE_WINDOWS_UI=OFF `
-    -DDAWN_USE_GLFW=OFF `
-    -DDAWN_BUILD_SAMPLES=OFF `
-    -DDAWN_BUILD_TESTS=OFF `
-    -DDAWN_BUILD_BENCHMARKS=OFF `
-    -DDAWN_BUILD_PROTOBUF=OFF `
-    -DTINT_BUILD_TESTS=OFF `
-    -DTINT_BUILD_BENCHMARKS=OFF `
     -DTINT_BUILD_CMD_TOOLS=OFF `
-    -DTINT_BUILD_IR_BINARY=OFF `
     -DTINT_BUILD_GLSL_VALIDATOR=OFF
 if ($LASTEXITCODE -ne 0) {
     throw "Dawn minimal CMake configuration failed."

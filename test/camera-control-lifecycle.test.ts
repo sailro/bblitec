@@ -204,7 +204,7 @@ for (const kind of ["arc", "free"] as const) {
                 clientY: y,
             });
             cpp.push(
-                "dispatch([](auto& control) { control.pointer_down(0.0, false, bbl::PlatformMouseEvent{}); });",
+                `dispatch([](auto& control) { control.pointer_down(bbl::PlatformMouseEvent{.client_x = ${x}, .client_y = ${y}}); });`,
             );
         };
         const move = (dx: number, dy: number) => {
@@ -212,7 +212,7 @@ for (const kind of ["arc", "free"] as const) {
             y += dy;
             canvas.dispatch("pointermove", { clientX: x, clientY: y });
             cpp.push(
-                `dispatch([](auto& control) { control.pointer_move(0.0, ${dx}, ${dy}); });`,
+                `dispatch([](auto& control) { control.pointer_move(bbl::PlatformMouseEvent{.client_x = ${x}, .client_y = ${y}}); });`,
             );
         };
         const keyDown = (code: string) => {

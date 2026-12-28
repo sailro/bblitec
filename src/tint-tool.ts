@@ -67,6 +67,7 @@ export function tintToolSources(
 ): Map<string, string> {
     const files = [
         join(root, "tools", "build-tint.ps1"),
+        join(root, "tools", "dawn-options.psm1"),
         join(root, "upstream", "tint.json"),
         ...listFiles(join(root, "tools", "tint-sdl")),
         ...tintPatchSeries(root, cmake),

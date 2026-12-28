@@ -980,11 +980,6 @@ struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
         bool engine_canvas;
         /** Initial CSS box was seeded from the pre-seeded viewport while presenter/UI boot. */
         bool canvas_box_pending = false;
-#if BBLITE_HAS_PBR_RENDERER
-        /** The camera controls' gesture state, as a standalone driver keeps it per surface. */
-        CameraPointerState camera;
-        SurfaceCameraPointerState surfaces;
-#endif
     };
     std::unordered_map<std::uint32_t, InputTarget> input_targets;
     std::vector<std::shared_ptr<ResizeObserver>> observers;
@@ -1353,26 +1348,6 @@ void tick_document() {
     tick_document_changes();
 }
 
-#if BBLITE_HAS_PBR_RENDERER
-/**
- * A canvas's input for its engine's camera controls, through the dispatcher the standalone
- * drivers use: owned controls (`attachFreeControl` and kin) take pointer and key events first,
- * otherwise the first scene's legacy controls take pointer events. `pane` is the canvas the
- * event is over (`dispatch_surface_camera_pointer`).
- */
-void dispatch_camera_input(Engine& engine, const SDL_Event& event,
-                           WindowDocument::InputTarget& target,
-                           std::optional<UiElementHandle> pane = std::nullopt) {
-    CameraRecord* primary = nullptr;
-    if (const auto root = composited_root(engine)) {
-        const auto camera = root->camera;
-        if (camera.value < engine.cameras.size())
-            primary = &handle_at(engine.cameras, camera);
-    }
-    dispatch_surface_camera_pointer(engine, event, primary, target.camera, target.surfaces, pane);
-}
-#endif
-
 /** A dataset member's data attribute (`preLossReady` is `data-pre-loss-ready`). */
 std::string dataset_attribute(std::string_view key) {
     std::string name = "data-";
@@ -1485,13 +1460,9 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
                     dispatch_touch_defaults(*engine, *batch);
                 }
 #if BBLITE_HAS_PBR_RENDERER
-                dispatch_camera_input(*engine, packet.pointer, target);
+                dispatch_camera_controls(*engine, packet.pointer);
 #endif
             }
-#if BBLITE_HAS_PBR_RENDERER
-            target.camera = {};
-            target.surfaces = {};
-#endif
         }
         return;
     }
@@ -1506,7 +1477,7 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
         // The document's listeners already had the key; the display forwards it to the canvas
         // holding keyboard focus only when neither they nor the retained UI consumed it.
 #if BBLITE_HAS_PBR_RENDERER
-        dispatch_camera_input(*engine, event, target->second, packet.element);
+        dispatch_camera_controls(*engine, event, packet.element);
 #endif
         return;
     }
@@ -1535,7 +1506,7 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
                                       event.wheel.mouse_x, event.wheel.mouse_y);
     }
 #if BBLITE_HAS_PBR_RENDERER
-    dispatch_camera_input(*engine, event, target->second, packet.element);
+    dispatch_camera_controls(*engine, event, packet.element);
 #endif
 }
 } // namespace
@@ -2606,7 +2577,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             throw std::runtime_error(SDL_GetError());
         const GpuBackend& backend = selected_gpu_backend();
         std::shared_ptr<WindowPresenter> presenter;
-        const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
+        const bool cpu_profile = cpu_profile_enabled();
         FrameRateProfile ui_frame_rate("ui-fps");
         FrameRateProfile window_frame_rate("window-fps");
         // A frame budget or capture bounds the run: a clock that stops ticking fails it.

@@ -10,36 +10,55 @@ import {
 } from "./native-fixture.js";
 import { navigationBuildPlanDeclarations } from "../src/lowering/navigation-build-plan.js";
 import { navigationLibraryHeader } from "../src/lowering/navigation-library.js";
-import { navigationQueryDefaultsDeclaration } from "../src/lowering/navigation-lowerer.js";
+import { navigationQueryNodesDeclaration } from "../src/lowering/navigation-lowerer.js";
+import {
+    navigationMeshQueryDeclarations,
+    navigationMeshQueryDefinitions,
+    navigationSearchBoxes,
+} from "../src/lowering/navigation-mesh-queries.js";
+import { navigationReadyDefinition } from "../src/lowering/navigation-source-queries.js";
+import { sharedPinnedContext } from "../src/lowering/context.js";
 import { pinnedHeader } from "../src/lowering/pinned-header.js";
+import { importPinnedModule } from "../src/pinned-shader-composer.js";
 
 const tools = optionalNativeFixtureTools();
-function runNavigationFixture(name: string): string {
+const INCLUDES = [
+    "<bblite/js_data.hpp>",
+    "<bblite/pal_navigation.hpp>",
+    "<bblite/pinned_records.hpp>",
+    "<bblite/runtime.hpp>",
+    "",
+    "<cmath>",
+    "<cstdint>",
+    "<type_traits>",
+    "<vector>",
+];
+function runNavigationFixture(
+    name: string,
+    files: Readonly<Record<string, string>> = {},
+): string {
     const output = resolve("artifacts", name);
     mkdirSync(output, { recursive: true });
     const executable = join(output, `${name}.exe`);
-    // The query defaults and both arms' build plans the generated
-    // navigation header hands the PAL.
+    // The generated queries, and the node pool and both arms' build plans the
+    // generated navigation header hands the PAL.
+    const context = sharedPinnedContext();
     writeFileSync(
-        join(output, "navigation_build_plan.hpp"),
+        join(output, "navigation_queries.hpp"),
         pinnedHeader(
+            INCLUDES,
             [
-                "<bblite/js_data.hpp>",
-                "<bblite/pal_navigation.hpp>",
-                "<bblite/pinned_records.hpp>",
-                "<bblite/runtime.hpp>",
-                "",
-                "<cmath>",
-                "<cstdint>",
-                "<type_traits>",
-                "<vector>",
-            ],
-            [
-                navigationQueryDefaultsDeclaration(),
+                navigationQueryNodesDeclaration(),
+                navigationSearchBoxes(context),
                 navigationBuildPlanDeclarations(["solo", "tileCache"]),
+                navigationMeshQueryDeclarations,
+                navigationReadyDefinition(context),
+                navigationMeshQueryDefinitions(context),
             ].join("\n"),
         ),
     );
+    for (const [file, text] of Object.entries(files))
+        writeFileSync(join(output, file), text);
     // The templates the PAL instantiates, where it includes them from.
     mkdirSync(join(output, "bblite", "upstream"), { recursive: true });
     writeFileSync(
@@ -102,6 +121,146 @@ test(
             output,
             /navigation-allocation-check: ok \(498 allocation sites\)/,
         );
+    },
+);
+
+interface Point {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+}
+interface PinnedNavigation {
+    createNavigationPluginAsync(): Promise<object>;
+    createNavMeshFromSources(
+        plugin: object,
+        sources: readonly { positions: number[]; indices: number[] }[],
+        params: { doNotReverseIndices: boolean },
+    ): void;
+    getClosestPoint(plugin: object, position: Point): Point;
+    raycast(
+        plugin: object,
+        start: Point,
+        end: Point,
+    ): { hit: boolean; hitPoint?: Point };
+    computePath(plugin: object, start: Point, end: Point): Point[];
+    createNavCrowd(plugin: object, agents: number, radius: number): object;
+    addAgent(
+        crowd: object,
+        position: Point,
+        params: Readonly<Record<string, number>>,
+    ): number;
+    agentGoto(crowd: object, index: number, destination: Point): void;
+    updateNavCrowd(crowd: object, delta: number): void;
+    getAgentPosition(crowd: object, index: number): Point;
+}
+
+test(
+    "navigation queries answer as the pinned module does",
+    { skip: !tools },
+    async () => {
+        // A floor around a square hole, and an island no path reaches.
+        const positions: number[] = [];
+        const indices: number[] = [];
+        for (const [x0, z0, x1, z1] of [
+            [-10, -10, 10, -3],
+            [-10, 3, 10, 10],
+            [-10, -3, -3, 3],
+            [3, -3, 10, 3],
+            [14, -10, 24, 10],
+        ] as const) {
+            const base = positions.length / 3;
+            positions.push(x0, 0, z0, x0, 0, z1, x1, 0, z1, x1, 0, z0);
+            indices.push(...[0, 1, 2, 0, 2, 3].map((index) => base + index));
+        }
+        // No position lies on an edge two polygons share: which one Detour
+        // answers there follows its C library's order of equal sort keys.
+        const at = (x: number, z: number, y = 0): Point => ({ x, y, z });
+        const segments: readonly (readonly [Point, Point])[] = [
+            [at(-8.1, -7.7), at(8.2, -7.6)],
+            [at(-8, 0.5), at(8, -0.5)],
+            [at(-8.25, -7, 0.4), at(7.5, 8.75, 0.3)],
+            [at(-1.3, -7.9), at(-0.7, 8.1)],
+            // The goal is on the island, so the path ends at its near side.
+            [at(-8.3, 0.7), at(20.1, 0.9)],
+            // Off the mesh, inside the search box.
+            [at(10.3, 0.7), at(-8.2, 0.6)],
+        ];
+        // Outside it the pin's snapped point is unspecified, but a ray from
+        // there misses and an agent sent there keeps its target.
+        const offMesh = at(0, 0);
+
+        const lite = await importPinnedModule<PinnedNavigation>(
+            "navigation/navigation.js",
+        );
+        const plugin = await lite.createNavigationPluginAsync();
+        lite.createNavMeshFromSources(plugin, [{ positions, indices }], {
+            doNotReverseIndices: true,
+        });
+        const expected: (readonly [string, readonly Point[]])[] = [];
+        const ray = (start: Point, end: Point): void => {
+            const { hit, hitPoint } = lite.raycast(plugin, start, end);
+            assert.equal(hit, hitPoint !== undefined);
+            expected.push(["ray", hitPoint ? [hitPoint] : []]);
+        };
+        for (const [start, end] of segments) {
+            expected.push(["closest", [lite.getClosestPoint(plugin, start)]]);
+            ray(start, end);
+            expected.push(["path", lite.computePath(plugin, start, end)]);
+        }
+        ray(offMesh, segments[0]![1]);
+        const crowd = lite.createNavCrowd(plugin, 4, 0.5);
+        const agent = lite.addAgent(crowd, at(-8, -8), {
+            radius: 0.5,
+            height: 2,
+            maxAcceleration: 8,
+            maxSpeed: 3,
+            collisionQueryRange: 4,
+            pathOptimizationRange: 8,
+            separationWeight: 1,
+        });
+        for (const target of [...segments.map(([, end]) => end), offMesh]) {
+            lite.agentGoto(crowd, agent, target);
+            for (let step = 0; step < 30; step++)
+                lite.updateNavCrowd(crowd, 1 / 60);
+            expected.push(["agent", [lite.getAgentPosition(crowd, agent)]]);
+        }
+        const rays = expected.filter(([name]) => name === "ray");
+        assert.ok(rays.some(([, points]) => points.length > 0));
+        assert.ok(rays.some(([, points]) => points.length === 0));
+
+        const lanes = (values: readonly number[]): string =>
+            values.map((value) => value.toString()).join(", ");
+        const vec = ({ x, y, z }: Point): string => `{${lanes([x, y, z])}}`;
+        const output = runNavigationFixture("navigation-queries-check", {
+            "navigation_scenario.hpp": `#pragma once
+#include <bblite/pal_navigation.hpp>
+#include <bblite/runtime.hpp>
+#include <utility>
+#include <vector>
+const bbl::pal::NavMeshGeometry scenario_geometry{{${lanes(positions)}}, {${lanes(indices)}}};
+const std::vector<std::pair<bbl::Vec3d, bbl::Vec3d>> scenario_segments{${segments
+                .map(([start, end]) => `{${vec(start)}, ${vec(end)}}`)
+                .join(", ")}};
+const bbl::Vec3d scenario_off_mesh${vec(offMesh)};
+`,
+        });
+        const actual = output.trim().split(/\r?\n/);
+        assert.equal(actual.length, expected.length);
+        for (const [index, [name, points]] of expected.entries()) {
+            const [label, ...values] = actual[index]!.split(" ");
+            assert.equal(label, name);
+            const wanted = points.flatMap(({ x, y, z }) => [x, y, z]);
+            assert.equal(
+                values.length,
+                wanted.length,
+                `${name} ${index}: ${actual[index]} for ${wanted.join(" ")}`,
+            );
+            for (const [lane, value] of wanted.entries())
+                assert.ok(
+                    Math.abs(Number(values[lane]) - value) <= 1e-5,
+                    `${name} ${index}: ${actual[index]} for ${wanted.join(" ")}`,
+                );
+        }
     },
 );
 

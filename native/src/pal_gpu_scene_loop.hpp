@@ -155,26 +155,22 @@ inline void bind_scene_text_surface(Engine& engine, Scene& scene, TextRenderer& 
 #endif
 
 /**
- * Poll platform events with camera pointer dispatch, stop on offscreen exit,
+ * Poll platform events with camera control dispatch, stop on offscreen exit,
  * and replay scripted input for the current frame. Returns false when the
  * offscreen host requested shutdown.
  */
-template <class Offscreen, class ActiveCamera, class PointerState, class SurfacePointerState,
-          class OnUiEvent>
+template <class Offscreen, class OnUiEvent>
 inline bool
 prepare_scene_frame_events(Engine& engine, bool& running, bool hidden_test_pass, long frame,
                            SDL_Window* window, PlatformInputReplay& input_replay,
-                           [[maybe_unused]] const Offscreen& offscreen,
-                           ActiveCamera&& active_camera, PointerState& pointer_state,
-                           SurfacePointerState& surface_pointer_state, OnUiEvent&& on_ui_event) {
-    const auto camera_pointer_hook = [&](const SDL_Event& event) {
+                           [[maybe_unused]] const Offscreen& offscreen, OnUiEvent&& on_ui_event) {
+    const auto camera_control_hook = [&](const SDL_Event& event) {
         if (hidden_test_pass && !is_replayed_ui_event(event)) {
             return;
         }
-        dispatch_surface_camera_pointer(engine, event, active_camera(), pointer_state,
-                                        surface_pointer_state);
+        dispatch_camera_controls(engine, event);
     };
-    poll_platform_events(engine, running, hidden_test_pass, on_ui_event, camera_pointer_hook);
+    poll_platform_events(engine, running, hidden_test_pass, on_ui_event, camera_control_hook);
 #if BBLITE_OFFSCREEN_SURFACES
     if (offscreen && !running) {
         return false;

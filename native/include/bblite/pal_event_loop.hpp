@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bblite/pal_environment.hpp>
 #include <bblite/teardown.hpp>
 
 #include <algorithm>
@@ -667,19 +668,7 @@ private:
     }
     /** BBLITE_TIMER_PROFILE=1: timer scheduling, callback and clearing times. */
     static bool timer_profile() {
-        static const bool profile = [] {
-#if defined(_MSC_VER)
-            char* text = nullptr;
-            std::size_t size = 0;
-            if (_dupenv_s(&text, &size, "BBLITE_TIMER_PROFILE") != 0)
-                throw std::runtime_error("Cannot read BBLITE_TIMER_PROFILE.");
-            const std::unique_ptr<char, decltype(&std::free)> owned(text, &std::free);
-            const char* value = owned.get();
-#else
-            const char* value = std::getenv("BBLITE_TIMER_PROFILE");
-#endif
-            return value && std::string_view(value) == "1";
-        }();
+        static const bool profile = pal::read_environment_variable("BBLITE_TIMER_PROFILE") == "1";
         return profile;
     }
     /** Wall time since the realm origin, independent of a fixed capture clock. */

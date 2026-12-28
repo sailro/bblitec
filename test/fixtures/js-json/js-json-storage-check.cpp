@@ -13,8 +13,12 @@
 #include <bblite/js_storage.hpp>
 #include <bblite/pal.hpp>
 
+#include "pal_storage_root.hpp"
+
 #include <cmath>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -267,6 +271,13 @@ void check_storage() {
     bbl::pal::write_local_storage(unicode, "unicode");
     check_equal(bbl::pal::read_local_storage(unicode).value_or(""), "unicode",
                 "a non-ASCII key round-trips");
+    // Hosts whose file names ignore case still keep keys that differ only in case apart.
+    bbl::pal::write_local_storage("Case", "upper");
+    bbl::pal::write_local_storage("case", "lower");
+    check_equal(bbl::pal::read_local_storage("Case").value_or(""), "upper",
+                "a key keeps its value beside one that differs only in case");
+    check_equal(bbl::pal::read_local_storage("case").value_or(""), "lower",
+                "the lower-case neighbour is its own entry");
     bool refused = false;
     try {
         bbl::pal::write_local_storage(std::string(4096, 'k'), "too long");
@@ -276,6 +287,35 @@ void check_storage() {
     check(refused, "a key too long to store refuses by name");
 }
 
+void check_former_storage_files() {
+    const std::filesystem::path root = bbl::pal::environment_variable("BBLITE_LOCAL_STORAGE_ROOT");
+    const auto seed = [&root](const std::string& name, const std::string& value) {
+        std::ofstream(root / name, std::ios::binary) << value;
+    };
+    // Earlier builds kept upper-case letters in the file name.
+    seed("kSaveGame.localstorage", "saved");
+    check_equal(bbl::pal::read_local_storage("SaveGame").value_or(""), "saved",
+                "a value stored under a former file name reads back");
+    bbl::pal::write_local_storage("SaveGame", "saved again");
+    check_equal(bbl::pal::read_local_storage("SaveGame").value_or(""), "saved again",
+                "a value found under its former name is written under the current one");
+    // The lower-case neighbour neither reads nor overwrites it, whichever is used first.
+    seed("kOther_20World.localstorage", "other");
+    check(!bbl::pal::read_local_storage("other world").has_value(),
+          "a former file belongs to its own key");
+    bbl::pal::write_local_storage("other world", "neighbour");
+    check_equal(bbl::pal::read_local_storage("Other World").value_or(""), "other",
+                "a former file survives a write of its lower-case neighbour");
+    // SQLite's journal moves with its database.
+    seed("kMyDb.sqlite", "database");
+    seed("kMyDb.sqlite-journal", "journal");
+    const auto database = bbl::pal::detail::storage_file(root, "MyDb", ".sqlite", "A name");
+    check_equal(database.filename().string(), "k_4Dy_44b.sqlite", "the current database name");
+    check(std::filesystem::exists(database) &&
+              std::filesystem::exists(root / "k_4Dy_44b.sqlite-journal"),
+          "a former database keeps its journal");
+}
+
 } // namespace
 
 int main() {
@@ -283,6 +323,7 @@ int main() {
         check_stringify();
         check_parse();
         check_storage();
+        check_former_storage_files();
     } catch (const std::exception& error) {
         std::cout << "FAIL unexpected exception: " << error.what() << '\n';
         ++failures;

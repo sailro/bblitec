@@ -11,7 +11,6 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
-#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -227,11 +226,11 @@ public:
     UiFontCascade* cascade() const { return cascade_; }
 
     void set_fallback_loader(std::function<void()> loader,
-                             std::initializer_list<std::string_view> deferred_families = {}) {
+                             const std::vector<Rml::String>& deferred_families = {}) {
         load_fallbacks_ = std::move(loader);
         deferred_fallback_families_.clear();
-        for (const std::string_view family : deferred_families)
-            deferred_fallback_families_.emplace(Rml::StringUtilities::ToLower(Rml::String(family)));
+        for (const Rml::String& family : deferred_families)
+            deferred_fallback_families_.insert(Rml::StringUtilities::ToLower(family));
     }
 
     void ensure_fallbacks() {

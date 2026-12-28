@@ -1,6 +1,6 @@
 // A28: inject failures inside the real pinned Recast/Detour implementation.
 #include "pal_navigation_recast.cpp"
-#include "navigation_build_plan.hpp"
+#include "navigation_queries.hpp"
 #include <RecastAlloc.h>
 #include <DetourNode.h>
 #include <cstdio>
@@ -283,14 +283,14 @@ int main(int argc, char** argv) try {
     const NavMeshGeometry ground{{-10, 0, -10, -10, 0, 10, 10, 0, 10, 10, 0, -10},
                                  {0, 1, 2, 0, 2, 3}};
     const NavMeshBuildParams params{};
-    const NavQueryDefaults& defaults = bbl::upstream::navigation_query_defaults;
+    const double max_nodes = bbl::upstream::navigation_query_max_nodes;
     const NavSoloBuild solo = bbl::upstream::solo_nav_mesh_build(ground, params);
     unsigned build_allocations = 0;
     {
         auto plugin = navigation_create_plugin();
-        navigation_create_solo_nav_mesh(plugin, ground, solo, defaults);
+        navigation_create_solo_nav_mesh(plugin, ground, solo, max_nodes);
         allocation_count = 0;
-        navigation_create_solo_nav_mesh(plugin, ground, solo, defaults);
+        navigation_create_solo_nav_mesh(plugin, ground, solo, max_nodes);
         build_allocations = allocation_count;
         require(build_allocations == 498, "pinned solo-floor allocation sequence changed");
         if (selection.empty() || selection == "queries")
@@ -314,7 +314,7 @@ int main(int argc, char** argv) try {
             std::fprintf(stderr, "failure %u\n", failure);
             bool failed = false;
             try {
-                navigation_create_solo_nav_mesh(plugin, ground, solo, defaults);
+                navigation_create_solo_nav_mesh(plugin, ground, solo, max_nodes);
             } catch (const std::bad_alloc&) {
                 failed = true;
             } catch (const std::runtime_error& error) {
@@ -344,7 +344,7 @@ int main(int argc, char** argv) try {
                                  static_cast<long long>(before.size()));
                 throw std::runtime_error("failed build leaked library allocations");
             }
-            require(!navigation_compute_path(plugin, {-2, 0, -2}, {2, 0, 2}).empty(),
+            require(!bbl::upstream::nav_compute_path(plugin, {-2, 0, -2}, {2, 0, 2}).empty(),
                     "failed build invalidated the surviving query");
             if (failed)
                 ++refused;

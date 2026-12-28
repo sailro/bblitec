@@ -78,6 +78,7 @@ import {
     textPipelineStem,
 } from "./pinned-text-pipeline-cpp.js";
 import { GeospatialCameraLowerer } from "./lowering/geospatial-camera-lowerer.js";
+import { lowerGeospatialControls } from "./lowering/geospatial-controls-lowerer.js";
 import {
     LoweredSource,
     LoweringContext,
@@ -2758,6 +2759,12 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
             () => new GeospatialCameraLowerer(context).lower(),
             generated,
             "upstream/include/bblite/upstream/camera_geospatial.hpp",
+        );
+        this.emitReached(
+            "upstream/src/geospatial_controls.cpp",
+            () => lowerGeospatialControls(context),
+            generated,
+            "upstream/include/bblite/upstream/geospatial_controls.hpp",
         );
         this.emitReached(
             "upstream/src/camera_controls.cpp",

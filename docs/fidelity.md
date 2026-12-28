@@ -36,7 +36,7 @@ anything not listed here must match it.
 | Listener signals | Abort removes only the listener its add created (DOM); Chromium can also remove a same-key re-add until GC |
 | Pointer offsets | `offsetX/Y` equal `clientX/Y`: exact only for the full-window primary canvas |
 | CSS percentage math | A transition or animation to or from a percentage that min()/max()/clamp() bounds swaps the value at its midpoint; unbounded calc() terms mix |
-| Touch | One finger rotates; two-finger span feeds wheel zoom; the primary contact's pointer events drive mouse hooks; a long press ends the tap but fires no contextmenu; the tap slop and long-press time are Chromium desktop's on every platform |
+| Touch | Attached cameras run the pinned touch gestures; a page `wheel` listener receives a two-finger span as wheel zoom while no `touchstart` or `touchmove` listener takes the touches; the primary contact's pointer events drive mouse hooks; a long press ends the tap but fires no contextmenu; the tap slop and long-press time are Chromium desktop's on every platform |
 | Video | No decoder: a `<video>` shows its poster and fails every source as unsupported: an `error` event (MEDIA_ERR_SRC_NOT_SUPPORTED), then `play()` rejects with NotSupportedError (`preload="none"` waits for `play()`); no controls are drawn; without a decodable poster the box has no intrinsic size (a browser keeps 300×150) |
 | Pointer capture | Window applications: a capture a pointermove listener sets targets from a later motion packet; pointer lock does not make `setPointerCapture` throw |
 | Skinning | GPU picking skins the first four of eight influences |
@@ -104,3 +104,5 @@ Arbitrary async text builders refuse.
 ## Audio contract
 
 - LabSound plays without an autoplay gate.
+- A sound file below the context rate (48 kHz) is resampled by cubic interpolation, not a sinc filter, so its highest
+  frequencies differ from the browser's.

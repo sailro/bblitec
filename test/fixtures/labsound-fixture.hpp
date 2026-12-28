@@ -3,9 +3,9 @@
 // link pal.cpp defines LABSOUND_FIXTURE_ENVIRONMENT first: the PAL then
 // reads the process environment (BBLITE_AUDIO_CAPTURE and the like).
 #pragma once
+#include <bblite/pal_environment.hpp>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -14,14 +14,7 @@
 
 #ifdef LABSOUND_FIXTURE_ENVIRONMENT
 namespace bbl::pal {
-std::string environment_variable(const char* name) {
-    char* value = nullptr;
-    std::size_t length = 0;
-    _dupenv_s(&value, &length, name);
-    const std::string result = value ? value : "";
-    std::free(value);
-    return result;
-}
+std::string environment_variable(const char* name) { return read_environment_variable(name); }
 } // namespace bbl::pal
 #endif
 

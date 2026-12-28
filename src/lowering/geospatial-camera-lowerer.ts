@@ -198,18 +198,6 @@ export class GeospatialCameraLowerer {
                 calls: this.calls,
             },
         );
-        const normalizeRadians = lowerPinnedFunction(
-            this.context,
-            CAMERA,
-            "normalizeRadians",
-            [this.numberParameter("angle")],
-            {
-                cppName: CPP_NAMES.normalizeRadians,
-                returns: "double",
-                calls: this.calls,
-                memberBindings: new Map(this.constantBindings()),
-            },
-        );
         const clamp = lowerPinnedFunction(
             this.context,
             CAMERA,
@@ -227,8 +215,22 @@ export class GeospatialCameraLowerer {
                 calls: this.calls,
             },
         );
-        return [cross, lengthSq, normalize, normalizeRadians, clamp].join(
-            "\n\n",
+        return [cross, lengthSq, normalize, clamp].join("\n\n");
+    }
+
+    /** `normalizeRadians`: an angle in [-pi, pi]. */
+    private lowerNormalizeRadians(): string {
+        return lowerPinnedFunction(
+            this.context,
+            CAMERA,
+            "normalizeRadians",
+            [this.numberParameter("angle")],
+            {
+                cppName: CPP_NAMES.normalizeRadians,
+                returns: "double",
+                calls: this.calls,
+                memberBindings: new Map(this.constantBindings()),
+            },
         );
     }
 
@@ -580,9 +582,10 @@ export class GeospatialCameraLowerer {
      * Its four scratch records are handed to helpers that write them, so
      * they bind ahead of the body the way `computeLookAtFromYawPitch`'s do.
      * `wm.markLocalDirty()` is the pin's "the world matrix must be rebuilt";
-     * the native world matrix is composed from the record every frame, and
+     * the native world matrix is composed from the record at each read, so
+     * the mark advances the version its cached readers compare, and stores
      * the one value the pin's local-matrix writer derives that the record
-     * does not already carry is `center3`, so the mark is where it lands.
+     * does not already carry, `center3`.
      */
     private lowerApplyOrientation(): string {
         const { file, declaration } = this.context.functionDeclaration(
@@ -629,8 +632,7 @@ export class GeospatialCameraLowerer {
         const calls = this.helperCalls();
         calls.set(
             "wm.markLocalDirty",
-            () =>
-                `camera.target = ${target};\n    dirty_camera_transform(camera)`,
+            () => `(camera.target = ${target}, dirty_camera_transform(camera))`,
         );
 
         const body = lowerPinnedBody(file, apply.body.statements, {
@@ -839,9 +841,10 @@ void geospatial_apply_orientation(
     double radius,
     const Vec3d& newCenter);
 
-// The tangent frame at a point on the globe, and the effective pitch
-// ceiling at a radius: both are pinned exports the control surface reads
-// as well as the recompute above.
+// An angle's normalization, the tangent frame at a point on the globe and
+// the effective pitch ceiling at a radius: pinned exports the control
+// surface reads as well as the recompute above.
+double ${CPP_NAMES.normalizeRadians}(double angle);
 void ${CPP_NAMES.computeLocalBasis}(
     const Vec3d& worldPos,
     Vec3d& refEast,
@@ -884,6 +887,8 @@ ${this.lowerVectorHelpers()}
 ${this.lowerLimitsFactory()}
 
 } // namespace
+
+${this.lowerNormalizeRadians()}
 
 ${this.lowerEffectivePitchMax()}
 

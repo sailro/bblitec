@@ -1180,6 +1180,21 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
             }
         }
     }
+    // Empty for a blit whose source canvas is gone.
+    const auto draw_mesh = [&](const UiElementRecord::CanvasDrawCommand& draw) {
+        if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text)
+            return canvas_text_mesh(draw, scale_x, scale_y);
+        if (draw.kind != UiElementRecord::CanvasDrawCommand::Kind::Blit)
+            return canvas_mesh(draw, scale_x, scale_y);
+        if (draw.bitmap)
+            return canvas_blit_mesh(draw, draw.bitmap->width, draw.bitmap->height, scale_x,
+                                    scale_y);
+        if (draw.source.value >= engine.ui_elements.size())
+            return CanvasMesh{};
+        const auto& source = handle_at(engine.ui_elements, draw.source).canvas;
+        return source ? canvas_blit_mesh(draw, source->width, source->height, scale_x, scale_y)
+                      : CanvasMesh{};
+    };
     const auto resolve_blit_texture = [&](const UiElementRecord::CanvasDrawCommand& draw) {
         if (draw.bitmap)
             return render_interface.canvas_bitmap_texture(draw.bitmap);
@@ -1203,19 +1218,10 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
             for (std::size_t draw_index = 0; draw_index < record.canvas->draws.size();
                  ++draw_index) {
                 const auto& draw = record.canvas->draws[draw_index];
-                CanvasMesh mesh;
-                bool is_blit = false;
-                if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit) {
-                    mesh = canvas_blit_mesh(draw, draw.bitmap->width, draw.bitmap->height, scale_x,
-                                            scale_y);
-                    is_blit = true;
-                } else if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text) {
-                    if (render_canvas_text(draw, {}, scale_x, scale_y, &cache.draws, draw_index))
-                        continue;
-                    mesh = canvas_text_mesh(draw, scale_x, scale_y);
-                } else {
-                    mesh = canvas_mesh(draw, scale_x, scale_y);
-                }
+                if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text &&
+                    render_canvas_text(draw, {}, scale_x, scale_y, &cache.draws, draw_index))
+                    continue;
+                const CanvasMesh mesh = draw_mesh(draw);
                 if (mesh.vertices.empty() || mesh.indices.empty())
                     continue;
                 const Rml::CompiledGeometryHandle geometry =
@@ -1225,7 +1231,7 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
                 UiCachedCanvasDraw cached;
                 cached.geometry = geometry;
                 cached.source_draw_index = draw_index;
-                cached.is_blit = is_blit;
+                cached.is_blit = draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit;
                 cached.nearest_sampling = draw.nearest_sampling;
                 cache.draws.push_back(std::move(cached));
             }
@@ -1255,34 +1261,18 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
     if (projected && projected->canvas_cache.valid)
         release_projected_canvas_cache(*projected);
     for (const auto& draw : record.canvas->draws) {
-        CanvasMesh mesh;
+        if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text &&
+            render_canvas_text(draw, offset, scale_x, scale_y))
+            continue;
+        const CanvasMesh mesh = draw_mesh(draw);
+        if (mesh.vertices.empty() || mesh.indices.empty())
+            continue;
         Rml::TextureHandle texture{};
         if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit) {
-            if (draw.bitmap) {
-                mesh = canvas_blit_mesh(draw, draw.bitmap->width, draw.bitmap->height, scale_x,
-                                        scale_y);
-            } else {
-                if (draw.source.value >= engine.ui_elements.size())
-                    continue;
-                const UiElementRecord& source = handle_at(engine.ui_elements, draw.source);
-                if (!source.canvas)
-                    continue;
-                mesh = canvas_blit_mesh(draw, source.canvas->width, source.canvas->height, scale_x,
-                                        scale_y);
-            }
             texture = resolve_blit_texture(draw);
             if (!texture)
                 continue;
-        } else if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text) {
-            if (render_canvas_text(draw, offset, scale_x, scale_y)) {
-                continue;
-            }
-            mesh = canvas_text_mesh(draw, scale_x, scale_y);
-        } else {
-            mesh = canvas_mesh(draw, scale_x, scale_y);
         }
-        if (mesh.vertices.empty() || mesh.indices.empty())
-            continue;
         const Rml::CompiledGeometryHandle geometry =
             render_interface.CompileGeometry(mesh.vertices, mesh.indices);
         if (!geometry)

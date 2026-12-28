@@ -5058,7 +5058,12 @@ export class PinnedNumericLowerer {
                         ? node.arguments.map(
                               (argument) =>
                                   this.recordValue(argument)?.cpp ??
-                                  this.fail(argument, "push"),
+                                  (this.scope.recordLiteral &&
+                                  ts.isObjectLiteralExpression(
+                                      unwrapExpression(argument),
+                                  )
+                                      ? this.expression(argument)
+                                      : this.fail(argument, "push")),
                           )
                         : args;
                 const pushes = values.map(

@@ -4839,19 +4839,25 @@ struct GeospatialLimits {
 // `allocateMat4()` cache performs -- into float32 by default, and into
 // float64 under the high-precision matrix a floating-origin engine asks
 // for, which is the width `getViewMatrix` then reads the basis back at.
+struct PlatformTouchEvent;
 struct CameraControlAttachment {
     std::weak_ptr<SceneState> scene;
     bool dragging = false;
     bool panning = false;
+    /**
+     * The SDL mouse buttons held. A browser fires pointerdown for the first
+     * button of a chord and pointerup when the last one is released, so the
+     * handlers see one gesture per chord.
+     */
     std::uint32_t buttons = 0;
-    /** Held touches: client x and y and the PointerEvent pointerId. */
-    std::map<std::pair<std::uint64_t, std::uint64_t>, std::array<double, 3>> touches;
+    /** The PointerEvent pointerId of each finger held, by SDL's touch and finger ids. */
+    std::map<std::pair<std::uint64_t, std::uint64_t>, double> contacts;
     std::vector<std::string_view> listeners;
-    /** The DOM button, whether a touch pressed, and the PointerEvent the pin's handler takes. */
-    std::function<void(double, bool, const PlatformMouseEvent&)> pointer_down;
-    std::function<void(double, double, double)> pointer_move;
+    std::function<void(const PlatformMouseEvent&)> pointer_down, pointer_move;
     std::function<void()> pointer_up;
+    /** Takes the DOM deltaY. */
     std::function<void(double)> wheel;
+    std::function<void(const PlatformTouchEvent&)> touch_start, touch_move, touch_end;
     std::function<void(std::string_view)> key_down, key_up;
     js::Callback<void(double)> update;
     std::function<bool(const PlatformMouseEvent&)> should_handle_pointer_down;
@@ -4906,9 +4912,6 @@ struct CameraRecord {
     double speed = 0.0;
     double free_yaw = 0.0;
     double free_pitch = 0.0;
-    double inertial_yaw_offset = 0.0;
-    double inertial_pitch_offset = 0.0;
-    Vec3d inertial_direction{};
     double panning_sensibility = 0.0;
     double wheel_precision = 0.0;
     double inertial_alpha_offset = 0.0;
@@ -4922,17 +4925,6 @@ struct CameraRecord {
     std::optional<double> upper_beta_limit;
     std::optional<double> lower_radius_limit;
     std::optional<double> upper_radius_limit;
-    bool controls_enabled = false;
-    /**
-     * The scene `attachControl` pushed the control hook onto: its `_update`
-     * hands the hook `fixedDeltaMs > 0 ? fixedDeltaMs : _currentDelta`, so
-     * the camera advances by that scene's delta. Empty for a control
-     * installed without one, which the pin runs no per-frame hook for.
-     */
-    std::weak_ptr<SceneState> controls_scene;
-    std::function<bool(const PlatformMouseEvent&)> should_handle_pointer_down;
-    std::function<bool()> external_drag_active;
-    std::function<bool()> external_pick_pending;
     // Null orthographic planes derive from the half-extent and viewport aspect.
     bool orthographic = false;
     double ortho_half_height = 1.0;
@@ -4975,6 +4967,8 @@ struct CameraRecord {
     double pitch = 0.0;
     Vec3d look_at{};
     GeospatialLimits limits;
+    /** `_cancelFly`: ends the fly-to in flight, empty while none is. */
+    js::Callback<void()> cancel_fly;
 };
 
 struct Scene;

@@ -200,6 +200,9 @@ void physics_body_set_motion_type(PhysicsBodyHandle body, PhysicsMotionType moti
 #endif
     int flags = entry.body->getCollisionFlags();
     flags &= ~(btCollisionObject::CF_STATIC_OBJECT | btCollisionObject::CF_KINEMATIC_OBJECT);
+    // A node-driven body never sleeps, a state Bullet leaves only when forced to.
+    if (entry.body->getActivationState() == DISABLE_DEACTIVATION)
+        entry.body->forceActivationState(ACTIVE_TAG);
     switch (motion_type) {
     case PhysicsMotionType::immovable:
         flags |= btCollisionObject::CF_STATIC_OBJECT;

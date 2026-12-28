@@ -348,15 +348,6 @@ public:
     }
 };
 
-struct ContactSnapshot {
-    std::array<double, 3> point{};
-    std::array<double, 3> normal{};
-    double impulse = 0.0;
-    std::uint32_t collider_identity = 0;
-    std::uint32_t collided_against_identity = 0;
-    std::array<double, 3> point_other{};
-};
-
 struct PhysicsWorldState {
     const std::uint32_t identity = next_handle_identity<PhysicsWorldState, 0x7fffffffu>();
     std::unique_ptr<btDefaultCollisionConfiguration> configuration;
@@ -388,7 +379,8 @@ struct PhysicsWorldState {
     std::vector<Hinge> hinges;
 #endif
     std::uint64_t stabilized_total = 0;
-    std::unordered_map<std::uint64_t, ContactSnapshot> previous_contacts;
+    /** The step's touching pairs, each as the event it reported. */
+    std::unordered_map<std::uint64_t, PhysicsCollisionEvent> previous_contacts;
     std::vector<PhysicsCollisionEvent> collision_events;
 #if BBLITE_HAS_PHYSICS_TRIGGER
     std::size_t trigger_body_count = 0;

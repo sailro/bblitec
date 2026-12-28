@@ -40,7 +40,7 @@ public:
         errors_.check();
         set_dawn_display_paced(state_, display_paced);
         errors_.check();
-        if (environment_variable("BBLITE_CPU_PROFILE") == "1")
+        if (cpu_profile_enabled())
             std::fprintf(stderr, "[window-present] backend=dawn display_paced=%d mode=%s\n",
                          display_paced,
                          state_.present_mode == WGPUPresentMode_Mailbox ? "mailbox" : "fifo");

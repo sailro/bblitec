@@ -1802,7 +1802,7 @@ class SdlSceneRun {
     };
 
     struct State : FrameSession {
-        const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
+        const bool cpu_profile = cpu_profile_enabled();
         CpuStartupMark cpu_startup_mark{cpu_profile, "sdl"};
         const std::vector<std::shared_ptr<Scene>> active_registered_scenes =
             composited_scenes(engine);
@@ -1829,8 +1829,6 @@ class SdlSceneRun {
         std::vector<upstream::RenderDrawLists> task_draw_lists;
         std::uint64_t synced_render_topology_version = 0, synced_draw_list_epoch = 0;
         std::uint32_t synced_material_family_mask = 0;
-        CameraPointerState pointer_state;
-        SurfaceCameraPointerState surface_pointer_state;
         CameraTraceState camera_trace_state;
         // Each pass's view-projection and scene blocks, which a camera-less
         // pass keeps.
@@ -3710,8 +3708,6 @@ public:
         [[maybe_unused]] auto& running = data_.running;
         [[maybe_unused]] auto& frame = data_.frame;
         [[maybe_unused]] auto& active_registered_scenes = data_.active_registered_scenes;
-        [[maybe_unused]] auto& pointer_state = data_.pointer_state;
-        [[maybe_unused]] auto& surface_pointer_state = data_.surface_pointer_state;
         [[maybe_unused]] auto& state = data_.resources.state;
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
         [[maybe_unused]] auto& ui_runtime = data_.resources.ui_runtime;
@@ -3727,16 +3723,15 @@ public:
         state.node_capture.capture.begin_frame(static_cast<std::uint64_t>(frame));
 #endif
         ++engine.frame_encoder_id;
-        if (!prepare_scene_frame_events(
-                engine, running, hidden_test_pass, frame, state.window, input_replay, offscreen,
-                [&] { return active_camera(); }, pointer_state, surface_pointer_state,
-                [&]([[maybe_unused]] SDL_Event& event) {
+        if (!prepare_scene_frame_events(engine, running, hidden_test_pass, frame, state.window,
+                                        input_replay, offscreen,
+                                        [&]([[maybe_unused]] SDL_Event& event) {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
-                    return handle_ui_rml_event(*ui_runtime, event);
+                                            return handle_ui_rml_event(*ui_runtime, event);
 #else
                     return true;
 #endif
-                })) {
+                                        })) {
             return FramePreparation::stop;
         }
         sync_engine_canvas_size(state.window, engine);

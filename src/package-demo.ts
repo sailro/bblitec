@@ -725,7 +725,6 @@ function packageDesktopDemo(
             platform: target.notices,
             cache: first.cache,
             runtime: profile.runtime,
-            codecs: profile.codecs,
         }),
         join(packageDirectory, "licenses"),
     );

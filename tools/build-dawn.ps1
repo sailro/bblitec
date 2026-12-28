@@ -15,6 +15,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "bblite-tools.psm1") -Force
+Import-Module (Join-Path $PSScriptRoot "dawn-options.psm1") -Force
 $root = Get-RepositoryRoot
 if ($IosSdk) {
     if ($AndroidAbi) { throw 'iOS and Android targets cannot be combined.' }
@@ -58,32 +59,20 @@ $compilerArguments = if ($AndroidAbi) {
         '-DDAWN_ENABLE_WEBGPU_ON_WEBGPU=OFF', '-DTINT_BUILD_GLSL_VALIDATOR=OFF')
 } elseif ($IosSdk) { $iosArguments } else { @(Get-PosixCompilerArguments) }
 $libraryType = if ($IosSdk -or $AndroidAbi) { 'STATIC' } else { 'SHARED' }
+$dawnOptions = @(Get-DawnCommonOptions)
 & $CMake -S $source -B $build @compilerArguments `
+    @dawnOptions `
     -DCMAKE_BUILD_TYPE=Release `
     -DDAWN_SUPPORTS_CXX_MODULES=OFF `
     "-DCMAKE_INSTALL_PREFIX=$output" `
     -DCMAKE_INSTALL_LIBDIR=lib `
-    -DDAWN_FETCH_DEPENDENCIES=ON `
     -DDAWN_ENABLE_INSTALL=ON `
     "-DDAWN_BUILD_MONOLITHIC_LIBRARY=$libraryType" `
     "-DDAWN_USE_BUILT_DXC=$d3d12" `
-    -DDAWN_ENABLE_D3D11=OFF `
     "-DDAWN_ENABLE_D3D12=$d3d12" `
     "-DDAWN_ENABLE_VULKAN=$vulkan" `
     "-DDAWN_ENABLE_METAL=$metal" `
-    -DDAWN_ENABLE_NULL=OFF `
-    -DDAWN_ENABLE_DESKTOP_GL=OFF `
-    -DDAWN_ENABLE_OPENGLES=OFF `
-    -DDAWN_USE_WINDOWS_UI=OFF `
-    -DDAWN_USE_GLFW=OFF `
-    -DDAWN_BUILD_SAMPLES=OFF `
-    -DDAWN_BUILD_TESTS=OFF `
-    -DDAWN_BUILD_BENCHMARKS=OFF `
-    -DDAWN_BUILD_PROTOBUF=OFF `
-    -DTINT_BUILD_TESTS=OFF `
-    -DTINT_BUILD_BENCHMARKS=OFF `
-    -DTINT_BUILD_CMD_TOOLS=OFF `
-    -DTINT_BUILD_IR_BINARY=OFF
+    -DTINT_BUILD_CMD_TOOLS=OFF
 if ($LASTEXITCODE -ne 0) {
     throw "Dawn CMake configuration failed."
 }

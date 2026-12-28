@@ -60,8 +60,37 @@ void UiSystemInterface::JoinPath(Rml::String& translated_path, const Rml::String
 
 namespace {
 
-[[maybe_unused]] std::optional<SystemFontFace>
-first_system_font(std::initializer_list<std::string_view> families, int weight) {
+/** An ordered list of families, of which the first one installed is taken. */
+using FontFamilies = std::initializer_list<std::string_view>;
+
+/** The families this platform draws each default with. */
+#if defined(_WIN32)
+constexpr FontFamilies system_ui_families{"Segoe UI", "Arial"};
+constexpr FontFamilies sans_families{"Arial", "Segoe UI"};
+constexpr FontFamilies monospace_families{"Consolas", "Courier New"};
+constexpr FontFamilies symbol_families{"Segoe UI Symbol"};
+constexpr FontFamilies emoji_families{"Segoe UI Emoji"};
+// The optional CJK and Hangul faces.
+constexpr FontFamilies ideograph_families[]{
+    {"Microsoft YaHei UI", "Microsoft YaHei"},
+    {"Yu Gothic UI", "Meiryo", "MS Gothic"},
+    {"Malgun Gothic"},
+};
+#elif defined(__APPLE__)
+constexpr FontFamilies system_ui_families{"SF Pro Text", "Helvetica Neue", "Arial"};
+constexpr FontFamilies sans_families{"Arial", "Helvetica Neue"};
+constexpr FontFamilies monospace_families{"Menlo", "Courier New"};
+constexpr FontFamilies symbol_families{"Apple Symbols", "Arial Unicode MS"};
+constexpr FontFamilies emoji_families{"Apple Color Emoji"};
+#else
+constexpr FontFamilies system_ui_families{"sans-serif"};
+constexpr FontFamilies sans_families{"sans-serif"};
+constexpr FontFamilies monospace_families{"monospace"};
+constexpr FontFamilies symbol_families{"Noto Sans Symbols 2", "Noto Sans Symbols", "sans-serif"};
+constexpr FontFamilies emoji_families{"Noto Color Emoji"};
+#endif
+
+std::optional<SystemFontFace> first_system_font(FontFamilies families, int weight) {
     for (const std::string_view family : families) {
         if (auto face = find_system_font(family, weight))
             return face;
@@ -69,59 +98,31 @@ first_system_font(std::initializer_list<std::string_view> families, int weight) 
     return std::nullopt;
 }
 
-std::optional<SystemFontFace> system_ui_font(int weight) {
-#if defined(_WIN32)
-    return first_system_font({"Segoe UI", "Arial"}, weight);
-#elif defined(__APPLE__)
-    return first_system_font({"SF Pro Text", "Helvetica Neue", "Arial"}, weight);
-#else
-    return find_system_font("sans-serif", weight);
-#endif
-}
-
-std::optional<SystemFontFace> generic_sans_font(int weight) {
-#if defined(_WIN32)
-    return first_system_font({"Arial", "Segoe UI"}, weight);
-#elif defined(__APPLE__)
-    return first_system_font({"Arial", "Helvetica Neue"}, weight);
-#else
-    return find_system_font("sans-serif", weight);
-#endif
-}
-
-std::optional<SystemFontFace> system_monospace_font(int weight) {
-#if defined(_WIN32)
-    return first_system_font({"Consolas", "Courier New"}, weight);
-#elif defined(__APPLE__)
-    return first_system_font({"Menlo", "Courier New"}, weight);
-#else
-    return find_system_font("monospace", weight);
-#endif
-}
-
-std::optional<SystemFontFace> system_ui_fallback_font() {
-#if defined(_WIN32)
-    return find_system_font("Segoe UI Symbol", 400);
-#elif defined(__APPLE__)
-    return first_system_font({"Apple Symbols", "Arial Unicode MS"}, 400);
-#elif defined(__ANDROID__)
+std::optional<SystemFontFace> system_symbol_font() {
+#if defined(__ANDROID__)
     // Android's system Symbols fonts are subsetted and omit text media controls.
     return SystemFontFace{std::filesystem::path(executable_directory()) /
                               "fonts/NotoSansSymbols2-Regular.ttf",
                           "Noto Sans Symbols 2", 0};
 #else
-    return first_system_font({"Noto Sans Symbols 2", "Noto Sans Symbols", "sans-serif"}, 400);
+    return first_system_font(symbol_families, 400);
 #endif
 }
 
-std::optional<SystemFontFace> system_emoji_font() {
+/** The families whose faces load with the first glyph that falls back. */
+std::vector<Rml::String> deferred_font_families() {
+    std::vector<Rml::String> families{"bbl-emoji"};
+    const auto add = [&](FontFamilies names) {
+        for (const std::string_view name : names)
+            if (name != "sans-serif")
+                families.emplace_back(name);
+    };
+    add(symbol_families);
 #if defined(_WIN32)
-    return find_system_font("Segoe UI Emoji", 400);
-#elif defined(__APPLE__)
-    return find_system_font("Apple Color Emoji", 400);
-#else
-    return find_system_font("Noto Color Emoji", 400);
+    for (const FontFamilies names : ideograph_families)
+        add(names);
 #endif
+    return families;
 }
 
 void load_rml_font(const SystemFontFace& face, std::string_view registered_family, int weight,
@@ -233,7 +234,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             throw std::runtime_error("Failed to register retained gradient text properties.");
         }
 
-        const std::optional<SystemFontFace> system_regular = system_ui_font(400);
+        const std::optional<SystemFontFace> system_regular =
+            first_system_font(system_ui_families, 400);
         if (!system_regular) {
             throw std::runtime_error("The platform font service could not resolve system-ui.");
         }
@@ -260,7 +262,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         // fallback registration order.
         system_fonts->set_fallback_loader(
             [system_regular = *system_regular]() {
-                const auto fallback = system_ui_fallback_font();
+                const auto fallback = system_symbol_font();
                 if (fallback && (fallback->path != system_regular.path ||
                                  fallback->face_index != system_regular.face_index)) {
                     load_rml_font(*fallback, fallback->family, 400, true);
@@ -269,12 +271,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 // Register optional Windows CJK fallback faces so multilingual UI text renders
                 // cleanly, along with their bold faces so weight-matched fallback lookup renders
                 // bold CJK/Hangul.
-                for (const auto& candidates :
-                     {std::initializer_list<std::string_view>{"Microsoft YaHei UI",
-                                                              "Microsoft YaHei"},
-                      std::initializer_list<std::string_view>{"Yu Gothic UI", "Meiryo",
-                                                              "MS Gothic"},
-                      std::initializer_list<std::string_view>{"Malgun Gothic"}}) {
+                for (const FontFamilies candidates : ideograph_families) {
                     if (const auto cjk = first_system_font(candidates, 400);
                         cjk && (cjk->path != system_regular.path ||
                                 cjk->face_index != system_regular.face_index)) {
@@ -302,15 +299,13 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 // Unicode/VS16-selected spans name the color face explicitly.
                 // Text-presentation arrows and media symbols must first retain
                 // the ordinary symbol face, even when the color font has glyphs.
-                if (const auto emoji = system_emoji_font()) {
+                if (const auto emoji = first_system_font(emoji_families, 400)) {
                     load_rml_font(*emoji, "bbl-emoji", 400, true);
                 } else if (fallback) {
                     load_rml_font(*fallback, "bbl-emoji", 400);
                 }
             },
-            {"bbl-emoji", "segoe ui symbol", "microsoft yahei ui", "microsoft yahei",
-             "yu gothic ui", "meiryo", "ms gothic", "malgun gothic", "apple symbols",
-             "arial unicode ms", "noto sans symbols", "noto sans symbols 2"});
+            deferred_font_families());
 #if defined(_WIN32)
         platform_fonts->set_fallback_loader(
             [fonts = system_fonts.get()]() { fonts->ensure_fallbacks(); });
@@ -319,14 +314,15 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
 
         // Secondary families (sans-serif, monospace, Courier New, extra system-ui weights) are
         // loaded on demand by SystemUiFontEngine::ensure_face when CSS requests them.
-        const std::optional<SystemFontFace> sans_regular = generic_sans_font(400);
+        const std::optional<SystemFontFace> sans_regular = first_system_font(sans_families, 400);
         if (!sans_regular || sans_regular->family == system_family) {
             css_sans_family = css_font_family;
         } else {
             css_sans_family = quote_css_font_family(sans_regular->family);
         }
 
-        const std::optional<SystemFontFace> monospace_regular = system_monospace_font(400);
+        const std::optional<SystemFontFace> monospace_regular =
+            first_system_font(monospace_families, 400);
         if (monospace_regular) {
             css_monospace_family = quote_css_font_family(monospace_regular->family);
         } else {

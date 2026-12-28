@@ -204,7 +204,7 @@ void finish_frame(Engine& engine) {
     js::collect_at_frame_boundary();
     reclaim_ui_elements(engine);
     const double gc_ms = monotonic_milliseconds() - gc_start;
-    if (gc_ms >= 2.0 && environment_variable("BBLITE_CPU_PROFILE") == "1") {
+    if (gc_ms >= 2.0 && cpu_profile_enabled()) {
         std::cerr << "[cpu][gc] ms=" << gc_ms << " nodes=" << js::managed_node_count() << '\n';
     }
     if (!engine.animation_turn_conducted)

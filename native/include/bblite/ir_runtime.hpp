@@ -4023,6 +4023,11 @@ struct CallWithoutArguments {
     return js::Callback<double()>(ProgramCallable<double()>{std::move(function)});
 }
 
+/** A program function of one number the engine calls for a number (an easing). */
+[[nodiscard]] inline js::Callback<double(double)> easing_callback(Value function) {
+    return js::Callback<double(double)>(ProgramCallable<double(double)>{std::move(function)});
+}
+
 /** A predicate the engine calls later with no argument (a camera deferral's). */
 [[nodiscard]] inline js::Callback<bool()> predicate_callback(Value function) {
     return js::Callback<bool()>(ProgramCallable<bool()>{std::move(function)});

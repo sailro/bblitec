@@ -83,7 +83,6 @@ test(
             "metal-storage-array.patch",
             "gpu-adapter-info.patch",
             "metal-threadgroup-memory.patch",
-            "d3d12-barrier-hygiene.patch",
             "d3d12-discard-resource.patch",
             "d3d12-lazy-barriers.patch",
             "d3d12-command-buffer-fence-ref.patch",
@@ -101,7 +100,7 @@ test(
             "0002-no-joystick-device-names.patch",
             ...gpu,
         ]);
-        assert.equal(trimmed.length, 29);
+        assert.equal(trimmed.length, 28);
         const port = names("sdl3", ["vcpkg"]);
         assert.equal(port[0], "fix-freebsd.patch");
         assert.deepEqual(port.slice(-gpu.length), gpu);
@@ -343,7 +342,7 @@ test("patches:check reports orphans, missing files, headers, numbering and port 
                     ),
                 );
             },
-            /0001-extra\.patch: a library with an overlay port keeps its patches in native\/vcpkg-overlay-ports\/port\//,
+            /0001-extra\.patch: a patch the overlay port applies belongs in native\/vcpkg-overlay-ports\/port\//,
         ],
         [
             "numbering",
@@ -439,7 +438,7 @@ test(
 );
 
 test(
-    "a dependency artifact's inputs are its manifest pin and builder, the patch owner and its series",
+    "a dependency artifact's inputs are its manifest pin and builder, the patch owner, its options and its series",
     { skip: !tools.powershell || !tools.cmake },
     () => {
         const manifest = JSON.parse(
@@ -450,9 +449,9 @@ test(
                 { pin: { file: string }; builder: string }
             >;
         };
-        for (const [library, variants] of [
-            ["sdl3", ["trimmed"]],
-            ["dawn", ["android"]],
+        for (const [library, variants, shared] of [
+            ["sdl3", ["trimmed"], []],
+            ["dawn", ["android"], ["tools/dawn-options.psm1"]],
         ] as const) {
             const quoted = `@(${variants.map((variant) => `'${variant}'`).join(",")})`;
             const inputs = execFileSync(
@@ -474,6 +473,7 @@ test(
                 resolve(definition.builder),
                 resolve("native/patches/manifest.json"),
                 resolve("native/patch-identity.cmake"),
+                ...shared.map((path) => resolve(path)),
                 ...runPatchIdentity(tools.cmake!, "series", library, {
                     variants,
                 })

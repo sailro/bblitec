@@ -2152,13 +2152,14 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     }
     const double canvases_finished = started + runtime.canvas_render_ms;
     const double render_finished = cpu.now();
-    if (const char* trace_mode = std::getenv("BBLITE_UI_STYLE_TRACE");
-        !runtime.style_trace_written && trace_mode && *trace_mode) {
-        const std::string_view mode(trace_mode);
+    if (const std::string mode = runtime.style_trace_written
+                                     ? std::string{}
+                                     : read_environment_variable("BBLITE_UI_STYLE_TRACE");
+        !mode.empty()) {
         const bool trace_all = mode == "all";
         const char* selector = trace_all ? "*"
                                : (mode.starts_with('.') || mode.starts_with('#'))
-                                   ? trace_mode
+                                   ? mode.c_str()
                                    : "button,h1,p,a,div,label,span,input,textarea,bbl-grid-track";
         Rml::ElementList elements;
         runtime.document->QuerySelectorAll(elements, selector);
@@ -2187,15 +2188,17 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
         return canvas.value < runtime.projected_elements.size() &&
                !runtime.projected_elements[canvas.value].outline.empty();
     };
+    const auto outline_page = [&runtime] {
+        const auto page = runtime.render_interface.frame_bounds();
+        append_canvas_focus_outline(
+            runtime.render_interface.frame,
+            UiClientRect{static_cast<double>(page.Left()), static_cast<double>(page.Top()),
+                         static_cast<double>(page.Width()), static_cast<double>(page.Height())});
+    };
     if (runtime.engine.canvas_focused) {
         const auto& surface = runtime.engine.surface_canvas;
         if (!surface || !author_outline(*surface)) {
-            const auto page = runtime.render_interface.frame_bounds();
-            append_canvas_focus_outline(runtime.render_interface.frame,
-                                        UiClientRect{static_cast<double>(page.Left()),
-                                                     static_cast<double>(page.Top()),
-                                                     static_cast<double>(page.Width()),
-                                                     static_cast<double>(page.Height())});
+            outline_page();
         }
     } else if (runtime.engine.ui_focus_visible) {
         const auto focused = runtime.engine.ui_focused_element;
@@ -2204,12 +2207,7 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
             focused.value < runtime.projected_elements.size() && !author_outline(focused)) {
             const auto& surface = runtime.engine.surface_canvas;
             if (surface && focused == *surface) {
-                const auto page = runtime.render_interface.frame_bounds();
-                append_canvas_focus_outline(runtime.render_interface.frame,
-                                            UiClientRect{static_cast<double>(page.Left()),
-                                                         static_cast<double>(page.Top()),
-                                                         static_cast<double>(page.Width()),
-                                                         static_cast<double>(page.Height())});
+                outline_page();
             } else if (auto* element = runtime.projected_elements[focused.value].element) {
                 const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Content);
                 const auto origin = runtime.render_interface.frame_bounds().Position();

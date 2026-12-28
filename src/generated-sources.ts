@@ -213,6 +213,10 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
         features: ["camera:geospatial"],
     },
     {
+        source: "upstream/src/geospatial_controls.cpp",
+        features: ["camera:geospatial-controls"],
+    },
+    {
         source: "upstream/src/env_parse.cpp",
         features: ["environment:env"],
     },

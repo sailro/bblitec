@@ -82,24 +82,6 @@ struct NavOffMeshConnection {
 };
 
 /**
- * The query every build arm ends by constructing (`new
- * NavMeshQuery(navMesh)`), each a JavaScript number as the installed
- * @recast-navigation/core states it.
- */
-struct NavQueryDefaults {
-    /** The `maxNodes` default the query initializes with. */
-    double max_nodes;
-    /** `NavMeshQuery.defaultQueryHalfExtents`, x-y-z: the box every
-     *  nearest-polygon search spans around its position. */
-    double half_extents[3];
-    /** `computePath`'s corridor capacity, and `findStraightPath`'s point
-     *  capacity and options, when handed no options. */
-    double max_path_polys;
-    double max_straight_path_points;
-    double straight_path_options;
-};
-
-/**
  * The build parameters a reached `createNavMesh` may carry, present where
  * the scene named them. The generated build plan reads them where the
  * pinned module's `cfg` does, beneath the wrapper's default spreads.
@@ -277,17 +259,6 @@ struct NavDebugGeometry {
     double positions_hash = 0.0;
 };
 
-/**
- * `raycast`'s raw outcome: whether the pinned hit window `0 < t < 1`
- * held, and the parameter itself. The hit point is the caller's — the
- * pinned wrapper lerps it in JavaScript doubles, so the generated
- * layer above this seam owns that arithmetic.
- */
-struct NavRaycastHit {
-    bool hit = false;
-    float t = 0.0f;
-};
-
 /** `createNavigationPluginAsync`: a fresh plugin slot. */
 NavigationHandle navigation_create_plugin();
 
@@ -306,6 +277,18 @@ bool navigation_status_succeed(double status);
 double navigation_raw_closest_point(NavigationHandle plugin, NavQueryScratch& scratch);
 double navigation_raw_nearest_poly(NavigationHandle plugin, NavQueryScratch& scratch);
 double navigation_raw_raycast(NavigationHandle plugin, NavQueryScratch& scratch);
+/** `closestPointOnPoly(scratch.poly_ref, scratch.position)` into `scratch.point`. */
+double navigation_raw_closest_point_on_poly(NavigationHandle plugin, NavQueryScratch& scratch);
+/** `findPath`: `polys` is left at the corridor's own length. */
+double navigation_raw_find_path(NavigationHandle plugin, double start_ref, double end_ref,
+                                const std::array<double, 3>& start,
+                                const std::array<double, 3>& end, double max_polys,
+                                std::vector<std::uint32_t>& polys);
+/** `findStraightPath`: `points` holds `max_points` triples, `count` of them written. */
+double navigation_raw_straight_path(NavigationHandle plugin, const std::array<double, 3>& start,
+                                    const std::array<double, 3>& end,
+                                    const std::vector<std::uint32_t>& polys, double max_points,
+                                    double options, std::vector<float>& points, double& count);
 void navigation_destroy_query(NavigationHandle plugin);
 void navigation_destroy_tile_cache(NavigationHandle plugin);
 void navigation_destroy_nav_mesh(NavigationHandle plugin);
@@ -321,7 +304,7 @@ NavGridSize navigation_grid_size(const NavBounds& bounds, float cs);
  * stage fails.
  */
 void navigation_create_solo_nav_mesh(NavigationHandle plugin, const NavMeshGeometry& geometry,
-                                     const NavSoloBuild& build, const NavQueryDefaults& defaults);
+                                     const NavSoloBuild& build, double max_query_nodes);
 
 #if BBLITE_HAS_NAV_TILE_CACHE
 /**
@@ -338,8 +321,7 @@ void navigation_create_solo_nav_mesh(NavigationHandle plugin, const NavMeshGeome
  * with the wrapper's own failure spelling when a stage fails.
  */
 void navigation_create_tile_cache_nav_mesh(NavigationHandle plugin, const NavMeshGeometry& geometry,
-                                           const NavTileCacheBuild& build,
-                                           const NavQueryDefaults& defaults);
+                                           const NavTileCacheBuild& build, double max_query_nodes);
 
 /**
  * One obstacle in a plugin's tile cache, as `ObstacleHandle` carries one.
@@ -393,29 +375,6 @@ bool navigation_has_nav_mesh(NavigationHandle plugin);
 /** `getNavMeshPositionsAndIndices` over the plugin's navmesh, as generated. */
 NavMeshPositionsAndIndices navigation_positions_and_indices(NavigationHandle plugin);
 
-/** `raycast(plugin, start, end)`: hit iff `0 < t < 1`, point lerped. */
-NavRaycastHit navigation_raycast(NavigationHandle plugin, float start_x, float start_y,
-                                 float start_z, float end_x, float end_y, float end_z);
-
-/**
- * `NavMeshQuery.findClosestPoint(position, { halfExtents: ±1 })`: the
- * wrapper resolves the nearest polygon with a null point output and then
- * asks `closestPointOnPoly` for the point, so the two calls are the
- * contract rather than `findNearestPoly`'s own `nearestPt`.
- *
- * Neither status is reported, because the pinned `getClosestPoint`
- * inspects neither — it returns the wrapper's output buffer either way,
- * which is uninitialized memory when the point resolves nothing. There
- * is no signal to mirror, so a query that resolves nothing reads as the
- * origin rather than as an outcome a caller could branch on;
- * `findClosestPointWithin` is the pinned entry point that does report
- * one, and it is unreached.
- */
-NavVec3 navigation_closest_point(NavigationHandle plugin, float x, float y, float z);
-
-/** `computePath`: the corridor between two snapped points, straightened. */
-std::vector<NavVec3> navigation_compute_path(NavigationHandle plugin, NavVec3 start, NavVec3 end);
-
 /**
  * `new Crowd(navMesh, { maxAgents, maxAgentRadius })`: `dtAllocCrowd`
  * followed by `init`, over the plugin's own navmesh.
@@ -453,10 +412,11 @@ int navigation_add_agent(NavCrowdHandle crowd, float x, float y, float z,
  */
 std::optional<NavVec3> navigation_agent_position(NavCrowdHandle crowd, int index);
 
-/** `agentGoto`: snap the destination, then move toward that polygon.
- *  False when the crowd holds no agent at that index -- the `?.` the
- *  pinned `agentGoto` reads through, reported rather than decided here. */
-bool navigation_agent_goto(NavCrowdHandle crowd, int index, NavVec3 destination);
+/** `crowd.navMeshQuery.raw.findNearestPoly`, over the crowd's own query. */
+double navigation_raw_crowd_nearest_poly(NavCrowdHandle crowd, NavQueryScratch& scratch);
+/** `crowd.raw.requestMoveTarget(agentIndex, nearestRef, nearestPoint)`. */
+bool navigation_raw_request_move_target(NavCrowdHandle crowd, int index, double poly_ref,
+                                        const NavVec3& point);
 
 /** `updateNavCrowd`: advance the crowd simulation. */
 void navigation_update_crowd(NavCrowdHandle crowd, float delta_seconds);
