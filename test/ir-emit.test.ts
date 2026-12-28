@@ -6334,6 +6334,24 @@ for (const fn of fns) console.log(apply(fn, 3));`;
     return expectNodeOutput(t, "tagged-closure-non-const-tag", cpp, source);
 });
 
+test("converts a string to a number, and passes a literal, without a copy of it", (t) => {
+    const source = `let made = "";
+function add(text: string, times: number): number {
+    for (let i = 0; i < times; i++) made += text;
+    return text.length;
+}
+const texts = [" 12 ", "0x1f", "", "1e3", "x", "-Infinity"];
+for (const text of texts) console.log(Number(text), +text, -text.trim());
+console.log(add("ab", 2) + add("c", 1), made);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-operands.ts",
+    });
+    assert.match(cpp, /bbl::js::number_from_string\(/);
+    assert.doesNotMatch(cpp, /to_number\(bbl::ir::box\(/);
+    assert.doesNotMatch(cpp, /std::string\(std::string\(/);
+    return expectNodeOutput(t, "string-operands", cpp, source);
+});
+
 test("defines a literal's shape only where an object literal is made of it", (t) => {
     const source = `interface Point { x: number; y: number }
 const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];

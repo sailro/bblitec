@@ -56,6 +56,12 @@ template <typename Environment, typename Invoke> struct Closure {
     void gc_trace(const TraceVisitor& visitor) const { visitor(environment); }
 };
 
+/** The environment of a generated closure that captures nothing; each closure's own type extends it. */
+struct EmptyEnvironment {
+    using js_function = void;
+    std::uint8_t empty = 0;
+};
+
 /** A compiler-described closure tagged with a compile-time dispatch identity. */
 template <typename Environment, typename Invoke> struct TaggedClosure {
     const void* tag = nullptr;

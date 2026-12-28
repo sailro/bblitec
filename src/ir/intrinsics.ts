@@ -9013,6 +9013,11 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 return { cpp: value.cpp, held: "number" };
             if (value.held === "boolean")
                 return { cpp: `((${value.cpp}) ? 1.0 : 0.0)`, held: "number" };
+            if (value.held === "string")
+                return {
+                    cpp: `bbl::js::number_from_string(${value.cpp})`,
+                    held: "number",
+                };
             return {
                 cpp: `bbl::ir::to_number(${spelling.convert(value, "value")})`,
                 held: "number",

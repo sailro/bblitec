@@ -7514,6 +7514,8 @@ class ProgramEmitter {
                 return operand.cpp;
             case "boolean":
                 return `(${asOperand(operand, CPP_PRECEDENCE.logicalOr)} ? 1.0 : 0.0)`;
+            case "string":
+                return `bbl::js::number_from_string(${operand.cpp})`;
             case "json":
                 return `${asOperand(operand, CPP_PRECEDENCE.postfix)}.to_number()`;
             case "bigint":
@@ -9075,14 +9077,15 @@ class ProgramEmitter {
      * read of a global, a cell, or any non-local expression (such as a
      * struct field or array element that the call could overwrite or
      * reallocate) is copied; for an rvalue temporary, C++17 copy elision
-     * makes this free.
+     * makes this free. A literal is one already.
      */
     private referenceArgument(
-        operand: Pick<Operand, "local">,
+        operand: Pick<Operand, "local" | "cpp" | "simple">,
         cpp: string,
         type: string,
     ): string {
         const local = operand.local;
+        if (operand.simple && operand.cpp === cpp) return cpp;
         return !local || this.globals.has(local) || this.celled(local)
             ? `${type}(${cpp})`
             : cpp;
@@ -17057,7 +17060,7 @@ class ProgramEmitter {
                     name,
                     fields,
                     forward: `struct ${name};`,
-                    body: `struct ${name} { using js_function = void; std::uint8_t empty = 0; };`,
+                    body: `struct ${name} : bbl::js::EmptyEnvironment {};`,
                 };
             return this.structPiece(
                 name,

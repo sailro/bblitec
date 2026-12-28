@@ -515,7 +515,7 @@ export function uiElementRead(
     }
     if (name === "valueAsNumber" && declaresTags(object, ["input"]))
         return {
-            cpp: `[](const std::string& s) { return s.empty() ? std::numeric_limits<double>::quiet_NaN() : bbl::ir::to_number(bbl::ir::Value(s)); }(${uiFormValueCpp(engine, object.cpp)})`,
+            cpp: `[](const std::string& s) { return s.empty() ? std::numeric_limits<double>::quiet_NaN() : bbl::js::number_from_string(s); }(${uiFormValueCpp(engine, object.cpp)})`,
             primitive: "number",
         };
     if (name === "selectedIndex" && declaresTags(object, ["select"]))
@@ -682,7 +682,7 @@ export function uiElementRead(
         return { cpp: 'std::string("auto")', primitive: "string" };
     if (name === "width" || name === "height")
         return {
-            cpp: `(bbl::ui_tag_name(${engine}, ${object.cpp}) == "img" ? bbl::ui_image_${name}(${engine}, ${object.cpp}) : [](const std::string& s) -> double { if (s.empty()) return 0.0; const double n = bbl::ir::to_number(bbl::ir::Value(s)); return std::isnan(n) ? 0.0 : n; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral(name))}))`,
+            cpp: `(bbl::ui_tag_name(${engine}, ${object.cpp}) == "img" ? bbl::ui_image_${name}(${engine}, ${object.cpp}) : [](const std::string& s) -> double { if (s.empty()) return 0.0; const double n = bbl::js::number_from_string(s); return std::isnan(n) ? 0.0 : n; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral(name))}))`,
             primitive: "number",
         };
     if (name === "innerHTML")
