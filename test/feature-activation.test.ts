@@ -99,7 +99,6 @@ function emitOptions(
 
         transmission: false,
         standardLightLists: false,
-        imageBasedLighting: false,
         gpuInstancing: false,
         punctualLights: false,
         ...overrides,
@@ -153,6 +152,7 @@ function metallicReflectanceMapInputs(
                 },
             ],
         }),
+        imageBasedLighting: false,
         imageCodecs: [],
         gltfAssetNames: [],
         composition: {
@@ -218,6 +218,7 @@ function scene33Inputs(): FeatureActivationInputs {
             assetLightNodes: { count: 5, asset: lamp },
             pinnedVariants: variants(18),
         }),
+        imageBasedLighting: false,
         imageCodecs: ["png"],
         gltfAssetNames: [lamp],
         pinnedMaxLights: 8,
@@ -268,6 +269,7 @@ function dispersiveInputs(): FeatureActivationInputs {
                 fragmentKey: "ibl|iridescence|refraction",
             }),
         }),
+        imageBasedLighting: false,
         imageCodecs: ["png"],
         gltfAssetNames: ["dispersive.glb"],
         composition: {
@@ -327,7 +329,6 @@ function everythingOnInputs(): FeatureActivationInputs {
 
             transmission: true,
             standardLightLists: true,
-            imageBasedLighting: true,
             gpuInstancing: true,
             // Derived the way cli-generate.ts derives it: the feature list above
             // includes mesh:thin-instance-colors, so the emitted define is
@@ -342,6 +343,7 @@ function everythingOnInputs(): FeatureActivationInputs {
                 fragmentWgsl: specGlossAndOcclusionUv2Bindings,
             }),
         }),
+        imageBasedLighting: true,
         imageCodecs: ["png", "jpeg", "webp"],
         gltfAssetNames: ["a.glb"],
         pinnedMaxLights: 8,
@@ -490,6 +492,7 @@ function familyInputs(): FeatureActivationInputs {
             pinnedStandardVariants: [standardVariant],
             nodeVariants: [nodeVariant],
         }),
+        imageBasedLighting: false,
         imageCodecs: ["png"],
         gltfAssetNames: [],
         composition: {
@@ -518,6 +521,7 @@ function graphOnlyMorphInputs(): FeatureActivationInputs {
                 },
             ],
         }),
+        imageBasedLighting: false,
         imageCodecs: [],
     };
 }
@@ -1336,6 +1340,7 @@ test("checked emit-option rows refuse drift against specialization and asset lig
         specialization: specialization(),
         activation: activationPlan(),
         emit: emitOptions(),
+        imageBasedLighting: false,
         imageCodecs: [],
         gltfAssetNames: ["scene.glb"],
         composition: {

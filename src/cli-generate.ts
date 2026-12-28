@@ -1603,7 +1603,6 @@ export async function generate(
         animationPointerMaterials:
             specializationFeatures.animationPointerMaterials,
         transmission: activationPlan.transmission.value,
-        imageBasedLighting: assetJoin.imageBasedLight,
         gpuInstancing,
         // The lights the asset's executed light plan registers, not the
         // extension's declaration: a declared light no node instances
@@ -1739,6 +1738,7 @@ ${imageCodecLines || '    ""'}
                 specialization: specializationFeatures,
                 activation: activationPlan,
                 emit: emitOptions,
+                imageBasedLighting: assetJoin.imageBasedLight,
                 imageCodecs,
                 gltfAssetNames: gltfAssets.map((asset) => asset.output),
                 pinnedMaxLights: readPinnedMaxLights(),

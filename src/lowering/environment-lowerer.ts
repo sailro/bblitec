@@ -233,10 +233,6 @@ void load_image_skybox(
         const keys = constants.coefficientNames
             .map((value) => `"${value}"`)
             .join(", ");
-        // The same emission the glTF loader carries, from the same pair of
-        // pinned copies with the same divergence cross-check — one
-        // pre_scale_harmonics for both loaders instead of a transcription
-        // beside a lowering.
         const prescale = lowerShPrescaleCpp(
             this.context.sourceFile("src/loader-gltf/ibl-env-assembly.ts"),
             this.context.sourceFile("src/loader-env/load-env.ts"),

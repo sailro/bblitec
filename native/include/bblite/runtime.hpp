@@ -5193,9 +5193,8 @@ struct AssetRecord {
     /** Sets one clip's speedRatio, which its own advance scales by. */
     std::function<void(std::size_t, double)> set_clip_speed_ratio;
     /**
-     * Resolves one clip's AnimationGroupMask against the asset's node names
-     * and stores the skip flags the channel walk reads (the pin's own
-     * resolveAnimationMask).
+     * Stores one clip's AnimationGroupMask, which its controller resolves
+     * against the asset's node names at its next tick.
      */
     std::function<void(std::size_t, const std::vector<std::string>&, bool)> set_clip_mask;
     // Marks one clip additive at its reference time (the pin's

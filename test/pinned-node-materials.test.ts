@@ -168,7 +168,6 @@ test("transcribes MorphTargetsBlock storage bindings structurally", async () => 
         animationPointerMaterials: false,
         transmission: false,
         standardLightLists: false,
-        imageBasedLighting: false,
         gpuInstancing: false,
         punctualLights: false,
         nodeVariants: [variant],

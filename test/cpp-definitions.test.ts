@@ -96,7 +96,6 @@ test("node-only variant data owns its light declarations in an isolated translat
         animationPointerMaterials: false,
         transmission: false,
         standardLightLists: false,
-        imageBasedLighting: false,
         gpuInstancing: false,
         punctualLights: false,
         nodeVariants: [{ index: 0, ...nodeVariantStageStems(0), composed }],

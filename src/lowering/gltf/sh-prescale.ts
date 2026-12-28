@@ -291,12 +291,10 @@ void set_color_channel(
 }`;
 
 /**
- * `pre_scale_harmonics` for the glTF loader, emitted from the private
- * `polynomialToPreScaledHarmonics` copy the pinned
- * EXT_lights_image_based feature executes (`ibl-env-assembly.ts`). The
- * pin keeps that copy byte-for-byte against `load-env.ts`'s canonical —
- * the one the .env path lowers — so both are emitted and compared: a
- * divergence is a pin defect to surface, not a value to pick.
+ * `pre_scale_harmonics`, which the environment parser carries. The pin has two
+ * copies of `polynomialToPreScaledHarmonics`, `load-env.ts`'s canonical and
+ * the private one of `ibl-env-assembly.ts`: both are emitted and compared, so
+ * a divergence is a pin defect to surface, not a value to pick.
  */
 export function lowerShPrescaleCpp(
     assemblyFile: ts.SourceFile,

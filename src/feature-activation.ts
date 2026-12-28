@@ -123,6 +123,8 @@ export interface FeatureActivationInputs {
     activation: ActivationPlan;
     /** The exact options handed to `emitUpstreamGenerated`. */
     emit: UpstreamEmitOptions;
+    /** An asset's executed IBL plan installs an environment (`AssetFeatureJoin`). */
+    imageBasedLighting: boolean;
     /** Codecs reached by packaged assets; capture is a build option. */
     imageCodecs: readonly string[];
     /** The glTF asset outputs the generation-time refusals checked. */
@@ -2304,9 +2306,9 @@ function emitOptionRows(
         ),
         row(
             "imageBasedLighting",
-            "emit-option",
-            emit.imageBasedLighting,
-            emit.imageBasedLighting
+            "composition",
+            inputs.imageBasedLighting,
+            inputs.imageBasedLighting
                 ? "an asset's executed IBL plan installs the " +
                       "asset's own environment, adds the pinned BRDF LUT " +
                       "asset, and joins environment:ibl"

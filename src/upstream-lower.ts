@@ -633,21 +633,17 @@ export interface UpstreamEmitOptions {
     volumetricFogPrograms?: readonly ComposedVolumetricFogProgram[];
     lightCookieBlitWgsl?: string;
     /**
-     * Whether a layer or system draws with the stock program. A scene whose
-     * every one opts into a custom shader never loads it, so it is not
-     * composed here either.
-     */
-    /**
-     * Whether a layer or system SCENE CODE built draws with the stock
-     * program. The node-particle bridges answer for their own layers, which
-     * this emitter derives from the pin's pass table.
-     */
-    /**
      * Whether scene code built a standalone SpriteRenderer. Optional only for
      * older programmatic emitter callers; the compiler/CLI always supplies it.
      */
     pureSpriteVertex?: boolean;
+    /**
+     * Whether a sprite layer scene code built draws with the stock program,
+     * which is composed only then. The node-particle bridges answer for their
+     * own layers, which this emitter derives from the pin's pass table.
+     */
     plainSpriteLayer: boolean;
+    /** `plainSpriteLayer` for the billboard systems. */
     plainBillboardSystem: boolean;
 
     animationPointer: boolean;
@@ -659,14 +655,12 @@ export interface UpstreamEmitOptions {
      */
     transmission: boolean;
     standardLightLists: boolean;
-    imageBasedLighting: boolean;
     gpuInstancing: boolean;
     punctualLights: boolean;
     /**
      * The pin's own composed PBR variants. Emitted into the deployed shader
      * directory so the offline path compiles them for SDL_GPU and Dawn reads
-     * them at startup, which is what the transcribed per-scene fragment is
-     * being replaced with.
+     * them at startup.
      */
     pinnedVariants?: readonly PinnedVariantManifestEntry[];
     /**
@@ -1017,7 +1011,6 @@ class GeneratedSourceWriter {
     private readonly units = new Map<string, string[]>();
     private readonly variantHeaders: string[] = [];
     private readonly variantDefinitions: string[] = [];
-    /** Native sources this run wrote, checked against the reached table. */
     /** The generated-source table's answer for the feature set `emit` runs. */
     private reachedSources: ReadonlySet<string> = new Set();
 
@@ -4586,7 +4579,6 @@ export const DEFAULT_UPSTREAM_EMIT_OPTIONS: UpstreamEmitOptions = {
     animationPointerMaterials: false,
     transmission: false,
     standardLightLists: false,
-    imageBasedLighting: false,
     gpuInstancing: false,
     punctualLights: false,
 };
