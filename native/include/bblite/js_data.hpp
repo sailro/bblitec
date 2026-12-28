@@ -371,6 +371,14 @@ public:
         return bytes_ ? std::shared_ptr<const void>(bytes_)
                       : std::shared_ptr<const void>(external_owner_);
     }
+    /**
+     * The weak identity every handle of the buffer shares. Its address is inside the owner's
+     * allocation, not at its start, which names a typed array owning the same storage.
+     */
+    [[nodiscard]] std::shared_ptr<const void> shared_identity() const noexcept {
+        const auto owner = shared_owner();
+        return {owner, static_cast<const char*>(owner.get()) + 1};
+    }
     [[nodiscard]] bool retains_storage() const { return bytes_ || external_owner_; }
     /** Whether the buffer is a SharedArrayBuffer rather than an ArrayBuffer. */
     [[nodiscard]] bool shared() const { return shared_; }
@@ -410,6 +418,10 @@ public:
             throw std::runtime_error("Borrowed ArrayBuffer identity is not represented.");
         }
         return left.identity() == right.identity();
+    }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor.storage(bytes_);
+        visitor.storage(external_owner_);
     }
 
 private:
@@ -455,6 +467,9 @@ private:
     bool shared_ = false;
     template <typename T> friend class TypedArray;
 };
+namespace gc {
+template <> struct Traceable<ArrayBuffer> : std::false_type {};
+} // namespace gc
 
 /** ToIndex: NaN reads 0 and a fraction truncates; a negative or unsafe value is no index. */
 [[nodiscard]] inline std::optional<std::size_t> to_index(double value) {
@@ -546,6 +561,10 @@ public:
     [[nodiscard]] std::shared_ptr<void> shared_identity() const {
         return view_ ? std::shared_ptr<void>(view_) : std::shared_ptr<void>(values_);
     }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor.storage(values_);
+        visitor.storage(view_);
+    }
     [[nodiscard]] friend bool operator==(const TypedArray& left, const TypedArray& right) {
         return left.identity() == right.identity();
     }
@@ -617,6 +636,7 @@ private:
         ArrayBuffer buffer;
         std::size_t offset = 0;
         std::size_t length = 0;
+        void gc_trace(const TraceVisitor& visitor) const { visitor(buffer); }
     };
     [[nodiscard]] std::vector<T>& owned() const {
         if (view_) {
@@ -646,6 +666,9 @@ private:
     std::shared_ptr<std::vector<T>> values_;
     std::shared_ptr<BufferView> view_;
 };
+namespace gc {
+template <typename T> struct Traceable<TypedArray<T>> : std::false_type {};
+} // namespace gc
 
 /** A typed array's bytes in place: its owned storage, or its view's range of the buffer. */
 template <typename T>

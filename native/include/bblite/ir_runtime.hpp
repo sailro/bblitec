@@ -254,6 +254,7 @@ private:
         void gc_bind_node(js::gc::Node* node) noexcept { allocation = node; }
         [[nodiscard]] js::gc::Node* gc_bound_node() const noexcept { return allocation; }
         virtual ~Base() = default;
+        virtual void gc_trace(const js::TraceVisitor& visitor) const = 0;
         [[nodiscard]] virtual bool equals(const Base& other) const = 0;
         [[nodiscard]] virtual std::size_t hash() const = 0;
         [[nodiscard]] virtual std::optional<js::WeakKey> lifetime_key() const = 0;
@@ -321,7 +322,11 @@ private:
             else
                 return typeid(T).hash_code();
         }
-        void gc_trace(const js::TraceVisitor& visitor) const { visitor(handle); }
+        void gc_trace(const js::TraceVisitor& visitor) const override {
+            visitor(handle);
+            if constexpr (detail::is_native_typed<T>)
+                visitor(view);
+        }
         void member(std::string_view key, std::optional<Value>& read) const override {
             read = detail::native_member(handle, key);
         }
@@ -1998,7 +2003,10 @@ struct DataViewState {
 struct TypedArrayState {
     TypedNumbers numbers;
     mutable Value buffer;
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(numbers);
+        visitor(buffer);
+    }
 };
 
 struct PrivateName;
@@ -2262,6 +2270,10 @@ inline std::optional<js::WeakKey> Collection::weak_key_of(const Value& key) {
                     [](const auto& typed) { return js::WeakKey(typed.shared_identity()); },
                     *numbers);
             }
+            // One buffer has an object for each view that was asked for it.
+            if (const auto* buffer = std::get_if<js::ArrayBuffer>(&(*object)->internal);
+                buffer && buffer->retains_storage())
+                return js::WeakKey(buffer->shared_identity());
         }
         return js::WeakKey(*object);
     }

@@ -55,6 +55,27 @@ void check_view_properties() {
     assert(weak.expired());
 }
 
+/** An ArrayBuffer's weak entry is found through each view of it, apart from a typed array's own, and goes with it. */
+void check_buffer_weak_keys() {
+    const js::RealmScope realm;
+    js::WeakIdentity weak;
+    const Value map = make_weak_map();
+    {
+        const js::F32Array numbers(4);
+        const Value typed = box_native(numbers);
+        const Value buffer = get(typed, "buffer");
+        const Value payload = make_literal();
+        weak = payload.get_if<ObjectRef>()->weak_identity();
+        static_cast<void>(weak_map_set(map, weak_key_identity(buffer), payload));
+        assert(weak_map_get(map, weak_key_identity(typed)).is<Undefined>());
+        assert(weak_map_get(map, weak_key_identity(get(box_native(numbers), "buffer"))) == payload);
+        static_cast<void>(js::collect_cycles());
+        assert(!weak.expired());
+    }
+    static_cast<void>(js::collect_cycles());
+    assert(weak.expired());
+}
+
 /** Freezing keeps an object on a shape its like share, which no write cache holds. */
 void check_frozen_shapes() {
     const Shape& shape = Shape::literal({"frozen_a", "frozen_b"});
@@ -1163,6 +1184,7 @@ void check_inconsistent_comparators() {
 } // namespace
 
 int main() {
+    check_buffer_weak_keys();
     check_cpp1_concurrent_realms_and_restarts();
     check_cpp2_ir_weak_collections();
     check_array_property_cycles();
