@@ -262,6 +262,16 @@ test("variant slots retain separate base identity and every source-built mapping
     assert.equal(JSON.stringify(packed), original);
 });
 
+test("a packaged document names only its own asset's selected variant", async () => {
+    const selected = async (selection?: string) => {
+        const packed = await document();
+        await packageVariantPlan(packed, selection);
+        return (packed[GLTF_VARIANT_PLAN] as { selected?: string }).selected;
+    };
+    assert.equal(await selected("B"), "B");
+    assert.equal(await selected(), undefined);
+});
+
 test("variant planning refuses invalid resources and metadata collisions", async () => {
     const packed = await document();
     await packageVariantPlan(packed);

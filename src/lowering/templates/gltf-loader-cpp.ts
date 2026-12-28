@@ -255,7 +255,7 @@ export function gltfLoaderCpp(
         interactivity = false,
         animationPointer = false,
         animationPointerMaterials = false,
-        selectedMaterialVariant = "",
+        materialVariants = false,
         gltfCameras = false,
         boneControl = false,
         compressedImages = false,
@@ -264,12 +264,6 @@ export function gltfLoaderCpp(
     // An animated punctual light follows its source node through the
     // pinned light-world direction writer.
     const animatedLight = animationPointer ? gltfAnimatedLightCpp() : undefined;
-    // The scene selected a variant, so the loader resolves each mapped
-    // primitive's material. `JSON.stringify` is the C++ string literal: the
-    // name is asset-declared text, and every other interpolated literal in
-    // this template is a pin-derived JSON key that needs no escaping.
-    const materialVariants = selectedMaterialVariant !== "";
-    const selectedVariantLiteral = JSON.stringify(selectedMaterialVariant);
 
     const load = outlineLoweredBody("load_gltf", provenance, [
         `    ts::ArrayBuffer& buffer = file.buffer;
@@ -1015,17 +1009,16 @@ ${
 // src/loader-gltf/material-variants.ts#selectVariant composed with
 // gltf-feature-variants.ts's mapping walk: the selection restores every
 // original material and then applies the entries the chosen variant maps, so
-// a primitive that variant does not map keeps its own material. The chosen
-// name is the scene's; the variant order and the mappings are the
-// document's.
+// a primitive that variant does not map keeps its own material. The packaged
+// plan names the variant the scene selected on this asset, if any.
 std::size_t variant_material_slot(const ts::JsonValue& document, std::size_t mesh_index, std::size_t original) {
     const auto plan = optional(document, "${GLTF_VARIANT_PLAN}");
     if (!plan) return original;
-    const ts::JsonValue selections = required(*plan, "selections");
-    const auto selected = optional(selections, ${selectedVariantLiteral});
+    const auto selected = optional(*plan, "selected");
     if (!selected) return original;
-    if (mesh_index >= selected->array_size()) throw std::runtime_error("Invalid glTF variant mesh slot.");
-    return unsigned_value(selected->array_at(mesh_index));
+    const ts::JsonValue slots = required(required(*plan, "selections"), selected->as_string_view());
+    if (mesh_index >= slots.array_size()) throw std::runtime_error("Invalid glTF variant mesh slot.");
+    return unsigned_value(slots.array_at(mesh_index));
 }
 
 `

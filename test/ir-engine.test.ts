@@ -10234,6 +10234,54 @@ test("reaches an image skybox's faces and a glTF variant selection through their
     assert.doesNotMatch(variant.cpp, /selectVariant|beach/);
 });
 
+test("keeps a glTF variant selection on the asset it names", () => {
+    const compile = (body: string) =>
+        compileIrSource(
+            engineProgram(
+                `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+${body}`,
+                {
+                    imports: [
+                        "addToScene",
+                        "createArcRotateCamera",
+                        "loadGltf",
+                        "selectVariant",
+                    ],
+                },
+            ),
+            { fileName: "variant.ts" },
+        );
+    const { manifest } =
+        compile(`    const first = await loadGltf(engine, "shoe.glb");
+    const second = await loadGltf(engine, "hat.glb");
+    selectVariant(second, "beach");
+    addToScene(scene, first);
+    addToScene(scene, second);`);
+    assert.deepEqual(
+        manifest.assets.map(({ source, selectedVariant }) => [
+            source,
+            selectedVariant,
+        ]),
+        [
+            ["shoe.glb", undefined],
+            ["hat.glb", "beach"],
+        ],
+    );
+    const load = (name: string) =>
+        `    const ${name} = await loadGltf(engine, "shoe.glb");\n`;
+    const select = `    selectVariant(first, "beach");\n`;
+    const add = `    addToScene(scene, first);
+    addToScene(scene, second);`;
+    for (const body of [
+        load("first") + load("second") + select + add,
+        load("first") + select + load("second") + add,
+    ])
+        assert.throws(
+            () => compile(body),
+            /is loaded more than once, and selectVariant on one of its containers/,
+        );
+});
+
 test("reaches enableMirroredMeshes through the operations table", () => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(

@@ -623,10 +623,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/loader-gltf/material-variants.ts#selectVariant + " +
             "src/loader-gltf/gltf-feature-variants.ts",
-        // The selected variant reaches the loader flag and the variant
-        // table through the asset record's `selectedVariant`, not through
-        // this name.
-        consumers: INVENTORY,
+        consumers: ["loader flag"],
     },
     "loader:gltf-cameras": {
         provenance:

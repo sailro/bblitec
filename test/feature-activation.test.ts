@@ -88,7 +88,6 @@ function emitOptions(
         animationPointerMaterials: false,
 
         transmission: false,
-        selectedMaterialVariant: "",
         standardLightLists: false,
         imageBasedLighting: false,
         gpuInstancing: false,

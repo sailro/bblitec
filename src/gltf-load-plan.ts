@@ -72,7 +72,7 @@ export async function packageGltfLoadPlan(
         undefined,
         features,
     );
-    await packageVariantPlan(glb.json);
+    await packageVariantPlan(glb.json, features.selectedVariant);
     try {
         await packageGltfTransmissionPlan(glb.json);
     } catch (error) {

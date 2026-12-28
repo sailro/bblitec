@@ -189,6 +189,8 @@ export interface GltfLoadFeatures {
     boneControl?: boolean;
     cpuGeometry?: boolean;
     cpuTangents?: boolean;
+    /** The `KHR_materials_variants` name scene code selected on the asset. */
+    selectedVariant?: string;
     /**
      * Scene code writes SceneNode transforms, so the asset carries the
      * pin's node hierarchy for the loader to build.

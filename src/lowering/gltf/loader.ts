@@ -116,8 +116,8 @@ export interface GltfLoaderOptions {
      * the pin's own `parseKtx1` instead of handing bytes to an image codec.
      */
     compressedImages?: boolean;
-    /** The `KHR_materials_variants` name a scene selected, or "". */
-    selectedMaterialVariant?: string;
+    /** The scene reached `selectVariant`: a packaged document names its asset's selection. */
+    materialVariants?: boolean;
     /** The scene reached `enableGltfCameras` (the `_camera` feature). */
     gltfCameras?: boolean;
     /** Retain authored tangent streams through the opt-in source loader feature. */

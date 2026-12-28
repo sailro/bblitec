@@ -646,8 +646,6 @@ export interface UpstreamEmitOptions {
      * refraction fragment -- `sceneTransmission` in asset-feature-join.ts.
      */
     transmission: boolean;
-    /** The `KHR_materials_variants` a scene selected, or "" when unreached. */
-    selectedMaterialVariant: string;
     standardLightLists: boolean;
     imageBasedLighting: boolean;
     gpuInstancing: boolean;
@@ -2941,7 +2939,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                     animationPointer: options.animationPointer,
                     animationPointerMaterials:
                         options.animationPointerMaterials,
-                    selectedMaterialVariant: options.selectedMaterialVariant,
+                    materialVariants: features.includes("loader:gltf-variants"),
                     gltfCameras: features.includes("loader:gltf-cameras"),
                     cpuTangents: features.includes("loader:gltf-cpu-tangents"),
                     cpuGeometry: features.includes("mesh:geometry-access"),
@@ -4879,7 +4877,6 @@ export const DEFAULT_UPSTREAM_EMIT_OPTIONS: UpstreamEmitOptions = {
     animationPointer: false,
     animationPointerMaterials: false,
     transmission: false,
-    selectedMaterialVariant: "",
     standardLightLists: false,
     imageBasedLighting: false,
     gpuInstancing: false,
