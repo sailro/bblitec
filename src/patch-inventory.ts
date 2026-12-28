@@ -366,17 +366,17 @@ export function checkPatchInventory(root = moduleRepositoryRoot()): string[] {
             }
             for (const patch of patches) {
                 const inPort = posix(patch.file).startsWith(`${library.port}/`);
-                if (!inPort)
+                const applies = patch.variants.some(
+                    (variant) =>
+                        variant === "all" ||
+                        variant === "vcpkg" ||
+                        features.includes(variant),
+                );
+                if (applies && !inPort)
                     problems.push(
-                        `${patch.file}: a library with an overlay port keeps its patches in ${library.port}/.`,
+                        `${patch.file}: a patch the overlay port applies belongs in ${library.port}/.`,
                     );
-                else if (
-                    library.builder === undefined &&
-                    !patch.variants.some(
-                        (variant) =>
-                            variant === "vcpkg" || features.includes(variant),
-                    )
-                )
+                else if (inPort && !applies)
                     problems.push(
                         `${patch.file}: a patch in the port directory must apply to the port (\`vcpkg\` or a port feature).`,
                     );

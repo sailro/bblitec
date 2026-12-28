@@ -342,7 +342,7 @@ test("patches:check reports orphans, missing files, headers, numbering and port 
                     ),
                 );
             },
-            /0001-extra\.patch: a library with an overlay port keeps its patches in native\/vcpkg-overlay-ports\/port\//,
+            /0001-extra\.patch: a patch the overlay port applies belongs in native\/vcpkg-overlay-ports\/port\//,
         ],
         [
             "numbering",
