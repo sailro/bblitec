@@ -6442,32 +6442,27 @@ Promise.resolve().then(() => 0).then(() => 0).then(() => console.log(caught.join
     });
 });
 
-test("an indexed write that leaves a hole in a native array of values throws, and one in order grows it", (t) => {
-    const { cpp } = compileIrSource(
-        `const out: string[] = [];
-function hole(name: string, store: () => void): void {
-    try { store(); out.push(name + " stored"); } catch { out.push(name + " throws"); }
-}
-const numbers = [1]; hole("number", () => { numbers[3] = 9; });
-const texts = ["x"]; hole("string", () => { texts[2] = "z"; });
-const flags = [true]; hole("boolean", () => { flags[2] = true; });
-const big = [1n]; hole("bigint", () => { big[2] = 2n; });
-out.push([numbers.length, texts.length, flags.length, big.length].join());
-const grown: number[] = []; for (let i = 0; i < 3; i++) grown[i] = i;
-const sized: number[] = new Array(3); sized[2] = 1; sized[0] = 2; sized[1] = 3;
-const rows: number[][] = [[1]]; hole("array", () => { rows[2] = [4]; });
-const points: { x: number }[] = []; points[1] = { x: 4 }; out.push(String(points[0] === undefined), String(points.length));
-out.push(grown.join(), sized.join());
-console.log(out.join("\\n"));`,
-        { fileName: "array-holes.ts" },
-    );
-    return t.test("runs natively", { skip: !native }, () => {
-        runGeneratedProgram(native!, "ir-emit/array-holes", cpp, {
-            expectedOutput:
-                "number throws\nstring throws\nboolean throws\nbigint throws\n1,1,1,1\narray throws\ntrue\n2\n0,1,2\n2,3,1\n",
-            flags: OBSERVE_CONSOLE_FLAGS,
+test("a typed read of a hole refuses where its type holds no undefined, and the store that left it does not", async (t) => {
+    const refused = {
+        element: `let kept = ""; const texts = ["x"]; texts[2] = "z"; console.log(texts.length); kept = texts[1]!; console.log(kept);`,
+        iteration: `const flags = [true]; flags[2] = true; console.log(flags.length); for (const flag of flags) if (!flag) console.log("read");`,
+        nullable: `interface Point { x: number }
+const points: (Point | null)[] = [null]; points[2] = { x: 1 }; console.log(points.length); for (const point of points) if (point === undefined) console.log("read");`,
+    };
+    for (const [name, source] of Object.entries(refused)) {
+        const { cpp } = compileIrSource(source, {
+            fileName: `hole-${name}.ts`,
         });
-    });
+        await t.test(name, { skip: !native }, () => {
+            assert.throws(
+                () =>
+                    runGeneratedProgram(native!, `ir-emit/hole-${name}`, cpp, {
+                        flags: OBSERVE_CONSOLE_FLAGS,
+                    }),
+                /Uncaught application error: (?:.*an absent value is used as present|An array element that is undefined)[^]*stdout:\n3\n$/,
+            );
+        });
+    }
 });
 
 test("defines no function no call reaches but a dynamic class's, as Node does", (t) => {

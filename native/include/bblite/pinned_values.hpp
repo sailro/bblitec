@@ -178,11 +178,11 @@ public:
     template <std::size_t N> [[nodiscard]] js::Tuple<N> tuple() {
         if (values_.size() != N)
             throw std::runtime_error("A spread tuple has another length.");
-        if constexpr (std::is_same_v<typename js::Array<T>::Storage, std::vector<double>>)
+        if constexpr (std::is_same_v<T, double>)
             return js::Tuple<N>(values_.retained_storage());
         else
-            return js::Tuple<N>(
-                std::make_shared<std::vector<double>>(values_.begin(), values_.end()));
+            return js::Tuple<N>(std::make_shared<typename js::Tuple<N>::RetainedStorage>(
+                values_.begin(), values_.end()));
     }
 
 private:

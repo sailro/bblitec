@@ -2297,7 +2297,7 @@ MaterialHandle create_standard_material(Engine& engine) {
     material.standard_material = true;
     material.source_group_builder = ${materialGroupIdentity(this.context, "standard")};
     material.diffuse_color = ${tuple("diffuseColor")};
-    material.source_diffuse_color = std::make_shared<std::vector<double>>(
+    material.source_diffuse_color = std::make_shared<bbl::js::NumberStorage>(
         std::initializer_list<double>{${this.context.numericTuple(this.context.propertyInitializer(object, "diffuseColor"), file).join(", ")}});
     material.alpha = ${scalar("alpha")};
     material.specular_color = ${tuple("specularColor")};

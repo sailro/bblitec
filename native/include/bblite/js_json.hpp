@@ -501,6 +501,8 @@ template <typename Member> struct TwinnedMembers : std::vector<Member> {
 };
 template <> struct ArrayStorage<JsonValue> {
     using type = TwinnedMembers<JsonValue>;
+    /** One is undefined, as a value of data holds it. */
+    [[nodiscard]] static JsonValue empty(Slot);
 };
 
 class JsonValue {
@@ -1272,6 +1274,8 @@ inline JsonArrayView JsonValue::elements() const { return JsonArrayView(*this); 
 [[nodiscard]] inline JsonValue json_value(Undefined) { return {}; }
 
 [[nodiscard]] inline JsonValue json_value(Null) { return JsonValue::null_value(); }
+inline JsonValue ArrayStorage<JsonValue>::empty(Slot) { return {}; }
+
 [[nodiscard]] inline JsonValue json_value(double value) { return JsonValue::from_number(value); }
 [[nodiscard]] inline JsonValue json_value(bool value) { return JsonValue::from_boolean(value); }
 [[nodiscard]] inline JsonValue json_value(const std::string& value) {
@@ -1334,7 +1338,9 @@ template <typename Sequence> struct JsonTypedArray final : JsonNativeArray {
     Sequence value;
     explicit JsonTypedArray(Sequence source) : value(std::move(source)) {}
     std::size_t size() const override { return value.size(); }
-    JsonValue at(std::size_t index) const override { return json_value(value[index]); }
+    JsonValue at(std::size_t index) const override {
+        return slot_holds(value, index) ? json_value(value[index]) : JsonValue();
+    }
     const void* identity() const override { return value.identity(); }
     void gc_trace(const TraceVisitor& visitor) const override { visitor(value); }
 };

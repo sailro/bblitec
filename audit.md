@@ -222,4 +222,4 @@ proof are merged; planned work that is not a defect lives in [TODO](TODO.md).
 
 | Finding | Priority | What is wrong |
 | --- | --- | --- |
-| DOC | P2 | [features](docs/features.md), [ui](docs/ui.md) and [fidelity](docs/fidelity.md) still describe host-property writes, stream start callbacks, innerHTML reads and holes in number arrays as the compiler treats them today; settle each with its fix |
+| DOC | P2 | [features](docs/features.md), [ui](docs/ui.md) and [fidelity](docs/fidelity.md) still describe host-property writes, stream start callbacks and innerHTML reads as the compiler treats them today; settle each with its fix |

@@ -540,7 +540,7 @@ BBLITE_IR_ENGINE_INLINE bool material_set(Engine& engine, MaterialHandle handle,
         rec.base_color_factor =
             Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
                    static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};
-        rec.source_base_color_factor = std::make_shared<std::vector<double>>(
+        rec.source_base_color_factor = std::make_shared<bbl::js::NumberStorage>(
             std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});
         rec.base_color_factor_written = true;
         ++rec.ubo_version;
