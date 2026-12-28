@@ -2213,6 +2213,9 @@ struct UiRmlRuntime {
     void sync_projected_root_order();
 
     bool has_pointer_listeners(UiElementHandle handle, const UiElementRecord& record) const;
+    /** Whether the record listens to an event its projected element does not report. */
+    bool needs_listeners(UiElementHandle handle, const UiElementRecord& record,
+                         const ProjectedUiElement& projected) const;
 
     void set_projected_element(UiElementHandle handle, Rml::Element* raw, std::string_view tag) {
         auto& projected = projected_elements[handle.value];
