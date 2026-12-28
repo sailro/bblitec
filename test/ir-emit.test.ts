@@ -119,6 +119,45 @@ console.log(run({ count: () => 2 }), run(ops));
     });
 });
 
+test("a program string that spells native code leaves the declarations as another string does", (t) => {
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "payload-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "rows.ts"),
+        `
+export interface Row { leaf: { n: number }; more: Row[] }
+export const rows: Row[] = [];
+export function put(n: number): void { rows.push({ leaf: { n }, more: [] }); }
+export const held: (() => number)[] = [];
+export function hold(n: number): void { held.push(() => n * rows.length); }
+`,
+    );
+    const compile = (text: string) =>
+        [
+            ...compileIrSource(
+                `
+import { put, rows, hold, held } from "./rows";
+const later = (d: any): any => d.a;
+put(performance.now()); hold(2);
+export function label(): string { return ${JSON.stringify(text)}; }
+document.title = label() + rows.length + held.length + later(JSON.parse('{"a":1}'));
+`,
+                { fileName: join(root, "main.ts") },
+            ).cppFiles,
+        ].map(([file, cpp]) => [
+            file,
+            cpp.replaceAll(JSON.stringify(text), '"text"'),
+        ]);
+    for (const text of [
+        "read_native<native_0>( read_member<&native_1::",
+        "native_0{ native_1{ env_0{ env_1{",
+        "cache_0 cache_1 cache_0_0 cache_1_0",
+    ])
+        assert.deepEqual(compile(text), compile("z".repeat(text.length)), text);
+});
+
 test("a body edit leaves other modules and shared declarations byte-identical", async (t) => {
     const directory = resolve("artifacts/ir-emit");
     mkdirSync(directory, { recursive: true });

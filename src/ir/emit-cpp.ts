@@ -58,6 +58,7 @@ import {
     stringLiteral,
     stringViewLiteral,
 } from "../cpp-literals.js";
+import { cppWithoutPayloads } from "../compiler/cpp-identifiers.js";
 import { sourceLocation } from "../source-location.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import type { WorkerCompilation } from "../compiler/types.js";
@@ -2711,7 +2712,9 @@ class ProgramEmitter {
         const sharedCacheNames = new Set<string>();
         const collectCaches = (lines: readonly string[]): void => {
             for (const line of lines) {
-                for (const m of line.matchAll(/\bcache_\d+(?:_\d+)?\b/g))
+                for (const m of cppWithoutPayloads(line).matchAll(
+                    /\bcache_\d+(?:_\d+)?\b/g,
+                ))
                     sharedCacheNames.add(m[0]);
             }
         };
@@ -3125,29 +3128,32 @@ class ProgramEmitter {
             readonly fills: readonly string[];
         }
         type Made = Pick<DeclReach, "makes" | "reads" | "fills">;
-        const madeIn = (text: string): Made => ({
-            fills: [
-                ...new Set(
-                    [...text.matchAll(FIELD_FILLED)].map(
-                        ([, struct]) => struct!,
+        const madeIn = (cpp: string): Made => {
+            const text = cppWithoutPayloads(cpp);
+            return {
+                fills: [
+                    ...new Set(
+                        [...text.matchAll(FIELD_FILLED)].map(
+                            ([, struct]) => struct!,
+                        ),
                     ),
-                ),
-            ],
-            makes: [
-                ...new Set(
-                    [...text.matchAll(CONSTRUCTED)].map(
-                        ([, literal, made]) => (literal ?? made)!,
+                ],
+                makes: [
+                    ...new Set(
+                        [...text.matchAll(CONSTRUCTED)].map(
+                            ([, literal, made]) => (literal ?? made)!,
+                        ),
                     ),
-                ),
-            ],
-            reads: [
-                ...new Set(
-                    [...text.matchAll(READ_WHOLE)].flatMap(
-                        ([, type]) => type!.match(/\bnative_\d+\b/g) ?? [],
+                ],
+                reads: [
+                    ...new Set(
+                        [...text.matchAll(READ_WHOLE)].flatMap(
+                            ([, type]) => type!.match(/\bnative_\d+\b/g) ?? [],
+                        ),
                     ),
-                ),
-            ],
-        });
+                ],
+            };
+        };
         const nothing = {
             contained: [],
             referenced: [],
