@@ -54,7 +54,7 @@ import {
 } from "./pinned-material-defaults.js";
 
 /** The native header declaring the runtime records' types and seams. */
-export const LIBRARY_RUNTIME_HEADER = "bblite/library_runtime.hpp";
+const LIBRARY_RUNTIME_HEADER = "bblite/library_runtime.hpp";
 /** The generated header of the runtime's pinned camera and node functions. */
 export const LIBRARY_PRELUDE_HEADER = "bblite/upstream/library_prelude.hpp";
 

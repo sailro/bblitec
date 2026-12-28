@@ -117,7 +117,8 @@ int main(int argc, char** argv) {
         const auto extent = mlod_format::read_bootstrap_extent(view(bytes, 0, 256));
         std::cout << label << ": extent total=" << num(extent->total_file_bytes)
                   << " bootstrap=" << num(extent->bootstrap_bytes) << "\n";
-        const auto parsed = mlod_format::parse_mesh_lo_d_container(view(bytes, 0, extent->bootstrap_bytes));
+        const auto parsed =
+            mlod_format::parse_mesh_lo_d_container(view(bytes, 0, extent->bootstrap_bytes));
         parsed_files.push_back(parsed);
         const bbl::MeshLoDMetadata meta = mlod_format::to_mesh_lo_d_metadata(parsed);
         std::cout << label << ": meta formatMajor=" << num(meta.format_major)
@@ -230,8 +231,8 @@ int main(int argc, char** argv) {
         for (std::size_t ref = 0; ref < parsed->group_page_refs.size(); ++ref)
             refs += parsed->group_page_refs.load(ref);
         std::cout << label << ": refs " << parsed->group_page_refs.size() << " " << num(refs)
-                  << " pinnedAllocation=" << num(mlod_cache::pinned_allocation_bytes(parsed->page_records))
-                  << "\n";
+                  << " pinnedAllocation="
+                  << num(mlod_cache::pinned_allocation_bytes(parsed->page_records)) << "\n";
         const JsonValue decode = at(s.get("decode"), index);
         for (std::size_t entry = 0; entry < count(decode); ++entry) {
             const double id = at(decode, entry).to_number();
@@ -269,8 +270,9 @@ int main(int argc, char** argv) {
         mlod_decoder::decode_mesh_lo_d_page(stored, page0, decoder);
     });
     guarded("wrong record", [&] {
-        mlod_decoder::decode_mesh_lo_d_page(view(first, page0.offset, page0.offset + page0.stored_bytes),
-                                   parsed_files[0]->page_records[1], decoder);
+        mlod_decoder::decode_mesh_lo_d_page(
+            view(first, page0.offset, page0.offset + page0.stored_bytes),
+            parsed_files[0]->page_records[1], decoder);
     });
 
     // The CPU selector, each primitive's frames carrying its fine bits.
@@ -345,23 +347,24 @@ int main(int argc, char** argv) {
         const auto& record = records[static_cast<std::size_t>(id)];
         return view(first, record.offset, record.offset + record.stored_bytes);
     };
-    const auto cache = mlod_cache::create_mesh_lo_d_cpu_page_cache(s.get("cacheBudget").to_number());
+    const auto cache =
+        mlod_cache::create_mesh_lo_d_cpu_page_cache(s.get("cacheBudget").to_number());
     const JsonValue cache_ops = s.get("cache");
     for (std::size_t index = 0; index < count(cache_ops); ++index) {
         const JsonValue op = at(cache_ops, index);
         const std::string kind = op.get("op").string_value();
         std::string result;
         if (kind == "put")
-            mlod_cache::put_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
-                                        stored_page(op.get("page").to_number()),
-                                        op.get("pinned").truthy(), op.get("frame").to_number());
+            mlod_cache::put_mesh_lo_d_cpu_page(
+                cache, op.get("page").to_number(), stored_page(op.get("page").to_number()),
+                op.get("pinned").truthy(), op.get("frame").to_number());
         else if (kind == "get") {
             const auto bytes = mlod_cache::get_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
-                                                           op.get("frame").to_number());
+                                                                  op.get("frame").to_number());
             result = " got=" + (bytes ? std::to_string(bytes->size()) : std::string("null"));
         } else if (kind == "touch")
             mlod_cache::touch_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
-                                          op.get("frame").to_number());
+                                                 op.get("frame").to_number());
         else if (kind == "budget")
             mlod_cache::set_mesh_lo_d_cpu_cache_budget(cache, op.get("bytes").to_number());
         else
@@ -370,7 +373,8 @@ int main(int argc, char** argv) {
         for (const auto& entry : cache->entries)
             ids += (ids.empty() ? "" : ",") + num(entry.first);
         std::cout << "cache " << index << " " << kind << ":" << result
-                  << " used=" << num(mlod_cache::cpu_cache_used_bytes(cache)) << " ids=" << ids << "\n";
+                  << " used=" << num(mlod_cache::cpu_cache_used_bytes(cache)) << " ids=" << ids
+                  << "\n";
     }
 
     // The geometry arena and residency eviction over the first primitive's pages.
@@ -397,7 +401,7 @@ int main(int argc, char** argv) {
         std::string result;
         if (kind == "alloc") {
             const auto offset = mlod_cache::allocate_arena_run(arena, records[id].decoded_bytes,
-                                                        op.get("pinned").truthy());
+                                                               op.get("pinned").truthy());
             if (offset) {
                 pages[id]->state = "gpu-resident";
                 pages[id]->arena_offset = *offset;
