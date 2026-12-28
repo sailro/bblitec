@@ -3207,20 +3207,12 @@ struct LightCookieOptions {
     Vec3d right{1.0, 0.0, 0.0};
     Vec3d up{0.0, 1.0, 0.0};
     std::array<double, 4> uv_rect{0.0, 0.0, 1.0, 1.0};
-    Color3 color{1.0f, 1.0f, 1.0f};
+    Vec3d color{1.0, 1.0, 1.0};
     bool gamma_space = true;
 };
 
-struct LightCookieRecord {
+struct LightCookieRecord : LightCookieOptions {
     LightHandle light{};
-    StoredTexture texture{};
-    Vec3d position{0.0, 0.0, 0.0};
-    Vec3d right{1.0, 0.0, 0.0};
-    Vec3d up{0.0, 1.0, 0.0};
-    std::array<double, 4> uv_rect{0.0, 0.0, 1.0, 1.0};
-    Color3 color{1.0f, 1.0f, 1.0f};
-    bool gamma_space = true;
-    bool active = true;
 };
 
 struct FogVolumeOptions {
@@ -9168,6 +9160,10 @@ struct SceneState {
     std::shared_ptr<LinearSceneTasks> linear_scene_tasks{};
     RenderTargetHandle linear_present_source{};
     std::vector<LightCookieHandle> light_cookies{};
+    /** The first enabled cookie installed the pin's `scene._lightCookies`, which stays. */
+    bool light_cookies_enabled = false;
+    /** The enables and disables behind the pin's `_structure`. */
+    std::uint64_t light_cookie_structure = 0;
     js::Callback<bool(PbrTransmissionTransaction)> pbr_transmission_transaction;
     float fog_mode = 0.0f;
     float fog_density = 0.0f;
@@ -11326,30 +11322,10 @@ inline std::shared_ptr<LinearSceneTasks> split_linear_scene_tasks(Scene& scene, 
     return stages;
 }
 
-inline LightCookieHandle enable_light_cookie(Engine& engine, Scene& scene, LightHandle light,
-                                             LightCookieOptions options) {
-    (void)handle_at(engine.lights, light);
-    LightCookieRecord record;
-    record.light = light;
-    record.texture = std::move(options.texture);
-    record.position = options.position;
-    record.right = options.right;
-    record.up = options.up;
-    record.uv_rect = options.uv_rect;
-    record.color = options.color;
-    record.gamma_space = options.gamma_space;
-    record.active = true;
-    engine.light_cookies.push_back(std::move(record));
-    const LightCookieHandle handle{static_cast<std::uint32_t>(engine.light_cookies.size() - 1)};
-    scene.state->light_cookies.push_back(handle);
-    return handle;
-}
-
-inline void disable_light_cookie(Engine& engine, Scene& scene, LightCookieHandle cookie) {
-    handle_at(engine.light_cookies, cookie).active = false;
-    auto& list = scene.state->light_cookies;
-    list.erase(std::remove(list.begin(), list.end(), cookie), list.end());
-}
+/** Generated from `enableLightCookie` and `disableLightCookie` (`upstream/src/light_cookie.cpp`). */
+LightCookieHandle enable_light_cookie(Engine& engine, Scene& scene, LightHandle light,
+                                      LightCookieOptions options);
+void disable_light_cookie(Scene& scene, LightCookieHandle cookie);
 
 inline js::TypedArray<std::uint8_t>
 create_fog_volume_noise_data(std::uint32_t size, std::uint32_t frequency, std::uint32_t octaves,

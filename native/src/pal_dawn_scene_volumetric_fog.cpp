@@ -739,9 +739,9 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
             }
 #if BBLITE_LIGHT_COOKIES
             if (inst.inject_has_light_cookies) {
-                const auto [cookie_view, cookie_samp] = light_cookie_active_texture(state);
-                entries.push_back(dawn_buffer_entry(80, light_cookie_active_uniform_buffer(state),
-                                                    kLightCookieUboBytes));
+                const auto [cookie_view, cookie_samp] = light_cookie_texture(state, scene);
+                entries.push_back(dawn_buffer_entry(80, light_cookie_uniform_buffer(state, scene),
+                                                    upstream::light_cookie_ubo_bytes));
                 entries.push_back(dawn_texture_view_entry(81, cookie_view));
                 entries.push_back(dawn_sampler_entry(82, cookie_samp));
             }
@@ -841,9 +841,10 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                 }
 #if BBLITE_LIGHT_COOKIES
                 if (fog.phase_free() && inst.integrate_has_light_cookies) {
-                    const auto [cookie_view, cookie_samp] = light_cookie_active_texture(state);
-                    entries1.push_back(dawn_buffer_entry(
-                        80, light_cookie_active_uniform_buffer(state), kLightCookieUboBytes));
+                    const auto [cookie_view, cookie_samp] = light_cookie_texture(state, scene);
+                    entries1.push_back(dawn_buffer_entry(80,
+                                                         light_cookie_uniform_buffer(state, scene),
+                                                         upstream::light_cookie_ubo_bytes));
                     entries1.push_back(dawn_texture_view_entry(81, cookie_view));
                     entries1.push_back(dawn_sampler_entry(82, cookie_samp));
                 }

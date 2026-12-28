@@ -2580,7 +2580,9 @@ public:
 
         if (!whole_frame_graph) {
 #if BBLITE_LIGHT_COOKIES
-            prepare_light_cookies(state, engine, scene, encoder);
+            for (const std::shared_ptr<Scene>& cookie_scene : data_.active_registered_scenes)
+                if (cookie_scene)
+                    prepare_light_cookies(state, engine, *cookie_scene, encoder);
 #endif
             write_material_uniforms(render_plan.draw_lists.opaque,
                                     current_frame().frame_pass_matrices);

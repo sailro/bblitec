@@ -104,6 +104,9 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_dawn_post_process.hpp"
 #include "pal_pass_camera.hpp"
+#if BBLITE_LIGHT_COOKIES
+#include "pal_gpu_light_cookie.hpp"
+#endif
 #include "pal_scene_synchronize.hpp"
 #include "pal_texture_upload_cache.hpp"
 #include "pal_frame_session.hpp"
@@ -2737,7 +2740,8 @@ state_resource_for(const DawnState& state, upstream::MaterialTextureSource sourc
  * meet. A variant that declares a resource this does not know fails by name
  * rather than drawing with whatever sat at that index.
  */
-PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::string_view name,
+PinnedResource pinned_resource_for(DawnState& state, [[maybe_unused]] const Scene& scene,
+                                   const DawnMesh& mesh, std::string_view name,
                                    const DawnAreaLightEmission* area_light_emission,
                                    [[maybe_unused]] const MaterialRecord* material = nullptr,
                                    // The pass the draw belongs to, which a pass-dependent
@@ -2787,7 +2791,7 @@ void write_pinned_vat_texture(DawnState& state, DawnMesh& mesh, const MeshRecord
  * states, which differ only in where their buffers live.
  */
 WGPUBindGroup
-build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
+build_pinned_draw_group(DawnState& state, const Scene& scene, DawnMesh& mesh, std::size_t variant,
                         WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms,
                         WGPUBuffer geometry_params,
                         // The draw state's `meshOpacity` block, null where none is composed.
@@ -3912,9 +3916,12 @@ void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Sce
 #if BBLITE_LIGHT_COOKIES
 void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& scene,
                            WGPUCommandEncoder encoder);
-std::pair<WGPUTextureView, WGPUSampler> light_cookie_active_texture(DawnState& state);
-WGPUBuffer light_cookie_active_uniform_buffer(DawnState& state);
-std::uint64_t light_cookie_active_generation(DawnState& state);
+/** The array and block `scene` binds: its cookies', or a placeholder holding none. */
+std::pair<WGPUTextureView, WGPUSampler> light_cookie_texture(DawnState& state, const Scene& scene);
+WGPUBuffer light_cookie_uniform_buffer(DawnState& state, const Scene& scene);
+/** Replaced whenever a bound cookie resource is, whichever scene owns it. */
+std::uint32_t light_cookie_generation(DawnState& state, const Scene& scene);
+LightCookieVersions light_cookie_versions(DawnState& state, const Scene& scene);
 #endif
 
 } // namespace dawn_scene

@@ -309,6 +309,9 @@ import type { IrExpression, IrLocal } from "./model.js";
 import { commitRefusals, refuse, trialRefusals } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 
+const LIGHT_COOKIE_PARENT_REFUSAL =
+    "enableLightCookie's parent is not supported: a cookie's rectangle is given in world space here.";
+
 /**
  * Extract a named field from a plain object literal or an `object-members`
  * expression (ignoring unrelated spreads; use `collectSpreadFieldArms` for
@@ -6711,6 +6714,13 @@ export function reachRenderOperation(
             } else {
                 state.hasUnknownLightCookieScene = true;
             }
+            const options = argument(call, 2);
+            const parent = options && fogOptionField(options, "parent");
+            if (parent) {
+                const known = generationValue(parent);
+                if (known !== null && known !== undefined)
+                    refuse(parent.node, LIGHT_COOKIE_PARENT_REFUSAL);
+            }
             state.preparedCalls.set(
                 call,
                 preparedCall(
@@ -6730,15 +6740,15 @@ export function reachRenderOperation(
                             `return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(v, "0")), bbl::ir::to_number(bbl::ir::get(v, "1")), bbl::ir::to_number(bbl::ir::get(v, "2"))}; }; ` +
                             `const auto tex = bbl::ir::get(b, "texture"); ` +
                             `if (const auto th = bbl::ir::engine_handle_if<bbl::StoredTexture>(tex)) o.texture = *th; ` +
+                            `else throw std::runtime_error("enableLightCookie's texture is not a texture this engine holds."); ` +
                             `o.position = read_v3(bbl::ir::get(b, "position"), o.position); ` +
                             `o.right = read_v3(bbl::ir::get(b, "right"), o.right); ` +
                             `o.up = read_v3(bbl::ir::get(b, "up"), o.up); ` +
                             `const auto uv = bbl::ir::get(b, "uvRect"); ` +
                             `if (!bbl::ir::is_nullish(uv)) { ` +
                             `o.uv_rect = {bbl::ir::to_number(bbl::ir::get(uv, "0")), bbl::ir::to_number(bbl::ir::get(uv, "1")), bbl::ir::to_number(bbl::ir::get(uv, "2")), bbl::ir::to_number(bbl::ir::get(uv, "3"))}; } ` +
-                            `const auto col = bbl::ir::get(b, "color"); ` +
-                            `if (!bbl::ir::is_nullish(col)) { ` +
-                            `o.color = bbl::Color3{static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "0"))), static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "1"))), static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "2")))}; } ` +
+                            `o.color = read_v3(bbl::ir::get(b, "color"), o.color); ` +
+                            `if (!bbl::ir::is_nullish(bbl::ir::get(b, "parent"))) throw std::runtime_error(${stringLiteral(LIGHT_COOKIE_PARENT_REFUSAL)}); ` +
                             `const auto gs = bbl::ir::get(b, "gammaSpace"); ` +
                             `if (!gs.is<bbl::ir::Undefined>()) o.gamma_space = bbl::ir::truthy(gs); ` +
                             `return o; }())`

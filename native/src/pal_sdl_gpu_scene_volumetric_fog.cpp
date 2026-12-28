@@ -1195,10 +1195,10 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
             }
 #if BBLITE_LIGHT_COOKIES
             {
-                const auto [cookie_tex, cookie_samp] = light_cookie_active_texture(state);
-                const auto cookie_bytes = light_cookie_active_uniform_bytes(state);
+                const auto [cookie_tex, cookie_samp] = light_cookie_texture(state, scene);
+                const auto cookie_bytes = light_cookie_uniform_bytes(state, scene);
                 b.add_uniform(0, 80, cookie_bytes.data(), static_cast<Uint32>(cookie_bytes.size()),
-                              light_cookie_active_uniform_buffer(state));
+                              light_cookie_uniform_buffer(state, scene));
                 b.add_texture(0, 81, cookie_tex);
                 b.add_sampler(0, 82, cookie_samp);
             }
@@ -1264,11 +1264,11 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
                 }
 #if BBLITE_LIGHT_COOKIES
                 if (fog.phase_free()) {
-                    const auto [cookie_tex, cookie_samp] = light_cookie_active_texture(state);
-                    const auto cookie_bytes = light_cookie_active_uniform_bytes(state);
+                    const auto [cookie_tex, cookie_samp] = light_cookie_texture(state, scene);
+                    const auto cookie_bytes = light_cookie_uniform_bytes(state, scene);
                     b.add_uniform(1, 80, cookie_bytes.data(),
                                   static_cast<Uint32>(cookie_bytes.size()),
-                                  light_cookie_active_uniform_buffer(state));
+                                  light_cookie_uniform_buffer(state, scene));
                     b.add_texture(1, 81, cookie_tex);
                     b.add_sampler(1, 82, cookie_samp);
                 }

@@ -3,10 +3,13 @@
 // convolution — mirrored directly from Babylon Lite's `src/volumetric-fog/*.ts`.
 #pragma once
 
+#include <bblite/features/light_cookies.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
+#if BBLITE_LIGHT_COOKIES
 #include "pal_gpu_light_cookie.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -28,6 +31,18 @@ struct VolumetricFogGrid {
     double near_depth = 0.1;
     double far_depth = 100.0;
 };
+
+/** The pin's `scene._lightCookies?._lightIndex(light) ?? 0`. */
+[[nodiscard]] inline float fog_light_cookie_index([[maybe_unused]] const Engine& engine,
+                                                  [[maybe_unused]] const Scene& scene,
+                                                  [[maybe_unused]] LightHandle light) {
+#if BBLITE_LIGHT_COOKIES
+    if (scene.state->light_cookies_enabled)
+        return static_cast<float>(
+            packed_light_index(engine, scene, light).value_or(upstream::light_cookie_max_lights));
+#endif
+    return 0.0f;
+}
 
 [[nodiscard]] inline std::array<float, 16> multiply_fog_mat4(const std::array<float, 16>& a,
                                                              const std::array<float, 16>& b) {
@@ -132,14 +147,12 @@ struct VolumetricFogGrid {
         std::array<double, 3> gain{1.0, 1.0, 1.0};
         if (scene.state) {
             for (const LightCookieHandle ch : scene.state->light_cookies) {
-                if (ch.value >= engine.light_cookies.size())
+                const LightCookieRecord& c = handle_at(engine.light_cookies, ch);
+                if (c.light != light)
                     continue;
-                const LightCookieRecord& c = engine.light_cookies[ch.value];
-                if (!c.active || c.light != light)
-                    continue;
-                gain[0] *= (std::max)(1.0, static_cast<double>(c.color.r));
-                gain[1] *= (std::max)(1.0, static_cast<double>(c.color.g));
-                gain[2] *= (std::max)(1.0, static_cast<double>(c.color.b));
+                gain[0] *= (std::max)(1.0, c.color.x);
+                gain[1] *= (std::max)(1.0, c.color.y);
+                gain[2] *= (std::max)(1.0, c.color.z);
             }
         }
         return gain;
@@ -442,8 +455,7 @@ inline void pack_fog_selected_lights(std::vector<float>& data, const VolumetricF
                 continue;
             const LightRecord& light = engine.lights[entry.light.value];
             const std::size_t o = 4u + idx * 16u;
-            const int cookie_idx = light_cookie_ubo_index(engine, scene, entry.light);
-            data[o + 3] = static_cast<float>(cookie_idx >= 0 ? cookie_idx : 64);
+            data[o + 3] = fog_light_cookie_index(engine, scene, entry.light);
             const double intensity = light.intensity * entry.radiance_scale;
             const std::array<float, 16> world = upstream::light_world_matrix(light);
             if (light.kind == LightKind::point || light.kind == LightKind::spot) {
@@ -489,8 +501,7 @@ inline void pack_fog_selected_lights(std::vector<float>& data, const VolumetricF
     data[0] = fog.shadows_enabled ? 1.0f : 0.0f;
     if (fog.sun && fog.sun->value < engine.lights.size()) {
         const LightRecord& sun = engine.lights[fog.sun->value];
-        const int cookie_idx = light_cookie_ubo_index(engine, scene, *fog.sun);
-        data[4 + 3] = static_cast<float>(cookie_idx >= 0 ? cookie_idx : 64);
+        data[4 + 3] = fog_light_cookie_index(engine, scene, *fog.sun);
         const double scale = sun.intensity * fog.sun_radiance_scale * radiance_scale;
         data[4 + 4] = static_cast<float>(sun.diffuse_color.r * scale);
         data[4 + 5] = static_cast<float>(sun.diffuse_color.g * scale);
@@ -518,8 +529,7 @@ inline void pack_fog_shadow_controls(std::array<float, 8>& data, const Volumetri
     data[4] = sun ? static_cast<float>(sun->diffuse_color.r * sun_scale) : 0.0f;
     data[5] = sun ? static_cast<float>(sun->diffuse_color.g * sun_scale) : 0.0f;
     data[6] = sun ? static_cast<float>(sun->diffuse_color.b * sun_scale) : 0.0f;
-    const int cookie_idx = fog.sun ? light_cookie_ubo_index(engine, scene, *fog.sun) : -1;
-    data[7] = static_cast<float>(cookie_idx >= 0 ? cookie_idx : 64);
+    data[7] = fog.sun ? fog_light_cookie_index(engine, scene, *fog.sun) : 0.0f;
 }
 
 inline void pack_fog_cluster_control(std::array<float, 20>& data, const VolumetricFogRecord& fog,

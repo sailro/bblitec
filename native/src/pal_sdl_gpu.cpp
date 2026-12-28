@@ -2279,8 +2279,7 @@ class SdlSceneRun {
                                              extra_pipeline_jobs, include_disabled);
 #endif
 #if BBLITE_LIGHT_COOKIES
-        prepare_light_cookie_pipeline_jobs(state, engine, active_registered_scenes,
-                                           extra_pipeline_jobs, include_disabled);
+        prepare_light_cookie_pipeline_jobs(state, active_registered_scenes, extra_pipeline_jobs);
 #endif
     }
 
@@ -2369,7 +2368,9 @@ class SdlSceneRun {
         prewarm_task_transmissions(state, engine);
 #endif
 #if BBLITE_LIGHT_COOKIES
-        prewarm_light_cookie_resources(state, engine, data_.scene);
+        for (const std::shared_ptr<Scene>& cookie_scene : active_registered_scenes)
+            if (cookie_scene && cookie_scene->state->light_cookies_enabled)
+                prewarm_light_cookie_resources(state, engine, *cookie_scene);
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
         // The staging the renderables' first queue writes and zero fills copy from, on the
@@ -7169,7 +7170,9 @@ public:
                               width, height, scene_color_clear);
             create_depth(state, width, height);
 #if BBLITE_LIGHT_COOKIES
-            prepare_light_cookies(state, engine, scene, command);
+            for (const std::shared_ptr<Scene>& cookie_scene : data_.active_registered_scenes)
+                if (cookie_scene)
+                    prepare_light_cookies(state, engine, *cookie_scene, command);
 #endif
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
             if (volumetric_fog_enabled) {

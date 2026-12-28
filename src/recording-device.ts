@@ -349,6 +349,16 @@ interface RecordedComputePipelineDescriptor {
     };
 }
 
+/** One group's layout a pipeline derives from its shaders, the same at each read. */
+function derivedLayout(layouts: Map<number, object>, index: number): object {
+    let layout = layouts.get(index);
+    if (!layout) {
+        layout = {};
+        layouts.set(index, layout);
+    }
+    return layout;
+}
+
 export class RecordedComputePipeline {
     private readonly layouts = new Map<number, object>();
     public constructor(
@@ -356,12 +366,7 @@ export class RecordedComputePipeline {
     ) {}
 
     public getBindGroupLayout(index: number): object {
-        let layout = this.layouts.get(index);
-        if (!layout) {
-            layout = {};
-            this.layouts.set(index, layout);
-        }
-        return layout;
+        return derivedLayout(this.layouts, index);
     }
 }
 
@@ -997,12 +1002,14 @@ export function createRecordingDevice<
                 "createRenderPipeline",
             );
             // `getBindGroupLayout(i)` of an explicit layout is that layout's
-            // group; kept off the copy's enumerable members, which producers
+            // group, and of an "auto" one the group's own; kept off the copy's enumerable members, which producers
             // read back as the descriptor.
+            const derived = new Map<number, object>();
             Object.defineProperty(pipeline, "getBindGroupLayout", {
                 enumerable: false,
                 value: (index: number): unknown => {
                     const layout = (descriptor as { layout?: unknown }).layout;
+                    if (layout === "auto") return derivedLayout(derived, index);
                     const groups =
                         typeof layout === "object" && layout !== null
                             ? (layout as { bindGroupLayouts?: unknown })

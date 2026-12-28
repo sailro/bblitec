@@ -11376,8 +11376,8 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene"), handle("light-cookie")],
         required: 2,
-        spell: (engine, [scene, cookie]) =>
-            `bbl::disable_light_cookie(${engine}, ${scene ?? ""}, ${cookie ?? ""})`,
+        spellNoEngine: ([scene, cookie]) =>
+            `bbl::disable_light_cookie(${scene ?? ""}, ${cookie ?? ""})`,
         synchronous: true,
     },
     enableSceneTransmission: {

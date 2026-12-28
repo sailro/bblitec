@@ -390,7 +390,8 @@ state_resource_for(const DawnState& state, upstream::MaterialTextureSource sourc
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_MATERIALS &&                     \
     BBLITE_PBR_VARIANTS > 0
-PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::string_view name,
+PinnedResource pinned_resource_for(DawnState& state, [[maybe_unused]] const Scene& scene,
+                                   const DawnMesh& mesh, std::string_view name,
                                    const DawnAreaLightEmission* area_light_emission,
                                    [[maybe_unused]] const MaterialRecord* material,
                                    [[maybe_unused]] const ShaderPassMatrices* pass) {
@@ -445,7 +446,7 @@ PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::
 #endif
 #if BBLITE_LIGHT_COOKIES
     if (name == "lightCookieTexture" || name == "lightCookieSampler") {
-        const auto [view, sampler] = light_cookie_active_texture(state);
+        const auto [view, sampler] = light_cookie_texture(state, scene);
         return PinnedResource{view, sampler};
     }
 #endif
@@ -659,7 +660,7 @@ bool try_bind_volumetric_fog_uniform(DawnState& state, std::string_view name,
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_MATERIALS &&                     \
     BBLITE_PBR_VARIANTS > 0
 WGPUBindGroup
-build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
+build_pinned_draw_group(DawnState& state, const Scene& scene, DawnMesh& mesh, std::size_t variant,
                         WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms,
                         WGPUBuffer geometry_params,
                         [[maybe_unused]] WGPUBuffer mesh_opacity_uniforms,
@@ -715,8 +716,8 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
 #endif
 #if BBLITE_LIGHT_COOKIES
             if (binding.name == "lightCookies") {
-                group_entry.buffer = light_cookie_active_uniform_buffer(state);
-                group_entry.size = 5376u;
+                group_entry.buffer = light_cookie_uniform_buffer(state, scene);
+                group_entry.size = upstream::light_cookie_ubo_bytes;
                 entries.push_back(group_entry);
                 continue;
             }
@@ -813,8 +814,8 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
             entries.push_back(group_entry);
             continue;
         }
-        const PinnedResource resource =
-            pinned_resource_for(state, mesh, binding.name, area_light_emission, material, pass);
+        const PinnedResource resource = pinned_resource_for(state, scene, mesh, binding.name,
+                                                            area_light_emission, material, pass);
         if (binding.kind == upstream::PinnedBindingKind::sampler ||
             binding.kind == upstream::PinnedBindingKind::samplerComparison) {
             group_entry.sampler = resource.sampler;
@@ -841,7 +842,7 @@ DawnDrawState& ensure_pinned_draw_bindings(DawnState& state, DawnMesh& mesh, std
     DawnDrawState& draw_state = mesh.pinned_states.try_emplace(material, state).first->second;
     std::vector<std::uint32_t> allocations;
 #if BBLITE_LIGHT_COOKIES
-    allocations.push_back(static_cast<std::uint32_t>(light_cookie_active_generation(state)));
+    allocations.push_back(light_cookie_generation(state, scene));
 #endif
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
     const auto rows = pbr_variant_rows(variant);
@@ -910,8 +911,9 @@ DawnDrawState& ensure_pinned_draw_bindings(DawnState& state, DawnMesh& mesh, std
     draw_state.group_key = variant;
     if (build_group)
         draw_state.group = build_pinned_draw_group(
-            state, mesh, variant, draw_state.mesh_uniforms, draw_state.material_uniforms, nullptr,
-            draw_state.mesh_opacity_uniforms, area_light_emission_of(draw_state), record, pass);
+            state, scene, mesh, variant, draw_state.mesh_uniforms, draw_state.material_uniforms,
+            nullptr, draw_state.mesh_opacity_uniforms, area_light_emission_of(draw_state), record,
+            pass);
     return draw_state;
 }
 
@@ -933,7 +935,7 @@ ensure_pinned_geometry_bindings(DawnState& state, DawnMesh& mesh, std::size_t va
         if (stale) {
             wgpuBindGroupRelease(existing->second.group);
             existing->second.group = build_pinned_draw_group(
-                state, mesh, variant, existing->second.mesh_uniforms,
+                state, scene, mesh, variant, existing->second.mesh_uniforms,
                 existing->second.material_uniforms, geometry_params,
                 existing->second.mesh_opacity_uniforms, area_light_emission_of(existing->second),
                 nullptr, nullptr, velocity);
@@ -963,7 +965,7 @@ ensure_pinned_geometry_bindings(DawnState& state, DawnMesh& mesh, std::size_t va
         draw_state.velocity_generation = velocity->generation;
 #endif
     draw_state.group = build_pinned_draw_group(
-        state, mesh, variant, draw_state.mesh_uniforms, draw_state.material_uniforms,
+        state, scene, mesh, variant, draw_state.mesh_uniforms, draw_state.material_uniforms,
         geometry_params, draw_state.mesh_opacity_uniforms, area_light_emission_of(draw_state),
         nullptr, nullptr, velocity);
     return mesh.pinned_geometry_states.emplace(variant, std::move(draw_state)).first->second;
@@ -1181,14 +1183,6 @@ WGPUBindGroup build_standard_draw_group(
         if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
             if (try_bind_volumetric_fog_uniform(state, binding.name, group_entry)) {
-                entries.push_back(group_entry);
-                continue;
-            }
-#endif
-#if BBLITE_LIGHT_COOKIES
-            if (binding.name == "lightCookies") {
-                group_entry.buffer = light_cookie_active_uniform_buffer(state);
-                group_entry.size = 5376u;
                 entries.push_back(group_entry);
                 continue;
             }

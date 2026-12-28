@@ -155,6 +155,7 @@ import {
 } from "./lowering/shadow-lowerer.js";
 import { csmStaticCacheHeader } from "./lowering/csm-static-cache.js";
 import { pinnedSurfaceHeader } from "./lowering/pinned-surface.js";
+import { lowerLightCookies } from "./lowering/light-cookie-lowerer.js";
 import { pinnedWorldTransformHeader } from "./lowering/pinned-world-transform.js";
 import {
     pinnedTaskTransmissionHeader,
@@ -1608,6 +1609,15 @@ ${lowerThinInstanceSync(context)}
             "upstream/src/clustered_light.cpp",
             () => lowerClusteredLights(context),
             "upstream/include/bblite/upstream/clustered_light.hpp",
+        );
+        emitReached(
+            "upstream/src/light_cookie.cpp",
+            () =>
+                lowerLightCookies(
+                    context,
+                    features.includes("renderer:floating-origin"),
+                ),
+            "upstream/include/bblite/upstream/light_cookie.hpp",
         );
         this.emitAnimationGroups(features, context, generated);
         this.emitAnimationProperty(features, context, options, generated);

@@ -501,8 +501,8 @@ GpuState::PinnedResolvedStage build_pinned_resolved_stage(const PinnedStageSlots
 } // namespace
 
 PinnedResource
-pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& name,
-                    [[maybe_unused]] std::size_t variant,
+pinned_resource_for(GpuState& state, [[maybe_unused]] const Scene& scene, const GpuMesh& mesh,
+                    const std::string& name, [[maybe_unused]] std::size_t variant,
                     // Which stage's texture list the name came from, and its index there:
                     // the pair that makes the group-2 fallback below a cached-row index.
                     [[maybe_unused]] bool fragment, [[maybe_unused]] std::size_t stage_slot,
@@ -597,7 +597,7 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
 #endif
 #if BBLITE_LIGHT_COOKIES
     case K::light_cookie: {
-        const auto [tex, samp] = light_cookie_active_texture(state);
+        const auto [tex, samp] = light_cookie_texture(state, scene);
         return {tex, samp};
     }
 #endif
@@ -1305,7 +1305,7 @@ void draw_pinned_variant(
 #endif
 #if BBLITE_LIGHT_COOKIES
         case K::light_cookies: {
-            const auto bytes = light_cookie_active_uniform_bytes(state);
+            const auto bytes = light_cookie_uniform_bytes(state, scene);
             return {bytes.data(), bytes.size()};
         }
 #endif
@@ -1363,16 +1363,16 @@ void draw_pinned_variant(
     const PinnedStageSlots& pinned_vertex = state.pinned_vertex_slots[pinned_variant];
     const PinnedStageSlots& pinned_fragment = state.pinned_fragment_slots[pinned_variant];
     const auto fragment_textures = [&](const std::string& name, std::size_t slot) {
-        const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant, true,
-                                                            slot, material, pass_matrices, false);
+        const PinnedResource resource = pinned_resource_for(
+            state, scene, mesh, name, pinned_variant, true, slot, material, pass_matrices, false);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
         };
     };
     const auto fragment_storage_textures = [&](const std::string& name, std::size_t slot) {
-        const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant, true,
-                                                            slot, material, pass_matrices, true);
+        const PinnedResource resource = pinned_resource_for(
+            state, scene, mesh, name, pinned_variant, true, slot, material, pass_matrices, true);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1393,7 +1393,7 @@ void draw_pinned_variant(
 #endif
 #if BBLITE_LIGHT_COOKIES
         case K::light_cookies:
-            return light_cookie_active_uniform_buffer(state);
+            return light_cookie_uniform_buffer(state, scene);
 #endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
         case K::clustered_light_params:
@@ -1451,7 +1451,7 @@ void draw_pinned_variant(
             return *velocity;
 #endif
         const PinnedResource resource = pinned_resource_for(
-            state, mesh, name, pinned_variant, false, slot, material, pass_matrices, false);
+            state, scene, mesh, name, pinned_variant, false, slot, material, pass_matrices, false);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1459,7 +1459,7 @@ void draw_pinned_variant(
     };
     const auto vertex_storage_textures = [&](const std::string& name, std::size_t slot) {
         const PinnedResource resource = pinned_resource_for(
-            state, mesh, name, pinned_variant, false, slot, material, pass_matrices, true);
+            state, scene, mesh, name, pinned_variant, false, slot, material, pass_matrices, true);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
