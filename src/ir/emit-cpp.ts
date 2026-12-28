@@ -9510,7 +9510,13 @@ class ProgramEmitter {
         return false;
     }
 
-    /** The body's statements, then its end: running off it returns undefined, which only a result that can hold undefined admits. */
+    /**
+     * The body's statements, then its end: running off it returns undefined,
+     * which only a result that can hold undefined admits. C++ makes a
+     * coroutine of a body that says `co_`, so that an async function's or a
+     * generator's ends in a `co_return` on every path: one that only throws
+     * would throw at its call.
+     */
     private bodyStatements(fn: IrFunction, scope: Scope): string[] {
         const statements = this.block(fn.body, scope);
         const prologue: string[] = [];
@@ -9525,12 +9531,22 @@ class ProgramEmitter {
         const lines = prologue.length
             ? prologue.concat(statements)
             : statements;
-        if (!mayFallThrough(fn.body)) return lines;
+        const unreached = scope.generator
+            ? ["co_return;"]
+            : scope.async
+              ? [
+                    `co_return bbl::js::Promise<${this.heldType(scope.result)}>();`,
+                ]
+              : [];
+        if (!mayFallThrough(fn.body))
+            return this.reachedStatements(fn.body).at(-1)?.kind === "return"
+                ? lines
+                : [...lines, ...unreached];
         const exit = scope.async ? "co_return" : "return";
         const end = scope.generator
             ? ["co_return;"]
             : scope.result === "void"
-              ? []
+              ? unreached
               : optionalOf(scope.result)?.absent === "undefined"
                 ? [`${exit} std::nullopt;`]
                 : !scope.stackResult && this.holdsUndefined(scope.result)
@@ -9539,6 +9555,7 @@ class ProgramEmitter {
                     ]
                   : [
                         'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
+                        ...unreached,
                     ];
         return [...lines, ...end];
     }
@@ -9621,12 +9638,7 @@ class ProgramEmitter {
         const inputs = this.inputNames(fn);
         return [
             `${this.coroutineHead(fn)} {`,
-            ...indent(
-                this.coroutineBody(
-                    this.functionBody(fn, scope),
-                    `co_return bbl::js::Promise<${this.heldType(scope.result)}>();`,
-                ),
-            ),
+            ...indent(this.functionBody(fn, scope)),
             "}",
             "",
             ...(this.storage.settled(fn)
@@ -9638,17 +9650,6 @@ class ProgramEmitter {
                       "",
                   ]),
         ];
-    }
-
-    /**
-     * A coroutine's body: C++ makes a coroutine of one that says `co_`, so
-     * that one that only throws, which would throw at its call, has `end`
-     * after it.
-     */
-    private coroutineBody(body: string[], end: string): string[] {
-        return body.some((line) => /\bco_(?:await|yield|return)\b/.test(line))
-            ? body
-            : [...body, end];
     }
 
     /**
@@ -9700,12 +9701,7 @@ class ProgramEmitter {
             : "bbl::ir::make_generator";
         return [
             `${iteratorType} ${coroutine}(${parameters.join(", ")}) {`,
-            ...indent(
-                this.coroutineBody(
-                    this.bodyStatements(fn, scope),
-                    "co_return;",
-                ),
-            ),
+            ...indent(this.bodyStatements(fn, scope)),
             "}",
             "",
             `${this.functionHead(fn)} {`,

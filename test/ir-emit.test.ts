@@ -6333,3 +6333,69 @@ for (const fn of fns) console.log(apply(fn, 3));`;
     assert.doesNotMatch(cpp, /\bconst char f\d+_\w+_tag/);
     return expectNodeOutput(t, "tagged-closure-non-const-tag", cpp, source);
 });
+
+test("a defaulted parameter takes its default for a property a parsed document lacks, as Node does", (t) => {
+    const source = `interface S { v?: boolean; n?: number; s?: string; list?: number[] }
+function flag(on = true): boolean { return on; }
+function maybe(on: boolean | undefined = true): string { return String(on); }
+function num(a = 4): number { return a; }
+function str(a = "d"): string { return a; }
+function count(list: number[] = [1, 2]): number { return list.length; }
+function wide(a: string | number = "w"): string { return typeof a + a; }
+class K { constructor(public t = "dflt", public z = 3) {} show(n = 5): string { return this.t + this.z + n; } }
+const arrow = (a = "arrow"): string => a;
+const pick: ((a?: string) => string)[] = [str, arrow];
+function read(text: string): void {
+    const o: S = JSON.parse(text);
+    const k = new K(o.s, o.n);
+    console.log(flag(o.v), maybe(o.v), num(o.n), str(o.s), count(o.list), wide(o.s), k.show(o.n), arrow(o.s), pick.map((f) => f(o.s)).join());
+}
+read(String("{}"));
+read(String('{"v":false,"n":0,"s":"","list":[]}'));
+const rows: S[] = JSON.parse(String('[{},{"n":7}]'));
+console.log(rows.map((row) => num(row.n)).join());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "defaults-document.ts",
+    });
+    return expectNodeOutput(t, "defaults-document", cpp, source);
+});
+
+test("a defaulted parameter takes its default for a value of several kinds that is undefined, as Node does", (t) => {
+    const source = `function str(a: string | null | undefined = "d"): string { return String(a); }
+function mix(a: string | number | undefined = "m"): string { return String(a); }
+function narrow(a: string | number = "n"): string { return String(a); }
+function run(pick: number): void {
+    let u: string | null | undefined;
+    if (pick > 0) u = pick > 1 ? null : "x";
+    let v: string | number | undefined;
+    if (pick > 0) v = pick > 1 ? 1 : "y";
+    console.log(str(u), mix(v), narrow(v));
+}
+for (let i = 0; i < 3; i++) run(i);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "defaults-variant.ts",
+    });
+    return expectNodeOutput(t, "defaults-variant", cpp, source);
+});
+
+test("an async function or a generator that only throws throws from its coroutine, whatever its message says, as Node does", async (t) => {
+    const source = `const caught: string[] = [];
+async function f(): Promise<number> { throw new Error("say co_await now"); }
+async function g(): Promise<number> { throw new Error("plain"); }
+async function pick(n: number): Promise<number> { if (n > 1) { throw new Error("co_return " + n); } else { throw new Error("co_yield"); } }
+f().catch((e: Error) => caught.push(e.message));
+g().catch((e: Error) => caught.push(e.message));
+pick(1).catch((e: Error) => caught.push(e.message));
+pick(2).catch((e: Error) => caught.push(e.message));
+function* gen(): Generator<number> { throw new Error("co_yield in a text"); }
+const it = gen();
+console.log("made");
+try { it.next(); } catch (e) { console.log((e as Error).message); }
+Promise.resolve().then(() => 0).then(() => 0).then(() => console.log(caught.join()));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "throwing-coroutine.ts",
+    });
+    return expectNodeOutput(t, "throwing-coroutine", cpp, source, {
+        settled: true,
+    });
+});
