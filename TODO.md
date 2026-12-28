@@ -17,3 +17,8 @@
 - [ ] Measure large style, text and object-copy workloads before batching style-observer retirement, narrowing text invalidation or bulk-inserting keys (`OwnKeys`).
 - [ ] Give the window and UI native fixtures a common host, then one runner for their element-lifetime checks (`test/fixtures/ui-let-go.hpp`).
 - [ ] Read the instance lanes a shader follows from parsed WGSL that keeps the program's names, not from patterns.
+- [ ] Load, in glTF files read from run-time bytes, the skins, animations, compressed geometry, KTX2 images, instancing, lights, variants, material layers and external buffers they refuse.
+- [ ] Export thin instances, animation groups, material layers and GPU-only textures from `exportSceneAsGlb`, which refuses them.
+- [ ] Lower the material-object translator and the record libraries (sound, text, navigation, splat stream, mesh LoD) through the IR instead of `src/lowering`'s own TypeScript-to-C++ translation.
+- [ ] Recycle material and frame-task records once no program value, engine record or backend cache names them ([ownership](docs/architecture.md#runtime-and-memory)).
+- [ ] Patch LabSound so that `loop`, `loopStart` and `loopEnd` can change on a playing buffer source.
