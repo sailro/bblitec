@@ -36,7 +36,10 @@ export class VatLowerer {
         prepared?: boolean;
     }): LoweredSource {
         const file = this.context.sourceFile(VAT_MODULE);
-        const defaultFrameRate = this.pinnedDefaultFrameRate(file);
+        const defaultFrameRate = this.context.pinnedNumber(
+            file,
+            "DEFAULT_FRAME_RATE",
+        );
         // The per-clip bake loop `bake_vat` restates: the empty-clip refusal,
         // the palette read, the row block per clip, and the rows themselves.
         this.assertInventory(
@@ -1081,22 +1084,5 @@ ${expand}
             "the emitted VAT bake restates a body",
             expected,
         );
-    }
-
-    private pinnedDefaultFrameRate(file: ts.SourceFile): number {
-        const declaration = this.context.findNodes(
-            file,
-            (node): node is ts.VariableDeclaration =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === "DEFAULT_FRAME_RATE",
-        )[0];
-        if (!declaration?.initializer) {
-            this.context.contractError(
-                file,
-                "Expected DEFAULT_FRAME_RATE in the VAT baker.",
-            );
-        }
-        return this.context.numericValue(declaration.initializer, file);
     }
 }

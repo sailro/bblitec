@@ -301,19 +301,14 @@ export class CameraLowerer {
     private lowerArcRotateFactoryBody(): string {
         const modulePath = "src/camera/arc-rotate.ts";
         const symbolName = "createArcRotateCamera";
-        const { file, declaration } = this.context.functionDeclaration(
+        const { declaration } = this.context.functionDeclaration(
             modulePath,
             symbolName,
         );
         const upVector = this.readPinnedUpVector();
         const camera = this.context.objectInitializer(declaration, "cam");
         const number = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         return `namespace bbl {
 
 CameraHandle create_arc_rotate_camera(
@@ -798,12 +793,7 @@ ${invalidation}
         );
         const camera = this.context.objectInitializer(declaration, "cam");
         const number = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         return {
             modulePath,
             symbolName,

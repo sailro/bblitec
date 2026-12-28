@@ -36,6 +36,12 @@ export function sourceLocation(node: ts.Node): SourceLocation {
     };
 }
 
+/** The refusal every contract states: the pinned location, then the message. */
+export function contractError(node: ts.Node, message: string): never {
+    const { file, line, character } = sourceLocation(node);
+    throw new Error(`${file.fileName}:${line}:${character}: ${message}`);
+}
+
 let kindNames: Map<number, string> | undefined;
 
 /**

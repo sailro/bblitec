@@ -105,8 +105,23 @@ function assertFullscreenEffectContract(
         contract.modulePath,
         contract.taskSymbol,
     ).declaration;
-    const draw = context.findNodes(
+    assertFullscreenDraw(
+        context,
         task,
+        `${contract.label} task`,
+        contract.label,
+    );
+}
+
+/** The scope records one `draw`, of the three fullscreen vertices. */
+function assertFullscreenDraw(
+    context: LoweringContext,
+    scope: ts.Node,
+    owner: string,
+    label: string,
+): void {
+    const draw = context.findNodes(
+        scope,
         (node): node is ts.CallExpression =>
             ts.isCallExpression(node) &&
             ts.isPropertyAccessExpression(node.expression) &&
@@ -114,14 +129,14 @@ function assertFullscreenEffectContract(
     )[0];
     if (!draw || draw.arguments.length !== 1) {
         context.contractError(
-            task,
-            `Pinned ${contract.label} task no longer records one draw call.`,
+            scope,
+            `Pinned ${owner} no longer records one draw call.`,
         );
     }
     context.assertExpressionShape(
         draw.arguments[0]!,
         "3",
-        `${contract.label} fullscreen vertex count`,
+        `${label} fullscreen vertex count`,
     );
 }
 
@@ -829,23 +844,11 @@ TextureSamplerState effect_texture_sampler() {
 
         // The shared contract checks the task; the classic module also owns
         // a registered renderer with the same fullscreen draw.
-        const draw = this.context.findNodes(
+        assertFullscreenDraw(
+            this.context,
             renderer,
-            (node): node is ts.CallExpression =>
-                ts.isCallExpression(node) &&
-                ts.isPropertyAccessExpression(node.expression) &&
-                node.expression.name.text === "draw",
-        )[0];
-        if (!draw || draw.arguments.length !== 1) {
-            this.context.contractError(
-                renderer,
-                "Pinned createEffectRenderer no longer records one draw call.",
-            );
-        }
-        this.context.assertExpressionShape(
-            draw.arguments[0]!,
-            "3",
-            "createEffectRenderer fullscreen vertex count",
+            "createEffectRenderer",
+            "createEffectRenderer",
         );
     }
 }

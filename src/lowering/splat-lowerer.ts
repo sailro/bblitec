@@ -739,6 +739,23 @@ ${body}
         return lowerer.statement(loop, "    ").join("\n");
     }
 
+    /** The arrow `buildGaussianSplattingRenderable` assigns its `update` hook. */
+    private updateHook(file: ts.SourceFile): ts.ArrowFunction | undefined {
+        return this.context.findNodes(
+            file,
+            (
+                node,
+            ): node is ts.VariableDeclaration & {
+                initializer: ts.ArrowFunction;
+            } =>
+                ts.isVariableDeclaration(node) &&
+                ts.isIdentifier(node.name) &&
+                node.name.text === "update" &&
+                node.initializer !== undefined &&
+                ts.isArrowFunction(node.initializer),
+        )[0]?.initializer;
+    }
+
     /**
      * The pinned `update` hook's UBO half.
      *
@@ -755,19 +772,7 @@ ${body}
      */
     private lowerUniformWriter(): string {
         const file = this.context.sourceFile(this.pipelineModule);
-        const update = this.context.findNodes(
-            file,
-            (
-                node,
-            ): node is ts.VariableDeclaration & {
-                initializer: ts.ArrowFunction;
-            } =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === "update" &&
-                node.initializer !== undefined &&
-                ts.isArrowFunction(node.initializer),
-        )[0]?.initializer;
+        const update = this.updateHook(file);
         if (!update || !ts.isBlock(update.body)) {
             return this.context.contractError(
                 file,
@@ -836,19 +841,7 @@ ${body}
      */
     private lowerUpdateGuard(): string {
         const file = this.context.sourceFile(this.pipelineModule);
-        const update = this.context.findNodes(
-            file,
-            (
-                node,
-            ): node is ts.VariableDeclaration & {
-                initializer: ts.ArrowFunction;
-            } =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === "update" &&
-                node.initializer !== undefined &&
-                ts.isArrowFunction(node.initializer),
-        )[0]?.initializer;
+        const update = this.updateHook(file);
         const statements =
             update && ts.isBlock(update.body) ? update.body.statements : [];
         const camera = statements[0];

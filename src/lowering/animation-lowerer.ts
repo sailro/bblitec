@@ -309,22 +309,9 @@ export class AnimationLowerer {
             "engine || !group._stopped || !group._gltfMixer",
             "glTF stopped-group seek guard",
         );
-        const defaultFrameRateDeclaration = this.context.findNodes(
+        const defaultFrameRate = this.context.pinnedNumber(
             groupFile,
-            (node): node is ts.VariableDeclaration =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === "DEFAULT_FRAME_RATE",
-        )[0];
-        if (!defaultFrameRateDeclaration?.initializer) {
-            this.context.contractError(
-                goToFrame,
-                "Expected DEFAULT_FRAME_RATE for glTF seeking.",
-            );
-        }
-        const defaultFrameRate = this.context.numericValue(
-            defaultFrameRateDeclaration.initializer,
-            groupFile,
+            "DEFAULT_FRAME_RATE",
         );
         const loopWriter = `void set_animation_loop(
     Engine& engine,

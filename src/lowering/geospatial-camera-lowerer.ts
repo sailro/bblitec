@@ -707,12 +707,7 @@ export class GeospatialCameraLowerer {
         }
         const camera = this.context.objectInitializer(declaration, "cam");
         const scalar = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         const lowerer = new PinnedNumericLowerer(file, {
             bindings: new Map<string, PinnedBinding>([
                 ...this.constantBindings(),

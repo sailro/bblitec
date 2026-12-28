@@ -219,22 +219,12 @@ export function particleBillboardPresentation(
     const visibleCpp = lowerer.expression(
         context.propertyInitializer(systemOptions, "visible"),
     );
-    const sortDistanceAssignments = context.findNodes(
-        declaration,
-        (node): node is ts.BinaryExpression =>
-            ts.isBinaryExpression(node) &&
-            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-            ts.isPropertyAccessExpression(node.left) &&
-            node.left.name.text === "_sortDistance",
-    );
-    if (sortDistanceAssignments.length !== 1) {
-        context.contractError(
-            declaration,
-            "Expected createParticleBillboard to assign billboard._sortDistance once.",
-        );
-    }
     const sortDistanceCpp = lowerer.expression(
-        sortDistanceAssignments[0]!.right,
+        context.soleMemberAssignment(
+            declaration,
+            "_sortDistance",
+            "Expected createParticleBillboard to assign billboard._sortDistance once.",
+        ).right,
     );
     const depthCompareIfs = context.findNodes(
         declaration,

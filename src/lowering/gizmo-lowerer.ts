@@ -79,7 +79,7 @@ import {
 } from "./pinned-gizmo-geometry.js";
 import { lowerComputeAabb } from "./pinned-compute-aabb.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, sameSyntax } from "../compiler/syntax.js";
 import { transformNodeDefaults } from "../pinned-mesh-defaults.js";
 
 const UTILITY_MODULE = "src/gizmo/utility-layer.ts";
@@ -1732,16 +1732,12 @@ EditGizmoHandle push_edit_gizmo(
         // Every one of the four attaches the same way upstream -- bind the
         // node, enable the drag -- so one generated entry point serves all
         // four, and a pin that changed one of the bodies fails here.
-        const attachBodies = EDIT_MODULES.map(({ modulePath, attach }) =>
-            this.context
-                .functionDeclaration(modulePath, attach)
-                .declaration.body!.getText(this.context.sourceFile(modulePath)),
+        const [firstAttach, ...otherAttaches] = EDIT_MODULES.map(
+            ({ modulePath, attach }) =>
+                this.context.functionDeclaration(modulePath, attach).declaration
+                    .body!,
         );
-        if (
-            new Set(
-                attachBodies.map((body) => body.replace(/\s+/g, " ").trim()),
-            ).size !== 1
-        ) {
+        if (!otherAttaches.every((body) => sameSyntax(body, firstAttach!))) {
             this.context.contractError(
                 this.context.functionDeclaration(
                     AXIS_DRAG_MODULE,
