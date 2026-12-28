@@ -83,6 +83,7 @@ import {
     JS_BITWISE_FUNCTIONS,
     jsBitwiseCall,
     jsBitwiseNotCall,
+    jsToInt32Call,
     jsToUint32Call,
 } from "./pinned-operators.js";
 import {
@@ -3164,11 +3165,13 @@ export class PinnedNumericLowerer {
         if (element === "float") return `static_cast<float>(${text})`;
         // A `Uint32Array`/`Uint8Array` store is ECMAScript ToUint32/ToUint8:
         // it truncates toward zero and wraps modulo 2^32/256, and NaN and the
-        // infinities store 0. A `static_cast` agrees inside the range and is
-        // undefined outside it -- a cluster mask's bit 31 arrives as a
-        // negative int32 -- so the conversion is the spec's rather than the
-        // language's. A bitwise lane converts from its own 32 bits.
+        // infinities store 0; an `Int32Array` store is ToInt32 likewise. A
+        // `static_cast` agrees inside the range and is undefined outside it --
+        // a cluster mask's bit 31 arrives as a negative int32 -- so the
+        // conversion is the spec's rather than the language's. A bitwise lane
+        // converts from its own 32 bits.
         if (element === "std::uint32_t") return jsToUint32Call(text);
+        if (element === "std::int32_t") return jsToInt32Call(text);
         if (element === "std::uint8_t") return jsToUint8(text);
         return text;
     }

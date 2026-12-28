@@ -1717,3 +1717,50 @@ test("an unannotated object literal takes the record its contextual type names",
         /use\(PbrLightPaths\{std::vector<std::string>\(scan\.single\), scan\.multi\}\);/,
     );
 });
+
+test("an Int32Array store converts as JavaScript does", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const stored = [2 ** 31, NaN, -1.75, 2 ** 32 + 5, -Infinity];
+    const cells = Int32Array.from(stored);
+    runGeneratedProgram(
+        tools,
+        "pinned-numeric-int32-store",
+        `#include <bblite/js_data.hpp>
+        #include <cassert>
+        void store(std::vector<std::int32_t>& cells, double index, double value) {
+            ${lower("cells[index] = value;", [
+                ["cells", { cpp: "cells", type: "i32" }],
+                ["index", { cpp: "index", type: "scalar" }],
+                ["value", { cpp: "value", type: "scalar" }],
+            ])}
+        }
+        int main() {
+            std::vector<std::int32_t> cells(${cells.length});
+            const double infinity = std::numeric_limits<double>::infinity();
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const std::vector<double> stored{${stored
+                .map((value) =>
+                    Number.isNaN(value)
+                        ? "nan"
+                        : value === -Infinity
+                          ? "-infinity"
+                          : value.toFixed(2),
+                )
+                .join(", ")}};
+            for (std::size_t index = 0; index < stored.size(); ++index)
+                store(cells, static_cast<double>(index), stored[index]);
+            assert((cells == std::vector<std::int32_t>{${[...cells]
+                .map((cell) =>
+                    cell === -(2 ** 31)
+                        ? "std::numeric_limits<std::int32_t>::min()"
+                        : String(cell),
+                )
+                .join(", ")}}));
+        }`,
+        { flags: ["/O2"], expectedOutput: "" },
+    );
+});
