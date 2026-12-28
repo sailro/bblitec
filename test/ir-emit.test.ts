@@ -4021,7 +4021,7 @@ console.log(
     assert.match(cpp, /bbl::ir::native_set_from_range</);
     assert.match(cpp, /bbl::ir::native_set_from_projected</);
     assert.match(cpp, /bbl::ir::native_set_from_iterable</);
-    assert.match(cpp, /bbl::ir::native_set_values_iterator\(/);
+    assert.match(cpp, /bbl::ir::collection_iterator\(/);
     return expectNodeOutput(t, "native-sets-extended", cpp, source);
 });
 
@@ -5590,7 +5590,7 @@ for (const { name, value } of uniforms)
     );
     assert.match(
         cpp,
-        /js::Array<double>\(bbl::js::array_from_length\(16\.0\)\)/,
+        /js::Array<double>\(bbl::js::array_length_value\(16\.0\)\)/,
     );
     assert.doesNotMatch(cpp, /js::Array<std::(?:optional|variant)</);
 });
