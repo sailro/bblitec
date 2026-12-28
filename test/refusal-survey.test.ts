@@ -17,9 +17,12 @@ test("a survey collects each program's refusals in a child process", async (t) =
     const compiling = join(root, "compiling.ts");
     writeFileSync(compiling, "console.log([1, 2, 3].length);\n");
     const directory = join(root, "out");
-    const inventory = (): InventoryReport & {
-        measured: { runs: { entry: string; outcome: string }[] };
-    } => JSON.parse(readFileSync(join(directory, "inventory.json"), "utf8"));
+    const inventory = () =>
+        JSON.parse(
+            readFileSync(join(directory, "inventory.json"), "utf8"),
+        ) as InventoryReport & {
+            measured: { runs: { entry: string; outcome: string }[] };
+        };
     const survey = (previousPath?: string): Promise<readonly string[]> =>
         surveyRefusals({
             programs: [refusing, compiling],
