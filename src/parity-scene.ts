@@ -34,9 +34,10 @@ import {
     AD_HOC_SOURCE_FLAGS,
     MEASURE_FLAGS,
     flagNumber,
-    flagsOutsideSpec,
-    mergeFlagSpecs,
     parseFlags,
+    type CommandMode,
+    modeFlags,
+    selectMode,
 } from "./tooling/flags.js";
 import {
     NATIVE_BACKENDS,
@@ -174,50 +175,62 @@ export function withoutVariable(
     return without === "ground" ? "BBLITE_GROUND" : "BBLITE_BACKGROUND";
 }
 
-/**
- * Per-mode flag tables for `scene -- parity`. The union `PARITY_FLAGS`
- * parses the command line and the dispatcher prints each mode beside it;
- * cross-mode rejections derive from `flagsOutsideSpec` against these tables.
- */
-export const PARITY_MODE_SPECS = {
-    gate: {
-        value: [...MEASURE_FLAGS.value, "--without", "--actual"],
-        boolean: [
-            ...MEASURE_FLAGS.boolean,
-            "--recapture-reference",
-            "--no-fail",
-        ],
+/** The questions `parity` answers, each with the flags it accepts. */
+export const PARITY_MODES = [
+    {
+        name: "gate (default)",
+        flags: {
+            value: [...MEASURE_FLAGS.value, "--without", "--actual"],
+            boolean: [
+                ...MEASURE_FLAGS.boolean,
+                "--recapture-reference",
+                "--no-fail",
+            ],
+        },
+        summary:
+            "golden vs native MAD gate and backend differential (--without ground|background, --actual <png>)",
     },
-    runs: {
-        value: [...MEASURE_FLAGS.value, "--runs"],
-        boolean: [...MEASURE_FLAGS.boolean, "--single-sample"],
+    {
+        name: "--runs",
+        trigger: "--runs",
+        flags: {
+            value: [...MEASURE_FLAGS.value, "--runs"],
+            boolean: [...MEASURE_FLAGS.boolean, "--single-sample"],
+        },
+        summary:
+            "re-render native N times for wobble stability (--single-sample)",
     },
-    geometry: {
-        value: [...MEASURE_FLAGS.value],
-        boolean: [
-            ...MEASURE_FLAGS.boolean,
-            "--geometry",
-            "--recapture-reference",
-        ],
+    {
+        name: "--geometry",
+        trigger: "--geometry",
+        flags: {
+            value: [...MEASURE_FLAGS.value],
+            boolean: [
+                ...MEASURE_FLAGS.boolean,
+                "--geometry",
+                "--recapture-reference",
+            ],
+        },
+        summary: "render and compare the impostor copy tasks",
     },
-    attribute: {
-        value: [...MEASURE_FLAGS.value],
-        boolean: [
-            ...MEASURE_FLAGS.boolean,
-            "--attribute",
-            "--recapture-reference",
-            "--no-fail",
-        ],
+    {
+        name: "--attribute",
+        trigger: "--attribute",
+        flags: {
+            value: [...MEASURE_FLAGS.value],
+            boolean: [
+                ...MEASURE_FLAGS.boolean,
+                "--attribute",
+                "--recapture-reference",
+                "--no-fail",
+            ],
+        },
+        summary: "render the draw-id attribution twin",
     },
-} as const satisfies Record<string, FlagSpec>;
+] as const satisfies readonly CommandMode[];
 
 /** The parity flags, shared with the dispatcher's usage text. */
-export const PARITY_FLAGS: FlagSpec = mergeFlagSpecs([
-    PARITY_MODE_SPECS.gate,
-    PARITY_MODE_SPECS.runs,
-    PARITY_MODE_SPECS.geometry,
-    PARITY_MODE_SPECS.attribute,
-]);
+export const PARITY_FLAGS: FlagSpec = modeFlags(PARITY_MODES);
 
 /** Refuse `present` flags beside `mode`, naming why they cannot compose. */
 function refuseBeside(
@@ -233,25 +246,12 @@ function refuseBeside(
     }
 }
 
-function refuseOutsideMode(
-    mode: string,
-    parsed: ParsedFlags,
-    spec: FlagSpec,
-    reason: string,
-): void {
-    const dropped = flagsOutsideSpec(parsed, spec);
-    if (dropped.length > 0) {
-        throw new Error(
-            `parity: ${mode} does not compose with ${dropped.join(", ")}: ${reason}`,
-        );
-    }
-}
-
 export function parseParityArguments(rest: readonly string[]): ParityArguments {
     return parityArgumentsFrom(parseFlags(rest, PARITY_FLAGS, "parity"));
 }
 
 export function parityArgumentsFrom(parsed: ParsedFlags): ParityArguments {
+    selectMode("parity", parsed, PARITY_MODES);
     const backendValue = parsed.values.get("--backend");
     const backend =
         backendValue === undefined
@@ -288,46 +288,6 @@ export function parityArgumentsFrom(parsed: ParsedFlags): ParityArguments {
         recaptureReference: parsed.flags.has("--recapture-reference"),
         noFail: parsed.flags.has("--no-fail"),
     };
-    const modes = [
-        ["--runs", result.runs !== undefined],
-        ["--geometry", result.geometry],
-        ["--attribute", result.attribute],
-    ] as const;
-    const selected = modes.filter(([, set]) => set).map(([flag]) => flag);
-    if (selected.length > 1) {
-        throw new Error(
-            `parity: ${selected.join(" and ")} are separate modes; run them separately.`,
-        );
-    }
-    if (result.singleSample && result.runs === undefined) {
-        throw new Error(
-            "parity: --single-sample is a stability measurement; pass --runs N beside it.",
-        );
-    }
-    if (result.runs !== undefined) {
-        refuseOutsideMode(
-            "--runs",
-            parsed,
-            PARITY_MODE_SPECS.runs,
-            "the runs re-render the native side against the golden as it stands and gate nothing.",
-        );
-    }
-    if (result.geometry) {
-        refuseOutsideMode(
-            "--geometry",
-            parsed,
-            PARITY_MODE_SPECS.geometry,
-            "the copy tasks are rendered and measured alone and gate nothing.",
-        );
-    }
-    if (result.attribute) {
-        refuseOutsideMode(
-            "--attribute",
-            parsed,
-            PARITY_MODE_SPECS.attribute,
-            "the instrumented twin must render the attribution buffers itself.",
-        );
-    }
     if (result.without !== undefined) {
         // The suppression flags are read by the native GPU frame options,
         // and the experiment is native-versus-unchanged-golden; each of

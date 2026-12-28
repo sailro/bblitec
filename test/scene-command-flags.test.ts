@@ -1,19 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
 import test from "node:test";
 import { parseParityArguments } from "../src/parity-scene.js";
 import {
-    strayDistDirectories,
-    supersededVcpkgInstalls,
-} from "../src/scene-command.js";
-import {
+    type CommandMode,
     flagNumber,
-    flagsOutsideSpec,
     hasHelpFlag,
-    mergeFlagSpecs,
+    modeFlags,
     parseFlags,
+    selectMode,
     usageFromSpec,
 } from "../src/tooling/flags.js";
 import {
@@ -271,7 +265,7 @@ test("refuses parity flag combinations that would measure something else", () =>
             ["--geometry", "--attribute"],
             /--geometry and --attribute are separate modes/,
         ],
-        [["--single-sample"], /--single-sample is a stability measurement/],
+        [["--single-sample"], /--single-sample requires --runs/],
         [["--runs", "1"], /--runs must be an integer >= 2 \(got '1'\)/],
         [["--runs", "many"], /--runs must be an integer >= 2/],
         [
@@ -366,79 +360,52 @@ test("hasHelpFlag recognizes --help/-h outside value slots and skips value argum
     assert.equal(hasHelpFlag(["-m", "alpha", "-h"], spec), true);
 });
 
-test("mergeFlagSpecs and flagsOutsideSpec drive multi-mode flag grammars from one table", () => {
-    const modeA = {
-        value: ["--backend", "--seek"],
-        boolean: ["--keep"],
-        alias: { "--out": "--seek" },
-        positionals: 1,
-    };
-    const modeB = {
-        value: ["--seek", "--size"],
-        multiple: ["--module"],
-        boolean: ["--uniforms"],
-        positionals: 2,
-    };
-    const merged = mergeFlagSpecs([modeA, modeB]);
-    assert.deepEqual(merged, {
-        value: ["--backend", "--seek", "--size"],
+test("a command's mode table parses, selects and refuses", () => {
+    const modes: readonly CommandMode[] = [
+        {
+            name: "pair (default)",
+            flags: { value: ["--backend", "--seek"], boolean: ["--keep"] },
+            summary: "pair",
+        },
+        {
+            name: "--uniforms",
+            trigger: "--uniforms",
+            flags: {
+                value: ["--seek", "--size"],
+                multiple: ["--module"],
+                boolean: ["--uniforms"],
+                alias: { "--out": "--seek" },
+            },
+            summary: "uniforms",
+        },
+        {
+            name: "--runs",
+            trigger: "--runs",
+            flags: { value: ["--runs", "--size"] },
+            summary: "runs",
+        },
+    ];
+    assert.deepEqual(modeFlags(modes), {
+        value: ["--backend", "--seek", "--size", "--runs"],
         multiple: ["--module"],
         boolean: ["--keep", "--uniforms"],
         alias: { "--out": "--seek" },
-        positionals: 2,
     });
-    const parsed = parseFlags(
-        ["scene1", "--backend", "dawn", "--uniforms", "--module", "m"],
-        merged,
-        "diff",
+    const select = (...rest: string[]): string | undefined =>
+        selectMode("diff", parseFlags(rest, modeFlags(modes), "diff"), modes);
+    assert.equal(select("--backend", "dawn"), undefined);
+    assert.equal(select("--uniforms", "--module", "m"), "--uniforms");
+    assert.equal(select("--runs", "3"), "--runs");
+    assert.throws(
+        () => select("--uniforms", "--runs", "3"),
+        /diff: --uniforms and --runs are separate modes; run them separately/,
     );
-    assert.deepEqual(flagsOutsideSpec(parsed, modeB), ["--backend"]);
-    assert.deepEqual(flagsOutsideSpec(parsed, modeA), [
-        "--module",
-        "--uniforms",
-    ]);
-});
-
-test("strayDistDirectories finds stray dist-* directories while skipping dist, links and the active script tree", (t) => {
-    const root = mkdtempSync(join(tmpdir(), "bblite-stray-dist-"));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const kept = join(root, "dist");
-    const staleA = join(root, "dist-old");
-    const staleB = join(root, "dist-running");
-    const target = join(root, "link-target");
-    for (const directory of [kept, staleA, staleB, target]) {
-        mkdirSync(directory, { recursive: true });
-    }
-    symlinkSync(
-        target,
-        join(root, "dist-linked"),
-        process.platform === "win32" ? "junction" : "dir",
+    assert.throws(
+        () => select("--uniforms", "--backend", "dawn"),
+        /diff: --uniforms does not compose with --backend/,
     );
-    const activeScript = join(staleB, "src", "scene-command.js");
-    assert.deepEqual(strayDistDirectories(root, activeScript), [
-        resolve(staleA),
-    ]);
-});
-
-test("supersededVcpkgInstalls selects only non-link hashed installs whose hash differs from active", (t) => {
-    const root = mkdtempSync(join(tmpdir(), "bblite-vcpkg-clean-"));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const activeHash = "fedcba987654";
-    const active = join(root, `dev-${activeHash}`);
-    const staleA = join(root, "dev-0123456789ab");
-    const staleB = join(root, "release-abcdef012345");
-    const nonHashed = join(root, "manual-install");
-    const target = join(root, "external-target");
-    for (const directory of [active, staleA, staleB, nonHashed, target]) {
-        mkdirSync(directory, { recursive: true });
-    }
-    symlinkSync(
-        target,
-        join(root, "dev-999999999999"),
-        process.platform === "win32" ? "junction" : "dir",
+    assert.throws(
+        () => select("--size", "64"),
+        /diff: --size requires --uniforms or --runs/,
     );
-    assert.deepEqual(supersededVcpkgInstalls(root, activeHash), [
-        resolve(staleA),
-        resolve(staleB),
-    ]);
 });

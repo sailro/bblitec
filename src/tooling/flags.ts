@@ -73,12 +73,8 @@ export function hasHelpFlag(args: readonly string[], spec?: FlagSpec): boolean {
     return false;
 }
 
-/**
- * Combine per-mode `FlagSpec`s into one union spec while keeping each
- * flag's first-seen order, so multi-mode commands define their modes once
- * and derive both parsing and usage from the same tables.
- */
-export function mergeFlagSpecs(specs: readonly FlagSpec[]): FlagSpec {
+/** The union of `specs`, each flag at its first-seen place. */
+function mergeFlagSpecs(specs: readonly FlagSpec[]): FlagSpec {
     const value: string[] = [];
     const multiple: string[] = [];
     const boolean: string[] = [];
@@ -110,15 +106,63 @@ export function mergeFlagSpecs(specs: readonly FlagSpec[]): FlagSpec {
     };
 }
 
+/** One mode of a multi-mode command. */
+export interface CommandMode {
+    name: string;
+    /** The flag that selects the mode; the one mode without it is the default. */
+    trigger?: string;
+    /** Everything the mode accepts, its trigger included. */
+    flags: FlagSpec;
+    summary: string;
+}
+
+/** The flags a multi-mode command parses: every mode's own. */
+export function modeFlags(modes: readonly CommandMode[]): FlagSpec {
+    return mergeFlagSpecs(modes.map((mode) => mode.flags));
+}
+
 /**
- * Flags present in `parsed` that are not part of `spec` — used by
- * multi-mode commands to refuse cross-mode flags from the mode's own
- * `FlagSpec` instead of maintaining a parallel exclusion list.
+ * The trigger of the mode an invocation selects from its command's table,
+ * undefined for the default mode. Two triggers, or a flag the selected mode
+ * does not list, refuse: the run would answer another question than the one
+ * asked.
  */
-export function flagsOutsideSpec(
+export function selectMode<Trigger extends string>(
+    command: string,
     parsed: ParsedFlags,
-    spec: FlagSpec,
-): string[] {
+    modes: readonly (CommandMode & { trigger?: Trigger })[],
+): Trigger | undefined {
+    const present = (flag: string): boolean =>
+        parsed.flags.has(flag) || parsed.values.has(flag);
+    const selected = modes.filter(
+        ({ trigger }) => trigger !== undefined && present(trigger),
+    );
+    if (selected.length > 1)
+        throw new Error(
+            `${command}: ${selected.map(({ trigger }) => trigger).join(" and ")} are separate modes; run them separately.`,
+        );
+    const mode =
+        selected[0] ?? modes.find(({ trigger }) => trigger === undefined);
+    if (mode === undefined)
+        throw new Error(`${command}: its mode table has no default mode.`);
+    const [outside] = flagsOutsideSpec(parsed, mode.flags);
+    if (outside === undefined) return mode.trigger;
+    if (mode.trigger !== undefined)
+        throw new Error(
+            `${command}: ${mode.trigger} does not compose with ${outside}.`,
+        );
+    const owners = modes.filter(({ flags }) =>
+        [flags.value, flags.multiple, flags.boolean].some((names) =>
+            names?.includes(outside),
+        ),
+    );
+    throw new Error(
+        `${command}: ${outside} requires ${owners.map(({ trigger }) => trigger).join(" or ")}.`,
+    );
+}
+
+/** Flags present in `parsed` that `spec` does not list. */
+function flagsOutsideSpec(parsed: ParsedFlags, spec: FlagSpec): string[] {
     const disallowed: string[] = [];
     for (const name of parsed.values.keys()) {
         if (!spec.value?.includes(name)) disallowed.push(name);

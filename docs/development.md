@@ -239,7 +239,8 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 
 ## Native builds
 
-- `--backend sdl_gpu|dawn|both` (default both; `BBLITE_BACKEND`), `--compiler auto|clangcl|msvc` (`BBLITE_DEV_COMPILER`),
+- `build`, `process` and `validate` take `--backend sdl_gpu|dawn|both` (default both; `BBLITE_BACKEND`) and
+  `--compiler auto|clangcl|msvc` (`BBLITE_DEV_COMPILER`),
   `BBLITE_CMAKE_GENERATOR`.
 - CMake presets live in [`native/CMakePresets.json`](../native/CMakePresets.json): `dev`/`dev-sdl`/`dev-dawn`,
   minimal-size `min-sdl`/`min-sdl-audio-gamepad`/`min-dawn`, and sanitizer presets `dev-asan-win`,
@@ -289,7 +290,7 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 
 ## Shader compilation
 
-- `process --shader d3d12|vulkan|metal|all|reflection`; default is the host target, or `reflection` for Dawn-only builds.
+- `process` and `validate` take `--shader d3d12|vulkan|metal|all|reflection`; default is the host target, or `reflection` for Dawn-only builds.
   Dawn needs no offline binaries or DXC. Overrides: `BBLITE_SHADER_TARGET`, `BBLITE_TINT_PATH`, `DXC_PATH`.
 - `pwsh -File tools/build-tint.ps1` builds pinned `tint` and bblite-tint into `artifacts/tools/tint/<identity>`.
   `compile-shaders` refuses any tool whose `provenance.json` does not match the checkout's tool sources.
