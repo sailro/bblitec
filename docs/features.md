@@ -79,6 +79,7 @@ Rules:
   - Device recovery rebuilds GPU resources from CPU owners (GPU-only storage buffers lose contents); scene strategy only (sprite, text, effect, and frame-graph contexts refuse with the pin's message). Registers before `startEngine` in entry, or anywhere in an application realm.
   - `startEngine` inside a block (`catch`, branch, entry rejection handler) requires an application realm.
   - After `stopEngine`, no frame renders and the canvas retains its last image for pending captures.
+- **Records read whole**: a node's transform, a camera's vector and `scene.imageProcessing` are the record's own object: stores through an alias reach it (tone-mapping stores through one throw). Colours and drifts the native record keeps as plain numbers read as frozen copies.
 - **Timing, compute & handedness**:
   - GPU task timing refuses TAA, screen-space, and pass-less copy tasks, and on SDL_GPU also colour/post-process tasks in frames containing TAA.
   - Compute: generation-known WGSL, `f32`/`u32`/`i32` writers (no `f16`), uniform/storage buffers, textures, samplers. Six-layer storage views with cube sampling require Dawn or patched SDL D3D12/Vulkan/Metal.

@@ -3977,6 +3977,53 @@ ${push}
     );
 });
 
+test("an engine record read whole is the record's own object, or a frozen copy of its numbers", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(
+            `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const light = createHemisphericLight([0, 1, 0], 1);
+    addToScene(scene, light);
+    const spot = createSpotLight([0, 5, 0], [0, -1, 0], 1, 2, 1);
+    addToScene(scene, spot);
+    const cookie = enableLightCookie(scene, spot, { texture: createSolidTexture2D(engine, 1, 1, 1, 1), position: [0, 5, 0], right: [1, 0, 0], up: [0, 0, 1] });
+    const move = (to: { x: number }): void => { to.x = 3; };
+    const target = camera.target;
+    move(target);
+    const processing = scene.imageProcessing;
+    processing.exposure = 2;
+    const ground = light.groundColor;
+    const tint = cookie.color;
+    console.log(ground[1], tint[0]);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createHemisphericLight",
+                    "createSolidTexture2D",
+                    "createSpotLight",
+                    "enableLightCookie",
+                ],
+            },
+        ),
+        { fileName: "record-views.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::camera_vector_value\(\w+, [^;]*, &bbl::CameraRecord::target\)/,
+    );
+    assert.match(cpp, /bbl::ir::image_processing_value\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::record_numbers\(\{static_cast<double>\([^;]*ground_color\.r\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::record_numbers\(\{static_cast<double>\([^;]*light_cookies[^;]*\.color\.x\)/,
+    );
+    buildIrNative(t, "ir-engine-native/record-views", cpp, manifest.features);
+});
+
 test("spells a colour's and a camera target's lanes at run time where generation does not know them", () => {
     const source = (color: string) =>
         `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createBox, createStandardMaterial, registerScene } from "babylon-lite";

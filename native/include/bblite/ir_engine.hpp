@@ -666,6 +666,113 @@ struct MeshSkeleton {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(mesh); }
 };
 
+namespace detail {
+/**
+ * The program's object for an engine record's fields `keys`: accessors, each
+ * reading and writing the record `owner` names through `Read` and `Write`.
+ */
+template <typename Owner, typename Read, typename Write>
+[[nodiscard]] Value live_object(const Owner& owner, std::span<const std::string_view> keys, Read,
+                                Write) {
+    using Environment = std::tuple<Owner, std::size_t>;
+    Value object = make_literal();
+    for (std::size_t index = 0; index < keys.size(); ++index)
+        define_accessor(
+            object, keys[index],
+            Value(Function(js::make_closure(Environment{owner, index},
+                                            [](auto& environment, Value, Args) -> Value {
+                                                const auto& [at, field] = environment;
+                                                return Read{}(at, field);
+                                            }))),
+            Value(Function(js::make_closure(Environment{owner, index},
+                                            [](auto& environment, Value, Args arguments) -> Value {
+                                                const auto& [at, field] = environment;
+                                                Write{}(at, field, argument(arguments, 0));
+                                                return Value();
+                                            }))));
+    return object;
+}
+
+/** A `live_object` of `count` lanes (`x`, `y`, `z`, a quaternion's `w`), whose `set` writes them all. */
+template <std::size_t count, typename Owner, typename Read, typename Write>
+[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write) {
+    static constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
+    Value vector = live_object(owner, std::span(axes).first(count), read, write);
+    detail::add_property(
+        **vector.get_if<ObjectRef>(), "set",
+        Value(Function(js::make_closure(std::tuple<Owner>{owner},
+                                        [](auto& environment, Value self, Args arguments) -> Value {
+                                            for (std::size_t axis = 0; axis < count; ++axis)
+                                                Write{}(std::get<0>(environment), axis,
+                                                        argument(arguments, axis));
+                                            return self;
+                                        }))),
+        false, nullptr);
+    return vector;
+}
+} // namespace detail
+
+/** Numbers an engine record holds read as an array: a copy, frozen, as a change to it reaches no record. */
+[[nodiscard]] inline Value record_numbers(std::initializer_list<double> values) {
+    Array<Value> numbers;
+    for (const double value : values)
+        numbers.push_back(Value(value));
+    return object_freeze(Value(std::move(numbers)));
+}
+
+/** A camera's `target`, `position` or `upVector` read whole: its lanes are the camera's own. */
+[[nodiscard]] inline Value camera_vector_value(Engine& engine, CameraHandle camera,
+                                               Vec3d CameraRecord::* vector) {
+    static constexpr std::array<double Vec3d::*, 3> axes{&Vec3d::x, &Vec3d::y, &Vec3d::z};
+    return detail::live_vector<3>(
+        std::tuple{WeakEngine{engine}, camera, vector},
+        [](const auto& owner, std::size_t axis) {
+            const auto& [stored, handle, field] = owner;
+            return Value(handle_at(stored->cameras, handle).*field.*axes[axis]);
+        },
+        [](const auto& owner, std::size_t axis, const Value& value) {
+            const auto& [stored, handle, field] = owner;
+            write_camera_vector_component(handle_at(stored->cameras, handle), field, axes[axis],
+                                          to_number(value));
+        });
+}
+
+/**
+ * `scene.imageProcessing` read whole: its fields are the scene's own. The
+ * shaders are composed from its tone mapping, which a store through this
+ * object cannot change.
+ */
+[[nodiscard]] inline Value image_processing_value(const Scene& scene) {
+    static constexpr std::array<std::string_view, 4> keys{"exposure", "contrast",
+                                                          "toneMappingEnabled", "toneMapping"};
+    constexpr auto read = [](const std::shared_ptr<SceneState>& state, std::size_t field) -> Value {
+        const EnvironmentState& environment = state->environment;
+        switch (field) {
+        case 0:
+            return Value(static_cast<double>(environment.exposure));
+        case 1:
+            return Value(static_cast<double>(environment.contrast));
+        case 2:
+            return Value(environment.tone_mapping_enabled);
+        default:
+            return environment.tone_mapping.empty() ? Value() : Value(environment.tone_mapping);
+        }
+    };
+    return detail::live_object(
+        scene.state, keys, read,
+        [](const std::shared_ptr<SceneState>& state, std::size_t field, const Value& value) {
+            EnvironmentState& environment = state->environment;
+            if (field == 0)
+                environment.exposure = static_cast<float>(to_number(value));
+            else if (field == 1)
+                environment.contrast = static_cast<float>(to_number(value));
+            else if (!strict_equals(decltype(read){}(state, field), value))
+                throw Unsupported(
+                    "A tone mapping stored through a name of a scene's imageProcessing: store it "
+                    "on scene.imageProcessing itself.");
+        });
+}
+
 #if BBLITE_SCENE_NODE_TRANSFORMS
 namespace detail {
 /** A lane's component `axis` (`x`, `y`, `z`, then a quaternion's `w`), as a number. */
@@ -676,49 +783,21 @@ template <typename Lane> [[nodiscard]] double lane_component(const Lane& lane, s
     return static_cast<double>(axis == 0 ? lane.x : axis == 1 ? lane.y : lane.z);
 }
 
-/**
- * The program's object for a node's lane: its components (`x`, `y`, `z`, a quaternion's
- * `w`) accessors reading the lane through `Read` and writing it through `Write`.
- */
+/** The program's object for a node's lane, read through `Read` and written through `Write`. */
 template <auto Read, auto Write>
 [[nodiscard]] Value lane_object(Engine& engine, const SceneNodeHandle& node) {
     using Lane = std::remove_cvref_t<decltype(Read(engine, node))>;
     using Component = std::remove_cvref_t<decltype(Lane{}.x)>;
-    using Environment = std::tuple<WeakEngine, SceneNodeHandle, std::size_t>;
-    constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
     constexpr std::size_t count = requires(Lane lane) { lane.w; } ? 4 : 3;
-    const WeakEngine weak_engine{engine};
-    Value lane = make_literal();
-    for (std::size_t axis = 0; axis < count; ++axis)
-        define_accessor(
-            lane, axes[axis],
-            Value(Function(js::make_closure(Environment{weak_engine, node, axis},
-                                            [](auto& environment, Value, Args) -> Value {
-                                                const auto& [owner, at, index] = environment;
-                                                return Value(
-                                                    lane_component(Read(*owner, at), index));
-                                            }))),
-            Value(Function(js::make_closure(Environment{weak_engine, node, axis},
-                                            [](auto& environment, Value, Args arguments) -> Value {
-                                                const auto& [owner, at, index] = environment;
-                                                Write(*owner, at, index,
-                                                      static_cast<Component>(
-                                                          to_number(argument(arguments, 0))));
-                                                return Value();
-                                            }))));
-    detail::add_property(
-        **lane.get_if<ObjectRef>(), "set",
-        Value(Function(js::make_closure(std::tuple<WeakEngine, SceneNodeHandle>{weak_engine, node},
-                                        [](auto& environment, Value self, Args arguments) -> Value {
-                                            const auto& [owner, at] = environment;
-                                            for (std::size_t axis = 0; axis < count; ++axis)
-                                                Write(*owner, at, axis,
-                                                      static_cast<Component>(
-                                                          to_number(argument(arguments, axis))));
-                                            return self;
-                                        }))),
-        false, nullptr);
-    return lane;
+    return live_vector<count>(
+        std::tuple{WeakEngine{engine}, node},
+        [](const auto& owner, std::size_t axis) {
+            return Value(lane_component(Read(*std::get<0>(owner), std::get<1>(owner)), axis));
+        },
+        [](const auto& owner, std::size_t axis, const Value& value) {
+            Write(*std::get<0>(owner), std::get<1>(owner), axis,
+                  static_cast<Component>(to_number(value)));
+        });
 }
 } // namespace detail
 
