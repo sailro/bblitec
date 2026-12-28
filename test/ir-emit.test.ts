@@ -6333,3 +6333,20 @@ for (const fn of fns) console.log(apply(fn, 3));`;
     assert.doesNotMatch(cpp, /\bconst char f\d+_\w+_tag/);
     return expectNodeOutput(t, "tagged-closure-non-const-tag", cpp, source);
 });
+
+test("defines a literal's shape only where an object literal is made of it", (t) => {
+    const source = `interface Point { x: number; y: number }
+const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
+let sum = 0;
+for (const point of points) sum += point.x * point.y;
+const frozen: any = Object.freeze({ label: "sum", sum });
+console.log(JSON.stringify(frozen), Object.isFrozen(frozen));`;
+    const { cpp } = compileIrSource(source, { fileName: "literal-shapes.ts" });
+    assert.deepEqual(
+        [...cpp.matchAll(/Shape& shape_\d+\(\) \{.*literal\((.*?)\)/g)].map(
+            (match) => match[1],
+        ),
+        ['{"label", "sum"}'],
+    );
+    return expectNodeOutput(t, "literal-shapes", cpp, source);
+});

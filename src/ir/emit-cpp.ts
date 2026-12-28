@@ -2123,7 +2123,7 @@ function headerIncludes(headers: readonly string[]): string[] {
 class ProgramEmitter {
     // Collected while spelling, so an inlined operation belongs to its caller's unit.
     private readonly bodyHeaders: string[] = [];
-    private readonly shapeNames = new Map<IrLayout, string>();
+    private readonly shapesByKeys = new Map<string, string>();
     /** The native structs storage holds object literals in, by id. */
     private readonly nativeStructs: ReadonlyMap<number, IrNativeStruct>;
     /** Their fields by name (`structField`). */
@@ -2249,28 +2249,6 @@ class ProgramEmitter {
         this.nativeStructs = new Map(
             storage.nativeStructs().map((struct) => [struct.id, struct]),
         );
-        // Literal layouts of one key list share one shape, as
-        // `Shape::literal` does.
-        const shapesByKeys = new Map<string, string>();
-        for (const layout of program.layouts)
-            if (layout.kind === "literal") {
-                const keys = layout.fields
-                    .map((field) => stringLiteral(field.name))
-                    .join(", ");
-                let name = shapesByKeys.get(keys);
-                if (name === undefined) {
-                    name = `shape_${layout.id}`;
-                    shapesByKeys.set(keys, name);
-                    this.shapeDefinitions.push({
-                        name,
-                        proto: `const bbl::ir::Shape& ${name}();`,
-                        // A function-local static: built at its first use,
-                        // where an allocation failure is the caller's.
-                        body: `const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
-                    });
-                }
-                this.shapeNames.set(layout, name);
-            }
         for (const cls of program.classes) {
             this.classNames.set(cls, `class_${cls.id}_${identifier(cls.name)}`);
             this.constructorNames.set(
@@ -13778,6 +13756,30 @@ class ProgramEmitter {
     }
 
     /**
+     * The function giving a literal layout's shape, defined where emission
+     * first reads it; layouts of one key list share one, as `Shape::literal`
+     * does.
+     */
+    private literalShape(layout: IrLayout): string | undefined {
+        if (layout.kind !== "literal") return undefined;
+        const keys = layout.fields
+            .map((field) => stringLiteral(field.name))
+            .join(", ");
+        const defined = this.shapesByKeys.get(keys);
+        if (defined !== undefined) return defined;
+        const name = `shape_${layout.id}`;
+        this.shapesByKeys.set(keys, name);
+        this.shapeDefinitions.push({
+            name,
+            proto: `const bbl::ir::Shape& ${name}();`,
+            // A function-local static: built at its first use, where an
+            // allocation failure is the caller's.
+            body: `const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
+        });
+        return name;
+    }
+
+    /**
      * A property site's field as `shape(), slot` where one layout reaches
      * its object (`IrStorage.field`): a literal's shape, or the shape a
      * class's constructor leaves its fields in.
@@ -13789,7 +13791,7 @@ class ProgramEmitter {
         const field = this.storage.field(site);
         if (!field) return undefined;
         const layout = field.layout;
-        let shape = this.shapeNames.get(layout);
+        let shape = this.literalShape(layout);
         if (!shape && layout.class) {
             const cls = layout.class;
             shape = `class_shape_${cls.id}`;
@@ -17389,7 +17391,7 @@ class ProgramEmitter {
                 expression.layout,
             );
         const layout = expression.layout;
-        const shape = this.shapeNames.get(layout);
+        const shape = this.literalShape(layout);
         if (!shape || expression.fields.length !== layout.fields.length)
             return refuse(
                 expression.node,
@@ -17837,7 +17839,7 @@ class ProgramEmitter {
                 }),
                 ...(structMeta.keyed
                     ? [
-                          `.keys_ = &${(layout && this.shapeNames.get(layout)) ?? refuse(node, "A keyed native struct is made by a literal alone.")}()`,
+                          `.keys_ = &${(layout && this.literalShape(layout)) ?? refuse(node, "A keyed native struct is made by a literal alone.")}()`,
                       ]
                     : []),
             ].join(", ");
