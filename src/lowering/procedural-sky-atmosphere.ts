@@ -16,7 +16,8 @@ import { soleBindingName } from "../compiler/syntax.js";
 
 export const proceduralSkyModule =
     "src/loader-env/procedural-sky-environment.ts";
-const optionScalars = [
+/** `ProceduralSkyOptions`' numbers beside its `sunDirection`, in the order they are read. */
+export const PROCEDURAL_SKY_SCALARS = [
     "luminance",
     "turbidity",
     "rayleigh",
@@ -98,7 +99,7 @@ export function lowerProceduralSkyAtmosphere(
             if (parameters.has(scalar)) bind(scalar, scalar);
         bind("options", "options", "opaque");
         bind("options.sunDirection", "options.sunDirection", "f64-buffer");
-        for (const field of optionScalars)
+        for (const field of PROCEDURAL_SKY_SCALARS)
             bind(`options.${field}`, `options.${field}`);
         bind("context", "context", "opaque");
         for (const field of contextScalars)
@@ -380,7 +381,7 @@ export function lowerProceduralSkyAtmosphere(
 namespace bbl {
 struct ProceduralSkyOptions {
     std::array<double,3> sunDirection{};
-${optionScalars.map((field) => `    double ${field}=0;`).join("\n")}
+${PROCEDURAL_SKY_SCALARS.map((field) => `    double ${field}=0;`).join("\n")}
 };
 struct ProceduralSkyCpuContext {
 ${contextScalars.map((field) => `    double ${field}=0;`).join("\n")}

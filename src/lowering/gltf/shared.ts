@@ -329,15 +329,15 @@ export function requirePropertyReads(
 }
 
 /**
- * `<base>.<key> ?? <default>` → the key and the default expression. The
- * operator defaults to `??`; a caller anchoring a pinned `||` default
- * (the falsy-name fallbacks) passes `BarBarToken`.
+ * `<base>.<key> ?? <default>` → the key and the default expression.
  */
 export function coalescedPropertyDefault(
     expression: ts.Expression,
-    operator: ts.SyntaxKind = ts.SyntaxKind.QuestionQuestionToken,
 ): { key: string; fallback: ts.Expression; read: ts.Expression } | undefined {
-    const split = nullishDefault(expression, operator);
+    const split = nullishDefault(
+        expression,
+        ts.SyntaxKind.QuestionQuestionToken,
+    );
     if (!split) return undefined;
     const read = unwrapExpression(split.left);
     if (

@@ -493,6 +493,8 @@ using TransformNodeLease = RecordLease<TransformNodeLeaseTable>;
 using MeshName = std::shared_ptr<const MeshNameLease>;
 
 struct MaterialHandle {
+    /** `mesh.material` is null, whatever its type says, until one is assigned (`bbl::ir::box_engine`). */
+    static constexpr bool absent_null = true;
     std::uint32_t value = invalid_handle;
     std::uint32_t generation = 0;
 
@@ -4276,18 +4278,6 @@ struct ShaderViewSlots {
 
 enum class ShaderDeclarationList : std::uint8_t;
 
-/**
- * A slot object the program read out of a ShaderMaterial's `_textureSlots`
- * or `_storageBufferSlots`: the identity of the record holding it and the
- * material slot it is, which a view installing it aliases.
- */
-struct ShaderSlotRead {
-    std::weak_ptr<const void> identity;
-    MaterialHandle material;
-    ShaderDeclarationList list;
-    std::uint32_t slot = invalid_handle;
-};
-
 struct ShaderMaterialMeta {
     struct UniformDecl {
         std::string name;
@@ -4629,6 +4619,8 @@ struct MaterialRecord {
     MaterialAlphaMode alpha_mode = MaterialAlphaMode::opaque;
     bool has_alpha_cutoff = false;
     float alpha_cutoff = 0.5f;
+    /** An `alphaCutOff` stored on a material whose family draws none. */
+    std::optional<double> undrawn_alpha_cutoff;
     bool soft_transparent_shadow = false;
     TextureData base_color_texture;
     /** PBR source slot presence; a factor-baked texture also fills the slot. */
@@ -6568,8 +6560,6 @@ struct Engine {
     std::vector<MaterialRecord> materials;
     /** Retired material slots `store_material_record` reuses. */
     std::vector<std::uint32_t> free_material_slots;
-    /** The ShaderMaterial slot objects the program read and still holds (`register_shader_slot_read`). */
-    std::vector<ShaderSlotRead> shader_slot_reads;
     /** Source materials `enableMaterialTracking` installed observable colors on. */
     std::vector<MaterialHandle> tracked_materials;
     /** Meshes a world-matrix provider parents (`MeshRecord::provider_world`). */
@@ -10761,10 +10751,45 @@ FileTexture load_ktx2_texture(Engine& engine, const std::string& path, bool srgb
 FileTexture ktx2_texture(Engine& engine, std::vector<std::uint8_t> container, bool srgb);
 FileTexture load_compressed_texture_variants(Engine& engine, const std::vector<std::string>& paths,
                                              bool invert_y);
-// A PBR texture prop (`createPbrMaterial`'s or an assignment), whatever the
-// texture's storage.
-void set_pbr_texture(Engine& engine, MaterialHandle material, MaterialTextureSlot slot,
-                     StoredTexture texture);
+/**
+ * A PBR texture prop (`createPbrMaterial`'s or an assignment): the slot takes
+ * the texture whole, whatever its storage -- texels, sampler and the
+ * texture-object properties (a base colour's encoding travels with the image,
+ * as upstream keeps the format on the Texture2D its caller made) -- and the
+ * base colour keeps its source texture for reads. The pinned collector binds
+ * each slot with its own sampler; a counted slot rebinds.
+ */
+inline void set_pbr_texture(Engine& engine, MaterialHandle material, MaterialTextureSlot slot,
+                            StoredTexture texture) {
+    MaterialRecord& record = handle_at(engine.materials, material);
+    TextureData data = stored_texture_data(texture);
+    switch (slot) {
+    case MaterialTextureSlot::base_color:
+        record.base_color_texture = std::move(data);
+        record.source_albedo_texture = std::move(texture);
+        record.has_public_base_color_texture = true;
+        return;
+    case MaterialTextureSlot::orm:
+        record.metallic_roughness_texture = std::move(data);
+        ++record.orm_texture_generation;
+        return;
+    case MaterialTextureSlot::normal:
+        record.normal_texture = std::move(data);
+        return;
+    case MaterialTextureSlot::occlusion:
+        record.has_occlusion_texture = data.has_image();
+        record.occlusion_texture = std::move(data);
+        ++record.occlusion_texture_generation;
+        return;
+    case MaterialTextureSlot::bent_normal:
+        record.bent_normal_texture = std::move(data);
+        return;
+    case MaterialTextureSlot::emissive:
+    case MaterialTextureSlot::diffuse:
+        break;
+    }
+    throw std::runtime_error("The texture slot is no PBR texture prop.");
+}
 MaterialHandle create_pbr_material(Engine& engine, PbrMaterialOptions options);
 MaterialHandle create_standard_no_color_material_view(Engine& engine, MaterialHandle source);
 MaterialHandle create_standard_esm_shadow_material_view(Engine& engine, MaterialHandle source,
@@ -12324,7 +12349,6 @@ void update_sprite_2d_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_
  */
 Sprite2DLayerHandle enable_sprite_2d_y_sort(Engine& engine, Sprite2DLayerHandle layer,
                                             std::optional<double> default_bias);
-bool sprite_2d_y_sort_enabled(const Engine& engine, Sprite2DLayerHandle layer);
 void set_sprite_2d_y_sort_bias_id(Engine& engine, Sprite2DLayerHandle layer,
                                   std::uint32_t sprite_id, double bias);
 void set_sprite_2d_frame_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id,

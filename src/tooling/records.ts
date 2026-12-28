@@ -144,7 +144,7 @@ export function toolIdentity(path: string | undefined): string {
 }
 
 /** A source file's identity: its bytes, so a byte-identical checkout is the same file. */
-export function contentIdentity(path: string): string {
+function contentIdentity(path: string): string {
     const stat = statSync(path, { throwIfNoEntry: false });
     return stat ? contentDigest(path, stat) : "missing";
 }

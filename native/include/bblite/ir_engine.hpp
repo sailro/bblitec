@@ -38,6 +38,7 @@
 #endif
 #endif
 #include <bblite/runtime.hpp>
+#include <bblite/shader_uniforms.hpp>
 
 #include <unordered_map>
 #include <utility>
@@ -745,6 +746,180 @@ scene_node_lane(Engine& engine, const SceneNodeHandle& node, std::string_view ke
 }
 #endif
 
+/** `fg._tasks`: the tasks the frame graph runs, in order; frozen, as a change to it reaches no graph. */
+[[nodiscard]] inline Value frame_graph_tasks_value(const Scene& scene) {
+    Array<Value> tasks;
+    for (const TaskHandle task : scene.state->tasks)
+        tasks.push_back(box_engine(task));
+    return object_freeze(Value(std::move(tasks)));
+}
+
+namespace detail {
+/** A ShaderMaterial's declarations; none for a material of another family. */
+[[nodiscard]] inline const ShaderMaterialMeta* shader_declarations(const Engine& engine,
+                                                                   MaterialHandle material) {
+    const MaterialRecord& record = handle_at(engine.materials, material);
+    if (record.shader_material && !record.shader_meta)
+        throw Unsupported("A shader material without declaration lists.");
+    return record.shader_meta.get();
+}
+
+template <class Decls, class Build>
+[[nodiscard]] Value shader_list(const Engine& engine, MaterialHandle material,
+                                Decls ShaderMaterialMeta::* list, Build build) {
+    const ShaderMaterialMeta* meta = shader_declarations(engine, material);
+    if (!meta)
+        return Value();
+    Array<Value> out;
+    for (const auto& declared : meta->*list)
+        out.push_back(build(declared));
+    return Value(std::move(out));
+}
+
+template <class Declared> [[nodiscard]] Value shader_typed_decl(const Declared& declared) {
+    static const Shape& shape = Shape::literal({"name", "type"});
+    return make_object(shape, {Value(declared.name), Value(declared.type)});
+}
+
+[[nodiscard]] inline Value shader_sampler_decl(const ShaderMaterialMeta::SamplerDecl& declared) {
+    static const Shape& shape = Shape::literal({"name", "sampleType", "viewDimension"});
+    return make_object(
+        shape, {Value(declared.name), Value(declared.sample_type), Value(declared.view_dimension)});
+}
+
+/** The lanes `elementCount(type)` gives a uniform type. */
+[[nodiscard]] inline std::uint32_t shader_uniform_lanes(std::string_view type) {
+    if (type == "f32" || type == "u32" || type == "i32")
+        return 1;
+    if (type == "vec2<f32>")
+        return 2;
+    if (type == "vec3<f32>")
+        return 3;
+    if (type == "vec4<f32>")
+        return 4;
+    if (type == "mat4x4<f32>")
+        return 16;
+    throw Unsupported("A shader uniform of type '" + std::string(type) + "'.");
+}
+
+/**
+ * A slot map read off a material: its keys in declaration order, a slot's
+ * `current` read when asked.
+ */
+template <class Decls, class Decl, class Read>
+[[nodiscard]] Value shader_current_slots(Engine& engine, MaterialHandle material,
+                                         Decls ShaderMaterialMeta::* list, Decl decl, Read) {
+    const ShaderMaterialMeta* meta = shader_declarations(engine, material);
+    if (!meta)
+        return Value();
+    const Value slots = make_map();
+    std::uint32_t index = 0;
+    for (const auto& declared : meta->*list) {
+        static const Shape& shape = Shape::literal({"decl"});
+        const Value slot = make_object(shape, {decl(declared)});
+        define_accessor(
+            slot, "current",
+            Value(Function(js::make_closure(
+                std::tuple<WeakEngine, MaterialHandle, std::uint32_t>{WeakEngine{engine}, material,
+                                                                      index++},
+                [](auto& held, Value, Args) -> Value {
+                    const auto current =
+                        Read{}(*std::get<0>(held), std::get<1>(held), std::get<2>(held));
+                    return current ? box_engine(*current) : Value(Null{});
+                }))),
+            Value());
+        map_set(slots, Value(declared.name), slot);
+    }
+    return slots;
+}
+} // namespace detail
+
+/** `material.uniformDecls`, each its name and type. */
+[[nodiscard]] inline Value shader_uniform_decls_value(const Engine& engine,
+                                                      MaterialHandle material) {
+    return detail::shader_list(engine, material, &ShaderMaterialMeta::uniform_decls,
+                               &detail::shader_typed_decl<ShaderMaterialMeta::UniformDecl>);
+}
+[[nodiscard]] inline Value shader_storage_buffer_decls_value(const Engine& engine,
+                                                             MaterialHandle material) {
+    return detail::shader_list(engine, material, &ShaderMaterialMeta::storage_buffer_decls,
+                               &detail::shader_typed_decl<ShaderMaterialMeta::StorageDecl>);
+}
+[[nodiscard]] inline Value shader_sampler_decls_value(const Engine& engine,
+                                                      MaterialHandle material) {
+    return detail::shader_list(engine, material, &ShaderMaterialMeta::sampler_decls,
+                               &detail::shader_sampler_decl);
+}
+[[nodiscard]] inline Value shader_attributes_value(const Engine& engine, MaterialHandle material) {
+    return detail::shader_list(engine, material, &ShaderMaterialMeta::attributes,
+                               [](const std::string& name) { return Value(name); });
+}
+[[nodiscard]] inline Value shader_vertex_source_value(const Engine& engine,
+                                                      MaterialHandle material) {
+    const ShaderMaterialMeta* meta = detail::shader_declarations(engine, material);
+    return meta ? Value(meta->vertex_source) : Value();
+}
+[[nodiscard]] inline Value shader_fragment_source_value(const Engine& engine,
+                                                        MaterialHandle material) {
+    const ShaderMaterialMeta* meta = detail::shader_declarations(engine, material);
+    return meta ? Value(meta->fragment_source) : Value();
+}
+
+/** `material._uniformValues`: each declared uniform's slot, whose `value` is the material's own array. */
+[[nodiscard]] inline Value shader_uniform_slots_value(Engine& engine, MaterialHandle material) {
+    const ShaderMaterialMeta* meta = detail::shader_declarations(engine, material);
+    if (!meta)
+        return Value();
+    const Value slots = make_map();
+    static const Shape& shape = Shape::literal({"decl", "value"});
+    for (const auto& declared : meta->uniform_decls)
+        map_set(slots, Value(declared.name),
+                make_object(shape, {detail::shader_typed_decl(declared),
+                                    typed_value(shader_slot_uniform_value(
+                                        engine, material, declared.name, declared.type,
+                                        detail::shader_uniform_lanes(declared.type)))}));
+    return slots;
+}
+[[nodiscard]] inline Value shader_texture_slots_value(Engine& engine, MaterialHandle material) {
+    return detail::shader_current_slots(
+        engine, material, &ShaderMaterialMeta::sampler_decls, &detail::shader_sampler_decl,
+        [](Engine& owner, MaterialHandle held, std::uint32_t slot) {
+            return shader_slot_texture(owner, held, slot);
+        });
+}
+[[nodiscard]] inline Value shader_storage_buffer_slots_value(Engine& engine,
+                                                             MaterialHandle material) {
+    return detail::shader_current_slots(
+        engine, material, &ShaderMaterialMeta::storage_buffer_decls,
+        &detail::shader_typed_decl<ShaderMaterialMeta::StorageDecl>,
+        [](Engine& owner, MaterialHandle held, std::uint32_t slot) {
+            return shader_slot_storage_buffer(owner, held, slot);
+        });
+}
+
+[[nodiscard]] inline Value shader_uniform_version_value(const Engine& engine,
+                                                        MaterialHandle material) {
+    const MaterialRecord& record = handle_at(engine.materials, material);
+    return record.shader_uniforms ? Value(shader_uniform_version(*record.shader_uniforms))
+                                  : Value();
+}
+[[nodiscard]] inline Value shader_resource_version_value(const Engine& engine,
+                                                         MaterialHandle material) {
+    const MaterialRecord& record = handle_at(engine.materials, material);
+    return record.shader_material ? Value(static_cast<double>(shader_slot_version(
+                                        engine, record, &MaterialRecord::shader_resource_version)))
+                                  : Value();
+}
+/** `material._uboVersion`: a shader material's follows the uniform store that last versioned it. */
+[[nodiscard]] inline Value material_ubo_version_value(const Engine& engine,
+                                                      MaterialHandle material) {
+    const MaterialRecord& record = handle_at(engine.materials, material);
+    if (!record.shader_uniforms)
+        return Value(static_cast<double>(record.ubo_version));
+    const ShaderUniformState& state = *record.shader_uniforms;
+    return Value(state.source ? state.ubo_version + state.source->ubo_version : state.ubo_version);
+}
+
 /** A scene node's `children` read off its handle, each boxed, as a fresh array of the program's. */
 [[nodiscard]] inline Value scene_node_children_value(Engine& engine, const SceneNodeHandle& node) {
     Array<Value> children;
@@ -984,13 +1159,10 @@ struct TextureUvRecord {
     return box_engine(FileTexture{tex, tex.rgba_width, tex.rgba_height, 0});
 }
 
-/** A scene node's material read off its handle (boxed MaterialHandle if mesh, else undefined). */
+/** A scene node's material: a mesh's, null while it has none, else undefined. */
 [[nodiscard]] inline Value scene_node_material_value(Engine& engine, const SceneNodeHandle& node) {
-    if (const auto* mesh = std::get_if<MeshHandle>(&node)) {
-        const MaterialHandle mat = handle_at(engine.meshes, *mesh).material;
-        return mat.value == invalid_handle ? Value() : box_engine(mat);
-    }
-    return Value();
+    const auto* mesh = std::get_if<MeshHandle>(&node);
+    return mesh ? box_engine(handle_at(engine.meshes, *mesh).material) : Value();
 }
 
 /** Wrap a lowered IR `writeUniforms(data)` callback for `createCustomPostProcessTask`. */

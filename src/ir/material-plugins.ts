@@ -14,7 +14,7 @@ import {
     type ExecutedArgument,
 } from "../compiler/executed-application-function.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { recordFieldIsWritten } from "../compiler/record-observations.js";
+import { LIBRARY_CALL_FACTS } from "../compiler/library-call-facts.js";
 import type { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
     declaredSymbol,
@@ -30,7 +30,8 @@ import {
     unwrapExpression,
     yieldedOperands,
 } from "../compiler/syntax.js";
-import type { Value } from "../compiler/types.js";
+import { holdsOnly, unionMembers } from "../compiler/type-facts.js";
+import type { ObjectFacts } from "../compiler/types.js";
 import { tryResolveFunctionDeclaration } from "../compiler/user-functions.js";
 import { isPbrMaterialValue } from "../compiler/values/model.js";
 import { writable } from "../compiler/writable.js";
@@ -56,7 +57,7 @@ import {
     withPathValues,
     type GenerationValue,
 } from "./engine.js";
-import type { IrExpression, IrFunction, IrLocal } from "./model.js";
+import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { refuse } from "./refusal.js";
 import { closedRunContext } from "./shader-builders.js";
 import { walker, walkFunction } from "./walk.js";
@@ -69,7 +70,7 @@ export type MaterialPluginFamily = "standard" | "pbr";
  * (`MATERIAL_PLUGIN_FAMILY_REFUSAL`).
  */
 export function materialPluginFamily(
-    target: Value,
+    target: ObjectFacts,
 ): MaterialPluginFamily | undefined {
     if (isPbrMaterialValue(target)) return "pbr";
     return target.standardMaterial ? "standard" : undefined;
@@ -105,7 +106,7 @@ export function recordMaterialPluginList(
         | "recordPbrStateWrite"
         | "recordStandardMaterialPlugins"
     >,
-    target: Value,
+    target: ObjectFacts,
     plugins: Pick<FoldedMaterialPlugins, "manifests">,
 ): number {
     if (isPbrMaterialValue(target)) {
@@ -277,7 +278,7 @@ export function pluginListAttachCpp(
 /** IR-native context for folding a material's plugin list. */
 export interface MaterialPluginFold {
     readonly checker: ts.TypeChecker;
-    readonly program: ts.Program;
+    readonly program: IrProgram;
     resolve(expression: ts.Expression): ts.Expression;
     knownValue(
         expression: ts.Expression,
@@ -349,7 +350,7 @@ function literalValue(expression: ts.Expression): GenerationValue | undefined {
  */
 export function materialPluginFold(
     checker: ts.TypeChecker,
-    program: ts.Program,
+    program: IrProgram,
     sites?: ReadonlyMap<ts.Node, PluginSite>,
 ): MaterialPluginFold {
     // The site the fold reads now: the one its last element resolved to,
@@ -520,7 +521,7 @@ export function appendedMaterialPlugins(
     const [first, ...rest] = array.elements;
     if (!first || !ts.isSpreadElement(first)) return undefined;
     // The list spread is the material's own, or nothing in its place.
-    const spread = yieldedOperands(first.expression, unwrapExpression).map(
+    const spread = yieldedOperands(first.expression).map(
         ({ operand }) => operand,
     );
     const holds = (operand: ts.Expression): boolean => {
@@ -859,6 +860,72 @@ function pluginFactoryObjectLiteral(
     return object;
 }
 
+/**
+ * Whether a store of the program may give a plugin object another `member`:
+ * one naming it, or whose names only the run knows, on a value whose type
+ * can hold the plugin. A store on a local declared with another object
+ * literal is not on the plugin.
+ */
+function pluginMemberIsStored(
+    { checker, program }: MaterialPluginFold,
+    plugin: ts.ObjectLiteralExpression,
+    member: string,
+): boolean {
+    const type = checker.getTypeAtLocation(plugin);
+    const mayBePlugin = (object: IrExpression): boolean => {
+        const holder = unview(object);
+        const declared =
+            holder.kind === "local" && !holder.local.reassigned
+                ? localInitializer(holder.local)
+                : undefined;
+        const literal = declared && unview(declared);
+        if (literal?.kind === "object" && literal.node !== plugin) return false;
+        return unionMembers(
+            checker.getBaseConstraintOfType(holder.type) ??
+                checker.getUnknownType(),
+        ).some(
+            (held) =>
+                checker.isTypeAssignableTo(type, held) ||
+                checker.isTypeAssignableTo(held, type),
+        );
+    };
+    let stored = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (stored) return;
+            if (
+                expression.kind === "assign" ||
+                expression.kind === "update" ||
+                expression.kind === "delete"
+            ) {
+                const { target } = expression;
+                if (target.kind === "property")
+                    stored =
+                        target.name === member && mayBePlugin(target.object);
+                else if (target.kind === "element") {
+                    const key = generationValue(target.index);
+                    stored =
+                        (key === UNKNOWN_AT_GENERATION ||
+                        (typeof key === "object" && key !== null)
+                            ? !holdsOnly(target.index.type, ["number"])
+                            : String(key) === member) &&
+                        mayBePlugin(target.object);
+                }
+            } else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                LIBRARY_CALL_FACTS.get(expression.callee.name)?.arguments ===
+                    "writes-first"
+            ) {
+                const [target] = expression.arguments;
+                stored =
+                    target !== undefined &&
+                    (target.spread === true || mayBePlugin(target.value));
+            }
+        });
+    return stored;
+}
+
 /** One `MaterialPlugin` object literal, inline or from a bounded factory. */
 function foldMaterialPlugin(
     fold: MaterialPluginFold,
@@ -936,16 +1003,7 @@ function foldMaterialPlugin(
                 );
             }
             priority = known;
-            if (
-                recordFieldIsWritten(
-                    { checker: fold.checker, program: fold.program },
-                    fold.checker.getTypeAtLocation(object),
-                    member,
-                    false,
-                    object,
-                    { value: priority },
-                )
-            ) {
+            if (pluginMemberIsStored(fold, object, member)) {
                 refuse(property, "MaterialPlugin.priority must be constant.");
             }
             continue;

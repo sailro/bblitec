@@ -35,10 +35,15 @@ interface PackageOutput {
 const packageName =
     /^bblitec-[a-z0-9]+(?:-[a-z0-9]+)*-(?:(?:windows|linux|macos)-x64|macos-universal|android-(?:arm64-v8a|x86-64)|ios-arm64)$/;
 
-const samePath = (left: string, right: string): boolean =>
-    process.platform === "win32"
-        ? left.toLowerCase() === right.toLowerCase()
-        : left === right;
+/** Whether two paths name one file on `platform`, whose Windows names ignore case. */
+export const samePath = (
+    left: string,
+    right: string,
+    platform: string = process.platform,
+): boolean =>
+    platform === "win32"
+        ? resolve(left).toLowerCase() === resolve(right).toLowerCase()
+        : resolve(left) === resolve(right);
 
 /** Refuses a package path that leaves `root` or crosses a link or junction. */
 export function assertPackageChild(root: string, path: string): void {

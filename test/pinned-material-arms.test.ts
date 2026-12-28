@@ -9,7 +9,6 @@ import {
 import { join } from "node:path";
 import test from "node:test";
 import {
-    assertArmsCovered,
     composeGltfMaterials,
     composeRenderableVariants,
     composeScenePbrVariants,
@@ -143,8 +142,7 @@ test("the composed renderable variants carry every arm the materials compose", a
     // What generation ships is the union over the composed renderable
     // variants -- the capability defines and the slot table are derived
     // from it -- and it must cover what each material's own composition
-    // reports. Dropping any reached arm from that union is refused naming
-    // the material and the arm, which is what `assertArmsCovered` says.
+    // reports.
     const arms = await pinnedSceneArms({
         lightKinds: [],
         multiLight: false,
@@ -154,45 +152,7 @@ test("the composed renderable variants carry every arm the materials compose", a
         fog: false,
     });
     const emitted = unionArms(await composeRenderableVariants(asset, arms));
-    assert.doesNotThrow(() =>
-        assertArmsCovered(materials, emitted, "scene253"),
-    );
-    for (const arm of reached) {
-        assert.throws(
-            () =>
-                assertArmsCovered(
-                    materials,
-                    { ...emitted, [arm]: false },
-                    "scene253",
-                ),
-            new RegExp(`needs '${arm}'`),
-            `dropping '${arm}' should be refused`,
-        );
-    }
-});
-
-test("allows an emitted fragment carrying more than the assets need", async (t) => {
-    const asset = await sceneAsset("scene39");
-    if (!asset) return t.skip("scene39 has not been generated");
-    const materials = await composeGltfMaterials(asset);
-    // Scene 21's cloth is the real case: its sheen comes from `setPbrSheen` in
-    // scene code and its glTF material declares no extensions at all. So the
-    // fragment is a union over scene code *and* assets, and only a shortfall
-    // is an error.
-    const everything: PinnedMaterialArms = {
-        clearcoat: true,
-        clearcoatF0Remap: true,
-        sheen: true,
-        sheenAlbedoScaling: true,
-        iridescence: true,
-        occlusionUv2: true,
-        transmission: true,
-        dispersion: true,
-        specularGlossiness: true,
-    };
-    assert.doesNotThrow(() =>
-        assertArmsCovered(materials, everything, "scene39"),
-    );
+    for (const arm of reached) assert.ok(emitted[arm], arm);
 });
 
 test("scene-code occlusion strength controls the pin's ORM arm", async () => {

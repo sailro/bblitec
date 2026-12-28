@@ -156,18 +156,6 @@ export function tintToolMismatch(
         : `it was built from other sources than this checkout's (${differences.join("; ")})`;
 }
 
-/** The pinned `tint` command built beside the checkout at `root`'s bblite-tint, if any. */
-export function findPinnedTint(
-    root: string,
-    cmake: string | undefined,
-    platform: NodeJS.Platform = process.platform,
-): string | undefined {
-    const tool = findTintTool(root, cmake, platform);
-    const command =
-        tool && join(dirname(tool), platform === "win32" ? "tint.exe" : "tint");
-    return command && existsSync(command) ? command : undefined;
-}
-
 /** The bblite-tint built from the checkout at `root`'s own sources, if any. */
 export function findTintTool(
     root: string,

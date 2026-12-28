@@ -1,31 +1,16 @@
 /**
  * The pin's MeshLoD library as native records, and its bodies lowered over
- * them by `PinnedRecordModel`.
+ * them by `PinnedRecordModel` (`mesh-lod-library.ts`).
  *
- * The synchronous core is lowered whole: the error records
+ * The synchronous core: the error records
  * (`mesh-lod-errors.ts`), the container parser (`mesh-lod-format.ts`), the
  * page decoder (`mesh-lod-page-decoder.ts`), the selection math and the CPU
  * selector (`mesh-lod-selection-math.ts`, `mesh-lod-selection-cpu.ts`) and
  * the caches (`mesh-lod-cache.ts`) are the pin's own statements over structs
  * emitted from the pin's own declarations.
  */
-import ts from "typescript";
-import { hasExportModifier } from "../compiler/syntax.js";
-import { type LoweringContext } from "./context.js";
-import {
-    type CallAdapter,
-    type PinnedCallable,
-    PinnedRecordModel,
-    type RecordSpec,
-} from "./pinned-record-lowerer.js";
-import {
-    libraryRecordSchema,
-    type LoweredRecordFamily,
-} from "./library-record-schema.js";
-import {
-    LIBRARY_RUNTIME_HEADER,
-    libraryEngineRecords,
-} from "./library-runtime.js";
+import { type CallAdapter, type RecordSpec } from "./pinned-record-lowerer.js";
+import { libraryEngineRecords } from "./library-runtime.js";
 import {
     functionOf as fn,
     nativeObject,
@@ -186,50 +171,3 @@ export const MESH_LOD_CORE_ADAPTERS: ReadonlyMap<string, CallAdapter> = new Map(
 export const MESH_LOD_CORE_RECORDS = MESH_LOD_CORE_SPECS.map(
     (spec) => spec.pinned[0]!,
 );
-
-function meshLoDCoreModel(context: LoweringContext): PinnedRecordModel {
-    return new PinnedRecordModel(
-        context,
-        context.store.program.modules([...MESH_LOD_CORE_MODULES]),
-        libraryRecordSchema(MESH_LOD_CORE_SPECS, MESH_LOD_CORE_ADAPTERS),
-    );
-}
-
-/** Every exported function of the synchronous core. */
-function meshLoDCoreRoots(model: PinnedRecordModel): PinnedCallable[] {
-    const roots: PinnedCallable[] = [];
-    for (const module of MESH_LOD_CORE_MODULES) {
-        const file = model.typed.sourceFile(module);
-        for (const statement of file.statements)
-            if (
-                ts.isFunctionDeclaration(statement) &&
-                statement.name &&
-                statement.body &&
-                hasExportModifier(statement)
-            )
-                roots.push(statement);
-    }
-    return roots;
-}
-
-/** The lowered synchronous core. */
-export function lowerMeshLoDCore(
-    context: LoweringContext,
-): LoweredRecordFamily {
-    const model = meshLoDCoreModel(context);
-    const { declarations, definitions } = model.lower(meshLoDCoreRoots(model));
-    return {
-        structs: model.structs([
-            ...MESH_LOD_CORE_RECORDS,
-            ...model.literalRecords(),
-        ]),
-        declarations,
-        definitions,
-        // The native records' own headers: the decoder and the engine.
-        includes: [
-            "bblite/pal_meshopt.hpp",
-            LIBRARY_RUNTIME_HEADER,
-            ...model.includes,
-        ],
-    };
-}

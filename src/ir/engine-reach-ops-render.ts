@@ -13,7 +13,7 @@ import {
 } from "../compiler/assignments.js";
 import { isPinnedType } from "../compiler/data-types.js";
 import { handleCppType } from "../compiler/data-types/handles.js";
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import {
     booleanOptions,
@@ -133,7 +133,10 @@ import {
     unionMembers,
     valueKindOf,
 } from "../compiler/type-facts.js";
-import type { ScenePbrLightmapManifest, Value } from "../compiler/types.js";
+import type {
+    ScenePbrLightmapManifest,
+    ObjectFacts,
+} from "../compiler/types.js";
 import {
     knownMaterialFamily,
     shaderVariantFacts,
@@ -338,7 +341,6 @@ function fogOptionField(
  * and conditional spreads like `...(cond ? {} : { densitySource: cond2 ? a : b })`.
  */
 function collectFogDensityChoices(opts: IrExpression): {
-    readonly hasSpreadOrConditional: boolean;
     readonly choices: readonly {
         readonly shader: string | null;
         readonly uniformFloatCount: number;
@@ -352,28 +354,27 @@ function collectFogDensityChoices(opts: IrExpression): {
         seen.add(k);
         out.push({ shader, uniformFloatCount });
     };
-    const collectExpr = (expr: IrExpression): boolean => {
+    const collectExpr = (expr: IrExpression): void => {
         const u = unview(expr);
         if (u.kind === "conditional") {
             collectExpr(u.then);
             collectExpr(u.otherwise);
-            return true;
+            return;
         }
         if (
             u.kind === "constant" &&
             (u.value === undefined || u.value === null)
         ) {
             addSpec(null, 0);
-            return false;
+            return;
         }
         const resolved = resolveFogDensitySourceSpec(u, false);
         addSpec(resolved.shader, resolved.uniformFloatCount);
-        return false;
     };
     const direct = fogOptionField(opts, "densitySource");
     if (direct) {
-        const isCond = collectExpr(direct);
-        return { hasSpreadOrConditional: isCond, choices: out };
+        collectExpr(direct);
+        return { choices: out };
     }
     const u = unview(opts);
     if (u.kind === "object-members") {
@@ -399,11 +400,10 @@ function collectFogDensityChoices(opts: IrExpression): {
             }
         }
         if (foundInSpread) {
-            return { hasSpreadOrConditional: true, choices: out };
+            return { choices: out };
         }
     }
     return {
-        hasSpreadOrConditional: false,
         choices: [{ shader: null, uniformFloatCount: 0 }],
     };
 }
@@ -817,10 +817,7 @@ function resolveReturnedObjectWithEnv(
 }
 
 /** Unwrap locals, property chains on static object literals, or helper calls returning an object literal. */
-function resolveReturnedObject(
-    expr: IrExpression,
-    _seen = new Set<IrExpression>(),
-): IrExpression {
+function resolveReturnedObject(expr: IrExpression): IrExpression {
     return resolveReturnedObjectWithEnv(expr).expr;
 }
 
@@ -1737,13 +1734,13 @@ export function reachRenderOperation(
             state.sceneManifest.recordSceneMaterialSlot();
             return {
                 kind: "material",
-                value: { kind: "material", cpp: "" },
+                value: {},
             };
         case "createShaderNoColorMaterialView":
         case "createMaterialView":
             return {
                 kind: "material",
-                value: { kind: "material", cpp: "" },
+                value: {},
             };
         case "createPbrNoColorMaterialView": {
             const [source] = args;
@@ -1754,13 +1751,11 @@ export function reachRenderOperation(
             )
                 return {
                     kind: "material",
-                    value: { kind: "material", cpp: "" },
+                    value: {},
                 };
             return {
                 kind: "material",
                 value: {
-                    kind: "material",
-                    cpp: "",
                     scenePbrMaterialIndex:
                         state.sceneManifest.recordScenePbrNoColorView(
                             scenePbrMaterialOf(state, name, call, args),
@@ -3577,9 +3572,7 @@ export function reachRenderOperation(
                 state.sceneManifest,
                 options,
             );
-            const material: Value = {
-                kind: "material",
-                cpp: "",
+            const material: ObjectFacts = {
                 scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
             };
             const attach =
@@ -3963,8 +3956,6 @@ export function reachRenderOperation(
             return {
                 kind: "material",
                 value: {
-                    kind: "material",
-                    cpp: "",
                     ...shaderVariantFacts([variant]),
                     ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                 },
@@ -4075,8 +4066,6 @@ export function reachRenderOperation(
             return {
                 kind: "material",
                 value: {
-                    kind: "material",
-                    cpp: "",
                     nodeMaterialIndex: index,
                 },
             };
@@ -4785,8 +4774,6 @@ export function reachRenderOperation(
             return {
                 kind: "material",
                 value: {
-                    kind: "material",
-                    cpp: "",
                     shaderVariant: variant.name,
                 },
             };
@@ -4874,8 +4861,6 @@ export function reachRenderOperation(
             return {
                 kind: "material",
                 value: {
-                    kind: "material",
-                    cpp: "",
                     ...shaderVariantFacts([grid.name]),
                     ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                 },
@@ -4942,8 +4927,6 @@ export function reachRenderOperation(
             return {
                 kind: "material",
                 value: {
-                    kind: "material",
-                    cpp: "",
                     shaderVariant: variant.name,
                     ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                 },
@@ -5487,7 +5470,6 @@ export function reachRenderOperation(
                 densityShader,
                 densityUniformFloatCount,
                 densitySampleExpression: null,
-                densityMaskCount: 0,
                 sunShadowType,
                 ...(sunReached?.kind === "light" &&
                 sunReached.value.lightIdentity
@@ -5775,7 +5757,6 @@ export function reachRenderOperation(
                         ? {
                               key,
                               label: "colour field",
-                              uniformName: "fogColorUniforms",
                               uniformFloatCount,
                               shader,
                               tint: "fogColorAt(mediumPosition)",
@@ -5783,7 +5764,6 @@ export function reachRenderOperation(
                         : {
                               key,
                               label: "emission field",
-                              uniformName: "fogEmissionUniforms",
                               uniformFloatCount,
                               shader,
                               emission: "fogEmissionAt(mediumPosition,cell.a)",
@@ -5895,7 +5875,6 @@ export function reachRenderOperation(
                 fogArg.builder.mediumTerms.push({
                     key: "fog-environment-ambient",
                     label: "environment ambient",
-                    uniformName: "fogEnvironmentSh",
                     uniformFloatCount: 36,
                     shader: "",
                     ambient: "fogEnvironmentAmbient(mediumRay)",
@@ -6331,7 +6310,6 @@ export function reachRenderOperation(
                 maskCount: masks.size,
                 sources,
             };
-            fogArg.builder.densityMaskCount = masks.size;
             state.preparedCalls.set(
                 call,
                 preparedCall(

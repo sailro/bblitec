@@ -378,13 +378,9 @@ export function uiFindElementByIdCpp(engine: string, id: string): string {
     return `bbl::ui_find_element_by_id(${engine}, ${id})`;
 }
 
-/** `element.focus(options?)` on a retained UI element, `visible` its `focusVisible` where named. */
-export function uiFocusCpp(
-    engine: string,
-    element: string,
-    visible?: string,
-): string {
-    return `bbl::ui_focus(${engine}, ${element}${visible === undefined ? "" : `, ${visible}`})`;
+/** `element.focus()` on a retained UI element. */
+export function uiFocusCpp(engine: string, element: string): string {
+    return `bbl::ui_focus(${engine}, ${element})`;
 }
 
 /** `canvas.focus()` on the canvas the engine draws to: the native surface takes keyboard focus. */
@@ -685,7 +681,6 @@ export type UiIdlAttribute = {
     | {
           kind: "url";
           attribute: "src" | "poster";
-          fetches: "script" | "image" | "none";
       }
     | { kind: "max-length" }
     | { kind: "draggable" }
@@ -727,13 +722,11 @@ export const UI_IDL_ATTRIBUTES: ReadonlyMap<string, readonly UiIdlAttribute[]> =
                 {
                     kind: "url",
                     attribute: "src",
-                    fetches: "script",
                     tags: ["script"],
                 },
                 {
                     kind: "url",
                     attribute: "src",
-                    fetches: "none",
                     tags: ["video"],
                 },
             ],
@@ -744,7 +737,6 @@ export const UI_IDL_ATTRIBUTES: ReadonlyMap<string, readonly UiIdlAttribute[]> =
                 {
                     kind: "url",
                     attribute: "poster",
-                    fetches: "image",
                     tags: ["video"],
                 },
             ],

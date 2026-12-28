@@ -174,7 +174,7 @@ export function domListenerEventCpp(family: DomListenerFamily): string {
 /**
  * A listener's native addition to a family (`bbl::on_dom_<family>`):
  * `prefix` its engine, target and type, then its identity, its callback,
- * its options and, under a signal, its lease (`listenerAddition`).
+ * and its options.
  */
 export function domListenerOnCpp(
     family: DomListenerFamily,
@@ -182,11 +182,10 @@ export function domListenerOnCpp(
     identity: string,
     listener: string,
     options: Pick<ListenerOptions, "capture" | "once" | "passive">,
-    lease = "",
 ): string {
     return (
         `bbl::on_dom_${family}(${prefix}, ${identity}, ${listener}, ` +
-        `${options.capture}, ${options.once}, ${options.passive}${lease})`
+        `${options.capture}, ${options.once}, ${options.passive})`
     );
 }
 

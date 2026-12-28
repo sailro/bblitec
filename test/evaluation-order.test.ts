@@ -135,16 +135,18 @@ test("waiting and a library operation's own work are the operand question's alon
     const { order, footprint, initializer } = analysis(`
 export async function waits(): Promise<void> { await null; }
 export function fetches(): Promise<Response> { return fetch("data.json"); }
-const fetched = fetch("data.json");
-const waited = (async () => await null)();`);
+const fetched = [fetch("data.json"), fetch("other.json")];
+const waited = async () => [await null, await null];`);
     assert.ok(touchesNoState(footprint("waits")));
     assert.ok(touchesNoState(footprint("fetches")));
-    assert.ok(order.touchesStorage(initializer("fetched")));
-    const wait = ts.forEachChild(initializer("waited"), function find(node):
-        ts.AwaitExpression | undefined {
-        return ts.isAwaitExpression(node) ? node : ts.forEachChild(node, find);
-    });
-    assert.ok(wait && order.touchesStorage(wait));
+    // Two such operands keep their order: the first is pinned.
+    const fetched = initializer("fetched");
+    const waited = initializer("waited");
+    assert.ok(ts.isArrowFunction(waited));
+    for (const operands of [fetched, waited.body]) {
+        assert.ok(ts.isArrayLiteralExpression(operands));
+        assert.deepEqual(order.operandsToPin(operands.elements), [true, false]);
+    }
 });
 
 test("a library call writes the object it fills; a namespace is no state; a page function changes the page", () => {

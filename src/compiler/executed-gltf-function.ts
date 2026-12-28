@@ -21,7 +21,7 @@ import ts from "typescript";
 import { GLB_MAGIC } from "../gltf-document.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
 import { generationBlobBytes } from "./generation-blob.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import { declaredSymbol, libraryGlobal } from "./symbols.js";
 import { isValueReference, unwrapExpression } from "./syntax.js";
 import { finalReturn } from "./loop-control.js";
@@ -35,7 +35,7 @@ export interface GltfProducerShape {
 
 /** What recognizing a glTF producer reads: the program's symbols, refusals. */
 export type GltfProducerContext = Pick<
-    LoweringServices,
+    ReachServices,
     "checker" | "symbols" | "fail"
 >;
 

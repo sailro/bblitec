@@ -948,10 +948,10 @@ main().catch(console.error);
         [
             // The material a helper returns, made at run time, on each mesh.
             /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
-            // A mesh's material slot as an optional handle: none where it
-            // holds none (`optional_engine_handle`), its store under the test
-            // that proves it present.
-            /^\[\[maybe_unused\]\] std::optional<bbl::MaterialHandle> l\d+_mat = bbl::ir::optional_engine_handle<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+            // A mesh's material slot as an optional handle: the null it holds
+            // unassigned is a present sentinel, not the undefined its type
+            // names, and the store is under the test that rules out both.
+            /^\[\[maybe_unused\]\] std::optional<bbl::MaterialHandle> l\d+_mat = std::optional<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
             /^if \(bbl::ir::truthy_optional_engine\(l\d+_mat\)\) \{$/,
             /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::present_optional\(l\d+_mat, "scene-meshes-stores\.ts:\d+"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
             /\.ambient_color = bbl::Color3\{1\.0f, 0\.0f, 0\.0f\};$/,
@@ -975,6 +975,96 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail ===
                 "A store to the property id of a scene's mesh at run time is not reached yet.",
+    );
+});
+
+test("a mesh's material is null until one is assigned, in every place its handle goes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    const material = box.material;
+    const holder = { material: box.material };
+    const boxed = box.material ?? null;
+    console.log(box.material === null, box.material == null, box.material === undefined);
+    console.log(material === null, holder.material === null, boxed === null);
+    console.log(box.material?.name, box.material === (material as Material | undefined));
+    console.log(box.material._shadowCasterMaterial === undefined);`,
+            {
+                imports: [
+                    "createArcRotateCamera",
+                    "createBox",
+                    "type Material",
+                ],
+            },
+        ),
+        { fileName: "unassigned-material.ts" },
+    );
+    const slot = String.raw`bbl::handle_at\(l\d+_engine\.meshes, l\d+_box\)\.material`;
+    const logs = cpp
+        .split("\n")
+        .filter((line) => line.includes("console_erased("));
+    assert.equal(logs.length, 4, cpp);
+    assert.match(
+        logs[0]!,
+        new RegExp(
+            String.raw`box\(!bbl::ir::truthy_engine\(${slot}\)\), bbl::ir::box\(!bbl::ir::truthy_engine\(${slot}\)\), bbl::ir::box\(\(static_cast<void>\(${slot}\), false\)\)`,
+        ),
+    );
+    assert.match(logs[1]!, /!bbl::ir::truthy_engine\(l\d+_material\)/);
+    assert.match(
+        logs[1]!,
+        /const auto& (t\d+) = l\d+_holder->\w+_material; return \1\.has_value\(\) && !bbl::ir::truthy_engine\(\*\1\);/,
+    );
+    assert.match(logs[1]!, /l\d+_boxed\.is<bbl::js::Null>\(\)/);
+    assert.match(
+        logs[2]!,
+        /if \(!bbl::ir::truthy_engine\((t\d+)\)\) return std::optional<std::string>\(\); return std::optional<std::string>\(bbl::handle_at\(l\d+_engine\.materials, \1\)\.name\)/,
+    );
+    // Another slot of the kind is undefined while empty, as the pin leaves it.
+    assert.match(
+        logs[3]!,
+        /truthy_engine\(handle\) \? bbl::ir::box_engine\(handle\) : bbl::ir::Value\(\); \}\(.*\.shadow_caster_material\)/,
+    );
+    const built = buildIrNative(
+        t,
+        "ir-engine-native/unassigned-material",
+        cpp,
+        manifest.features,
+    );
+    if (!built) return;
+    // The handle's conversions keep the null both ways, and tell it from undefined.
+    assert.equal(
+        runGeneratedProgram(
+            built.tools,
+            "ir-engine-native/unassigned-material-boxes",
+            `#include <bblite/ir_runtime.hpp>
+#include <bblite/runtime.hpp>
+#include <cstdio>
+using bbl::MaterialHandle;
+using bbl::ir::Null;
+using bbl::ir::Undefined;
+using bbl::ir::Value;
+int main() {
+    const MaterialHandle none;
+    const MaterialHandle given{3u, 1u};
+    const std::optional<MaterialHandle> held(none);
+    const auto say = [](bool value) { std::printf("%d", value ? 1 : 0); };
+    say(bbl::ir::box_engine(none).is<Null>());
+    say(bbl::ir::box_native(none).is<Null>());
+    say(bbl::ir::box_native(held).is<Null>());
+    say(bbl::ir::box_native(std::optional<MaterialHandle>()).is<Undefined>());
+    say(bbl::ir::box_optional_engine<MaterialHandle>(held, false).is<Null>());
+    say(bbl::ir::unbox_engine<MaterialHandle>(Value(Null{}), "a material") == none);
+    say(bbl::ir::unbox_engine<MaterialHandle>(bbl::ir::box_engine(given), "a material") == given);
+    say(bbl::ir::unbox_optional_engine<MaterialHandle>(Value(Null{}), false, "a material") == held);
+    say(!bbl::ir::unbox_optional_engine<MaterialHandle>(Value(), false, "a material").has_value());
+    say(bbl::ir::native_if<std::optional<MaterialHandle>>(Value(Null{})) == std::optional(held));
+    say(bbl::ir::box_engine(bbl::CameraHandle{}).is<Undefined>());
+}
+`,
+        ),
+        "11111111111",
     );
 });
 
@@ -7229,6 +7319,134 @@ void main();
     );
 });
 
+test("bakes a browser texture producer only where one run of it stands for every call", (t) => {
+    const program = (
+        file: string,
+        producer: string,
+        call: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import { ${producer} } from "./fixtures/browser-texture/${file}.js";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, { size: 1 });
+    const material = createStandardMaterial();
+    material.diffuseTexture = ${call};
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`;
+    const compiled = (file: string, producer: string, call: string) =>
+        compileIrSource(program(file, producer, call), {
+            fileName: resolve("test/browser-texture-ir.ts"),
+        });
+    const baked = compiled(
+        "import-cache",
+        "createUncachedTile",
+        "createUncachedTile(engine)",
+    );
+    assert.deepEqual(
+        baked.manifest.assets.map((asset) => asset.kind),
+        ["pixels"],
+    );
+    assert.doesNotMatch(baked.cpp, /ui_canvas|offscreen/i);
+    // One writing module state, one reaching another factory, one returning
+    // from two arms: each draws its own canvas at run time.
+    for (const [file, producer] of [
+        ["import-cache", "createImportCachedTile"],
+        ["refusals", "createBoxBesideTexture"],
+        ["refusals", "createBranchingTile"],
+    ] as const) {
+        const { cpp, manifest } = compiled(
+            file,
+            producer,
+            `${producer}(engine)`,
+        );
+        assert.deepEqual(manifest.assets, [], producer);
+        assert.match(cpp, /ui_canvas|offscreen/i, producer);
+        buildIrNative(
+            t,
+            `ir-engine-native/browser-texture-${producer}`,
+            cpp,
+            manifest.features,
+        );
+    }
+    // A readback of a constant drawing packages its pixels.
+    assert.deepEqual(
+        compiled(
+            "readback",
+            "paintPatch",
+            'paintPatch(engine, "red")',
+        ).manifest.assets.map((asset) => asset.kind),
+        ["pixels"],
+    );
+    for (const [file, producer, call, refusal] of [
+        [
+            "readback",
+            "mutablePatch",
+            'mutablePatch(engine, "red")',
+            /Canvas readback cannot mutate or capture mutable module bindings/,
+        ],
+        [
+            "readback",
+            "paintCounts",
+            "paintCounts(engine, { a: new Map([[1, 2]]), b: new Map() })",
+            /Canvas readback arguments require generation-known data/,
+        ],
+        [
+            "refusals",
+            "createCachedTile",
+            "createCachedTile(engine)",
+            /A diffuse texture the engine reach does not know/,
+        ],
+        [
+            "refusals",
+            "loadFetchedTileBesideCanvas",
+            "await loadFetchedTileBesideCanvas(engine)",
+            /loadTexture2D reached 'tile\.png', which is not a browser object URL/,
+        ],
+    ] as const)
+        assert.throws(() => compiled(file, producer, call), refusal, producer);
+});
+
+for (const [name, spelling] of [
+    ["effect-csm-receiver", /csm_receiver_texture/],
+    ["effect-render-texture", /bbl::set_effect_texture\(/],
+    [
+        "effect-texture-3d",
+        /bbl::PixelsTexture3DOptions\{bbl::TextureFilter::nearest, true, /,
+    ],
+    ["frame-graph-post-process-only", /bbl::create_post_process_task\(/],
+    ["shader-render-texture", /bbl::set_shader_pixels_texture\(/],
+    ["solid-texture-storage", /bbl::create_solid_texture\(/],
+] as const)
+    test(`builds the fixture program ${name}`, (t) => {
+        const fileName = resolve(`test/fixtures/${name}.ts`);
+        const { cpp, manifest } = compileIrSource(
+            readFileSync(fileName, "utf8"),
+            { fileName },
+        );
+        assert.match(cpp, spelling);
+        buildIrNative(
+            t,
+            `ir-engine-native/fixture-${name}`,
+            cpp,
+            manifest.features,
+            {
+                emit: {
+                    ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                    effects: manifest.effects,
+                    shaderPrograms: manifest.customShaderPrograms,
+                },
+            },
+        );
+    });
+
 test("stores a material's array again before a mark re-reads it, the array a field of the mark's own this", (t) => {
     const source = (
         mark: string,
@@ -10685,6 +10903,71 @@ main().catch(console.error);
             error.detail ===
                 "A MaterialPlugin read as a value other than a texture or a factory's argument (a plugin held elsewhere, a priority or its defines) is not reached by the IR pipeline yet.",
     );
+});
+
+test("folds a plugin's constant priority, and refuses one a store of the program may replace", () => {
+    const compile = (store: string): string =>
+        compileIrSource(
+            `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, enableMaterialPlugins, registerScene, startEngine } from "babylon-lite";
+import type { MaterialPlugin } from "babylon-lite";
+function put<T extends { priority?: number }>(held: T): void { held.priority = 5; }
+function makePlugin(level: string): { plugin: MaterialPlugin; order: { priority: number } } {
+    const order = { priority: 1 };
+    order.priority = 2;
+    const plugin: MaterialPlugin = {
+        name: "tint",
+        priority: 100,
+        getCustomCode(shaderType) {
+            if (shaderType !== "fragment") return null;
+            return { CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: \`color.g = \${level};\` };
+        },
+    };
+    return { plugin, order };
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const made = makePlugin("0.5");
+    const box = createBox(engine, 1);
+    box.material = createPbrMaterial({ usePhysicalLightFalloff: false, plugins: [made.plugin] });
+    addToScene(scene, box);
+    ${store}
+    console.log(made.order.priority);
+    enableMaterialPlugins(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "plugin-priority.ts" },
+        ).cpp;
+    // A store on another object of the same shape is not on the plugin.
+    assert.match(
+        compile("made.order.priority;"),
+        /bbl::set_material_plugins\(/,
+    );
+    for (const store of [
+        "made.plugin.priority = 5;",
+        "made.plugin.priority! += 5;",
+        "delete made.plugin.priority;",
+        "(made.plugin as { priority?: number }).priority = 5;",
+        "(made.plugin as any).priority = 5;",
+        'made.plugin["priority"] = 5;',
+        "(made.plugin as any)[document.title] = 5;",
+        "Object.assign(made.plugin, { priority: 5 });",
+        'Object.defineProperty(made.plugin, "priority", { value: 5 });',
+        "({ priority: made.plugin.priority } = { priority: 7 });",
+        "put(made.plugin);",
+    ])
+        assert.throws(
+            () => compile(store),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail === "MaterialPlugin.priority must be constant.",
+            store,
+        );
 });
 
 test("folds a creation's plugins a factory makes per call site, its writer and textures the plugin object's own at run time", (t) => {
@@ -20648,6 +20931,84 @@ console.log(mat.vertexSource.includes("@vertex fn mainVertex"), mat.fragmentSour
     );
 });
 
+test("reads a material's own members off its record, and refuses a GPU texture's it does not hold", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, createShaderMaterial, createStandardMaterial, getFrameGraph, registerScene, setShaderUniform, startEngine, type ShaderMaterial } from "babylon-lite";
+interface Slots { _uniformValues: Map<string, { value: Float32Array }>; _textureSlots: Map<string, unknown>; _uniformVersion: number; _resourceVersion: number; _uboVersion: number }
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const mat: ShaderMaterial = createShaderMaterial({
+    vertexSource: "struct Out { @builtin(position) position: vec4<f32> };\\n@vertex fn mainVertex(input: VertexInput) -> Out { var o: Out; o.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0); return o; }",
+    fragmentSource: "@fragment fn mainFragment() -> @location(0) vec4<f32> { return shaderUniforms.tint; }",
+    attributes: ["position"],
+    uniforms: ["worldViewProjection", { name: "tint", type: "vec4<f32>" }],
+    samplers: [],
+});
+setShaderUniform(mat, "tint", [1, 0, 0, 1]);
+const slots = mat as unknown as ShaderMaterial & Slots;
+const standard = createStandardMaterial() as unknown as ShaderMaterial;
+console.log(standard.needAlphaBlending, standard.depthWrite);
+console.log(slots._uniformValues.size, slots._textureSlots.size, standard.uniformDecls === undefined);
+console.log(slots._uniformVersion, slots._resourceVersion, slots._uboVersion);
+await registerScene(scene);
+console.log((getFrameGraph(scene) as unknown as { _tasks: unknown[] })._tasks.length);
+await startEngine(engine);
+`,
+        { fileName: "material-member-reads.ts" },
+    );
+    const logs = cpp
+        .split("\n")
+        .filter((line) => line.includes("console_erased("));
+    assert.match(logs[0]!, /shader_material_alpha_blending\(/);
+    assert.match(logs[0]!, /shader_material_depth_write\(/);
+    assert.doesNotMatch(logs[0]!, /alpha_mode|shader_depth_write\b/);
+    assert.match(logs[1]!, /shader_uniform_slots_value\(/);
+    assert.match(logs[1]!, /shader_texture_slots_value\(/);
+    assert.match(logs[1]!, /shader_uniform_decls_value\(/);
+    assert.match(logs[2]!, /shader_uniform_version_value\(/);
+    assert.match(logs[2]!, /shader_resource_version_value\(/);
+    assert.match(logs[2]!, /material_ubo_version_value\(/);
+    assert.match(cpp, /frame_graph_tasks_value\(/);
+    assert.ok(manifest.features.includes("material:shader-slot-maps"));
+    buildIrNative(
+        t,
+        "ir-engine-native/material-member-reads",
+        cpp,
+        manifest.features,
+        {
+            emit: {
+                ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                shaderPrograms: manifest.customShaderPrograms,
+            },
+        },
+    );
+
+    for (const [use, refused] of [
+        [
+            "console.log(gpu.label);",
+            /The engine property label of a gpu-texture is not spelled yet/,
+        ],
+        [
+            "const free = gpu.destroy; free();",
+            /The engine property destroy of a gpu-texture is not spelled yet/,
+        ],
+        ["gpu.destroy = () => undefined;", /destroy/],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    `import { createEngine, createRenderTexture2D, type Texture2D } from "babylon-lite";
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const texture: Texture2D = createRenderTexture2D(engine, 4, 4);
+const gpu = texture.texture;
+${use}
+`,
+                    { fileName: "gpu-texture-members.ts" },
+                ),
+            refused,
+        );
+});
+
 test("scene.surface.canvas falls back to engine.ir_realm_canvas when surface_canvas is unset", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -20950,4 +21311,31 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::js::Ref<native_\d+> \w+_atlas = /);
     assert.match(cpp, /sprite_atlas_of\([^;]*box_native\(/);
+});
+
+test("refuses a property the native runtime cannot answer with the reason its row states", () => {
+    for (const [body, imports, reason] of [
+        [
+            "const box = createBox(engine);\n    addToScene(scene, box);\n    document.title = String(box.worldMatrixVersion);",
+            ["createBox", "addToScene"],
+            /Mesh\.worldMatrixVersion counts the pin's world-matrix invalidations/,
+        ],
+        [
+            "document.title = String(engine._device.queue);",
+            [],
+            /Raw GPU device access is supported only inside the recognized thin-instance matrix upload helper\./,
+        ],
+        [
+            'canvas.addEventListener("touchstart", (event) => {\n        document.title = String(event.touches[0]!.radiusX);\n    });',
+            [],
+            /SDL finger events report no contact geometry or stylus state, so Touch\.radiusX is not lowered\./,
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(body, { imports }), {
+                    fileName: "refused-property.ts",
+                }),
+            reason,
+        );
 });

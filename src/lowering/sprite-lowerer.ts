@@ -1945,23 +1945,6 @@ ${ySortCoreCpp(this.context)}
             ? `
 
 ${ySortEntryPointsCpp(this.context)}
-
-/**
- * The state's own live \`enabled\`.
- *
- * Upstream flips it false and detaches the state in the same call, and
- * \`disableSprite2DYSort\` is the only thing that reaches either, so a
- * scene holding the state and the layer holding its attachment answer the
- * same question. The disabler is not lowered, which is what keeps that
- * true -- re-enabling after a disable would build a fresh state and leave
- * the old one reading false while the layer read true.
- */
-bool sprite_2d_y_sort_enabled(
-    const Engine& engine,
-    Sprite2DLayerHandle layer_handle) {
-    return static_cast<bool>(
-        ${recordAt("engine.sprite_layers", "layer_handle")}.y_sort);
-}
 `
             : "";
     }

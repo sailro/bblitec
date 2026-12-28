@@ -868,7 +868,6 @@ function reachOnce(
                 densityShader,
                 densityUniformFloatCount,
                 densitySampleExpression: builder.densitySampleExpression,
-                densityMaskCount: volumes ? volumes.maskCount : 0,
                 sunShadowType,
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
@@ -881,17 +880,6 @@ function reachOnce(
                 clusteredLights: builder.clusteredLights,
                 samples: builder.samples,
             });
-            const hasMediumTerms = builder.mediumTerms.length > 0;
-            const phaseFree =
-                volumes !== null ||
-                builder.clusteredLights !== null ||
-                (builder.selectedLights !== null &&
-                    (builder.selectedLights.length !== 1 ||
-                        builder.selectedLights[0]!.kind !== "directional"))
-                    ? false
-                    : builder.shadowControls || hasMediumTerms
-                      ? true
-                      : temporalReprojection;
             return state.sceneManifest.recordVolumetricFogProgram({
                 key,
                 depthMapping: builder.depthMapping,
@@ -900,7 +888,6 @@ function reachOnce(
                 densityShader,
                 densityUniformFloatCount,
                 densitySampleExpression: builder.densitySampleExpression,
-                densityMaskCount: volumes ? volumes.maskCount : 0,
                 sunShadowType,
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
@@ -911,7 +898,6 @@ function reachOnce(
                 volumes,
                 selectedLights: builder.selectedLights,
                 clusteredLights: builder.clusteredLights,
-                phaseFree,
                 samples: builder.samples,
             });
         };
@@ -1099,7 +1085,6 @@ function reachOnce(
                     canvasReadbackFunctions: new Set(
                         state.bakedReadbacks.producers,
                     ),
-                    options: {},
                     assets: state.assets,
                     sceneManifest: state.sceneManifest,
                     ui: { styles: state.uiStyles },

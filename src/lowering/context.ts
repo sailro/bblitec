@@ -72,8 +72,6 @@ export function statementKind(statement: ts.Statement): string {
 // `ts.SourceFile` (the glTF leaves, the numeric translator) reads through the
 // same code the context's methods do rather than through a copy of it.
 
-export { contractError };
-
 export function hasNode(
     root: ts.Node,
     predicate: (node: ts.Node) => boolean,

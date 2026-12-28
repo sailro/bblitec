@@ -25,7 +25,7 @@ import {
 } from "./model.js";
 import { absentAt } from "./storage-absences.js";
 import { mayFallThrough, walkFunction } from "./walk.js";
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import {
     isHandleKind,
     SCENE_NODE_HANDLES,

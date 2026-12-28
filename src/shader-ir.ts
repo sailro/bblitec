@@ -2024,16 +2024,7 @@ function singleShaderAttribute(
     return { ...attribute, interpolation: arguments_ };
 }
 
-function shaderMember(member: WgslMemberSyntax): ShaderStructMember {
-    const attribute = singleShaderAttribute(member.attributes);
-    return {
-        name: member.name,
-        type: member.type.text,
-        ...(attribute ? { attribute } : {}),
-    };
-}
-
-function shaderParameter(member: WgslMemberSyntax): ShaderParameter {
+function shaderMember(member: WgslMemberSyntax): ShaderParameter {
     const attribute = singleShaderAttribute(member.attributes);
     return {
         name: member.name,
@@ -2101,7 +2092,7 @@ function shaderFunction(declaration: WgslFunctionDeclaration): ShaderFunction {
     }
     return {
         name: declaration.name,
-        parameters: declaration.parameters.map(shaderParameter),
+        parameters: declaration.parameters.map(shaderMember),
         ...(declaration.returnType
             ? { returnType: declaration.returnType.text }
             : {}),
@@ -2139,7 +2130,7 @@ function shaderEntryPoint(
     return {
         stage,
         name: declaration.name,
-        parameters: declaration.parameters.map(shaderParameter),
+        parameters: declaration.parameters.map(shaderMember),
         ...(declaration.returnType
             ? { returnType: declaration.returnType.text }
             : {}),
@@ -2301,7 +2292,7 @@ export function parseWgslFunction(source: string): ShaderFunction {
     }
     return {
         name: declaration.name,
-        parameters: declaration.parameters.map(shaderParameter),
+        parameters: declaration.parameters.map(shaderMember),
         returnType: declaration.returnType.text,
         statements: declaration.statements,
     };
@@ -2359,7 +2350,7 @@ export function parseWgslComputeModule(source: string): ShaderComputeModule {
         bindings,
         overrides,
         name: entry.name,
-        parameters: entry.parameters.map(shaderParameter),
+        parameters: entry.parameters.map(shaderMember),
         workgroupSize,
         statements: entry.statements,
     };

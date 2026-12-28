@@ -954,7 +954,11 @@ export function bakedTextureCreation(
             ).toString("base64")}`,
             "pixels",
         );
-        const options = pixelsTextureOptionsCpp(texture.options, fail);
+        const options = pixelsTextureOptionsCpp(
+            texture.options,
+            fail,
+            "createTexture2DFromPixels",
+        );
         return {
             feature: "texture:pixels",
             cpp: (engine) =>

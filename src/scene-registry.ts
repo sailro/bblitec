@@ -49,12 +49,6 @@ export interface SceneParityDefinition {
     /** Capture authored overflow with visible browser scrollbars. */
     referenceScrollbars?: boolean;
     /**
-     * Offset the native screenshot gate from `referenceFrame`. This is for a
-     * renderer boundary whose browser-side update becomes visible on the next
-     * draw; it does not move the browser reference pose.
-     */
-    nativeFrameOffset?: number;
-    /**
      * The query string the pinned parity spec serves this scene at, when it
      * serves one (`"?seekTime=0"`). The reference page is navigated with it
      * and native measurements receive the same text. Static scenes fold it
@@ -6401,24 +6395,16 @@ function derivedReferenceFrameEnvironment(
             `Scene '${sceneId}' has invalid referenceFrame=${frame}.`,
         );
     }
-    const offset = parity.nativeFrameOffset ?? 0;
-    if (!Number.isInteger(offset) || frame + offset < 1) {
-        throw new Error(
-            `Scene '${sceneId}' has invalid nativeFrameOffset=${offset}.`,
-        );
-    }
-    const nativeFrame = frame + offset;
-    if (explicit !== undefined && Number(explicit) !== nativeFrame) {
+    if (explicit !== undefined && Number(explicit) !== frame) {
         throw new Error(
             `Scene '${sceneId}' spells its capture frame twice and they disagree: ` +
-                `referenceFrame=${frame} with nativeFrameOffset=${offset} but ` +
-                `BBLITE_SCREENSHOT_FRAME='${explicit}'.`,
+                `referenceFrame=${frame} but BBLITE_SCREENSHOT_FRAME='${explicit}'.`,
         );
     }
     return {
         nativeEnvironment: {
             ...parity.nativeEnvironment,
-            BBLITE_SCREENSHOT_FRAME: String(nativeFrame),
+            BBLITE_SCREENSHOT_FRAME: String(frame),
             ...engineFrameCapture,
         },
     };

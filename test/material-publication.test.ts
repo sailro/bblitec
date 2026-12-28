@@ -17,6 +17,7 @@ import {
 import { lowerPbrMaterialGroups } from "../src/lowering/pbr-material-groups.js";
 import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
+import { lowerArcRotateUnit } from "./arc-rotate-unit.js";
 import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { pinnedSurfaceHeader } from "../src/lowering/pinned-surface.js";
 import { meshFeaturesNamespace } from "../src/lowering/mesh-attribute-features.js";
@@ -235,7 +236,7 @@ test("material output publication and captured draw identity follow source frame
     writeFileSync(resolve(headers, "light_kinds.hpp"), lightKindsHeader());
     writeFileSync(
         resolve(headers, "camera_math.hpp"),
-        new CameraLowerer(context).lowerArcRotateFactory().header,
+        lowerArcRotateUnit(new CameraLowerer(context)).header,
     );
     const integrated = resolve(directory, "integrated.cpp"),
         integratedExecutable = resolve(directory, "integrated.exe");

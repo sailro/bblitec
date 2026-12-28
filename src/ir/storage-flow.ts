@@ -7,7 +7,7 @@ import { declaredInDefaultLibrary, libraryName } from "../compiler/symbols.js";
 import { keyIndex } from "../compiler/syntax.js";
 import { namedFields } from "./literals.js";
 import { memo } from "./memo.js";
-import { site } from "./print.js";
+import { site } from "./site.js";
 import {
     arrayElementType,
     boundedTupleElements,

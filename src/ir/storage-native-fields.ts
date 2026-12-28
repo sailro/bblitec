@@ -3,7 +3,7 @@ import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.j
 import { libraryName } from "../compiler/symbols.js";
 import { unionMembers } from "../compiler/type-facts.js";
 import { memo } from "./memo.js";
-import { site } from "./print.js";
+import { site } from "./site.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import {
     type IrExpression,

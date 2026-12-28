@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 import { stringLiteral } from "../../cpp-literals.js";
 import { computeShaderDefaultEntryPoint } from "../../lowering/compute-shader-lowerer.js";
 import type { UniformBufferIntrinsicContext } from "./uniform-buffer.js";
@@ -66,4 +66,4 @@ export const COMPUTE_SHADER = {
 interface ComputeShaderIntrinsicContext
     extends
         UniformBufferIntrinsicContext,
-        Pick<LoweringServices, "sceneManifest"> {}
+        Pick<ReachServices, "sceneManifest"> {}

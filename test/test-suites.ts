@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, posix, resolve, sep } from "node:path";
 import ts from "typescript";
 import { isRelativeSpecifier } from "../src/typescript-module-specifiers.js";
@@ -72,14 +72,23 @@ export function testSuites(directory: string): Record<TestSuite, string[]> {
     return suites;
 }
 
+/** The strings a file quotes, without their extension. */
+function quotedNames(text: string): string[] {
+    return [...text.matchAll(/["'`]([^"'`\s]+?)(?:\.\w+)*["'`]/g)].map(
+        ([, name]) => name!,
+    );
+}
+
 /**
- * The C++ fixtures of `directory`'s `fixtures` folder no TypeScript file
- * there names in a string. The file name, its extension optional, names a
- * fixture; the path from `fixtures`, one in a subfolder; the subfolder's own
- * path, every source of a CMake project and those beside it that it builds.
- * Where the file runs fixtures by name (a `run*Fixture(s)` helper, or a
+ * The files of `directory`'s `fixtures` folder no TypeScript file there
+ * reaches. A string names a fixture by its file name, its extension
+ * optional, or, in a subfolder, by its path from `fixtures`; the
+ * subfolder's own path names what it holds, its C++ sources only where it
+ * is a CMake project, and those beside it that the project builds. Where
+ * the file runs fixtures by name (a `run*Fixture(s)` helper, or a
  * `fixtures/${name}` path of its own), so does the file name without its
- * `-check`.
+ * `-check`; where it composes `fixtures/<folder>/${name}`, so does the name
+ * alone. A fixture reached reaches those it imports, includes or loads.
  */
 export function unnamedFixtures(directory: string): string[] {
     const named = new Set<string>();
@@ -87,32 +96,42 @@ export function unnamedFixtures(directory: string): string[] {
         if (!file.endsWith(".ts")) continue;
         const text = readFileSync(resolve(directory, file), "utf8");
         const composes = /\brun\w*Fixtures?\b|fixtures\/\$\{/.test(text);
-        for (const [, name] of text.matchAll(
-            /(?:["'`]|\bfixtures\/)([\w-]+(?:\/[\w-]+)?)(?:\.cpp)?["'`]/g,
-        )) {
-            named.add(name!);
+        const folders = [...text.matchAll(/\bfixtures\/([\w/-]+)\/\$\{/g)].map(
+            ([, folder]) => folder!,
+        );
+        for (const quoted of quotedNames(text)) {
+            const name = quoted.replace(/^.*\bfixtures\//, "");
+            named.add(name);
             if (composes) named.add(`${name}-check`);
+            for (const folder of folders) named.add(`${folder}/${name}`);
         }
     }
     const fixtures = resolve(directory, "fixtures");
-    for (const name of [...named]) {
-        const project = resolve(fixtures, name, "CMakeLists.txt");
-        if (!existsSync(project)) continue;
-        for (const [, source] of readFileSync(project, "utf8").matchAll(
-            /"\.\.\/([\w-]+)\.cpp"/g,
-        ))
-            named.add(source!);
-    }
-    return readdirSync(fixtures, { recursive: true, encoding: "utf8" })
+    const files = readdirSync(fixtures, { recursive: true, encoding: "utf8" })
+        .filter((file) => statSync(resolve(fixtures, file)).isFile())
         .map((file) => file.replaceAll(sep, posix.sep))
-        .filter((file) => {
-            if (!file.endsWith(".cpp") || named.has(file.slice(0, -4)))
-                return false;
-            const folder = posix.dirname(file);
-            return !(
-                named.has(folder) &&
-                existsSync(resolve(fixtures, folder, "CMakeLists.txt"))
-            );
-        })
         .sort();
+    const stem = (file: string): string => file.replace(/(?:\.\w+)+$/, "");
+    const isReached = (file: string): boolean => {
+        if (named.has(stem(file))) return true;
+        const folder = posix.dirname(file);
+        return (
+            folder !== "." &&
+            named.has(folder) &&
+            (!file.endsWith(".cpp") ||
+                files.includes(`${folder}/CMakeLists.txt`))
+        );
+    };
+    const reached = new Set<string>();
+    for (let before = -1; before !== reached.size;) {
+        before = reached.size;
+        for (const file of files) {
+            if (reached.has(file) || !isReached(file)) continue;
+            reached.add(file);
+            const text = readFileSync(resolve(fixtures, file), "utf8");
+            for (const name of quotedNames(text))
+                named.add(posix.join(posix.dirname(file), name));
+        }
+    }
+    return files.filter((file) => !reached.has(file));
 }

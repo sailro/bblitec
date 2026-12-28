@@ -494,10 +494,6 @@ test("registers unique generated scene targets", () => {
     assert.equal(getScene("antigravity-racer").name, "Antigravity Racer");
     assert.equal(getScene("antigravity-racer").parity?.referenceFrame, 180);
     assert.equal(
-        getScene("antigravity-racer").parity?.nativeFrameOffset ?? 0,
-        0,
-    );
-    assert.equal(
         getScene("antigravity-racer").parity?.nativeEnvironment
             ?.BBLITE_SCREENSHOT_FRAME,
         "180",
@@ -627,9 +623,7 @@ test("fixed browser poses use engine frames independently of Window repaint cade
     for (const scene of scenes) {
         const parity = scene.parity;
         if (parity?.referenceFrame === undefined) continue;
-        const expected = String(
-            parity.referenceFrame + (parity.nativeFrameOffset ?? 0),
-        );
+        const expected = String(parity.referenceFrame);
         assert.equal(
             parity.nativeEnvironment?.BBLITE_SCREENSHOT_FRAME,
             expected,

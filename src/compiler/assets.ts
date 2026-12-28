@@ -1,4 +1,4 @@
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 // Asset registration: from a scene URL to a packaged local file.
 //
 // A reached asset URL registers once per (kind, source) pair and maps
@@ -28,7 +28,7 @@ import type { EntryOptions } from "./entry-options.js";
 import { urlFilePath } from "../asset-source.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { imageCodecForFileName } from "../image-codec-manifest.js";
-import { listFiles } from "./static-fetch.js";
+import { listDirectoryFiles } from "./static-fetch.js";
 
 /**
  * What registering an asset reads of its compilation: its records, its
@@ -36,7 +36,7 @@ import { listFiles } from "./static-fetch.js";
  * provides.
  */
 export interface AssetRecordContext extends Pick<
-    LoweringServices,
+    ReachServices,
     "assets" | "assetOutputs" | "assetPayloads" | "cppString" | "fail"
 > {
     readonly options: EntryOptions & Pick<ResolvedCompileOptions, "hostPage">;
@@ -44,7 +44,7 @@ export interface AssetRecordContext extends Pick<
 
 /** An asset registration that also reads the source naming it. */
 export interface AssetRegistryContext
-    extends AssetRecordContext, Pick<LoweringServices, "symbols" | "unwrap"> {}
+    extends AssetRecordContext, Pick<ReachServices, "symbols" | "unwrap"> {}
 
 /** A packaged asset's path beside the executable, from its output name. */
 export function assetPathCpp(output: string): string {
@@ -292,7 +292,7 @@ export function registerUiImageAsset(
 
 /** What a document-relative asset URL resolves against: the host page, if any. */
 export interface DocumentAssetContext {
-    readonly options: Pick<LoweringServices["options"], "hostPage">;
+    readonly options: Pick<ReachServices["options"], "hostPage">;
 }
 
 /**
@@ -479,7 +479,7 @@ export function executedModuleReference(
 
 /** What `executedModuleReference` reads; the asset registry is a superset. */
 export interface ExecutedModuleReferenceContext extends Pick<
-    LoweringServices,
+    ReachServices,
     "symbols" | "options" | "unwrap" | "fail"
 > {}
 
@@ -555,7 +555,7 @@ export function createPublicMirror(
         if (!root) return undefined;
         const known = byKind.get(kind);
         if (known) return known.length ? known : undefined;
-        files ??= listFiles(root);
+        files ??= listDirectoryFiles(root);
         const accepts =
             kind === "texture"
                 ? (source: string) =>

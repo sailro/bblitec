@@ -6,7 +6,6 @@ static float fixture_display_scale(SDL_Window*) { return 1.f; }
 #undef SDL_GetWindowDisplayScale
 
 #include "no-file-dialogs.hpp"
-#include <bblite/js_synchronous_promise.hpp>
 #include <fstream>
 
 namespace bbl {
@@ -83,7 +82,6 @@ int main() try {
     const auto src = js::object_url_string(url);
     loop.run([&] {
         resolving(js::Promise<double>{});
-        resolving(js::SynchronousPromise<double>{});
         ui_canvas_set_width(engine, canvas, 8);
         ui_canvas_set_height(engine, canvas, 8);
         ui_set_attribute(engine, image, "src", "frame.png");

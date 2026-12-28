@@ -42,14 +42,6 @@ export function recordModelPerContext(
     };
 }
 
-/** A lowered record family: structs, prototypes, definitions and includes. */
-export interface LoweredRecordFamily {
-    readonly structs: string;
-    readonly declarations: string;
-    readonly definitions: string;
-    readonly includes: readonly string[];
-}
-
 export function libraryRecordSchema(
     records: readonly RecordSpec[],
     adapters: ReadonlyMap<string, CallAdapter> = new Map(),

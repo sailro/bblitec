@@ -27,7 +27,7 @@ import {
     type PostProcessEffect,
 } from "../../post-process-effects.js";
 import { doubleLiteral, stringLiteral } from "../../cpp-literals.js";
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 import { tableEntry, type TableOption } from "../table-options.js";
 import type {
     PostProcessCompositeManifest,
@@ -52,7 +52,7 @@ const postProcessSampling: TableOption = {
  * composed pass and its manifest record take; `fail` refuses at a node of
  * it.
  */
-export interface TaskDescriptor extends Pick<LoweringServices, "fail"> {
+export interface TaskDescriptor extends Pick<ReachServices, "fail"> {
     /** The descriptor's own site. */
     readonly site: ts.Node;
     /** Its named properties, in source order. */

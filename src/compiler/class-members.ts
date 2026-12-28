@@ -46,30 +46,6 @@ export function localClassOfSymbol(
     return undefined;
 }
 
-/** Instance fields include the properties declared by constructor parameters. */
-function classInstanceProperties(
-    declaration: ts.ClassLikeDeclaration,
-): (ts.PropertyDeclaration | ts.ParameterDeclaration)[] {
-    return declaration.members.flatMap<
-        ts.PropertyDeclaration | ts.ParameterDeclaration
-    >((member) => {
-        if (ts.isPropertyDeclaration(member) && !isStaticMember(member))
-            return [member];
-        if (ts.isConstructorDeclaration(member))
-            return member.parameters.filter((parameter) =>
-                ts.isParameterPropertyDeclaration(parameter, member),
-            );
-        return [];
-    });
-}
-
-/** A class body's own instance property declarations, named plainly. */
-export type InstanceProperty = (
-    ts.PropertyDeclaration | ts.ParameterDeclaration
-) & {
-    name: ts.MemberName;
-};
-
 /** One `static` field or `static { ... }` block, in class evaluation order. */
 type StaticElement =
     | (ts.PropertyDeclaration & { name: ts.MemberName })
@@ -92,26 +68,11 @@ export interface ClassMemberTable {
     readonly base: ClassMemberTable | undefined;
     /** An `extends` clause naming something other than a local class. */
     readonly unsupportedHeritage: ts.ExpressionWithTypeArguments | undefined;
-    readonly errorBase: string | undefined;
     /** The constructor implementation, or its only declaration. */
     readonly constructorDeclaration: ts.ConstructorDeclaration | undefined;
     readonly methods: ReadonlyMap<string, ts.MethodDeclaration>;
-    readonly staticMethods: ReadonlyMap<string, ts.MethodDeclaration>;
-    readonly getters: Readonly<Record<string, ts.GetAccessorDeclaration>>;
-    readonly setters: Readonly<Record<string, ts.SetAccessorDeclaration>>;
     /** Instance property declarations, in declaration order. */
     readonly fields: ReadonlyMap<string, ts.PropertyDeclaration>;
-    /** Instance properties including constructor parameter properties, in order. */
-    readonly instanceProperties: readonly InstanceProperty[];
-    /** `static readonly` properties with an initializer: generation-time constants. */
-    readonly staticConstants: ReadonlyMap<string, ts.PropertyDeclaration>;
-    /** Every other static field: storage the class declaration initializes. */
-    readonly staticFields: ReadonlyMap<
-        string,
-        ts.PropertyDeclaration & { name: ts.MemberName }
-    >;
-    /** Static fields with storage and static blocks, in evaluation order. */
-    readonly staticElements: readonly StaticElement[];
 }
 
 /** Tables are pure functions of the program. */
@@ -172,14 +133,16 @@ function recordImplementation<T extends ts.FunctionLikeDeclaration>(
     }
 }
 
-/** The local class an `extends` clause names, or the clause when it names something else. */
+/**
+ * The local class an `extends` clause names, or the clause when it names
+ * something else; undefined without a clause or for a standard error class.
+ */
 function resolveHeritage(
     checker: ts.TypeChecker,
     declaration: ts.ClassLikeDeclaration,
 ):
     | { base: ts.ClassLikeDeclaration }
     | { unsupported: ts.ExpressionWithTypeArguments }
-    | { errorBase: string }
     | undefined {
     const heritage = classBaseExpression(declaration);
     if (!heritage) return undefined;
@@ -189,7 +152,7 @@ function resolveHeritage(
         declaredInDefaultLibrary(symbol) &&
         ERROR_CONSTRUCTORS.has(symbol.name)
     )
-        return { errorBase: symbol.name };
+        return undefined;
     const base = localClassOfSymbol(symbol);
     return base &&
         !base.getSourceFile().isDeclarationFile &&
@@ -276,23 +239,9 @@ export function classMemberTable(
             heritage && "unsupported" in heritage
                 ? heritage.unsupported
                 : undefined,
-        errorBase:
-            heritage && "errorBase" in heritage
-                ? heritage.errorBase
-                : undefined,
         constructorDeclaration,
         methods,
-        staticMethods,
-        getters,
-        setters,
         fields,
-        instanceProperties: classInstanceProperties(declaration).filter(
-            (member): member is InstanceProperty =>
-                ts.isMemberName(member.name),
-        ),
-        staticConstants,
-        staticFields,
-        staticElements,
     };
     classMemberTables.set(declaration, table);
     return table;

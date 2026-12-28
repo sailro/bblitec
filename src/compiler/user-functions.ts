@@ -10,10 +10,8 @@ import { resolvedSymbol, namedMember, type MemberReader } from "./symbols.js";
 import {
     mutatingCallTarget,
     writeSites,
-    bindingNameIdentifiers,
     functionOfDeclaration,
     type SupportedFunction,
-    jumpBinding,
 } from "./syntax.js";
 
 type Fail = (node: ts.Node, message: string) => never;
@@ -101,86 +99,6 @@ export interface TrackedWriteOptions {
 
 /** `writesThroughRoot`, for a caller outside this module. */
 export const writesThroughTrackedRoot = writesThroughRoot;
-
-/** The name of the function declaration a `return` leaves, if it has one. */
-function returningFunctionName(
-    statement: ts.ReturnStatement,
-): ts.Identifier | undefined {
-    const owner = jumpBinding(statement);
-    return owner && ts.isFunctionDeclaration(owner) ? owner.name : undefined;
-}
-
-/** A name one node binds to what an expression yields. */
-export interface AliasSite {
-    readonly name: ts.Identifier;
-    readonly source: ts.Expression;
-    /**
-     * What the name holds: the source's value (a declaration or an
-     * assignment), a member of it (a destructured leaf, an assigned pattern
-     * or loop target), an element it iterates (a declared loop name), or what
-     * a named function's `return` yields (its calls hold it).
-     */
-    readonly holds: "value" | "member" | "element" | "returned";
-}
-
-const NO_ALIAS_SITES: readonly AliasSite[] = [];
-
-/** The names `node` binds to values: every alias an identity can gain there. */
-export function aliasSites(node: ts.Node): readonly AliasSite[] {
-    if (
-        !ts.isReturnStatement(node) &&
-        !ts.isVariableDeclaration(node) &&
-        !ts.isForOfStatement(node) &&
-        writeSites(node).length === 0
-    )
-        return NO_ALIAS_SITES;
-    const sites: AliasSite[] = [];
-    if (ts.isReturnStatement(node) && node.expression) {
-        const owner = returningFunctionName(node);
-        if (owner)
-            sites.push({
-                name: owner,
-                source: node.expression,
-                holds: "returned",
-            });
-    }
-    if (ts.isVariableDeclaration(node) && node.initializer) {
-        if (ts.isIdentifier(node.name))
-            sites.push({
-                name: node.name,
-                source: node.initializer,
-                holds: "value",
-            });
-        else
-            for (const leaf of bindingNameIdentifiers(node.name))
-                sites.push({
-                    name: leaf,
-                    source: node.initializer,
-                    holds: "member",
-                });
-    }
-    // `for (const v of source)` binds a member of the source.
-    if (
-        ts.isForOfStatement(node) &&
-        ts.isVariableDeclarationList(node.initializer)
-    )
-        for (const declaration of node.initializer.declarations)
-            for (const leaf of bindingNameIdentifiers(declaration.name))
-                sites.push({
-                    name: leaf,
-                    source: node.expression,
-                    holds: "element",
-                });
-    for (const { target, stored, from } of writeSites(node)) {
-        if (!ts.isIdentifier(target)) continue;
-        if (stored)
-            sites.push({ name: target, source: stored, holds: "value" });
-        // A pattern leaf takes a member of what the assignment reads.
-        else if (from)
-            sites.push({ name: target, source: from, holds: "member" });
-    }
-    return sites;
-}
 
 /**
  * Resolves an identifier to a reachable local function declaration and

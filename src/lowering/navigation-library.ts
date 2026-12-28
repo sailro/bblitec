@@ -22,13 +22,13 @@ import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
  */
 import ts from "typescript";
 import {
-    contractError,
     findNodes,
     sharedPinnedContext,
     unwrapExpression,
     variableInitializer,
     type LoweringContext,
 } from "./context.js";
+import { contractError } from "../source-location.js";
 import {
     blockArrow,
     declarationOf,

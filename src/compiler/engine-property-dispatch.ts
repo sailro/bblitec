@@ -10,8 +10,8 @@
 import { stringLiteral } from "../cpp-literals.js";
 import {
     materialRecordField,
-    materialRecordProperties,
     materialSourceStoreCpp,
+    type MaterialRecordField,
 } from "./assignments.js";
 import {
     UI_CHILD_COLLECTIONS,
@@ -78,157 +78,190 @@ const UI_STRING_REFLECTED_KEYS: readonly string[] = [
     "name",
 ];
 
-/** Dynamic views share the material writer's source double and render lane. */
-function materialSourceProperties(): DynamicPropertyEntry[] {
-    const properties: DynamicPropertyEntry[] = [];
-    for (const name of materialRecordProperties()) {
-        const field = materialRecordField(name);
-        if (
-            !field?.source ||
-            field.value !== "number" ||
-            typeof field.field !== "string"
-        )
-            continue;
-        const source = `rec.${field.source}`;
-        const present = { when: `${source}.has_value()` };
-        properties.push({
-            keys: [name],
-            get: `${source} ? Value(*${source}) : Value()`,
-            set: [
-                materialSourceStoreCpp(
-                    "rec",
-                    field.field,
-                    field.source,
-                    "unbox<double>(value)",
-                ),
-                "++rec.ubo_version;",
-            ],
-            has: present,
-            inKeys: present,
-        });
-    }
-    return properties;
+/** The C++ test of a record being of `family`, whose members alone it has. */
+function materialFamilyCpp(family: MaterialRecordField["family"]): string {
+    if (family === "any") return "true";
+    return (family === "standard-or-pbr" ? ["standard", "pbr"] : [family])
+        .map((name) => `material_family_name(rec) == ${stringLiteral(name)}`)
+        .join(" || ");
 }
 
+/**
+ * A family's member: another family's material has no such property, so it
+ * reads `undefined` and its write refuses.
+ */
+function familyProperty(
+    family: MaterialRecordField["family"],
+    entry: DynamicPropertyEntry & { readonly get: string },
+): DynamicPropertyEntry {
+    if (family === "any") return entry;
+    const held = materialFamilyCpp(family);
+    const gate = (
+        when: DynamicPropertyEntry["has"] | DynamicPropertyEntry["inKeys"],
+    ): { readonly when: string } => ({
+        when: typeof when === "object" ? `(${held}) && ${when.when}` : held,
+    });
+    return {
+        ...entry,
+        get: `(${held}) ? ${entry.get} : Value()`,
+        ...(entry.set
+            ? { set: [`if (!(${held}))`, "    return false;", ...entry.set] }
+            : {}),
+        has: gate(entry.has),
+        inKeys: gate(entry.inKeys),
+    };
+}
+
+/** The record fields a typed store writes (`materialRecordField`) that a value held dynamically reaches too. */
+const MATERIAL_RECORD_PROPERTIES: readonly string[] = [
+    "name",
+    "alpha",
+    "environmentIntensity",
+];
+
+/** Each of `MATERIAL_RECORD_PROPERTIES`, of the family and in the field its typed store writes. */
+function materialRecordFieldProperties(): DynamicPropertyEntry[] {
+    return MATERIAL_RECORD_PROPERTIES.map((name) => {
+        const found = materialRecordField(name);
+        if (
+            !found ||
+            typeof found.field !== "string" ||
+            (found.value !== "number" && found.value !== "string")
+        )
+            throw new Error(
+                `The material property ${name} has no number or string record field.`,
+            );
+        const field = `rec.${found.field}`;
+        if (found.value === "string")
+            return familyProperty(found.family, {
+                keys: [name],
+                get: `Value(${field})`,
+                set: [`${field} = to_string(value);`],
+                has: "always",
+                inKeys: "always",
+            });
+        if (found.source) {
+            const source = `rec.${found.source}`;
+            const present = { when: `${source}.has_value()` };
+            return familyProperty(found.family, {
+                keys: [name],
+                get: `${source} ? Value(*${source}) : Value()`,
+                set: [
+                    materialSourceStoreCpp(
+                        "rec",
+                        found.field,
+                        found.source,
+                        "unbox<double>(value)",
+                    ),
+                    "++rec.ubo_version;",
+                ],
+                has: present,
+                inKeys: present,
+            });
+        }
+        return familyProperty(found.family, {
+            keys: [name],
+            get: `Value(static_cast<double>(${field}))`,
+            set: [
+                `${field} = static_cast<float>(to_number(value));`,
+                "++rec.ubo_version;",
+            ],
+            has: "always",
+            inKeys: "always",
+        });
+    });
+}
+
+const ALPHA_CUTOFF_HELD = `${materialFamilyCpp("standard")} || rec.undrawn_alpha_cutoff.has_value()`;
+
 const MATERIAL_PROPERTIES: readonly DynamicPropertyEntry[] = [
-    ...materialSourceProperties(),
-    {
-        keys: ["name"],
-        get: "Value(rec.name)",
-        set: ["rec.name = to_string(value);"],
-        has: "always",
-        inKeys: "always",
-    },
-    {
+    ...materialRecordFieldProperties(),
+    familyProperty("pbr", {
         keys: ["baseColorFactor"],
-        getBody: [
-            "if (rec.source_base_color_factor && rec.source_base_color_factor->size() >= 4) {",
-            "    const auto& f = *rec.source_base_color_factor;",
-            "    return make_array({Value(f[0]), Value(f[1]), Value(f[2]), Value(f[3])});",
-            "}",
-            "return make_array({Value(static_cast<double>(rec.base_color_factor.r)),",
-            "                   Value(static_cast<double>(rec.base_color_factor.g)),",
-            "                   Value(static_cast<double>(rec.base_color_factor.b)),",
-            "                   Value(static_cast<double>(rec.base_color_factor.a))});",
-        ],
+        get: "material_base_color_factor_value(rec)",
         set: [
-            "if (!is_nullish(value)) {",
-            "    const auto lanes = tuple_numbers(value, 4);",
-            "    rec.base_color_factor =",
-            "        Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),",
-            "               static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};",
-            "    rec.source_base_color_factor = std::make_shared<std::vector<double>>(",
-            "        std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});",
-            "    rec.base_color_factor_written = true;",
-            "    ++rec.ubo_version;",
-            "}",
-        ],
-        has: "always",
-        inKeys: "always",
-    },
-    {
-        keys: ["alphaBlend"],
-        get: "Value(rec.alpha_mode == MaterialAlphaMode::blend)",
-        set: [
-            "rec.alpha_mode = truthy(value)          ? MaterialAlphaMode::blend",
-            "                 : rec.has_alpha_cutoff ? MaterialAlphaMode::mask",
-            "                                        : MaterialAlphaMode::opaque;",
-        ],
-        has: "always",
-        inKeys: "always",
-    },
-    {
-        keys: ["alpha"],
-        get: "Value(static_cast<double>(rec.alpha))",
-        set: [
-            "rec.alpha = static_cast<float>(to_number(value));",
+            "if (is_nullish(value))",
+            "    return false;",
+            "const auto lanes = tuple_numbers(value, 4);",
+            "rec.base_color_factor =",
+            "    Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),",
+            "           static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};",
+            "rec.source_base_color_factor = std::make_shared<std::vector<double>>(",
+            "    std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});",
+            "rec.base_color_factor_written = true;",
             "++rec.ubo_version;",
         ],
         has: "always",
         inKeys: "always",
-    },
-    {
+    }),
+    familyProperty("pbr", {
+        keys: ["alphaBlend"],
+        get: "Value(rec.alpha_mode == MaterialAlphaMode::blend)",
+        set: ["set_pbr_alpha_blend(engine, handle, truthy(value));"],
+        has: "always",
+        inKeys: "always",
+    }),
+    familyProperty("pbr", {
         keys: ["doubleSided"],
-        get: "Value(rec.double_sided)",
+        get: "rec.source_double_sided ? Value(*rec.source_double_sided) : Value()",
         set: [
             "rec.double_sided = truthy(value);",
             "rec.source_double_sided = rec.double_sided;",
         ],
-        has: "always",
-        inKeys: "always",
-    },
+        has: { when: "rec.source_double_sided.has_value()" },
+        inKeys: { when: "rec.source_double_sided.has_value()" },
+    }),
+    // Standard's own field. No other family's shader reads an
+    // `alphaCutOff`, a property of the object alone there.
     {
-        keys: ["type"],
-        get: 'Value(std::string(rec.shader_material ? "shader" : rec.standard_material ? "standard" : "pbr"))',
-        has: "always",
-    },
-    {
-        keys: ["baseColorTexture"],
-        get: "rec.source_albedo_texture ? box_engine(*rec.source_albedo_texture) : Value()",
+        keys: ["alphaCutOff"],
+        get:
+            `${materialFamilyCpp("standard")} ? Value(static_cast<double>(rec.alpha_cutoff)) : ` +
+            "rec.undrawn_alpha_cutoff ? Value(*rec.undrawn_alpha_cutoff) : Value()",
         set: [
-            "if (is_nullish(value)) {",
-            "    rec.source_albedo_texture.reset();",
-            "    rec.has_public_base_color_texture = false;",
-            "} else if (const auto tex = engine_handle_if<StoredTexture>(value)) {",
-            "    rec.source_albedo_texture = *tex;",
-            "    rec.has_public_base_color_texture = true;",
+            'if (type_of(value) != "number")',
+            "    return false;",
+            `if (${materialFamilyCpp("standard")}) {`,
+            "    rec.alpha_cutoff = static_cast<float>(to_number(value));",
+            "    ++rec.ubo_version;",
+            "} else {",
+            "    rec.undrawn_alpha_cutoff = to_number(value);",
             "}",
         ],
-        has: { when: "rec.source_albedo_texture.has_value()" },
-        inKeys: { when: "rec.source_albedo_texture.has_value()" },
+        has: { when: ALPHA_CUTOFF_HELD },
+        inKeys: { when: ALPHA_CUTOFF_HELD },
     },
-    {
+    // The slot the typed store fills. Clearing one a material draws has no
+    // typed form.
+    familyProperty("pbr", {
+        keys: ["baseColorTexture"],
+        get: "rec.has_public_base_color_texture ? box_engine(material_source_texture(engine, handle, MaterialTextureSlot::base_color)) : Value()",
+        set: [
+            "if (is_nullish(value))",
+            "    return !rec.has_public_base_color_texture;",
+            "const auto texture = engine_handle_if<StoredTexture>(value);",
+            "if (!texture)",
+            "    return false;",
+            "set_pbr_texture(engine, handle, MaterialTextureSlot::base_color, *texture);",
+        ],
+        has: { when: "rec.has_public_base_color_texture" },
+        inKeys: { when: "rec.has_public_base_color_texture" },
+    }),
+    // Its presence composes the variant generation built: only the texture
+    // it already holds is stored.
+    familyProperty("pbr", {
         keys: ["emissiveTexture"],
         get: "rec.source_emissive_texture ? box_engine(*rec.source_emissive_texture) : Value()",
         set: [
-            "if (is_nullish(value)) {",
-            "    rec.source_emissive_texture.reset();",
-            "} else if (const auto tex = engine_handle_if<StoredTexture>(value)) {",
-            "    rec.source_emissive_texture = *tex;",
-            "}",
+            "if (is_nullish(value))",
+            "    return !rec.source_emissive_texture.has_value();",
+            "const auto texture = engine_handle_if<StoredTexture>(value);",
+            "if (!texture || rec.source_emissive_texture != *texture)",
+            "    return false;",
         ],
         has: { when: "rec.source_emissive_texture.has_value()" },
         inKeys: { when: "rec.source_emissive_texture.has_value()" },
-    },
-    {
-        keys: ["alphaCutOff"],
-        get: "rec.has_alpha_cutoff ? Value(static_cast<double>(rec.alpha_cutoff)) : Value()",
-        set: [
-            "if (is_nullish(value)) {",
-            "    rec.has_alpha_cutoff = false;",
-            "    if (rec.alpha_mode == MaterialAlphaMode::mask)",
-            "        rec.alpha_mode = MaterialAlphaMode::opaque;",
-            "} else {",
-            "    rec.has_alpha_cutoff = true;",
-            "    rec.alpha_cutoff = static_cast<float>(to_number(value));",
-            "    if (rec.alpha_mode == MaterialAlphaMode::opaque)",
-            "        rec.alpha_mode = MaterialAlphaMode::mask;",
-            "}",
-            "++rec.ubo_version;",
-        ],
-        has: { when: "rec.has_alpha_cutoff" },
-        inKeys: { when: "rec.has_alpha_cutoff" },
-    },
+    }),
     {
         keys: ["plugins"],
         get: "Value()",
@@ -325,10 +358,10 @@ const CAMERA_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
         keys: ["target", "position"],
         getBody: [
-            'const auto& v = key == "target" ? rec.target : rec.position;',
-            'static const Shape& v3_shape = Shape::literal({"x", "y", "z", "0", "1", "2"});',
-            "return make_object(v3_shape, {Value(v.x), Value(v.y), Value(v.z), Value(v.x),",
-            "                              Value(v.y), Value(v.z)});",
+            "LiveVec3 live{WeakEngine{engine}, {}, {}, LiveVec3::Kind::camera_position, handle};",
+            'if (key == "target")',
+            "    live.kind = LiveVec3::Kind::camera_target;",
+            "return box_engine(live);",
         ],
         has: "always",
     },
@@ -491,11 +524,6 @@ const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
         has: "always",
     },
     {
-        keys: ["format"],
-        get: 'Value(std::string("bgra8unorm"))',
-        has: "always",
-    },
-    {
         keys: ["_renderFn"],
         getBody: [
             "auto fn = engine_render_function(e);",
@@ -591,7 +619,17 @@ const LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] = [
             "rec.parameter_version += 1.0;",
         ],
     },
-    { keys: ["children"], get: "Value(Array<Value>{})" },
+    {
+        keys: ["children"],
+        getBody: [
+            "#if BBLITE_SCENE_NODE_TRANSFORMS",
+            "return scene_node_children_value(engine, SceneNodeHandle(handle));",
+            "#else",
+            "if (rec.parented_meshes.empty())",
+            "    return Value(Array<Value>{});",
+            "#endif",
+        ],
+    },
     {
         keys: ["_gpu", "material", "skeleton", "thinInstances", "metadata"],
         get: "Value()",
@@ -1070,7 +1108,7 @@ export function renderEnginePropertyDispatch(): string {
         "",
         // Camera
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
-        "camera_get(const Engine& engine, CameraHandle handle, std::string_view key) {",
+        "camera_get(Engine& engine, CameraHandle handle, std::string_view key) {",
         "    const auto& rec = handle_at(engine.cameras, handle);",
         ...renderGetBranches(CAMERA_PROPERTIES),
         "    return std::nullopt;",

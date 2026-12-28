@@ -188,14 +188,7 @@ export function hostUiCpp(context: HostUiContext): string[] {
         emitted.push(
             `${indent}const auto ${handle} = ${uiCreateElementCpp(engine, '"style"')};`,
             ...context.styles
-                .uiStyleSheetRuleStatements(
-                    engine,
-                    handle,
-                    text,
-                    undefined,
-                    undefined,
-                    origin,
-                )
+                .uiStyleSheetRuleStatements(engine, handle, text, origin)
                 .map((statement) => indent + statement),
             `${indent}${uiAppendChildCpp(engine, uiDocumentRootCpp(engine, "Head"), handle)};`,
         );

@@ -1079,7 +1079,7 @@ main().catch(console.error);
 test("shader choices combine overlapping variants but never hide an unknown or slotted material", () => {
     const shader = (name: string): Reached => ({
         kind: "material",
-        value: { kind: "material", cpp: "", sceneShaderVariant: name },
+        value: { sceneShaderVariant: name },
     });
     const first = selectedMaterial([shader("z"), shader("a")]);
     const second = selectedMaterial([shader("b"), shader("z")]);
@@ -1097,8 +1097,6 @@ test("shader choices combine overlapping variants but never hide an unknown or s
     const slotted: Reached = {
         kind: "material",
         value: {
-            kind: "material",
-            cpp: "",
             sceneShaderVariant: "x",
             sceneMaterialSlot: 0,
         },

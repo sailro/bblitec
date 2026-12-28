@@ -17,6 +17,16 @@
 #include <string>
 #include <vector>
 
+// The library's functions a program does not call are its modules' details.
+namespace bbl {
+using namespace mesh_lod_errors_detail;
+using namespace mesh_lod_format_detail;
+using namespace mesh_lod_page_decoder_detail;
+using namespace mesh_lod_selection_math_detail;
+using namespace mesh_lod_selection_cpu_detail;
+using namespace mesh_lod_cache_detail;
+} // namespace bbl
+
 namespace {
 
 using bbl::js::JsonValue;

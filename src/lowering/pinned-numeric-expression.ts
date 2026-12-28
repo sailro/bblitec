@@ -136,7 +136,7 @@ export function renderPinnedArithmetic(
                 render(node.left).text,
                 render(node.right).text,
                 staticNumber?.(node.right),
-            ).cpp,
+            ),
         );
     }
     const operator =

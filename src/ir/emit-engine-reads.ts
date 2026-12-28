@@ -13,10 +13,13 @@ import { ssaoRecordCpp } from "../compiler/intrinsics/ssao-options.js";
 import { FROZEN_PARTICLE_READS } from "../compiler/particle-buffer.js";
 import {
     enginePropertyReadRule,
+    fieldAbsence,
     fieldLocation,
     fieldOptionalScalar,
     fieldPrimitive,
     fieldValueKind,
+    handleHoldsNull,
+    refusedPropertyReason,
 } from "../compiler/properties.js";
 import { recordAt } from "../compiler/record-access.js";
 import { textLayerPositionCpp } from "../compiler/text-surface.js";
@@ -58,6 +61,25 @@ import {
 import type { IrExpression } from "./model.js";
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
+
+/**
+ * A ShaderMaterial's own members, by the runtime function answering each off
+ * its record: `undefined` for a material of another family.
+ */
+const SHADER_MATERIAL_READS: ReadonlyMap<string, string> = new Map([
+    ["uniformDecls", "shader_uniform_decls_value"],
+    ["storageBufferDecls", "shader_storage_buffer_decls_value"],
+    ["samplerDecls", "shader_sampler_decls_value"],
+    ["attributes", "shader_attributes_value"],
+    ["vertexSource", "shader_vertex_source_value"],
+    ["fragmentSource", "shader_fragment_source_value"],
+    ["_uniformValues", "shader_uniform_slots_value"],
+    ["_textureSlots", "shader_texture_slots_value"],
+    ["_storageBufferSlots", "shader_storage_buffer_slots_value"],
+    ["_uniformVersion", "shader_uniform_version_value"],
+    ["_resourceVersion", "shader_resource_version_value"],
+    ["_uboVersion", "material_ubo_version_value"],
+]);
 
 /** Spells `key in object` on a handle-held object (`EngineEmission.inTest`). */
 export function emitEngineInTest(
@@ -439,88 +461,20 @@ export function emitEngineRead(
             value: true,
         };
     }
-    if (object.handle === "material" && name === "needAlphaBlending") {
+    const shaderRead =
+        object.handle === "material"
+            ? SHADER_MATERIAL_READS.get(name)
+            : undefined;
+    if (shaderRead)
         return {
-            cpp: `bool(${recordAt(`${engine()}.materials`, object.cpp)}.alpha_mode == bbl::MaterialAlphaMode::blend)`,
-            primitive: "boolean",
+            cpp: `bbl::ir::${shaderRead}(${engine()}, ${object.cpp})`,
+            value: true,
         };
-    }
-    if (object.handle === "material" && name === "depthWrite") {
-        return {
-            cpp: `${recordAt(`${engine()}.materials`, object.cpp)}.shader_depth_write`,
-            primitive: "boolean",
-        };
-    }
-    if (object.handle === "material") {
-        const rec = recordAt(`${engine()}.materials`, object.cpp);
-        if (name === "uniformDecls") {
-            return {
-                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "type"}); for (const auto& d : m.shader_meta->uniform_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.type)})); } return bbl::ir::Value(out); }(${rec})`,
-                value: true,
-            };
-        }
-        if (name === "storageBufferDecls") {
-            return {
-                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "type"}); for (const auto& d : m.shader_meta->storage_buffer_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.type)})); } return bbl::ir::Value(out); }(${rec})`,
-                value: true,
-            };
-        }
-        if (name === "samplerDecls") {
-            return {
-                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "sampleType", "viewDimension"}); for (const auto& d : m.shader_meta->sampler_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.sample_type), bbl::ir::Value(d.view_dimension)})); } return bbl::ir::Value(out); }(${rec})`,
-                value: true,
-            };
-        }
-        if (name === "attributes") {
-            return {
-                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { for (const auto& a : m.shader_meta->attributes) out.push_back(bbl::ir::Value(a)); } return bbl::ir::Value(out); }(${rec})`,
-                value: true,
-            };
-        }
-        if (name === "vertexSource") {
-            return {
-                cpp: `(${rec}.shader_meta ? ${rec}.shader_meta->vertex_source : std::string{})`,
-                primitive: "string",
-            };
-        }
-        if (name === "fragmentSource") {
-            return {
-                cpp: `(${rec}.shader_meta ? ${rec}.shader_meta->fragment_source : std::string{})`,
-                primitive: "string",
-            };
-        }
-        if (
-            name === "_uniformValues" ||
-            name === "_storageBufferSlots" ||
-            name === "_textureSlots"
-        ) {
-            return { cpp: "bbl::ir::make_map()", value: true };
-        }
-        if (
-            name === "_uniformVersion" ||
-            name === "_resourceVersion" ||
-            name === "_uboVersion"
-        ) {
-            return {
-                cpp: `static_cast<double>(${rec}.ubo_version)`,
-                primitive: "number",
-            };
-        }
-    }
     if (object.handle === "texture" && name === "texture") {
         return {
             cpp: `bbl::stored_texture_gpu_texture(${engine()}, ${object.cpp})`,
             handle: "gpu-texture",
         };
-    }
-    if (object.handle === "gpu-texture") {
-        if (name === "label")
-            return { cpp: 'std::string("")', primitive: "string" };
-        if (name === "destroy")
-            return {
-                cpp: "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(); })))",
-                value: true,
-            };
     }
     if (object.handle === "gpu-device" && name === "limits") {
         return {
@@ -544,7 +498,10 @@ export function emitEngineRead(
         };
     }
     if (object.handle === "frame-graph" && name === "_tasks") {
-        return { cpp: "bbl::ir::make_array({})", value: true };
+        return {
+            cpp: `bbl::ir::frame_graph_tasks_value(${object.cpp})`,
+            value: true,
+        };
     }
     if (object.handle === "mesh") {
         const rec = recordAt(`${engine()}.meshes`, object.cpp);
@@ -609,7 +566,8 @@ export function emitEngineRead(
     if (!location)
         return refuse(
             node,
-            `The engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
+            (object.handle && refusedPropertyReason(object.handle, name)) ??
+                `The engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
         );
     // A native colour is no JavaScript value; an engine operation
     // takes it whole (`colorField`).
@@ -627,22 +585,28 @@ export function emitEngineRead(
             cpp: `bbl::ir::mesh_parent_value(${engine()}, ${object.cpp})`,
             value: true,
         };
-    // An engine object the read's type names no kind of
-    // (`Mesh.parent`, an `IWorldMatrixProvider | null`) is held
-    // as a value: boxed, an empty slot (`invalid_handle`) the
-    // absence the type names.
-    if (
-        kind !== undefined &&
-        isEngineObjectKind(kind) &&
-        engineHandleKind(site.type) === undefined
-    ) {
-        const absent = nullability(site.type);
+    if (kind !== undefined && isEngineObjectKind(kind)) {
+        // An empty slot (`invalid_handle`) reads as what the pin's holds.
+        const absent = fieldAbsence(object.handle, name);
+        // An engine object the read's type names no kind of is held as a value.
+        if (engineHandleKind(site.type) === undefined) {
+            const type = nullability(site.type);
+            const none =
+                absent ?? (type.null && !type.undefined ? "null" : "undefined");
+            return {
+                cpp:
+                    none === (handleHoldsNull(kind) ? "null" : "undefined")
+                        ? `bbl::ir::box_engine(${location})`
+                        : `[](const auto& handle) { return bbl::ir::truthy_engine(handle) ? bbl::ir::box_engine(handle) : bbl::ir::Value(${none === "null" ? "bbl::js::Null{}" : ""}); }(${location})`,
+                value: true,
+            };
+        }
         return {
-            cpp:
-                absent.null && !absent.undefined
-                    ? `[](const auto& handle) { bbl::ir::Value boxed = bbl::ir::box_engine(handle); return boxed.is<bbl::ir::Undefined>() ? bbl::ir::Value(bbl::js::Null{}) : boxed; }(${location})`
-                    : `bbl::ir::box_engine(${location})`,
-            value: true,
+            cpp: location,
+            handle: kind,
+            ...(absent === "null" && handleHoldsNull(kind)
+                ? { holdsNull: true as const }
+                : {}),
         };
     }
     const primitive = fieldPrimitive(object.handle, name);
@@ -653,8 +617,6 @@ export function emitEngineRead(
     // A primitive the field may leave absent: undefined, or it.
     if (fieldOptionalScalar(object.handle, name))
         return { cpp: `bbl::ir::optional_scalar(${location})`, value: true };
-    if (kind !== undefined && isEngineObjectKind(kind))
-        return { cpp: location, handle: kind };
     return { cpp: location };
 }
 

@@ -1,6 +1,6 @@
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 
-import { type Value } from "../types.js";
+import { type ObjectFacts } from "../types.js";
 
 export const HIERARCHY_POOL_ROOT_REFUSAL =
     "createHierarchyInstancePool currently lowers a cloned imported glTF root hierarchy.";
@@ -24,12 +24,12 @@ export const HIERARCHY_POOL_ROOT_REFUSAL =
  */
 export function reachThinInstanceGpuCulling(
     sceneManifest: Pick<
-        LoweringServices["sceneManifest"],
+        ReachServices["sceneManifest"],
         | "meshHasThinInstancePool"
         | "meshMayHaveThinInstanceGpuCulling"
         | "recordThinInstanceGpuCulling"
     >,
-    mesh: Value,
+    mesh: ObjectFacts,
     enabled: boolean | undefined,
     reach: (feature: "mesh:thin-instance-gpu-culling") => void,
     fail: (message: string) => never,

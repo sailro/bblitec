@@ -1,87 +1,16 @@
 import ts from "typescript";
 import { forEachReturn } from "./loop-control.js";
 import {
-    declaredInDefaultLibrary,
     libraryGlobal,
     isNullishLiteral,
     calledFunction,
     namedMember,
-    accessedPropertySymbol,
-    resolvedSymbol,
 } from "./symbols.js";
 import {
     isOperandSelection,
     unwrapExpression,
     valueOperands,
-    variableKind,
 } from "./syntax.js";
-
-/**
- * The object or array literal whose object `node` names through `const`
- * aliases (`const x = { ... }`, also wrapped in `Object.freeze`, `seal` or
- * `preventExtensions`, which return their argument), and whether it is
- * frozen. A `const` names only objects its literal creates: a write through
- * it reaches no object another literal creates.
- */
-export function constObjectLiteral(
-    checker: ts.TypeChecker,
-    node: ts.Node,
-):
-    | {
-          readonly literal:
-              ts.ObjectLiteralExpression | ts.ArrayLiteralExpression;
-          readonly frozen: boolean;
-      }
-    | undefined {
-    const seen = new Set<ts.Declaration>();
-    let frozen = false;
-    for (
-        let current = ts.isExpression(node) ? unwrapExpression(node) : node;
-        ;
-    ) {
-        if (
-            ts.isObjectLiteralExpression(current) ||
-            ts.isArrayLiteralExpression(current)
-        )
-            return { literal: current, frozen };
-        if (ts.isCallExpression(current)) {
-            const returned = returnedArgument(checker, current);
-            if (!returned) return undefined;
-            frozen ||= returned.frozen;
-            current = unwrapExpression(returned.argument);
-            continue;
-        }
-        if (!ts.isIdentifier(current)) return undefined;
-        const declaration = resolvedSymbol(checker, current)?.valueDeclaration;
-        if (
-            !declaration ||
-            !ts.isVariableDeclaration(declaration) ||
-            !declaration.initializer ||
-            seen.has(declaration) ||
-            variableKind(declaration) !== "const"
-        )
-            return undefined;
-        seen.add(declaration);
-        current = unwrapExpression(declaration.initializer);
-    }
-}
-
-/**
- * The argument `Object.freeze`, `seal` or `preventExtensions` returns,
- * which is that object itself, and whether the call freezes it.
- */
-function returnedArgument(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-): { readonly argument: ts.Expression; readonly frozen: boolean } | undefined {
-    const member = namedMember(checker, unwrapExpression(call.expression));
-    return call.arguments.length === 1 &&
-        member &&
-        libraryGlobal(checker, member.expression) === "Object" &&
-        ["freeze", "seal", "preventExtensions"].includes(member.name)
-        ? { argument: call.arguments[0]!, frozen: member.name === "freeze" }
-        : undefined;
-}
 
 /**
  * Whether evaluating an expression yields an object no other reference can
@@ -175,83 +104,5 @@ function returnsOnlyFresh(
 ): boolean {
     return returnsOnly(declaration, active, (expression) =>
         fresh(checker, expression, active),
-    );
-}
-
-/** Array methods whose result is a new array, never their receiver. */
-const FRESH_ARRAY_METHODS: ReadonlySet<string> = new Set([
-    "concat",
-    "filter",
-    "flat",
-    "flatMap",
-    "map",
-    "slice",
-    "toReversed",
-    "toSorted",
-    "toSpliced",
-    "with",
-]);
-
-/** The `Array` and `Object` statics that return a new array. */
-const FRESH_ARRAY_STATICS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-    ["Array", new Set(["from", "of"])],
-    ["Object", new Set(["keys", "values", "entries"])],
-]);
-
-/**
- * Whether `expression` calls a built-in that returns a new array it
- * created: an Array method above, `Array.from`/`Array.of`, or
- * `Object.keys`/`values`/`entries`. A method a user type declares under
- * the same name can return an array it keeps, so only the library's own
- * declaration counts.
- */
-function callsFreshArrayBuiltin(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-): boolean {
-    const call = unwrapExpression(expression);
-    if (!ts.isCallExpression(call)) return false;
-    const callee = namedMember(checker, unwrapExpression(call.expression));
-    if (!callee) return false;
-    const name = callee.name;
-    const statics = FRESH_ARRAY_STATICS.get(
-        libraryGlobal(checker, callee.expression) ?? "",
-    );
-    if (statics) return statics.has(name);
-    const symbol = accessedPropertySymbol(checker, callee.access);
-    return (
-        FRESH_ARRAY_METHODS.has(name) &&
-        declaredInDefaultLibrary(symbol) &&
-        (symbol?.declarations ?? []).some(
-            (declaration) =>
-                ts.isInterfaceDeclaration(declaration.parent) &&
-                (declaration.parent.name.text === "Array" ||
-                    declaration.parent.name.text === "ReadonlyArray"),
-        )
-    );
-}
-
-/**
- * Whether an array expression evaluates to an array no other reference
- * holds: a fresh object, or one {@link callsFreshArrayBuiltin} builds (whose
- * elements may still be shared).
- */
-export function yieldsNewArray(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-): boolean {
-    const unwrapped = unwrapExpression(expression);
-    // A selection (`c ? a.map(f) : []`) yields one of its operands.
-    if (isOperandSelection(unwrapped))
-        return valueOperands(unwrapped).every((operand) =>
-            yieldsNewArray(checker, operand),
-        );
-    // `Object.freeze(array)` returns the array it is given.
-    const returned =
-        ts.isCallExpression(unwrapped) && returnedArgument(checker, unwrapped);
-    if (returned) return yieldsNewArray(checker, returned.argument);
-    return (
-        yieldsFreshObject(checker, unwrapped) ||
-        callsFreshArrayBuiltin(checker, unwrapped)
     );
 }

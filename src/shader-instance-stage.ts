@@ -41,7 +41,7 @@ import type {
 type WgslFunctionDeclaration = ReturnType<typeof wgslEntryPoints>[number];
 
 /** SDL_GPU binds at most this many vertex attributes to one pipeline. */
-export const instanceStageAttributeLimit = 16;
+const instanceStageAttributeLimit = 16;
 /** The widest payload one instance carries, in `vec4<f32>` records. */
 export const instanceStagePayloadLimit = 8;
 /** Arithmetic a stage repeats per vertex rather than carrying its result. */

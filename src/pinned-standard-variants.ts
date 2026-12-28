@@ -103,7 +103,6 @@ import {
     pinnedPluginPresenceBit,
     standardPluginFeatureBits,
 } from "./pinned-material-plugins.js";
-import { plainUboSpec } from "./pinned-material-arms.js";
 import { refuseGeneration } from "./generation-refusal.js";
 import { pinnedBabylonMaterials } from "./pinned-babylon-materials.js";
 import {
@@ -165,15 +164,6 @@ export interface PinnedStandardVariant {
     meshFeatures: number;
     vertexWgsl: string;
     fragmentWgsl: string;
-    /**
-     * The composed mesh-UBO layout (`_meshUboSpec`), plain. The Standard
-     * template carries no `_baseMaterialUboFields`, so `composeShader`
-     * returns no `_materialUboSpec`: the material block is the template's
-     * own inline `matUniforms` text, fixed at the renderable's `F32(24)`
-     * (96 bytes), which `pinnedStandardVariantsHeader` mirrors and
-     * cross-checks.
-     */
-    meshUboSpec: unknown;
 }
 
 export interface PinnedStandardComposeOptions {
@@ -507,7 +497,6 @@ interface ComposedStandardShader {
     _vertexWGSL: string;
     _fragmentWGSL: string;
     _fragmentKey: string;
-    _meshUboSpec: unknown;
 }
 
 /**
@@ -847,7 +836,6 @@ export async function composePinnedStandardVariant(
             meshFeatures,
             vertexWgsl: composed._vertexWGSL,
             fragmentWgsl: composed._fragmentWGSL,
-            meshUboSpec: plainUboSpec(composed._meshUboSpec),
         };
     }
     const composed = pipeline.composeStandardShader(
@@ -863,7 +851,6 @@ export async function composePinnedStandardVariant(
         meshFeatures,
         vertexWgsl: composed._vertexWGSL,
         fragmentWgsl: composed._fragmentWGSL,
-        meshUboSpec: plainUboSpec(composed._meshUboSpec),
     };
 }
 
@@ -2631,7 +2618,7 @@ inline bool standard_variant_skeleton(const StandardVariantEntry& variant) {
     // line of its own: an empty branch on its own line still emits the line,
     // which put a blank one into every Standard scene's header and broke the
     // generated-tree byte diff for scenes that reach nothing here.
-    const uvTransformBlock = uvTransform ? uvTransform.source : "";
+    const uvTransformBlock = uvTransform ?? "";
     const parallaxBlock = options.parallax
         ? lowerStandardParallaxParams(context, options.uvOffset === true)
         : "";

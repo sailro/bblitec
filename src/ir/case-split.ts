@@ -3424,11 +3424,8 @@ function resolveDirectCallee(
     return undefined;
 }
 
-/** Peels up to `maxDepth` property accesses off `expression` (including optional chains). */
-function localPropertyPath(
-    expression: IrExpression,
-    maxDepth = 2,
-): {
+/** Peels up to two property accesses off `expression` (including optional chains). */
+function localPropertyPath(expression: IrExpression): {
     readonly local: IrLocal | undefined;
     readonly localExpr: IrExpression | undefined;
     readonly path: string[];
@@ -3439,7 +3436,7 @@ function localPropertyPath(
     while (
         at.kind === "property" &&
         (isChain || !at.optional) &&
-        path.length < maxDepth
+        path.length < 2
     ) {
         path.unshift(at.name);
         at = unview(at.object);
@@ -4700,6 +4697,9 @@ function residualShaderMaterialOptions(
         : rebuilt;
 }
 
+/** The most shader variants one call site's options split into. */
+const MAX_CALL_VARIANTS = 8;
+
 /**
  * Like `residualShaderMaterialOptions`, but also handles multi-variant guarded
  * shader builders in `vertexSource` / `fragmentSource` (e.g. `deckVertexSource(cfg)`
@@ -4711,7 +4711,6 @@ function residualShaderMaterialCallVariants(
     reads: AccessorReads,
     checker: ts.TypeChecker,
     paths: readonly (readonly string[])[],
-    maxVariants = 8,
 ): IrExpression | undefined {
     const optionsExpr = call.arguments[0]?.value;
     if (!optionsExpr) return undefined;
@@ -4777,12 +4776,12 @@ function residualShaderMaterialCallVariants(
                 value,
                 stage,
                 checker,
-                maxVariants,
+                MAX_CALL_VARIANTS,
             );
             if (
                 variants &&
                 variants.length > 0 &&
-                totalVariants * variants.length <= maxVariants
+                totalVariants * variants.length <= MAX_CALL_VARIANTS
             ) {
                 stageVariants.set(name, variants);
                 totalVariants *= variants.length;

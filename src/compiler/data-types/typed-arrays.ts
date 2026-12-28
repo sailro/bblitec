@@ -1,90 +1,19 @@
 import {
-    jsToInt32Call,
-    jsToUint32Call,
-} from "../../lowering/pinned-operators.js";
-import { float32Literal } from "../../cpp-literals.js";
-import { TYPED_ARRAY_CLASSES } from "../../typed-array-classes.js";
-import type { TypedArrayKind } from "./model.js";
+    TYPED_ARRAY_CLASSES,
+    type TypedArrayKind,
+} from "../../typed-array-classes.js";
 
-interface TypedArrayRecord {
-    readonly stem: string;
-    readonly cppType: string;
-    /** The C++ type of one element, which a constant table stores. */
-    readonly elementCppType: string;
-    readonly store: (value: string) => string;
-    /**
-     * The same store run at generation: the C++ literal of the element the
-     * typed array keeps for one number, or undefined where no element of
-     * the type names it. A Float64Array has none, because each element
-     * already spells the double it keeps.
-     */
-    readonly storeLiteral?: (value: number) => string | undefined;
-}
-
-const TYPED_ARRAYS: Readonly<Record<TypedArrayKind, TypedArrayRecord>> = {
-    i8array: {
-        stem: "i8",
-        cppType: "bbl::js::I8Array",
-        elementCppType: "std::int8_t",
-        store: (value) => `bbl::js::to_int8(${value})`,
-        storeLiteral: (value) => `${Int8Array.of(value)[0]!}`,
-    },
-    u8array: {
-        stem: "u8",
-        cppType: "bbl::js::U8Array",
-        elementCppType: "std::uint8_t",
-        store: (value) => `bbl::js::to_uint8(${value})`,
-        storeLiteral: (value) => `${Uint8Array.of(value)[0]!}u`,
-    },
-    f64array: {
-        stem: "f64",
-        cppType: "bbl::js::F64Array",
-        elementCppType: "double",
-        store: (value) => value,
-    },
-    f32array: {
-        stem: "f32",
-        cppType: "bbl::js::F32Array",
-        elementCppType: "float",
-        store: (value) => `static_cast<float>(${value})`,
-        storeLiteral: float32TableLiteral,
-    },
-    u16array: {
-        stem: "u16",
-        cppType: "bbl::js::U16Array",
-        elementCppType: "std::uint16_t",
-        store: (value) => `bbl::js::to_uint16(${value})`,
-        storeLiteral: (value) => `${Uint16Array.of(value)[0]!}u`,
-    },
-    i16array: {
-        stem: "i16",
-        cppType: "bbl::js::I16Array",
-        elementCppType: "std::int16_t",
-        store: (value) => `bbl::js::to_int16(${value})`,
-        storeLiteral: (value) => `${Int16Array.of(value)[0]!}`,
-    },
-    u32array: {
-        stem: "u32",
-        cppType: "bbl::js::U32Array",
-        elementCppType: "std::uint32_t",
-        store: jsToUint32Call,
-        storeLiteral: (value) => `${Uint32Array.of(value)[0]!}u`,
-    },
-    u8clampedarray: {
-        stem: "u8c",
-        cppType: "bbl::js::U8CArray",
-        elementCppType: "bbl::js::ClampedByte",
-        store: (value) => `bbl::js::to_uint8_clamp(${value})`,
-        storeLiteral: (value) =>
-            `bbl::js::ClampedByte{${Uint8ClampedArray.of(value)[0]!}u}`,
-    },
-    i32array: {
-        stem: "i32",
-        cppType: "bbl::js::I32Array",
-        elementCppType: "std::int32_t",
-        store: jsToInt32Call,
-        storeLiteral: (value) => `${Int32Array.of(value)[0]!}`,
-    },
+/** The C++ type of one element of each typed array kind. */
+const ELEMENT_CPP_TYPES: Readonly<Record<TypedArrayKind, string>> = {
+    i8array: "std::int8_t",
+    u8array: "std::uint8_t",
+    f64array: "double",
+    f32array: "float",
+    u16array: "std::uint16_t",
+    i16array: "std::int16_t",
+    u32array: "std::uint32_t",
+    u8clampedarray: "bbl::js::ClampedByte",
+    i32array: "std::int32_t",
 };
 
 export const TYPED_ARRAY_KINDS: ReadonlyMap<string, TypedArrayKind> = new Map(
@@ -134,22 +63,10 @@ export const BUFFER_VIEW_KINDS: ReadonlyMap<
 /** The C++ element type of the typed array class `name` (`Float32Array`'s `float`); undefined for another. */
 export function typedArrayClassElementCpp(name: string): string | undefined {
     const kind = TYPED_ARRAY_KINDS.get(name);
-    return kind && TYPED_ARRAYS[kind].elementCppType;
+    return kind && ELEMENT_CPP_TYPES[kind];
 }
 
-/** What a constant table of the kind stores for each element. */
-export function typedArrayElement(
-    kind: TypedArrayKind,
-): Pick<TypedArrayRecord, "elementCppType" | "storeLiteral"> {
-    return TYPED_ARRAYS[kind];
-}
-
-/**
- * The shortest `float` literal that a C++ compiler reads back as exactly
- * the float32 `value`, or undefined where no finite float names it.
- */
-function float32TableLiteral(value: number): string | undefined {
-    return Number.isFinite(Math.fround(value))
-        ? float32Literal(value)
-        : undefined;
+/** The C++ element type of a typed array kind. */
+export function typedArrayElementCpp(kind: TypedArrayKind): string {
+    return ELEMENT_CPP_TYPES[kind];
 }

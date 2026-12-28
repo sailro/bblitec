@@ -1,28 +1,9 @@
-import type { ValueBase, ValueKind } from "../types.js";
-import type { ValuePayloads } from "./payloads.js";
-
-type PayloadKey = {
-    [K in keyof ValuePayloads]: keyof ValuePayloads[K];
-}[keyof ValuePayloads];
-type PayloadValue<K extends keyof ValuePayloads> = {
-    [P in K]: ValueBase & { kind: P } & ValuePayloads[P] &
-        Partial<Record<Exclude<PayloadKey, keyof ValuePayloads[P]>, never>>;
-}[K];
-
-/**
- * The value kind determines which compile-time payload it may carry. A value
- * is compiler state: its fields are written in place only through
- * `writable()`.
- */
-export type Value<K extends ValueKind = ValueKind> = Readonly<
-    | PayloadValue<Extract<K, keyof ValuePayloads>>
-    | (ValueBase & { kind: Exclude<K, keyof ValuePayloads> } & Partial<
-              Record<PayloadKey, never>
-          >)
->;
+import type { ObjectFacts } from "../types.js";
 
 /** The shader variants a material may draw, when generation knows them. */
-export function shaderVariantsOf(value: Value): readonly string[] | undefined {
+export function shaderVariantsOf(
+    value: ObjectFacts,
+): readonly string[] | undefined {
     if (value.sceneShaderVariant !== undefined)
         return [value.sceneShaderVariant];
     return value.possibleSceneShaderVariants?.length
@@ -37,7 +18,7 @@ export function shaderVariantsOf(value: Value): readonly string[] | undefined {
 export function shaderVariantFacts(
     variants: readonly string[],
 ): Pick<
-    Value,
+    ObjectFacts,
     "shaderVariant" | "sceneShaderVariant" | "possibleSceneShaderVariants"
 > {
     const distinct = [...new Set(variants)].sort();

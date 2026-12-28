@@ -1,5 +1,5 @@
 import { writable } from "../writable.js";
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 // The node-particle family records graph builds and source lifecycle calls.
 // Frozen systems execute the pin during generation, preserving V8-dependent
 // random sequences. Live pure-2D bindings and provider-backed systems lower
@@ -49,14 +49,7 @@ interface ParticleIntrinsicContext
         ObjectValidationContext,
         PositiveIntegerContext,
         StaticBooleanContext,
-        Pick<
-            LoweringServices,
-            | "sceneManifest"
-            | "compileStaticString"
-            | "objectProperty"
-            | "emit"
-            | "allocateTemporaryCppName"
-        > {}
+        Pick<ReachServices, "sceneManifest"> {}
 
 /** The options a node-particle build takes. */
 export const PARTICLE_BUILD_OPTIONS: readonly string[] = [

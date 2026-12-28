@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { parseParityArguments } from "../src/parity-scene.js";
 import {
     isOwnedBuildTree,
     strayDistDirectories,
@@ -25,6 +24,7 @@ import {
     resolvePose,
 } from "../src/tooling/artifacts.js";
 import { parseBackendName } from "../src/tooling/backends.js";
+import { parseParityArguments } from "./parity-arguments.js";
 
 // The strict parser every scene subcommand shares. These are the
 // behaviors that were each a silent failure before it existed: an

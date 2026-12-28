@@ -4,7 +4,11 @@ import { compressedTextureFormat } from "./compressed-texture-format.js";
 import { packageKtx1 } from "./compressed-texture-package.js";
 import { downloadCachedResource } from "./asset-download-cache.js";
 import { isDataUrl, parseDataUrl } from "./data-url.js";
-import { dropExtension, dropObjectExtension } from "./compressed-geometry.js";
+import {
+    dropExtension,
+    dropObjectExtension,
+    MESHOPT_EXTENSION,
+} from "./compressed-geometry.js";
 import { packageSourceAlbedoIdentities } from "./gltf-material-texture-identity.js";
 import { pinnedGltfMaterialCore } from "./pinned-gltf-material-core.js";
 import { packageMeshWalks, type CompiledMeshWalk } from "./gltf-mesh-walks.js";
@@ -15,7 +19,12 @@ import {
     GLB_MAGIC,
     asIndex,
 } from "./gltf-document.js";
-import { asObject, asStrings, type JsonRecord } from "./json-fields.js";
+import {
+    asObject,
+    asStrings,
+    numberValue,
+    type JsonRecord,
+} from "./json-fields.js";
 import {
     importPinnedModule,
     importPinnedModuleWithExports,
@@ -24,13 +33,12 @@ import { createRecordingDevice } from "./recording-device.js";
 import { dirname, extname, resolve } from "node:path";
 
 import {
+    BASISU_EXTENSION,
     BasisuObservation,
     BasisuArmRefusal,
     loadPinnedBasisuFeature,
 } from "./pinned-gltf-basisu.js";
 
-const MESHOPT_EXTENSION = "EXT_meshopt_compression";
-const BASISU_EXTENSION = "KHR_texture_basisu";
 const TEXTURE_TRANSFORM_EXTENSION = "KHR_texture_transform";
 /** What a `.ktx2` image declares, and what its transcode packages as. */
 const KTX2_MIME = "image/ktx2";
@@ -51,10 +59,6 @@ function stringValue(value: unknown, label: string): string {
     if (typeof value !== "string")
         throw new Error(`glTF ${label} must be a string.`);
     return value;
-}
-
-function numberValue(value: unknown, fallback = 0): number {
-    return typeof value === "number" ? value : fallback;
 }
 
 function nonNegativeInteger(

@@ -4,6 +4,7 @@
  * left-handed test process runs these in a child started under
  * `babylon-lite-rh` (`right-handed-process.ts`), which prints their results.
  */
+import { lowerArcRotateUnit } from "./arc-rotate-unit.js";
 import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { lowerCameraMatrixCaches } from "../src/lowering/camera-matrix-cache.js";
 import { LoweringContext } from "../src/lowering/context.js";
@@ -28,7 +29,7 @@ const probes = {
         lowerPipelineFrontFaces(context, mirroredMeshes === true),
     cameraMatrixCaches: (context) => lowerCameraMatrixCaches(context, false),
     arcRotateFactory: (context) =>
-        new CameraLowerer(context).lowerArcRotateFactory().source,
+        lowerArcRotateUnit(new CameraLowerer(context)).source,
     meshFeatures: (context) => lowerMeshFeatures(context),
     physicsMeshHelpers: (context) => lowerPhysicsMesh(context).helpers,
     gltfRootedWorld: (context) =>

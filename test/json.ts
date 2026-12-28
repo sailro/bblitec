@@ -1,10 +1,5 @@
 import assert from "node:assert/strict";
-import {
-    asNumbers,
-    asObject,
-    asString,
-    type JsonObject,
-} from "../src/json-fields.js";
+import { asObject, asString, type JsonObject } from "../src/json-fields.js";
 
 export function jsonObject(value: unknown): JsonObject {
     const record = asObject(value);
@@ -22,9 +17,10 @@ export function jsonRecords(value: unknown): JsonObject[] {
 }
 
 export function jsonNumbers(value: unknown): number[] {
-    const numbers = asNumbers(value);
-    assert.ok(numbers, "Expected a numeric JSON array.");
-    return numbers;
+    return jsonArray(value).map((entry) => {
+        assert.ok(typeof entry === "number", "Expected a numeric JSON array.");
+        return entry;
+    });
 }
 
 export function jsonString(value: unknown): string {

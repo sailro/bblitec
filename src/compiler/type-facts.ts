@@ -168,33 +168,6 @@ export function callSignatures(
         : checker.getNonNullableType(type).getCallSignatures();
 }
 
-/**
- * The properties of a record type all of whose properties are optional
- * (TypeScript's weak type, no call, construct or index signature), which
- * takes only a value sharing one of them; undefined for another type.
- */
-export function weakTypeProperties(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): readonly ts.Symbol[] | undefined {
-    const objects = unionMembers(type).filter(
-        (member) => (member.flags & ts.TypeFlags.Object) !== 0,
-    );
-    const properties = objects.flatMap((member) => member.getProperties());
-    return properties.length > 0 &&
-        properties.every(
-            (property) => (property.flags & ts.SymbolFlags.Optional) !== 0,
-        ) &&
-        objects.every(
-            (member) =>
-                member.getCallSignatures().length === 0 &&
-                member.getConstructSignatures().length === 0 &&
-                checker.getIndexInfosOfType(member).length === 0,
-        )
-        ? properties
-        : undefined;
-}
-
 /** Which JavaScript absent values a type admits: one of the two, or "either". */
 type AbsentValueKind = "undefined" | "null" | "either";
 
@@ -576,51 +549,6 @@ export interface Nullability {
  */
 export function isVoid(type: ts.Type): boolean {
     return (type.flags & ts.TypeFlags.Void) !== 0;
-}
-
-/**
- * Whether `type` is an empty object type such as `{}`: anonymous, with no
- * properties, signatures or index signatures of its own.
- */
-function isEmptyObjectType(checker: ts.TypeChecker, type: ts.Type): boolean {
-    return (
-        (type.flags & ts.TypeFlags.Object) !== 0 &&
-        ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Anonymous) !==
-            0 &&
-        checker.getPropertiesOfType(type).length === 0 &&
-        type.getCallSignatures().length === 0 &&
-        type.getConstructSignatures().length === 0 &&
-        checker.getIndexInfosOfType(type).length === 0
-    );
-}
-
-/**
- * Whether a slot of this type holds any value but `null` and `undefined`:
- * the empty object type `{}`, which is also what TypeScript narrows
- * `unknown` to where a test rules an absent value out (`x !== null` leaves
- * `{} | undefined`).
- */
-export function holdsAnyPresentValue(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): boolean {
-    const present = presentMembers(type);
-    const only = present.length === 1 ? present[0]! : undefined;
-    return (
-        only !== undefined &&
-        isEmptyObjectType(checker, only) &&
-        // An empty object literal is a value, not a slot for any.
-        !isObjectLiteralType(only)
-    );
-}
-
-/** Whether `type` is an object literal's type (or a spread of them). */
-function isObjectLiteralType(type: ts.Type): boolean {
-    return (
-        (type.flags & ts.TypeFlags.Object) !== 0 &&
-        ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.ObjectLiteral) !==
-            0
-    );
 }
 
 /**

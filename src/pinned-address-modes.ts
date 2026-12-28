@@ -162,7 +162,7 @@ export const pixelsTexture2DOptionFields: readonly string[] =
 export function pixelsTextureOptionsCpp(
     named: Readonly<Record<string, string>>,
     fail: (message: string) => never,
-    factory: PixelsTextureFactory = "createTexture2DFromPixels",
+    factory: PixelsTextureFactory,
 ): string {
     if (Object.keys(named).length === 0) return "";
     const { aggregate, members } = pixelsTextureSamplerOptions[factory];

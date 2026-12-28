@@ -1,4 +1,3 @@
-import type { LoweringServices } from "../lowering-services.js";
 // Material option lowering: PBR, grid, clearcoat, and sheen options.
 //
 // Each function turns a material factory's options argument into the
@@ -17,11 +16,10 @@ import type { LoweringServices } from "../lowering-services.js";
 // composer's `createPbrMaterial` is `{...props}` and the feature
 // derivation reads exactly these values back. The intrinsic lowerer
 // in material.ts calls these through its context.
-import ts from "typescript";
+import type { ReachServices } from "../reach-services.js";
 import { knownCondition } from "../values/model.js";
 import { recordAt } from "../record-access.js";
 import { setPbrTextureCpp, type PbrTextureSlot } from "../pbr-texture-slots.js";
-import type { Value } from "../types.js";
 import {
     type DiscardOptionContext,
     type ObjectValidationContext,
@@ -43,41 +41,18 @@ interface MaterialOptionContext
         ObjectValidationContext,
         PositiveIntegerContext,
         DiscardOptionContext,
-        Pick<
-            LoweringServices,
-            | "sceneManifest"
-            | "checker"
-            | "compileValue"
-            | "objectProperty"
-            | "allocateTemporaryCppName"
-            | "emit"
-            | "program"
-        > {}
+        Pick<ReachServices, "sceneManifest" | "checker"> {}
 
 /**
- * `createPbrMaterial`'s resolved options: the two texture values, the
- * nineteen native scalar/flag literals in constructor order, the resolved
- * scene-code occlusion strength and internal metallic F0 factor, and the
- * appended `scenePbrMaterials` index that is this material's compile-time
- * identity.
- */
-/**
- * What a reached `createPbrMaterial` settled.
- *
- * Named rather than positional: every field but the two textures and the
+ * What `decidePbrMaterialOptions` settled: the creation's C++ and the
+ * composition row. Named rather than positional: every field but the
  * manifest row is a C++ expression string, so a tuple lets an entry inserted
- * at the wrong index compile and emit the wrong option. The argument list is
- * written out once, at the call site, from these names.
+ * at the wrong index compile and emit the wrong option.
  */
-interface CompiledPbrMaterialOptions {
-    plugins: ts.Expression | undefined;
-    baseColor: Value;
+export interface DecidedPbrMaterialOptions {
     baseColorFactor: string;
     hasBaseColorTexture: boolean;
     sourceBaseColorFactor: string;
-    orm: Value;
-    /** The authored `normalTexture`; absent composes no normal-map arm. */
-    normalTexture?: Value;
     /** The normal texture's UBO scale, with a normal texture. */
     normalTextureScale?: string;
     metallicFactor: string;
@@ -281,12 +256,6 @@ export interface PbrMaterialOptionValues {
     enableSpecularAA: boolean;
     usePhysicalLightFalloff: boolean;
 }
-
-/** What `decidePbrMaterialOptions` settled: the creation's C++ and the composition row. */
-export type DecidedPbrMaterialOptions = Omit<
-    CompiledPbrMaterialOptions,
-    "plugins" | "baseColor" | "orm" | "normalTexture"
->;
 
 /**
  * `createPbrMaterial`'s decision: the pin's defaults for absent options, the native option

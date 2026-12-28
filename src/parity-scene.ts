@@ -36,7 +36,6 @@ import {
     flagNumber,
     flagsOutsideSpec,
     mergeFlagSpecs,
-    parseFlags,
 } from "./tooling/flags.js";
 import {
     NATIVE_BACKENDS,
@@ -247,10 +246,6 @@ function refuseOutsideMode(
     }
 }
 
-export function parseParityArguments(rest: readonly string[]): ParityArguments {
-    return parityArgumentsFrom(parseFlags(rest, PARITY_FLAGS, "parity"));
-}
-
 export function parityArgumentsFrom(parsed: ParsedFlags): ParityArguments {
     const backendValue = parsed.values.get("--backend");
     const backend =
@@ -388,10 +383,6 @@ interface MemoryArguments {
     /** An explicit BBLITE_INPUT_REPLAY tape; absent, the scene's default
      *  gameplay tape (`checks/memory/<id>.json`) when it declares one. */
     replay?: string;
-}
-
-export function parseMemoryArguments(rest: readonly string[]): MemoryArguments {
-    return memoryArgumentsFrom(parseFlags(rest, MEMORY_FLAGS, "memory"));
 }
 
 /**

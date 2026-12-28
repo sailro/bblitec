@@ -1,4 +1,4 @@
-import type { HandleKind } from "./model.js";
+import type { HandleKind } from "./handle-kinds.js";
 
 const handleCppTypes: Record<HandleKind, string> = {
     "custom-event": "bbl::PlatformCustomEvent",

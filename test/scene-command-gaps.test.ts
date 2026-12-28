@@ -4,7 +4,6 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import {
     formatStabilityReport,
-    parseParityArguments,
     withoutVariable,
     type StabilityRunComparison,
 } from "../src/parity-scene.js";
@@ -17,6 +16,7 @@ import {
     writeSeekMeta,
 } from "../src/tooling/artifacts.js";
 import { nativeCaptureFrameBudget } from "../src/tooling/native-run.js";
+import { parseParityArguments } from "./parity-arguments.js";
 
 // The diagnosis tools' parseable pieces: the shared native-capture path
 // trio, the seek-bracket plan, the `--without` composition rules, and

@@ -50,7 +50,7 @@ import {
 } from "./syntax.js";
 import { typeCanCarryReference } from "./type-facts.js";
 import { writesThroughTrackedRoot } from "./user-functions.js";
-import { writtenOnlyInDeadFunctions } from "./string-domain.js";
+import { writtenOnlyInDeadFunctions } from "./dead-functions.js";
 import { pinnedModuleBinding } from "../lowering/pinned-shader-builders.js";
 import { errorMessage } from "../executed-module-graph.js";
 import { syntaxKindName } from "../source-location.js";

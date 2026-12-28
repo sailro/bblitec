@@ -101,7 +101,7 @@ import {
     textTransformArity,
     textTransformSetCpp,
 } from "../compiler/text-surface.js";
-import type { Value } from "../compiler/types.js";
+import type { ObjectFacts } from "../compiler/types.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     animationGroupMaskCpp,
@@ -950,9 +950,7 @@ export function emitEngineWrite(
         );
     if (object.handle === "light") {
         const kind = lightKind(object.expression);
-        const light: Value | undefined = kind && {
-            kind: "light",
-            cpp: object.cpp,
+        const light: ObjectFacts | undefined = kind && {
             lightKind: kind,
         };
         // An accessor the pin installs (a spot's `angle`): its setter.
@@ -1187,9 +1185,6 @@ export function emitEngineWrite(
         const valCpp = value.boxed ? value.boxed() : value.cpp;
         return `[&](const bbl::ir::Value& v) { auto& t = ${recordAt(`${engine()}.frame_tasks`, object.cpp)}; if (bbl::ir::is_nullish(v)) { t.effect_scissor = std::nullopt; } else { bbl::ir::PropertyCache c1, c2, c3, c4; bbl::NormalizedViewport vp{}; vp.x = bbl::ir::to_number(bbl::ir::get(v, "x", c1)); vp.y = bbl::ir::to_number(bbl::ir::get(v, "y", c2)); vp.width = bbl::ir::to_number(bbl::ir::get(v, "width", c3)); vp.height = bbl::ir::to_number(bbl::ir::get(v, "height", c4)); t.effect_scissor = vp; } }(${valCpp});`;
     }
-    if (object.handle === "gpu-texture" && name === "destroy") {
-        return `static_cast<void>(${value.cpp});`;
-    }
     // A field its helper answers itself (`helperStoreCpp`).
     const helperStore = object.handle && helperStoreCpp(object.handle, name);
     if (helperStore?.value === "boolean")
@@ -1205,10 +1200,7 @@ export function emitEngineWrite(
             value.text?.() ?? refuse(node, `${name} takes a string here.`),
         );
     // A native callback (a compute task's `dispose`): the function value.
-    if (
-        helperStore?.dataType?.kind === "function" &&
-        helperStore.dataType.parameters.length === 0
-    )
+    if (helperStore?.dataType?.kind === "function")
         return helperStore.cpp(
             object.cpp,
             engine(),
@@ -1468,11 +1460,7 @@ export function emitEngineVectorComponentWrite(
     if (
         light &&
         axis !== undefined &&
-        lightSetter(
-            { kind: "light", cpp: object.cpp, lightKind: light },
-            vector,
-            "vector",
-        )
+        lightSetter({ lightKind: light }, vector, "vector")
     ) {
         if (operator !== undefined)
             return refuse(
@@ -1733,12 +1721,7 @@ export function emitEngineVectorSet(
     const light =
         object.handle === "light" ? lightKind(object.expression) : undefined;
     const lightVector =
-        light &&
-        lightSetter(
-            { kind: "light", cpp: object.cpp, lightKind: light },
-            vector,
-            "vector",
-        );
+        light && lightSetter({ lightKind: light }, vector, "vector");
     if (lightVector)
         return [
             lightSetterCpp(
@@ -1789,13 +1772,7 @@ export function emitEngineVectorSet(
         );
     const kind =
         object.handle === "light" ? lightKind(object.expression) : undefined;
-    const setter =
-        kind &&
-        lightSetter(
-            { kind: "light", cpp: object.cpp, lightKind: kind },
-            vector,
-            "vector",
-        );
+    const setter = kind && lightSetter({ lightKind: kind }, vector, "vector");
     if (setter)
         return [
             lightSetterCpp(

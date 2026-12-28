@@ -11,7 +11,7 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import { memo } from "./memo.js";
-import { site as irSite } from "./print.js";
+import { site as irSite } from "./site.js";
 import { createHash } from "node:crypto";
 import { dirname, relative, resolve } from "node:path";
 import ts from "typescript";
@@ -117,7 +117,6 @@ import {
     IR_BODY_HEADERS,
     offscreen2DCall,
     intrinsicInterface,
-    servedEventMethodCalls,
     structuralListenerName,
     regexpLiteralCpp,
     closureOf,
@@ -159,7 +158,6 @@ import {
     type NativeCallbackSpec,
 } from "./intrinsics.js";
 import {
-    eventMethodCalled,
     onlyTestsParameter,
     eventParameterUse,
     type EventParameterUse,
@@ -220,7 +218,6 @@ import {
     statementUnit,
 } from "./refusal.js";
 import {
-    callbackFunction,
     callbackFunctions,
     engineCallName,
     generationValue,
@@ -325,6 +322,7 @@ import {
 } from "./storage-types.js";
 import {
     enginePathRead,
+    handleHoldsNull,
     helperDataRead,
     helperHandleRead,
     optionalRetagRead,
@@ -952,8 +950,15 @@ function neverNullish(kind: Held): boolean {
         kind !== "void" &&
         optionalOf(kind) === undefined &&
         structOf(kind) === undefined &&
-        variantOf(kind) === undefined
+        variantOf(kind) === undefined &&
+        !holdsNull(kind)
     );
+}
+
+/** Whether a value held as `kind` is a native handle whose sentinel is null (`handleHoldsNull`). */
+function holdsNull(kind: Held): boolean {
+    const handle = handleOf(kind);
+    return handle !== undefined && handleHoldsNull(handle);
 }
 
 /**
@@ -5942,6 +5947,7 @@ class ProgramEmitter {
         const opt = optionalOf(held);
         if (
             spelled.handle &&
+            !spelled.holdsNull &&
             opt &&
             heldEquals(opt.value, heldHandle(spelled.handle))
         )
@@ -7326,7 +7332,8 @@ class ProgramEmitter {
                 return present;
             }
             if (toOptional && heldEquals(from, toOptional.value))
-                return optToHandle !== undefined
+                return optToHandle !== undefined &&
+                    !(holdsNull(from) && toOptional.absent === "undefined")
                     ? `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${cpp})`
                     : toOptional.absent === "undefined" &&
                         this.nonNullStruct(from)
@@ -8293,6 +8300,39 @@ class ProgramEmitter {
                 cpp: `[&]() { const auto& ${value} = ${operand.cpp}; return ${test}; }()`,
                 held: "boolean",
             };
+        }
+        // A handle whose sentinel is null, in a place that says no more, or
+        // present in one that may be absent another way.
+        if (holdsNull(optional?.value ?? operand.held)) {
+            if (!optional)
+                return which === "undefined"
+                    ? {
+                          cpp: `(static_cast<void>(${operand.cpp}), false)`,
+                          held: "boolean",
+                      }
+                    : {
+                          cpp: `!bbl::ir::truthy_engine(${operand.cpp})`,
+                          held: "boolean",
+                          precedence: CPP_PRECEDENCE.unary,
+                      };
+            if (which === "nullish" || optional.absent === "null")
+                return which === "undefined"
+                    ? {
+                          cpp: `(static_cast<void>(${operand.cpp}), false)`,
+                          held: "boolean",
+                      }
+                    : {
+                          cpp: `!bbl::ir::truthy_optional_engine(${operand.cpp})`,
+                          held: "boolean",
+                          precedence: CPP_PRECEDENCE.unary,
+                      };
+            if (which === "null") {
+                const value = this.temporary();
+                return {
+                    cpp: `[&]() { const auto& ${value} = ${operand.cpp}; return ${value}.has_value() && !bbl::ir::truthy_engine(*${value}); }()`,
+                    held: "boolean",
+                };
+            }
         }
         if (optional && (which === "nullish" || which === optional.absent))
             return {
@@ -11875,6 +11915,7 @@ class ProgramEmitter {
             (natural === "value" || optionalOf(natural) !== undefined) &&
             (structOf(kind) !== undefined ||
                 variantOf(kind)?.absent === "none" ||
+                holdsNull(kind) ||
                 neverNullish(kind))
         );
     }
@@ -15422,7 +15463,7 @@ class ProgramEmitter {
                                 typeof exponent === "number"
                                     ? exponent
                                     : undefined,
-                            ).cpp
+                            )
                           : `(${l} ${operator} ${r})`;
                 const bigints = (l: string, r: string): string =>
                     operator === "**"
@@ -15905,6 +15946,14 @@ class ProgramEmitter {
                       precedence: CPP_PRECEDENCE.equality,
                   }));
         if (heldEquals(left.held, right.held)) return compare(equals);
+        // Handles whose sentinel is null, one of which may be absent another
+        // way: through their boxes, which tell each absence.
+        if (sameValue && holdsNull(leftLayers.value))
+            return compare((a, b) => ({
+                cpp: `${boxedOperand(a, left)} == ${boxedOperand(b, right)}`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.equality,
+            }));
         // A primitive that may be absent against its value's kind: present
         // and equal; against one standing for the other absent value: boxed.
         if (
@@ -21600,11 +21649,6 @@ class ProgramEmitter {
                 this.engineProgram !== undefined &&
                 call !== undefined &&
                 this.engine(node, scope).auditedStyle?.(call) === true,
-            servedEventMethod: () =>
-                (this.servedEventCalls ??= servedEventMethodCalls(
-                    this.program,
-                    (expression) => callbackFunction(expression, this.program),
-                )).has(node),
             runtimeLocation: () => this.engineProgram?.runtimeLocation,
             documentUrl: () => this.engineProgram?.documentUrl,
             nonNullStruct: (kind) => this.nonNullStruct(kind),
@@ -21616,8 +21660,6 @@ class ProgramEmitter {
         const id = structOf(kind);
         return id !== undefined && this.nativeStruct(id).absent === "none";
     }
-    /** The event method calls a reading listener's record serves (`servedEventMethodCalls`), made once. */
-    private servedEventCalls: Set<ts.Node> | undefined;
     private parameterCallArgs:
         Map<IrLocal, readonly GenerationValue[] | null> | undefined;
 
@@ -22926,16 +22968,6 @@ class ProgramEmitter {
                 },
                 get eventUse(): EventParameterUse | undefined {
                     return getEventUse();
-                },
-                get passesEvent(): (() => boolean) | undefined {
-                    const called = getCalled();
-                    if (called?.parameters.length !== 1 || getEventUse())
-                        return undefined;
-                    return () =>
-                        !eventMethodCalled(
-                            program,
-                            called.parameters[0]!.local.type,
-                        );
                 },
                 ...(argument
                     ? {

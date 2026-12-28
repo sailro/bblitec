@@ -15,6 +15,7 @@
 import { createHash } from "node:crypto";
 import ts from "typescript";
 import { pinnedModuleFunction } from "../lowering/pinned-shader-builders.js";
+import { objectMember } from "../json-fields.js";
 import { isShaderSystemMatrix } from "../shader-ir.js";
 import { shaderUniformValueLayout } from "../shader-material-programs.js";
 import {
@@ -53,24 +54,18 @@ export const tripleOptions = ["mainColor", "lineColor", "gridOffset"] as const;
 export const GRID_MATERIAL_OPTIONS_REFUSAL =
     "Grid material options fold at generation: name, colors, spacing, offset, line frequency and visibility, opacity, antialiasing, premultiplication, max-line composition, visibility and culling, each static; an opacity texture is not supported.";
 
-function member(value: unknown, key: string): unknown {
-    return typeof value === "object" && value !== null
-        ? Reflect.get(value, key)
-        : undefined;
-}
-
 function refuse(what: string): never {
     throw new Error(`Pinned createGridMaterial ${what}.`);
 }
 
 function stringMember(value: unknown, key: string): string {
-    const found = member(value, key);
+    const found = objectMember(value, key);
     if (typeof found !== "string") refuse(`no longer returns a string ${key}`);
     return found;
 }
 
 function booleanMember(value: unknown, key: string): boolean {
-    const found = member(value, key);
+    const found = objectMember(value, key);
     if (typeof found !== "boolean") {
         refuse(`no longer returns a boolean ${key}`);
     }
@@ -78,7 +73,7 @@ function booleanMember(value: unknown, key: string): boolean {
 }
 
 function emptyList(value: unknown, key: string): void {
-    const found = member(value, key);
+    const found = objectMember(value, key);
     if (!Array.isArray(found) || found.length !== 0) {
         refuse(`returns ${key}, which the fold does not carry`);
     }
@@ -96,8 +91,8 @@ interface FoldedUniform {
  * one's value from the material's own normalized slot.
  */
 function foldedUniforms(material: unknown): FoldedUniform[] {
-    const declarations = member(material, "uniformDecls");
-    const slots = member(material, "_uniformValues");
+    const declarations = objectMember(material, "uniformDecls");
+    const slots = objectMember(material, "_uniformValues");
     if (!Array.isArray(declarations) || !(slots instanceof Map)) {
         refuse("no longer returns its uniform declarations and values");
     }
@@ -106,11 +101,11 @@ function foldedUniforms(material: unknown): FoldedUniform[] {
         const type = stringMember(declaration, "type");
         if (
             isShaderSystemMatrix(name) &&
-            member(declaration, "defaultValue") === undefined
+            objectMember(declaration, "defaultValue") === undefined
         ) {
             return { signature: name, name };
         }
-        const value = member(slots.get(name), "value");
+        const value = objectMember(slots.get(name), "value");
         if (!(value instanceof Float32Array)) {
             refuse(`no longer normalizes a value for '${name}'`);
         }
@@ -130,7 +125,7 @@ function foldGridMaterial(options: Record<string, unknown>): {
     for (const key of ["samplerDecls", "storageBufferDecls", "defines"]) {
         emptyList(material, key);
     }
-    const attributes = member(material, "attributes");
+    const attributes = objectMember(material, "attributes");
     if (
         !Array.isArray(attributes) ||
         !attributes.every(
@@ -150,7 +145,7 @@ function foldGridMaterial(options: Record<string, unknown>): {
     }
     if (
         booleanMember(material, "transmissive") ||
-        member(material, "_topology") !== undefined
+        objectMember(material, "_topology") !== undefined
     ) {
         refuse("no longer builds a plain triangle-list material");
     }

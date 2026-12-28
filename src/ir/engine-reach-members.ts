@@ -82,7 +82,6 @@ import {
     recordFrozenParticleSheet,
 } from "../compiler/particle-sheet.js";
 import {
-    carriedMaterialFacts,
     enginePathRead,
     enginePropertyReadRule,
     helperHandleRead,
@@ -1996,7 +1995,7 @@ function materialTexture(name: string): Reached | undefined {
  * camera, its image processing, a container's entities, a material's
  * texture (`materialTexture`).
  */
-export function member(
+function member(
     state: ReachState,
     owner: Reached | undefined,
     name: string,
@@ -2050,18 +2049,13 @@ export function member(
                                 ? {
                                       kind: "material",
                                       value: {
-                                          kind: "material",
-                                          cpp: "",
-                                          ...carriedMaterialFacts({
-                                              kind: "mesh",
-                                              cpp: "",
-                                              ...(owner.whole && owner.walk
-                                                  ? {
-                                                        assetWholeMeshList:
-                                                            owner.walk,
-                                                    }
-                                                  : {}),
-                                          }),
+                                          assetPbrMaterial: true,
+                                          ...(owner.whole && owner.walk
+                                              ? {
+                                                    assetWholeMeshList:
+                                                        owner.walk,
+                                                }
+                                              : {}),
                                       },
                                   }
                                 : owner?.kind === "render-target-texture"
@@ -2581,7 +2575,7 @@ export function materialPluginsStore(
         );
     const family = materialPluginFamily(owner.value);
     if (!family) return refuse(node, MATERIAL_PLUGIN_FAMILY_REFUSAL);
-    const fold = materialPluginFold(state.checker, state.compilerProgram);
+    const fold = materialPluginFold(state.checker, state.program);
     const appended = appendedMaterialPlugins(
         fold,
         node.right,
@@ -2699,6 +2693,13 @@ export function materialPluginsStore(
     });
 }
 
+/** A ShaderMaterial's slot maps, whose slots the run reads off its record. */
+const SHADER_SLOT_MAPS: ReadonlySet<string> = new Set([
+    "_uniformValues",
+    "_textureSlots",
+    "_storageBufferSlots",
+]);
+
 export function reachMemberFeature(
     state: ReachState,
     value: IrExpression,
@@ -2729,9 +2730,13 @@ export function reachMemberFeature(
             value.name === "storageBufferDecls" ||
             value.name === "attributes" ||
             value.name === "vertexSource" ||
-            value.name === "fragmentSource")
-    )
+            value.name === "fragmentSource" ||
+            SHADER_SLOT_MAPS.has(value.name))
+    ) {
         reachFeature(state, "material:shader-declaration-lists", value.node);
+        if (SHADER_SLOT_MAPS.has(value.name))
+            reachFeature(state, "material:shader-slot-maps", value.node);
+    }
     // A download anchor, a file input and its selection: the browser
     // file bridge (`browser:file`), its selection Blobs web objects.
     const member =

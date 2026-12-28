@@ -33,8 +33,7 @@ export function helperDataValue(
     if (type.kind === "numberindex")
         return `[](const bbl::js::NumericArrayView& lanes) { const std::size_t count = lanes.size(); bbl::js::F32Array values(count); float* dst = values.data(); for (std::size_t index = 0; index < count; ++index) dst[index] = static_cast<float>(lanes.load(index)); return bbl::ir::typed_value(std::move(values)); }(${data.cpp})`;
     // A native callback (a compute task's `dispose`), as it is when read.
-    if (type.kind === "function" && type.parameters.length === 0)
-        return `bbl::ir::callback_value(${data.cpp})`;
+    if (type.kind === "function") return `bbl::ir::callback_value(${data.cpp})`;
     if (type.kind === "vector" && type.element.kind === "number")
         return data.pinnedTypedArray
             ? `bbl::ir::typed_copy_as<${typedArrayElementCpp(data.pinnedTypedArray)}>(${data.cpp})`
@@ -44,6 +43,8 @@ export function helperDataValue(
         return `bbl::ir::nullable_tuple(${data.cpp})`;
     if (type.inner.kind === "handle")
         return `bbl::ir::nullable_engine(${data.cpp})`;
+    if (["boolean", "number", "string"].includes(type.inner.kind))
+        return `bbl::ir::optional_scalar(${data.cpp})`;
     if (type.inner.kind === "vector" && type.inner.element.kind === "number")
         return `bbl::ir::optional_number_array(${data.cpp})`;
     if (type.inner.kind === "f32array" || type.inner.kind === "u32array")

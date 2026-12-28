@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { lowerArcRotateUnit } from "./arc-rotate-unit.js";
 import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { lowerSceneBeforeRenderDispatch } from "../src/lowering/camera-control-attachment.js";
 import { lowerCameraMatrixCaches } from "../src/lowering/camera-matrix-cache.js";
@@ -308,7 +309,7 @@ on_before_render(scene, self_remove);`);
         }
         const context = new LoweringContext();
         const lowerer = new CameraLowerer(context);
-        const arcSource = lowerer.lowerArcRotateFactory();
+        const arcSource = lowerArcRotateUnit(lowerer);
         const controls = lowerer.lowerControls();
         const directory = resolve(`artifacts/camera-control-lifecycle-${kind}`);
         const headers = join(directory, "bblite/upstream");

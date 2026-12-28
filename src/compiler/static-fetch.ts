@@ -1,6 +1,6 @@
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import { localAssetPath } from "../asset-source.js";
-import { readdirSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 
 import { readAssetBytesSync } from "./asset-bytes-sync.js";
@@ -10,17 +10,16 @@ import {
     deploymentUrl,
     packagedResponseUrl,
 } from "./deployment.js";
+import { listFiles } from "../tooling/records.js";
 
 export interface StaticFetchContext extends Pick<
-    LoweringServices,
+    ReachServices,
     | "options"
-    | "compileValue"
     | "unwrap"
     | "cppString"
     | "libraryGlobal"
     | "assetRegistry"
     | "reachFeature"
-    | "propertyName"
     | "fail"
     | "checker"
     | "sourceFiles"
@@ -112,19 +111,17 @@ function packagedFetchEntry(
     return `bbl::pal::PackagedFetchEntry{${context.cppString(key)}, ${context.cppString(packagedResponseUrl(context.options, requested))}, ${context.cppString(output)}}`;
 }
 
-/** Each packaged asset as the response (`PackagedFetchEntry`) a fetch of its URL, as `spell` requests it, answers. */
+/** Each packaged asset as the response (`PackagedFetchEntry`) a fetch of its URL answers. */
 export function packagedResponseEntries(
     context: Pick<StaticFetchContext, "cppString" | "options">,
     assets: readonly {
         readonly logicalSource: string;
         readonly output: string;
     }[],
-    spell: (url: string) => string = (url) => url,
 ): string[] {
-    return assets.map(({ logicalSource, output }) => {
-        const requested = spell(logicalSource);
-        return packagedFetchEntry(context, requested, requested, output);
-    });
+    return assets.map(({ logicalSource, output }) =>
+        packagedFetchEntry(context, logicalSource, logicalSource, output),
+    );
 }
 
 /**
@@ -177,19 +174,14 @@ export function packagedDirectory(
     );
     let files: string[];
     try {
-        files = listFiles(directory)
-            .filter(
-                (file) =>
-                    accepts(file) &&
-                    readablePackagedAsset(
-                        context,
-                        canonicalLocalAssetSource(
-                            file,
-                            context.options.fileName,
-                        ),
-                    ),
-            )
-            .sort();
+        files = listDirectoryFiles(directory).filter(
+            (file) =>
+                accepts(file) &&
+                readablePackagedAsset(
+                    context,
+                    canonicalLocalAssetSource(file, context.options.fileName),
+                ),
+        );
     } catch (error: unknown) {
         return {
             refusal: `Dynamic fetch base '${logicalBase}' is not a readable local asset directory: ${
@@ -241,16 +233,9 @@ export function packagedAssetTableCpp(
         .join(", ")}}}`;
 }
 
-/** Recursively lists all files under `directory` (sorted for deterministic output). */
-export function listFiles(directory: string): string[] {
-    const result: string[] = [];
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        const path = resolve(directory, entry.name);
-        if (entry.isDirectory()) {
-            result.push(...listFiles(path));
-        } else if (entry.isFile()) {
-            result.push(path);
-        }
-    }
-    return result.sort();
+/** Every file under `directory`, sorted; a missing directory throws. */
+export function listDirectoryFiles(directory: string): string[] {
+    if (!statSync(directory).isDirectory())
+        throw new Error(`${directory} is not a directory.`);
+    return listFiles(directory);
 }

@@ -1,4 +1,14 @@
-import type { LoweredRecordFamily } from "../src/lowering/library-record-schema.js";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import ts from "typescript";
+import { hasExportModifier } from "../src/compiler/syntax.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import {
+    LIBRARY_PRELUDE_HEADER,
+    LIBRARY_RUNTIME_HEADER,
+    type LoweredLibrary,
+    loweredLibraryHeader,
+} from "../src/lowering/library-runtime.js";
 import { pinnedRawShaderText } from "../src/lowering/library-shaders.js";
 import {
     createJavaScriptFunction,
@@ -59,22 +69,53 @@ export function pinnedModules(
     return loaded;
 }
 
-/** A lowered record family as the header a fixture includes. */
-export function recordFamilyHeader(family: LoweredRecordFamily): string {
-    const includes = [
-        "bblite/pinned_records.hpp",
-        "bblite/gpu.hpp",
-        "bblite/web_platform.hpp",
-        ...family.includes,
-    ];
-    return `#pragma once
-${includes.map((header) => `#include <${header}>`).join("\n")}
-namespace bbl {
-${family.structs}
-${family.declarations}
-${family.definitions}
-} // namespace bbl
-`;
+/** The exported functions of pinned modules, as a lowered library's roots. */
+export function exportedFunctions(
+    modules: readonly string[],
+): Map<string, string> {
+    const store = sharedUpstreamStore();
+    return new Map(
+        modules.flatMap((module) =>
+            store
+                .getSourceFile(module)
+                .statements.flatMap((statement) =>
+                    ts.isFunctionDeclaration(statement) &&
+                    statement.name &&
+                    statement.body &&
+                    hasExportModifier(statement)
+                        ? [[statement.name.text, module] as const]
+                        : [],
+                ),
+        ),
+    );
+}
+
+/**
+ * The header a program's build generates for `library`, over `roots` in the
+ * place of the functions a program calls, and without the headers its scene
+ * integration reads (`includes` the others).
+ */
+export function libraryFunctionsHeader(
+    library: LoweredLibrary,
+    roots: ReadonlyMap<string, string>,
+    includes: readonly string[] = [],
+): string {
+    return loweredLibraryHeader(new LoweringContext(), {
+        ...library,
+        roots,
+        includes,
+    });
+}
+
+/**
+ * The generated prelude every lowered library includes, written under
+ * `directory` without its camera and node functions: they read a scene's
+ * plan, and no function a fixture runs calls them.
+ */
+export function writeLibraryPrelude(directory: string): void {
+    const path = resolve(directory, LIBRARY_PRELUDE_HEADER);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `#pragma once\n#include <${LIBRARY_RUNTIME_HEADER}>\n`);
 }
 
 // ── Camera ─────────────────────────────────────────────────────────────

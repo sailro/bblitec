@@ -447,23 +447,19 @@ export function loaderFlattenedContainerRefusal(
 }
 
 /**
- * A proven walk's index in the manifest's walks (`known`, else the one
- * serialized alike, else a new one), demanded of its asset: packaging
+ * A proven walk's index in the manifest's walks (the one serialized alike,
+ * else a new one), demanded of its asset: packaging
  * observes it over the asset's hierarchy (`packageMeshWalks`).
  */
 export function demandMeshWalk(
     manifest: { readonly meshWalks: CompiledMeshWalk[] },
     asset: CompileAsset,
     walk: CompiledMeshWalk,
-    known?: number,
 ): number {
-    let index = known ?? -1;
-    if (index < 0) {
-        const serialized = JSON.stringify(walk);
-        index = manifest.meshWalks.findIndex(
-            (candidate) => JSON.stringify(candidate) === serialized,
-        );
-    }
+    const serialized = JSON.stringify(walk);
+    let index = manifest.meshWalks.findIndex(
+        (candidate) => JSON.stringify(candidate) === serialized,
+    );
     if (index < 0) index = manifest.meshWalks.push(walk) - 1;
     const demanded = (writable(asset).meshWalks ??= []);
     if (!demanded.includes(index)) writable(demanded).push(index);
