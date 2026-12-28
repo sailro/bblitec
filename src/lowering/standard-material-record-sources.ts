@@ -15,14 +15,10 @@ export const emissiveRenderTextureSource =
 /**
  * How the pin's `StandardMaterialProps` reads map onto our MaterialRecord.
  *
- * A null source folds the pin's condition to false because the generated
- * loader never fills the input — each null names the loader fact that makes
- * it so, and the generation-side composition input builder must mirror the
- * same absences so the two derivations stay bit-identical.
+ * The generation-side composition input builder states the same
+ * correspondences, so the two derivations stay bit-identical.
  */
-export const standardFeatureRecordSources: Readonly<
-    Record<string, string | null>
-> = {
+export const standardFeatureRecordSources: Readonly<Record<string, string>> = {
     // babylon-loader-cpp.ts fills base_color_texture from diffuseTexture,
     // and a scene-code `material.diffuseTexture = <render target>` write
     // fills the render-texture pair instead: an image and an attachment

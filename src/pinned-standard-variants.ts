@@ -85,9 +85,12 @@ import {
     lowerStandardParallaxParams,
 } from "./lowering/parallax-occlusion.js";
 import {
-    emissiveRenderTextureSource,
-    standardFeatureRecordSources,
-} from "./lowering/standard-material-record-sources.js";
+    lowerStandardMaterialFeatures,
+    lowerStandardTextureLevel,
+    lowerStandardUvInverted,
+    type StandardFeatureExtension,
+} from "./lowering/standard-material-features.js";
+import { standardFeatureRecordSources } from "./lowering/standard-material-record-sources.js";
 import {
     geometryAttachmentsPbrOnly,
     geometryAttachmentTypes,
@@ -100,7 +103,6 @@ import {
 import {
     type MaterialPluginManifest,
     type MaterialPluginSamplerManifest,
-    pinnedPluginPresenceBit,
     standardPluginFeatureBits,
 } from "./pinned-material-plugins.js";
 import { plainUboSpec } from "./pinned-material-arms.js";
@@ -117,7 +119,6 @@ import {
 } from "./pinned-rect-area-lights.js";
 
 /** The pinned modules the contracts below are keyed on when they refuse. */
-const STANDARD_MATERIAL_MODULE = "src/material/standard/standard-flags.ts";
 const SKELETON_FRAGMENT_MODULE = "src/shader/fragments/skeleton-fragment.ts";
 
 /** The material fields the pin's Standard feature derivation reads. */
@@ -314,6 +315,40 @@ function pinnedSourcePath(runtimeModule: string): string {
 /** The parallax occlusion extension's module, which its setter registers. */
 const STANDARD_PARALLAX_MODULE =
     "material/standard/fragments/std-parallax-occlusion-fragment.js";
+
+/**
+ * The registered extensions a scene's feature word reads: the optional
+ * textures always, the mesh-phase and parallax ones through their enablers.
+ */
+export function standardFeatureExtensions(options: {
+    readonly parallax?: boolean;
+    readonly uvTransform: boolean;
+}): StandardFeatureExtension[] {
+    const hook = (
+        [module, name]: readonly [string, string],
+        source: StandardFeatureExtension["hook"],
+    ): StandardFeatureExtension => ({
+        module: pinnedSourcePath(module),
+        name,
+        hook: source,
+    });
+    return [
+        ...standardExtensionModules.map((row) => hook(row, "_detect")),
+        ...(options.parallax
+            ? [
+                  hook(
+                      [STANDARD_PARALLAX_MODULE, "stdParallaxOcclusionExt"],
+                      "_detect",
+                  ),
+              ]
+            : []),
+        ...(options.uvTransform
+            ? standardMeshFeatureExtensionModules.map((row) =>
+                  hook(row, "_meshFeatures"),
+              )
+            : []),
+    ];
+}
 
 let registered: Promise<void> | undefined;
 
@@ -1051,499 +1086,6 @@ function standardInstanceColorSlot(): string {
     return instanceColorSlot;
 }
 
-/**
- * `_computeStandardMaterialFeatures`, lowered from its own pinned AST.
- *
- * The structure — which condition guards which `f |= FLAG`, and how the
- * conditions nest — is walked out of the declaration; only the property→
- * record correspondence above is this repo's. A condition over an unmapped
- * property folds to false exactly as the absent loader input would upstream,
- * and a shape the walker does not recognize fails by name so a pin change
- * arrives as a generation error rather than a silent approximation.
- */
-function lowerStandardFeatureDerivation(
-    context: LoweringContext,
-    uvTransform: boolean,
-    plugins: boolean,
-    /** `material:parallax-occlusion` reached: a setter registered its extension. */
-    parallax: boolean,
-): string {
-    const modulePath = "src/material/standard/standard-flags.ts";
-    const { file, declaration } = context.functionDeclaration(
-        modulePath,
-        "_computeStandardMaterialFeatures",
-    );
-    // A mesh-phase extension declares its own bit in its own module -- the
-    // reserved Standard bit is kept there so a scene that never opts in
-    // retains no shared constant -- so the flag lookup falls through to the
-    // module being lowered before failing.
-    let flagModule = "src/material/standard/standard-flags.ts";
-    const flagValue = (name: string): number =>
-        context.pinnedNumber(flagModule, name);
-    /** Whether a branch body is the pin's `return 0` early out. */
-    const returnsZero = (branch: ts.Statement): boolean => {
-        const only = ts.isBlock(branch)
-            ? branch.statements.length === 1
-                ? branch.statements[0]
-                : undefined
-            : branch;
-        if (!only || !ts.isReturnStatement(only) || !only.expression) {
-            return false;
-        }
-        const value = context.unwrapExpression(only.expression);
-        return ts.isNumericLiteral(value) && value.text === "0";
-    };
-    const fail = (node: ts.Node, reason: string): never =>
-        refuseGeneration(
-            STANDARD_MATERIAL_MODULE,
-            `Cannot lower _computeStandardMaterialFeatures: ${reason} ` +
-                `(${node.getText(file)}).`,
-        );
-    /**
-     * What names mean inside the body being walked.
-     *
-     * `parameter` is what the material is called -- the main derivation says
-     * `m` and each extension's `_detect` says `mat`. `aliases` are the
-     * `const tex = mat._lightmapTexture` bindings, which resolve to the same
-     * record source the property would. `accumulators` are the running
-     * totals, whose `return` adds nothing because the lines already did.
-     *
-     * All three are per body, so `lowerDetect` swaps the whole scope rather
-     * than resetting each -- a fourth cannot then be forgotten in one of
-     * three places.
-     */
-    interface WalkScope {
-        parameter: string;
-        aliases: Map<string, string>;
-        accumulators: Set<string>;
-    }
-    const newScope = (parameter: string): WalkScope => ({
-        parameter,
-        aliases: new Map(),
-        accumulators: new Set(),
-    });
-    const parameter = declaration.parameters[0]?.name;
-    if (!parameter || !ts.isIdentifier(parameter))
-        return fail(declaration, "expected named material parameter");
-    let scope = newScope(parameter.text);
-    const propertyName = (expression: ts.Expression): string | undefined => {
-        const unwrapped = context.unwrapExpression(expression);
-        if (ts.isIdentifier(unwrapped) && scope.aliases.has(unwrapped.text)) {
-            return scope.aliases.get(unwrapped.text);
-        }
-        if (
-            ts.isPropertyAccessExpression(unwrapped) &&
-            ts.isIdentifier(unwrapped.expression) &&
-            unwrapped.expression.text === scope.parameter
-        ) {
-            return unwrapped.name.text;
-        }
-        return undefined;
-    };
-    /** A condition as C++, or undefined for a branch that folds to false. */
-    const lowerCondition = (expression: ts.Expression): string | undefined => {
-        const unwrapped = context.unwrapExpression(expression);
-        // The parallax extension's height getter (`parallax-occlusion.ts`),
-        // lowered beside it in `parallax_occlusion.hpp`.
-        if (
-            ts.isCallExpression(unwrapped) &&
-            context.expressionMatchesShape(
-                unwrapped,
-                `_getStandardParallaxHeightTexture(${scope.parameter})`,
-            )
-        )
-            return "standard_parallax_height_texture(material) != nullptr";
-        const direct = propertyName(unwrapped);
-        if (direct !== undefined) {
-            const source = standardFeatureRecordSources[direct];
-            if (source === undefined) {
-                fail(unwrapped, `property '${direct}' has no record source`);
-            }
-            return source === null ? undefined : source;
-        }
-        if (
-            ts.isPrefixUnaryExpression(unwrapped) &&
-            unwrapped.operator === ts.SyntaxKind.ExclamationToken
-        ) {
-            const operand = lowerCondition(unwrapped.operand);
-            // `!absent` is truthy upstream only for inputs the loader never
-            // fills with a value that flips the pin's default; the one `!`
-            // the pin uses is backFaceCulling, whose source is mapped.
-            return operand === undefined
-                ? fail(unwrapped, "negation of an unmapped property")
-                : `!(${operand})`;
-        }
-        if (ts.isBinaryExpression(unwrapped)) {
-            const operator = unwrapped.operatorToken.kind;
-            const left = context.unwrapExpression(unwrapped.left);
-            const right = context.unwrapExpression(unwrapped.right);
-            // `m.emissiveTexture._sampleType === "depth"`: of the two
-            // sources the compiled setter takes, only a render target is
-            // the pin's depth-sampled texture -- `rtt.ts` stamps the
-            // property and `loadTexture2D` leaves it unset -- so the arm
-            // follows that flag rather than the slot's presence.
-            if (
-                operator === ts.SyntaxKind.EqualsEqualsEqualsToken &&
-                ts.isPropertyAccessExpression(left) &&
-                left.name.text === "_sampleType" &&
-                propertyName(left.expression) === "_emissiveTexture" &&
-                ts.isStringLiteral(right) &&
-                right.text === "depth"
-            ) {
-                return emissiveRenderTextureSource;
-            }
-            if (
-                operator === ts.SyntaxKind.EqualsEqualsEqualsToken &&
-                ts.isPropertyAccessExpression(left) &&
-                left.name.text === "uAng" &&
-                propertyName(left.expression) === "_lightmapTexture"
-            ) {
-                context.assertExpressionShape(
-                    right,
-                    "Math.PI",
-                    "Standard lightmap V-flip comparison",
-                );
-                return `material.lightmap_texture.uv_transform.u_ang == ${Math.PI}`;
-            }
-            // `m.lightmapTexture.uAng === Math.PI` and any other read off an
-            // unmapped property folds with its property.
-            if (
-                ts.isPropertyAccessExpression(left) &&
-                propertyName(left.expression) !== undefined &&
-                standardFeatureRecordSources[propertyName(left.expression)!] ===
-                    null
-            ) {
-                return undefined;
-            }
-            const property = propertyName(left);
-            if (property !== undefined) {
-                const source = standardFeatureRecordSources[property];
-                if (source === undefined) {
-                    fail(left, `property '${property}' has no record source`);
-                }
-                if (source === null) return undefined;
-                if (!ts.isNumericLiteral(right)) {
-                    return fail(right, "comparison against a non-literal");
-                }
-                if (operator === ts.SyntaxKind.EqualsEqualsEqualsToken) {
-                    return `${source} == ${right.text}u`;
-                }
-                if (operator === ts.SyntaxKind.LessThanToken) {
-                    return `${source} < ${right.text}.0f`;
-                }
-                fail(unwrapped, "unsupported comparison operator");
-            }
-        }
-        return fail(unwrapped, "unsupported condition shape");
-    };
-    const lines: string[] = [];
-    /**
-     * A flag expression, as the `features |= ...` lines it stands for.
-     *
-     * An extension states its detection as an OR of flags, each optionally
-     * behind a `cond ? FLAG : 0`. A branch whose condition folds away emits
-     * nothing, exactly as the absent record input would upstream.
-     */
-    const lowerFlagExpression = (
-        expression: ts.Expression,
-        indent: string,
-    ): void => {
-        const unwrapped = context.unwrapExpression(expression);
-        if (ts.isNumericLiteral(unwrapped)) {
-            if (unwrapped.text !== "0") {
-                fail(unwrapped, "a non-zero literal in a flag expression");
-            }
-            return;
-        }
-        if (ts.isIdentifier(unwrapped)) {
-            // Unsigned: bit 31 (`1 << 31`) is negative in JavaScript.
-            lines.push(
-                `${indent}features |= ${flagValue(unwrapped.text) >>> 0}u; ` +
-                    `// ${unwrapped.text}`,
-            );
-            return;
-        }
-        if (
-            ts.isBinaryExpression(unwrapped) &&
-            unwrapped.operatorToken.kind === ts.SyntaxKind.BarToken
-        ) {
-            lowerFlagExpression(unwrapped.left, indent);
-            lowerFlagExpression(unwrapped.right, indent);
-            return;
-        }
-        if (ts.isConditionalExpression(unwrapped)) {
-            const otherwise = context.unwrapExpression(unwrapped.whenFalse);
-            if (!ts.isNumericLiteral(otherwise) || otherwise.text !== "0") {
-                fail(unwrapped, "a conditional whose else arm is not 0");
-            }
-            const condition = lowerCondition(unwrapped.condition);
-            if (condition === undefined) return;
-            lines.push(`${indent}if (${condition}) {`);
-            lowerFlagExpression(unwrapped.whenTrue, `${indent}    `);
-            lines.push(`${indent}}`);
-            return;
-        }
-        fail(unwrapped, "unsupported flag expression");
-    };
-    /**
-     * One extension's `_detect`, as the lines it contributes.
-     *
-     * 1.23 moved every optional Standard texture behind its own extension, so
-     * the derivation is no longer one function: it is this loop over what the
-     * pin has registered. Each body is lowered the same way the inline one
-     * was, and a shape the walker does not know fails by name.
-     */
-    const lowerDetect = (
-        runtimeModule: string,
-        exportName: string,
-        indent: string,
-        /** The extension declares its own bit beside it, as a mesh-phase one does. */
-        ownFlags = false,
-    ): void => {
-        const { declaration: detect } = context.methodDeclaration(
-            pinnedSourcePath(runtimeModule),
-            `${exportName}._detect`,
-        );
-        const parameter = detect.parameters[0];
-        if (!parameter || !ts.isIdentifier(parameter.name)) {
-            refuseGeneration(
-                pinnedSourcePath(runtimeModule),
-                `Pinned ${exportName}._detect takes no named material.`,
-            );
-        }
-        const previous = scope;
-        const previousModule = flagModule;
-        scope = newScope(parameter.name.text);
-        if (ownFlags) flagModule = pinnedSourcePath(runtimeModule);
-        lines.push(`${indent}// ${exportName}`);
-        const body = detect.body;
-        if (!body) {
-            refuseGeneration(
-                pinnedSourcePath(runtimeModule),
-                `Pinned ${exportName}._detect has no body.`,
-            );
-        }
-        if (ts.isBlock(body)) {
-            lowerStatements(body.statements, indent);
-        } else {
-            lowerFlagExpression(body, indent);
-        }
-        scope = previous;
-        flagModule = previousModule;
-    };
-    /**
-     * One mesh-phase extension's `_meshFeatures`, as the lines it adds.
-     *
-     * `buildStandardMeshRenderables` ORs each registered extension's
-     * `_meshFeatures(meshFeatures, material)` into the feature word before
-     * composing, and `composePinnedStandardVariant` does the same at
-     * generation -- so the runtime derivation has to add the same bit or a
-     * marked material would key a variant that was never composed. The body
-     * is the `cond ? FLAG : 0` shape `lowerFlagExpression` already reads, with
-     * the material named by the hook's *second* parameter.
-     */
-    const lowerMeshFeatures = (
-        runtimeModule: string,
-        exportName: string,
-        indent: string,
-    ): void => {
-        const source = pinnedSourcePath(runtimeModule);
-        const { declaration: hook } = context.methodDeclaration(
-            source,
-            `${exportName}._meshFeatures`,
-        );
-        const parameter = hook.parameters[1];
-        if (!parameter || !ts.isIdentifier(parameter.name)) {
-            refuseGeneration(
-                source,
-                `Pinned ${exportName}._meshFeatures takes no named ` +
-                    "material as its second parameter.",
-            );
-        }
-        // The generated derivation takes the material alone, because
-        // `standard_variant_key` derives the word from the record before it
-        // ORs the mesh bits on. A hook that read its first parameter would
-        // need the mesh word here too, so it fails rather than folding.
-        const meshParameter = hook.parameters[0];
-        if (
-            meshParameter &&
-            ts.isIdentifier(meshParameter.name) &&
-            !meshParameter.name.text.startsWith("_")
-        ) {
-            refuseGeneration(
-                source,
-                `Pinned ${exportName}._meshFeatures reads its mesh-feature ` +
-                    "parameter, which the generated derivation does not " +
-                    "carry.",
-            );
-        }
-        const previousScope = scope;
-        const previousModule = flagModule;
-        scope = newScope(parameter.name.text);
-        flagModule = source;
-        lines.push(`${indent}// ${exportName}`);
-        const body = hook.body;
-        if (!body) {
-            refuseGeneration(
-                source,
-                `Pinned ${exportName}._meshFeatures has no body.`,
-            );
-        }
-        if (ts.isBlock(body)) {
-            lowerStatements(body.statements, indent);
-        } else {
-            lowerFlagExpression(body, indent);
-        }
-        scope = previousScope;
-        flagModule = previousModule;
-    };
-    const lowerPluginIndex = (indent: string): void => {
-        lines.push(
-            indent +
-                "if (material.plugin_signature_index != 0) features |= " +
-                pinnedPluginPresenceBit(context) +
-                "u;",
-        );
-    };
-    const lowerStatements = (
-        statements: readonly ts.Statement[],
-        indent: string,
-    ): void => {
-        for (const [index, statement] of statements.entries()) {
-            if (ts.isVariableStatement(statement)) {
-                // `const tex = mat._lightmapTexture` aliases a slot; the
-                // accumulator `let f = FLAG` states its base flag.
-                for (const binding of statement.declarationList.declarations) {
-                    if (
-                        !ts.isIdentifier(binding.name) ||
-                        !binding.initializer
-                    ) {
-                        continue;
-                    }
-                    const aliased = propertyName(binding.initializer);
-                    if (aliased !== undefined) {
-                        scope.aliases.set(binding.name.text, aliased);
-                        continue;
-                    }
-                    scope.accumulators.add(binding.name.text);
-                    lowerFlagExpression(binding.initializer, indent);
-                }
-                continue;
-            }
-            if (ts.isReturnStatement(statement)) {
-                const value = statement.expression
-                    ? context.unwrapExpression(statement.expression)
-                    : undefined;
-                // `return f` hands back what the lines above already added.
-                if (
-                    value &&
-                    !(
-                        ts.isIdentifier(value) &&
-                        scope.accumulators.has(value.text)
-                    )
-                ) {
-                    lowerFlagExpression(value, indent);
-                }
-                continue;
-            }
-            // `for (const ext of _getStdExts().values())`: 1.23's detection
-            // lives in the extensions, so each registered one is lowered in
-            // its place. The result is an OR, so their order does not matter.
-            if (ts.isForOfStatement(statement)) {
-                for (const [module, name] of standardExtensionModules) {
-                    lowerDetect(module, name, indent);
-                }
-                // Registered by its setter, so only a scene reaching one
-                // derives its bit.
-                if (parallax)
-                    lowerDetect(
-                        STANDARD_PARALLAX_MODULE,
-                        "stdParallaxOcclusionExt",
-                        indent,
-                        true,
-                    );
-                // The mesh-phase extensions contribute in the renderable
-                // builder rather than here, but their bit is part of the
-                // same word this function's callers key a variant by. Only a
-                // scene that reached the pin's own enabler emits the line,
-                // which is where upstream registers the extension at all.
-                if (uvTransform) {
-                    for (const [
-                        module,
-                        name,
-                    ] of standardMeshFeatureExtensionModules) {
-                        lowerMeshFeatures(module, name, indent);
-                    }
-                }
-                // The plugin bridge contributes through neither hook: its
-                // index is a BAKE, written into the material's cached
-                // `_renderFeatures` beside this function's own result
-                // because Standard's derivation cannot be extended. The
-                // record carries that index, so the OR lands here — the
-                // same position in the same word.
-                if (plugins) lowerPluginIndex(indent);
-                continue;
-            }
-            if (
-                ts.isExpressionStatement(statement) &&
-                ts.isBinaryExpression(statement.expression) &&
-                statement.expression.operatorToken.kind ===
-                    ts.SyntaxKind.BarEqualsToken
-            ) {
-                lowerFlagExpression(statement.expression.right, indent);
-                continue;
-            }
-            if (ts.isIfStatement(statement)) {
-                if (statement.elseStatement) {
-                    fail(statement, "else branches are not lowered");
-                }
-                // `if (!tex) return 0;` is the pin's early out: everything
-                // after it is what that slot's presence guards.
-                if (
-                    returnsZero(statement.thenStatement) &&
-                    ts.isPrefixUnaryExpression(statement.expression) &&
-                    statement.expression.operator ===
-                        ts.SyntaxKind.ExclamationToken
-                ) {
-                    const present = lowerCondition(
-                        statement.expression.operand,
-                    );
-                    if (present === undefined) return;
-                    lines.push(`${indent}if (${present}) {`);
-                    lowerStatements(
-                        statements.slice(index + 1),
-                        `${indent}    `,
-                    );
-                    lines.push(`${indent}}`);
-                    return;
-                }
-                if (!ts.isBlock(statement.thenStatement)) {
-                    fail(statement, "if without a block body");
-                    continue;
-                }
-                const condition = lowerCondition(statement.expression);
-                if (condition === undefined) continue;
-                lines.push(`${indent}if (${condition}) {`);
-                lowerStatements(
-                    statement.thenStatement.statements,
-                    `${indent}    `,
-                );
-                lines.push(`${indent}}`);
-                continue;
-            }
-            fail(statement, "unsupported statement shape");
-        }
-    };
-    if (!declaration.body) {
-        refuseGeneration(
-            STANDARD_MATERIAL_MODULE,
-            "_computeStandardMaterialFeatures has no body to lower.",
-        );
-    }
-    lowerStatements(declaration.body.statements, "    ");
-    return lines.join("\n");
-}
-
 /** What a scene reaches, as the Standard composition driver needs it. */
 export interface StandardSceneCompositionInput {
     skeleton?: boolean;
@@ -1933,7 +1475,7 @@ export async function composeSceneStandardVariants(
     // because a mesh-phase extension contributes bits `_detect` never sees:
     // two sweep arms differing only in `_hasUvTx` derive the same material
     // word and must still compose two variants. The mesh argument is zero
-    // here and that is exact -- `lowerStandardFeatureDerivation` refuses a
+    // here and that is exact -- `lowerStandardMaterialFeatures` refuses a
     // `_meshFeatures` hook that reads it, so no registered hook can depend
     // on the mesh word.
     // One representative input per feature value, in first-seen order:
@@ -2606,15 +2148,11 @@ inline bool standard_variant_skeleton(const StandardVariantEntry& variant) {
             }),
         ),
     );
-    const derivation = lowerStandardFeatureDerivation(
+    const materialFeatures = lowerStandardMaterialFeatures(
         context,
-        options.uvTransform,
+        standardFeatureExtensions(options),
         options.plugins,
-        options.parallax === true,
     );
-    // The mesh-phase extension's own uniform block, emitted only for a scene
-    // that reached the pin's enabler -- the same gate the derivation line
-    // above takes, and the same one upstream's registration takes.
     // The extension's own block, emitted only for a scene that reached the
     // pin's enabler -- the same gate the derivation line above takes, and
     // the same one upstream's registration takes. The record
@@ -2704,8 +2242,9 @@ inline const StandardPluginBinding* standard_plugin_binding_for(
 // the record-derived halves of its key, and the record->props fill the two
 // lowered UBO writers above read.
 #include <limits>
+#include <numbers>
 #include <bblite/upstream/material_texture_slots.hpp>
-${options.skeleton ? "#include <bblite/js_data.hpp>\n" : ""}\
+#include <bblite/js_data.hpp>
 ${options.parallax ? "#include <bblite/upstream/parallax_occlusion.hpp>\n" : ""}\
 
 namespace bbl::upstream {
@@ -2717,10 +2256,6 @@ using bbl::MaterialRecord;
 // because morph weights arrive after mesh creation.
 inline constexpr std::uint32_t std_msh_has_morph_targets =
     ${mesh("MSH_HAS_MORPH_TARGETS")}u;
-// src/material/standard/standard-flags.ts NEEDS_UV -- the mask
-// writeStdMaterialData's textureLevel parameter is derived from
-// ((features & NEEDS_UV) != 0 ? 1 : 0, standard-renderable.ts).
-inline constexpr std::uint32_t standard_needs_uv_mask = ${flag("NEEDS_UV")}u;
 
 // The pass bit a depth-only material view ORs onto its features
 // (src/material/standard/no-color-view.ts).
@@ -2742,50 +2277,14 @@ inline constexpr std::uint32_t standard_opacity_texture_flag =
 inline constexpr std::uint32_t standard_double_sided_flag =
     ${flag("DOUBLE_SIDED")}u;
 
-// src/material/standard/standard-flags.ts
-// _computeStandardMaterialFeatures, lowered from its own AST over the
-// record fields the generated loader and compiled setters fill. The
-// generation side executes the same pinned function over the same
-// correspondences, so a draw's derived word matches its selector row
-// bit for bit.
-inline std::uint32_t standard_material_features(
-    const MaterialRecord& material) {
-    std::uint32_t features = 0;
-${derivation}
-    return features;
-}
+// The generation side executes the same pinned functions over the same
+// correspondences, so a draw's derived word matches its selector row bit
+// for bit.
+${materialFeatures}
 
-// src/material/standard/standard-pipeline.ts writeStdMaterialData's
-// textureLevel parameter, from the renderable's own derivation.
-inline float standard_texture_level(std::uint32_t features) {
-    return (features & standard_needs_uv_mask) != 0u ? 1.0f : 0.0f;
-}
+${lowerStandardTextureLevel(context)}
 
-// src/material/standard/standard-pipeline.ts isStandardUvInverted,
-// mirrored condition for condition: the diffuse texture's invertY when one
-// exists, else the opacity texture's, else the bump texture's. The property
-// it reads is the texture OBJECT's \`invertY\`, which \`loadTexture2D\`
-// results never carry — its \`invertY\` option only drives the flipped
-// upload copy — so it is false for every image texture and true only on
-// the objects whose pixels reach the GPU un-flippable or already top-down:
-// KTX2/Basis and texture-array uploads, and colour render-target textures.
-// The record models that property as TextureData::uv_invert_y;
-// TextureData::invert_y is the *upload* flip and must not feed this
-// condition — reading it here flipped every textured Standard sample
-// vertically (Scenes 9 and 24, whose browser captures carry
-// \`up = [1, 1, 0, 0]\` on every .babylon material).
-inline bool standard_uv_inverted(
-    std::uint32_t features,
-    const MaterialRecord& material) {
-    if ((features & ${flag("HAS_DIFFUSE_TEXTURE")}u) != 0u) {
-        return material.base_color_texture.uv_invert_y;
-    }
-    if ((features & ${flag("HAS_OPACITY_TEXTURE")}u) != 0u) {
-        return material.opacity_texture.uv_invert_y;
-    }
-    return (features & ${flag("HAS_BUMP_TEXTURE")}u) != 0u &&
-        material.bump_texture.uv_invert_y;
-}
+${lowerStandardUvInverted(context)}
 
 // MaterialRecord -> StandardMaterialProps, the record gaps closed:
 //  - alpha: rides the material-wide alpha field (the compiled setter and the
