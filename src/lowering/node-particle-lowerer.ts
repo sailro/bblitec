@@ -2357,9 +2357,13 @@ double node_particle_2d_alive(int request, int bridge) {
  * fails generation naming it -- the same rule the call site applies.
  */
 function pixelsTextureCpp(texture: PixelsTextureSource): string {
-    const options = pixelsTextureOptionsCpp(texture.options, (message) => {
-        throw new Error(message);
-    });
+    const options = pixelsTextureOptionsCpp(
+        texture.options,
+        (message) => {
+            throw new Error(message);
+        },
+        "createTexture2DFromPixels",
+    );
     return (
         "create_texture_2d_from_pixels(\n                engine," +
         `\n                asset_path(${texture.asset}),` +

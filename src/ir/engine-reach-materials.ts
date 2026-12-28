@@ -2310,7 +2310,7 @@ export function pixelsTexture(
         fail,
         opName,
     );
-    state.prepared.set(options, pixelsTextureOptionsCpp(named, fail));
+    state.prepared.set(options, pixelsTextureOptionsCpp(named, fail, opName));
     return source(named);
 }
 
