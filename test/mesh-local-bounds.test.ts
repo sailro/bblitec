@@ -25,7 +25,7 @@ test(
     { skip: !tools },
     async () => {
         const { computeSceneSize } = await importPinnedModule<{
-            computeSceneSize(scene: { meshes: PinMesh[] }): {
+            computeSceneSize: (scene: { meshes: PinMesh[] }) => {
                 groundSize: number;
                 skyboxSize: number;
                 rootPosition: readonly number[];

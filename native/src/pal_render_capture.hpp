@@ -4,15 +4,15 @@
 //
 // The browser side records what Babylon Lite uploaded to WebGPU. This
 // side records what our renderer would upload for the same frame: the
-// same generated `build_*_uniforms` functions the backends call, over
-// the same render plan, plus the scene model those functions read from.
+// same block writers the backends call, over the same render plan, plus
+// the scene model those writers read from.
 // Pairing the two answers "did our CPU compute the same numbers?"
 // directly, instead of by inference from a pixel residual.
 //
 // What this is NOT: an interception of the graphics API. The uniform
-// blocks here are rebuilt from (scene, engine, camera, item) rather than
-// read back from the command stream, because that is the tuple both
-// backends pass to the same builder. A backend that uploaded the right
+// blocks here are rebuilt from the scene, the engine and the draw rather
+// than read back from the command stream, because those are what both
+// backends pass to the same writer. A backend that uploaded the right
 // bytes to the wrong slot would still look correct here -- that failure
 // mode is what the SDL_GPU-versus-Dawn differential covers, so the two
 // tools are complementary and neither replaces the other.
@@ -887,7 +887,7 @@ inline void write_environment(JsonWriter& json, const EnvironmentState& environm
  * `pinnedMaterialBlocks` section and the scene and lights dumps hold.
  */
 inline void write_draw_uniforms(JsonWriter& json, const Scene& scene, const Engine& engine,
-                                const CameraRecord& camera, const upstream::RenderDrawCommand& draw,
+                                const upstream::RenderDrawCommand& draw,
                                 const std::array<float, 16>& view_projection,
                                 // The pass's own factors beside its product, for a shader material
                                 // that declares one.
@@ -956,8 +956,7 @@ inline void write_draw_uniforms(JsonWriter& json, const Scene& scene, const Engi
 
 inline void write_draw_list(JsonWriter& json, const char* stage,
                             const upstream::RenderDrawList& list, const Scene& scene,
-                            const Engine& engine, const CameraRecord& camera,
-                            const std::array<float, 16>& view_projection,
+                            const Engine& engine, const std::array<float, 16>& view_projection,
                             const ShaderPassMatrices& pass_matrices) {
     for (const upstream::RenderDrawCommand& draw : list.commands) {
         json.begin_object();
@@ -1000,7 +999,7 @@ inline void write_draw_list(JsonWriter& json, const char* stage,
             const MeshRecord& mesh = handle_at(engine.meshes, draw.item.mesh);
             json.field("instanceCount", mesh.thin_instances ? mesh.thin_instances->count : 0.0);
         }
-        write_draw_uniforms(json, scene, engine, camera, draw, view_projection, pass_matrices);
+        write_draw_uniforms(json, scene, engine, draw, view_projection, pass_matrices);
         json.end_object();
     }
 }
@@ -1936,9 +1935,9 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     frame_pass_matrices.camera = &camera;
     frame_pass_matrices.target_width = static_cast<double>(width);
     frame_pass_matrices.target_height = static_cast<double>(height);
-    write_draw_list(json, "opaque", render_plan.draw_lists.opaque, scene, engine, camera,
-                    view_projection, frame_pass_matrices);
-    write_draw_list(json, "transparent", render_plan.draw_lists.transparent, scene, engine, camera,
+    write_draw_list(json, "opaque", render_plan.draw_lists.opaque, scene, engine, view_projection,
+                    frame_pass_matrices);
+    write_draw_list(json, "transparent", render_plan.draw_lists.transparent, scene, engine,
                     view_projection, frame_pass_matrices);
 #if BBLITE_HAS_SPLATS
     write_splat_draw_list(json, scene, engine, frame_view, frame_projection, frame_camera_position,
