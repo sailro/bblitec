@@ -5,7 +5,4 @@ export {
     COLOR_CHANNEL_HELPERS_CPP,
     lowerShPrescaleCpp,
 } from "./gltf/sh-prescale.js";
-export {
-    lowerMatrixComposeCpp,
-    lowerRootedWorldCpp,
-} from "./gltf/matrix-leaves.js";
+export { lowerRootedWorldCpp } from "./gltf/matrix-leaves.js";

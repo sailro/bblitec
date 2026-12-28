@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerBoneControl } from "../src/lowering/gltf/bone-control.js";
-import { lowerMatrixComposeCpp } from "../src/lowering/gltf/matrix-leaves.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import {
     transpileCommonJs,
     createJavaScriptFunction,
@@ -52,6 +52,10 @@ test("bone visibility stores and eager-bake calls follow the complete source set
     const directory = resolve("artifacts/test-gltf-bone-visibility");
     mkdirSync(directory, { recursive: true });
     writeFileSync(resolve(directory, "cases.json"), JSON.stringify(cases));
+    writeFileSync(
+        resolve(directory, "pinned_world_transform.hpp"),
+        pinnedWorldTransformHeader(variants[0]!),
+    );
     const file = resolve(directory, "check.cpp"),
         executable = resolve(directory, "check.exe");
     writeFileSync(
@@ -60,13 +64,12 @@ test("bone visibility stores and eager-bake calls follow the complete source set
 #include <bblite/js_data.hpp>
 #include <nlohmann/json.hpp>
 #include <fstream>
+#include "pinned_world_transform.hpp"
 using namespace bbl;
 using Json=nlohmann::json;
 using Matrix=std::array<float,16>;
-Matrix identity_matrix(){return {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};}
-${lowerMatrixComposeCpp(variants[0]!.sourceFile("src/math/compose-mat4-into-buffer.ts"), true)}
 void gltf_animation_compose(std::vector<float>& out,double offset,double px,double py,double pz,double rx,double ry,double rz,double rw,double sx,double sy,double sz){
-    const auto matrix=trs_matrix({px,py,pz},{rx,ry,rz,rw},{sx,sy,sz});
+    const auto matrix=bbl::upstream::compose_trs({px,py,pz},{rx,ry,rz,rw},{sx,sy,sz});
     std::copy(matrix.begin(),matrix.end(),out.begin()+static_cast<std::size_t>(offset));
 }
 ${variants.map((context, index) => `namespace variant_${index} {${lowerBoneControl(context).entryPoints}}`).join("\n")}

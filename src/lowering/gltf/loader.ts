@@ -40,7 +40,7 @@ import {
     gltfAssetSceneSetupOrder,
 } from "./asset-scene-setup.js";
 import { lowerGltfGaussianSplatSetup } from "./gaussian-splat-setup.js";
-import { lowerMatrixComposeCpp, lowerRootedWorldCpp } from "./matrix-leaves.js";
+import { lowerRootedWorldCpp } from "./matrix-leaves.js";
 import { pinnedRootScaling } from "./shared.js";
 import { gltfMatrixReaderCpp } from "./local-matrix.js";
 import { lowerBoneControl } from "./bone-control.js";
@@ -426,11 +426,7 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer) {
         const parserFile = this.context.sourceFile(
             "src/loader-gltf/gltf-parser.ts",
         );
-        const composeFile = this.context.sourceFile(
-            "src/math/compose-mat4-into-buffer.ts",
-        );
         const matrixLocal = gltfMatrixReaderCpp();
-        const matrixCompose = lowerMatrixComposeCpp(composeFile, true);
         const rootedWorld = lowerRootedWorldCpp(parserFile);
         // The edit starts at the root the pin folds (`AssetRecord::root_scaling`).
         const rootEditStart = `\n    asset.root_scaling = Vec3d{${pinnedRootScaling(parserFile).join(", ")}};`;
@@ -522,7 +518,6 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer) {
                     ),
                     factorBake,
                     matrixLocal,
-                    matrixCompose,
                     rootedWorld,
                     rootEditStart,
                     gltfCameraParentWriter: gltfCameras.parentWriter,

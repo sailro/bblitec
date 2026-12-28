@@ -21,10 +21,7 @@ import { gltfMatrixReaderCpp } from "./gltf/local-matrix.js";
 import { lowerGltfMaterialAssembly } from "./gltf/material-assembly.js";
 import { lowerGltfMaterialProperties } from "./gltf/material-properties.js";
 import { lowerGltfMaterialTextures } from "./gltf/material-textures.js";
-import {
-    lowerMatrixComposeCpp,
-    lowerRootedWorldCpp,
-} from "./gltf/matrix-leaves.js";
+import { lowerRootedWorldCpp } from "./gltf/matrix-leaves.js";
 import { lowerGltfParserJson } from "./gltf/parser-json.js";
 import { pinnedRootScaling } from "./gltf/shared.js";
 import {
@@ -294,15 +291,7 @@ ${gltfAccessorTypesCpp}
 
 ${gltfAccessorReadersCpp(lowered)}
 
-Matrix identity_matrix() {
-    Matrix result{};
-    result[0] = result[5] = result[10] = result[15] = 1.0f;
-    return result;
-}
-
 ${gltfMatrixReaderCpp()}
-
-${lowerMatrixComposeCpp(context.sourceFile("src/math/compose-mat4-into-buffer.ts"), true)}
 
 ${lowerRootedWorldCpp(parserFile)}
 
@@ -455,7 +444,7 @@ AssetHandle load_gltf_bytes(Engine& engine, std::span<const std::uint8_t> bytes)
             locals.push_back(gltf_matrix_from_json(&*matrix));
             record.local_matrix.emplace(locals.back().begin(), locals.back().end());
         } else {
-            locals.push_back(trs_matrix(position, Vec4d{rotation[0], rotation[1], rotation[2], rotation[3]},
+            locals.push_back(upstream::compose_trs(position, Vec4d{rotation[0], rotation[1], rotation[2], rotation[3]},
                 Vec3d{scale[0], scale[1], scale[2]}));
         }
     }

@@ -32,7 +32,6 @@ import {
     PINNED_DECOMPOSE_ROTATION,
     lowerMat4DecomposeRotation,
 } from "./pinned-mat4-decompose.js";
-import { pinnedTrsComposition } from "./pinned-trs.js";
 import {
     SPLAT_CONTAINERS,
     SPLAT_HARMONICS_SUFFIX,
@@ -2052,10 +2051,6 @@ void bake_current_transform_into_vertices(
             this.shDegree > 0
                 ? ",\n    const std::array<float, 4>& eye_position"
                 : "";
-        // The pin's own TRS composition, shared with the thin-instance
-        // parent world: a splat cloud is a SceneNode and composes its
-        // world matrix through the same writer.
-        const splatTrs = pinnedTrsComposition(this.context);
 
         const bucketBody = lowerPinnedBody(
             bits.file,
@@ -2183,6 +2178,7 @@ void sort_splats_back_to_front(
             ),
             source: `// ${this.context.provenance(SORT_MODULE, symbolName)}
 #include <bblite/js_data.hpp>
+#include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/splat_sort.hpp>
 
 #include <algorithm>
@@ -2227,8 +2223,7 @@ ${sortDirty}
 }
 
 std::array<float, 16> build_splat_world(const SplatMeshRecord& mesh) {
-${splatTrs.composeWorldBody}\
-    return world;
+    return trs_matrix(mesh);
 }
 
 SplatSortScratch create_splat_sort_scratch(double vertex_count) {

@@ -69,23 +69,8 @@ interface GltfLoaderLoweredSegments extends GltfDocumentLoweredSegments {
     assetSceneSetup: string;
     gaussianSplatSetup: string;
     assetSceneSetupOrder: string[];
-    /**
-     * `local_matrix`, lowered from
-     * `src/loader-gltf/gltf-parser.ts#computeNodeWorldMatrix` (the
-     * authored-matrix arm, the three JSON keys and their whole-array
-     * defaults, the compose argument order) through the same
-     * `composeMat4IntoBuffer` walk `trs_matrix` uses — but reading the raw
-     * JSON doubles and rounding once per lane at the store, which is
-     * the pin's own precision chain. See the round-3/4 notes in
-     * `gltf-lowerer.ts`.
-     */
+    /** `gltf_matrix_from_json`, the storage adapter of an authored node matrix (`gltfMatrixReaderCpp`). */
     matrixLocal: string;
-    /**
-     * `trs_matrix`, lowered from
-     * `src/math/compose-mat4-into-buffer.ts#composeMat4IntoBuffer` — every product
-     * local and store expression comes from the pin.
-     */
-    matrixCompose: string;
     /**
      * `gltf_rooted_world`, the left multiply by
      * `src/loader-gltf/gltf-parser.ts#GLTF_ROOT` that parents every
@@ -984,17 +969,7 @@ ${lowered.animationPose}
 ${lowered.animationFactory}
 ${lowered.animationWeighted}
 
-Matrix identity_matrix() {
-    Matrix result{};
-    result[0] = result[5] = result[10] = result[15] = 1.0f;
-    return result;
-}
-
-${gltfCameras ? lowered.gltfCameraParentWriter : ""}
-
 ${lowered.matrixLocal}
-
-${lowered.matrixCompose}
 
 ${nodeTransforms ? "" : lowered.rootedWorld}
 ${gltfAnimationMatrixTransportCpp()}

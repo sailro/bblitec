@@ -1110,8 +1110,8 @@ void set_transform_node_rotation(
     record.rotation = rotation;
     // The pinned Euler proxy writes its quaternion source of truth. The
     // record expresses that same selection by composing the Euler lane when
-    // this flag is false; pinnedTrsComposition performs eulerXYZToQuatTuple from the
-    // upstream function before the matrix write.
+    // this flag is false; trs_local_matrix converts it with the pin's
+    // eulerXYZToQuatTuple before the matrix write.
     record.has_rotation_quaternion = false;
     transform_node_trs_written(engine, node);
 }

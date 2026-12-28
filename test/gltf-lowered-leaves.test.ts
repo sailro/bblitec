@@ -5,12 +5,12 @@ import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
 import {
     GltfLowerer,
-    lowerMatrixComposeCpp,
     lowerRootedWorldCpp,
     lowerShPrescaleCpp,
 } from "../src/lowering/gltf-lowerer.js";
 import { UpstreamSourceStore } from "../src/upstream-source.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { lowerGltfAnimationEvaluator } from "../src/lowering/gltf/animation-evaluator.js";
 
@@ -187,45 +187,6 @@ const expectedMultiplyWriterLines = [
     "((((a0 * b0) + (a4 * b1)) + (a8 * b2)) + (a12 * b3))",
 ];
 
-const expectedMatrixCompose = `Matrix trs_matrix(
-    Vec3 translation,
-    Vec4 rotation,
-    Vec3 scale) {
-    // Pinned composeMat4IntoBuffer runs in JavaScript double precision and
-    // rounds once at the Float32Array store; mirror its products and
-    // association exactly.
-    const double x = rotation.x;
-    const double y = rotation.y;
-    const double z = rotation.z;
-    const double w = rotation.w;
-    const double xx = x * x;
-    const double yy = y * y;
-    const double zz = z * z;
-    const double xy = x * y;
-    const double xz = x * z;
-    const double yz = y * z;
-    const double wx = w * x;
-    const double wy = w * y;
-    const double wz = w * z;
-    const double sx = scale.x;
-    const double sy = scale.y;
-    const double sz = scale.z;
-    Matrix result = identity_matrix();
-    result[0] = static_cast<float>((1.0 - 2.0 * (yy + zz)) * sx);
-    result[1] = static_cast<float>(2.0 * (xy + wz) * sx);
-    result[2] = static_cast<float>(2.0 * (xz - wy) * sx);
-    result[4] = static_cast<float>(2.0 * (xy - wz) * sy);
-    result[5] = static_cast<float>((1.0 - 2.0 * (xx + zz)) * sy);
-    result[6] = static_cast<float>(2.0 * (yz + wx) * sy);
-    result[8] = static_cast<float>(2.0 * (xz + wy) * sz);
-    result[9] = static_cast<float>(2.0 * (yz - wx) * sz);
-    result[10] = static_cast<float>((1.0 - 2.0 * (xx + yy)) * sz);
-    result[12] = static_cast<float>(translation.x);
-    result[13] = static_cast<float>(translation.y);
-    result[14] = static_cast<float>(translation.z);
-    return result;
-}`;
-
 const expectedRootedWorld = `const Matrix gltf_rh_to_lh_root{
     -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
 
@@ -241,13 +202,6 @@ test("lowers the pinned matrix multiply through the shared translation", () => {
     assert.match(
         header,
         /multiply-mat4-into-buffer\.ts#multiplyMat4IntoBuffer\./,
-    );
-});
-
-test("lowers the pinned TRS compose byte-identically to the shipped loader text", () => {
-    assert.equal(
-        lowerMatrixComposeCpp(pinnedFile(composeModule)),
-        expectedMatrixCompose,
     );
 });
 
@@ -275,15 +229,8 @@ test("the emitted loader carries the source matrix helpers", () => {
     const adapter = new GltfLowerer(
         new LoweringContext(store),
     ).lowerLoaderAdapter();
-    for (const segment of [
-        lowerMatrixComposeCpp(pinnedFile(composeModule), true),
-        expectedRootedWorld,
-    ]) {
-        assert.ok(
-            adapter.source.includes(segment),
-            "the emitted loader no longer carries a source matrix helper",
-        );
-    }
+    assert.ok(adapter.source.includes(expectedRootedWorld));
+    assert.match(adapter.source, /upstream::compose_trs\(/);
 });
 
 test("a re-associated pinned matrix product flows into the translation", () => {
@@ -308,33 +255,17 @@ test("a re-associated pinned matrix product flows into the translation", () => {
     );
 });
 
-test("a changed compose product flows into the emitted bytes", () => {
-    const lowered = lowerMatrixComposeCpp(
-        mutatedFile(
-            composeModule,
-            "dst[off + 1] = 2 * (xy + wz) * sx;",
-            "dst[off + 1] = 2 * (xy - wz) * sx;",
+test("a changed compose product flows into the shared composition", () => {
+    const emitted = pinnedWorldTransformHeader(
+        new LoweringContext(
+            mutatedStore(
+                composeModule,
+                "dst[off + 1] = 2 * (xy + wz) * sx;",
+                "dst[off + 1] = 2 * (xy - wz) * sx;",
+            ),
         ),
     );
-    assert.notEqual(lowered, expectedMatrixCompose);
-    assert.match(
-        lowered,
-        /result\[1\] = static_cast<float>\(2\.0 \* \(xy - wz\) \* sx\);/,
-    );
-});
-
-test("a compose lane that stops being identity refuses", () => {
-    assert.throws(
-        () =>
-            lowerMatrixComposeCpp(
-                mutatedFile(
-                    composeModule,
-                    "dst[off + 3] = 0;",
-                    "dst[off + 3] = 5;",
-                ),
-            ),
-        /no longer keeps the identity value in lane 3/,
-    );
+    assert.match(emitted, /\(2\.0 \* \(xy - wz\)\) \* sx/);
 });
 
 test("a moved RH-to-LH flip axis flows into the matrix adapter", () => {

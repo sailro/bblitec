@@ -188,7 +188,7 @@ export function gltfAnimationMatrixTransportCpp(): string {
     return `
 void gltf_animation_compose(GltfAnimationFloats& out,double offset,
     double tx,double ty,double tz,double rx,double ry,double rz,double rw,double sx,double sy,double sz) {
-    const auto matrix=trs_matrix({tx,ty,tz},{rx,ry,rz,rw},{sx,sy,sz});
+    const auto matrix=upstream::compose_trs({tx,ty,tz},{rx,ry,rz,rw},{sx,sy,sz});
     std::copy(matrix.begin(),matrix.end(),out.begin()+static_cast<std::size_t>(offset));
 }
 void gltf_animation_multiply(GltfAnimationFloats& out,double offset,
@@ -226,7 +226,7 @@ export function gltfAnimationPoseTransportCpp(
                 if(node.computed)return node.world;
                 if(node.computing)throw std::runtime_error("glTF animated node hierarchy contains a cycle.");
                 node.computing=true;
-                const auto local=node.has_matrix?node.matrix:trs_matrix(node.translation,node.rotation,node.scale);
+                const auto local=node.has_matrix?node.matrix:upstream::compose_trs(node.translation,node.rotation,node.scale);
                 node.world=node.parent<0?local:upstream::matrix_product(compute_animated_world(static_cast<std::size_t>(node.parent)),local);
                 node.computing=false;node.computed=true;
                 return node.world;
