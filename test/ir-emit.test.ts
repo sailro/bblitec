@@ -6334,6 +6334,29 @@ for (const fn of fns) console.log(apply(fn, 3));`;
     return expectNodeOutput(t, "tagged-closure-non-const-tag", cpp, source);
 });
 
+test("defines no function no call reaches but a dynamic class's, as Node does", (t) => {
+    const source = `class Counter {
+    count = 0;
+    add(by: number): number { this.count += by; return this.count; }
+    reset(): void { this.count = this.start(); }
+    private start(): number { return 0; }
+}
+function makeTimer(ticks: number): { tick(): number; dispose(): void } {
+    return { tick: () => ++ticks, dispose: () => { ticks = unused(ticks); } };
+}
+function unused(value: number): number { return -value; }
+class Shape { area(): number { return 0; } named(): string { return "shape"; } }
+class Square extends Shape { area(): number { return 4; } }
+const counter = new Counter();
+const timer = makeTimer(2);
+const shapes: any[] = [new Square(), new Shape()];
+console.log(counter.add(3), timer.tick());
+for (const shape of shapes) console.log(shape.area(), typeof shape["na" + "med"]);`;
+    const { cpp } = compileIrSource(source, { fileName: "unreached.ts" });
+    assert.doesNotMatch(cpp, /Counter_reset|Counter_start|_unused\(/);
+    return expectNodeOutput(t, "unreached", cpp, source);
+});
+
 test("converts a string to a number, and passes a literal, without a copy of it", (t) => {
     const source = `let made = "";
 function add(text: string, times: number): number {

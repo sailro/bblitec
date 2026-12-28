@@ -1688,6 +1688,20 @@ function runSummary(
     return { reads, runs, makes, classes, opaque };
 }
 
+/** A class's accessors and private members, which its tables name whatever holds its instances. */
+function listedMembers(cls: IrClass): IrFunction[] {
+    return [
+        ...[...cls.accessors.values()].flatMap(({ get, set }) => [get, set]),
+        ...cls.privates.flatMap(({ member }) =>
+            member.kind === "method"
+                ? [member.function]
+                : member.kind === "accessor"
+                  ? [member.get, member.set]
+                  : [],
+        ),
+    ].filter((fn) => fn !== undefined);
+}
+
 /**
  * The top-level constants (nothing reassigns them) no code reads before
  * their declaration ran: `initialized`, of an initializer of constants and
@@ -1729,19 +1743,8 @@ function initializedConstants(program: IrProgram): {
     for (const cls of program.classes) {
         member(cls, cls.construct);
         for (const method of cls.methods.values()) member(cls, method);
-        for (const accessor of cls.accessors.values()) {
-            member(cls, accessor.get);
-            member(cls, accessor.set);
-        }
         for (const method of cls.keyedMethods) member(cls, method.function);
-        for (const name of cls.privates) {
-            if (name.member.kind === "method")
-                member(cls, name.member.function);
-            else if (name.member.kind === "accessor") {
-                member(cls, name.member.get);
-                member(cls, name.member.set);
-            }
-        }
+        for (const fn of listedMembers(cls)) member(cls, fn);
     }
     const summaries = new Map<IrFunction, RunSummary>();
     const summaryOf = (fn: IrFunction): RunSummary => {
@@ -2340,11 +2343,22 @@ class ProgramEmitter {
         const entry = this.program.entry;
         if (entry.parameters.length > 0)
             refuse(entry.declaration, "The entry takes no parameters.");
-        const functions = this.program.functions.filter(
+        const spelled = this.program.functions.filter(
             (fn) =>
                 fn !== entry &&
                 !this.constructors.has(fn) &&
                 !this.engineProgram?.absorbed.has(fn),
+        );
+        const classes = this.classOrder();
+        const dynamicClasses = classes.filter(
+            (cls) => this.nativeClass(cls) === undefined,
+        );
+        const listed = new Set([
+            ...dynamicClasses.flatMap((cls) => [...cls.methods.values()]),
+            ...classes.flatMap(listedMembers),
+        ]);
+        const functions = spelled.filter(
+            (fn) => this.storage.reachable(fn) || listed.has(fn),
         );
         for (const fn of [entry, ...functions, ...this.constructors])
             this.lines(fn, () => {
@@ -2361,10 +2375,6 @@ class ProgramEmitter {
                     );
                 return [];
             });
-        const classes = this.classOrder();
-        const dynamicClasses = classes.filter(
-            (cls) => this.nativeClass(cls) === undefined,
-        );
         interface UnitPiece {
             readonly source: string;
             readonly headers: readonly string[];
@@ -2494,6 +2504,40 @@ class ProgramEmitter {
         // A leaf's definition follows every function's declaration, so one
         // leaf calls another whatever their order.
         const leafDefinitionEntries: typeof forwardDeclEntries = [];
+        const tagLine = (fn: IrFunction): string =>
+            `inline char ${this.functionNames.get(fn)!}_tag = 0;`;
+        // The functions no call reaches, which a stored value's call or a
+        // dispatch may still name: each inline, for the code that does, its
+        // closure's tag apart.
+        const defined = new Set(functions);
+        const uncalledEntries: typeof forwardDeclEntries = [];
+        for (const fn of spelled) {
+            if (defined.has(fn)) continue;
+            const name = this.functionNames.get(fn)!;
+            if (this.isTaggedClosure(fn))
+                forwardDeclEntries.push({
+                    names: [`${name}_tag`],
+                    text: tagLine(fn),
+                });
+            const stack = this.stackStructs.functions.has(fn);
+            const lines = this.lines(fn, () => {
+                const heads = new Set([
+                    `${this.functionHead(fn)} {`,
+                    ...(stack ? [`${this.stackResultHead(fn)} {`] : []),
+                    ...(this.boundDefaults(fn)
+                        ? [`${this.defaultsHead(fn)} {`]
+                        : []),
+                ]);
+                return this.functionDefinition(fn).map((line) =>
+                    heads.has(line) ? `inline ${line}` : line,
+                );
+            });
+            if (lines.length > 0)
+                uncalledEntries.push({
+                    names: [name, ...(stack ? [this.stackResultName(fn)] : [])],
+                    text: lines.join("\n").trimEnd(),
+                });
+        }
         for (const fn of functions) {
             const settled = this.storage.settled(fn);
             const tagged = this.isTaggedClosure(fn);
@@ -2509,7 +2553,7 @@ class ProgramEmitter {
             const lines = this.lines(fn, () => [
                 `${leaf ? "inline " : ""}${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
                 ...(overload ? [`${leaf ? "inline " : ""}${overload};`] : []),
-                ...(tagged ? [`inline char ${fnName}_tag = 0;`] : []),
+                ...(tagged ? [tagLine(fn)] : []),
                 ...(stack ? [`${this.stackResultHead(fn)};`] : []),
             ]);
             if (lines.length > 0) {
@@ -2630,7 +2674,7 @@ class ProgramEmitter {
             return block ? [block, ...accessors] : [];
         };
         const buildStandalone = (entryLines: readonly string[]): string => {
-            const bodySections = [
+            const bodyHead = [
                 ...this.recordReaders.values(),
                 ...globalEntries().map((g) => g.standaloneDef),
                 ...(this.engineProgram?.facts.engineLocal
@@ -2643,11 +2687,25 @@ class ProgramEmitter {
                 ...(this.engineProgram?.native.cpp() ?? []),
                 "",
                 ...forwardDeclEntries.map((entry) => entry.text),
+            ];
+            const bodyTail = [
                 ...leafDefinitionEntries.map((entry) => entry.text),
                 "",
                 ...classDefs,
                 ...allUnits.flatMap((u) => u.lines),
                 ...entryLines,
+            ];
+            const named = scanCode(
+                [...bodyHead, ...bodyTail].join("\n"),
+            ).identifiers;
+            const bodySections = [
+                ...bodyHead,
+                ...uncalledEntries
+                    .filter(({ names }) =>
+                        names.some((name) => named.has(name)),
+                    )
+                    .map((entry) => entry.text),
+                ...bodyTail,
             ];
             const structs = this.nativeStructDefinitions(bodySections);
             return [
@@ -3053,8 +3111,8 @@ class ProgramEmitter {
             addDecl(8, entry.names, entry.text);
         }
 
-        // Phase 8.5: the inline leaves' definitions.
-        for (const entry of leafDefinitionEntries) {
+        // Phase 8.5: the inline definitions, the uncalled functions' first.
+        for (const entry of [...uncalledEntries, ...leafDefinitionEntries]) {
             addDecl(8.5, entry.names, entry.text);
         }
 
