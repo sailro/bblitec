@@ -26,6 +26,7 @@ import { textLayerPositionCpp } from "../compiler/text-surface.js";
 import { nullability } from "../compiler/type-facts.js";
 import { doubleLiteral } from "../cpp-literals.js";
 import {
+    FRAME_TASK_METHODS,
     optionalRenderTextureBoxedCpp,
     publishedTextureValueCpp,
 } from "../engine-operations.js";
@@ -528,14 +529,11 @@ export function emitEngineRead(
             };
         }
     }
-    if (object.handle === "task" && (name === "dispose" || name === "record")) {
-        const field =
-            name === "dispose" ? "dispose_override" : "record_override";
+    if (object.handle === "task" && (name === "dispose" || name === "record"))
         return {
-            cpp: `[&](const bbl::FrameTaskRecord& t) -> bbl::ir::Value { return t.${field} ? bbl::ir::callback_value(t.${field}) : bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(); }))); }(${recordAt(`${engine()}.frame_tasks`, object.cpp)})`,
+            cpp: FRAME_TASK_METHODS.readCpp(engine(), object.cpp, name),
             value: true,
         };
-    }
     if (
         object.handle === "vat-bake" &&
         (name === "boneMatrices" || name === "boneOrigins")

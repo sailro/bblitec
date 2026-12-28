@@ -3,7 +3,6 @@
  * (`call`, `valueMethod`, `partsTexture`, `method`).
  */
 import type ts from "typescript";
-import { recordAt } from "../compiler/record-access.js";
 import {
     gpuTextureViewCpp,
     TEXTURE2D_PARTS,
@@ -26,6 +25,7 @@ import {
 } from "../compiler/surface-pixel-ratio.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
+    FRAME_TASK_METHODS,
     DEFAULT_TASK_SCENE_REGISTRATION,
     deviceRecoveryDisableCpp,
     engineCreationCpp,
@@ -699,8 +699,20 @@ export function emitEngineMethod(
             requireEngineCpp(options.engine, node),
             object.cpp,
         );
-    if (object.handle === "task" && method === "dispose" && args.length === 0)
-        return `{ auto& t = ${recordAt(`${requireEngineCpp(options.engine, node)}.frame_tasks`, object.cpp)}; if (t.dispose_override) t.dispose_override(); t.disposed = true; }`;
+    if (object.handle === "task" && args.length === 0) {
+        const owner = FRAME_TASK_METHODS.owner(
+            object.expression.type,
+            method,
+            "call",
+        );
+        if (owner === "effect" || owner === "render")
+            return FRAME_TASK_METHODS.callCpp(
+                owner,
+                requireEngineCpp(options.engine, node),
+                object.cpp,
+                method,
+            );
+    }
     // A splat cloud's rows, replaced by a buffer's (the reach
     // reached its feature).
     if (

@@ -97,6 +97,7 @@ import {
 import type { AssetMeshWalk } from "../compiler/types.js";
 import { writable } from "../compiler/writable.js";
 import {
+    FRAME_TASK_METHODS,
     engineOperation,
     FRAME_GRAPH_CONTEXT,
     GPU_ERROR_LISTENER,
@@ -2785,6 +2786,24 @@ export function reachMemberFeature(
         );
         if (holder && isLibraryNodeHandle(holder))
             reachFeature(state, LIBRARY_NODE_PARENT.feature, value.node);
+    }
+    // A frame task's own `record` or `dispose` (`FRAME_TASK_METHODS`).
+    const taskMethod =
+        value.kind === "call" && value.callee.kind === "method"
+            ? ([value.callee.receiver, value.callee.name, "call"] as const)
+            : value.kind === "assign" && value.target.kind === "property"
+              ? ([value.target.object, value.target.name, "store"] as const)
+              : value.kind === "property"
+                ? ([value.object, value.name, "read"] as const)
+                : undefined;
+    if (taskMethod && engineHandleKind(taskMethod[0].type) === "task") {
+        const [{ type }, name, use] = taskMethod;
+        const owner = FRAME_TASK_METHODS.owner(type, name, use);
+        if (owner === "refused")
+            return refuse(value.node, FRAME_TASK_METHODS.refusal);
+        if (owner)
+            for (const feature of FRAME_TASK_METHODS.features[owner])
+                reachFeature(state, feature, value.node);
     }
     // A pixels texture's upload (`PIXELS_TEXTURE_UPLOAD`).
     if (pixelsTextureUpload(value))

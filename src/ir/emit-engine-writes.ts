@@ -104,6 +104,7 @@ import {
 import type { ObjectFacts } from "../compiler/types.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import {
+    FRAME_TASK_METHODS,
     animationGroupMaskCpp,
     CHILD_PUSH,
     includedMeshesDefinition,
@@ -1183,12 +1184,13 @@ export function emitEngineWrite(
     if (object.handle === "mesh" && name === "renderOnTop") {
         return `${recordAt(`${engine()}.meshes`, object.cpp)}.render_on_top = ${recordBoolean(value, name, node)};`;
     }
-    if (object.handle === "task" && (name === "dispose" || name === "record")) {
-        const field =
-            name === "dispose" ? "dispose_override" : "record_override";
-        const valCpp = value.boxed ? value.boxed() : value.cpp;
-        return `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.${field} = bbl::ir::void_callback(${valCpp});`;
-    }
+    if (object.handle === "task" && (name === "dispose" || name === "record"))
+        return FRAME_TASK_METHODS.storeCpp(
+            engine(),
+            object.cpp,
+            name,
+            value.boxed?.() ?? value.cpp,
+        );
     if (object.handle === "task" && name === "scissor") {
         const valCpp = value.boxed ? value.boxed() : value.cpp;
         return `[&](const bbl::ir::Value& v) { auto& t = ${recordAt(`${engine()}.frame_tasks`, object.cpp)}; if (bbl::ir::is_nullish(v)) { t.effect_scissor = std::nullopt; } else { bbl::ir::PropertyCache c1, c2, c3, c4; bbl::NormalizedViewport vp{}; vp.x = bbl::ir::to_number(bbl::ir::get(v, "x", c1)); vp.y = bbl::ir::to_number(bbl::ir::get(v, "y", c2)); vp.width = bbl::ir::to_number(bbl::ir::get(v, "width", c3)); vp.height = bbl::ir::to_number(bbl::ir::get(v, "height", c4)); t.effect_scissor = vp; } }(${valCpp});`;

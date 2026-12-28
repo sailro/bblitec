@@ -70,6 +70,8 @@ import {
     spriteRendererClearColor,
 } from "./lowering/pinned-factory-defaults.js";
 import ts from "typescript";
+import { isPinnedType } from "./compiler/data-types.js";
+import { presentMembers } from "./compiler/type-facts.js";
 import {
     doubleLiteral,
     floatLiteral,
@@ -2639,6 +2641,54 @@ export const RENDER_TASK_MESH_REFRESH = {
     renderTaskRefusal: "Mesh refresh requires a retained render task.",
     cpp: (engine: string, task: string): string =>
         `bbl::enable_render_task_mesh_refresh(${engine}, ${task})`,
+} as const;
+
+/**
+ * A frame task's own `record` and `dispose`. An effect task's are methods
+ * the scene reads, replaces and calls (`effect_task_method`), through the
+ * base `Task` type too, whose kind the native call checks; a render task's
+ * `dispose` is called only.
+ */
+export const FRAME_TASK_METHODS = {
+    /** Which of them `type` has here, `use` a call of the task's method, a read or a store. */
+    owner: (
+        type: ts.Type,
+        name: string,
+        use: "call" | "read" | "store",
+    ): "effect" | "render" | "refused" | undefined => {
+        if (name !== "dispose" && name !== "record") return undefined;
+        const named = (...types: string[]): boolean =>
+            presentMembers(type).every((member) => isPinnedType(member, types));
+        return named("EffectRenderTask", "Task")
+            ? "effect"
+            : named("RenderTask") && name === "dispose" && use === "call"
+              ? "render"
+              : "refused";
+    },
+    refusal:
+        "A frame task's record and dispose are an effect render task's here, and a render task's dispose, called.",
+    features: {
+        effect: ["frame-graph:task-method-slots"],
+        render: ["frame-graph:task-disposal", "frame-graph:target-disposal"],
+    } satisfies Record<string, readonly Feature[]>,
+    readCpp: (engine: string, task: string, name: string): string =>
+        `bbl::ir::callback_value(bbl::effect_task_method(${engine}, ${task}, ${name === "dispose"}))`,
+    storeCpp: (
+        engine: string,
+        task: string,
+        name: string,
+        method: string,
+    ): string =>
+        `bbl::set_effect_task_method(${engine}, ${task}, ${name === "dispose"}, bbl::ir::void_callback(${method}));`,
+    callCpp: (
+        owner: "effect" | "render",
+        engine: string,
+        task: string,
+        name: string,
+    ): string =>
+        owner === "render"
+            ? `bbl::dispose_render_task(${engine}, ${task});`
+            : `bbl::effect_task_method(${engine}, ${task}, ${name === "dispose"})();`,
 } as const;
 
 /**
