@@ -55,13 +55,5 @@ int main() {
     assert(ArrayBuffer(view) == buffer);
     assert(ArrayBuffer(view).data() == buffer.data());
     assert(owned.data() != nullptr && owned[1] == 9);
-    bool borrowed_refused = false;
-    try {
-        static_cast<void>(retain_typed_array_owner(std::vector<float>{1}));
-    } catch (const std::runtime_error& error) {
-        borrowed_refused =
-            std::string(error.what()).find("borrowed native vector") != std::string::npos;
-    }
-    assert(borrowed_refused);
     std::cout << "numeric-buffer-views-check: ok\n";
 }

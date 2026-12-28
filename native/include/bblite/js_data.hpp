@@ -103,22 +103,6 @@ inline constexpr auto shortest_number_format = number_chars::chars_format::gener
 
 [[nodiscard]] inline bool number_truthy(double value);
 
-template <typename... T> [[nodiscard]] bool union_truthy(const std::variant<T...>& value) {
-    return std::visit(
-        [](const auto& member) {
-            using Member = std::decay_t<decltype(member)>;
-            if constexpr (std::is_same_v<Member, double>)
-                return number_truthy(member);
-            else if constexpr (std::is_same_v<Member, bool>)
-                return member;
-            else if constexpr (std::is_same_v<Member, std::string>)
-                return !member.empty();
-            else
-                return true;
-        },
-        value);
-}
-
 /** ToIntegerOrInfinity: NaN and both zeros read as +0. */
 [[nodiscard]] inline double to_integer_or_infinity(double value) {
     const double integer = std::trunc(value);
@@ -698,51 +682,12 @@ template <typename T>
     return {*this, index};
 }
 
-/**
- * A source element reference that does not own its view. The compiler
- * selects it for a named owner only when nothing evaluated between the
- * element and its store writes any storage, so the binding can neither be
- * replaced nor release the view before the store.
- */
-template <typename Values> using BorrowedTypedArraySlot = TypedArraySlot<Values, Values&>;
-
 template <typename Values>
 [[nodiscard]] decltype(auto) typed_array_load(const Values& values, std::size_t index) {
     if constexpr (requires { values.load(index); })
         return values.load(index);
     else
         return values[index];
-}
-template <typename Values>
-[[nodiscard]] decltype(auto) typed_array_slot(Values& values, std::size_t index) {
-    if constexpr (requires { values.slot(index); })
-        return values.slot(index);
-    else
-        return values[index];
-}
-/** `typed_array_slot` for a store that cannot replace or release the owner. */
-template <typename Values>
-[[nodiscard]] decltype(auto) typed_array_borrowed_slot(Values& values, std::size_t index) {
-    if constexpr (requires { values.slot(index); })
-        return BorrowedTypedArraySlot<Values>(values, index);
-    else
-        return values[index];
-}
-template <typename Values> [[nodiscard]] std::size_t typed_array_byte_offset(const Values& values) {
-    if constexpr (requires { values.byte_offset(); })
-        return values.byte_offset();
-    else
-        return 0;
-}
-
-/** Retain object identity before an index expression invokes source code. */
-template <typename Values> [[nodiscard]] Values retain_typed_array_owner(const Values& values) {
-    if constexpr (requires(Values& owner) { owner.slot(std::size_t{}); }) {
-        return values;
-    } else {
-        throw std::runtime_error(
-            "An effectful numeric index requires retained typed-array storage, not a borrowed native vector.");
-    }
 }
 
 /** A read through null or undefined: JavaScript's TypeError. */
@@ -1124,75 +1069,6 @@ private:
     std::weak_ptr<const void> identity_;
     JsonValue (*document_)(const ViewedObject&) = nullptr;
 };
-
-/**
- * A record type whose records can be an instance's view: the compiler gives
- * its struct the member `bbl_viewed` (`viewedMember`), where an instance's
- * view keeps the instance (`instance_view`).
- */
-template <typename V>
-concept ViewedRecord = requires(V& record) {
-    { record.bbl_viewed } -> std::same_as<ViewedObject&>;
-};
-
-/** The object a record that may be an instance's view is: that instance, or the record itself. */
-template <ViewedRecord V> [[nodiscard]] const void* viewed_object(const Ref<V>& record) {
-    const auto* view = record.get();
-    return view && view->bbl_viewed.get() ? view->bbl_viewed.get() : view;
-}
-
-/** `viewed_object`'s weak-collection key. */
-template <ViewedRecord V>
-[[nodiscard]] std::weak_ptr<const void> viewed_identity(const Ref<V>& record) {
-    const auto* view = record.get();
-    return view && view->bbl_viewed.get() ? view->bbl_viewed.identity() : record.weak_identity();
-}
-
-namespace detail {
-/** Each instance's live view as the record type `V` (`instance_view`), by the instance's identity. */
-template <typename V> struct InstanceViews {
-    std::map<std::weak_ptr<const void>, typename Ref<V>::Weak,
-             std::owner_less<std::weak_ptr<const void>>>
-        entries;
-    typename decltype(entries)::iterator cursor = entries.end();
-    /** Drops a few entries whose view died, as `WeakMap` prunes its keys. */
-    void prune() {
-        for (std::size_t i = 0; i < 2 && !entries.empty(); ++i) {
-            if (cursor == entries.end())
-                cursor = entries.begin();
-            const auto entry = cursor++;
-            if (entry->second.expired())
-                entries.erase(entry);
-        }
-    }
-};
-template <typename V> InstanceViews<V>& instance_views() {
-    thread_local InstanceViews<V> views;
-    return views;
-}
-} // namespace detail
-
-/**
- * The one view of `object` as the record type `V`, whose properties read and
- * write the instance: `make` builds it the first time, and again only after
- * no reference holds the last one, when nothing can tell the two apart.
- */
-template <ViewedRecord V, typename T, typename Make>
-[[nodiscard]] Ref<V> instance_view(const Ref<T>& object, Make&& make) {
-    if (!object)
-        return {};
-    auto& views = detail::instance_views<V>();
-    views.prune();
-    const auto key = object.weak_identity();
-    const auto found = views.entries.find(key);
-    if (found != views.entries.end())
-        if (auto view = found->second.lock())
-            return view;
-    Ref<V> view = std::forward<Make>(make)();
-    view->bbl_viewed = ViewedObject(object);
-    views.entries.insert_or_assign(key, typename Ref<V>::Weak(view));
-    return view;
-}
 
 /**
  * A JavaScript reference to a typed platform event (MouseEvent,
@@ -1793,11 +1669,6 @@ inline void array_append(Array<T>& target, const Iterable& values) {
     }
 }
 
-/** Materialize JavaScript array storage at a native std::vector sink. */
-template <typename T> [[nodiscard]] inline std::vector<T> array_to_vector(const Array<T>& values) {
-    return std::vector<T>(values.begin(), values.end());
-}
-
 /**
  * The slot an indexed write fills in an Array whose element type has no
  * default value (an event reference): it replaces an element or appends one
@@ -2000,14 +1871,6 @@ private:
 namespace gc {
 template <typename T> struct Traceable<Tagged<T>> : Traceable<T> {};
 } // namespace gc
-
-/** A Map slot of an object reference, as the Nullable an optional object is stored as. */
-template <typename T> [[nodiscard]] Nullable<Ref<T>> nullable_object(const Ref<T>& value) {
-    return Nullable<Ref<T>>(value);
-}
-template <typename T> [[nodiscard]] Nullable<T> nullable_object(const Nullable<T>& value) {
-    return value;
-}
 
 template <typename T> struct IsNullable : std::false_type {};
 template <typename T> struct IsNullable<Nullable<T>> : std::true_type {};
@@ -3582,15 +3445,6 @@ namespace gc {
 template <typename V> struct Traceable<WeakMap<V>> : Traceable<V> {};
 } // namespace gc
 
-/** Immediate snapshot of JavaScript Map.prototype.values iteration order. */
-template <typename K, typename V> [[nodiscard]] inline Array<V> map_values(const Map<K, V>& map) {
-    Array<V> values;
-    values.reserve(map.size());
-    for (const auto& entry : map)
-        values.push_back(entry.second);
-    return values;
-}
-
 /**
  * `Date.now()`: milliseconds since the Unix epoch on the system clock. A
  * fixed-delta capture paces the performance clock, not this one, exactly
@@ -3910,36 +3764,9 @@ inline double date_set_utc(const Date& date, DateField first, std::initializer_l
            digits(within_day / 1000 % 60, 2) + "." + digits(within_day % 1000, 3) + "Z";
 }
 
-/** A property read of null or undefined, typed as the read's result. */
-template <typename T> [[nodiscard]] T absent_receiver_read(const char* message) {
-    throw_nullish_access(message);
-}
-
-/**
- * Whether a `?` property that also admits null is own: it is while its storage holds a value.
- * Empty storage is either an absent property or a stored null, which nothing records.
- */
-template <typename Slot>
-[[nodiscard]] bool held_own_property(const Slot& slot, std::string_view property) {
-    if (static_cast<bool>(slot))
-        return true;
-    throw std::runtime_error("Own-property presence of '" + std::string(property) +
-                             "' is not represented while it is empty: it may be absent or null.");
-}
-
 /** JavaScript SameValue over numbers: NaN equals NaN and the signed zeros differ. */
 [[nodiscard]] inline bool same_value(double left, double right) {
     return detail::same_value_as<true>(left, right);
-}
-
-/** Immediate snapshot of JavaScript Array.prototype.keys: 0 through length - 1. */
-template <typename Values> [[nodiscard]] inline Array<double> array_keys(const Values& values) {
-    Array<double> keys;
-    keys.reserve(values.size());
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        keys.push_back(static_cast<double>(index));
-    }
-    return keys;
 }
 
 /** Immediate snapshot of JavaScript Map.prototype.keys iteration order. */
@@ -4239,21 +4066,6 @@ template <typename T> Iterator<T> GeneratorPromise<T>::get_return_object() {
                        make_closure(std::move(frame), [](auto& owner) { owner->resume(true); }));
 }
 
-/** IteratorClose preserves an already pending source exception. */
-template <typename T> class IteratorScope {
-public:
-    explicit IteratorScope(Iterator<T> iterator) : iterator_(std::move(iterator)) {}
-    IteratorScope(const IteratorScope&) = delete;
-    IteratorScope& operator=(const IteratorScope&) = delete;
-    ~IteratorScope() noexcept(false) {
-        close_iterator([&] { iterator_.close(); }, exceptions_);
-    }
-
-private:
-    Iterator<T> iterator_;
-    int exceptions_ = std::uncaught_exceptions();
-};
-
 /** Keep the last yielded slot pinned until the next pull. Deleting it or
  * clearing the Set can then append entries before iteration resumes. */
 template <typename Yield, typename T, bool Entries> struct SetCursor {
@@ -4353,22 +4165,6 @@ template <typename Yield, MapPart Part, typename K, typename V,
         MapCursor<Yield, K, V, Part, EntryProjector>{values, {}, std::move(project)});
 }
 
-/** A live Array iterator: each pull reads the current length; once done it stays done. */
-template <typename T> struct ArrayCursor {
-    std::optional<Array<T>> values;
-    std::size_t index = 0;
-    Nullable<T> operator()() {
-        if (!values)
-            return {};
-        if (index >= values->size()) {
-            values.reset();
-            return {};
-        }
-        return Nullable<T>::yielded((*values)[index++]);
-    }
-    void gc_trace(const TraceVisitor& visitor) const { visitor(values); }
-};
-
 /**
  * A stored JavaScript iterable: each iteration calls its source's
  * `[Symbol.iterator]()`. An Array, Set or Map opens a fresh live iterator;
@@ -4386,29 +4182,6 @@ public:
 private:
     Callback<Iterator<T>()> open_;
 };
-
-template <typename T> [[nodiscard]] Iterable<T> array_iterable(Array<T> values) {
-    return Iterable<T>(make_closure(std::move(values), [](const Array<T>& owner) {
-        return Iterator<T>(ArrayCursor<T>{owner, 0});
-    }));
-}
-
-template <typename Yield, typename T> [[nodiscard]] Iterable<Yield> set_iterable(Set<T> values) {
-    return Iterable<Yield>(make_closure(
-        std::move(values), [](const Set<T>& owner) { return set_iterator<Yield, false>(owner); }));
-}
-
-template <typename Yield, typename K, typename V>
-[[nodiscard]] Iterable<Yield> map_iterable(Map<K, V> values) {
-    return Iterable<Yield>(make_closure(std::move(values), [](const Map<K, V>& owner) {
-        return map_iterator<Yield, MapPart::entries>(owner);
-    }));
-}
-
-template <typename T> [[nodiscard]] Iterable<T> iterator_iterable(Iterator<T> iterator) {
-    return Iterable<T>(
-        make_closure(std::move(iterator), [](const Iterator<T>& self) { return self; }));
-}
 
 template <typename T> using Span = std::span<T>;
 
@@ -4496,15 +4269,6 @@ private:
 namespace gc {
 template <typename... T> struct Traceable<Product<T...>> : Traceable<std::tuple<T...>> {};
 } // namespace gc
-
-template <std::size_t N> [[nodiscard]] inline Tuple<N> clone_tuple(const Tuple<N>& tuple) {
-    return tuple.clone();
-}
-
-/** A number array asserted as an N-element tuple keeps its identity; its length must be N. */
-template <std::size_t N> [[nodiscard]] inline Tuple<N> array_as_tuple(const Array<double>& values) {
-    return Tuple<N>(values.retained_storage());
-}
 
 /**
  * Primitive number spelling for JavaScript string interpolation, written
@@ -5789,10 +5553,6 @@ template <typename Replacement>
     return negative ? -parsed : parsed;
 }
 
-[[nodiscard]] inline double parse_int_decimal(const std::string& value) {
-    return parse_int(value, 10);
-}
-
 [[nodiscard]] inline std::string string_from_char_code(double value) {
     const double finite = std::isfinite(value) ? std::trunc(value) : 0.0;
     const double wrapped = std::fmod(finite, 65536.0);
@@ -5891,38 +5651,6 @@ string_pad_end(const std::string& value, double target_length_value, const std::
         return {};
     const auto unit = string_relative_at(value, index);
     return unit.has_value() ? *unit : std::string{};
-}
-
-// `Record<Union, T>` — one fixed slot per member of a string-literal
-// union. The compiler lays the slots out in the union's own member
-// order, which is the order its enum tags are numbered in, so a tag
-// indexes its slot directly. Unlike an Array it never grows: the key
-// space is closed at compile time.
-template <typename T, std::size_t N> using EnumMap = std::array<T, N>;
-
-template <typename T, std::size_t N, typename Tag>
-[[nodiscard]] inline const T& enum_map_at(const EnumMap<T, N>& slots, Tag tag) {
-    const auto index = static_cast<std::size_t>(tag);
-    assert(index < N);
-    return slots[index];
-}
-
-template <typename T, std::size_t N, typename Tag>
-[[nodiscard]] inline T& enum_map_at(EnumMap<T, N>& slots, Tag tag) {
-    const auto index = static_cast<std::size_t>(tag);
-    assert(index < N);
-    return slots[index];
-}
-
-// A projected slot must outlive a temporary map, including a const temporary.
-template <typename T, std::size_t N, typename Tag>
-[[nodiscard]] inline T enum_map_at(EnumMap<T, N>&& slots, Tag tag) {
-    return std::move(enum_map_at(slots, tag));
-}
-
-template <typename T, std::size_t N, typename Tag>
-[[nodiscard]] inline T enum_map_at(const EnumMap<T, N>&& slots, Tag tag) {
-    return enum_map_at(slots, tag);
 }
 
 template <typename Values> [[nodiscard]] inline double array_length(const Values& values) {
@@ -6218,37 +5946,6 @@ template <typename T> inline Array<T> array_reverse(Array<T>&& values) {
     return std::move(values);
 }
 
-/** `array.toReversed()`: a fresh array of the receiver's elements in reverse order. */
-template <typename Values>
-[[nodiscard]] inline Array<std::remove_cv_t<typename Values::value_type>>
-array_to_reversed(const Values& values) {
-    Array<std::remove_cv_t<typename Values::value_type>> result;
-    result.reserve(values.size());
-    for (std::size_t index = values.size(); index > 0; --index)
-        result.push_back(values[index - 1]);
-    return result;
-}
-
-/** `array.with(index, value)`: a fresh copy with one relative index replaced. */
-template <typename Values, typename T>
-[[nodiscard]] inline Array<std::remove_cv_t<typename Values::value_type>>
-array_with(const Values& values, double index, const T& value) {
-    const double length = static_cast<double>(values.size());
-    double relative = std::isnan(index) ? 0.0 : std::trunc(index);
-    if (relative < 0.0)
-        relative += length;
-    if (!(relative >= 0.0 && relative < length))
-        throw NamedError("RangeError", "Invalid index : " + number_to_string(index));
-    Array<std::remove_cv_t<typename Values::value_type>> result(values.begin(), values.end());
-    result[static_cast<std::size_t>(relative)] = value;
-    return result;
-}
-
-/** `reduce`/`reduceRight` without an initial value over an empty array. */
-[[noreturn]] inline void throw_empty_reduce() {
-    throw NamedError("TypeError", "Reduce of empty array with no initial value");
-}
-
 /**
  * `fill(value, start, end)` — the ranged form, over any container the
  * lowerer serves. Both endpoints are relative indices, so a negative one
@@ -6389,10 +6086,6 @@ inline Array<T> array_splice(Array<T>& values, double start, double count,
     return static_cast<std::size_t>(count);
 }
 
-template <typename T> [[nodiscard]] inline Array<T> array_filled(double count, const T& value) {
-    return Array<T>(static_cast<std::size_t>(count), value);
-}
-
 [[nodiscard]] inline std::size_t array_index(double index) {
     // The raw fast-path conversion for indices the compiler proved in
     // bounds. It must still be defined over the full double domain — a
@@ -6441,18 +6134,6 @@ template <typename T> inline void array_set_length(Array<T>& values, double coun
     values.resize(array_length_value(count));
 }
 
-// A length write the following fill loop makes unobservable: the loop
-// writes every slot from `start` before anything reads one, so the new
-// slots only need a value to hold. Slots between the old end and a later
-// `start` would stay holes, which this storage cannot represent.
-template <typename T> inline void array_grow_filled(Array<T>& values, double count, double start) {
-    const auto size = array_length_value(count);
-    if (size > values.size() && !(start <= static_cast<double>(values.size()))) [[unlikely]] {
-        throw std::runtime_error("Array length growth leaves holes before its fill loop.");
-    }
-    values.resize(size);
-}
-
 // An accessor's getter returns the array by handle: the copy shares the
 // storage the length write must change, as the getter's object does.
 template <typename T> inline void array_truncate(Array<T>&& values, double count) {
@@ -6460,9 +6141,6 @@ template <typename T> inline void array_truncate(Array<T>&& values, double count
 }
 template <typename T> inline void array_set_length(Array<T>&& values, double count) {
     array_set_length(values, count);
-}
-template <typename T> inline void array_grow_filled(Array<T>&& values, double count, double start) {
-    array_grow_filled(values, count, start);
 }
 
 template <typename T> [[nodiscard]] inline bool array_has_index(const T& values, double index) {
@@ -6641,41 +6319,6 @@ array_store_checked(TypedArray<T>& values, double index, const char* site) {
         throw_index_error(site, "write", index, values.size());
     return values.slot(accepted_index(index));
 }
-/** `array_store_checked` for a store that cannot replace or release the owner. */
-template <typename Values>
-[[nodiscard]] inline BorrowedTypedArraySlot<Values>
-array_store_borrowed(Values& values, double index, const char* site) {
-    if (!array_has_index(values, index))
-        throw_index_error(site, "write", index, values.size());
-    return {values, accepted_index(index)};
-}
-
-/**
- * The growing store for an unproven Array index: a write past the end
- * extends the array with default-valued holes exactly as
- * `array_index_write` does, so only an index no JavaScript array could
- * hold (negative, fractional, non-finite, or 2^32-1 and up — where
- * JavaScript stores a plain property instead of an element) refuses.
- */
-template <typename T>
-[[nodiscard]] inline decltype(auto) array_index_write_checked(Array<T>& values, double index,
-                                                              const char* site) {
-    if (!(index >= 0.0 && std::floor(index) == index && index < 4294967295.0)) [[unlikely]] {
-        throw_index_error(site, "write", index, values.size());
-    }
-    return array_index_write(values, static_cast<std::size_t>(index));
-}
-// An accessor's array handle shares the storage the element write changes.
-template <typename T>
-[[nodiscard]] inline decltype(auto) array_index_write_checked(Array<T>&& values, double index,
-                                                              const char* site) {
-    return array_index_write_checked(values, index, site);
-}
-
-// JavaScript `%` (remainder keeps the dividend sign, like std::fmod).
-[[nodiscard]] inline double remainder_js(double left, double right) {
-    return std::fmod(left, right);
-}
 
 // JavaScript `**`: a NaN exponent, or a base of magnitude 1 under an infinite
 // exponent, is NaN where C pow answers 1.
@@ -6691,18 +6334,6 @@ template <typename T>
 }
 
 [[nodiscard]] inline bool number_truthy(double value) { return value != 0.0 && !std::isnan(value); }
-
-// Test the contained value without evaluating an optional-producing call twice.
-template <typename T> [[nodiscard]] bool nullable_truthy(const Nullable<T>& value) {
-    if (!value.has_value())
-        return false;
-    if constexpr (std::is_same_v<T, std::string>)
-        return !value.value().empty();
-    else if constexpr (std::is_arithmetic_v<T>) {
-        return number_truthy(static_cast<double>(value.value()));
-    } else
-        return true; // Present JavaScript objects are truthy, including empty containers.
-}
 
 // JavaScript typed arrays reached by the compiled subset.
 using U8CArray = TypedArray<ClampedByte>;
@@ -7080,36 +6711,12 @@ double atomics_compare_exchange(Values values, double index, double expected, do
     return *length;
 }
 
-[[nodiscard]] inline U8Array u8_array_sized(double count) {
-    return U8Array(typed_array_length(count));
-}
-
 [[nodiscard]] inline F32Array f32_array_sized(double count) {
     return F32Array(typed_array_length(count), 0.0f);
 }
 
-[[nodiscard]] inline F64Array f64_array_sized(double count) {
-    return F64Array(typed_array_length(count), 0.0);
-}
-
-[[nodiscard]] inline U16Array u16_array_sized(double count) {
-    return U16Array(typed_array_length(count), 0u);
-}
-
-[[nodiscard]] inline I16Array i16_array_sized(double count) {
-    return I16Array(typed_array_length(count), 0);
-}
-
-[[nodiscard]] inline I8Array i8_array_sized(double count) {
-    return I8Array(typed_array_length(count), 0);
-}
-
 [[nodiscard]] inline U32Array u32_array_sized(double count) {
     return U32Array(typed_array_length(count), 0u);
-}
-
-[[nodiscard]] inline I32Array i32_array_sized(double count) {
-    return I32Array(typed_array_length(count), 0);
 }
 
 [[nodiscard]] inline U8CArray u8c_array_sized(double count) {
@@ -7134,29 +6741,9 @@ template <typename Output, typename Values, typename Convert>
     }
 }
 
-template <typename Values> [[nodiscard]] inline U8Array u8_array_from(const Values& values) {
-    return typed_array_from_values<U8Array>(values, to_uint8);
-}
-
-template <typename Values> [[nodiscard]] inline U16Array u16_array_from(const Values& values) {
-    return typed_array_from_values<U16Array>(values, to_uint16);
-}
-
-template <typename Values> [[nodiscard]] inline I16Array i16_array_from(const Values& values) {
-    return typed_array_from_values<I16Array>(values, to_int16);
-}
-
-template <typename Values> [[nodiscard]] inline I8Array i8_array_from(const Values& values) {
-    return typed_array_from_values<I8Array>(values, to_int8);
-}
-
 template <typename Values> [[nodiscard]] inline F32Array f32_array_from(const Values& values) {
     return typed_array_from_values<F32Array>(
         values, [](double value) { return static_cast<float>(value); });
-}
-
-template <typename Values> [[nodiscard]] inline F64Array f64_array_from(const Values& values) {
-    return typed_array_from_values<F64Array>(values, [](double value) { return value; });
 }
 
 template <typename Values> [[nodiscard]] inline U32Array u32_array_from(const Values& values) {
@@ -7165,10 +6752,6 @@ template <typename Values> [[nodiscard]] inline U32Array u32_array_from(const Va
 
 template <typename Values> [[nodiscard]] inline I32Array i32_array_from(const Values& values) {
     return typed_array_from_values<I32Array>(values, to_int32);
-}
-
-template <typename Values> [[nodiscard]] inline U8CArray u8c_array_from(const Values& values) {
-    return typed_array_from_values<U8CArray>(values, to_uint8_clamp);
 }
 
 /**
@@ -7226,28 +6809,6 @@ template <typename Values>
 [[nodiscard]] inline TypedArrayNumbers<Values> typed_array_numbers(const Values& values) {
     return TypedArrayNumbers<Values>(values);
 }
-
-/**
- * The typed array a `map`, `filter` or `from(source, mapper)` builds: each
- * `push_back` stores the next number as an element store converts it, into
- * storage reserved at the final length when the walk knows it.
- */
-template <typename Values> class TypedArrayFill {
-public:
-    using value_type = double;
-    void reserve(std::size_t count) { elements_.reserve(count); }
-    void push_back(double value) { elements_.push_back(numeric_store_value<Element>(value)); }
-    [[nodiscard]] Values take() {
-        if constexpr (std::is_same_v<Values, U8Array>)
-            return U8Array(ArrayBuffer(std::move(elements_)));
-        else
-            return Values(std::move(elements_));
-    }
-
-private:
-    using Element = typename Values::value_type;
-    std::vector<Element> elements_;
-};
 
 /** The elements as an owned list of numbers: the list a comparator sort orders. */
 template <typename Values>
