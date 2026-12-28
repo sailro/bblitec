@@ -1028,44 +1028,20 @@ ${body}
         const symbolName = "attachControl";
         const freeModule = "src/camera/free-camera-controls.ts";
         const mutations = new CameraMutationLowerer(this.context);
-        const ownedMutations = new CameraMutationLowerer(
-            this.context,
-            "control",
-        );
-        const free = lowerFreeCameraControls(this.context);
         return {
             modulePath,
             symbolName,
             header: pinnedHeader(
-                ["<bblite/runtime.hpp>", "", "<functional>", "<string_view>"],
+                ["<bblite/runtime.hpp>"],
                 `
 // ${this.context.provenance(modulePath, symbolName)}
-// The handlers of the pinned attachControl closure. The drag flags are the
-// platform layer's pointer state; the button is a DOM
-// \`PointerEvent.button\`, the deltas relative client motion and
-// \`delta_y\` a DOM \`WheelEvent.deltaY\`.
-void arc_rotate_pointer_down(
-    CameraRecord& camera,
-    bool& is_dragging,
-    bool& is_panning,
-    double button,
-    bool touch,
-    const PlatformMouseEvent& event);
-void arc_rotate_pointer_move(
-    CameraRecord& camera,
-    bool& is_dragging,
-    bool& is_panning,
-    double touch_count,
-    double delta_x,
-    double delta_y);
-void arc_rotate_pointer_up(bool& is_dragging, bool& is_panning);
-void apply_arc_rotate_wheel(CameraRecord& camera, double delta_y);
-void apply_arc_rotate_inertia(CameraRecord& camera);
-${free.declarations}`,
+// The per-frame hook of the pinned attachControl closure.
+void apply_arc_rotate_inertia(CameraRecord& camera);`,
             ),
             source: `// ${this.context.provenance(modulePath, symbolName, `${freeModule}#attachFreeControl`)}
 #include <bblite/upstream/camera_controls.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/pal_dom_events.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -1109,6 +1085,12 @@ void write_camera_limits(
     clamp_camera_to_limits(camera);
 }
 
+namespace {
+${mutations.gestureState()}
+
+${mutations.touchHelpers()}
+} // namespace
+
 // Both attach hooks register input on the camera they are handed and
 // nothing else: the pinned attachControl/attachFreeControl install canvas
 // listeners and push an inertia hook onto scene._beforeRender, and neither
@@ -1123,28 +1105,40 @@ js::Callback<void()> attach_control(Engine& engine, CameraHandle handle, const S
     control->should_handle_pointer_down = std::move(options.should_handle_pointer_down);
     control->external_drag_active = std::move(options.external_drag_active);
     control->external_pick_pending = std::move(options.external_pick_pending);
-    control->pointer_down = [pointer = control.get(), camera_record = &camera](double button, bool touch, [[maybe_unused]] const PlatformMouseEvent& event) {
-        [[maybe_unused]] auto& camera = *camera_record;
+    auto gesture = std::make_shared<ArcRotateGesture>();
+    control->pointer_down = [gesture, pointer = control.get()](const PlatformMouseEvent& event) {
+        auto& state = *gesture;
         auto& control = *pointer;
-        auto& is_dragging = control.dragging;
-        auto& is_panning = control.panning;
-${ownedMutations.pointerDown()}
+${mutations.pointerDown()}
     };
-    control->pointer_move = [pointer = control.get(), camera_record = &camera](double touch_count, double delta_x, double delta_y) {
-        [[maybe_unused]] auto& camera = *camera_record;
+    control->pointer_move = [gesture, pointer = control.get(), camera_record = &camera](const PlatformMouseEvent& event) {
+        auto& state = *gesture;
         auto& control = *pointer;
-        auto& is_dragging = control.dragging;
-        auto& is_panning = control.panning;
-${ownedMutations.pointerMove()}
+        auto& camera = *camera_record;
+${mutations.pointerMove()}
     };
     control->pointer_up = [pointer = control.get()] {
-        auto& is_dragging = pointer->dragging;
-        auto& is_panning = pointer->panning;
-${ownedMutations.pointerUp()}
+        auto& control = *pointer;
+${mutations.pointerUp()}
     };
     control->wheel = [camera_record = &camera](double delta_y) {
-        [[maybe_unused]] auto& camera = *camera_record;
-${ownedMutations.wheel()}
+        auto& camera = *camera_record;
+${mutations.wheel()}
+    };
+    control->touch_start = [gesture, pointer = control.get(), camera_record = &camera](const PlatformTouchEvent& event) {
+        auto& state = *gesture;
+        auto& control = *pointer;
+        auto& camera = *camera_record;
+${mutations.touchStart()}
+    };
+    control->touch_move = [gesture, camera_record = &camera](const PlatformTouchEvent& event) {
+        auto& state = *gesture;
+        auto& camera = *camera_record;
+${mutations.touchMove()}
+    };
+    control->touch_end = [gesture](const PlatformTouchEvent& event) {
+        auto& state = *gesture;
+${mutations.touchEnd()}
     };
     control->update = [camera_record = &camera]([[maybe_unused]] double delta_ms) {
         upstream::apply_arc_rotate_inertia(*camera_record);
@@ -1154,44 +1148,16 @@ ${cameraControlPublication(lowerCameraControlLifecycle(this.context, modulePath,
 
 // The free-camera entry point is a separate pinned symbol reaching a separate
 // input handler, and the same runtime state.
-${free.attachment}
+${lowerFreeCameraControls(this.context)}
 
 } // namespace bbl
 
 namespace bbl::upstream {
 
-void arc_rotate_pointer_down(
-    CameraRecord& camera,
-    bool& is_dragging,
-    bool& is_panning,
-    double button,
-    bool touch,
-    [[maybe_unused]] const PlatformMouseEvent& event) {
-${mutations.pointerDown()}
-}
-
-void arc_rotate_pointer_move(
-    CameraRecord& camera,
-    bool& is_dragging,
-    bool& is_panning,
-    double touch_count,
-    double delta_x,
-    double delta_y) {
-${mutations.pointerMove()}
-}
-
-void arc_rotate_pointer_up(bool& is_dragging, bool& is_panning) {
-${mutations.pointerUp()}
-}
-
-void apply_arc_rotate_wheel(CameraRecord& camera, double delta_y) {
-${mutations.wheel()}
-}
-
 void apply_arc_rotate_inertia(CameraRecord& camera) {
 ${mutations.inertia()}
 }
-${free.definitions}
+
 } // namespace bbl::upstream
 `,
         };

@@ -11,7 +11,7 @@ import {
 import { nestedFunctionDeclaration } from "./pinned-function-lowerer.js";
 import {
     cameraPlatformStatement,
-    cameraPointerDeltaBindings,
+    cameraPointerBindings,
 } from "./camera-mutation-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
@@ -33,22 +33,30 @@ interface FreeControlSource {
     symbol: string;
     /** The DOM event parameter every handler names. */
     event: string;
-    /** The closure's last client position. */
-    lastPosition: readonly [string, string];
+    /** The closure's numbers: its accumulators and last client position. */
+    numbers: readonly string[];
 }
 
 const freeControl: FreeControlSource = {
     modulePath: freeModule,
     symbol: "attachFreeControl",
     event: "e",
-    lastPosition: ["lastPX", "lastPY"],
+    numbers: ["cdX", "cdY", "cdZ", "crX", "crY", "lastPX", "lastPY"],
 };
 
 const configurableControl: FreeControlSource = {
     modulePath: configurableModule,
     symbol: "attachConfigurableFreeControl",
     event: "event",
-    lastPosition: ["lastPointerX", "lastPointerY"],
+    numbers: [
+        "directionX",
+        "directionY",
+        "directionZ",
+        "rotationX",
+        "rotationY",
+        "lastPointerX",
+        "lastPointerY",
+    ],
 };
 
 /**
@@ -125,17 +133,12 @@ function lowerFreeUpdate(
     });
 }
 
-/**
- * A factory's pointer callback over the native pointer state: the drag
- * flag is the caller's, the DOM button and relative motion the platform
- * layer's.
- */
+/** A factory's pointer callback, over its closure's state and the attachment's drag flag. */
 function lowerFreePointer(
     context: LoweringContext,
     control: FreeControlSource,
     name: "onPointerDown" | "onPointerMove" | "onPointerUp",
     state: ReadonlyMap<string, PinnedBinding>,
-    dragging: PinnedBinding,
 ): string {
     const { file, declaration: callback } = nestedFunctionDeclaration(
         context,
@@ -145,98 +148,36 @@ function lowerFreePointer(
     );
     const bindings = freeCameraBindings();
     for (const [source, binding] of state) bindings.set(source, binding);
-    bindings.set("isDragging", dragging);
-    bindings.set(`${control.event}.button`, {
-        type: "scalar",
-        cpp: "button",
-    });
-    for (const [source, binding] of cameraPointerDeltaBindings(
-        control.event,
-        control.lastPosition,
-    ))
+    bindings.set("isDragging", { type: "bool", cpp: "pointer->dragging" });
+    for (const [source, binding] of cameraPointerBindings(control.event))
         bindings.set(source, binding);
     return lowerPinnedBody(file, callback.body!.statements, {
         bindings,
         calls: freeCameraCalls(),
-
-        statement: cameraPlatformStatement(
-            context,
-            control.event,
-            control.lastPosition,
-        ),
+        statement: cameraPlatformStatement(context, control.event),
     });
 }
 
-/** attachFreeControl's closure accumulators, held on the camera record. */
-const freeAccumulators = new Map<string, PinnedBinding>([
-    ["cdX", { type: "scalar", cpp: "camera.inertial_direction.x" }],
-    ["cdY", { type: "scalar", cpp: "camera.inertial_direction.y" }],
-    ["cdZ", { type: "scalar", cpp: "camera.inertial_direction.z" }],
-    ["crX", { type: "scalar", cpp: "camera.inertial_pitch_offset" }],
-    ["crY", { type: "scalar", cpp: "camera.inertial_yaw_offset" }],
-]);
-
-const draggingReference: PinnedBinding = { type: "bool", cpp: "is_dragging" };
-
-/**
- * attachFreeControl's handlers and per-frame update, lowered whole from the
- * pinned closure. The platform layer supplies the DOM button, the relative
- * pointer motion, the frame's delta and the pressed `KeyboardEvent.code`s.
- */
-export function lowerFreeCameraControls(context: LoweringContext): {
-    declarations: string;
-    definitions: string;
-    attachment: string;
-} {
-    const pointer = (
-        name: "onPointerDown" | "onPointerMove" | "onPointerUp",
-    ): string =>
-        lowerFreePointer(
-            context,
-            freeControl,
-            name,
-            freeAccumulators,
-            draggingReference,
-        );
+/** A factory's closure numbers as native state fields, from the pin's own initial values. */
+function closureNumbers(
+    context: LoweringContext,
+    control: FreeControlSource,
+): { fields: string[]; state: Map<string, PinnedBinding> } {
+    const { file, declaration } = context.functionDeclaration(
+        control.modulePath,
+        control.symbol,
+    );
     return {
-        attachment: lowerOwnedFreeControl(context),
-        declarations: `
-// ${context.provenance(freeModule, "attachFreeControl")}
-// The handlers of the pinned closure: the drag flag is the platform
-// layer's pointer state, the button a DOM \`PointerEvent.button\`, the
-// deltas relative client motion and \`pressed\` answers \`keys.has\` for a
-// \`KeyboardEvent.code\`. The closure's accumulators live on the record.
-void free_camera_pointer_down(bool& is_dragging, double button);
-void free_camera_pointer_move(
-    CameraRecord& camera, bool is_dragging, double delta_x, double delta_y);
-void free_camera_pointer_up(bool& is_dragging);
-void free_camera_update(
-    CameraRecord& camera,
-    double delta_ms,
-    const std::function<bool(std::string_view)>& pressed);
-`,
-        definitions: `
-// ${context.provenance(freeModule, "attachFreeControl")}
-void free_camera_pointer_down(bool& is_dragging, double button) {
-${pointer("onPointerDown")}
-}
-
-void free_camera_pointer_move(
-    CameraRecord& camera, bool is_dragging, double delta_x, double delta_y) {
-${pointer("onPointerMove")}
-}
-
-void free_camera_pointer_up(bool& is_dragging) {
-${pointer("onPointerUp")}
-}
-
-void free_camera_update(
-    CameraRecord& camera,
-    double delta_ms,
-    const std::function<bool(std::string_view)>& pressed) {
-${lowerFreeUpdate(context, freeControl, freeAccumulators)}
-}
-`,
+        fields: control.numbers.map(
+            (name) =>
+                `double ${name} = ${context.doubleLiteral(context.numericValue(context.variableInitializer(declaration, name), file))};`,
+        ),
+        state: new Map(
+            control.numbers.map((name): [string, PinnedBinding] => [
+                name,
+                { type: "scalar", cpp: `state->${name}` },
+            ]),
+        ),
     };
 }
 
@@ -247,10 +188,7 @@ function ownedCallbacks(
     update: string,
 ): string {
     const pointer = (name: "onPointerDown" | "onPointerMove" | "onPointerUp") =>
-        lowerFreePointer(context, control, name, state, {
-            type: "bool",
-            cpp: "pointer->dragging",
-        });
+        lowerFreePointer(context, control, name, state);
     const keyboard = (name: "onKeyDown" | "onKeyUp") => {
         const { file, declaration } = nestedFunctionDeclaration(
             context,
@@ -278,10 +216,10 @@ function ownedCallbacks(
     };
     return `
     auto control = std::make_shared<CameraControlAttachment>();
-    control->pointer_down = [pointer = control.get()](double button, [[maybe_unused]] bool touch, [[maybe_unused]] const PlatformMouseEvent& event) {
+    control->pointer_down = [state, pointer = control.get()](const PlatformMouseEvent& event) {
 ${pointer("onPointerDown")}
     };
-    control->pointer_move = [state, pointer = control.get(), camera_record = &camera]([[maybe_unused]] double touch_count, double delta_x, double delta_y) {
+    control->pointer_move = [state, pointer = control.get(), camera_record = &camera](const PlatformMouseEvent& event) {
         auto& camera = *camera_record;
 ${pointer("onPointerMove")}
     };
@@ -302,19 +240,13 @@ ${update}
 `;
 }
 
-function lowerOwnedFreeControl(context: LoweringContext): string {
-    const { file, declaration } = context.functionDeclaration(
+/** attachFreeControl over the native attachment, lowered whole from the pinned closure. */
+export function lowerFreeCameraControls(context: LoweringContext): string {
+    const { declaration } = context.functionDeclaration(
         freeModule,
         freeControl.symbol,
     );
-    const state = new Map<string, PinnedBinding>();
-    const fields: string[] = [];
-    for (const name of ["cdX", "cdY", "cdZ", "crX", "crY"]) {
-        fields.push(
-            `double ${name} = ${context.doubleLiteral(context.numericValue(context.variableInitializer(declaration, name), file))};`,
-        );
-        state.set(name, { type: "scalar", cpp: `state->${name}` });
-    }
+    const { fields, state } = closureNumbers(context, freeControl);
     context.assertExpressionShape(
         context.variableInitializer(declaration, "keys"),
         "new Set<string>()",
@@ -339,22 +271,7 @@ export function lowerConfigurableCameraControls(
         configurableModule,
         "attachConfigurableFreeControl",
     );
-    const state = new Map<string, PinnedBinding>();
-    const fields: string[] = [];
-    for (const name of [
-        "directionX",
-        "directionY",
-        "directionZ",
-        "rotationX",
-        "rotationY",
-    ]) {
-        const value = context.numericValue(
-            context.variableInitializer(declaration, name),
-            file,
-        );
-        fields.push(`    double ${name} = ${value};`);
-        state.set(name, { type: "scalar", cpp: `state->${name}` });
-    }
+    const { fields, state } = closureNumbers(context, configurableControl);
     const optionInitializers: string[] = [];
     for (const name of ["upKeys", "downKeys", "fastKeys", "fastMultiplier"]) {
         const initializer = context.variableInitializer(declaration, name);
@@ -387,7 +304,7 @@ export function lowerConfigurableCameraControls(
             cpp = `std::vector<std::string>{${fallback.elements.map((element) => cppStringLiteral(ts.isStringLiteral(element) ? element.text : context.contractError(element, "Expected a literal key code."))).join(", ")}}`;
         }
         fields.push(
-            `    ${numeric ? "double" : "std::vector<std::string>"} ${name}{};`,
+            `${numeric ? "double" : "std::vector<std::string>"} ${name}{};`,
         );
         optionInitializers.push(
             `    state->${name} = options.${name}.value_or(${cpp});`,
@@ -435,7 +352,7 @@ namespace bbl {
 ${cameraControlLifecycleHelpers}
 js::Callback<void()> attach_configurable_free_control(Engine& engine, CameraHandle handle, const Scene& scene, ConfigurableFreeControlOptions options) {
     struct State {
-${fields.join("\n")}
+${fields.map((field) => `        ${field}`).join("\n")}
         std::set<std::string, std::less<>> keys;
     };
     auto state = std::make_shared<State>();

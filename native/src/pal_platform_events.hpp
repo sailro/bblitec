@@ -1632,6 +1632,38 @@ inline void set_dom_pointer_context(double window_to_client, PlatformMouseEvent&
     }
 }
 
+/** A mouse event's PointerEvent while the buttons `pressed` are held; a wheel event's carries its deltas. */
+inline PlatformMouseEvent dom_mouse_pointer(const SDL_Event& event, SDL_MouseButtonFlags pressed,
+                                            double scale) {
+    const bool move = event.type == SDL_EVENT_MOUSE_MOTION,
+               wheel = event.type == SDL_EVENT_MOUSE_WHEEL;
+    auto pointer = move || wheel
+        ? PlatformMouseEvent{
+              .button = -1,
+              .buttons = dom_mouse_buttons(pressed),
+              .client_x = (move ? event.motion.x : event.wheel.mouse_x) * scale,
+              .client_y = (move ? event.motion.y : event.wheel.mouse_y) * scale,
+              .movement_x = move ? static_cast<double>(event.motion.xrel) : 0,
+              .movement_y = move ? static_cast<double>(event.motion.yrel) : 0,
+              .delta_x = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::x) : 0,
+              .delta_y = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::y) : 0,
+          }
+        : platform_mouse_button(event.button, pressed, scale);
+    pointer.pressure = pressed == 0 ? 0.0 : 0.5;
+    set_dom_pointer_context(scale, pointer, event);
+    return pointer;
+}
+
+/** The pointerId of a new touch: the lowest none of the held `contacts` has, by `id_of` its value. */
+template <class Contacts, class IdOf>
+double free_touch_pointer_id(const Contacts& contacts, IdOf&& id_of) {
+    double id = dom_first_touch_pointer_id;
+    while (std::any_of(contacts.begin(), contacts.end(),
+                       [&](const auto& held) { return id_of(held.second) == id; }))
+        ++id;
+    return id;
+}
+
 /** Build an owned script input transaction before running native defaults.
  * Retained UI installs hit/focus path providers; canvas-only scenes use the
  * same dispatch contract without pulling in RmlUi. */
@@ -1662,11 +1694,10 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
             event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED;
         auto found = input.touches.find(key);
         if (down && found == input.touches.end()) {
-            double id = dom_first_touch_pointer_id;
-            while (std::any_of(input.touches.begin(), input.touches.end(), [id](const auto& item) {
-                return item.second.pointer.pointer_id == id;
-            }))
-                ++id;
+            const double id =
+                free_touch_pointer_id(input.touches, [](const DomTouchContact& contact) {
+                    return contact.pointer.pointer_id;
+                });
             DomTouchContact contact;
             contact.pointer.pointer_type = "touch";
             contact.pointer.pointer_id = id;
@@ -1784,26 +1815,12 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
                event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL) {
         const bool move = event.type == SDL_EVENT_MOUSE_MOTION,
                    wheel = event.type == SDL_EVENT_MOUSE_WHEEL;
-        const auto scale = engine.canvas_window_to_client_scale;
         if (!move && !wheel)
             update_tracked_mouse_button(event.button);
-        const auto pressed = tracked_mouse_buttons();
-        auto pointer = move || wheel
-            ? PlatformMouseEvent{
-                  .button = -1,
-                  .buttons = dom_mouse_buttons(pressed),
-                  .client_x = (move ? event.motion.x : event.wheel.mouse_x) * scale,
-                  .client_y = (move ? event.motion.y : event.wheel.mouse_y) * scale,
-                  .movement_x = move ? static_cast<double>(event.motion.xrel) : 0,
-                  .movement_y = move ? static_cast<double>(event.motion.yrel) : 0,
-                  .delta_x = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::x) : 0,
-                  .delta_y = wheel ? dom_wheel_delta(event.wheel, DomWheelAxis::y) : 0,
-              }
-            : platform_mouse_button(event.button, pressed, scale);
-        pointer.pressure = pressed == 0 ? 0.0 : 0.5;
+        auto pointer =
+            dom_mouse_pointer(event, tracked_mouse_buttons(), engine.canvas_window_to_client_scale);
         if (move && engine.pointer_lock_canvas)
             trace_pointer_motion(engine, event.motion, pointer);
-        set_dom_pointer_context(engine.canvas_window_to_client_scale, pointer, event);
         auto hit = platform_pointer_hit(engine, pointer);
         batch =
             dom_pointer_input(engine,

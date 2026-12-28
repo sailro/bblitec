@@ -582,8 +582,6 @@ class DawnSceneRun {
         std::vector<std::uint64_t> overlay_topology_versions;
         std::uint64_t synced_render_topology_version = 0, synced_draw_list_epoch = 0;
         std::uint32_t synced_material_family_mask = 0;
-        CameraPointerState pointer_state;
-        SurfaceCameraPointerState surface_pointer_state;
         CameraTraceState camera_trace_state;
         // Each pass's view-projection and scene blocks, which a camera-less
         // pass keeps.
@@ -1551,8 +1549,6 @@ public:
         [[maybe_unused]] auto& state = data_.state;
         [[maybe_unused]] auto& width = data_.width;
         [[maybe_unused]] auto& height = data_.height;
-        [[maybe_unused]] auto& pointer_state = data_.pointer_state;
-        [[maybe_unused]] auto& surface_pointer_state = data_.surface_pointer_state;
         [[maybe_unused]] auto& hidden_test_pass = data_.frame_options.test_pass;
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
         [[maybe_unused]] auto& ui_runtime = data_.ui_runtime;
@@ -1572,16 +1568,15 @@ public:
 #endif
         ++state.material_upload_frame;
         ++engine.frame_encoder_id;
-        if (!prepare_scene_frame_events(
-                engine, running, hidden_test_pass, frame, state.window, input_replay, offscreen,
-                [&] { return active_camera(); }, pointer_state, surface_pointer_state,
-                [&]([[maybe_unused]] SDL_Event& event) {
+        if (!prepare_scene_frame_events(engine, running, hidden_test_pass, frame, state.window,
+                                        input_replay, offscreen,
+                                        [&]([[maybe_unused]] SDL_Event& event) {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
-                    return handle_ui_rml_event(*ui_runtime, event);
+                                            return handle_ui_rml_event(*ui_runtime, event);
 #else
                     return true;
 #endif
-                })) {
+                                        })) {
             return FramePreparation::stop;
         }
         if (request_renderer_restart_if_scene_set_changed(engine, active_registered_scenes)) {
