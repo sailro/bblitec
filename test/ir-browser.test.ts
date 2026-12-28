@@ -451,6 +451,27 @@ function sums(a: number, b: number) {
     document.body.appendChild(box);
 }
 sums(12, 3);
+function presence(stored: boolean) {
+    const early = document.createElement("div");
+    if (early.querySelector(".late") !== null) throw new Error("markup found before its store");
+    early.innerHTML = '<b class="late">late</b>';
+    const cleared = document.createElement("div");
+    cleared.innerHTML = '<b class="gone">gone</b>';
+    cleared.innerHTML = "";
+    if (cleared.querySelector(".gone") !== null || cleared.querySelectorAll(".gone").length !== 0)
+        throw new Error("cleared markup found");
+    const chosen = document.createElement("div");
+    if (stored) chosen.innerHTML = '<b class="some">some</b>';
+    const found = chosen.querySelector(".some");
+    if ((found !== null) !== stored || chosen.querySelector(".none") !== null)
+        throw new Error("conditional markup");
+    if (found) {
+        found.className = "none";
+        if (chosen.querySelector(".none") !== found) throw new Error("changed class");
+    }
+}
+presence(false);
+presence(true);
 globalThis.close();`,
         { fileName: "choices.ts" },
     );

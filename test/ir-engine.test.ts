@@ -16335,8 +16335,13 @@ test("runs a host page's startup script at its script element, in a window appli
         cpp,
         /bbl::ui_set_inner_rml\([^;]*"<div class=\\"ring\\" data-bbl-node=\\"0\\"><\/div><div class=\\"text\\" data-bbl-node=\\"1\\">Loading<\/div>"\)/,
     );
-    assert.match(cpp, /bbl::ui_query_markup\([^;]*1u, "div"\)/);
-    assert.match(cpp, /bbl::ui_query_markup\([^;]*0u, "div"\)/);
+    for (const each of ["text", "ring"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::ui_query_markup_first\\([^;]*\\{0u, "div"\\}, \\{1u, "div"\\}[^;]*::Class, "${each}", ""`,
+            ),
+        );
     assert.match(
         cpp,
         /bbl::ui_set_inner_rml\([^;]*"<span data-bbl-node=\\"0\\">Error<\/span>"\)/,

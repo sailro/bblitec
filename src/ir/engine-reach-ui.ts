@@ -51,7 +51,6 @@ import {
     uiMarkupChunks,
     uiMarkupElements,
     uiMarkupHole,
-    uiMarkupMatches,
     uiMarkupQuery,
     type UiStaticMarkupContext,
     type UiStaticMarkupNode,
@@ -472,8 +471,8 @@ function pageElementId(expression: IrExpression): string | undefined {
  * `lowerUiStaticMarkup`, its elements numbered per
  * owner: the local holding an element from its creation, never
  * reassigned. A query of such an owner whose one store is all the content
- * the program gives it finds the markup's elements at generation
- * (`bbl::ui_query_markup`): they are not
+ * the program gives it looks for the markup's elements where the run has
+ * stored them (`uiQueryMarkupCpp`): they are not
  * in the retained tree a run-time query walks, which answers only a query
  * of a created element no such markup may be inside (`retainedSubtrees`);
  * another element query refuses in a program storing markup. A link's
@@ -662,8 +661,6 @@ function reachInnerMarkup(
             stores: number;
             nextId: number;
             roots: readonly UiStaticMarkupNode[];
-            /** Whether a run chooses its markup among several. */
-            chosen: boolean;
         }
     >();
     // Determine whether this realm program performs general element queries
@@ -828,7 +825,6 @@ function reachInnerMarkup(
                             stores: (known?.stores ?? 0) + 1,
                             nextId: lowered.nextId,
                             roots: [...lowered.roots],
-                            chosen: false,
                         });
                     loweredHolders.push(store.target.object);
                     const operands = parsedOperands.get(store);
@@ -892,7 +888,6 @@ function reachInnerMarkup(
                         stores: (known?.stores ?? 0) + 1,
                         nextId,
                         roots,
-                        chosen: alternatives.length > 1,
                     });
                 loweredHolders.push(store.target.object);
                 storeSpellings.set(store, {
@@ -1088,7 +1083,6 @@ function reachInnerMarkup(
             )
                 return;
             const call = expression;
-            const name = expression.callee.name;
             refusalUnit(
                 call.node,
                 () => {
@@ -1143,28 +1137,11 @@ function reachInnerMarkup(
                             call.node,
                             `Retained UI querySelector selector '${selector}' is not lowered.`,
                         );
-                    const nodes = uiMarkupElements(markup.roots).filter(
-                        (node) => uiMarkupMatches(node, query),
-                    );
-                    const all = name.endsWith("All");
-                    if (!all && nodes.length === 0)
-                        refuse(
-                            call.node,
-                            `Retained UI querySelector('${selector}') requires a matching node in a complete static innerHTML subtree.`,
-                        );
-                    storeSpellings.set(
-                        call,
-                        markup.chosen
-                            ? {
-                                  kind: STORE_SPELLING_KIND.markupQuery,
-                                  nodes: uiMarkupElements(markup.roots),
-                                  query,
-                              }
-                            : {
-                                  kind: STORE_SPELLING_KIND.markupQuery,
-                                  nodes: all ? nodes : nodes.slice(0, 1),
-                              },
-                    );
+                    storeSpellings.set(call, {
+                        kind: STORE_SPELLING_KIND.markupQuery,
+                        nodes: uiMarkupElements(markup.roots),
+                        query,
+                    });
                 },
                 () => undefined,
             );

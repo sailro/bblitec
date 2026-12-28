@@ -2,7 +2,7 @@
  * Static markup an element's `innerHTML` receives, lowered to the RML its
  * retained element holds (`bbl::ui_set_inner_rml`): the browser's tree for the markup, its tags and attributes
  * bounded to the retained subset, each element numbered (`data-bbl-node`)
- * so a query of the markup finds it (`bbl::ui_query_markup`).
+ * so a query of the markup finds it (`uiQueryMarkupCpp`).
  */
 import type { Feature } from "./types.js";
 import {
@@ -592,18 +592,6 @@ export function uiMarkupQuery(
         : undefined;
 }
 
-/** Whether a lowered element matches a markup query. */
-export function uiMarkupMatches(
-    node: UiStaticMarkupNode,
-    query: UiMarkupQuery,
-): boolean {
-    return query.kind === "class"
-        ? node.classes.has(query.name)
-        : query.kind === "tag"
-          ? node.tag === query.name
-          : node.attributes.get(query.name) === query.value;
-}
-
 /** The elements of lowered markup, depth first. */
 export function uiMarkupElements(
     roots: readonly UiStaticMarkupNode[],
@@ -612,12 +600,11 @@ export function uiMarkupElements(
 }
 
 /**
- * A query of markup a run chooses among alternatives: the first
- * (`ui_query_markup_first`, a `std::optional`) or every
- * (`ui_query_markup_all`) of the markup's `nodes` present under `owner`
- * that `query` matches.
+ * A query of known markup: the first (`ui_query_markup_first`, null when
+ * there is none) or every (`ui_query_markup_all`) of the markup's `nodes`
+ * present under `owner` that `query` matches.
  */
-export function uiQueryMarkupAmongCpp(
+export function uiQueryMarkupCpp(
     engine: string,
     owner: string,
     nodes: readonly UiMarkupElement[],
@@ -632,14 +619,4 @@ export function uiQueryMarkupAmongCpp(
               ? "Tag"
               : "Equals";
     return `bbl::ui_query_markup_${all ? "all" : "first"}(${engine}, ${owner}, {${nodes.map((node) => `{${node.id}u, ${cppString(node.tag)}}`).join(", ")}}, {bbl::UiSelectorTestKind::${kind}, ${cppString(query.name)}, ${cppString(query.value)}})`;
-}
-
-/** The retained element of a lowered element of `owner`'s markup. */
-export function uiQueryMarkupCpp(
-    engine: string,
-    owner: string,
-    node: UiMarkupElement,
-    cppString: (text: string) => string,
-): string {
-    return `bbl::ui_query_markup(${engine}, ${owner}, ${node.id}u, ${cppString(node.tag)})`;
 }

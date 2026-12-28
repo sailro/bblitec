@@ -259,14 +259,13 @@ export type StoreSpelling =
           readonly alternatives: readonly string[];
       }
     /**
-     * A query of an element's known markup: the lowered elements it finds,
-     * in document order; where a run chooses the markup, every element of
-     * its alternatives, which `query` tests at run time.
+     * A query of an element's known markup: every element the markup, or
+     * its alternatives, may hold, which `query` tests at run time.
      */
     | {
           readonly kind: "markup-query";
           readonly nodes: readonly UiMarkupElement[];
-          readonly query?: UiMarkupQuery;
+          readonly query: UiMarkupQuery;
       }
     /** A run-time fetch's packaged candidates, spelled over the URL it selects by (`packagedFetchCpp`). */
     | {
