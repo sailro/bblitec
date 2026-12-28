@@ -28,7 +28,7 @@ function deployedProvenance(modulePath: string, symbolName: string): string {
 }
 
 const header = `
-struct PbrUniforms {
+struct MaterialUniforms {
     std::array<float, 4> camera_position{};
     std::array<float, 4> base_color_factor{};
     std::array<std::array<float, 4>, 2> spherical_harmonics{};
@@ -41,7 +41,7 @@ struct GridUniforms {
 
 test("reads generated uniform struct layouts, expanding nested arrays per row", () => {
     const structs = parseCppUniformStructs(header);
-    assert.deepEqual(structs.get("PbrUniforms"), [
+    assert.deepEqual(structs.get("MaterialUniforms"), [
         { name: "camera_position", floats: 4 },
         { name: "base_color_factor", floats: 4 },
         // A nested array is one field per row: nine harmonics compared as

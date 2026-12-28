@@ -21,7 +21,6 @@ import {
     lowerThinInstanceBindingCreation,
     lowerThinInstanceBindingUpdate,
 } from "./thin-instance-binding-update.js";
-import { LightLowerer } from "./light-lowerer.js";
 import { nativeBlendFactor } from "./pinned-blend-table.js";
 import { doubleLiteral as dvalue, stringLiteral } from "../cpp-literals.js";
 import { RendererFidelityManifest } from "../fidelity.js";
@@ -829,9 +828,7 @@ export class RendererLowerer {
             standardVertexColors?: boolean;
             meshProfiles?: MeshProfileTable;
             fog?: boolean;
-            environmentRotation?: boolean;
             gpuInstancing?: boolean;
-            punctualLights?: boolean;
             nodeVisibility?: boolean;
             /** The scene reaches `createGpuPicker`. */
             picking?: boolean;
@@ -946,20 +943,6 @@ export class RendererLowerer {
               )
             : "";
         const cameraViewport = this.lowerCameraViewport();
-        // Under multi-light the pinned lights block owns every light past
-        // the primary slot, so the legacy capture block keeps its second
-        // analytic slot empty there exactly as the retired uploader did.
-        const secondAnalyticLightFill = options.punctualLights
-            ? ""
-            : `    if (scene.lights.size() > 1) {
-        write_pbr_light(
-            scene.lights[1],
-            result.light_direction_2,
-            result.light_color_2,
-            result.ground_color_2);
-    }
-`;
-
         return {
             modulePath: renderTaskModule,
             symbolName: "_buildBindings",
@@ -977,7 +960,6 @@ export class RendererLowerer {
                 drawListRules,
                 shaderVariantCount,
                 shaderTables,
-                secondAnalyticLightFill,
                 perspectiveWriter,
                 orthoWriter,
                 cameraViewport,
@@ -2002,28 +1984,6 @@ inline void require_shader_instance_layout(const RenderItem& item, const Engine&
 void require_shader_external_textures(const Engine& engine, const RenderPlan& plan);
 #endif
 
-struct PbrUniforms {
-    std::array<float, 4> light_direction{};
-    std::array<float, 4> light_color{};
-    std::array<float, 4> ground_color{};
-    std::array<float, 4> light_direction_2{};
-    std::array<float, 4> light_color_2{};
-    std::array<float, 4> ground_color_2{};
-    std::array<float, 4> camera_position{};
-    std::array<float, 4> camera_forward_near{};
-    std::array<float, 4> view_right{};
-    std::array<float, 4> view_up{};
-    std::array<float, 4> view_forward{};
-    std::array<float, 4> base_color_factor{};
-    std::array<float, 4> emissive_factor{};
-    std::array<float, 4> material_factors{};
-    std::array<float, 4> environment_factors{};
-    std::array<float, 4> material_options{};
-    std::array<float, 4> normal_options{};
-    std::array<float, 4> image_processing_options{};
-    std::array<std::array<float, 4>, 9> spherical_harmonics{};
-};
-
 ${options.meshProfiles ? "void begin_scene_mesh_profile(Engine& engine, std::uint32_t profile);\n" : ""}\
 RenderPlan build_render_plan(const Scene& scene, const Engine& engine);
 RenderFeatures build_render_features(
@@ -2036,13 +1996,6 @@ RenderDrawLists build_render_task_draw_lists(
     const RenderPlan& plan,
     const Engine& engine,
     const FrameTaskRecord& task);
-struct CameraBasis {
-    Vec3 eye;
-    Vec3 forward;
-    Vec3 right;
-    Vec3 up;
-};
-CameraBasis camera_basis(const CameraRecord& camera);
 /** The transparent list's per-frame refresh: its visible candidates, sorted
  *  back to front under the pass camera (\`sortTransparentBindings\`), which
  *  a camera-less pass skips as the pin's own early return does. */
@@ -2191,11 +2144,6 @@ MeshLightSelection mesh_light_selection(
     const Engine& engine,
     const Scene& scene,
     MeshHandle mesh);
-PbrUniforms build_pbr_uniforms(
-    const Scene& scene,
-    const Engine& engine,
-    const CameraRecord& camera,
-    const RenderItem& item);
 
 } // namespace bbl::upstream
 `;
@@ -2212,7 +2160,6 @@ PbrUniforms build_pbr_uniforms(
             orthographicCamera?: boolean;
             publicCameraMatrices?: boolean;
             gpuInstancing?: boolean;
-            environmentRotation?: boolean;
             floatingOrigin?: boolean;
             picking?: boolean;
             mirroredMeshes?: boolean;
@@ -2237,7 +2184,6 @@ PbrUniforms build_pbr_uniforms(
             drawListRules: PinnedDrawListRules;
             shaderVariantCount: number;
             shaderTables: string;
-            secondAnalyticLightFill: string;
             perspectiveWriter: string;
             orthoWriter: string;
             cameraViewport: string;
@@ -2249,7 +2195,6 @@ PbrUniforms build_pbr_uniforms(
             drawListRules,
             shaderVariantCount,
             shaderTables,
-            secondAnalyticLightFill,
             perspectiveWriter,
             orthoWriter,
             cameraViewport,
@@ -2651,35 +2596,6 @@ ${options.gpuInstancing ? "        overridden.thin_binding = packet_owners[entry
     order_draw_lists(result);
 ${shaderVariantCount || options.gpuInstancing ? "    publish_render_task_shader_packets(task, packet_owners);" : ""}
     return result;
-}
-
-// The view basis every camera-facing computation starts from: the eye the
-// pinned ArcRotate formula puts the camera at, and the orthonormal frame
-// looking at its target. Written once because a camera feature that
-// changes it -- an orthographic volume, a different up axis -- has to
-// change it everywhere at once.
-// The eye is read out of the pinned camera world matrix (src/camera/camera.ts
-// getCameraPosition reads column 3), and the frame out of the pinned view
-// matrix: whatever the handedness, its rows are the world directions of
-// the view space every shader sees (+X right, +Y up, +Z forward), so these
-// are the same float32 values every pinned consumer sees.
-CameraBasis camera_basis(const CameraRecord& camera) {
-    const std::array<CameraMatrixScalar, 16> world =
-        camera_world_matrix(camera);
-    const std::array<float, 16> view = build_view_matrix(world);
-    const auto row = [&](std::size_t index) {
-        return Vec3{view[index], view[4 + index], view[8 + index]};
-    };
-    return CameraBasis{
-        Vec3{
-            static_cast<float>(world[12]),
-            static_cast<float>(world[13]),
-            static_cast<float>(world[14]),
-        },
-        row(2),
-        row(0),
-        row(1),
-    };
 }
 
 void sort_transparent_draws(
@@ -3134,183 +3050,6 @@ MeshLightSelection mesh_light_selection(
         selection.single_type = pinned_light_type(light->kind);
     }
     return selection;
-}
-
-PbrUniforms build_pbr_uniforms(
-    const Scene& scene,
-    const Engine& engine,
-    const CameraRecord& camera,
-    const RenderItem& item) {
-    PbrUniforms result;
-    result.light_direction[1] = 1.0f;
-    // Analytic light kinds encode in light_direction.w: 0 hemispheric,
-    // 1 point, 2 directional (src/material/pbr/fragments/
-    // singlelight-directional-wgsl.ts drives the directional block).
-    const auto write_pbr_light =
-        [&engine](
-            const LightHandle handle,
-            std::array<float, 4>& light_direction,
-            std::array<float, 4>& light_color,
-            std::array<float, 4>& ground_color) {
-        if (handle.value >= engine.lights.size()) {
-            return;
-        }
-        const LightRecord& light = ${recordAt("engine.lights", "handle")};
-        const auto light_world = light_world_matrix(light);
-        std::array<float, 3> world_direction{};
-${new LightLowerer(this.context).lowerDirectionBody("world_direction", "0", "light_world", "light.direction")}
-        const Vec3 direction{world_direction[0], world_direction[1], world_direction[2]};
-        // The kind tag this struct encodes -- 0 hemispheric, 1 point,
-        // 2 directional -- is the retired transcribed fragment's own, and it
-        // has no spot: that fragment is gone and every PBR draw now binds the
-        // pin's own lights block, which the capture dumps beside this one
-        // with the cone in it. So a spot writes its direction and colour,
-        // which this layout CAN say, and tags itself -1, which is no kind at
-        // all rather than a neighbour's.
-        light_direction =
-            light.kind == LightKind::point
-                ? std::array<float, 4>{
-                      light_world[12],
-                      light_world[13],
-                      light_world[14],
-                      1.0f,
-                  }
-                : std::array<float, 4>{
-                      direction.x,
-                      direction.y,
-                      direction.z,
-                      light.kind == LightKind::directional
-                          ? 2.0f
-                          : light.kind == LightKind::spot
-                              ? -1.0f
-                              : 0.0f,
-                  };
-        light_color = {
-            static_cast<float>(light.diffuse_color.r),
-            static_cast<float>(light.diffuse_color.g),
-            static_cast<float>(light.diffuse_color.b),
-            static_cast<float>(light.intensity),
-        };
-        ground_color = {
-            light.ground_color.r,
-            light.ground_color.g,
-            light.ground_color.b,
-            light.kind == LightKind::point ? light.range : 0.0f,
-        };
-    };
-    if (!scene.lights.empty()) {
-        write_pbr_light(
-            scene.lights.front(),
-            result.light_direction,
-            result.light_color,
-            result.ground_color);
-    }
-${secondAnalyticLightFill}    const CameraBasis basis = camera_basis(camera);
-    const Vec3& eye = basis.eye;
-    const Vec3& forward = basis.forward;
-    const Vec3& right = basis.right;
-    const Vec3& up = basis.up;
-    result.camera_position = {
-        eye.x,
-        eye.y,
-        eye.z,
-        static_cast<float>(camera.far_plane),
-    };
-    result.camera_forward_near = {
-        forward.x,
-        forward.y,
-        forward.z,
-        static_cast<float>(camera.near_plane),
-    };
-    result.view_right = {right.x, right.y, right.z, 0.0f};
-    result.view_up = {up.x, up.y, up.z, 0.0f};
-    result.view_forward = {forward.x, forward.y, forward.z, 0.0f};
-    result.base_color_factor = {1.0f, 1.0f, 1.0f, 1.0f};
-    result.material_factors = {
-        1.0f,
-        1.0f,
-        0.0f,
-        scene.environment.has_irradiance ? 1.0f : 0.0f,
-    };
-    result.environment_factors = {
-        scene.environment.exposure,
-        scene.environment.contrast,
-        scene.environment.lod_generation_scale,
-        scene.environment.tone_mapping_enabled ? 1.0f : 0.0f,
-    };
-    result.image_processing_options[0] =
-        scene.transmission_enabled ? 1.0f : 0.0f;
-${
-    options.environmentRotation
-        ? `    result.image_processing_options[1] =
-        scene.environment.rotation_y;
-`
-        : ""
-}\
-    if (item.material.value < engine.materials.size()) {
-        const MaterialRecord& material = ${recordAt("engine.materials", "item.material")};
-        result.base_color_factor = {
-            material.base_color_factor.r,
-            material.base_color_factor.g,
-            material.base_color_factor.b,
-            material.base_color_factor.a,
-        };
-        result.emissive_factor = {
-            material.emissive_factor.r,
-            material.emissive_factor.g,
-            material.emissive_factor.b,
-            material.specular_aa ? 1.0f : 0.0f,
-        };
-        result.material_factors[0] = material.metallic_factor;
-        result.material_factors[1] = material.roughness_factor;
-        result.material_factors[2] = material.has_occlusion_texture
-            ? material.occlusion_strength
-            : 0.0f;
-        result.material_factors[3] =
-            scene.environment.has_irradiance
-                ? material.environment_intensity
-                : 0.0f;
-        result.light_color[3] *= material.direct_intensity;
-        // The pinned extra-light terms multiply material.directIntensity
-        // explicitly (src/material/pbr/fragments/multilight-wgsl.ts), so
-        // the second analytic slot folds it into its intensity scalar
-        // exactly like the primary slot.
-        result.light_color_2[3] *= material.direct_intensity;
-        result.material_options[2] = material.unlit ? 1.0f : 0.0f;
-        result.material_options[3] = material.double_sided ? 1.0f : 0.0f;
-        result.normal_options[1] =
-            material.normal_texture.bytes.empty() ? 0.0f : 1.0f;
-        const float dielectric_ratio =
-            (material.index_of_refraction - 1.0f) /
-            (material.index_of_refraction + 1.0f);
-        result.normal_options[2] =
-            material.has_ior
-                ? dielectric_ratio * dielectric_ratio
-                : material.reflectance;
-        result.normal_options[3] = material.normal_texture_scale;
-        if (
-            item.geometry < engine.geometries.size() &&
-            !engine.geometries[item.geometry].has_tangents &&
-            !material.normal_texture.bytes.empty()) {
-            result.normal_options[0] = 1.0f;
-        }
-        result.material_options[0] =
-            material.alpha_mode == MaterialAlphaMode::blend
-                ? 2.0f
-                : material.alpha_mode == MaterialAlphaMode::mask
-                    ? 1.0f
-                    : 0.0f;
-        result.material_options[1] = material.alpha_cutoff;
-    }
-    for (std::size_t index = 0; index < scene.environment.spherical_harmonics.size(); ++index) {
-        result.spherical_harmonics[index] = {
-            scene.environment.spherical_harmonics[index].r,
-            scene.environment.spherical_harmonics[index].g,
-            scene.environment.spherical_harmonics[index].b,
-            0.0f,
-        };
-    }
-    return result;
 }
 
 } // namespace bbl::upstream

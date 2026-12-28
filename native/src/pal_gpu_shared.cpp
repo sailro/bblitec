@@ -1770,7 +1770,7 @@ upstream::SceneUniforms pinned_scene_block(const Scene& scene, const Engine& eng
     scene_block.viewProjection = view_projection;
     // The pin's fragment reads the view direction from `vEyePosition`, and its
     // reflection path from `view`. Both come from the camera the pass renders
-    // with, the same one `build_pbr_uniforms` reads.
+    // with.
 #if BBLITE_FLOATING_ORIGIN
     const Vec3d fo_offset = floating_origin_offset(scene, engine);
     const Vec3d fo_camera_eye = upstream::arc_rotate_eye_position(camera);

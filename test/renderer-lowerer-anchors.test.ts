@@ -54,44 +54,12 @@ const orderStampModules = [
 /**
  * RD-3 anchors: the renderer lowerer's math emissions are paired with their
  * pinned writers (view transpose, perspective stores, TRS composition), the
- * fogInfos packing order is the pinned WGSL_FOG contract, the monolithic
- * PbrUniforms extension lanes are pruned to the fixed capture-only base
- * block, the cubemap-skybox stages are lifted from the packaged pin, the
+ * fogInfos packing order is the pinned WGSL_FOG contract, the
+ * cubemap-skybox stages are lifted from the packaged pin, the
  * draw-list bucket/sort/pipeline-kind rules and the light-slot packing are
  * anchored to their pinned modules, and the background geometry tables flow
  * from the pinned builders.
  */
-
-const prunedLaneNames = [
-    "fog_infos",
-    "fog_color",
-    "refraction_params",
-    "volume_params",
-    "transmission_options",
-    "extra_light_positions",
-    "extra_light_colors",
-    "extra_light_directions",
-    "reflectance_factors",
-    "metallic_reflectance_color",
-    "_uv_m",
-    "_uv_t",
-    "clearcoat_params",
-    "clearcoat_refraction_params",
-    "sheen_params",
-    "iridescence_params",
-    "iridescence_options",
-    "occlusion_params",
-];
-
-function pbrUniformsStruct(header: string): string {
-    const start = header.indexOf("struct PbrUniforms {");
-    assert.ok(start >= 0, "expected a PbrUniforms declaration");
-    // Fields end in `{};` too, so the struct closes at the first brace
-    // that sits at column zero.
-    const end = header.indexOf("\n};", start);
-    assert.ok(end > start, "expected a terminated PbrUniforms declaration");
-    return header.slice(start, end + 3);
-}
 
 test("anchors the fogInfos packing order to the pinned WGSL_FOG reads", () => {
     const fog = extractPackagedTemplateLiteral(
@@ -117,50 +85,6 @@ test("anchors the fogInfos packing order to the pinned WGSL_FOG reads", () => {
             fog: true,
         }),
     );
-});
-
-test("prunes the PbrUniforms extension lanes to the fixed base block", () => {
-    const lowerer = new RendererLowerer(new LoweringContext());
-    const specialized = lowerer.lowerRenderPlan({
-        fog: true,
-        punctualLights: true,
-    });
-    const struct = pbrUniformsStruct(specialized.header);
-    for (const lane of prunedLaneNames) {
-        assert.ok(
-            !struct.includes(lane),
-            `PbrUniforms still carries the pruned lane ${lane}`,
-        );
-    }
-    assert.match(struct, /spherical_harmonics/);
-    // Every option class emits the same fixed block.
-    const baseline = new RendererLowerer(new LoweringContext()).lowerRenderPlan(
-        {},
-    );
-    assert.equal(struct, pbrUniformsStruct(baseline.header));
-    // The base fills survive; the extension fills are gone with their
-    // fields — those values live in the pinned material blocks.
-    assert.match(specialized.source, /build_pbr_uniforms/);
-    assert.match(
-        specialized.source,
-        /result\.light_color_2\[3\] \*= material\.direct_intensity;/,
-    );
-    for (const fill of [
-        "result.fog_infos",
-        "result.refraction_params",
-        "result.clearcoat_params",
-        "result.sheen_params",
-        "result.iridescence_params",
-        "result.occlusion_params",
-        "result.reflectance_factors",
-        "extra_light_positions",
-        "_uv_m",
-    ]) {
-        assert.ok(
-            !specialized.source.includes(fill),
-            `build_pbr_uniforms still fills the pruned lane ${fill}`,
-        );
-    }
 });
 
 test("derives the view transpose from the pinned getViewMatrix store map", () => {
