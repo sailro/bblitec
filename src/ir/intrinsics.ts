@@ -1801,7 +1801,7 @@ export function nativeArrayConstruction(
         const [length] = plainArguments(call, spelling, 0, 1);
         return {
             cpp: length
-                ? `${type}(bbl::js::array_from_length(${spelling.convert(length, "number")}))`
+                ? `${type}(bbl::js::array_length_value(${spelling.convert(length, "number")}))`
                 : `${type}()`,
             held: result,
         };

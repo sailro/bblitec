@@ -522,11 +522,13 @@ public:
         const std::optional<std::size_t> count =
             length ? std::optional<std::size_t>{buffer_view_index(*length)} : std::nullopt;
         if (offset % sizeof(T) != 0 || offset > buffer.byte_length()) {
-            throw std::runtime_error("TypedArray byte offset is unaligned or exceeds ArrayBuffer.");
+            throw NamedError("RangeError",
+                             "TypedArray byte offset is unaligned or exceeds ArrayBuffer.");
         }
         const std::size_t available = buffer.byte_length() - offset;
         if ((!count && available % sizeof(T) != 0) || (count && *count > available / sizeof(T))) {
-            throw std::runtime_error("TypedArray length is unaligned or exceeds ArrayBuffer.");
+            throw NamedError("RangeError",
+                             "TypedArray length is unaligned or exceeds ArrayBuffer.");
         }
         view_ = std::allocate_shared<BufferView>(
             detail::RecycledBlockAllocator<BufferView, BufferView>{}, buffer, offset,
@@ -1194,7 +1196,7 @@ public:
     U8Array(const ArrayBuffer& buffer, std::size_t byte_offset, std::size_t length)
         : view_(std::make_shared<View>(View{buffer, byte_offset})), length_(length) {
         if (byte_offset > buffer.byte_length() || length > buffer.byte_length() - byte_offset) {
-            throw std::runtime_error("Uint8Array exceeds ArrayBuffer.");
+            throw NamedError("RangeError", "Uint8Array exceeds ArrayBuffer.");
         }
         data_ = view_->buffer.data() + byte_offset;
     }
@@ -1280,7 +1282,7 @@ public:
                       : byte_length) {
         buffer_.require_attached();
         if (offset_ > buffer.byte_length() || length_ > buffer.byte_length() - offset_) {
-            throw std::runtime_error("DataView exceeds ArrayBuffer.");
+            throw NamedError("RangeError", "DataView exceeds ArrayBuffer.");
         }
     }
 
@@ -1385,7 +1387,7 @@ private:
     void require(std::size_t offset, std::size_t width) const {
         const auto length = byte_length();
         if (offset > length || width > length - offset) {
-            throw std::runtime_error("DataView read exceeds buffer.");
+            throw NamedError("RangeError", "DataView read exceeds buffer.");
         }
     }
 
@@ -2153,7 +2155,7 @@ public:
     template <typename Group = std::string>
     [[nodiscard]] Array<Array<Group>> match_all(const std::string& input) const {
         if (!state().global) {
-            throw std::runtime_error("String.matchAll requires a global RegExp.");
+            throw NamedError("TypeError", "String.matchAll requires a global RegExp.");
         }
         Array<Array<Group>> result;
         const auto units = wide(input);
@@ -2196,7 +2198,7 @@ public:
     [[nodiscard]] std::string replace_with(const std::string& input, Callback&& callback,
                                            bool require_global = false) const {
         if (require_global && !state().global)
-            throw std::runtime_error("String.replaceAll requires a global RegExp.");
+            throw NamedError("TypeError", "String.replaceAll requires a global RegExp.");
         // Collect before invoking any callback: callback effects cannot change the match list.
         const auto units = string_code_units(input);
         std::vector<RegExpReplacement> matches;
@@ -3800,7 +3802,7 @@ inline double date_set_utc(const Date& date, DateField first, std::initializer_l
 
 [[nodiscard]] inline std::string date_iso_string(const Date& date) {
     if (!std::isfinite(*date))
-        throw std::runtime_error("Invalid time value");
+        throw NamedError("RangeError", "Invalid time value");
     using namespace date_detail;
     const auto [day, within_day] = day_time(*date);
     const auto civil = civil_from_days(day);
@@ -4602,8 +4604,8 @@ private:
 [[nodiscard]] inline int number_fraction_digits(double precision, const char* method) {
     const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
     if (integer < 0 || integer > 100)
-        throw std::range_error(std::string("Number.") + method +
-                               " precision must be between 0 and 100");
+        throw NamedError("RangeError",
+                         std::string("Number.") + method + " precision must be between 0 and 100");
     return static_cast<int>(integer);
 }
 
@@ -4709,7 +4711,7 @@ private:
         return number_to_string(value);
     const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
     if (integer < 1 || integer > 100)
-        throw std::range_error("Number.toPrecision precision must be between 1 and 100");
+        throw NamedError("RangeError", "Number.toPrecision precision must be between 1 and 100");
     const int digits = static_cast<int>(integer);
     const std::string exponential = number_to_exponential(value, digits - 1);
     const auto marker = exponential.find('e');
@@ -5431,13 +5433,13 @@ string_ends_with(const std::string& value, const std::string& suffix,
 [[nodiscard]] inline std::string string_repeat(const std::string& value, double count) {
     count = std::isnan(count) ? 0.0 : std::trunc(count);
     if (!std::isfinite(count) || count < 0.0)
-        throw std::runtime_error("String.repeat count out of range.");
+        throw NamedError("RangeError", "String.repeat count out of range.");
     if (value.empty() || count == 0.0)
         return {};
     std::string result;
-    const std::size_t maximum_repetitions = result.max_size() / value.size();
-    if (count >= static_cast<double>(maximum_repetitions))
-        throw std::runtime_error("String.repeat result is too large.");
+    // V8's longest string.
+    if (count * string_length(value) > 536870888.0)
+        throw NamedError("RangeError", "Invalid string length");
     const auto repetitions = static_cast<std::size_t>(count);
     result.reserve(value.size() * repetitions);
     for (std::size_t index = 0; index < repetitions; ++index)
@@ -6300,13 +6302,13 @@ inline Array<T> array_splice(Array<T>& values, double start, double count,
     return array_splice_insertions(values, start, count, inserted);
 }
 
-// `new Array<T>(count).fill(value)`.
+/** The length of `Array.from({ length })`: ToLength of `count`, a RangeError past an array's. */
 [[nodiscard]] inline std::size_t array_from_length(double count) {
     if (std::isnan(count) || count <= 0.0)
         return 0;
     count = std::trunc(count);
     if (count > 4294967295.0)
-        throw std::runtime_error("Array.from length out of range.");
+        throw NamedError("RangeError", "Invalid array length");
     return static_cast<std::size_t>(count);
 }
 

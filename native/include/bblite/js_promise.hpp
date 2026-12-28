@@ -192,7 +192,8 @@ public:
             return;
         state_->resolving = true;
         if (get() == other.get()) {
-            settle(std::make_exception_ptr(std::runtime_error("Promise cannot resolve to itself")));
+            settle(std::make_exception_ptr(
+                NamedError("TypeError", "Promise cannot resolve to itself")));
             return;
         }
         // Resolution locks immediately; invoking the adopted promise's then
