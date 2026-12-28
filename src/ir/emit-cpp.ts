@@ -3838,7 +3838,7 @@ class ProgramEmitter {
                     reads.push(
                         at(
                             key,
-                            `return ${this.convert(`${this.functionNames.get(accessor.get)!}(object)`, held(this.resultRepresentation(accessor.get)), "value", node)};`,
+                            `return ${this.convert(`${this.functionNames.get(accessor.get)!}(bbl::js::Ref<${name}>(object))`, held(this.resultRepresentation(accessor.get)), "value", node)};`,
                         ),
                     );
             }
@@ -9100,7 +9100,7 @@ class ProgramEmitter {
      * makes this free.
      */
     private referenceArgument(
-        operand: Operand,
+        operand: Pick<Operand, "local">,
         cpp: string,
         type: string,
     ): string {
@@ -9108,6 +9108,25 @@ class ProgramEmitter {
         return !local || this.globals.has(local) || this.celled(local)
             ? `${type}(${cpp})`
             : cpp;
+    }
+
+    /**
+     * The receiver a method's or an accessor's body takes by reference
+     * (`selfParameter`), `cpp` read off `receiver`: the body may replace
+     * the place holding it (`referenceArgument`), which nothing does to a
+     * name that keeps its value.
+     */
+    private receiverArgument(
+        receiver: Spelled & Pick<Operand, "local">,
+        cpp: string = receiver.cpp,
+    ): string {
+        return this.unchanging.has(cpp)
+            ? cpp
+            : this.referenceArgument(
+                  receiver,
+                  cpp,
+                  this.heldType(receiver.held),
+              );
     }
 
     private parameterName(parameter: IrParameter): string {
@@ -12504,7 +12523,9 @@ class ProgramEmitter {
                 if (kindRead) return kindRead;
                 const object = this.spell(expression.object, scope);
                 return this.propertyRead(
-                    object,
+                    expression.object.kind === "local"
+                        ? { ...object, local: expression.object.local }
+                        : object,
                     expression.name,
                     node,
                     expression,
@@ -13249,7 +13270,7 @@ class ProgramEmitter {
      * direct field access comes here).
      */
     private propertyRead(
-        object: Spelled,
+        object: Spelled & Pick<Operand, "local">,
         name: string,
         node: ts.Node,
         site?: (IrExpression | IrPlace) & { kind: "property" },
@@ -13326,9 +13347,11 @@ class ProgramEmitter {
                     /** Undefined: a field nothing sets. */
                     held: Held | undefined;
                 }
+                let runsGetter = false;
                 const perArm = objVariant.members.map((m): Arm => {
                     const sid = structOf(m)!;
                     const getter = this.nativeAccessor(sid, name)?.get;
+                    runsGetter ||= getter !== undefined;
                     if (getter)
                         return {
                             cppType: this.heldType(m),
@@ -13380,7 +13403,7 @@ class ProgramEmitter {
                         `if constexpr (std::is_same_v<U, ${arm.cppType}>) return ${arm.held ? this.convert(arm.expr, arm.held, resultHeld, node) : this.convert(arm.expr, "value", resultHeld, node, "undefined")};`,
                 );
                 return {
-                    cpp: `std::visit([](const auto& item) -> ${resultType} { using U = std::decay_t<decltype(item)>; ${branches.join(" else ")} }, ${object.cpp})`,
+                    cpp: `std::visit([](const auto& item) -> ${resultType} { using U = std::decay_t<decltype(item)>; ${branches.join(" else ")} }, ${runsGetter ? this.receiverArgument(object) : object.cpp})`,
                     held: resultHeld,
                 };
             }
@@ -13398,7 +13421,7 @@ class ProgramEmitter {
             const getter = this.nativeAccessor(struct, name)?.get;
             if (getter)
                 return {
-                    cpp: `${this.functionNames.get(getter)!}(${object.cpp})`,
+                    cpp: `${this.functionNames.get(getter)!}(${this.receiverArgument(object)})`,
                     held: held(this.resultRepresentation(getter)),
                 };
             // A field read at once reads its object in place.
@@ -19553,7 +19576,7 @@ class ProgramEmitter {
             return this.sequenced(
                 [receiver, ...operands],
                 ([object, ...values]) => ({
-                    cpp: `${this.functionNames.get(method)!}${settledMethod ? "_async" : ""}(${[object!, ...spell(values)].join(", ")})`,
+                    cpp: `${this.functionNames.get(method)!}${settledMethod ? "_async" : ""}(${[this.receiverArgument(receiver, object!), ...spell(values)].join(", ")})`,
                     held: settledMethod
                         ? heldPromise(this.settledHeld(method))
                         : held(this.resultRepresentation(method)),
@@ -19971,7 +19994,7 @@ class ProgramEmitter {
             ([object, ...values]) => ({
                 cpp:
                     members.length === 1
-                        ? `[&](const auto& object) -> ${returned} { ${dispatched(members[0]!, values)} }(${object!})`
+                        ? `[&](const auto& object) -> ${returned} { ${dispatched(members[0]!, values)} }(${this.receiverArgument(receiver, object!)})`
                         : `std::visit([&](const auto& object) -> ${returned} { using U = std::decay_t<decltype(object)>; ${members
                               .map(
                                   (member) =>
@@ -19979,7 +20002,7 @@ class ProgramEmitter {
                               )
                               .join(
                                   " else ",
-                              )}${absent === "none" ? "" : " else bbl::js::throw_nullish_access();"} }, ${object!})`,
+                              )}${absent === "none" ? "" : " else bbl::js::throw_nullish_access();"} }, ${this.receiverArgument(receiver, object!)})`,
                 held: result,
             }),
             bindOnce,
