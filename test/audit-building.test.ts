@@ -12,7 +12,7 @@ import {
     writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import {
     historicalBuildCostMs,
@@ -24,7 +24,10 @@ import {
     parseNinjaRerunDependencies,
 } from "../src/build-stamp.js";
 import { compileOfflineShaders } from "../src/compile-shaders.js";
-import { featureSources } from "../src/compiler/output-projection.js";
+import {
+    featureOrder,
+    reachedRuntimeSources,
+} from "../src/compiler/output-projection.js";
 import type { Feature } from "../src/compiler/types.js";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
 import { reachedGeneratedSources } from "../src/generated-sources.js";
@@ -355,22 +358,14 @@ export async function compile() {
 // BD-4 & NT-5: Backend source matrix + scene renderer feature gating + cache reconfigure
 // ---------------------------------------------------------------------------
 
-/** Canonical SDL_GPU unit basenames derived from native/backend-sources.cmake and featureSources. */
+/** Every GPU unit's basename, as features.cmake names it. */
 function canonicalSdlGpuUnits(): string[] {
-    const units = new Set<string>();
-    const backendSources = readFileSync("native/backend-sources.cmake", "utf8");
-    for (const match of backendSources.matchAll(
-        /\/src\/(pal_sdl_gpu[a-z0-9_]*\.cpp)\b/g,
-    )) {
-        units.add(match[1]!);
-    }
-    for (const sources of Object.values(featureSources)) {
-        for (const source of sources) {
-            const match = /^src\/(pal_sdl_gpu[a-z0-9_]*\.cpp)$/.exec(source);
-            if (match) units.add(match[1]!);
-        }
-    }
-    return [...units].sort();
+    return reachedRuntimeSources(featureOrder)
+        .flatMap(
+            (source) =>
+                /^src\/(pal_sdl_gpu[a-z0-9_]*\.cpp)$/.exec(source)?.[1] ?? [],
+        )
+        .sort();
 }
 
 function populateBackendStubs(
@@ -395,7 +390,6 @@ test(
         t.after(() => rmSync(root, { recursive: true, force: true }));
         const probe = (
             backend: "SDL_GPU" | "DAWN" | "BOTH",
-            runtimeFeatures: string[],
             runtimeSources: string[],
             createBackendFiles: ("sdl" | "dawn")[],
         ): {
@@ -417,7 +411,6 @@ test(
                     `set(BBLITE_NATIVE_ROOT "${cmakePath(caseDir)}")`,
                     `set(BBLITE_BACKEND_SDL_GPU ${backend === "SDL_GPU" || backend === "BOTH" ? "ON" : "OFF"})`,
                     `set(BBLITE_BACKEND_DAWN ${backend === "DAWN" || backend === "BOTH" ? "ON" : "OFF"})`,
-                    `set(BBLITE_RUNTIME_FEATURES ${quotes(runtimeFeatures)})`,
                     `set(BBLITE_RUNTIME_SOURCES ${quotes(runtimeSources.map((s) => join(srcDir, s)))})`,
                     `include("${cmakePath(resolve("native/backend-sources.cmake"))}")`,
                     `file(WRITE "${cmakePath(outFile)}" "RUNTIME=\${BBLITE_RUNTIME_SOURCES}\\nSDL=\${BBLITE_SDL_GPU_SOURCES}\\nDAWN=\${BBLITE_DAWN_SOURCES}\\n")`,
@@ -450,8 +443,13 @@ test(
             };
         };
 
+        const units = (features: readonly Feature[]): string[] =>
+            reachedRuntimeSources(features).map((source) => basename(source));
+        // A program that renders no scene compiles no scene unit.
+        assert.deepEqual(units(["shadow:pcf", "picking:gpu"]), []);
+
         // Core scene under SDL_GPU with Dawn files completely absent: only the 5 core scene units.
-        const coreSdl = probe("SDL_GPU", [], ["pal_sdl_gpu.cpp"], ["sdl"]);
+        const coreSdl = probe("SDL_GPU", units(["renderer:scene"]), ["sdl"]);
         assert.deepEqual(coreSdl.sdl, [
             "pal_sdl_gpu.cpp",
             "pal_sdl_gpu_scene_meshes.cpp",
@@ -464,13 +462,13 @@ test(
         // Each optional stage toggles independently, and BOTH pairs with Dawn twins.
         const withOptional = probe(
             "BOTH",
-            [
+            units([
+                "renderer:scene",
                 "shadow:pcf",
                 "renderer:post-process",
                 "renderer:ssao",
                 "picking:gpu",
-            ],
-            ["pal_sdl_gpu.cpp"],
+            ]),
             ["sdl", "dawn"],
         );
         for (const suffix of ["shadows", "post_process", "ssao", "picking"]) {
@@ -488,7 +486,7 @@ test(
         const allFamilies = canonicalSdlGpuUnits().filter(
             (file) => !file.startsWith("pal_sdl_gpu_scene_"),
         );
-        const dawnOnly = probe("DAWN", [], allFamilies, ["dawn"]);
+        const dawnOnly = probe("DAWN", allFamilies, ["dawn"]);
         assert.deepEqual(dawnOnly.sdl, []);
         for (const file of allFamilies) {
             assert.ok(
@@ -499,7 +497,7 @@ test(
         assert.ok(dawnOnly.runtime.includes("pal_gpu_shared.cpp"));
 
         // Non-GPU scene even under BOTH leaves BBLITE_DAWN_SOURCES empty.
-        const nonGpu = probe("BOTH", [], ["pal.cpp"], ["sdl", "dawn"]);
+        const nonGpu = probe("BOTH", ["pal.cpp"], ["sdl", "dawn"]);
         assert.deepEqual(nonGpu.sdl, []);
         assert.deepEqual(nonGpu.dawn, []);
     },
@@ -543,34 +541,6 @@ test(
         const root = mkdtempSync(join(tmpdir(), "bblite-nt5-matrix-"));
         t.after(() => rmSync(root, { recursive: true, force: true }));
 
-        const cmakeText = readFileSync("native/CMakeLists.txt", "utf8");
-        const palImageStart = cmakeText.indexOf(
-            "set(BBLITE_PAL_IMAGE_ACTIVE OFF)",
-        );
-        const palImageEnd = cmakeText.indexOf(
-            'list(FILTER BBLITE_RUNTIME_SOURCES EXCLUDE REGEX "/src/pal_image\\\\.cpp$")',
-            palImageStart,
-        );
-        assert.ok(palImageStart >= 0 && palImageEnd > palImageStart);
-        const palImageBlockEnd = cmakeText.indexOf("endif()", palImageEnd);
-        assert.ok(palImageBlockEnd > palImageEnd);
-        const palImageGateBlock = cmakeText.slice(
-            palImageStart,
-            palImageBlockEnd + "endif()".length,
-        );
-
-        const canonicalRuntimeSources = (
-            features: readonly Feature[],
-        ): string[] => {
-            const seen = new Set<string>();
-            for (const feature of features) {
-                for (const source of featureSources[feature]) {
-                    seen.add(source);
-                }
-            }
-            return [...seen];
-        };
-
         const runMatrixCase = (options: {
             backend: "SDL_GPU" | "DAWN";
             features: readonly Feature[];
@@ -583,7 +553,6 @@ test(
             sdl: string[];
             dawn: string[];
             vcpkgFeatures: string[];
-            palImageActive: string;
         } => {
             const caseDir = mkdtempSync(join(root, "case-"));
             const nativeRoot = join(caseDir, "native");
@@ -596,9 +565,9 @@ test(
             populateBackendStubs(srcDir, [options.presentBackend]);
             const quotes = (items: readonly string[]): string =>
                 items.map((item) => `"${cmakePath(item)}"`).join(" ");
-            const runtimeSources = canonicalRuntimeSources(
-                options.features,
-            ).map((rel) => join(nativeRoot, rel));
+            const runtimeSources = reachedRuntimeSources(options.features).map(
+                (rel) => join(nativeRoot, rel),
+            );
             const outFile = join(caseDir, "out.txt");
             const script = join(caseDir, "run.cmake");
             const lines = [
@@ -616,7 +585,6 @@ test(
                 `set(VCPKG_MANIFEST_FEATURES "")`,
                 `include("${cmakePath(resolve("native/dependency-features.cmake"))}")`,
                 `include("${cmakePath(resolve("native/backend-sources.cmake"))}")`,
-                palImageGateBlock,
                 ...(options.verifyPatchIdentity
                     ? [
                           `set(BBLITE_DAWN_DIR "${cmakePath(join(caseDir, "nonexistent-dawn"))}")`,
@@ -625,7 +593,7 @@ test(
                           `bblite_verify_dependency_artifacts()`,
                       ]
                     : []),
-                `file(WRITE "${cmakePath(outFile)}" "RUNTIME=\${BBLITE_RUNTIME_SOURCES}\\nSDL=\${BBLITE_SDL_GPU_SOURCES}\\nDAWN=\${BBLITE_DAWN_SOURCES}\\nVCPKG=\${VCPKG_MANIFEST_FEATURES}\\nPAL_IMAGE=\${BBLITE_PAL_IMAGE_ACTIVE}\\n")`,
+                `file(WRITE "${cmakePath(outFile)}" "RUNTIME=\${BBLITE_RUNTIME_SOURCES}\\nSDL=\${BBLITE_SDL_GPU_SOURCES}\\nDAWN=\${BBLITE_DAWN_SOURCES}\\nVCPKG=\${VCPKG_MANIFEST_FEATURES}\\\n")`,
             ];
             writeFileSync(script, lines.join("\n") + "\n");
             runCmakeScript(script);
@@ -654,7 +622,6 @@ test(
                     .split(";")
                     .filter(Boolean)
                     .sort(),
-                palImageActive: parsed.PAL_IMAGE ?? "",
             };
         };
 
@@ -781,8 +748,29 @@ test(
             visualCapture: false,
             presentBackend: "sdl",
         });
-        assert.equal(noImage.palImageActive, "OFF");
         assert.equal(noImage.runtime.includes("pal_image.cpp"), false);
+
+        // Each feature whose code decodes or encodes compiles the image unit.
+        for (const feature of [
+            "ui:rml",
+            "image:canvas-encode",
+            "browser:image-bitmap",
+            "environment:procedural-sky",
+            "export:gltf",
+            "loader:gltf",
+            "loader:gltf-runtime",
+            "renderer:sprite",
+        ] as const)
+            assert.ok(
+                runMatrixCase({
+                    backend: "SDL_GPU",
+                    features: ["core", "backend:sdl", feature],
+                    imageCodecs: [],
+                    visualCapture: false,
+                    presentBackend: "sdl",
+                }).runtime.includes("pal_image.cpp"),
+                feature,
+            );
 
         // Any reached image codec or visual capture re-enables pal_image.cpp.
         const withPng = runMatrixCase({
@@ -792,7 +780,6 @@ test(
             visualCapture: false,
             presentBackend: "sdl",
         });
-        assert.equal(withPng.palImageActive, "ON");
         assert.equal(withPng.runtime.includes("pal_image.cpp"), true);
         assert.ok(withPng.vcpkgFeatures.includes("png"));
 

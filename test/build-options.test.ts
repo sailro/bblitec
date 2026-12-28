@@ -945,25 +945,6 @@ test("the scene-invariant PAL units compile in their own object library", () => 
         cmake,
         /target_link_libraries\(bblite_native PRIVATE bblite_features bblite_pal_common\)/,
     );
-    // Each backend's scene renderer splits into core units plus feature-gated
-    // optional stages (shadows, post-process, SSAO, picking) in
-    // native/backend-sources.cmake so scenes only compile the stages they reach.
-    const backendSources = readFileSync("native/backend-sources.cmake", "utf8");
-    for (const stage of [
-        "pal_sdl_gpu_scene_meshes.cpp",
-        "pal_sdl_gpu_scene_variants.cpp",
-        "pal_sdl_gpu_scene_textures.cpp",
-        "pal_sdl_gpu_scene_targets.cpp",
-        "pal_sdl_gpu_scene_shadows.cpp",
-        "pal_sdl_gpu_scene_post_process.cpp",
-        "pal_sdl_gpu_scene_ssao.cpp",
-        "pal_sdl_gpu_scene_picking.cpp",
-    ]) {
-        assert.ok(
-            backendSources.includes(stage),
-            `backend-sources.cmake selects ${stage}`,
-        );
-    }
     assert.doesNotMatch(
         cmake,
         /_scene_(?:meshes|variants|shadows|textures|targets|post_process|picking)/,

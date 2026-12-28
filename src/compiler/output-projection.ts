@@ -1,5 +1,8 @@
 import type { Feature } from "./types.js";
-import { reachesShadowGenerator } from "../shadow-capabilities.js";
+import {
+    reachesShadowGenerator,
+    shadowGeneratorFeatures,
+} from "../shadow-capabilities.js";
 import { reachedGeneratedSources } from "../generated-sources.js";
 
 /**
@@ -41,12 +44,18 @@ export const featureSources: Record<Feature, string[]> = {
     "browser:image-bitmap": ["src/pal_image.cpp"],
     "image:packaged-bytes": [],
     "image:canvas-encode": ["src/pal_image.cpp"],
-    "platform:window": ["src/pal_window_realm.cpp", "src/pal_media_query.cpp"],
-    "backend:sdl": ["src/pal_sdl.cpp", "src/pal_image.cpp"],
+    // Each GPU unit is named by its SDL_GPU file; CMake compiles the twin of
+    // every selected backend.
+    "platform:window": [
+        "src/pal_window_realm.cpp",
+        "src/pal_media_query.cpp",
+        "src/pal_sdl_gpu_window_presenter.cpp",
+    ],
+    "backend:sdl": ["src/pal_sdl.cpp"],
     "engine:device-recovery": [],
     "engine:dispose": [],
     "engine:gpu-retirement": [],
-    // Each backend binds the device at createEngine; CMake derives the Dawn twin.
+    // Each backend binds the device at createEngine.
     "engine:webgpu-device": ["src/pal_sdl_gpu_webgpu_device.cpp"],
     "engine:gpu-task-timing": [],
     "engine:screenshot": [],
@@ -85,7 +94,7 @@ export const featureSources: Record<Feature, string[]> = {
     "environment:dds": [],
     "environment:sky-atmosphere": [],
     "light:parameters": [],
-    "environment:procedural-sky": [],
+    "environment:procedural-sky": ["src/pal_image.cpp"],
     "background:ground": [],
     "background:dds-environment": [],
     "background:skybox": [],
@@ -101,10 +110,10 @@ export const featureSources: Record<Feature, string[]> = {
     "light:rect-area-lighting": [],
     "light:hierarchy": [],
     "light:rect-area-emission": [],
-    "export:gltf": [],
+    "export:gltf": ["src/pal_image.cpp"],
     "loader:babylon": [],
-    "loader:gltf": [],
-    "loader:gltf-runtime": [],
+    "loader:gltf": ["src/pal_image.cpp"],
+    "loader:gltf-runtime": ["src/pal_image.cpp"],
     "loader:gltf-variants": [],
     "loader:gltf-cameras": [],
     "loader:gltf-cpu-tangents": [],
@@ -387,7 +396,13 @@ export const featureSources: Record<Feature, string[]> = {
     "effect:wrapper-disposal": [],
     "effect:task": [],
     "effect:task-scissor": [],
-    "renderer:scene": ["src/pal_sdl_gpu.cpp"],
+    "renderer:scene": [
+        "src/pal_sdl_gpu_scene_meshes.cpp",
+        "src/pal_sdl_gpu_scene_variants.cpp",
+        "src/pal_sdl_gpu_scene_textures.cpp",
+        "src/pal_sdl_gpu_scene_targets.cpp",
+        "src/pal_sdl_gpu.cpp",
+    ],
     "renderer:transmission": [],
     "material:pbr-linear-image-processing": [],
     "renderer:fog": [],
@@ -456,6 +471,66 @@ export const featureSources: Record<Feature, string[]> = {
     // IndexedDB's platform half: SQLite, linked only where it is reached.
     "storage:indexeddb": ["src/pal_indexed_db.cpp"],
 };
+
+/**
+ * The scene driver's optional units, each compiled where a program renders a
+ * scene and reaches one of its features.
+ */
+export const optionalSceneSources: readonly {
+    source: string;
+    features: readonly Feature[];
+}[] = [
+    {
+        source: "src/pal_sdl_gpu_scene_shadows.cpp",
+        features: shadowGeneratorFeatures,
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_post_process.cpp",
+        features: ["renderer:post-process", "renderer:screen-space"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_ssao.cpp",
+        features: ["renderer:ssao"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_ssr.cpp",
+        features: [
+            "renderer:depth-pyramid",
+            "texture:prefilter-cube",
+            "renderer:ssr",
+        ],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_volumetric_fog.cpp",
+        features: ["renderer:volumetric-fog"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_light_cookie.cpp",
+        features: ["light:cookie"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_picking.cpp",
+        features: ["picking:gpu"],
+    },
+];
+
+/** The PAL units a feature set compiles, each once. */
+export function reachedRuntimeSources(features: readonly Feature[]): string[] {
+    return [
+        ...new Set([
+            ...features.flatMap((feature) => featureSources[feature]),
+            ...(features.includes("renderer:scene")
+                ? optionalSceneSources
+                      .filter((unit) =>
+                          unit.features.some((feature) =>
+                              features.includes(feature),
+                          ),
+                      )
+                      .map(({ source }) => source)
+                : []),
+        ]),
+    ];
+}
 
 export const featureOrder = Object.keys(featureSources) as Feature[];
 
@@ -624,9 +699,7 @@ export function projectFeatures(
     applicationSources: readonly string[],
     generatedSources = reachedGeneratedSources(features),
 ): { runtimeSources: string[]; generatedSources: string[]; cmake: string } {
-    const runtimeSources = [
-        ...new Set(features.flatMap((feature) => featureSources[feature])),
-    ];
+    const runtimeSources = reachedRuntimeSources(features);
     return {
         runtimeSources,
         generatedSources,

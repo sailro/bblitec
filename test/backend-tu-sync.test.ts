@@ -11,7 +11,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { featureSources } from "../src/compiler/output-projection.js";
+import {
+    featureSources,
+    optionalSceneSources,
+} from "../src/compiler/output-projection.js";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
 import { lowerSceneBeforeRenderDispatch } from "../src/lowering/camera-control-attachment.js";
 import { LoweringContext } from "../src/lowering/context.js";
@@ -27,40 +30,21 @@ import {
 const tools = discoverDevelopmentTools();
 const featureTus = [
     ...new Set(
-        Object.values(featureSources)
-            .flat()
-            .filter(
-                (source) =>
-                    source.startsWith("src/pal_sdl_gpu") &&
-                    source.endsWith(".cpp"),
-            ),
+        [
+            ...Object.values(featureSources).flat(),
+            ...optionalSceneSources.map(({ source }) => source),
+        ].filter(
+            (source) =>
+                source.startsWith("src/pal_sdl_gpu") && source.endsWith(".cpp"),
+        ),
     ),
 ];
-const coreSceneTus = [
-    "src/pal_sdl_gpu_scene_meshes.cpp",
-    "src/pal_sdl_gpu_scene_variants.cpp",
-    "src/pal_sdl_gpu_scene_textures.cpp",
-    "src/pal_sdl_gpu_scene_targets.cpp",
-    "src/pal_sdl_gpu.cpp",
-];
-const optionalSceneTus = [
-    "src/pal_sdl_gpu_scene_shadows.cpp",
-    "src/pal_sdl_gpu_scene_post_process.cpp",
-    "src/pal_sdl_gpu_scene_ssao.cpp",
-    "src/pal_sdl_gpu_scene_picking.cpp",
-];
-const expandScene = (source: string): string[] =>
-    source === "src/pal_sdl_gpu.cpp" ? coreSceneTus : [source];
 const dawnTwin = (source: string): string =>
     source.replace("src/pal_sdl_gpu", "src/pal_dawn");
 
 test("every reached GPU translation unit has both backend implementations", () => {
     assert.ok(featureTus.length > 0);
-    for (const source of [
-        ...featureTus.flatMap(expandScene),
-        ...optionalSceneTus,
-        "src/pal_sdl_gpu_window_presenter.cpp",
-    ]) {
+    for (const source of featureTus) {
         for (const path of [source, dawnTwin(source)])
             assert.ok(existsSync(join("native", path)), path);
     }
@@ -84,7 +68,6 @@ test(
                 "cmake_minimum_required(VERSION 3.24)",
                 'set(BBLITE_NATIVE_ROOT "$ENV{BBLITE_TEST_NATIVE}")',
                 'set(BBLITE_RUNTIME_SOURCES "$ENV{BBLITE_TEST_SOURCES}")',
-                'set(BBLITE_RUNTIME_FEATURES "$ENV{BBLITE_TEST_FEATURES}")',
                 'set(BBLITE_BACKEND_SDL_GPU "$ENV{BBLITE_TEST_SDL}")',
                 'set(BBLITE_BACKEND_DAWN "$ENV{BBLITE_TEST_DAWN}")',
                 'include("$ENV{BBLITE_TEST_SELECTOR}")',
@@ -96,11 +79,7 @@ test(
             mkdirSync(join(native, "src"), { recursive: true });
             const useSdl = backend !== "dawn";
             const useDawn = backend !== "sdl";
-            for (const source of [
-                ...featureTus.flatMap(expandScene),
-                ...optionalSceneTus,
-                "src/pal_sdl_gpu_window_presenter.cpp",
-            ]) {
+            for (const source of featureTus) {
                 if (useSdl) writeFileSync(join(native, source), "");
                 if (useDawn) writeFileSync(join(native, dawnTwin(source)), "");
             }
@@ -109,72 +88,55 @@ test(
                 "src/pal_gpu_frame.cpp",
                 "src/pal_gpu_images.cpp",
                 "src/pal_gpu_shared.cpp",
+                "src/pal_image.cpp",
             ].map(absolute);
             for (const paths of [
                 [],
                 ...featureTus.map((source) => [source]),
                 featureTus,
             ]) {
-                for (const window of [false, true]) {
-                    const nonScene = paths.filter(
-                        (source) => source !== "src/pal_sdl_gpu.cpp",
-                    );
-                    const hasScene = paths.includes("src/pal_sdl_gpu.cpp");
-                    const canonical = [
-                        ...nonScene,
-                        ...(hasScene ? coreSceneTus : []),
-                        ...(window
-                            ? ["src/pal_sdl_gpu_window_presenter.cpp"]
-                            : []),
-                    ];
-                    const output = join(native, "selection.txt");
-                    const result: SpawnSyncReturns<string> = spawnSync(
-                        tools.cmake,
-                        ["-P", script],
-                        {
-                            encoding: "utf8",
-                            env: {
-                                ...process.env,
-                                BBLITE_TEST_NATIVE: native,
-                                BBLITE_TEST_SOURCES: ["src/pal.cpp", ...paths]
-                                    .map(absolute)
-                                    .join(";"),
-                                BBLITE_TEST_FEATURES: window
-                                    ? "platform:window"
-                                    : "",
-                                BBLITE_TEST_SDL: useSdl ? "ON" : "OFF",
-                                BBLITE_TEST_DAWN: useDawn ? "ON" : "OFF",
-                                BBLITE_TEST_SELECTOR: resolve(
-                                    "native/backend-sources.cmake",
-                                ),
-                                BBLITE_TEST_OUTPUT: output,
-                            },
+                const output = join(native, "selection.txt");
+                const result: SpawnSyncReturns<string> = spawnSync(
+                    tools.cmake,
+                    ["-P", script],
+                    {
+                        encoding: "utf8",
+                        env: {
+                            ...process.env,
+                            BBLITE_TEST_NATIVE: native,
+                            BBLITE_TEST_SOURCES: ["src/pal.cpp", ...paths]
+                                .map(absolute)
+                                .join(";"),
+                            BBLITE_TEST_SDL: useSdl ? "ON" : "OFF",
+                            BBLITE_TEST_DAWN: useDawn ? "ON" : "OFF",
+                            BBLITE_TEST_SELECTOR: resolve(
+                                "native/backend-sources.cmake",
+                            ),
+                            BBLITE_TEST_OUTPUT: output,
                         },
-                    );
-                    const context = backend + ": " + canonical.join(", ");
-                    assert.equal(
-                        result.status,
-                        0,
-                        context + "\n" + result.stdout + result.stderr,
-                    );
-                    const selected = readFileSync(output, "utf8")
-                        .split(/\r?\n/)
-                        .map((line) => (line ? line.split(";") : []));
-                    assert.deepEqual(
-                        selected,
+                    },
+                );
+                const context = backend + ": " + paths.join(", ");
+                assert.equal(
+                    result.status,
+                    0,
+                    context + "\n" + result.stdout + result.stderr,
+                );
+                const selected = readFileSync(output, "utf8")
+                    .split(/\r?\n/)
+                    .map((line) => (line ? line.split(";") : []));
+                assert.deepEqual(
+                    selected,
+                    [
                         [
-                            [
-                                absolute("src/pal.cpp"),
-                                ...(useSdl ? canonical.map(absolute) : []),
-                                ...(canonical.length ? shared : []),
-                            ],
-                            useDawn
-                                ? canonical.map(dawnTwin).map(absolute)
-                                : [],
+                            absolute("src/pal.cpp"),
+                            ...(useSdl ? paths.map(absolute) : []),
+                            ...(paths.length ? shared : []),
                         ],
-                        context,
-                    );
-                }
+                        useDawn ? paths.map(dawnTwin).map(absolute) : [],
+                    ],
+                    context,
+                );
             }
         }
     },
