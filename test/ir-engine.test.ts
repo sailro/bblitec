@@ -948,10 +948,10 @@ main().catch(console.error);
         [
             // The material a helper returns, made at run time, on each mesh.
             /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
-            // A mesh's material slot as an optional handle: none where it
-            // holds none (`optional_engine_handle`), its store under the test
-            // that proves it present.
-            /^\[\[maybe_unused\]\] std::optional<bbl::MaterialHandle> l\d+_mat = bbl::ir::optional_engine_handle<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+            // A mesh's material slot as an optional handle: the null it holds
+            // unassigned is a present sentinel, not the undefined its type
+            // names, and the store is under the test that rules out both.
+            /^\[\[maybe_unused\]\] std::optional<bbl::MaterialHandle> l\d+_mat = std::optional<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
             /^if \(bbl::ir::truthy_optional_engine\(l\d+_mat\)\) \{$/,
             /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::present_optional\(l\d+_mat, "scene-meshes-stores\.ts:\d+"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
             /\.ambient_color = bbl::Color3\{1\.0f, 0\.0f, 0\.0f\};$/,
@@ -975,6 +975,96 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail ===
                 "A store to the property id of a scene's mesh at run time is not reached yet.",
+    );
+});
+
+test("a mesh's material is null until one is assigned, in every place its handle goes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    const material = box.material;
+    const holder = { material: box.material };
+    const boxed = box.material ?? null;
+    console.log(box.material === null, box.material == null, box.material === undefined);
+    console.log(material === null, holder.material === null, boxed === null);
+    console.log(box.material?.name, box.material === (material as Material | undefined));
+    console.log(box.material._shadowCasterMaterial === undefined);`,
+            {
+                imports: [
+                    "createArcRotateCamera",
+                    "createBox",
+                    "type Material",
+                ],
+            },
+        ),
+        { fileName: "unassigned-material.ts" },
+    );
+    const slot = String.raw`bbl::handle_at\(l\d+_engine\.meshes, l\d+_box\)\.material`;
+    const logs = cpp
+        .split("\n")
+        .filter((line) => line.includes("console_erased("));
+    assert.equal(logs.length, 4, cpp);
+    assert.match(
+        logs[0]!,
+        new RegExp(
+            String.raw`box\(!bbl::ir::truthy_engine\(${slot}\)\), bbl::ir::box\(!bbl::ir::truthy_engine\(${slot}\)\), bbl::ir::box\(\(static_cast<void>\(${slot}\), false\)\)`,
+        ),
+    );
+    assert.match(logs[1]!, /!bbl::ir::truthy_engine\(l\d+_material\)/);
+    assert.match(
+        logs[1]!,
+        /const auto& (t\d+) = l\d+_holder->\w+_material; return \1\.has_value\(\) && !bbl::ir::truthy_engine\(\*\1\);/,
+    );
+    assert.match(logs[1]!, /l\d+_boxed\.is<bbl::js::Null>\(\)/);
+    assert.match(
+        logs[2]!,
+        /if \(!bbl::ir::truthy_engine\((t\d+)\)\) return std::optional<std::string>\(\); return std::optional<std::string>\(bbl::handle_at\(l\d+_engine\.materials, \1\)\.name\)/,
+    );
+    // Another slot of the kind is undefined while empty, as the pin leaves it.
+    assert.match(
+        logs[3]!,
+        /truthy_engine\(handle\) \? bbl::ir::box_engine\(handle\) : bbl::ir::Value\(\); \}\(.*\.shadow_caster_material\)/,
+    );
+    const built = buildIrNative(
+        t,
+        "ir-engine-native/unassigned-material",
+        cpp,
+        manifest.features,
+    );
+    if (!built) return;
+    // The handle's conversions keep the null both ways, and tell it from undefined.
+    assert.equal(
+        runGeneratedProgram(
+            built.tools,
+            "ir-engine-native/unassigned-material-boxes",
+            `#include <bblite/ir_runtime.hpp>
+#include <bblite/runtime.hpp>
+#include <cstdio>
+using bbl::MaterialHandle;
+using bbl::ir::Null;
+using bbl::ir::Undefined;
+using bbl::ir::Value;
+int main() {
+    const MaterialHandle none;
+    const MaterialHandle given{3u, 1u};
+    const std::optional<MaterialHandle> held(none);
+    const auto say = [](bool value) { std::printf("%d", value ? 1 : 0); };
+    say(bbl::ir::box_engine(none).is<Null>());
+    say(bbl::ir::box_native(none).is<Null>());
+    say(bbl::ir::box_native(held).is<Null>());
+    say(bbl::ir::box_native(std::optional<MaterialHandle>()).is<Undefined>());
+    say(bbl::ir::box_optional_engine<MaterialHandle>(held, false).is<Null>());
+    say(bbl::ir::unbox_engine<MaterialHandle>(Value(Null{}), "a material") == none);
+    say(bbl::ir::unbox_engine<MaterialHandle>(bbl::ir::box_engine(given), "a material") == given);
+    say(bbl::ir::unbox_optional_engine<MaterialHandle>(Value(Null{}), false, "a material") == held);
+    say(!bbl::ir::unbox_optional_engine<MaterialHandle>(Value(), false, "a material").has_value());
+    say(bbl::ir::native_if<std::optional<MaterialHandle>>(Value(Null{})) == std::optional(held));
+    say(bbl::ir::box_engine(bbl::CameraHandle{}).is<Undefined>());
+}
+`,
+        ),
+        "11111111111",
     );
 });
 

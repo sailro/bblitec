@@ -179,20 +179,18 @@ interface PropertyRead {
      */
     carriesShadowGenerator?: true;
     /**
-     * The pinned property is `T | undefined`, so a scene may guard on it.
-     * The native handle says the same thing by carrying `invalid_handle`
-     * when nothing filled the slot, which is exactly the question
-     * `optionalFoundCpp` answers for a handle a search produced — a slot
-     * nothing assigned and a search that matched nothing are one shape, so
-     * the read publishes that field and every guard the model already
-     * serves through it (`if`, `??`, a null comparison) answers.
+     * What the pin's slot holds before anything fills it, where the native
+     * one holds `invalid_handle`: a read boxed as a value answers it
+     * (`emitEngineRead`).
      */
-    optionalHandle?: true;
+    absent?: "null" | "undefined";
     /**
-     * The same for a property the native record keeps behind a pointer that
-     * stays empty until something sets it: its engagement is the presence.
+     * The pin's type names the slot's object present all the same
+     * (`null as unknown as Mesh["material"]`): every place of that type may
+     * hold the `null`, which natively is the handle's sentinel
+     * (`handleHoldsNull`; `absent_null` of the C++ handle).
      */
-    optionalPointer?: true;
+    absentUndeclared?: true;
     /** Presence expression for an optional value whose owner is not a handle. */
     optionalFound?: (ownerCpp: string, engineCpp?: string) => string;
     /** Concrete storage used by a Texture2D-valued native property. */
@@ -881,6 +879,31 @@ export function fieldValueKind(
         if (("record" in rule || "field" in rule) && "value" in rule)
             return rule.value;
     return undefined;
+}
+
+/** What a field rule's read of `owner.property` answers where nothing filled the slot (`PropertyRead.absent`). */
+export function fieldAbsence(
+    owner: string,
+    property: string,
+): "null" | "undefined" | undefined {
+    for (const rule of propertyRulesOf(owner, property))
+        if ("absent" in rule && rule.absent) return rule.absent;
+    return undefined;
+}
+
+/** The handle kinds a place of their type may hold as null (`PropertyRead.absentUndeclared`). */
+let nullHandles: ReadonlySet<string> | undefined;
+
+/** Whether a native handle of `kind` in a place whose type names it present may be the pin's null. */
+export function handleHoldsNull(kind: EngineObjectKind): boolean {
+    nullHandles ??= new Set(
+        getPropertyRules().flatMap((rule) =>
+            "absentUndeclared" in rule && rule.absentUndeclared
+                ? [rule.value]
+                : [],
+        ),
+    );
+    return nullHandles.has(kind);
 }
 
 /**
@@ -1887,17 +1910,14 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "material",
             value: "material",
             record: ["meshes", "material"],
-            carriesScenePbrMaterial: true,
-            // `Mesh.material` is optional upstream, and a scene walking
-            // `scene.meshes` guards on it before writing a material property,
-            // because a mesh the loader built without one has none.
-            optionalHandle: true,
+            // Every mesh factory leaves it null for the caller to assign.
+            absent: "null",
+            absentUndeclared: true,
         },
         {
             owner: "mesh",
             property: "morphTargets",
             value: "morph-targets",
-            optionalHandle: true,
             engineRead: {
                 cpp: (mesh, engine) =>
                     `bbl::mesh_morph_targets(${engine}, ${mesh})`,
@@ -1909,7 +1929,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "_shadowCasterMaterial",
             value: "material",
             record: ["materials", "shadow_caster_material"],
-            optionalHandle: true,
+            absent: "undefined",
             impure: true,
         },
         {
@@ -2343,7 +2363,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "parent",
             value: "mesh",
             record: ["meshes", "parent"],
-            optionalHandle: true,
             feature: "mesh:parenting",
         },
         ...(
@@ -2464,9 +2483,9 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "thin-instance-pool",
             record: ["meshes", "thin_instances"],
             feature: "mesh:thin-instances",
-            // Undefined until a setter makes the pool; a member read off an
-            // absent one throws the pin's TypeError (`thin_instance_data`).
-            optionalPointer: true,
+            // A setter makes the pool; a member read off an absent one throws
+            // the pin's TypeError (`thin_instance_data`).
+            absent: "undefined",
         },
         {
             // `ti.count` — the ACTIVE instance count, which every pinned helper
@@ -2550,11 +2569,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "camera",
             value: "camera",
             field: "camera",
-            // SceneContext.camera is Camera | null and an empty native scene carries
-            // invalid_handle. Publish the same presence contract as optional mesh and
-            // material handles so bindings, guards, ??, and null comparisons all test
-            // the handle before any camera-record access.
-            optionalHandle: true,
             engineRead: {
                 cpp: (scene) => `${scene}.camera`,
                 handle: "camera",

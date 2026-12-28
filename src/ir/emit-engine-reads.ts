@@ -13,10 +13,12 @@ import { ssaoRecordCpp } from "../compiler/intrinsics/ssao-options.js";
 import { FROZEN_PARTICLE_READS } from "../compiler/particle-buffer.js";
 import {
     enginePropertyReadRule,
+    fieldAbsence,
     fieldLocation,
     fieldOptionalScalar,
     fieldPrimitive,
     fieldValueKind,
+    handleHoldsNull,
 } from "../compiler/properties.js";
 import { recordAt } from "../compiler/record-access.js";
 import { textLayerPositionCpp } from "../compiler/text-surface.js";
@@ -627,22 +629,28 @@ export function emitEngineRead(
             cpp: `bbl::ir::mesh_parent_value(${engine()}, ${object.cpp})`,
             value: true,
         };
-    // An engine object the read's type names no kind of
-    // (`Mesh.parent`, an `IWorldMatrixProvider | null`) is held
-    // as a value: boxed, an empty slot (`invalid_handle`) the
-    // absence the type names.
-    if (
-        kind !== undefined &&
-        isEngineObjectKind(kind) &&
-        engineHandleKind(site.type) === undefined
-    ) {
-        const absent = nullability(site.type);
+    if (kind !== undefined && isEngineObjectKind(kind)) {
+        // An empty slot (`invalid_handle`) reads as what the pin's holds.
+        const absent = fieldAbsence(object.handle, name);
+        // An engine object the read's type names no kind of is held as a value.
+        if (engineHandleKind(site.type) === undefined) {
+            const type = nullability(site.type);
+            const none =
+                absent ?? (type.null && !type.undefined ? "null" : "undefined");
+            return {
+                cpp:
+                    none === (handleHoldsNull(kind) ? "null" : "undefined")
+                        ? `bbl::ir::box_engine(${location})`
+                        : `[](const auto& handle) { return bbl::ir::truthy_engine(handle) ? bbl::ir::box_engine(handle) : bbl::ir::Value(${none === "null" ? "bbl::js::Null{}" : ""}); }(${location})`,
+                value: true,
+            };
+        }
         return {
-            cpp:
-                absent.null && !absent.undefined
-                    ? `[](const auto& handle) { bbl::ir::Value boxed = bbl::ir::box_engine(handle); return boxed.is<bbl::ir::Undefined>() ? bbl::ir::Value(bbl::js::Null{}) : boxed; }(${location})`
-                    : `bbl::ir::box_engine(${location})`,
-            value: true,
+            cpp: location,
+            handle: kind,
+            ...(absent === "null" && handleHoldsNull(kind)
+                ? { holdsNull: true as const }
+                : {}),
         };
     }
     const primitive = fieldPrimitive(object.handle, name);
@@ -653,8 +661,6 @@ export function emitEngineRead(
     // A primitive the field may leave absent: undefined, or it.
     if (fieldOptionalScalar(object.handle, name))
         return { cpp: `bbl::ir::optional_scalar(${location})`, value: true };
-    if (kind !== undefined && isEngineObjectKind(kind))
-        return { cpp: location, handle: kind };
     return { cpp: location };
 }
 

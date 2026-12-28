@@ -493,6 +493,8 @@ using TransformNodeLease = RecordLease<TransformNodeLeaseTable>;
 using MeshName = std::shared_ptr<const MeshNameLease>;
 
 struct MaterialHandle {
+    /** `mesh.material` is null, whatever its type says, until one is assigned (`bbl::ir::box_engine`). */
+    static constexpr bool absent_null = true;
     std::uint32_t value = invalid_handle;
     std::uint32_t generation = 0;
 

@@ -325,6 +325,7 @@ import {
 } from "./storage-types.js";
 import {
     enginePathRead,
+    handleHoldsNull,
     helperDataRead,
     helperHandleRead,
     optionalRetagRead,
@@ -952,8 +953,15 @@ function neverNullish(kind: Held): boolean {
         kind !== "void" &&
         optionalOf(kind) === undefined &&
         structOf(kind) === undefined &&
-        variantOf(kind) === undefined
+        variantOf(kind) === undefined &&
+        !holdsNull(kind)
     );
+}
+
+/** Whether a value held as `kind` is a native handle whose sentinel is null (`handleHoldsNull`). */
+function holdsNull(kind: Held): boolean {
+    const handle = handleOf(kind);
+    return handle !== undefined && handleHoldsNull(handle);
 }
 
 /**
@@ -5942,6 +5950,7 @@ class ProgramEmitter {
         const opt = optionalOf(held);
         if (
             spelled.handle &&
+            !spelled.holdsNull &&
             opt &&
             heldEquals(opt.value, heldHandle(spelled.handle))
         )
@@ -7326,7 +7335,8 @@ class ProgramEmitter {
                 return present;
             }
             if (toOptional && heldEquals(from, toOptional.value))
-                return optToHandle !== undefined
+                return optToHandle !== undefined &&
+                    !(holdsNull(from) && toOptional.absent === "undefined")
                     ? `bbl::ir::optional_engine_handle<${this.heldType(toOptional.value)}>(${cpp})`
                     : toOptional.absent === "undefined" &&
                         this.nonNullStruct(from)
@@ -8293,6 +8303,39 @@ class ProgramEmitter {
                 cpp: `[&]() { const auto& ${value} = ${operand.cpp}; return ${test}; }()`,
                 held: "boolean",
             };
+        }
+        // A handle whose sentinel is null, in a place that says no more, or
+        // present in one that may be absent another way.
+        if (holdsNull(optional?.value ?? operand.held)) {
+            if (!optional)
+                return which === "undefined"
+                    ? {
+                          cpp: `(static_cast<void>(${operand.cpp}), false)`,
+                          held: "boolean",
+                      }
+                    : {
+                          cpp: `!bbl::ir::truthy_engine(${operand.cpp})`,
+                          held: "boolean",
+                          precedence: CPP_PRECEDENCE.unary,
+                      };
+            if (which === "nullish" || optional.absent === "null")
+                return which === "undefined"
+                    ? {
+                          cpp: `(static_cast<void>(${operand.cpp}), false)`,
+                          held: "boolean",
+                      }
+                    : {
+                          cpp: `!bbl::ir::truthy_optional_engine(${operand.cpp})`,
+                          held: "boolean",
+                          precedence: CPP_PRECEDENCE.unary,
+                      };
+            if (which === "null") {
+                const value = this.temporary();
+                return {
+                    cpp: `[&]() { const auto& ${value} = ${operand.cpp}; return ${value}.has_value() && !bbl::ir::truthy_engine(*${value}); }()`,
+                    held: "boolean",
+                };
+            }
         }
         if (optional && (which === "nullish" || which === optional.absent))
             return {
@@ -11875,6 +11918,7 @@ class ProgramEmitter {
             (natural === "value" || optionalOf(natural) !== undefined) &&
             (structOf(kind) !== undefined ||
                 variantOf(kind)?.absent === "none" ||
+                holdsNull(kind) ||
                 neverNullish(kind))
         );
     }
@@ -15905,6 +15949,14 @@ class ProgramEmitter {
                       precedence: CPP_PRECEDENCE.equality,
                   }));
         if (heldEquals(left.held, right.held)) return compare(equals);
+        // Handles whose sentinel is null, one of which may be absent another
+        // way: through their boxes, which tell each absence.
+        if (sameValue && holdsNull(leftLayers.value))
+            return compare((a, b) => ({
+                cpp: `${boxedOperand(a, left)} == ${boxedOperand(b, right)}`,
+                held: "boolean",
+                precedence: CPP_PRECEDENCE.equality,
+            }));
         // A primitive that may be absent against its value's kind: present
         // and equal; against one standing for the other absent value: boxed.
         if (

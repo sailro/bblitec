@@ -2671,10 +2671,11 @@ present_optional_argument(const std::optional<T>& value) {
 namespace detail {
 /**
  * Whether an absent `T` stands for `null`, not `undefined`, where its place
- * says no more: a struct's reference as its struct says, and an optional
- * within another, whose own absence is `undefined`.
+ * says no more: an engine handle as it says, a struct's reference as its
+ * struct says, and an optional within another, whose own absence is
+ * `undefined`.
  */
-template <typename T> inline constexpr bool null_when_absent = false;
+template <typename T> inline constexpr bool null_when_absent = requires { T::absent_null; };
 template <typename T> inline constexpr bool null_when_absent<std::optional<T>> = true;
 template <typename T>
 inline constexpr bool null_when_absent<js::Ref<T>> = [] {
@@ -2784,9 +2785,12 @@ template <typename T> [[nodiscard]] std::optional<T> native_if(const Value& valu
         if constexpr (js::is_ref_v<T>)
             if (is_nullish(value))
                 return T();
-        if constexpr (!js::is_ref_v<T> && !detail::is_native_container<T>)
+        if constexpr (!js::is_ref_v<T> && !detail::is_native_container<T>) {
+            if constexpr (detail::null_when_absent<T>)
+                if (value.is<Null>())
+                    return T{};
             return engine_handle_if<T>(value);
-        else if (const auto* object = value.get_if<EngineObject>())
+        } else if (const auto* object = value.get_if<EngineObject>())
             if (const auto* held = object->template get_if<T>())
                 return *held;
         return std::nullopt;
@@ -2929,9 +2933,9 @@ inline constexpr bool is_handle_union<std::variant<Handles...>> = true;
 /**
  * An engine object held in a dynamic place: its handle boxed (`EngineObject`);
  * a union of handles (`SceneNodeHandle`) boxes the one it holds, which is the
- * object. A handle slot nothing filled (`mesh.material` of a mesh the loader
- * gave none) holds the handle type's default, `bbl::invalid_handle` (the
- * largest id), which names no engine object: undefined.
+ * object. A handle slot nothing filled holds the handle type's default,
+ * `bbl::invalid_handle` (the largest id), which names no engine object:
+ * undefined, or null as the handle says (`null_when_absent`).
  */
 template <typename T> [[nodiscard]] Value box_engine(T handle);
 
@@ -2977,7 +2981,7 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
         return detail::box_engine_union(handle);
     } else {
         if (!truthy_engine(handle))
-            return Value();
+            return detail::null_when_absent<T> ? Value(Null{}) : Value();
         return Value(EngineObject(std::move(handle)));
     }
 }
@@ -3116,10 +3120,13 @@ template <typename T> [[nodiscard]] inline bool is_engine(const Value& value) {
     return engine_handle_if<T>(value).has_value();
 }
 
-/** `engine_handle_if`'s handle; a TypeError for another value. */
+/** `engine_handle_if`'s handle, or its default for the null it stands for (`box_engine`'s inverse); a TypeError for another value. */
 template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const char* kind) {
     if (auto handle = engine_handle_if<T>(value))
         return *std::move(handle);
+    if constexpr (detail::null_when_absent<T>)
+        if (value.is<Null>())
+            return T{};
     throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
 }
 

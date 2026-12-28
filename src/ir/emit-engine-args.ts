@@ -398,6 +398,8 @@ export interface EngineSpelled {
         readonly handle: EngineObjectKind;
         readonly absent: "null" | "undefined";
     };
+    /** The `handle`'s sentinel is null (`handleHoldsNull`), not the absence of the place taking it. */
+    readonly holdsNull?: true;
     readonly value?: true;
     /** The JavaScript primitive a native field read yields, which emission converts to the held form. */
     readonly primitive?: "number" | "boolean" | "string";

@@ -984,13 +984,10 @@ struct TextureUvRecord {
     return box_engine(FileTexture{tex, tex.rgba_width, tex.rgba_height, 0});
 }
 
-/** A scene node's material read off its handle (boxed MaterialHandle if mesh, else undefined). */
+/** A scene node's material: a mesh's, null while it has none, else undefined. */
 [[nodiscard]] inline Value scene_node_material_value(Engine& engine, const SceneNodeHandle& node) {
-    if (const auto* mesh = std::get_if<MeshHandle>(&node)) {
-        const MaterialHandle mat = handle_at(engine.meshes, *mesh).material;
-        return mat.value == invalid_handle ? Value() : box_engine(mat);
-    }
-    return Value();
+    const auto* mesh = std::get_if<MeshHandle>(&node);
+    return mesh ? box_engine(handle_at(engine.meshes, *mesh).material) : Value();
 }
 
 /** Wrap a lowered IR `writeUniforms(data)` callback for `createCustomPostProcessTask`. */
