@@ -204,7 +204,6 @@ Run focused checks per unit. Run the full set only for final validation of a com
 | `npm run test:native` | Tests with subprocess/native helpers, excluding the shader integration suite |
 | `npm run test:shaders` | Refresh all registered scene outputs, then run tool-backed shader integration tests |
 | `npm run test:upstream` | API snapshot check (`api check`) plus 10 corpus, pinned-condition/loader, and IR compiler tests |
-| `npm run test:scenes` | Scene sweep; interaction checks remain separate (`scene check <id>`) |
 
 Focused suites accept `-- --list`, `-- --test-concurrency N`, and `-- --test-name-pattern pattern`.
 Their test-file sets partition `npm test`; fast/native selection follows imports through local test helpers.
@@ -223,7 +222,8 @@ npm run lint:cpp -- demos --generated --backend both
 node dist/src/scene-command.js neutrality <saved-baseline-directory>
 ```
 
-- `npm run sweep`: about 20 minutes warm, hours cold. A new worktree starts cold.
+- `npm run sweep`: about 20 minutes warm, hours cold. A new worktree starts cold. Interaction checks are separate
+  (`scene check <id>`).
 - Simplify covers the full diff. Write the record (`npm run simplify:record`, content-hashed in `artifacts/reviews/`)
   after applying findings; source changes invalidate it.
 - `npm run status:verify` checks published values, registry names and canvas-only pairs against saved reports.
