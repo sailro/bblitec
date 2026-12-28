@@ -6537,3 +6537,41 @@ console.log(counter.n, sub.n);`;
     const { cpp } = compileIrSource(source, { fileName: "entry-shape.ts" });
     return expectNodeOutput(t, "entry-shape", cpp, source);
 });
+
+test("runs a class's method on the object it is copied to, as Node does", async (t) => {
+    const source = `class Counter {
+    n = 3;
+    add(k: number): number { return this ? this.n + k : -1; }
+    hit(): void { this.n++; }
+    arrow(): () => number { return () => this.n; }
+    async later(): Promise<number> { await null; return this.n; }
+    *each(): Generator<number> { yield this.n; }
+}
+class Sub extends Counter { override n = 4; }
+class Holder { n = 50; add: (k: number) => number = counter.add; }
+class Hidden { #x = 1; x(): number { return this.#x; } }
+interface Adds { n: number; add(k: number): number }
+const run = (adds: Adds): number => adds.add(1);
+const make = (add: (k: number) => number): Adds => ({ n: 60, add });
+const counter = new Counter();
+const copy = { n: 100, add: counter.add, hit: counter.hit, arrow: counter.arrow, later: counter.later, each: counter.each };
+copy.hit();
+console.log(copy.add(2), copy.arrow()(), [...copy.each()][0], counter.n);
+const { add } = counter;
+console.log(add(1), { n: 2, add }.add(1), make(add).add(1), new Holder().add(1), run(counter), run(copy));
+console.log({ n: 70, add: new Sub().add }.add(1), add.call({ n: 5 } as Counter, 1), add.bind({ n: 6 } as Counter)(1));
+const optional: { n: number; add?: (k: number) => number } = { n: 80 };
+optional.add = counter.add;
+console.log(optional.add?.(1));
+const shapes = new Map<string, Adds>([["class", counter], ["copy", { n: 90, add: counter.add }]]);
+for (const [name, adds] of shapes) console.log(name, adds.add(1));
+const table: { a: (k: number) => number; b: (k: number) => number; n: number } = { a: counter.add, b: (k) => k, n: 7 };
+for (const key of ["a", "b"] as const) console.log(table[key](1));
+const list = [counter.add];
+console.log(list[0]!(1), list.map((each) => each(1)));
+const hidden = { x: new Hidden().x };
+try { console.log(hidden.x()); } catch (error) { console.log(error instanceof TypeError); }
+void copy.later().then((n) => console.log(n));`;
+    const { cpp } = compileIrSource(source, { fileName: "copied-method.ts" });
+    return expectNodeOutput(t, "copied-method", cpp, source, { settled: true });
+});

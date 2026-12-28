@@ -3044,6 +3044,7 @@ export function solveStorageFlow(
                             const held = new FlowNode();
                             add(held, method);
                             release(held);
+                            add(result, method);
                             markUnknown(result);
                         }
                     } else if (isDictionarySite(allocation)) {

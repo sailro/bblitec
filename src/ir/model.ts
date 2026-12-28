@@ -205,6 +205,12 @@ export function classMethod(
     return undefined;
 }
 
+/** Whether `cls` is `base` or a class extending it. */
+export function extendsClass(cls: IrClass | undefined, base: IrClass): boolean {
+    for (let up = cls; up; up = up.base) if (up === base) return true;
+    return false;
+}
+
 /**
  * The method an instance of `cls` runs for `name` wherever it is called:
  * its class's (`classMethod`), where no class extending it, nor an

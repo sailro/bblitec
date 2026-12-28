@@ -389,6 +389,8 @@ class Frontend {
     private readonly functionValues = new Set<ts.Node>();
     /** The names of the methods and function properties that read their own `this`; undefined, one no name tells. */
     private readonly thisReaders = new Set<string | undefined>();
+    /** The names of the members a program reads as values, not only calls. */
+    private readonly readMembers = new Set<string>();
     /** `let` bindings of `for` heads: one binding per iteration, which a capturing closure would observe. */
     private readonly loopHeadLocals: { local: IrLocal; node: ts.Node }[] = [];
     /** The labels a `for` lowered per iteration jumps to: its loop's (break) and its body's (continue). */
@@ -957,6 +959,36 @@ class Frontend {
         return symbol ? this.moduleNamespaceObject(node, symbol) : undefined;
     }
 
+    /** The name of the member `node` reads as a value (`c.m` in `{ m: c.m }`, `const { m } = c`), neither calling it, storing it nor reading a member of it. */
+    private memberRead(node: ts.Node): string | undefined {
+        if (ts.isBindingElement(node)) {
+            const name = node.propertyName ?? node.name;
+            return ts.isObjectBindingPattern(node.parent) &&
+                (ts.isIdentifier(name) || ts.isStringLiteralLike(name))
+                ? name.text
+                : undefined;
+        }
+        if (!isMemberAccess(node) || directCallOf(node)) return undefined;
+        const outer = outermostWrapper(node);
+        const { parent } = outer;
+        if (
+            (isMemberAccess(parent) && parent.expression === outer) ||
+            (ts.isBinaryExpression(parent) &&
+                parent.left === outer &&
+                parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+        )
+            return undefined;
+        return this.namedMember(node)?.name;
+    }
+
+    /** Whether the program reads a method that reads its `this` as a value: an array or a key of another name may then hold it. */
+    private movesThisReader(): boolean {
+        return (this.thisReaderMoved ??= [...this.readMembers].some((name) =>
+            this.thisReaders.has(name),
+        ));
+    }
+    private thisReaderMoved: boolean | undefined;
+
     /** Every function a program file reads as a value by its declared name (`xs.map(f)`), not only calls. */
     private findFunctionValues(file: ts.SourceFile): void {
         for (const node of sourceFileNodes(file)) {
@@ -981,6 +1013,8 @@ class Frontend {
                         : undefined,
                 );
             }
+            const read = this.memberRead(node);
+            if (read !== undefined) this.readMembers.add(read);
             // A namespace's member read as a value (`export const clone =
             // vec4.clone`) reads the function it names.
             if (
@@ -4072,7 +4106,8 @@ class Frontend {
         if (
             names === undefined ||
             names.size === 0 ||
-            this.thisReaders.has(undefined)
+            this.thisReaders.has(undefined) ||
+            this.movesThisReader()
         )
             return false;
         const receiver = this.checker.getNonNullableType(
@@ -4206,7 +4241,8 @@ class Frontend {
                 optional: false,
             };
         if (
-            callsArrayElement(this.checker, callee) ||
+            (callsArrayElement(this.checker, callee) &&
+                !this.movesThisReader()) ||
             this.callsThisFreeMember(callee)
         )
             return {

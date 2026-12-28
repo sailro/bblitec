@@ -13,6 +13,7 @@ import {
 import {
     assertedPresent,
     classMethod,
+    extendsClass,
     EQUALITY_OPERATORS,
     type IrArgument,
     type IrCallee,
@@ -1906,6 +1907,8 @@ export function analyzeNativeAllocations(
         for (const each of held) {
             if (
                 !isFunction(each) ||
+                // A class's method held as a value is no closure.
+                each.owner !== undefined ||
                 each.generator ||
                 each.parameters.some((p) => p.rest) ||
                 nonFieldClosures.has(each)
@@ -1998,20 +2001,10 @@ export function analyzeNativeAllocations(
                     const methodName = [...ownerClass.methods.entries()].find(
                         ([, m]) => m === target.fn,
                     )?.[0];
-                    const inheritsTarget = (cls: IrClass): boolean => {
-                        for (
-                            let cur: IrClass | undefined = cls;
-                            cur;
-                            cur = cur.base
-                        ) {
-                            if (cur === ownerClass) return true;
-                        }
-                        return false;
-                    };
                     if (
                         methodName !== undefined &&
                         program.classes
-                            .filter(inheritsTarget)
+                            .filter((cls) => extendsClass(cls, ownerClass))
                             .every(
                                 (cls) =>
                                     !openLayouts.has(cls.layout) &&
@@ -2759,6 +2752,22 @@ export function analyzeNativeAllocations(
                     escapeUnboxable(slot, why);
             else if (isElementSite(each)) escapeUnboxable(each.element, why);
         });
+    // A class's method called on another object than its class's instances (a
+    // literal it is copied to, `call`): its `this`, one parameter for every
+    // call, takes any object.
+    for (const [method, objects] of receivers) {
+        const { owner } = method;
+        if (
+            !owner ||
+            objects.values.every(
+                (each) => isLayout(each) && extendsClass(each.class, owner),
+            )
+        )
+            continue;
+        const why = `the \`this\` of ${method.name} (${site(method.declaration)}), called on another object`;
+        escape(owner.layout, why);
+        boxHeld(objects, why);
+    }
     for (const [value, why] of genericUses) useGenerically(value, why);
     for (const [value, why] of libraryCallbacks)
         boxContents(nodes.get(value), why);
