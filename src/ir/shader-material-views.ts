@@ -1373,11 +1373,12 @@ function collectUnconditionalWeakMapVariants(
 }
 
 /** Recognizes a pure 1-statement wrapper `return weakMap.get(param)` / `return weakMap.has(param)`. */
-function pureWeakMapLookupWrapper(
+export function pureWeakMapLookupWrapper(
     callee: IrFunction,
     weakMaps: ReadonlyMap<IrLocal, IrExpression>,
 ):
     | {
+          readonly map: IrLocal;
           readonly decl: ts.Declaration;
           readonly kind: "get" | "has";
           readonly paramIndex: number;
@@ -1411,6 +1412,7 @@ function pureWeakMapLookupWrapper(
     const decl = recv.local.declaration as ts.Declaration | undefined;
     if (!decl) return undefined;
     return {
+        map: recv.local,
         decl,
         kind: expr.callee.name === "WeakMap.prototype.has" ? "has" : "get",
         paramIndex,

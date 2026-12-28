@@ -43,6 +43,7 @@ import {
     objectField,
     passedArguments,
     pathMember,
+    rewriteBlocks,
     settledTest,
     unview,
     UNKNOWN_AT_GENERATION,
@@ -69,6 +70,7 @@ import {
 } from "./shader-builders.js";
 import {
     moduleScopeWeakMaps,
+    pureWeakMapLookupWrapper,
     weakMapSetSites,
     type WeakMapSetSite,
 } from "./shader-material-views.js";
@@ -6252,7 +6254,7 @@ function substituteRecipeAccesses(
         }
         return e;
     };
-    const sub = (e: IrExpression): IrExpression => {
+    return rewriter((e) => {
         const at = unview(e);
         if (at.kind === "property") {
             const obj = unview(at.object);
@@ -6289,79 +6291,8 @@ function substituteRecipeAccesses(
                 }
             }
         }
-        switch (e.kind) {
-            case "view":
-                return { ...e, value: sub(e.value) };
-            case "property":
-                return { ...e, object: sub(e.object) };
-            case "optional-chain":
-                return { ...e, value: sub(e.value) };
-            case "element":
-                return { ...e, object: sub(e.object), index: sub(e.index) };
-            case "unary":
-                return { ...e, operand: sub(e.operand) };
-            case "binary":
-                return { ...e, left: sub(e.left), right: sub(e.right) };
-            case "logical":
-                return { ...e, left: sub(e.left), right: sub(e.right) };
-            case "conditional":
-                return {
-                    ...e,
-                    test: sub(e.test),
-                    then: sub(e.then),
-                    otherwise: sub(e.otherwise),
-                };
-            case "array":
-                return {
-                    ...e,
-                    elements: e.elements.map((el) => ({
-                        ...el,
-                        value: sub(el.value),
-                    })),
-                };
-            case "object":
-                return { ...e, fields: e.fields.map((f) => sub(f)) };
-            case "object-members":
-                return {
-                    ...e,
-                    members: e.members.map((m) =>
-                        m.kind === "field" || isCopy(m)
-                            ? { ...m, value: sub(m.value) }
-                            : m,
-                    ),
-                };
-            case "template":
-                return { ...e, values: e.values.map((v) => sub(v)) };
-            case "tagged-template":
-                return {
-                    ...e,
-                    callee:
-                        e.callee.kind === "intrinsic" && e.callee.receiver
-                            ? { ...e.callee, receiver: sub(e.callee.receiver) }
-                            : e.callee.kind === "value"
-                              ? { ...e.callee, value: sub(e.callee.value) }
-                              : e.callee,
-                    values: e.values.map((v) => sub(v)),
-                };
-            case "call":
-                return {
-                    ...e,
-                    callee:
-                        e.callee.kind === "intrinsic" && e.callee.receiver
-                            ? { ...e.callee, receiver: sub(e.callee.receiver) }
-                            : e.callee.kind === "value"
-                              ? { ...e.callee, value: sub(e.callee.value) }
-                              : e.callee,
-                    arguments: e.arguments.map((a) => ({
-                        ...a,
-                        value: sub(a.value),
-                    })),
-                };
-            default:
-                return { ...e };
-        }
-    };
-    return sub(expr);
+        return undefined;
+    }).expression(expr);
 }
 
 /**
@@ -6390,43 +6321,21 @@ function weakMapLookupOf(
         }
     }
     const getter = resolveDirectCallee(call);
-    if (
-        getter &&
-        !getter.async &&
-        !getter.generator &&
-        getter.parameters.length === 1 &&
-        !getter.parameters[0]!.rest &&
-        call.arguments.length === 1 &&
-        getter.body.statements.length === 1 &&
-        getter.body.statements[0]!.kind === "return" &&
-        getter.body.statements[0].value
-    ) {
-        const ret = unview(getter.body.statements[0].value);
-        if (
-            ret.kind === "call" &&
-            ret.callee.kind === "intrinsic" &&
-            ret.callee.name === "WeakMap.prototype.get" &&
-            ret.callee.receiver &&
-            ret.arguments.length === 1 &&
-            !ret.arguments[0]!.spread
-        ) {
-            const recv = unview(ret.callee.receiver);
-            const arg = unview(ret.arguments[0]!.value);
-            if (
-                recv.kind === "local" &&
-                weakMaps.has(recv.local) &&
-                arg.kind === "local" &&
-                arg.local === getter.parameters[0]!.local
-            ) {
-                return {
-                    mapLocal: recv.local,
-                    keyExpr: call.arguments[0]!.value,
-                };
-            }
-        }
-    }
-    return undefined;
+    const lookup =
+        getter?.parameters.length === 1 && call.arguments.length === 1
+            ? pureWeakMapLookupWrapper(getter, weakMaps)
+            : undefined;
+    return lookup?.kind === "get"
+        ? { mapLocal: lookup.map, keyExpr: call.arguments[0]!.value }
+        : undefined;
 }
+
+/** The `WeakMap` methods that set no key. */
+const WEAK_MAP_READS: ReadonlySet<string> = new Set([
+    "WeakMap.prototype.get",
+    "WeakMap.prototype.has",
+    "WeakMap.prototype.delete",
+]);
 
 /**
  * Specializes `createShaderMaterial` creations whose options come from a
@@ -6439,13 +6348,33 @@ function splitWeakMapRecipeCreations(
     reads: AccessorReads,
     forwardingSites: ReadonlyMap<IrFunction, ForwardedCallSiteInfo>,
 ): void {
-    // 1. Collect module-scope WeakMap locals declared in `program.entry`.
+    // 1. Collect module-scope WeakMap locals declared in `program.entry`,
+    // each of whose reads calls a method of it: no alias sets another key.
     const weakMaps = moduleScopeWeakMaps(program);
+    if (weakMaps.size === 0) return;
+    const setSites = weakMapSetSites(program, weakMaps);
+    const setCalls = new Set(setSites.map((site) => site.call));
+    const receivers = new Set<IrExpression>();
+    const aliased = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                expression.callee.receiver &&
+                (WEAK_MAP_READS.has(expression.callee.name) ||
+                    setCalls.has(expression))
+            )
+                receivers.add(unview(expression.callee.receiver));
+            else if (expression.kind === "local" && !receivers.has(expression))
+                aliased.add(expression.local);
+        });
+    for (const local of aliased) weakMaps.delete(local);
     if (weakMaps.size === 0) return;
 
     // 2. Collect all `WeakMap.prototype.set` calls per WeakMap local.
     const setsByMap = new Map<IrLocal, WeakMapSetSite[]>();
-    for (const setSite of weakMapSetSites(program, weakMaps)) {
+    for (const setSite of setSites) {
         let list = setsByMap.get(setSite.mapLocal);
         if (!list) setsByMap.set(setSite.mapLocal, (list = []));
         list.push(setSite);
@@ -6511,31 +6440,17 @@ function splitWeakMapRecipeCreations(
                     { spread: false, value: siteValue },
                 ],
             };
-            const insertAfterSet = (block: IrBlock): void => {
-                for (let i = 0; i < block.statements.length; i++) {
-                    const stmt = block.statements[i]!;
-                    if (
-                        stmt.kind === "expression" &&
-                        unview(stmt.value) === setSite.call
-                    ) {
-                        block.statements.splice(i + 1, 0, {
-                            kind: "expression",
-                            value: recordCall,
-                        });
-                        return;
-                    }
-                    if (stmt.kind === "if") {
-                        insertAfterSet(stmt.then);
-                        if (stmt.otherwise) insertAfterSet(stmt.otherwise);
-                    } else if (
-                        stmt.kind === "block" ||
-                        stmt.kind === "labeled"
-                    ) {
-                        insertAfterSet(stmt.body);
-                    }
-                }
-            };
-            insertAfterSet(setSite.fn.body);
+            // The key records its site, then its recipe, wherever the call stands.
+            rewriteFunction(setSite.fn, (expression) =>
+                expression === setSite.call
+                    ? {
+                          node: expression.node,
+                          type: expression.type,
+                          kind: "sequence",
+                          expressions: [recordCall, expression],
+                      }
+                    : undefined,
+            );
         }
         siteMaps.set(mapLocal, siteMapLocal);
         return siteMapLocal;
@@ -6548,6 +6463,7 @@ function splitWeakMapRecipeCreations(
         const replacements = new Map<
             IrExpression,
             {
+                readonly recipeLocal: IrLocal;
                 readonly siteLocal: IrLocal;
                 readonly mapLocal: IrLocal;
                 readonly keyExpr: IrExpression;
@@ -6584,12 +6500,22 @@ function splitWeakMapRecipeCreations(
             walker((inner) => {
                 if (recipeMatch || inner.kind !== "local") return;
                 const found = weakMapLookupOf(inner.local, weakMaps);
-                if (found) recipeMatch = { recipeLocal: inner.local, ...found };
+                if (
+                    found &&
+                    inner.local.function === fn &&
+                    !hasEffects(found.keyExpr, reads)
+                )
+                    recipeMatch = { recipeLocal: inner.local, ...found };
             }).expression(optionsArg);
             if (!recipeMatch) return;
 
             const setSites = setsByMap.get(recipeMatch.mapLocal);
-            if (!setSites || setSites.length === 0) return;
+            if (
+                !setSites ||
+                setSites.length === 0 ||
+                setSites.some((site) => hasEffects(site.keyExpr, reads))
+            )
+                return;
 
             interface RecipeEntry {
                 readonly recipeExpr: IrExpression;
@@ -6848,6 +6774,7 @@ function splitWeakMapRecipeCreations(
 
             if (!allOk || arms.length === 0) return;
             replacements.set(expression, {
+                recipeLocal: recipeMatch.recipeLocal,
                 siteLocal,
                 mapLocal: recipeMatch.mapLocal,
                 keyExpr: recipeMatch.keyExpr,
@@ -6888,39 +6815,13 @@ function splitWeakMapRecipeCreations(
                     ],
                 },
             };
-            const insertBeforeTarget = (block: IrBlock): boolean => {
-                for (let i = 0; i < block.statements.length; i++) {
-                    const stmt = block.statements[i]!;
-                    let contains = false;
-                    walker((e) => {
-                        if (e === targetExpr) contains = true;
-                    }).block({ statements: [stmt] });
-                    if (!contains) continue;
-                    if (stmt.kind === "if") {
-                        if (insertBeforeTarget(stmt.then)) return true;
-                        if (
-                            stmt.otherwise &&
-                            insertBeforeTarget(stmt.otherwise)
-                        )
-                            return true;
-                    } else if (
-                        stmt.kind === "block" ||
-                        stmt.kind === "labeled"
-                    ) {
-                        if (insertBeforeTarget(stmt.body)) return true;
-                    } else if (
-                        stmt.kind === "loop" ||
-                        stmt.kind === "for-of" ||
-                        stmt.kind === "for-in"
-                    ) {
-                        if (insertBeforeTarget(stmt.body)) return true;
-                    }
-                    block.statements.splice(i, 0, lookupDecl);
-                    return true;
-                }
-                return false;
-            };
-            insertBeforeTarget(fn.body);
+            // The site is read where the recipe is.
+            rewriteBlocks(fn.body, (statement) =>
+                statement.kind === "declare" &&
+                statement.local === rep.recipeLocal
+                    ? [statement, lookupDecl]
+                    : undefined,
+            );
         }
 
         rewriteFunction(fn, (expression) => {
