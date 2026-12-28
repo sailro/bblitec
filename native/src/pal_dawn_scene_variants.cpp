@@ -238,11 +238,12 @@ WGPUBindGroup overlay_frame_group(DawnState& state, DawnState::OverlayFrame& ove
 void write_pinned_geometry_prologue(DawnState& state, const Scene& scene, const Engine& engine,
                                     const CameraRecord& camera, const GeometryTaskOptions& task,
                                     DawnGeometryTask& geometry,
-                                    const std::array<float, 16>& geometry_matrix) {
-    pinned_geometry_frame_group(state);
+                                    const std::array<float, 16>& geometry_matrix,
+                                    WGPUBuffer lights) {
+    geometry_pinned_frame_group(state, geometry, lights);
     const upstream::SceneUniforms scene_block =
         pinned_scene_block(scene, engine, camera, geometry_matrix);
-    DawnGpuDevice{state.queue}.write_buffer(state.pinned_geometry_scene_uniforms, 0, &scene_block,
+    DawnGpuDevice{state.queue}.write_buffer(geometry.pinned_scene_uniforms, 0, &scene_block,
                                             sizeof(scene_block));
     if (!geometry.pinned_geometry_params) {
         WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -995,7 +996,7 @@ void write_pinned_draw_blocks(DawnState& state, const Scene& scene, const Engine
     draw_state.material_upload = upload;
 }
 
-void write_pinned_geometry_task(DawnState& state, const Scene& scene, const Engine& engine,
+void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene, const Engine& engine,
                                 const FrameTaskRecord& task, DawnGeometryTask& geometry,
                                 const upstream::RenderDrawLists& draw_lists) {
     for (const auto* list : {&draw_lists.opaque, &draw_lists.transparent}) {
@@ -1003,7 +1004,7 @@ void write_pinned_geometry_task(DawnState& state, const Scene& scene, const Engi
             if (draw.item.material_kind != upstream::RenderMaterialKind::pbr) {
                 continue;
             }
-            if (draw.item_index >= state.meshes.size())
+            if (draw.item_index >= meshes.size())
                 continue;
             pal::PinnedVariantKey geometry_key;
             const std::size_t variant = pinned_variant_for_draw(
@@ -1017,7 +1018,7 @@ void write_pinned_geometry_task(DawnState& state, const Scene& scene, const Engi
                                 geometry_key, static_cast<std::size_t>(task.geometry.shader_index)))
                                .c_str());
             }
-            DawnMesh& mesh = state.meshes[draw.item_index];
+            DawnMesh& mesh = meshes[draw.item_index];
             // The palettes the variant's vertex stage reads, streamed before its
             // group is built, as the colour pass streams them: a task may draw
             // a deforming mesh no colour pass does.
@@ -1461,7 +1462,7 @@ void write_standard_draw_blocks(DawnState& state, const Scene& scene, const Engi
     material_state.material_upload = upload;
 }
 
-void write_standard_geometry_task(DawnState& state, const Scene& scene, const Engine& engine,
+void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene, const Engine& engine,
                                   const FrameTaskRecord& task, DawnGeometryTask& geometry,
                                   const upstream::RenderDrawLists& draw_lists) {
     for (const auto* list : {&draw_lists.opaque, &draw_lists.transparent}) {
@@ -1469,7 +1470,7 @@ void write_standard_geometry_task(DawnState& state, const Scene& scene, const En
             if (draw.item.material_kind != upstream::RenderMaterialKind::standard) {
                 continue;
             }
-            if (draw.item_index >= state.meshes.size())
+            if (draw.item_index >= meshes.size())
                 continue;
             const std::size_t variant = standard_variant_for_draw(
                 scene, engine, draw, static_cast<std::size_t>(task.geometry.shader_index));
@@ -1480,7 +1481,7 @@ void write_standard_geometry_task(DawnState& state, const Scene& scene, const En
                             standard_variant_request(scene, engine, draw))
                                .c_str());
             }
-            DawnMesh& mesh = state.meshes[draw.item_index];
+            DawnMesh& mesh = meshes[draw.item_index];
 #if BBLITE_STANDARD_SKELETON
             if (upstream::standard_variant_skeleton(upstream::standard_variants[variant])) {
                 write_pinned_bone_texture(state, mesh, handle_at(engine.meshes, draw.item.mesh));
@@ -2499,7 +2500,7 @@ void write_node_mesh_block(DawnState& state, const upstream::NodeMeshUniforms& b
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_NODE_VARIANTS > 0 &&                    \
     BBLITE_NODE_GEOMETRY_VARIANTS > 0
-void write_node_geometry_task(DawnState& state, NodeMeshBlockCache& mesh_blocks, const Scene& scene,
+void write_node_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, NodeMeshBlockCache& mesh_blocks, const Scene& scene,
                               const Engine& engine, const FrameTaskRecord& task,
                               DawnGeometryTask& geometry,
                               const upstream::RenderDrawLists& draw_lists) {
@@ -2508,11 +2509,11 @@ void write_node_geometry_task(DawnState& state, NodeMeshBlockCache& mesh_blocks,
             if (draw.item.material_kind != upstream::RenderMaterialKind::node) {
                 continue;
             }
-            if (draw.item_index >= state.meshes.size())
+            if (draw.item_index >= meshes.size())
                 continue;
             const std::size_t geometry_variant = pal::require_node_geometry_variant(
                 draw.item.shader_variant, static_cast<std::size_t>(task.geometry.shader_index));
-            DawnMesh& mesh = state.meshes[draw.item_index];
+            DawnMesh& mesh = meshes[draw.item_index];
             DawnDrawState& draw_state =
                 ensure_node_geometry_draw_buffers(state, mesh, geometry_variant);
             write_node_mesh_block(

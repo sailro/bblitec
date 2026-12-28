@@ -2086,7 +2086,8 @@ public:
                             write_pinned_geometry_prologue(state, graph_scene, engine,
                                                            *geometry_pass.camera, task.geometry,
                                                            handle_at(state.geometry_tasks, handle),
-                                                           geometry_pass.matrices.view_projection);
+                                                           geometry_pass.matrices.view_projection,
+                                                           graph_lights);
                         }
 #endif
 #if BBLITE_STANDARD_VARIANTS > 0 || BBLITE_GEOMETRY_VELOCITY
@@ -2108,13 +2109,13 @@ public:
                         // each draw's mesh and material blocks against the MRT
                         // variant the selector table keys on this task.
                         write_pinned_geometry_task(
-                            state, graph_scene, engine, task,
+                            state, *pass_meshes, graph_scene, engine, task,
                             handle_at(state.geometry_tasks, handle),
                             handle_at(state.render_tasks, handle).draw_lists);
 #endif
 #if BBLITE_STANDARD_VARIANTS > 0
                         write_standard_geometry_task(
-                            state, graph_scene, engine, task,
+                            state, *pass_meshes, graph_scene, engine, task,
                             handle_at(state.geometry_tasks, handle),
                             handle_at(state.render_tasks, handle).draw_lists);
 #endif
@@ -2122,7 +2123,7 @@ public:
                         // The node family's own MRT arm, third and last: the
                         // view composed for this task, its mesh block and the
                         // group carrying the task's gpUniforms.
-                        write_node_geometry_task(state, node_mesh_blocks, graph_scene, engine, task,
+                        write_node_geometry_task(state, *pass_meshes, node_mesh_blocks, graph_scene, engine, task,
                                                  handle_at(state.geometry_tasks, handle),
                                                  handle_at(state.render_tasks, handle).draw_lists);
 #endif
@@ -3769,7 +3770,7 @@ public:
                                                                     samples, true, &task, false,
                                                                     invalid_handle, geometry_target,
                                                                     draw.item.alpha_to_coverage),
-                                            bound_pipeline, pinned_geometry_frame_group(state),
+                                            bound_pipeline, geometry.pinned_frame_group,
                                             draw_state_it->second.group, mesh.vertices,
                                             pinned_streams, mesh.indices, mesh.index_count);
                                         continue;
@@ -3809,7 +3810,7 @@ public:
                                                 state, variant, draw.pipeline, samples, true, false,
                                                 &task, false, invalid_handle, geometry_target,
                                                 draw.item.alpha_to_coverage),
-                                            bound_pipeline, pinned_geometry_frame_group(state),
+                                            bound_pipeline, geometry.pinned_frame_group,
                                             draw_state_it->second.group, mesh.vertices,
                                             standard_streams, mesh.indices, mesh.index_count);
                                         continue;
@@ -3845,7 +3846,7 @@ public:
                                                 samples, true, false, pal::NodeCasterKind::none,
                                                 invalid_handle, &task, geometry_variant,
                                                 geometry_target),
-                                            bound_pipeline, pinned_geometry_frame_group(state),
+                                            bound_pipeline, geometry.pinned_frame_group,
                                             draw_state_it->second.group,
                                             // A node graph reads the baked
                                             // vertices under the identity world,

@@ -739,6 +739,11 @@ struct DawnGeometryTask {
     // The pin's gpUniforms for the task's MRT arms: previous-frame
     // view-projection and the camera near/far.
     DawnBuffer pinned_geometry_params;
+    // The task's own scene block and group 0: two tasks of one submission
+    // project through their own camera, aspect and jitter, and a queue write
+    // lands before the whole command buffer runs.
+    DawnBuffer pinned_scene_uniforms;
+    DawnBindGroup pinned_frame_group;
     std::array<float, 16> previous_view_projection{};
     bool has_previous_view_projection = false;
     /** The task's renderables' velocity state (`PinnedVelocityHistory`). */
@@ -1415,11 +1420,6 @@ struct DawnState : DawnDevice {
     // Standard composed families through the same group-0 layout.
     WGPUBuffer pinned_scene_uniforms = nullptr;
     WGPUBuffer pinned_lights_uniforms = nullptr;
-    // The geometry tasks' scene block: the same struct written for a
-    // task's own camera and aspect, sharing the lights buffer through its
-    // own group 0.
-    WGPUBuffer pinned_geometry_scene_uniforms = nullptr;
-    WGPUBindGroup pinned_geometry_frame_group = nullptr;
     // One swapchain overlay layer's own group 0. A layer is a second
     // scene: its lights are not the base scene's, so unlike a render
     // task it needs its own lights buffer beside its own scene block --
@@ -1566,8 +1566,9 @@ struct DawnState : DawnDevice {
                 continue;
             render_targets[index] = {};
         }
-        // A task's own history (velocity, previous view-projection) outlives
-        // its attachments, as the pin's task outlives a `record()`.
+        // A task's own history (velocity, previous view-projection) and its
+        // uniform blocks, which the meshes' geometry groups bind, outlive its
+        // attachments, as the pin's task outlives a `record()`.
         for (DawnGeometryTask& task : geometry_tasks) {
             task.colors.clear();
             task.color_views.clear();
@@ -1575,7 +1576,6 @@ struct DawnState : DawnDevice {
             task.sampled_views.clear();
             task.depth = {};
             task.depth_view = {};
-            task.pinned_geometry_params = {};
         }
 #if BBLITE_HAS_POST_PROCESS
         // The pass's pipeline and bind group name the attachments the graph
@@ -2102,8 +2102,10 @@ struct DawnState : DawnDevice {
         // backend tears down layout-owned binding metadata eagerly, so a
         // bind group dropped after its layout can dereference freed state.
 #if BBLITE_PINNED_MATERIALS
-        if (pinned_geometry_frame_group) {
-            wgpuBindGroupRelease(pinned_geometry_frame_group);
+        for (DawnGeometryTask& task : geometry_tasks) {
+            task.pinned_frame_group.reset();
+            task.pinned_scene_uniforms.reset();
+            task.pinned_geometry_params.reset();
         }
         if (pinned_frame_group)
             wgpuBindGroupRelease(pinned_frame_group);
@@ -2119,9 +2121,6 @@ struct DawnState : DawnDevice {
             }
         }
         overlay_frames.clear();
-        if (pinned_geometry_scene_uniforms) {
-            wgpuBufferRelease(pinned_geometry_scene_uniforms);
-        }
         if (pinned_lights_uniforms) {
             wgpuBufferRelease(pinned_lights_uniforms);
         }
@@ -2691,11 +2690,12 @@ void restore_temporal_source_buffer(DawnState& state, FrameTaskRecord& source, D
  */
 WGPUBindGroup overlay_frame_group(DawnState& state, DawnState::OverlayFrame& overlay);
 
-/** Group 0 for the geometry tasks: their scene block beside the shared
- *  lights buffer, in the same layout as the main frame group. */
-inline WGPUBindGroup pinned_geometry_frame_group(DawnState& state) {
-    return pinned_frame_group_over(state, state.pinned_geometry_scene_uniforms,
-                                   state.pinned_geometry_frame_group, "pinned geometry frame");
+/** Group 0 for one geometry task: its scene block beside its scene's lights,
+ *  in the same layout as the main frame group. `lights` is null for the base scene. */
+inline WGPUBindGroup geometry_pinned_frame_group(DawnState& state, DawnGeometryTask& geometry,
+                                                 WGPUBuffer lights) {
+    return pinned_frame_group_over(state, geometry.pinned_scene_uniforms,
+                                   geometry.pinned_frame_group, "pinned geometry frame", lights);
 }
 
 /**
@@ -2711,7 +2711,8 @@ inline WGPUBindGroup pinned_geometry_frame_group(DawnState& state) {
                                                      const CameraRecord& camera,
                                                      const GeometryTaskOptions& task,
                                                      DawnGeometryTask& geometry,
-                                                     const std::array<float, 16>& geometry_matrix);
+                                                     const std::array<float, 16>& geometry_matrix,
+                                                     WGPUBuffer lights);
 
 #if BBLITE_PINNED_MATERIALS
 struct PinnedResource {
@@ -2842,12 +2843,13 @@ void write_pinned_draw_blocks(DawnState& state, const Scene& scene, const Engine
 /**
  * Writes one geometry task's pinned blocks for the frame.
  *
- * The shared geometry scene block carries the task's view-projection; the
+ * The task's scene block carries its view-projection; the
  * task's gpUniforms holds last frame's matrix (seeded with the current one)
  * and the camera's near/far; and every PBR draw's mesh and material blocks
  * are written against the MRT variant the selector table keys on this task.
  */
-void write_pinned_geometry_task(DawnState& state, const Scene& scene, const Engine& engine,
+void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                                const Scene& scene, const Engine& engine,
                                 const FrameTaskRecord& task, DawnGeometryTask& geometry,
                                 const upstream::RenderDrawLists& draw_lists);
 
@@ -3144,7 +3146,8 @@ void write_standard_draw_blocks(DawnState& state, const Scene& scene, const Engi
  * selector keys on the task index — so the per-variant map cannot mix
  * two tasks' groups.
  */
-[[maybe_unused]] void write_standard_geometry_task(DawnState& state, const Scene& scene,
+[[maybe_unused]] void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                                                   const Scene& scene,
                                                    const Engine& engine,
                                                    const FrameTaskRecord& task,
                                                    DawnGeometryTask& geometry,
