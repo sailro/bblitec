@@ -3,6 +3,7 @@
 #include "pal_gpu_ui.hpp"
 #include "pal_gpu_ui_filter.hpp"
 #include "pal_ui_filter.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_shared.hpp"
 
 #include <deque>
@@ -238,20 +239,10 @@ struct UiFilterSdlResources {
             load_shader(device, "ui-filter.vert", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, "mainVertex");
         auto fragment = load_shader(device, "ui-filter.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1,
                                     "mainFragment");
-        SDL_GPUColorTargetDescription target{};
-        target.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-        SDL_GPUGraphicsPipelineCreateInfo info{};
-        info.vertex_shader = vertex.get();
-        info.fragment_shader = fragment.get();
-        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-        info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-        info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-        info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        info.target_info.color_target_descriptions = &target;
-        info.target_info.num_color_targets = 1;
-        pipeline = create_sdl_gpu_graphics_pipeline(device, vertex, &info);
-        if (!pipeline)
-            gpu_error("SDL_CreateGPUGraphicsPipeline UI filter");
+        const SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        pipeline = create_sdl_fullscreen_pipeline(device, vertex, fragment, {&format, 1},
+                                                  "SDL_CreateGPUGraphicsPipeline UI filter")
+                       .release();
     }
 };
 

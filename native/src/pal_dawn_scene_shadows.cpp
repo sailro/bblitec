@@ -5,6 +5,7 @@
 #include "pal_gpu_shadows.hpp"
 #include <bblite/features/has_pbr_renderer.hpp>
 
+#include "pal_dawn_fullscreen.hpp"
 #include "pal_dawn_scene.hpp"
 
 namespace bbl::pal {
@@ -81,31 +82,16 @@ DawnState::EsmBlur& ensure_esm_blur(DawnState& state, WGPUTextureView source,
     create_half(blur.blur_v, blur.blur_v_view);
 
     const std::string stem = "shadow-blur-" + std::to_string(esm_index);
-    DawnShaderModule vertex_module{load_wgsl_module(state, stem + ".vert")};
-    DawnShaderModule fragment_module{load_wgsl_module(state, stem + ".frag")};
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    // The one target `blurPipeline` declares, as the factory declared it.
-    target.format = esm_texture_format(resources.blur_target_format);
-    target.writeMask = WGPUColorWriteMask_All;
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = fragment_module;
-    fragment.entryPoint = {"main", WGPU_STRLEN};
-    fragment.targetCount = 1;
-    fragment.targets = &target;
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    // No explicit layout: the composed WGSL already declares the group, and
-    // taking the pipeline's own is what every other pass here does.
-    descriptor.vertex.module = vertex_module;
-    descriptor.vertex.entryPoint = {"main", WGPU_STRLEN};
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    descriptor.primitive.cullMode = WGPUCullMode_None;
-    descriptor.fragment = &fragment;
-    blur.pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-    if (!blur.pipeline)
-        dawn_error("ESM blur pipeline creation failed.");
+    const DawnShaderModule vertex_module{load_wgsl_module(state, stem + ".vert")};
+    const DawnShaderModule fragment_module{load_wgsl_module(state, stem + ".frag")};
+    // The one target `blurPipeline` declares, as the factory declared it. No
+    // explicit layout: the composed WGSL already declares the group.
+    const WGPUTextureFormat format = esm_texture_format(resources.blur_target_format);
+    blur.pipeline = create_dawn_fullscreen_pipeline(state.device, nullptr, {vertex_module, "main"},
+                                                    {fragment_module, "main"}, {&format, 1},
+                                                    "ESM blur pipeline")
+                        .release();
     blur.layout = wgpuRenderPipelineGetBindGroupLayout(blur.pipeline, 0);
-    vertex_module.reset();
-    fragment_module.reset();
 
     ensure_shadow_samplers(state);
     const auto bind = [&](WGPUBuffer& uniforms, WGPUBindGroup& group,

@@ -178,9 +178,9 @@ DawnSsrProgram build_dawn_ssr_program(WGPUDevice device, const std::string& frag
     program.group_layout = make_bgl(device, bgl_entries, label);
     program.pipeline_layout =
         create_dawn_pinned_pipeline_layout(device, program.group_layout, label);
-    program.pipeline =
-        create_dawn_fullscreen_pipeline(device, program.pipeline_layout, program.module,
-                                        vertex_entry, fragment_entry, {}, formats, label);
+    program.pipeline = create_dawn_fullscreen_pipeline(
+        device, program.pipeline_layout, {program.module, vertex_entry},
+        {program.module, fragment_entry}, formats, label);
     return program;
 }
 

@@ -9,7 +9,7 @@
 #include "pal_sdl_gpu_scene.hpp"
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_SCREEN_SPACE
-#include "pal_sdl_gpu_pinned_program.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #endif
 
 namespace bbl::pal {

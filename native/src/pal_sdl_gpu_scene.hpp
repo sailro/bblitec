@@ -1958,19 +1958,6 @@ inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint3
         a2c, state.pipeline_cache_mutex.get(), effective_no_discard);
 }
 
-#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \
-    BBLITE_DEPTH_RESOLVE_TASK || BBLITE_RENDERER_VOLUMETRIC_FOG
-/**
- * A single-sample fullscreen triangle, the pin's utility passes: into one colour target of
- * `format`, or with `depth` into a depth target of `format` alone, written under `always`.
- */
-SDL_GPUGraphicsPipeline* create_fullscreen_pipeline(SDL_GPUDevice* device,
-                                                    const PinnedStage& vertex,
-                                                    const PinnedStage& fragment,
-                                                    SDL_GPUTextureFormat format, const char* label,
-                                                    bool depth = false);
-#endif
-
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION
 /**
  * One grab pass (`blitToTransmission`, the depth grab's resolve): the

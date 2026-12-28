@@ -85,6 +85,10 @@ struct VolumetricFogGrid {
     return (std::min)(fog.max_distance, far_plane * diag);
 }
 
+/** The composite's blend: the scattered light over the scene dimmed by the transmittance. */
+inline constexpr BlendFactors fog_composite_blend{BlendFactor::one, BlendFactor::src_alpha,
+                                                  BlendFactor::zero, BlendFactor::one};
+
 [[nodiscard]] inline VolumetricFogGrid make_volumetric_fog_grid(const VolumetricFogRecord& fog,
                                                                 const CameraRecord& camera,
                                                                 std::uint32_t target_width,

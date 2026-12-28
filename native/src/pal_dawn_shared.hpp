@@ -13,6 +13,7 @@
 
 #include "pal_dawn_device.hpp"
 #include "pal_dawn_adapter.hpp"
+#include "pal_dawn_fullscreen.hpp"
 #include "pal_dawn_resources.hpp"
 #include "pal_owned_gpu_record.hpp"
 #include "pal_device_options.hpp"
@@ -1432,18 +1433,8 @@ inline WGPURenderPipeline mip_pipeline_for(WGPUDevice device, DawnMipGenerator& 
         mips.module = load_wgsl_module(device, "mip-blit.frag");
         mips.sampler = create_dawn_bilinear_sampler(device);
     }
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.vertex.module = mips.module;
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = format;
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = mips.module;
-    fragment.targetCount = 1;
-    fragment.targets = &color_target;
-    descriptor.fragment = &fragment;
-    DawnRenderPipeline pipeline{require_dawn_resource(
-        wgpuDeviceCreateRenderPipeline(device, &descriptor), "mip blit pipeline")};
+    DawnRenderPipeline pipeline = create_dawn_fullscreen_pipeline(
+        device, nullptr, {mips.module}, {mips.module}, {&format, 1}, "mip blit pipeline");
     const auto result = pipeline.get();
     mips.pipelines.emplace(format, std::move(pipeline));
     return result;

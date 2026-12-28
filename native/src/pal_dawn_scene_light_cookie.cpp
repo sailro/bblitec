@@ -6,6 +6,7 @@
 
 #if BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER && BBLITE_LIGHT_COOKIES
 
+#include "pal_dawn_fullscreen.hpp"
 #include "pal_dawn_scene.hpp"
 #include "pal_gpu_light_cookie.hpp"
 
@@ -31,29 +32,10 @@ struct DawnCachedCookieSource {
 };
 
 DawnRenderPipeline create_dawn_light_cookie_blit_pipeline(DawnState& state) {
-    DawnShaderModule mod{load_wgsl_module(state, "light-cookie-blit.frag")};
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    target.format = WGPUTextureFormat_RGBA8UnormSrgb;
-    target.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = mod;
-    frag.entryPoint = string_view("fs");
-    frag.targetCount = 1;
-    frag.targets = &target;
-
-    WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    desc.label = string_view("light-cookie-blit");
-    desc.vertex.module = mod;
-    desc.vertex.entryPoint = string_view("vs");
-    desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.multisample.count = 1;
-    desc.multisample.mask = 0xFFFFFFFFu;
-    desc.fragment = &frag;
-    DawnRenderPipeline pipe{wgpuDeviceCreateRenderPipeline(state.device, &desc)};
-    if (!pipe)
-        dawn_error("wgpuDeviceCreateRenderPipeline light-cookie-blit");
-    return pipe;
+    const DawnShaderModule module{load_wgsl_module(state, "light-cookie-blit.frag")};
+    const WGPUTextureFormat format = WGPUTextureFormat_RGBA8UnormSrgb;
+    return create_dawn_fullscreen_pipeline(state.device, nullptr, {module, "vs"}, {module, "fs"},
+                                           {&format, 1}, "light-cookie-blit");
 }
 
 } // namespace

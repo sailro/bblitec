@@ -9,6 +9,7 @@
 
 #if BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER && BBLITE_RENDERER_VOLUMETRIC_FOG
 
+#include "pal_dawn_fullscreen.hpp"
 #include "pal_dawn_scene.hpp"
 #include "pal_gpu_volumetric_fog.hpp"
 
@@ -88,39 +89,12 @@ DawnOwnedComputePipeline create_fog_compute_pipeline(DawnState& state, const std
 
 DawnRenderPipeline create_fog_composite_pipeline(DawnState& state, const std::string& stem,
                                                  std::uint32_t samples) {
-    DawnShaderModule mod{load_wgsl_module(state, stem)};
-    WGPUBlendState blend{};
-    blend.color.srcFactor = WGPUBlendFactor_One;
-    blend.color.dstFactor = WGPUBlendFactor_SrcAlpha;
-    blend.color.operation = WGPUBlendOperation_Add;
-    blend.alpha.srcFactor = WGPUBlendFactor_Zero;
-    blend.alpha.dstFactor = WGPUBlendFactor_One;
-    blend.alpha.operation = WGPUBlendOperation_Add;
-
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    target.format = WGPUTextureFormat_RGBA16Float;
-    target.blend = &blend;
-    target.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = mod;
-    frag.entryPoint = string_view("fs");
-    frag.targetCount = 1;
-    frag.targets = &target;
-
-    WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    desc.label = string_view("volumetric-fog-composite");
-    desc.vertex.module = mod;
-    desc.vertex.entryPoint = string_view("vs");
-    desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.multisample.count = (std::max)(1u, samples);
-    desc.multisample.mask = 0xFFFFFFFFu;
-    desc.fragment = &frag;
-    DawnRenderPipeline pipe{wgpuDeviceCreateRenderPipeline(state.device, &desc)};
-    if (!pipe) {
-        dawn_error("wgpuDeviceCreateRenderPipeline volumetric-fog-composite");
-    }
-    return pipe;
+    const DawnShaderModule module{load_wgsl_module(state, stem)};
+    const WGPUTextureFormat format = WGPUTextureFormat_RGBA16Float;
+    return create_dawn_fullscreen_pipeline(
+        state.device, nullptr, {module, "vs"}, {module, "fs"}, {&format, 1},
+        "volumetric-fog-composite",
+        {.samples = samples, .blend = blend_state_from(fog_composite_blend)});
 }
 
 struct DawnVolumetricFogInstance {

@@ -9,7 +9,7 @@
 #if BBLITE_HAS_SSAO
 #include "pal_sdl_gpu_canvas.hpp"
 #include "pal_sdl_gpu_compute_pipeline.hpp"
-#include "pal_sdl_gpu_pinned_program.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_timestamp.hpp"
 #include "pal_sdl_gpu_webgpu.hpp"
 

@@ -11,7 +11,7 @@
 
 #include "pal_gpu_volumetric_fog.hpp"
 #include "pal_sdl_gpu_compute_pipeline.hpp"
-#include "pal_sdl_gpu_pinned_program.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 #include <algorithm>
@@ -96,31 +96,10 @@ SdlFogCompositeProgram build_sdl_fog_composite(SDL_GPUDevice* device, const std:
     auto vs = load_shader(device, vstem, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
     auto fs = load_shader(device, fstem, SDL_GPU_SHADERSTAGE_FRAGMENT, prog.fragment_slots);
 
-    SDL_GPUColorTargetDescription target{};
-    target.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-    target.blend_state.enable_blend = true;
-    target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-    target.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-    target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-    target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
-    target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-    target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-    target.blend_state.color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
-                                          SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
-
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vs.get();
-    info.fragment_shader = fs.get();
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.multisample_state.sample_count = sample_count;
-    info.target_info.color_target_descriptions = &target;
-    info.target_info.num_color_targets = 1;
-    prog.pipeline = OwnedSdlPipeline{SDL_CreateGPUGraphicsPipeline(device, &info), {device}};
-    if (!prog.pipeline) {
-        gpu_error("SDL_CreateGPUGraphicsPipeline volumetric-fog-composite");
-    }
+    const SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    prog.pipeline = create_sdl_fullscreen_pipeline(
+        device, vs, fs, {&format, 1}, "SDL_CreateGPUGraphicsPipeline volumetric-fog-composite",
+        {.samples = sample_count, .blend = blend_state_from(fog_composite_blend)});
     return prog;
 }
 

@@ -7,7 +7,7 @@
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_LIGHT_COOKIES
 
 #include "pal_gpu_light_cookie.hpp"
-#include "pal_sdl_gpu_pinned_program.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 #include <algorithm>
@@ -46,25 +46,9 @@ SdlLightCookieBlitProgram build_sdl_light_cookie_blit(SDL_GPUDevice* device) {
     auto fs = load_shader(device, "light-cookie-blit.frag", SDL_GPU_SHADERSTAGE_FRAGMENT,
                           prog.fragment_slots);
 
-    SDL_GPUColorTargetDescription target{};
-    target.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
-    target.blend_state.enable_blend = false;
-    target.blend_state.color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
-                                          SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
-
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vs.get();
-    info.fragment_shader = fs.get();
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    info.target_info.color_target_descriptions = &target;
-    info.target_info.num_color_targets = 1;
-    prog.pipeline = OwnedSdlPipeline{SDL_CreateGPUGraphicsPipeline(device, &info), {device}};
-    if (!prog.pipeline) {
-        gpu_error("SDL_CreateGPUGraphicsPipeline light-cookie-blit");
-    }
+    const SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+    prog.pipeline = create_sdl_fullscreen_pipeline(
+        device, vs, fs, {&format, 1}, "SDL_CreateGPUGraphicsPipeline light-cookie-blit");
     return prog;
 }
 

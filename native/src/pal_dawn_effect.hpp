@@ -219,28 +219,13 @@ inline DawnEffectPass create_dawn_effect_pass(DawnDevice& device_state, const En
     // the fragment file is the module.
     DawnShaderModule module{
         load_wgsl_module(device_state.device, std::string(entry.fragment_stem))};
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = format;
+    DawnFullscreenState pipeline_state{.samples = samples};
     // `blend: options.blend`.
-    const WGPUBlendState blend = blend_state_from(entry.blend);
-    color_target.blend = entry.blend_enabled ? &blend : nullptr;
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = module;
-    fragment.entryPoint = string_view("effectFragment");
-    fragment.targetCount = 1;
-    fragment.targets = &color_target;
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.layout = pass.pipeline_layout;
-    descriptor.vertex.module = module;
-    descriptor.vertex.entryPoint = string_view("effectFullscreenVertex");
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    descriptor.primitive.cullMode = WGPUCullMode_None;
-    descriptor.multisample.count = samples;
-    descriptor.multisample.mask = ~0u;
-    descriptor.fragment = &fragment;
-    pass.pipeline = wgpuDeviceCreateRenderPipeline(device_state.device, &descriptor);
-    if (!pass.pipeline)
-        dawn_error("effect pipeline creation failed.");
+    if (entry.blend_enabled)
+        pipeline_state.blend = blend_state_from(entry.blend);
+    pass.pipeline = create_dawn_fullscreen_pipeline(
+        device_state.device, pass.pipeline_layout, {module, "effectFullscreenVertex"},
+        {module, "effectFragment"}, {&format, 1}, "effect pipeline", pipeline_state);
     return pass;
 }
 

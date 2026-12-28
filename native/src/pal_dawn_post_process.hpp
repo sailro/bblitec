@@ -57,31 +57,15 @@ build_dawn_post_process_program(WGPUDevice device, const upstream::PostProcessSh
     // The generated table names the pin's factors; turning them into this
     // API's enums is the backend's own `blend_state_from`.
     const upstream::PostProcessBlend blend = upstream::post_process_blend(alpha_mode);
-    const WGPUBlendState blend_state = blend_state_from(blend.factors);
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = format;
-    if (blend.enabled)
-        color_target.blend = &blend_state;
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = program.module;
-    fragment.entryPoint = string_view("postProcessFragment");
-    fragment.targetCount = 1;
-    fragment.targets = &color_target;
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.layout = program.pipeline_layout;
-    descriptor.vertex.module = program.module;
-    descriptor.vertex.entryPoint = string_view("postProcessVertex");
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    descriptor.primitive.cullMode = WGPUCullMode_None;
     // The pin builds the pipeline against its output target's own sample
     // count and resolves nothing; what it refuses is a multisampled *source*.
-    descriptor.multisample.count = samples;
-    descriptor.multisample.mask = ~0u;
-    descriptor.fragment = &fragment;
-    program.pipeline = wgpuDeviceCreateRenderPipeline(device, &descriptor);
-    if (!program.pipeline) {
-        dawn_error("post-process pipeline creation failed.");
-    }
+    DawnFullscreenState pipeline_state{.samples = samples};
+    if (blend.enabled)
+        pipeline_state.blend = blend_state_from(blend.factors);
+    program.pipeline = create_dawn_fullscreen_pipeline(
+        device, program.pipeline_layout, {program.module, "postProcessVertex"},
+        {program.module, "postProcessFragment"}, {&format, 1}, "post-process pipeline",
+        pipeline_state);
     return program;
 }
 

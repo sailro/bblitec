@@ -57,6 +57,7 @@
 #include <bblite/features/texture_pixel_writes.hpp>
 #include <bblite/features/workers.hpp>
 
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
 #include "pal_sdl_gpu_thin_cull.hpp"
@@ -3247,21 +3248,29 @@ public:
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
         state.per_sample_image_processing = per_sample_image_processing;
         if (image_processing_vertex.shader && image_processing_fragment.shader) {
-            state.image_processing_pipeline = create_fullscreen_pipeline(
-                state.device, image_processing_vertex, image_processing_fragment, swapchain_format,
-                "SDL_CreateGPUGraphicsPipeline image processing");
+            state.image_processing_pipeline =
+                create_sdl_fullscreen_pipeline(
+                    state.device, image_processing_vertex.shader, image_processing_fragment.shader,
+                    {&swapchain_format, 1}, "SDL_CreateGPUGraphicsPipeline image processing")
+                    .release();
         }
         if (image_processing_single_vertex.shader && image_processing_single_fragment.shader) {
-            state.image_processing_single_pipeline = create_fullscreen_pipeline(
-                state.device, image_processing_single_vertex, image_processing_single_fragment,
-                swapchain_format, "SDL_CreateGPUGraphicsPipeline image processing single");
+            state.image_processing_single_pipeline =
+                create_sdl_fullscreen_pipeline(
+                    state.device, image_processing_single_vertex.shader,
+                    image_processing_single_fragment.shader, {&swapchain_format, 1},
+                    "SDL_CreateGPUGraphicsPipeline image processing single")
+                    .release();
         }
 #endif
 #if BBLITE_RENDERER_TRANSMISSION
         if (grab_vertex.shader && grab_fragment.shader) {
-            state.transmission_grab_pipeline = create_fullscreen_pipeline(
-                state.device, grab_vertex, grab_fragment, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-                "SDL_CreateGPUGraphicsPipeline transmission grab");
+            const SDL_GPUTextureFormat grab_format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+            state.transmission_grab_pipeline =
+                create_sdl_fullscreen_pipeline(state.device, grab_vertex.shader,
+                                               grab_fragment.shader, {&grab_format, 1},
+                                               "SDL_CreateGPUGraphicsPipeline transmission grab")
+                    .release();
         }
 #endif
         if (use_shader_materials) {
@@ -3286,28 +3295,16 @@ public:
                                                   SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, "mainVertex");
             auto blit_fragment_shader = load_shader(
                 state.device, "blit.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, "mainFragment");
-            SDL_GPUColorTargetDescription blit_target{};
-            blit_target.format = swapchain_format;
-            SDL_GPUGraphicsPipelineCreateInfo blit_pipeline_info{};
-            blit_pipeline_info.vertex_shader = blit_vertex_shader.get();
-            blit_pipeline_info.fragment_shader = blit_fragment_shader.get();
-            blit_pipeline_info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-            blit_pipeline_info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-            blit_pipeline_info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-            blit_pipeline_info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-            blit_pipeline_info.target_info.color_target_descriptions = &blit_target;
-            blit_pipeline_info.target_info.num_color_targets = 1;
-            state.blit_pipeline = create_sdl_gpu_graphics_pipeline(state.device, blit_vertex_shader,
-                                                                   &blit_pipeline_info);
-            if (!state.blit_pipeline) {
-                gpu_error("SDL_CreateGPUGraphicsPipeline blit");
-            }
-            blit_pipeline_info.multisample_state.sample_count = state.sample_count;
-            state.blit_msaa_pipeline = create_sdl_gpu_graphics_pipeline(
-                state.device, blit_vertex_shader, &blit_pipeline_info);
-            if (!state.blit_msaa_pipeline) {
-                gpu_error("SDL_CreateGPUGraphicsPipeline blit MSAA");
-            }
+            const auto blit_pipeline = [&](SDL_GPUSampleCount samples, const char* what) {
+                return create_sdl_fullscreen_pipeline(state.device, blit_vertex_shader,
+                                                      blit_fragment_shader, {&swapchain_format, 1},
+                                                      what, {.samples = samples})
+                    .release();
+            };
+            state.blit_pipeline =
+                blit_pipeline(SDL_GPU_SAMPLECOUNT_1, "SDL_CreateGPUGraphicsPipeline blit");
+            state.blit_msaa_pipeline =
+                blit_pipeline(state.sample_count, "SDL_CreateGPUGraphicsPipeline blit MSAA");
         }
         // One diagnostic pipeline per `DiagnosticPipeline`: back-culled at
         // either front face, or culling nothing. Load `diagnostic.vert` only
