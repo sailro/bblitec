@@ -268,13 +268,13 @@ import {
     lightUniformsBlock,
     pinnedPbrVariantsHeader,
     type PbrMaterialStateRow,
-    type RuntimeGltfPbrProfile,
     pinnedSharedVariantDecls,
     lightKindsHeader,
     pinnedStandardVariantsHeader,
     sceneUniformsStruct,
     widestMeshUniformsFragment,
 } from "./pinned-pbr-variant-cpp.js";
+import type { RuntimeGltfPbrProfile } from "./runtime-gltf-pbr-profiles.js";
 import { lowerExportGltf } from "./lowering/export-gltf.js";
 import { lowerGltfRuntimeLoader } from "./lowering/gltf-runtime-loader.js";
 import { composedMaterialCapabilities } from "./composed-material-capabilities.js";

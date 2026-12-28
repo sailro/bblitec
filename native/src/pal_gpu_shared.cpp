@@ -1030,26 +1030,19 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
         return row;
     }
     if (drawn.runtime_gltf_material) {
-        const bool has_base_color_factor = drawn.base_color_factor_written;
-        const bool has_uv_transform = drawn.has_uv_transform;
-        const bool has_normal = drawn.normal_texture.has_image();
-        const bool has_occlusion = drawn.has_occlusion_texture;
-        const bool has_emissive = drawn.emissive_texture.has_image();
-        const bool has_alpha_blend = upstream::pbr_material_blends(drawn);
-        const bool has_alpha_cutoff = drawn.has_alpha_cutoff;
-        const bool is_double_sided = drawn.double_sided;
-        const bool is_unlit = drawn.unlit;
+        const bool lit = !drawn.unlit;
+        const bool has_normal = lit && drawn.normal_texture.has_image();
+        const bool has_occlusion = lit && drawn.has_occlusion_texture;
+        const bool has_emissive = lit && drawn.emissive_texture.has_image();
+        const bool blends = upstream::pbr_material_blends(drawn);
         const auto matched = std::find_if(
             upstream::pbr_runtime_gltf_profiles.begin(), upstream::pbr_runtime_gltf_profiles.end(),
             [&](const upstream::RuntimeGltfPbrProfile& profile) {
-                return profile.base_color_factor == has_base_color_factor &&
-                       profile.uv_transform == has_uv_transform &&
-                       profile.normal_texture == has_normal &&
+                return profile.normal_texture == has_normal &&
                        profile.occlusion_texture == has_occlusion &&
-                       profile.emissive_texture == has_emissive &&
-                       profile.alpha_blend == has_alpha_blend &&
-                       profile.alpha_cutoff == has_alpha_cutoff &&
-                       profile.double_sided == is_double_sided && profile.unlit == is_unlit;
+                       profile.emissive_texture == has_emissive && profile.alpha_blend == blends &&
+                       profile.alpha_cutoff == drawn.has_alpha_cutoff &&
+                       profile.unlit == drawn.unlit;
             });
         if (matched == upstream::pbr_runtime_gltf_profiles.end()) {
             row.refusal =

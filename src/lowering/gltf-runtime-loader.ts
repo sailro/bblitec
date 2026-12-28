@@ -466,6 +466,8 @@ ${seed}
                 if (apply_texture_transform(ot, material.occlusion_transform)) {
                     material.has_uv_transform = true;
                     material.has_occlusion_transform = true;
+                } else {
+                    material.occlusion_transform = material.orm_transform;
                 }
             }
             if (mat_def->contains("emissiveTexture") && (*mat_def)["emissiveTexture"].is_object()) {
@@ -485,6 +487,9 @@ ${seed}
                     material.emissive_factor.b != 0.0f)
                     material.has_emissive_color = true;
             }
+            // The pin multiplies an emissive texture by a factor only when one is set.
+            if (material.emissive_texture.has_image() && !material.has_emissive_color)
+                material.emissive_factor = Color3{1.0f, 1.0f, 1.0f};
             const std::string alpha_mode = mat_def->value("alphaMode", std::string("OPAQUE"));
             if (alpha_mode == "BLEND") {
                 material.alpha_mode = MaterialAlphaMode::blend;
