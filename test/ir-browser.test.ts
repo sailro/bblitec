@@ -3490,6 +3490,52 @@ globalThis.close();`,
     );
 });
 
+test("refuses a write to a host property of the Window, an innerHTML read and a stream source's start", () => {
+    const refusal = (source: string, message: RegExp) =>
+        assert.throws(
+            () => compileIrSource(source, { fileName: "host-refusal.ts" }),
+            (error: unknown) =>
+                error instanceof IrRefusal && message.test(error.message),
+            source,
+        );
+    const own = /write to the Window's own property (?:innerWidth|onresize)/;
+    for (const source of [
+        "(window as any).innerWidth = 3;",
+        '(globalThis as any)["innerWidth"] = 3;',
+        "(window as any).innerWidth += 3;",
+        "delete (window as any).innerWidth;",
+        "const page: any = window; page.innerWidth = 3;",
+        "window.onresize = () => { document.title = 'resized'; };",
+        "Object.assign(window, { innerWidth: 3 });",
+        'Object.defineProperty(window, "innerWidth", { value: 3 });',
+        `import { createEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+void createEngine(canvas);
+(window as any).innerWidth = 3;`,
+    ])
+        refusal(source, own);
+    // A property of the program's own is the program's.
+    compileIrSource(
+        "(window as any).hook = 3; document.title = String((window as any).hook);",
+        { fileName: "window-hook.ts" },
+    );
+    const page = `const host = document.createElement("div");
+document.body.append(host);`;
+    refusal(
+        `${page}
+host.innerHTML = "<b>x</b>";
+document.title = host.innerHTML;`,
+        /DOM property innerHTML of an element is not spelled yet/,
+    );
+    for (const member of ["start() {}", "type: undefined"])
+        refusal(
+            `${page}
+const stream = new ReadableStream<Uint8Array>({ ${member}, pull(controller) { controller.close(); } });
+void stream.cancel();`,
+            /A ReadableStream source's (?:start|type) is not spelled yet/,
+        );
+});
+
 test("static innerHTML form controls own state, listeners, label activation and maxlength", (t) => {
     const { cpp, manifest } = compileIrSource(
         `

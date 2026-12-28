@@ -7926,15 +7926,26 @@ function webStreamRows(): NativeIntrinsicRow[] {
             method("ReadableStream.pipeThrough", "stream_pipe_through", 1),
         ),
         // A program's underlying source, its reader and its controller.
-        streamRow(
-            "ReadableStream",
-            construct(
+        streamRow("ReadableStream", (call, spelling) => {
+            const source = spelling.argument(0);
+            const fields = source && unview(source);
+            const other =
+                fields?.kind === "object"
+                    ? fields.layout.fields.find(
+                          ({ name }) => name !== "pull" && name !== "cancel",
+                      )
+                    : undefined;
+            if (other)
+                spelling.refuse(
+                    `A ReadableStream source's ${other.name} is not spelled yet; its pull and cancel are.`,
+                );
+            return construct(
                 "ReadableStream",
-                ([source]) => `bbl::ir::make_readable_stream(${source})`,
+                ([held]) => `bbl::ir::make_readable_stream(${held})`,
                 0,
                 1,
-            ),
-        ),
+            )(call, spelling);
+        }),
         streamRow(
             "ReadableStream.prototype.getReader",
             method("ReadableStream.getReader", "stream_get_reader", 0),

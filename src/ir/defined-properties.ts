@@ -36,7 +36,7 @@ const isConstant = (
 };
 
 /** The arguments of a call of the library function `name`. */
-function libraryArguments(
+export function libraryArguments(
     value: IrExpression | undefined,
     name: string,
 ): readonly IrExpression[] | undefined {
@@ -104,7 +104,7 @@ function definition(
 }
 
 /** The object a call defines properties on, and the descriptor of each. */
-function definedProperties(value: IrExpression):
+export function definedProperties(value: IrExpression):
     | {
           readonly object: IrExpression;
           readonly descriptors: ReadonlyMap<string, IrExpression>;

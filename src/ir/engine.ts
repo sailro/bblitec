@@ -55,6 +55,7 @@ import {
     CompilerSymbols,
     declaredIn,
     GLOBAL_OBJECT_NAMES,
+    isHostProperty,
     libraryGlobal,
     isTopLevelWindow,
     libraryName,
@@ -10574,7 +10575,11 @@ function eraseBrowserHost(
                         datasetRead,
                         realm,
                     ) ||
-                    isUnreadGlobalExpando(statement.value, expandoReads)
+                    isUnreadGlobalExpando(
+                        statement.value,
+                        expandoReads,
+                        checker,
+                    )
                 ) {
                     erased.push(statement.value.node);
                     dropped.push(statement.value);
@@ -11991,7 +11996,7 @@ function windowHook(
     checker: ts.TypeChecker,
 ): IrExpression | undefined {
     if (
-        !isUnreadGlobalExpando(value, reads) ||
+        !isUnreadGlobalExpando(value, reads, checker) ||
         value.kind !== "assign" ||
         value.target.kind !== "property" ||
         unview(value.value).kind !== "closure"
@@ -12020,18 +12025,23 @@ function windowHook(
 
 /**
  * `(window as any).__scene = scene`: a handle the browser exposes to its
- * test harness, which nothing in the program reads back: erased.
+ * test harness, which nothing in the program reads back, or a host property
+ * browser loading instrumentation replaces (`fetch`): erased. Another
+ * property of the host's own is none (`isHostProperty`).
  */
 function isUnreadGlobalExpando(
     value: IrExpression,
     reads: ReadonlySet<string>,
+    checker: ts.TypeChecker,
 ): boolean {
     return (
         value.kind === "assign" &&
         value.operator === undefined &&
         value.target.kind === "property" &&
         isGlobalObject(value.target.object) &&
-        !reads.has(value.target.name)
+        !reads.has(value.target.name) &&
+        (isInstrumentationHostGlobal(value.target.name) ||
+            !isHostProperty(checker, value.target.name))
     );
 }
 

@@ -253,6 +253,11 @@ inline const Class response_class{"Response",
 
 /** `new ReadableStream({ pull, cancel })` over byte chunks: the program's source (`pal::make_pull_stream`). */
 [[nodiscard]] inline Value make_readable_stream(const Value& source) {
+    if (!is_nullish(source))
+        for (const std::string_view member : {"start", "type", "autoAllocateChunkSize"})
+            if (!get(source, member).is<Undefined>())
+                throw Unsupported("A ReadableStream source's " + std::string(member) +
+                                  " is not run; its pull and cancel are.");
     const Value pull = is_nullish(source) ? Value() : get(source, "pull");
     const Value cancel = is_nullish(source) ? Value() : get(source, "cancel");
     // What a source member returns, settled as the promise the stream waits on.
