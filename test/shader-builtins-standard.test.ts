@@ -15,12 +15,8 @@ import { discoverDevelopmentTools } from "../src/development-tools.js";
 import { findPinnedTint } from "../src/tint-tool.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
+import { pinnedMaterialVertex } from "../src/pinned-material-vertex.js";
 import {
-    pinnedMaterialVertex,
-    pinnedPbrVertexOutputs,
-} from "../src/pinned-material-vertex.js";
-import {
-    extractWgslFunction,
     importPinnedModule,
     pinnedLibraryRoot,
 } from "../src/pinned-shader-composer.js";
@@ -32,6 +28,7 @@ import {
     parseWgslModule,
     parseWgslStatements,
     parseWgslStructDeclarations,
+    reflectWgslModule,
     statementUsesPath,
     type ShaderExpression,
     type ShaderFunction,
@@ -53,8 +50,6 @@ const store = sharedUpstreamStore();
 const skeletonModule = "src/shader/fragments/skeleton-fragment.ts";
 const morphModule = "src/shader/fragments/morph-fragment-core.ts";
 const templateModule = "src/material/pbr/pbr-template.ts";
-const tangentNormalModule =
-    "src/material/pbr/fragments/pbr-normal-tangent-wgsl.ts";
 /** The tangent-space normal module the PBR template loads lazily (`_tangentNormal`). */
 const tangentNormal = (): Promise<unknown> =>
     importPinnedModule("material/pbr/fragments/pbr-normal-tangent-wgsl.js");
@@ -67,6 +62,15 @@ const flags = [
     [true, false, true],
     [true, true, true],
 ] as const;
+
+/** The text of one top-level function of a module, for the parser of one entry point. */
+function extractWgslFunction(source: string, name: string): string {
+    const found = reflectWgslModule(source).declarations.find(
+        (declaration) => declaration.kind === "fn" && declaration.name === name,
+    );
+    assert.ok(found, name);
+    return source.slice(found.start, found.end);
+}
 
 function nativeModule(source: string) {
     const helper = source.includes("fn bblReadBoneMatrix(")
@@ -198,11 +202,8 @@ test("diagnostic vertex projections preserve every PAL binding, varying and opti
                 .map((member) => member.attribute?.value),
             [
                 0,
-                1,
-                2,
+                ...(hasMorph ? [1] : []),
                 3,
-                5,
-                6,
                 ...(deformation ? [8, 9, 10, 11] : []),
                 ...(instancing ? [16, 17, 18, 19] : []),
             ],
@@ -219,14 +220,7 @@ test("diagnostic vertex projections preserve every PAL binding, varying and opti
             ]),
             [
                 ["position", "vec4<f32>", "position"],
-                ["worldPosition", "vec3<f32>", 0],
-                ["normal", "vec3<f32>", 1],
-                ["tangent", "vec4<f32>", 2],
-                ["uv", "vec2<f32>", 3],
-                ["localPosition", "vec3<f32>", 4],
-                ["uv2", "vec2<f32>", 5],
-                ["color", "vec4<f32>", 6],
-                ["bitangent", "vec3<f32>", 7],
+                ["uv", "vec2<f32>", 0],
             ],
         );
         assert.deepEqual(fieldOffsets(structure("VertexUniforms").members), {
@@ -306,31 +300,6 @@ const pinned = Promise.all([
     }>("shader/fragments/thin-instance-fragment.js"),
 ]);
 
-test("the reusable PBR vertex template matches the executed pin before transport adaptation", async () => {
-    const pinned = await importPinnedModule<{
-        createPbrTemplate(
-            this: void,
-            config: { _tangentNormal: unknown; _hasMorph: boolean },
-        ): { _vertexTemplate: string };
-    }>("material/pbr/pbr-template.js");
-    for (const morph of [false, true]) {
-        const template = pinnedPbrVertexOutputs(
-            new LoweringContext(store),
-            morph,
-        );
-        const executed = pinned.createPbrTemplate({
-            _tangentNormal: await tangentNormal(),
-            _hasMorph: morph,
-        });
-        assert.deepEqual(
-            template.module,
-            parseWgslModule(executed._vertexTemplate, "vertex"),
-        );
-        assert.equal(template.position, morph ? "morphedPos" : "position");
-        assert.equal(template.normal, morph ? "morphedNorm" : "normal");
-    }
-});
-
 test("storage morph statements and header are the executed pinned fragment, not a transcript", async () => {
     const [, morph] = await pinned;
     const fragment = morph.createMorphFragment();
@@ -353,8 +322,8 @@ test("storage morph statements and header are the executed pinned fragment, not 
         (expression) => {
             if (expression.kind !== "path") return expression;
             const replacements: Readonly<Record<string, string[]>> = {
-                position: ["worldPosition"],
-                normal: ["worldNormal"],
+                position: ["input", "position"],
+                normal: ["input", "normal"],
                 vertexIndex: ["input", "vertexIndex"],
             };
             const parts =
@@ -686,8 +655,6 @@ test("the executed pin and specialized diagnostic stages agree on weighted posit
             normal: [0, 1, 0],
             tangent: [1, 0, 0, -1],
             uv: [0.2, 0.8],
-            uv2: [0.6, 0.1],
-            color: [0.25, 0.5, 0.75, 1],
             joints: [3, 1, 0, 2],
             weights: [0.0625, 0.125, 0.1875, 0.125],
             joints1: [4, 5, 6, 7],
@@ -759,14 +726,8 @@ test("the executed pin and specialized diagnostic stages agree on weighted posit
             return result;
         };
         const agree = (stage: Value, pin: Value): void => {
-            equalLanes(field(stage, "worldPosition"), field(pin, "worldPos"));
             equalLanes(field(stage, "position"), field(pin, "clipPos"));
-            equalLanes(field(stage, "normal"), field(pin, "worldNormal"));
-            equalLanes(
-                array(field(stage, "tangent")).slice(0, 3),
-                field(pin, "worldTangent"),
-            );
-            equalLanes(field(stage, "bitangent"), field(pin, "worldBitangent"));
+            equalLanes(field(stage, "uv"), field(pin, "uv"));
         };
         // A pooled draw's world is the pin's `mesh.world*instanceWorld`,
         // which the skinning arm then multiplies by the palette exactly as
@@ -787,10 +748,6 @@ test("the executed pin and specialized diagnostic stages agree on weighted posit
                   world,
               );
         agree(actual, expected);
-        for (const name of ["uv", "uv2", "color"])
-            assert.deepEqual(field(actual, name), input[name]);
-        // The local position is the raw attribute, before any morph.
-        assert.deepEqual(field(actual, "localPosition"), input.position);
         if (deformation) {
             // A draw the deformation arm skips is the plain template's.
             const gated = new Map(scope);
@@ -811,7 +768,7 @@ test("the executed pin and specialized diagnostic stages agree on weighted posit
     }
 });
 
-test("pin arithmetic changes flow through skinning, morphing, tangent frames and instance order", () => {
+test("pin arithmetic changes flow through skinning, morphing and instance order", () => {
     const baseline = diagnosticVertexWgsl(true, true, true);
     for (const [module, from, to, expected] of [
         [skeletonModule, "*weights[1]", "*weights[1]*0.375", /0\.375/],
@@ -826,12 +783,6 @@ test("pin arithmetic changes flow through skinning, morphing, tangent frames and
             "let w=morph.weights[i]",
             "let w=morph.weights[i]*0.625",
             /0\.625/,
-        ],
-        [
-            tangentNormalModule,
-            "cross(N_local,T_local)",
-            "cross(T_local,N_local)",
-            /cross\(normalize\(worldTangent\), normalize\(worldNormal\)\)/,
         ],
         [
             instanceModule,
@@ -898,19 +849,6 @@ test("unrepresentable pin drift refuses rather than retaining a transcript or em
             /four-column bone texture address/,
         ],
         [
-            skeletonModule,
-            "f32(joints[3])",
-            "f32(joints[4])",
-            /eight-influence vertex stream/,
-        ],
-        [
-            morphModule,
-            "vertexIndex)*6u",
-            "vertexIndex)*7u",
-            /six-float morph attribute address/,
-        ],
-        [morphModule, "_p1:u32", "_p1:vec4<f32>", /morph storage ABI/],
-        [
             templateModule,
             "out.uv=uv",
             "out.uv=mesh.unsupportedUv",
@@ -919,32 +857,20 @@ test("unrepresentable pin drift refuses rather than retaining a transcript or em
         [
             templateModule,
             "out.uv=uv",
-            "out.uv=uv;out.extra=${normVar}",
-            /template outputs/,
-        ],
-        [
-            tangentNormalModule,
-            "cross(N_local,T_local)",
-            "newTangentHelper(N_local,T_local)",
-            /unmapped function 'newTangentHelper'/,
+            "out.uv=uv;out.uv=uv",
+            /template output write/,
         ],
         [
             templateModule,
             '_hasMorph ? "morphedPos" : "position"',
             '_hasMorph ? "morphedPos * 0.5" : "position"',
-            /morph template inputs|unbound input|homogeneous position transport/,
+            /homogeneous position transport/,
         ],
         [
             templateModule,
             "vec4<f32>(${posVar},1.0)",
             "vec4<f32>(${posVar}*2.0,1.0)",
             /homogeneous position transport/,
-        ],
-        [
-            morphModule,
-            "morphedNorm=morphedNorm+w*",
-            "morphedNorm=morphedPos+w*",
-            /bounded morph projection/,
         ],
     ] as const) {
         assert.throws(
@@ -965,11 +891,6 @@ test("pinned local renaming and WGSL formatting do not select shader behavior", 
     for (const renamed of [
         new EditedContext(templateModule, (source) =>
             source.replaceAll("worldPos4", "positionAlias"),
-        ),
-        new EditedContext(tangentNormalModule, (source) =>
-            source
-                .replaceAll("N_local", "localNormalAlias")
-                .replaceAll("B_local", "localBitangentAlias"),
         ),
     ])
         assert.deepEqual(

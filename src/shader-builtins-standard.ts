@@ -53,7 +53,7 @@ struct MeshUniforms {
 
 
 struct VertexInput {
-${gpuVertexInputLines(["position", "normal", "tangent", "uv", "uv2", "color"])}${
+${gpuVertexInputLines(hasMorph ? ["position", "normal", "uv"] : ["position", "uv"])}${
         gpuDeformation
             ? `${gpuVertexInputLines(["joints", "weights", "joints1", "weights1"])}${
                   hasMorph
@@ -74,14 +74,7 @@ ${gpuVertexInputLines(["position", "normal", "tangent", "uv", "uv2", "color"])}$
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) worldPosition: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) tangent: vec4<f32>,
-    @location(3) uv: vec2<f32>,
-    @location(4) localPosition: vec3<f32>,
-    @location(5) uv2: vec2<f32>,
-    @location(6) color: vec4<f32>,
-    @location(7) bitangent: vec3<f32>,
+    @location(0) uv: vec2<f32>,
 };
 
 ${projected.helpers}

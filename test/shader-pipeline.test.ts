@@ -241,8 +241,6 @@ test("generates the diagnostic Tint vertex interface", () => {
     const deformedInstancedVertex = diagnosticVertexWgsl(true, true);
     assert.doesNotMatch(staticVertex, /DeformationUniforms/);
     assert.doesNotMatch(staticVertex, /@location\(8\) joints/);
-    assert.match(vertex, /@location\(6\) color: vec4<f32>/);
-    assert.match(vertex, /@location\(5\) uv2: vec2<f32>/);
     assert.match(vertex, /@location\(8\) joints: vec4<u32>/);
     assert.match(vertex, /@location\(9\) weights: vec4<f32>/);
     assert.match(vertex, /@location\(10\) joints1: vec4<u32>/);
@@ -251,7 +249,6 @@ test("generates the diagnostic Tint vertex interface", () => {
         vertex,
         /uniforms\.viewProjection \* \(finalWorld \* vec4<f32>/,
     );
-    assert.match(vertex, /output\.worldPosition = worldPosition/);
     assert.match(
         vertex,
         /@group\(0\) @binding\(0\) var<storage, read> boneMatrices: array<mat4x4<f32>>;/,
@@ -268,7 +265,7 @@ test("generates the diagnostic Tint vertex interface", () => {
     assert.match(staticVertex, /@binding\(1\) var<uniform> mesh: MeshUniforms/);
     assert.match(
         staticVertex,
-        /var finalWorld = mesh\.world;[\s\S]*\(finalWorld \* vec4<f32>\(worldPosition, 1\.0\)\)/,
+        /var finalWorld = mesh\.world;[\s\S]*\(finalWorld \* vec4<f32>\(localPosition, 1\.0\)\)/,
     );
     assert.match(
         instancedVertex,
