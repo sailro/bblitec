@@ -1,4 +1,5 @@
 #include <bblite/features/has_browser_file.hpp>
+#include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
 #include "pal_ui_rml_internal.hpp"
 #include "pal_input_focus.hpp"
