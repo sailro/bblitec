@@ -17,6 +17,7 @@
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 // The backend-neutral scissor clamp all RmlUi consumers share.
 #include "pal_gpu_common.hpp"
@@ -318,8 +319,9 @@ inline void ensure_sprite_ui_dawn_buffer(WGPUDevice device, WGPUBuffer& buffer,
                                          WGPUBufferUsage usage) {
     if (buffer && capacity >= required)
         return;
+    // The caller's slot is empty while its replacement is created, which can throw.
     if (buffer)
-        wgpuBufferRelease(buffer);
+        wgpuBufferRelease(std::exchange(buffer, nullptr));
     capacity = std::max<std::uint64_t>(4096, capacity);
     while (capacity < required)
         capacity *= 2;

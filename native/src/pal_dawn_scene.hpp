@@ -3477,17 +3477,13 @@ void write_node_mesh_block(DawnState& state, const upstream::NodeMeshUniforms& b
  * the task's gpUniforms. Keyed per view by construction, so the per-view map
  * cannot mix two tasks' groups.
  */
-void write_node_geometry_task(DawnState& state, NodeMeshBlockCache& mesh_blocks, const Scene& scene,
+void write_node_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                              NodeMeshBlockCache& mesh_blocks, const Scene& scene,
                               const Engine& engine, const FrameTaskRecord& task,
                               DawnGeometryTask& geometry,
                               const upstream::RenderDrawLists& draw_lists);
 #endif
 #endif
-
-// Depth-only pipelines mirror SDL: the scene vertex module with the
-// empty depth-only fragment, depth writes on, no color targets.
-WGPURenderPipeline depth_only_pipeline_for(DawnState& state, bool double_sided,
-                                           std::uint32_t samples, WGPUTextureFormat format);
 
 // Geometry MRT pipelines mirror SDL: the per-task generated fragment
 // modules over the shared vertex module, one color target per
