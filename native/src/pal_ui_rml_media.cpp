@@ -5,6 +5,7 @@
 #include <bblite/pal_native_job.hpp>
 #include <bblite/pal_packaged_responses.hpp>
 #include "pal_ui_rml_internal.hpp"
+#include <bblite/detail/pal_canvas_path_impl.inl>
 #include <bblite/detail/pal_canvas_pixels_impl.inl>
 #include <bblite/detail/pal_image_sampling_impl.inl>
 
@@ -70,14 +71,11 @@ struct ImageSourceBytes {
  * asset path, on the realm's thread: the packaged responses are the realm's.
  */
 ImageSourceBytes locate_image_source(const std::string& source) {
-    if (source.starts_with("data:")) {
-        const auto comma = source.find(',');
-        if (comma == std::string::npos)
-            throw std::runtime_error("Invalid data: image URL.");
-        const std::string_view header(source.data(), comma);
-        if (header.find(";base64") != std::string_view::npos)
-            return {js::base64_to_bytes(std::string_view(source).substr(comma + 1)), {}};
-        throw std::runtime_error("Non-base64 data: image URL is unsupported.");
+    if (js::is_data_url(source)) {
+        const auto data = js::parse_base64_data_url(source);
+        if (!data)
+            throw std::runtime_error("A data: image URL that is not base64 is unsupported.");
+        return {js::base64_to_bytes(data->base64), {}};
     }
     if (auto packaged = pal::packaged_response(source); packaged && !packaged->path.empty())
         return {{}, std::move(packaged->path)};
@@ -395,10 +393,6 @@ UiElementRecord::CanvasPoint canvas_point(const UiElementRecord::CanvasState& ca
     return pal::canvas_transformed(canvas.drawing.transform, x, y);
 }
 
-double cross(UiElementRecord::CanvasPoint a, UiElementRecord::CanvasPoint b) {
-    return a.x * b.y - a.y * b.x;
-}
-
 void mark_canvas_changed(Engine& engine, UiElementRecord::CanvasState& canvas) {
     canvas.draw_revision = ++engine.ui_canvas_revision;
 }
@@ -468,15 +462,27 @@ void ui_canvas_set_stroke_style(Engine& engine, UiElementHandle element, std::st
 }
 
 void ui_canvas_set_line_width(Engine& engine, UiElementHandle element, double value) {
-    ui_canvas(engine, element).drawing.line_width = std::max(0.0, value);
+    if (std::isfinite(value) && value > 0.0)
+        ui_canvas(engine, element).drawing.line_width = value;
 }
 
+namespace {
+/** A context property that is an enumeration keeps its value when a write names no keyword. */
+void set_canvas_keyword(std::string& property, std::string value,
+                        std::initializer_list<std::string_view> keywords) {
+    if (std::find(keywords.begin(), keywords.end(), value) != keywords.end())
+        property = std::move(value);
+}
+} // namespace
+
 void ui_canvas_set_line_join(Engine& engine, UiElementHandle element, std::string value) {
-    ui_canvas(engine, element).drawing.line_join = std::move(value);
+    set_canvas_keyword(ui_canvas(engine, element).drawing.line_join, std::move(value),
+                       {"miter", "round", "bevel"});
 }
 
 void ui_canvas_set_line_cap(Engine& engine, UiElementHandle element, std::string value) {
-    ui_canvas(engine, element).drawing.line_cap = std::move(value);
+    set_canvas_keyword(ui_canvas(engine, element).drawing.line_cap, std::move(value),
+                       {"butt", "round", "square"});
 }
 
 void ui_canvas_save(Engine& engine, UiElementHandle element) {
@@ -538,164 +544,207 @@ void ui_canvas_clear_rect(Engine& engine, UiElementHandle element, double x, dou
     mark_canvas_changed(engine, canvas);
 }
 
+namespace {
+
+/**
+ * Retains the shadow a shape casts, beneath the draw that follows: its alpha blurred by half
+ * `shadowBlur`, whatever the transform, in `shadowColor`.
+ */
+void retain_canvas_shadow(UiElementRecord::CanvasState& canvas,
+                          const UiElementRecord::CanvasDrawCommand& shape) {
+    const auto color = pal::canvas_color(canvas.drawing.shadow_color);
+    if (color.alpha == 0 || canvas.drawing.shadow_blur == 0.0 || shape.points.empty())
+        return;
+    const auto bounds = *pal::canvas_draw_bounds(shape);
+    const auto sigma = static_cast<float>(canvas.drawing.shadow_blur * 0.5);
+    const double reach = std::ceil(3.0 * sigma) + 1.0;
+    // What is within reach of the canvas, with room for its blur.
+    const double left = std::floor(std::max(bounds.left, -reach) - reach);
+    const double top = std::floor(std::max(bounds.top, -reach) - reach);
+    const double right = std::ceil(std::min(bounds.right, canvas.width + reach) + reach);
+    const double bottom = std::ceil(std::min(bounds.bottom, canvas.height + reach) + reach);
+    if (right - left <= 2.0 * reach || bottom - top <= 2.0 * reach)
+        return;
+    pal::CanvasRaster raster{static_cast<long long>(left),
+                             static_cast<long long>(top),
+                             static_cast<long long>(right - left),
+                             static_cast<long long>(bottom - top),
+                             {},
+                             true};
+    const auto columns = static_cast<int>(raster.columns);
+    const auto rows = static_cast<int>(raster.rows);
+    raster.pixels.resize(static_cast<std::size_t>(columns) * rows * 4);
+    pal::paint_canvas_draw(raster, shape);
+    std::vector<float> alpha(static_cast<std::size_t>(columns) * rows);
+    for (std::size_t index = 0; index < alpha.size(); ++index)
+        alpha[index] = raster.pixels[index * 4 + 3] / 255.0f;
+    std::vector<float> scratch;
+    pal::shadow_alpha(alpha, scratch, columns, rows, sigma, true);
+    pal::shadow_alpha(alpha, scratch, columns, rows, sigma, false);
+    for (std::size_t index = 0; index < alpha.size(); ++index) {
+        const std::array channels{color.red, color.green, color.blue, color.alpha};
+        for (std::size_t channel = 0; channel < 4; ++channel)
+            raster.pixels[index * 4 + channel] =
+                pal::round_u8_clamped(alpha[index] * channels[channel]);
+    }
+    canvas.draws.push_back(
+        pal::canvas_bitmap_draw(std::make_shared<const UiElementRecord::CanvasBitmap>(
+                                    columns, rows, std::move(raster.pixels)),
+                                left, top));
+}
+
+/** Retains a fill or a stroke over its shadow; one without area or colour draws nothing. */
+void retain_canvas_shape(Engine& engine, UiElementRecord::CanvasState& canvas,
+                         UiElementRecord::CanvasDrawCommand draw) {
+    if (draw.points.empty() || pal::canvas_color(draw.color).alpha == 0)
+        return;
+    retain_canvas_shadow(canvas, draw);
+    canvas.draws.push_back(std::move(draw));
+    mark_canvas_changed(engine, canvas);
+}
+
+/** Refuses a negative radius as the method `name` does. */
+void check_canvas_radius(const char* name, double radius) {
+    if (radius < 0.0)
+        throw js::make_dom_exception(std::string("Failed to execute '") + name +
+                                         "' on 'CanvasRenderingContext2D': The radius provided (" +
+                                         js::number_to_string(radius) + ") is negative.",
+                                     "IndexSizeError");
+}
+
+/** Whether a path method's arguments are all finite; it ignores a call where one is not. */
+bool finite_canvas_arguments(std::initializer_list<double> values) {
+    return std::all_of(values.begin(), values.end(),
+                       [](double value) { return std::isfinite(value); });
+}
+
+} // namespace
+
 void ui_canvas_fill_rect(Engine& engine, UiElementHandle element, double x, double y, double width,
                          double height) {
     auto& canvas = ui_canvas(engine, element);
     const auto color = pal::canvas_color(canvas.drawing.fill_style);
     if (color.alpha == 0)
         return;
+    retain_canvas_shadow(canvas, pal::canvas_rect_draw(canvas.drawing, x, y, width, height));
     pal::retain_canvas_fill_rect(canvas, x, y, width, height, color.alpha == 255);
     mark_canvas_changed(engine, canvas);
 }
 
 void ui_canvas_begin_path(Engine& engine, UiElementHandle element) {
-    auto& canvas = ui_canvas(engine, element);
-    canvas.path.clear();
-    canvas.path_closed = false;
+    ui_canvas(engine, element).path.clear();
 }
 
 void ui_canvas_move_to(Engine& engine, UiElementHandle element, double x, double y) {
+    if (!finite_canvas_arguments({x, y}))
+        return;
     auto& canvas = ui_canvas(engine, element);
-    // The current slice has one sub-path per beginPath.
-    canvas.path.clear();
-    canvas.path.push_back(canvas_point(canvas, x, y));
-    canvas.path_closed = false;
+    canvas.path.push_back({{canvas_point(canvas, x, y)}, false});
 }
 
 void ui_canvas_line_to(Engine& engine, UiElementHandle element, double x, double y) {
+    if (!finite_canvas_arguments({x, y}))
+        return;
     auto& canvas = ui_canvas(engine, element);
-    canvas.path.push_back(canvas_point(canvas, x, y));
+    pal::canvas_open_subpath(canvas).points.push_back(canvas_point(canvas, x, y));
 }
 
 void ui_canvas_close_path(Engine& engine, UiElementHandle element) {
-    ui_canvas(engine, element).path_closed = true;
+    auto& canvas = ui_canvas(engine, element);
+    if (!canvas.path.empty())
+        canvas.path.back().closed = true;
 }
 
 void ui_canvas_arc_to(Engine& engine, UiElementHandle element, double x1, double y1, double x2,
                       double y2, double radius) {
+    if (!finite_canvas_arguments({x1, y1, x2, y2, radius}))
+        return;
+    check_canvas_radius("arcTo", radius);
     auto& canvas = ui_canvas(engine, element);
-    const auto p1 = canvas_point(canvas, x1, y1);
-    const auto p2 = canvas_point(canvas, x2, y2);
-    const double scaled_radius = radius * pal::canvas_length_scale(canvas.drawing.transform);
-    if (canvas.path.empty() || scaled_radius <= 0.0) {
-        canvas.path.push_back(p1);
+    const auto& transform = canvas.drawing.transform;
+    const auto inverse = pal::canvas_inverse(transform);
+    if (!inverse)
+        return;
+    auto& points = pal::canvas_open_subpath(canvas).points;
+    const auto corner = canvas_point(canvas, x1, y1);
+    if (points.empty()) {
+        points.push_back(corner);
         return;
     }
-    const auto p0 = canvas.path.back();
-    auto unit = [](UiElementRecord::CanvasPoint value) {
-        const double length = std::hypot(value.x, value.y);
-        return length > 1e-9 ? UiElementRecord::CanvasPoint{value.x / length, value.y / length}
-                             : UiElementRecord::CanvasPoint{};
-    };
-    const auto u1 = unit({p0.x - p1.x, p0.y - p1.y});
-    const auto u2 = unit({p2.x - p1.x, p2.y - p1.y});
-    const double dot = std::clamp(u1.x * u2.x + u1.y * u2.y, -1.0, 1.0);
-    const double angle = std::acos(dot);
-    if (angle < 1e-6 || std::abs(angle - std::numbers::pi) < 1e-6) {
-        canvas.path.push_back(p1);
+    // The circle that touches both lines, in user space.
+    const auto from = pal::canvas_transformed(*inverse, points.back().x, points.back().y);
+    const double before_x = from.x - x1, before_y = from.y - y1;
+    const double after_x = x2 - x1, after_y = y2 - y1;
+    const double before = std::hypot(before_x, before_y);
+    const double after = std::hypot(after_x, after_y);
+    const double turn = before_x * after_y - before_y * after_x;
+    // Without a corner to round, a line to it.
+    if (radius == 0.0 || std::abs(turn) <= 1e-9 * before * after) {
+        points.push_back(corner);
         return;
     }
-    const double tangent = scaled_radius / std::tan(angle * 0.5);
-    const UiElementRecord::CanvasPoint start{p1.x + u1.x * tangent, p1.y + u1.y * tangent};
-    const UiElementRecord::CanvasPoint end{p1.x + u2.x * tangent, p1.y + u2.y * tangent};
-    const auto bisector = unit({u1.x + u2.x, u1.y + u2.y});
-    const double centre_distance = scaled_radius / std::sin(angle * 0.5);
-    const UiElementRecord::CanvasPoint centre{p1.x + bisector.x * centre_distance,
-                                              p1.y + bisector.y * centre_distance};
-    canvas.path.push_back(start);
-    double a0 = std::atan2(start.y - centre.y, start.x - centre.x);
-    double a1 = std::atan2(end.y - centre.y, end.x - centre.x);
-    double delta = a1 - a0;
-    if (cross(u1, u2) < 0.0) {
-        while (delta < 0.0)
-            delta += 2.0 * std::numbers::pi;
-    } else {
-        while (delta > 0.0)
-            delta -= 2.0 * std::numbers::pi;
-    }
-    constexpr int segments = 6;
-    for (int index = 1; index <= segments; ++index) {
-        const double angle_at = a0 + delta * index / segments;
-        canvas.path.push_back({centre.x + std::cos(angle_at) * scaled_radius,
-                               centre.y + std::sin(angle_at) * scaled_radius});
-    }
+    const double cosine = (before_x * after_x + before_y * after_y) / (before * after);
+    const double tangent = radius * std::sqrt((1.0 + cosine) / (1.0 - cosine));
+    const double start_x = x1 + before_x / before * tangent;
+    const double start_y = y1 + before_y / before * tangent;
+    const double side = turn > 0.0 ? 1.0 : -1.0;
+    const double normal_x = -before_y / before * side, normal_y = before_x / before * side;
+    const UiElementRecord::CanvasPoint centre{start_x + normal_x * radius,
+                                              start_y + normal_y * radius};
+    std::vector<UiElementRecord::CanvasPoint> arc{{start_x, start_y}};
+    pal::append_canvas_arc(arc, centre, radius, std::atan2(-normal_y, -normal_x),
+                           -side * (std::numbers::pi - std::acos(cosine)), transform);
+    for (const auto& point : arc)
+        points.push_back(canvas_point(canvas, point.x, point.y));
 }
 
 void ui_canvas_arc(Engine& engine, UiElementHandle element, double x, double y, double radius,
                    double start, double end, bool anticlockwise) {
+    if (!finite_canvas_arguments({x, y, radius, start, end}))
+        return;
+    check_canvas_radius("arc", radius);
     auto& canvas = ui_canvas(engine, element);
-    double delta = end - start;
-    if (!anticlockwise) {
-        while (delta < 0.0)
-            delta += 2.0 * std::numbers::pi;
-        if (delta > 2.0 * std::numbers::pi)
-            delta = 2.0 * std::numbers::pi;
-    } else {
-        while (delta > 0.0)
-            delta -= 2.0 * std::numbers::pi;
-        if (delta < -2.0 * std::numbers::pi)
-            delta = -2.0 * std::numbers::pi;
-    }
-    const int segments =
-        std::max(4, static_cast<int>(std::ceil(std::abs(delta) * 24.0 / (2.0 * std::numbers::pi))));
-    for (int index = 0; index <= segments; ++index) {
-        const double angle = start + delta * index / segments;
-        canvas.path.push_back(
-            canvas_point(canvas, x + std::cos(angle) * radius, y + std::sin(angle) * radius));
-    }
+    // Chromium's sweep: a turn or more in the arc's direction is a whole circle, and so is a
+    // whole number of turns against it.
+    constexpr double turn = 2.0 * std::numbers::pi;
+    const double direction = anticlockwise ? -1.0 : 1.0;
+    double sweep = (end - start) * direction;
+    if (sweep >= turn)
+        sweep = turn;
+    else if (sweep < 0.0)
+        sweep = turn - std::fmod(-sweep, turn);
+    std::vector<UiElementRecord::CanvasPoint> arc{
+        {x + std::cos(start) * radius, y + std::sin(start) * radius}};
+    if (radius > 0.0 && sweep > 0.0)
+        pal::append_canvas_arc(arc, {x, y}, radius, start, sweep * direction,
+                               canvas.drawing.transform);
+    auto& points = pal::canvas_open_subpath(canvas).points;
+    for (const auto& point : arc)
+        points.push_back(canvas_point(canvas, point.x, point.y));
 }
 
 void ui_canvas_fill(Engine& engine, UiElementHandle element) {
     auto& canvas = ui_canvas(engine, element);
-    if (canvas.path.size() < 3)
-        return;
-    UiElementRecord::CanvasDrawCommand draw;
-    draw.kind = UiElementRecord::CanvasDrawCommand::Kind::Fill;
-    draw.points = canvas.path;
-    draw.color = canvas.drawing.fill_style;
-    draw.line_width = 0.0;
-    draw.closed = true;
-    canvas.draws.push_back(std::move(draw));
-    mark_canvas_changed(engine, canvas);
+    retain_canvas_shape(engine, canvas,
+                        pal::canvas_fill_draw(canvas.path, canvas.drawing.fill_style));
 }
-
-namespace {
-
-void stroke_canvas_path(Engine& engine, UiElementRecord::CanvasState& canvas,
-                        std::vector<UiElementRecord::CanvasPoint> points, bool closed) {
-    UiElementRecord::CanvasDrawCommand draw;
-    draw.kind = UiElementRecord::CanvasDrawCommand::Kind::Stroke;
-    draw.points = std::move(points);
-    draw.color = canvas.drawing.stroke_style;
-    draw.line_width =
-        canvas.drawing.line_width * pal::canvas_length_scale(canvas.drawing.transform);
-    draw.closed = closed;
-    draw.round_join = canvas.drawing.line_join == "round";
-    draw.round_cap = canvas.drawing.line_cap == "round";
-    canvas.draws.push_back(std::move(draw));
-    mark_canvas_changed(engine, canvas);
-}
-
-} // namespace
 
 void ui_canvas_stroke(Engine& engine, UiElementHandle element) {
     auto& canvas = ui_canvas(engine, element);
-    if (canvas.path.size() < 2)
-        return;
-    stroke_canvas_path(engine, canvas, canvas.path, canvas.path_closed);
+    retain_canvas_shape(engine, canvas, pal::canvas_stroke_draw(canvas.path, canvas.drawing));
 }
 
 void ui_canvas_stroke_rect(Engine& engine, UiElementHandle element, double x, double y,
                            double width, double height) {
+    if (!finite_canvas_arguments({x, y, width, height}))
+        return;
     // Its own closed sub-path: the current default path is untouched.
     auto& canvas = ui_canvas(engine, element);
-    if (width == 0.0 && height == 0.0)
-        return;
-    stroke_canvas_path(engine, canvas,
-                       {canvas_point(canvas, x, y), canvas_point(canvas, x + width, y),
-                        canvas_point(canvas, x + width, y + height),
-                        canvas_point(canvas, x, y + height)},
-                       true);
+    const UiElementRecord::CanvasSubpath rectangle{
+        {canvas_point(canvas, x, y), canvas_point(canvas, x + width, y),
+         canvas_point(canvas, x + width, y + height), canvas_point(canvas, x, y + height)},
+        true};
+    retain_canvas_shape(engine, canvas, pal::canvas_stroke_draw({&rectangle, 1}, canvas.drawing));
 }
 
 void ui_canvas_set_image_smoothing(Engine& engine, UiElementHandle element, bool enabled) {
@@ -732,27 +781,35 @@ canvas_image_bitmap(Engine& engine, const std::string& source) {
 }
 #endif
 
-/** Nothing while an image is still loading; a broken image throws InvalidStateError. */
-std::optional<pal::CanvasImageSource> canvas_image_source(Engine& engine, UiElementHandle source) {
-    const auto& record = ui_element(engine, source);
-    if (record.canvas)
-        return pal::CanvasImageSource{ui_element_ref(engine, source), nullptr, record.canvas->width,
-                                      record.canvas->height};
+/**
+ * The source's pixels now; null while an image is still loading and for a canvas that holds
+ * nothing. A broken image and a canvas without pixels throw InvalidStateError.
+ */
+pal::CanvasImageSource canvas_image_source(Engine& engine, UiElementHandle source) {
+    auto& record = ui_element(engine, source);
+    const auto invalid = [](std::string_view reason) {
+        std::rethrow_exception(js::dom_exception_error(
+            "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': " + std::string(reason),
+            "InvalidStateError"));
+    };
+    if (record.external_gpu_canvas)
+        throw std::runtime_error("Canvas2D drawImage from a GPU canvas is not represented.");
+    if (record.canvas) {
+        if (record.canvas->width <= 0.0 || record.canvas->height <= 0.0)
+            invalid("The image argument is a canvas element with a width or height of 0.");
+        return pal::canvas_snapshot(*record.canvas);
+    }
     if (record.tag != "img")
         throw std::runtime_error("Canvas2D drawImage requires an image or canvas source.");
 #if BBLITE_WORKERS
     const auto request = settled_image_request(engine, source);
     if (!request->complete)
-        return std::nullopt;
+        return nullptr;
     if (!request->decoded)
-        std::rethrow_exception(js::dom_exception_error(
-            "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The image is broken.",
-            "InvalidStateError"));
+        invalid("The image is broken.");
     if (!request->bitmap)
         request->bitmap = canvas_image_bitmap(engine, request->source);
-    const double width = request->bitmap->width;
-    const double height = request->bitmap->height;
-    return pal::CanvasImageSource{{}, request->bitmap, width, height};
+    return request->bitmap;
 #else
     throw std::runtime_error("Canvas2D image draws require an asynchronous realm.");
 #endif
@@ -766,8 +823,13 @@ void retain_canvas_image(Engine& engine, UiElementHandle destination, UiElementH
     if (!image)
         return;
     auto& canvas = ui_canvas(engine, destination);
-    if (pal::retain_canvas_image(canvas, *image, numbers...))
-        mark_canvas_changed(engine, canvas);
+    if (!pal::retain_canvas_image(canvas, image, numbers...))
+        return;
+    auto draw = std::move(canvas.draws.back());
+    canvas.draws.pop_back();
+    retain_canvas_shadow(canvas, draw);
+    canvas.draws.push_back(std::move(draw));
+    mark_canvas_changed(engine, canvas);
 }
 
 } // namespace
@@ -790,12 +852,7 @@ void ui_canvas_draw_image(Engine& engine, UiElementHandle destination, UiElement
 
 UiCanvasImageData ui_canvas_get_image_data(Engine& engine, UiElementHandle element, double sx,
                                            double sy, double sw, double sh) {
-    return pal::compose_canvas_image_data(
-        ui_canvas(engine, element),
-        [&engine](UiElementHandle source) -> const UiElementRecord::CanvasState& {
-            return ui_canvas(engine, source);
-        },
-        sx, sy, sw, sh);
+    return pal::compose_canvas_image_data(ui_canvas(engine, element), sx, sy, sw, sh);
 }
 
 std::string ui_canvas_to_data_url(Engine& engine, UiElementHandle element,
@@ -805,18 +862,138 @@ std::string ui_canvas_to_data_url(Engine& engine, UiElementHandle element,
     const int height = std::max(0, static_cast<int>(std::floor(canvas.height)));
     if (width == 0 || height == 0)
         return pal::encode_image_data_url({}, width, height, "", quality);
-    // The pixels getImageData composes; a path, stroke or text draw throws there.
+    // The pixels getImageData composes; a text draw throws there.
     const UiCanvasImageData image = ui_canvas_get_image_data(engine, element, 0, 0, width, height);
     return pal::encode_image_data_url(std::span(image.data.data(), image.data.size()), width,
                                       height, type.value_or("image/png"), quality);
 }
 
+namespace {
+
+/**
+ * A canvas `font` as its longhands: `[style || weight] size[/line-height] families`. Nothing
+ * for one that is not a CSS font shorthand, which the context ignores; one the retained text
+ * does not represent throws.
+ */
+std::optional<UiElementRecord::CanvasFont> parse_canvas_font(std::string_view source) {
+    const auto refuse = [&](std::string_view what) {
+        throw std::runtime_error("The Canvas2D font '" + std::string(source) + "' has " +
+                                 std::string(what) + ", which is not represented.");
+    };
+    std::string_view rest = trim_css_token(source);
+    const auto token = [&rest] {
+        const std::string_view word = rest.substr(0, rest.find_first_of(" \t\r\n\f/"));
+        rest = trim_css_token(rest.substr(word.size()));
+        return word;
+    };
+    const auto one_of = [](std::string_view word, std::initializer_list<const char*> names) {
+        return std::any_of(names.begin(), names.end(),
+                           [&](const char* name) { return ascii_iequals(word, name); });
+    };
+    if (one_of(rest, {"caption", "icon", "menu", "message-box", "small-caption", "status-bar"}))
+        refuse("a system font");
+    UiElementRecord::CanvasFont font;
+    bool has_style = false, has_weight = false;
+    std::string_view size;
+    // `normal` stands for any of the longhands before the size.
+    for (int words = 0;; ++words) {
+        size = token();
+        if (size.empty() || words > 4)
+            return std::nullopt;
+        if (ascii_iequals(size, "normal"))
+            continue;
+        const std::size_t end = js::decimal_literal_end(size, 0);
+        const bool number = end != 0 && end == size.size();
+        const double value = number ? std::strtod(std::string(size).c_str(), nullptr) : 0.0;
+        if (one_of(size, {"italic", "oblique"})) {
+            if (std::exchange(has_style, true))
+                return std::nullopt;
+            if (ascii_iequals(size, "oblique"))
+                refuse("an oblique style");
+            font.italic = true;
+        } else if (one_of(size, {"bold", "bolder", "lighter"}) || (number && value != 0.0)) {
+            if (std::exchange(has_weight, true) || (number && (value < 1.0 || value > 1000.0)))
+                return std::nullopt;
+            if (one_of(size, {"bolder", "lighter"}))
+                refuse("a relative weight");
+            font.weight = number ? static_cast<int>(std::lround(value)) : 700;
+        } else if (ascii_iequals(size, "small-caps")) {
+            refuse("small capitals");
+        } else if (one_of(size,
+                          {"ultra-condensed", "extra-condensed", "condensed", "semi-condensed",
+                           "semi-expanded", "expanded", "extra-expanded", "ultra-expanded"})) {
+            refuse("a font stretch");
+        } else {
+            break;
+        }
+    }
+    const std::size_t end = js::decimal_literal_end(size, 0);
+    if (end == 0) {
+        if (one_of(size, {"xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large",
+                          "xxx-large", "smaller", "larger"}) ||
+            size.find('(') != std::string_view::npos)
+            refuse("a size without a number");
+        return std::nullopt;
+    }
+    const double number = std::strtod(std::string(size.substr(0, end)).c_str(), nullptr);
+    const std::string_view unit = size.substr(end);
+    constexpr std::array<std::pair<const char*, double>, 7> units{{{"px", 1.0},
+                                                                   {"pt", 96.0 / 72.0},
+                                                                   {"pc", 16.0},
+                                                                   {"in", 96.0},
+                                                                   {"cm", 96.0 / 2.54},
+                                                                   {"mm", 96.0 / 25.4},
+                                                                   {"q", 96.0 / 101.6}}};
+    const auto known = std::find_if(units.begin(), units.end(), [&](const auto& each) {
+        return ascii_iequals(unit, each.first);
+    });
+    if (number < 0.0 || (unit.empty() && number != 0.0))
+        return std::nullopt;
+    if (!unit.empty() && known == units.end())
+        refuse("a relative size");
+    font.size = unit.empty() ? 0.0 : number * known->second;
+    if (rest.starts_with('/')) {
+        // The line height is checked no further: a canvas font has none.
+        rest = trim_css_token(rest.substr(1));
+        if (token().empty())
+            return std::nullopt;
+    }
+    // Every family has a name.
+    char quote = 0;
+    bool named = false;
+    for (const char character : rest) {
+        if (quote) {
+            if (character == quote)
+                quote = 0;
+        } else if (character == '"' || character == '\'') {
+            quote = character;
+            named = true;
+        } else if (character == ',') {
+            if (!std::exchange(named, false))
+                return std::nullopt;
+        } else if (!std::isspace(static_cast<unsigned char>(character))) {
+            named = true;
+        }
+    }
+    if (!named)
+        return std::nullopt;
+    font.families = std::string(rest);
+    // The end of the value closes an open string.
+    if (quote)
+        font.families += quote;
+    return font;
+}
+
+} // namespace
+
 void ui_canvas_set_font(Engine& engine, UiElementHandle element, std::string value) {
-    ui_canvas(engine, element).drawing.font = std::move(value);
+    if (auto font = parse_canvas_font(value))
+        ui_canvas(engine, element).drawing.font = std::move(*font);
 }
 
 void ui_canvas_set_text_baseline(Engine& engine, UiElementHandle element, std::string value) {
-    ui_canvas(engine, element).drawing.text_baseline = std::move(value);
+    set_canvas_keyword(ui_canvas(engine, element).drawing.text_baseline, std::move(value),
+                       {"top", "hanging", "middle", "alphabetic", "ideographic", "bottom"});
 }
 
 void ui_canvas_set_shadow_color(Engine& engine, UiElementHandle element, std::string value) {
@@ -824,7 +1001,8 @@ void ui_canvas_set_shadow_color(Engine& engine, UiElementHandle element, std::st
 }
 
 void ui_canvas_set_shadow_blur(Engine& engine, UiElementHandle element, double value) {
-    ui_canvas(engine, element).drawing.shadow_blur = std::max(0.0, value);
+    if (std::isfinite(value) && value >= 0.0)
+        ui_canvas(engine, element).drawing.shadow_blur = value;
 }
 
 void ui_canvas_fill_text(Engine& engine, UiElementHandle element, std::string text, double x,
@@ -833,22 +1011,21 @@ void ui_canvas_fill_text(Engine& engine, UiElementHandle element, std::string te
     const auto& state = canvas.drawing;
     if (!pal::canvas_axis_aligned(state.transform))
         throw std::runtime_error("Rotated or skewed Canvas2D text is not represented.");
-    char* end = nullptr;
-    const double parsed = std::strtod(state.font.c_str(), &end);
-    const double font_size = end != state.font.c_str() && parsed > 0.0 ? parsed : 10.0;
     const double scale = pal::canvas_length_scale(state.transform);
+    if (text.empty() || state.font.size * scale == 0.0)
+        return;
     UiElementRecord::CanvasDrawCommand draw;
     draw.kind = UiElementRecord::CanvasDrawCommand::Kind::Text;
     draw.color = state.fill_style;
     const auto point = canvas_point(canvas, x, y);
     draw.destination_x = point.x;
     draw.destination_y = point.y;
-    draw.font_size = font_size * scale;
-    draw.font_family = state.font;
+    draw.font = state.font;
+    draw.font.size *= scale;
     draw.text_baseline = state.text_baseline;
     draw.text = std::move(text);
     draw.shadow_color = state.shadow_color;
-    draw.shadow_blur = state.shadow_blur * scale;
+    draw.shadow_blur = state.shadow_blur;
     canvas.draws.push_back(std::move(draw));
     mark_canvas_changed(engine, canvas);
 }
@@ -866,38 +1043,30 @@ struct CanvasMesh {
     Rml::Vector<int> indices;
 };
 
-int append_canvas_vertex(CanvasMesh& mesh, double x, double y, Rml::ColourbPremultiplied color,
-                         float texture_x = 0.0f, float texture_y = 0.0f) {
-    const int index = static_cast<int>(mesh.vertices.size());
-    mesh.vertices.push_back(
-        {{static_cast<float>(x), static_cast<float>(y)}, color, {texture_x, texture_y}});
-    return index;
+/** A convex polygon in backing coordinates, as a fan. */
+void append_canvas_fan(CanvasMesh& mesh, std::span<const UiElementRecord::CanvasPoint> points,
+                       double scale_x, double scale_y, Rml::ColourbPremultiplied color) {
+    const int first = static_cast<int>(mesh.vertices.size());
+    for (const auto& point : points)
+        mesh.vertices.push_back(
+            {{static_cast<float>(point.x * scale_x), static_cast<float>(point.y * scale_y)},
+             color,
+             {}});
+    for (int index = 2; index < static_cast<int>(points.size()); ++index)
+        mesh.indices.insert(mesh.indices.end(), {first, first + index - 1, first + index});
 }
 
-void append_canvas_disk(CanvasMesh& mesh, UiElementRecord::CanvasPoint centre, double radius,
-                        Rml::ColourbPremultiplied color) {
-    constexpr int segment_count = 12;
-    const int centre_index = append_canvas_vertex(mesh, centre.x, centre.y, color);
-    int previous = append_canvas_vertex(mesh, centre.x + radius, centre.y, color);
-    for (int segment = 1; segment <= segment_count; ++segment) {
-        const double angle = 2.0 * std::numbers::pi * segment / segment_count;
-        const int current = append_canvas_vertex(mesh, centre.x + std::cos(angle) * radius,
-                                                 centre.y + std::sin(angle) * radius, color);
-        mesh.indices.insert(mesh.indices.end(), {centre_index, previous, current});
-        previous = current;
-    }
+/** Whether a draw's points are all on the canvas, which paints nothing outside it. */
+bool canvas_contains(const pal::CanvasBounds& surface,
+                     const UiElementRecord::CanvasDrawCommand& draw) {
+    const auto bounds = *pal::canvas_draw_bounds(draw);
+    return bounds.left >= surface.left && bounds.top >= surface.top &&
+           bounds.right <= surface.right && bounds.bottom <= surface.bottom;
 }
 
-void append_canvas_rectangle(CanvasMesh& mesh, double left, double top, double right, double bottom,
-                             Rml::ColourbPremultiplied color);
-
-CanvasMesh canvas_mesh(const UiElementRecord::CanvasDrawCommand& draw, double scale_x,
-                       double scale_y) {
+CanvasMesh canvas_mesh(const UiElementRecord::CanvasDrawCommand& draw, const CanvasBounds& surface,
+                       double scale_x, double scale_y) {
     CanvasMesh mesh;
-    if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit ||
-        draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text) {
-        return mesh;
-    }
     const auto color = canvas_color(draw.color);
     if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::FillRect) {
         // Canvas antialiases in its backing store before CSS scaling. Pixel-
@@ -915,162 +1084,73 @@ CanvasMesh canvas_mesh(const UiElementRecord::CanvasDrawCommand& draw, double sc
                 const auto channel = [coverage](Rml::byte value) {
                     return static_cast<Rml::byte>(std::lround(value * coverage));
                 };
-                append_canvas_rectangle(mesh, x.start * scale_x, y.start * scale_y, x.end * scale_x,
-                                        y.end * scale_y,
-                                        {channel(color.red), channel(color.green),
-                                         channel(color.blue), channel(color.alpha)});
+                append_canvas_fan(
+                    mesh,
+                    std::array<UiElementRecord::CanvasPoint, 4>{
+                        {{x.start, y.start}, {x.end, y.start}, {x.end, y.end}, {x.start, y.end}}},
+                    scale_x, scale_y,
+                    {channel(color.red), channel(color.green), channel(color.blue),
+                     channel(color.alpha)});
             }
         return mesh;
     }
-    if (draw.points.empty())
-        return mesh;
-    std::vector<UiElementRecord::CanvasPoint> points;
-    points.reserve(draw.points.size());
-    for (const auto point : draw.points) {
-        points.push_back({point.x * scale_x, point.y * scale_y});
-    }
-    if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Fill) {
-        if (points.size() < 3)
-            return mesh;
-        const int first = append_canvas_vertex(mesh, points[0].x, points[0].y, color);
-        for (std::size_t index = 1; index + 1 < points.size(); ++index) {
-            const int left = append_canvas_vertex(mesh, points[index].x, points[index].y, color);
-            const int right =
-                append_canvas_vertex(mesh, points[index + 1].x, points[index + 1].y, color);
-            mesh.indices.insert(mesh.indices.end(), {first, left, right});
+    // Opaque contours can overlap: painting each gives their union.
+    if (draw.convex_contours && (color.alpha == 255 || draw.contour_ends.size() == 1) &&
+        canvas_contains(surface, draw)) {
+        std::size_t start = 0;
+        for (const std::size_t end : draw.contour_ends) {
+            append_canvas_fan(mesh, std::span(draw.points).subspan(start, end - start), scale_x,
+                              scale_y, color);
+            start = end;
         }
         return mesh;
     }
-
-    const double half_width = draw.line_width * (std::abs(scale_x) + std::abs(scale_y)) * 0.25;
-    const std::size_t segment_count = draw.closed ? points.size() : points.size() - 1;
-    for (std::size_t segment = 0; segment < segment_count; ++segment) {
-        const auto a = points[segment];
-        const auto b = points[(segment + 1) % points.size()];
-        const double length = std::hypot(b.x - a.x, b.y - a.y);
-        if (length <= 1e-9)
-            continue;
-        const double nx = -(b.y - a.y) * half_width / length;
-        const double ny = (b.x - a.x) * half_width / length;
-        const int base = static_cast<int>(mesh.vertices.size());
-        append_canvas_vertex(mesh, a.x + nx, a.y + ny, color);
-        append_canvas_vertex(mesh, a.x - nx, a.y - ny, color);
-        append_canvas_vertex(mesh, b.x - nx, b.y - ny, color);
-        append_canvas_vertex(mesh, b.x + nx, b.y + ny, color);
-        mesh.indices.insert(mesh.indices.end(),
-                            {base, base + 1, base + 2, base, base + 2, base + 3});
-    }
-    if (draw.round_join) {
-        const std::size_t first = draw.closed ? 0 : 1;
-        const std::size_t last = draw.closed ? points.size() : points.size() - 1;
-        for (std::size_t index = first; index < last; ++index) {
-            append_canvas_disk(mesh, points[index], half_width, color);
-        }
-    }
-    if (draw.round_cap && !draw.closed) {
-        append_canvas_disk(mesh, points.front(), half_width, color);
-        append_canvas_disk(mesh, points.back(), half_width, color);
-    }
+    for (const auto& each : canvas_fill_trapezoids(draw, surface))
+        append_canvas_fan(
+            mesh,
+            std::array<UiElementRecord::CanvasPoint, 4>{{{each.left_top, each.top},
+                                                         {each.right_top, each.top},
+                                                         {each.right_bottom, each.bottom},
+                                                         {each.left_bottom, each.bottom}}},
+            scale_x, scale_y, color);
     return mesh;
 }
 
-CanvasMesh canvas_blit_mesh(const UiElementRecord::CanvasDrawCommand& draw, double source_width,
-                            double source_height, double scale_x, double scale_y) {
+CanvasMesh canvas_blit_mesh(const UiElementRecord::CanvasDrawCommand& draw,
+                            const CanvasBounds& surface, double scale_x, double scale_y) {
     CanvasMesh mesh;
-    if (draw.points.size() != 4 || source_width <= 0.0 || source_height <= 0.0)
+    const auto origin = draw.points[0];
+    const double ux = draw.points[1].x - origin.x, uy = draw.points[1].y - origin.y;
+    const double vx = draw.points[3].x - origin.x, vy = draw.points[3].y - origin.y;
+    const double determinant = ux * vy - uy * vx;
+    if (determinant == 0.0 || draw.bitmap->width <= 0 || draw.bitmap->height <= 0)
         return mesh;
-    const auto u0 = static_cast<float>(draw.source_x / source_width);
-    const auto v0 = static_cast<float>(draw.source_y / source_height);
-    const auto u1 = static_cast<float>((draw.source_x + draw.source_width) / source_width);
-    const auto v1 = static_cast<float>((draw.source_y + draw.source_height) / source_height);
-    const std::array<std::array<float, 2>, 4> corners{{{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}}};
-    const Rml::ColourbPremultiplied white{255, 255, 255, 255};
-    for (std::size_t corner = 0; corner < 4; ++corner)
-        append_canvas_vertex(mesh, draw.points[corner].x * scale_x, draw.points[corner].y * scale_y,
-                             white, corners[corner][0], corners[corner][1]);
-    mesh.indices = {0, 1, 2, 0, 2, 3};
-    return mesh;
-}
-
-std::array<std::uint8_t, 7> canvas_glyph(char character) {
-    switch (character) {
-    case '0':
-        return {14, 17, 19, 21, 25, 17, 14};
-    case '1':
-        return {4, 12, 4, 4, 4, 4, 14};
-    case '2':
-        return {14, 17, 1, 2, 4, 8, 31};
-    case '3':
-        return {30, 1, 1, 14, 1, 1, 30};
-    case '4':
-        return {2, 6, 10, 18, 31, 2, 2};
-    case '5':
-        return {31, 16, 16, 30, 1, 1, 30};
-    case '6':
-        return {14, 16, 16, 30, 17, 17, 14};
-    case '7':
-        return {31, 1, 2, 4, 8, 8, 8};
-    case '8':
-        return {14, 17, 17, 14, 17, 17, 14};
-    case '9':
-        return {14, 17, 17, 15, 1, 1, 14};
-    case 'I':
-        return {31, 4, 4, 4, 4, 4, 31};
-    case 'K':
-        return {17, 18, 20, 24, 20, 18, 17};
-    case 'L':
-        return {16, 16, 16, 16, 16, 16, 31};
-    case 'S':
-        return {15, 16, 16, 14, 1, 1, 30};
-    case '/':
-        return {1, 1, 2, 4, 8, 16, 16};
-    case ' ':
-        return {};
-    default:
-        return {14, 17, 1, 2, 4, 0, 4};
-    }
-}
-
-void append_canvas_rectangle(CanvasMesh& mesh, double left, double top, double right, double bottom,
-                             Rml::ColourbPremultiplied color) {
-    const int base = static_cast<int>(mesh.vertices.size());
-    append_canvas_vertex(mesh, left, top, color);
-    append_canvas_vertex(mesh, right, top, color);
-    append_canvas_vertex(mesh, right, bottom, color);
-    append_canvas_vertex(mesh, left, bottom, color);
-    mesh.indices.insert(mesh.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
-}
-
-CanvasMesh canvas_text_mesh(const UiElementRecord::CanvasDrawCommand& draw, double scale_x,
-                            double scale_y) {
-    CanvasMesh mesh;
-    const double cell = std::max(0.5, draw.font_size / 7.0);
-    const auto append_text = [&draw, &mesh, cell, scale_x, scale_y](Rml::ColourbPremultiplied color,
-                                                                    double padding) {
-        double cursor = draw.destination_x;
-        for (const char character : draw.text) {
-            const auto rows = canvas_glyph(character >= 'a' && character <= 'z'
-                                               ? static_cast<char>(character - 'a' + 'A')
-                                               : character);
-            for (std::size_t row = 0; row < rows.size(); ++row) {
-                for (int column = 0; column < 5; ++column) {
-                    if ((rows[row] & (1u << (4 - column))) == 0)
-                        continue;
-                    const double left = cursor + column * cell;
-                    const double top = draw.destination_y + row * cell;
-                    append_canvas_rectangle(
-                        mesh, (left - padding) * scale_x, (top - padding) * scale_y,
-                        (left + cell + padding) * scale_x, (top + cell + padding) * scale_y, color);
-                }
-            }
-            cursor += cell * 6.0;
+    auto points = draw.points;
+    if (!canvas_contains(surface, draw)) {
+        std::vector<UiClipPoint> polygon, clipped;
+        for (const auto& point : points)
+            polygon.push_back({static_cast<float>(point.x), static_cast<float>(point.y)});
+        const auto right = static_cast<float>(surface.right);
+        const auto bottom = static_cast<float>(surface.bottom);
+        const std::array<UiClipPoint, 4> corners{
+            {{0.f, 0.f}, {right, 0.f}, {right, bottom}, {0.f, bottom}}};
+        for (std::size_t edge = 0; edge < corners.size(); ++edge) {
+            clip_ui_polygon(polygon, corners[edge], corners[(edge + 1) % 4], 1.f, clipped);
+            std::swap(polygon, clipped);
         }
-    };
-    const auto shadow = canvas_color(draw.shadow_color);
-    if (shadow.alpha > 0 && draw.shadow_blur > 0.0) {
-        append_text(shadow, std::min(cell * 0.45, draw.shadow_blur * 0.2));
+        points.clear();
+        for (const auto& point : polygon)
+            points.push_back({point[0], point[1]});
     }
-    append_text(canvas_color(draw.color), 0.0);
+    append_canvas_fan(mesh, points, scale_x, scale_y, {255, 255, 255, 255});
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        const double x = points[index].x - origin.x, y = points[index].y - origin.y;
+        const double u = (x * vy - y * vx) / determinant;
+        const double v = (ux * y - uy * x) / determinant;
+        mesh.vertices[index].tex_coord = {
+            static_cast<float>((draw.source_x + u * draw.source_width) / draw.bitmap->width),
+            static_cast<float>((draw.source_y + v * draw.source_height) / draw.bitmap->height)};
+    }
     return mesh;
 }
 } // namespace
@@ -1159,194 +1239,118 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
     const Rml::Vector2f offset = element.GetAbsoluteOffset(Rml::BoxArea::Content).Round();
     const double layout_width = element.GetClientWidth();
     const double layout_height = element.GetClientHeight();
-    ProjectedUiElement* projected =
-        handle.value < projected_elements.size() ? &projected_elements[handle.value] : nullptr;
-    if (record.canvas->width <= 0.0 || record.canvas->height <= 0.0 || layout_width <= 0.0 ||
-        layout_height <= 0.0 || record.canvas->draws.empty()) {
-        if (projected && projected->canvas_cache.valid)
-            release_projected_canvas_cache(*projected);
+    ProjectedUiElement& projected = projected_elements.at(handle.value);
+    const UiElementRecord::CanvasState& canvas = *record.canvas;
+    if (canvas.width <= 0.0 || canvas.height <= 0.0 || layout_width <= 0.0 ||
+        layout_height <= 0.0 || (canvas.draws.empty() && canvas.pixels.empty())) {
+        release_projected_canvas_cache(projected);
         return;
     }
-    const double scale_x = layout_width / record.canvas->width;
-    const double scale_y = layout_height / record.canvas->height;
-    // Dynamic retained-canvas-to-canvas blits depend on source canvas extents, so bypass caching
-    // only for canvases containing them.
-    bool cacheable = projected != nullptr;
-    if (cacheable) {
-        for (const auto& draw : record.canvas->draws) {
-            if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit && !draw.bitmap) {
-                cacheable = false;
-                break;
-            }
+    const double scale_x = layout_width / canvas.width;
+    const double scale_y = layout_height / canvas.height;
+    auto& cache = projected.canvas_cache;
+    const auto cache_draw = [&](const UiElementRecord::CanvasDrawCommand& draw) {
+        if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text) {
+            cache_canvas_text(draw, scale_x, scale_y, cache.draws);
+            return;
         }
-    }
-    // Empty for a blit whose source canvas is gone.
-    const auto draw_mesh = [&](const UiElementRecord::CanvasDrawCommand& draw) {
-        if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text)
-            return canvas_text_mesh(draw, scale_x, scale_y);
-        if (draw.kind != UiElementRecord::CanvasDrawCommand::Kind::Blit)
-            return canvas_mesh(draw, scale_x, scale_y);
-        if (draw.bitmap)
-            return canvas_blit_mesh(draw, draw.bitmap->width, draw.bitmap->height, scale_x,
-                                    scale_y);
-        if (draw.source.value >= engine.ui_elements.size())
-            return CanvasMesh{};
-        const auto& source = handle_at(engine.ui_elements, draw.source).canvas;
-        return source ? canvas_blit_mesh(draw, source->width, source->height, scale_x, scale_y)
-                      : CanvasMesh{};
+        const CanvasBounds surface{0.0, 0.0, canvas.width, canvas.height};
+        const CanvasMesh mesh = draw.bitmap ? canvas_blit_mesh(draw, surface, scale_x, scale_y)
+                                            : canvas_mesh(draw, surface, scale_x, scale_y);
+        if (mesh.indices.empty())
+            return;
+        UiCachedCanvasDraw cached;
+        cached.geometry = render_interface.CompileGeometry(mesh.vertices, mesh.indices);
+        cached.bitmap = draw.bitmap;
+        cached.nearest_sampling = draw.nearest_sampling;
+        if (cached.geometry)
+            cache.draws.push_back(std::move(cached));
     };
-    const auto resolve_blit_texture = [&](const UiElementRecord::CanvasDrawCommand& draw) {
-        if (draw.bitmap)
-            return render_interface.canvas_bitmap_texture(draw.bitmap);
-        if (draw.source.value >= engine.ui_elements.size())
-            return Rml::TextureHandle{};
-        const UiElementRecord& source = handle_at(engine.ui_elements, draw.source);
-        if (!source.canvas)
-            return Rml::TextureHandle{};
-        return render_interface.retained_canvas_texture(draw.source, *source.canvas);
-    };
-    if (cacheable) {
-        auto& cache = projected->canvas_cache;
-        const bool hit = cache.valid && cache.draw_revision == record.canvas->draw_revision &&
-                         cache.canvas_width == record.canvas->width &&
-                         cache.canvas_height == record.canvas->height && cache.scale_x == scale_x &&
-                         cache.scale_y == scale_y && cache.texts_current();
-        // A text can add glyphs to a face an earlier one read; the next pass finds them all.
-        for (bool current = hit; !current; current = cache.texts_current()) {
-            release_projected_canvas_cache(*projected);
-            cache.draws.reserve(record.canvas->draws.size());
-            for (std::size_t draw_index = 0; draw_index < record.canvas->draws.size();
-                 ++draw_index) {
-                const auto& draw = record.canvas->draws[draw_index];
-                if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text &&
-                    render_canvas_text(draw, {}, scale_x, scale_y, &cache.draws, draw_index))
-                    continue;
-                const CanvasMesh mesh = draw_mesh(draw);
-                if (mesh.vertices.empty() || mesh.indices.empty())
-                    continue;
-                const Rml::CompiledGeometryHandle geometry =
-                    render_interface.CompileGeometry(mesh.vertices, mesh.indices);
-                if (!geometry)
-                    continue;
-                UiCachedCanvasDraw cached;
-                cached.geometry = geometry;
-                cached.source_draw_index = draw_index;
-                cached.is_blit = draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit;
-                cached.nearest_sampling = draw.nearest_sampling;
-                cache.draws.push_back(std::move(cached));
-            }
-            cache.draw_revision = record.canvas->draw_revision;
-            cache.canvas_width = record.canvas->width;
-            cache.canvas_height = record.canvas->height;
-            cache.scale_x = scale_x;
-            cache.scale_y = scale_y;
-            cache.valid = true;
-        }
-        for (auto& cached : cache.draws) {
-            if (cached.text_face) {
-                cached.text_geometry.Render(offset, cached.text_texture);
-                continue;
-            }
-            Rml::TextureHandle texture{};
-            if (cached.is_blit) {
-                texture = resolve_blit_texture(record.canvas->draws[cached.source_draw_index]);
-                if (!texture)
-                    continue;
-            }
-            render_interface.RenderGeometryWithSampling(cached.geometry, offset, texture,
-                                                        cached.nearest_sampling);
-        }
-        return;
+    const bool hit = cache.valid && cache.draw_revision == canvas.draw_revision &&
+                     cache.canvas_width == canvas.width && cache.canvas_height == canvas.height &&
+                     cache.scale_x == scale_x && cache.scale_y == scale_y && cache.texts_current();
+    // A text can add glyphs to a face an earlier one read; the next pass finds them all.
+    for (bool current = hit; !current; current = cache.texts_current()) {
+        release_projected_canvas_cache(projected);
+        cache.draws.reserve(canvas.draws.size());
+        if (auto backing = canvas_backing_bitmap(canvas))
+            cache_draw(canvas_bitmap_draw(std::move(backing), 0.0, 0.0));
+        for (const auto& draw : canvas.draws)
+            cache_draw(draw);
+        cache.draw_revision = canvas.draw_revision;
+        cache.canvas_width = canvas.width;
+        cache.canvas_height = canvas.height;
+        cache.scale_x = scale_x;
+        cache.scale_y = scale_y;
+        cache.valid = true;
     }
-    if (projected && projected->canvas_cache.valid)
-        release_projected_canvas_cache(*projected);
-    for (const auto& draw : record.canvas->draws) {
-        if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text &&
-            render_canvas_text(draw, offset, scale_x, scale_y))
-            continue;
-        const CanvasMesh mesh = draw_mesh(draw);
-        if (mesh.vertices.empty() || mesh.indices.empty())
-            continue;
-        Rml::TextureHandle texture{};
-        if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Blit) {
-            texture = resolve_blit_texture(draw);
-            if (!texture)
-                continue;
-        }
-        const Rml::CompiledGeometryHandle geometry =
-            render_interface.CompileGeometry(mesh.vertices, mesh.indices);
-        if (!geometry)
-            continue;
-        render_interface.RenderGeometryWithSampling(geometry, offset, texture,
-                                                    draw.nearest_sampling);
-        render_interface.ReleaseGeometry(geometry);
+    for (auto& cached : cache.draws) {
+        if (cached.text_face)
+            cached.text_geometry.Render(offset, cached.text_texture);
+        else
+            render_interface.RenderGeometryWithSampling(
+                cached.geometry, offset,
+                cached.bitmap ? render_interface.canvas_bitmap_texture(cached.bitmap)
+                              : Rml::TextureHandle{},
+                cached.nearest_sampling);
     }
 }
 
-bool UiRmlRuntime::render_canvas_text(const UiElementRecord::CanvasDrawCommand& draw,
-                                      Rml::Vector2f canvas_offset, double scale_x, double scale_y,
-                                      std::vector<UiCachedCanvasDraw>* cache_out,
-                                      std::size_t source_draw_index) {
-    Rml::FontEngineInterface* fonts = Rml::GetFontEngineInterface();
-    if (!fonts || !context || draw.text.empty())
-        return false;
-
+void UiRmlRuntime::cache_canvas_text(const UiElementRecord::CanvasDrawCommand& draw, double scale_x,
+                                     double scale_y, std::vector<UiCachedCanvasDraw>& cache) {
+    Rml::FontEngineInterface* const fonts = Rml::GetFontEngineInterface();
     const double layout_scale = (std::abs(scale_x) + std::abs(scale_y)) * 0.5;
-    const float font_size = static_cast<float>(draw.font_size * layout_scale);
-    const bool monospace = draw.font_family.find("monospace") != std::string::npos;
-    const std::string& family = monospace ? css_monospace_family : css_font_family;
+    const float font_size = static_cast<float>(draw.font.size * layout_scale);
     const Rml::FontFaceHandle face = fonts->GetFontFaceHandle(
-        family, Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal, font_size);
+        project_substituted_css(draw.font.families, "font-family"),
+        draw.font.italic ? Rml::Style::FontStyle::Italic : Rml::Style::FontStyle::Normal,
+        static_cast<Rml::Style::FontWeight>(draw.font.weight), font_size);
     if (!face)
-        return false;
+        throw std::runtime_error("Canvas2D text of " + js::number_to_string(font_size) +
+                                 " pixels has no font face.");
 
     const Rml::FontMetrics& metrics = fonts->GetFontMetrics(face);
-    float baseline = canvas_offset.y + static_cast<float>(draw.destination_y * scale_y);
+    float baseline = static_cast<float>(draw.destination_y * scale_y);
     if (draw.text_baseline == "top") {
         baseline += metrics.ascent;
+    } else if (draw.text_baseline == "hanging") {
+        // Chromium's hanging baseline of a font without one of its own.
+        baseline += metrics.ascent * 0.8f;
     } else if (draw.text_baseline == "middle") {
         baseline += (metrics.ascent - metrics.descent) * 0.5f;
     } else if (draw.text_baseline == "bottom" || draw.text_baseline == "ideographic") {
         baseline -= metrics.descent;
     }
-    const float left = canvas_offset.x + static_cast<float>(draw.destination_x * scale_x);
     const Rml::String language;
     const Rml::TextShapingContext shaping{language};
     Rml::RenderManager& render_manager = context->GetRenderManager();
 
-    const auto render_text = [&](Rml::Vector2f position, Rml::ColourbPremultiplied color) {
+    const auto cache_text = [&](Rml::Vector2f position, Rml::ColourbPremultiplied color) {
         Rml::TexturedMeshList meshes;
         const int version = fonts->GetVersion(face);
         fonts->GenerateString(render_manager, face, {}, draw.text, position, color, 1.0f, shaping,
                               meshes);
         for (Rml::TexturedMesh& textured_mesh : meshes) {
-            Rml::Geometry geometry = render_manager.MakeGeometry(std::move(textured_mesh.mesh));
-            if (cache_out) {
-                UiCachedCanvasDraw cached;
-                cached.text_geometry = std::move(geometry);
-                cached.text_texture = textured_mesh.texture;
-                cached.source_draw_index = source_draw_index;
-                cached.text_face = face;
-                cached.text_face_version = version;
-                cache_out->push_back(std::move(cached));
-            } else {
-                geometry.Render({}, textured_mesh.texture);
-            }
+            UiCachedCanvasDraw cached;
+            cached.text_geometry = render_manager.MakeGeometry(std::move(textured_mesh.mesh));
+            cached.text_texture = textured_mesh.texture;
+            cached.text_face = face;
+            cached.text_face_version = version;
+            cache.push_back(std::move(cached));
         }
     };
 
-    const Rml::Vector2f position{left, baseline};
+    const Rml::Vector2f position{static_cast<float>(draw.destination_x * scale_x), baseline};
     const Rml::ColourbPremultiplied shadow = canvas_color(draw.shadow_color);
     if (shadow.alpha > 0 && draw.shadow_blur > 0.0) {
         const float radius = std::max(
             1.0f, static_cast<float>(std::min(draw.shadow_blur * layout_scale * 0.35, 2.0)));
-        render_text(position + Rml::Vector2f{-radius, 0.0f}, shadow);
-        render_text(position + Rml::Vector2f{radius, 0.0f}, shadow);
-        render_text(position + Rml::Vector2f{0.0f, -radius}, shadow);
-        render_text(position + Rml::Vector2f{0.0f, radius}, shadow);
+        cache_text(position + Rml::Vector2f{-radius, 0.0f}, shadow);
+        cache_text(position + Rml::Vector2f{radius, 0.0f}, shadow);
+        cache_text(position + Rml::Vector2f{0.0f, -radius}, shadow);
+        cache_text(position + Rml::Vector2f{0.0f, radius}, shadow);
     }
-    render_text(position, canvas_color(draw.color));
-    return true;
+    cache_text(position, canvas_color(draw.color));
 }
 
 // A canvas is a replaced element: its backing size, in CSS pixels, is its

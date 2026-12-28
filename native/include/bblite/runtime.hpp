@@ -5608,18 +5608,25 @@ struct UiElementRecord {
         int height = 0;
         std::vector<std::uint8_t> pixels;
     };
+    /** A canvas font shorthand's longhands; `families` is the CSS list as written. */
+    struct CanvasFont {
+        double size = 10.0;
+        int weight = 400;
+        bool italic = false;
+        std::string families = "sans-serif";
+    };
     struct CanvasDrawCommand {
-        enum class Kind { Fill, FillRect, Stroke, Blit, Text } kind = Kind::Fill;
+        enum class Kind { Fill, FillRect, Blit, Text } kind = Kind::Fill;
+        /** A fill's contours one after the other, or a blit's destination quad. */
         std::vector<CanvasPoint> points;
+        /** Where each contour of a fill ends in `points`; they fill by the nonzero rule. */
+        std::vector<std::size_t> contour_ends;
+        /** Its contours are convex and wind alike (a stroke's): opaque, each can paint alone. */
+        bool convex_contours = false;
         std::string color;
-        double line_width = 1.0;
-        bool closed = false;
-        bool round_join = false;
-        bool round_cap = false;
-        /** A blit's canvas source; an image source is its captured `bitmap` instead. */
-        UiElementRef source{};
+        /** The pixels a blit draws, as its source had them at the call. */
         std::shared_ptr<const CanvasBitmap> bitmap;
-        /** A blit's source rectangle in source pixels; its destination quad is `points`. */
+        /** A blit's source rectangle in source pixels. */
         double source_x = 0.0;
         double source_y = 0.0;
         double source_width = 0.0;
@@ -5630,8 +5637,7 @@ struct UiElementRecord {
         double destination_height = 0.0;
         bool nearest_sampling = false;
         std::string text;
-        double font_size = 10.0;
-        std::string font_family = "sans-serif";
+        CanvasFont font;
         std::string text_baseline = "alphabetic";
         std::string shadow_color = "rgba(0,0,0,0)";
         double shadow_blur = 0.0;
@@ -5656,10 +5662,15 @@ struct UiElementRecord {
         bool image_smoothing_enabled = true;
         /** "low", "medium" or "high"; every smoothed draw samples bilinearly. */
         std::string image_smoothing_quality = "low";
-        std::string font = "10px sans-serif";
+        CanvasFont font;
         std::string text_baseline = "alphabetic";
         std::string shadow_color = "rgba(0,0,0,0)";
         double shadow_blur = 0.0;
+    };
+    /** A sub-path in backing coordinates; a closed one takes no more points. */
+    struct CanvasSubpath {
+        std::vector<CanvasPoint> points;
+        bool closed = false;
     };
     struct CanvasState {
         double width = 300.0;
@@ -5667,13 +5678,14 @@ struct UiElementRecord {
         CanvasDrawingState drawing;
         /** The `save()` stack, innermost last. */
         std::vector<CanvasDrawingState> saved;
-        std::vector<CanvasPoint> path;
-        bool path_closed = false;
+        std::vector<CanvasSubpath> path;
         std::vector<CanvasDrawCommand> draws;
-        /** Premultiplied RGBA backing pixels populated by putImageData. */
+        /** Premultiplied RGBA backing pixels populated by putImageData, beneath the draws. */
         std::vector<std::uint8_t> pixels;
-        std::uint64_t pixel_revision = 0;
         std::uint64_t draw_revision = 0;
+        /** What `drawImage` last took of this canvas, and the revision it shows. */
+        std::shared_ptr<const CanvasBitmap> snapshot;
+        std::uint64_t snapshot_revision = 0;
     };
     std::string tag;
     bool svg_namespace = false;
@@ -7929,9 +7941,6 @@ struct UiElementLeaseTable {
         for (const auto& [event, listeners] : record.event_callbacks)
             visitor(listeners);
         visitor(record.file_change_callbacks);
-        if (record.canvas)
-            for (const auto& draw : record.canvas->draws)
-                visitor(draw.source);
         if (engine->element_listeners)
             engine->element_listeners->trace_element(slot, visitor);
     }

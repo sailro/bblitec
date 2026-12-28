@@ -24,10 +24,6 @@ template <typename Job> static void run_ui_native_batch(std::size_t count, const
 }
 
 UiRenderRecorder::~UiRenderRecorder() {
-    for (const auto& [key, cached] : retained_canvas_textures) {
-        static_cast<void>(key);
-        ReleaseTexture(cached.handle);
-    }
     for (const auto& [key, cached] : canvas_bitmap_textures) {
         static_cast<void>(key);
         ReleaseTexture(cached.handle);
@@ -816,35 +812,6 @@ Rml::TextureHandle UiRenderRecorder::canvas_bitmap_texture(
     return texture;
 }
 
-Rml::TextureHandle
-UiRenderRecorder::retained_canvas_texture(UiElementHandle handle,
-                                          const UiElementRecord::CanvasState& canvas) {
-    const std::uint32_t width = static_cast<std::uint32_t>(std::max(0.0, std::floor(canvas.width)));
-    const std::uint32_t height =
-        static_cast<std::uint32_t>(std::max(0.0, std::floor(canvas.height)));
-    if (width == 0 || height == 0 ||
-        canvas.pixels.size() != static_cast<std::size_t>(width) * height * 4) {
-        return {};
-    }
-    auto found = retained_canvas_textures.find(handle.value);
-    if (found != retained_canvas_textures.end() &&
-        found->second.revision == canvas.pixel_revision && found->second.width == width &&
-        found->second.height == height) {
-        return found->second.handle;
-    }
-    if (found != retained_canvas_textures.end()) {
-        ReleaseTexture(found->second.handle);
-        retained_canvas_textures.erase(found);
-    }
-    const Rml::TextureHandle texture = GenerateTexture(
-        canvas.pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
-    if (texture) {
-        retained_canvas_textures.emplace(
-            handle.value, RetainedCanvasTexture{texture, canvas.pixel_revision, width, height});
-    }
-    return texture;
-}
-
 void UiRenderRecorder::ReleaseGeometry(Rml::CompiledGeometryHandle handle) {
     const UiCpuProfile::Timer timer(cpu, cpu.sample.release_geometry_ms);
     if (cpu.enabled)
@@ -926,42 +893,24 @@ static bool read_ui_texture_encoded(const Rml::String& resolved_source, const Rm
                                     std::vector<Rml::byte>& encoded, Rml::String& extension) {
     encoded.clear();
     extension.clear();
-    const std::string_view source_view(resolved_source);
-    std::size_t data_pos = std::string_view::npos;
-    if (ascii_istarts_with(source_view, "data:")) {
-        data_pos = 0;
-    } else {
-        for (std::size_t i = 0; i + 5 <= source_view.size(); ++i) {
-            if ((source_view[i] == 'd' || source_view[i] == 'D') &&
-                ascii_istarts_with(source_view.substr(i), "data:")) {
-                data_pos = i;
-                break;
-            }
-        }
-    }
-    if (data_pos != std::string_view::npos) {
-        const std::size_t comma = source_view.find(',', data_pos + 5);
-        if (comma == std::string_view::npos)
+    if (js::is_data_url(resolved_source)) {
+        const auto data = js::parse_base64_data_url(resolved_source);
+        if (!data)
             return false;
-        const std::string meta =
-            js::string_lower(std::string(source_view.substr(data_pos + 5, comma - (data_pos + 5))));
-        if (!meta.ends_with(";base64"))
-            return false;
-        const std::string_view mime(meta.data(), meta.size() - 7);
-        if (mime == "image/png")
+        if (data->type == "image/png")
             extension = "png";
-        else if (mime == "image/jpeg" || mime == "image/jpg")
+        else if (data->type == "image/jpeg" || data->type == "image/jpg")
             extension = "jpg";
-        else if (mime == "image/webp")
+        else if (data->type == "image/webp")
             extension = "webp";
-        else if (mime == "image/gif")
+        else if (data->type == "image/gif")
             extension = "gif";
-        else if (mime == "image/svg+xml")
+        else if (data->type == "image/svg+xml")
             extension = "svg";
         else
             return false;
         try {
-            encoded = js::base64_to_bytes(source_view.substr(comma + 1));
+            encoded = js::base64_to_bytes(data->base64);
         } catch (const js::NamedError&) {
             return false;
         }
@@ -1052,20 +1001,7 @@ static bool decode_ui_raster_pixels(std::span<const Rml::byte> encoded,
     if (mask_tint) {
         tint_mask(pixels, *mask_tint);
     } else {
-        for (std::size_t offset = 0; offset + 3 < pixels.size(); offset += 4) {
-            const int alpha = pixels[offset + 3];
-            if (alpha == 255)
-                continue;
-            if (alpha == 0) {
-                pixels[offset] = 0;
-                pixels[offset + 1] = 0;
-                pixels[offset + 2] = 0;
-                continue;
-            }
-            pixels[offset] = static_cast<Rml::byte>(pixels[offset] * alpha / 255);
-            pixels[offset + 1] = static_cast<Rml::byte>(pixels[offset + 1] * alpha / 255);
-            pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
-        }
+        premultiply_image_alpha(pixels);
     }
     return true;
 }

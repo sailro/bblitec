@@ -33,27 +33,35 @@ BBLITE_CANVAS_INLINE std::array<CanvasCoverageBand, 3> canvas_coverage_bands(dou
     return result;
 }
 
+BBLITE_CANVAS_INLINE UiElementRecord::CanvasDrawCommand
+canvas_rect_draw(const UiElementRecord::CanvasDrawingState& state, double x, double y, double width,
+                 double height) {
+    UiElementRecord::CanvasDrawCommand draw;
+    draw.color = state.fill_style;
+    if (width == 0.0 || height == 0.0)
+        return draw;
+    draw.points = {canvas_transformed(state.transform, x, y),
+                   canvas_transformed(state.transform, x + width, y),
+                   canvas_transformed(state.transform, x + width, y + height),
+                   canvas_transformed(state.transform, x, y + height)};
+    if (std::any_of(draw.points.begin(), draw.points.end(), [](const auto& point) {
+            return !std::isfinite(point.x) || !std::isfinite(point.y);
+        }))
+        draw.points.clear();
+    else
+        draw.contour_ends = {4};
+    draw.convex_contours = true;
+    return draw;
+}
+
 BBLITE_CANVAS_INLINE void retain_canvas_fill_rect(UiElementRecord::CanvasState& canvas, double x,
                                                   double y, double width, double height,
                                                   bool opaque) {
     const auto& transform = canvas.drawing.transform;
     if (!canvas_axis_aligned(transform)) {
-        // A rotated or skewed rectangle is a convex quad.
-        UiElementRecord::CanvasDrawCommand draw;
-        draw.kind = UiElementRecord::CanvasDrawCommand::Kind::Fill;
-        draw.points = {canvas_transformed(transform, x, y),
-                       canvas_transformed(transform, x + width, y),
-                       canvas_transformed(transform, x + width, y + height),
-                       canvas_transformed(transform, x, y + height)};
-        for (const auto& point : draw.points)
-            if (!std::isfinite(point.x) || !std::isfinite(point.y))
-                return;
-        if (width == 0.0 || height == 0.0)
-            return;
-        draw.color = canvas.drawing.fill_style;
-        draw.line_width = 0.0;
-        draw.closed = true;
-        canvas.draws.push_back(std::move(draw));
+        auto draw = canvas_rect_draw(canvas.drawing, x, y, width, height);
+        if (!draw.points.empty())
+            canvas.draws.push_back(std::move(draw));
         return;
     }
     const double x0 = x * transform.a + transform.e;
@@ -81,97 +89,18 @@ BBLITE_CANVAS_INLINE void retain_canvas_fill_rect(UiElementRecord::CanvasState& 
     canvas.draws.push_back(std::move(draw));
 }
 
-/** A backing-space rectangle. */
-struct CanvasBounds {
-    double left = 0.0;
-    double top = 0.0;
-    double right = 0.0;
-    double bottom = 0.0;
-};
-
-/** Where a retained draw paints, in backing coordinates; text's extent is unknown. */
-inline std::optional<CanvasBounds>
-canvas_draw_bounds(const UiElementRecord::CanvasDrawCommand& draw) {
-    using Kind = UiElementRecord::CanvasDrawCommand::Kind;
-    if (draw.kind == Kind::Text)
-        return std::nullopt;
-    if (draw.kind == Kind::FillRect)
-        return CanvasBounds{draw.destination_x, draw.destination_y,
-                            draw.destination_x + draw.destination_width,
-                            draw.destination_y + draw.destination_height};
-    if (draw.points.empty())
-        return CanvasBounds{};
-    CanvasBounds bounds{draw.points[0].x, draw.points[0].y, draw.points[0].x, draw.points[0].y};
-    for (const auto& point : draw.points) {
-        bounds.left = std::min(bounds.left, point.x);
-        bounds.top = std::min(bounds.top, point.y);
-        bounds.right = std::max(bounds.right, point.x);
-        bounds.bottom = std::max(bounds.bottom, point.y);
-    }
-    // A stroke's quads and round joins reach half its width past the path.
-    const double reach = draw.kind == Kind::Stroke ? draw.line_width * 0.5 : 0.0;
-    return CanvasBounds{bounds.left - reach, bounds.top - reach, bounds.right + reach,
-                        bounds.bottom + reach};
-}
-
-BBLITE_CANVAS_INLINE void retain_canvas_clear_rect(UiElementRecord::CanvasState& canvas, double x,
-                                                   double y, double width, double height) {
-    for (const double value : {x, y, width, height})
-        if (!std::isfinite(value))
-            return;
-    const auto& transform = canvas.drawing.transform;
+/** Clears a backing-space rectangle, as `retain_canvas_clear_rect` says. */
+inline void clear_canvas_area(UiElementRecord::CanvasState& canvas, CanvasBounds clear) {
     constexpr double tolerance = 1e-6;
-    const bool painted = !canvas.draws.empty() || !canvas.pixels.empty();
-    if (!canvas_axis_aligned(transform)) {
-        if (!painted)
-            return;
-        // Only a rotated clear that contains the whole surface is represented.
-        const std::array quad{canvas_transformed(transform, x, y),
-                              canvas_transformed(transform, x + width, y),
-                              canvas_transformed(transform, x + width, y + height),
-                              canvas_transformed(transform, x, y + height)};
-        const auto inside = [&quad](double px, double py) {
-            int sign = 0;
-            for (std::size_t index = 0; index < quad.size(); ++index) {
-                const auto& a = quad[index];
-                const auto& b = quad[(index + 1) % quad.size()];
-                const double side = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
-                if (std::abs(side) <= tolerance)
-                    continue;
-                const int current = side > 0 ? 1 : -1;
-                if (sign != 0 && current != sign)
-                    return false;
-                sign = current;
-            }
-            return true;
-        };
-        if (!inside(0, 0) || !inside(canvas.width, 0) || !inside(canvas.width, canvas.height) ||
-            !inside(0, canvas.height))
-            throw std::runtime_error(
-                "A rotated Canvas2D clearRect that leaves part of the surface is not represented.");
-        canvas.draws.clear();
-        if (!canvas.pixels.empty()) {
-            std::fill(canvas.pixels.begin(), canvas.pixels.end(), std::uint8_t{0});
-            ++canvas.pixel_revision;
-        }
-        return;
-    }
-    const double x0 = x * transform.a + transform.e;
-    const double x1 = (x + width) * transform.a + transform.e;
-    const double y0 = y * transform.d + transform.f;
-    const double y1 = (y + height) * transform.d + transform.f;
-    const CanvasBounds clear{std::max(0.0, std::min(x0, x1)), std::max(0.0, std::min(y0, y1)),
-                             std::min(canvas.width, std::max(x0, x1)),
-                             std::min(canvas.height, std::max(y0, y1))};
-    if (clear.right <= clear.left || clear.bottom <= clear.top || !painted)
+    clear = {std::max(0.0, clear.left), std::max(0.0, clear.top),
+             std::min(canvas.width, clear.right), std::min(canvas.height, clear.bottom)};
+    if (clear.right <= clear.left || clear.bottom <= clear.top ||
+        (canvas.draws.empty() && canvas.pixels.empty()))
         return;
     if (clear.left <= tolerance && clear.top <= tolerance &&
         clear.right >= canvas.width - tolerance && clear.bottom >= canvas.height - tolerance) {
         canvas.draws.clear();
-        if (!canvas.pixels.empty()) {
-            std::fill(canvas.pixels.begin(), canvas.pixels.end(), std::uint8_t{0});
-            ++canvas.pixel_revision;
-        }
+        std::fill(canvas.pixels.begin(), canvas.pixels.end(), std::uint8_t{0});
         return;
     }
     std::vector<UiElementRecord::CanvasDrawCommand> kept;
@@ -235,10 +164,53 @@ BBLITE_CANVAS_INLINE void retain_canvas_clear_rect(UiElementRecord::CanvasState&
                 std::fill_n(canvas.pixels.begin() +
                                 static_cast<std::ptrdiff_t>((row * columns + first_column) * 4),
                             (end_column - first_column) * 4, std::uint8_t{0});
-        ++canvas.pixel_revision;
     }
 }
 
+BBLITE_CANVAS_INLINE void retain_canvas_clear_rect(UiElementRecord::CanvasState& canvas, double x,
+                                                   double y, double width, double height) {
+    for (const double value : {x, y, width, height})
+        if (!std::isfinite(value))
+            return;
+    const auto& transform = canvas.drawing.transform;
+    constexpr double tolerance = 1e-6;
+    const bool painted = !canvas.draws.empty() || !canvas.pixels.empty();
+    if (!canvas_axis_aligned(transform)) {
+        if (!painted)
+            return;
+        // Only a rotated clear that contains the whole surface is represented.
+        const std::array quad{canvas_transformed(transform, x, y),
+                              canvas_transformed(transform, x + width, y),
+                              canvas_transformed(transform, x + width, y + height),
+                              canvas_transformed(transform, x, y + height)};
+        const auto inside = [&quad](double px, double py) {
+            int sign = 0;
+            for (std::size_t index = 0; index < quad.size(); ++index) {
+                const auto& a = quad[index];
+                const auto& b = quad[(index + 1) % quad.size()];
+                const double side = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+                if (std::abs(side) <= tolerance)
+                    continue;
+                const int current = side > 0 ? 1 : -1;
+                if (sign != 0 && current != sign)
+                    return false;
+                sign = current;
+            }
+            return true;
+        };
+        if (!inside(0, 0) || !inside(canvas.width, 0) || !inside(canvas.width, canvas.height) ||
+            !inside(0, canvas.height))
+            throw std::runtime_error(
+                "A rotated Canvas2D clearRect that leaves part of the surface is not represented.");
+        canvas.draws.clear();
+        std::fill(canvas.pixels.begin(), canvas.pixels.end(), std::uint8_t{0});
+        return;
+    }
+    const auto from = canvas_transformed(transform, x, y);
+    const auto to = canvas_transformed(transform, x + width, y + height);
+    clear_canvas_area(canvas, {std::min(from.x, to.x), std::min(from.y, to.y),
+                               std::max(from.x, to.x), std::max(from.y, to.y)});
+}
 BBLITE_CANVAS_INLINE std::optional<CanvasRgba> parse_canvas_rgba(std::string_view source) {
     if (source == "transparent")
         return CanvasRgba{};
@@ -310,11 +282,9 @@ BBLITE_CANVAS_INLINE std::optional<CanvasRgba> parse_canvas_rgba(std::string_vie
 
 BBLITE_CANVAS_INLINE void reset_canvas(UiElementRecord::CanvasState& canvas, double width,
                                        double height) {
-    const std::uint64_t next_pixel_revision = canvas.pixel_revision + 1;
     canvas = {};
     canvas.width = std::max(0.0, std::floor(width));
     canvas.height = std::max(0.0, std::floor(height));
-    canvas.pixel_revision = next_pixel_revision;
 }
 
 BBLITE_CANVAS_INLINE void put_canvas_image_data(UiElementRecord::CanvasState& canvas,
@@ -335,28 +305,25 @@ BBLITE_CANVAS_INLINE void put_canvas_image_data(UiElementRecord::CanvasState& ca
     }
     const long long dx = js::to_int32(destination_x);
     const long long dy = js::to_int32(destination_y);
-    for (int y = 0; y < height; ++y) {
-        const auto target_y = dy + y;
-        if (target_y < 0 || target_y >= target_height)
-            continue;
-        for (int x = 0; x < width; ++x) {
-            const auto target_x = dx + x;
-            if (target_x < 0 || target_x >= target_width)
-                continue;
-            const std::size_t source_offset = (static_cast<std::size_t>(y) * width + x) * 4;
-            const std::size_t target_offset =
-                (static_cast<std::size_t>(target_y) * target_width + target_x) * 4;
-            const std::uint8_t alpha = source[source_offset + 3];
-            canvas.pixels[target_offset] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset]) * alpha / 255);
-            canvas.pixels[target_offset + 1] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset + 1]) * alpha / 255);
-            canvas.pixels[target_offset + 2] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset + 2]) * alpha / 255);
-            canvas.pixels[target_offset + 3] = alpha;
-        }
+    if (!canvas.draws.empty())
+        clear_canvas_area(canvas,
+                          {static_cast<double>(dx), static_cast<double>(dy),
+                           static_cast<double>(dx + width), static_cast<double>(dy + height)});
+    // The columns and rows of the source that land on the canvas.
+    const long long left = std::max(0ll, -dx);
+    const long long right = std::min<long long>(width, target_width - dx);
+    const long long top = std::max(0ll, -dy);
+    const long long bottom = std::min<long long>(height, target_height - dy);
+    if (left >= right)
+        return;
+    const auto row_bytes = static_cast<std::size_t>(right - left) * 4;
+    for (long long y = top; y < bottom; ++y) {
+        const auto row = source.subspan(static_cast<std::size_t>(y * width + left) * 4, row_bytes);
+        const auto offset = static_cast<std::size_t>((dy + y) * target_width + dx + left) * 4;
+        const auto target = std::span(canvas.pixels).subspan(offset, row_bytes);
+        std::ranges::copy(row, target.begin());
+        premultiply_image_alpha(target);
     }
-    ++canvas.pixel_revision;
 }
 
 BBLITE_CANVAS_INLINE std::shared_ptr<const UiElementRecord::CanvasBitmap>
@@ -376,8 +343,8 @@ BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canv
     for (const double value : {sx, sy, sw, sh, dx, dy, dw, dh})
         if (!std::isfinite(value))
             return false;
-    if (sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 || image.width <= 0.0 ||
-        image.height <= 0.0)
+    if (sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 || image->width <= 0 ||
+        image->height <= 0)
         return false;
     // Both rectangles normalize, as in Chromium.
     normalize_extent(sx, sw);
@@ -387,8 +354,8 @@ BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canv
     // The source rectangle clips to the image, the destination in proportion.
     const double left = std::max(sx, 0.0);
     const double top = std::max(sy, 0.0);
-    const double right = std::min(sx + sw, image.width);
-    const double bottom = std::min(sy + sh, image.height);
+    const double right = std::min(sx + sw, static_cast<double>(image->width));
+    const double bottom = std::min(sy + sh, static_cast<double>(image->height));
     if (right <= left || bottom <= top)
         return false;
     const double x_scale = dw / sw;
@@ -399,8 +366,7 @@ BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canv
     dh = (bottom - top) * y_scale;
     UiElementRecord::CanvasDrawCommand draw;
     draw.kind = UiElementRecord::CanvasDrawCommand::Kind::Blit;
-    draw.source = image.canvas;
-    draw.bitmap = image.bitmap;
+    draw.bitmap = image;
     draw.source_x = left;
     draw.source_y = top;
     draw.source_width = right - left;
@@ -414,7 +380,7 @@ BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canv
     draw.nearest_sampling = !canvas.drawing.image_smoothing_enabled;
     // Filter a whole bitmap once at the backing-store resolution. Readback and the
     // compositor then sample the same pixels, independent of later state changes.
-    if (draw.bitmap && !draw.nearest_sampling && canvas.drawing.image_smoothing_quality != "low" &&
+    if (!draw.nearest_sampling && canvas.drawing.image_smoothing_quality != "low" &&
         left == 0 && top == 0 && right == draw.bitmap->width && bottom == draw.bitmap->height) {
         const auto& origin = draw.points[0];
         const auto length = [&](const auto& end) {
@@ -435,9 +401,266 @@ BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canv
     return true;
 }
 
-BBLITE_CANVAS_INLINE CanvasImageData compose_canvas_image_data(
-    const UiElementRecord::CanvasState& canvas, const CanvasSourceState& canvas_source, double sx,
-    double sy, double sw, double sh) {
+/** Composites one premultiplied colour over a raster's pixel, quantized as after every draw. */
+inline void blend_canvas_pixel(std::uint8_t* pixel, const std::array<float, 4>& source) {
+    const float keep = 1.0f - source[3];
+    for (std::size_t channel = 0; channel < 4; ++channel)
+        pixel[channel] = static_cast<std::uint8_t>(std::round(
+            std::clamp(source[channel] + (pixel[channel] / 255.0f) * keep, 0.0f, 1.0f) * 255.0f));
+}
+
+BBLITE_CANVAS_INLINE void paint_canvas_draw(CanvasRaster& raster,
+                                            const UiElementRecord::CanvasDrawCommand& draw) {
+    using Kind = UiElementRecord::CanvasDrawCommand::Kind;
+    if (raster.columns <= 0 || raster.rows <= 0)
+        return;
+    if (draw.kind == Kind::Text)
+        throw std::runtime_error("Reading back a Canvas2D text draw is not represented.");
+    const long long left = raster.x;
+    const long long top = raster.y;
+    const long long right = raster.x + raster.columns;
+    const long long bottom = raster.y + raster.rows;
+    // The pixels from `start` up to `end` along one axis, clamped to [low, high).
+    const auto axis_pixels = [](double start, double end, long long low, long long high) {
+        const auto within = [low, high](double value) {
+            return static_cast<long long>(
+                std::clamp(value, static_cast<double>(low), static_cast<double>(high)));
+        };
+        return std::pair{within(start), within(end)};
+    };
+    const auto at = [&](long long px, long long py) -> std::uint8_t* {
+        return &raster.pixels[static_cast<std::size_t>(((py - top) * raster.columns + (px - left)) *
+                                                       4)];
+    };
+    const auto blend = [&](long long px, long long py, const std::array<float, 4>& source) {
+        blend_canvas_pixel(at(px, py), source);
+    };
+    if (draw.kind != Kind::Blit) {
+        const auto color = canvas_rgba(draw.color);
+        const auto covered = [&](float coverage) {
+            return std::array<float, 4>{
+                color.red / 255.0f * coverage, color.green / 255.0f * coverage,
+                color.blue / 255.0f * coverage, color.alpha / 255.0f * coverage};
+        };
+        if (draw.kind == Kind::Fill) {
+            const auto bounds = canvas_draw_bounds(draw);
+            const auto [first_row, end_row] =
+                axis_pixels(std::floor(bounds->top), std::ceil(bounds->bottom), top, bottom);
+            const auto [first_column, end_column] =
+                axis_pixels(std::floor(bounds->left), std::ceil(bounds->right), left, right);
+            if (first_row >= end_row || first_column >= end_column)
+                return;
+            const auto columns = static_cast<std::size_t>(end_column - first_column);
+            const auto coverage =
+                canvas_fill_coverage(draw, first_column, first_row, columns,
+                                     static_cast<std::size_t>(end_row - first_row));
+            for (auto py = first_row; py < end_row; ++py)
+                for (auto px = first_column; px < end_column; ++px)
+                    if (const float amount =
+                            coverage[static_cast<std::size_t>(py - first_row) * columns +
+                                     static_cast<std::size_t>(px - first_column)];
+                        amount > 0.0f)
+                        blend(px, py, covered(amount));
+            raster.blank = false;
+            return;
+        }
+        const auto xs =
+            canvas_coverage_bands(draw.destination_x, draw.destination_x + draw.destination_width);
+        const auto ys =
+            canvas_coverage_bands(draw.destination_y, draw.destination_y + draw.destination_height);
+        for (const auto& band_y : ys)
+            for (const auto& band_x : xs) {
+                const auto coverage = static_cast<float>(band_x.coverage * band_y.coverage);
+                if (coverage <= 0.0f)
+                    continue;
+                const auto source = covered(coverage);
+                const auto [first_row, end_row] =
+                    axis_pixels(band_y.start, band_y.end, top, bottom);
+                const auto [first_column, end_column] =
+                    axis_pixels(band_x.start, band_x.end, left, right);
+                for (auto py = first_row; py < end_row; ++py)
+                    for (auto px = first_column; px < end_column; ++px)
+                        blend(px, py, source);
+                if (first_row < end_row && first_column < end_column)
+                    raster.blank = false;
+            }
+        return;
+    }
+    // The source's premultiplied pixels.
+    const int source_width = draw.bitmap->width;
+    const int source_height = draw.bitmap->height;
+    const auto& texels = draw.bitmap->pixels;
+    if (draw.points.size() != 4 || source_width <= 0 || source_height <= 0 ||
+        texels.size() < static_cast<std::size_t>(source_width) * source_height * 4)
+        return;
+    // The destination quad maps the unit square: origin, u edge, v edge.
+    const auto origin = draw.points[0];
+    const double ux = draw.points[1].x - origin.x;
+    const double uy = draw.points[1].y - origin.y;
+    const double vx = draw.points[3].x - origin.x;
+    const double vy = draw.points[3].y - origin.y;
+    const double determinant = ux * vy - uy * vx;
+    if (std::abs(determinant) < 1e-12)
+        return;
+    // Fast path for axis-aligned 1:1 unscaled integer blits within source bounds:
+    // direct row pointers with integer premultiplied source-over (or memcpy onto blank dst).
+    const bool fast_blit =
+        uy == 0.0 && vx == 0.0 && ux > 0.0 && vy > 0.0 && ux == draw.source_width &&
+        vy == draw.source_height && draw.points[2].x == origin.x + ux &&
+        draw.points[2].y == origin.y + vy && std::isfinite(origin.x) &&
+        std::isfinite(origin.y) && std::isfinite(draw.source_x) &&
+        std::isfinite(draw.source_y) && std::floor(origin.x) == origin.x &&
+        std::floor(origin.y) == origin.y && std::floor(draw.source_x) == draw.source_x &&
+        std::floor(draw.source_y) == draw.source_y && std::floor(ux) == ux &&
+        std::floor(vy) == vy && origin.x >= -1e9 && origin.x <= 1e9 && origin.y >= -1e9 &&
+        origin.y <= 1e9 && draw.source_x >= 0.0 && draw.source_y >= 0.0 &&
+        draw.source_x + ux <= static_cast<double>(source_width) &&
+        draw.source_y + vy <= static_cast<double>(source_height);
+    if (fast_blit) {
+        const auto ox = static_cast<long long>(origin.x);
+        const auto oy = static_cast<long long>(origin.y);
+        const auto sx0 = static_cast<long long>(draw.source_x);
+        const auto sy0 = static_cast<long long>(draw.source_y);
+        const auto blit_w = static_cast<long long>(ux);
+        const auto blit_h = static_cast<long long>(vy);
+        const long long first_col = std::max(ox, left);
+        const long long end_col = std::min(ox + blit_w, right);
+        const long long first_row = std::max(oy, top);
+        const long long end_row = std::min(oy + blit_h, bottom);
+        if (first_col < end_col && first_row < end_row) {
+            const std::size_t count = static_cast<std::size_t>(end_col - first_col);
+            for (long long py = first_row; py < end_row; ++py) {
+                const std::uint8_t* src_row =
+                    texels.data() +
+                    (static_cast<std::size_t>(sy0 + (py - oy)) *
+                         static_cast<std::size_t>(source_width) +
+                     static_cast<std::size_t>(sx0 + (first_col - ox))) *
+                        4;
+                std::uint8_t* dst_row = at(first_col, py);
+                if (raster.blank) {
+                    std::memcpy(dst_row, src_row, count * 4);
+                } else {
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const std::uint8_t* s = src_row + i * 4;
+                        std::uint8_t* d = dst_row + i * 4;
+                        const std::uint8_t sa = s[3];
+                        if (sa == 255) {
+                            std::memcpy(d, s, 4);
+                        } else if (sa != 0 || s[0] != 0 || s[1] != 0 || s[2] != 0) {
+                            const std::uint32_t inv_a = 255u - sa;
+                            for (std::size_t c = 0; c < 4; ++c) {
+                                const std::uint32_t blended =
+                                    static_cast<std::uint32_t>(s[c]) +
+                                    (static_cast<std::uint32_t>(d[c]) * inv_a + 127u) / 255u;
+                                d[c] = static_cast<std::uint8_t>(blended > 255u ? 255u
+                                                                                : blended);
+                            }
+                        }
+                    }
+                }
+            }
+            raster.blank = false;
+        }
+        return;
+    }
+    const auto texel = [&](int tx, int ty) {
+        tx = std::clamp(tx, 0, source_width - 1);
+        ty = std::clamp(ty, 0, source_height - 1);
+        const std::size_t offset =
+            (static_cast<std::size_t>(ty) * source_width + static_cast<std::size_t>(tx)) * 4;
+        return std::array<float, 4>{texels[offset] / 255.0f, texels[offset + 1] / 255.0f,
+                                    texels[offset + 2] / 255.0f,
+                                    texels[offset + 3] / 255.0f};
+    };
+    const auto bounds = canvas_draw_bounds(draw);
+    if (!bounds)
+        return;
+    // Pixels whose centres the quad covers, as the UI compositor rasterizes it.
+    const auto [first_row, end_row] =
+        axis_pixels(std::floor(bounds->top), std::ceil(bounds->bottom), top, bottom);
+    const auto [first_column, end_column] =
+        axis_pixels(std::floor(bounds->left), std::ceil(bounds->right), left, right);
+    for (auto py = first_row; py < end_row; ++py)
+        for (auto px = first_column; px < end_column; ++px) {
+            const double dx = px + 0.5 - origin.x;
+            const double dy = py + 0.5 - origin.y;
+            const double u = (dx * vy - dy * vx) / determinant;
+            const double v = (ux * dy - uy * dx) / determinant;
+            if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0)
+                continue;
+            const double s = draw.source_x + u * draw.source_width;
+            const double t = draw.source_y + v * draw.source_height;
+            if (draw.nearest_sampling) {
+                blend(px, py,
+                      texel(static_cast<int>(std::floor(s)), static_cast<int>(std::floor(t))));
+                raster.blank = false;
+                continue;
+            }
+            // Bilinear between texel centres, clamped at the texture edge.
+            const double fs = s - 0.5;
+            const double ft = t - 0.5;
+            const auto s0 = static_cast<int>(std::floor(fs));
+            const auto t0 = static_cast<int>(std::floor(ft));
+            const auto ws = static_cast<float>(fs - s0);
+            const auto wt = static_cast<float>(ft - t0);
+            const auto a = texel(s0, t0);
+            const auto b = texel(s0 + 1, t0);
+            const auto c = texel(s0, t0 + 1);
+            const auto d = texel(s0 + 1, t0 + 1);
+            std::array<float, 4> sample{};
+            for (std::size_t channel = 0; channel < 4; ++channel)
+                sample[channel] = (a[channel] * (1 - ws) + b[channel] * ws) * (1 - wt) +
+                                  (c[channel] * (1 - ws) + d[channel] * ws) * wt;
+            blend(px, py, sample);
+            raster.blank = false;
+        }
+}
+
+BBLITE_CANVAS_INLINE std::shared_ptr<const UiElementRecord::CanvasBitmap>
+canvas_backing_bitmap(const UiElementRecord::CanvasState& canvas) {
+    if (canvas.pixels.empty())
+        return nullptr;
+    return std::make_shared<const UiElementRecord::CanvasBitmap>(static_cast<int>(canvas.width),
+                                                                 static_cast<int>(canvas.height),
+                                                                 canvas.pixels);
+}
+
+/** What the canvas shows in an area within its backing store. */
+inline CanvasRaster raster_canvas(const UiElementRecord::CanvasState& canvas, long long x,
+                                  long long y, long long columns, long long rows) {
+    CanvasRaster raster{x, y, columns, rows, {}, true};
+    raster.pixels.resize(static_cast<std::size_t>(columns * rows * 4));
+    const auto backing_columns = static_cast<long long>(canvas.width);
+    const auto row_bytes = static_cast<std::size_t>(columns * 4);
+    for (long long row = 0; !canvas.pixels.empty() && row < rows; ++row) {
+        std::memcpy(raster.pixels.data() + static_cast<std::size_t>(row) * row_bytes,
+                    canvas.pixels.data() +
+                        static_cast<std::size_t>(((y + row) * backing_columns + x) * 4),
+                    row_bytes);
+        raster.blank = false;
+    }
+    for (const auto& draw : canvas.draws)
+        paint_canvas_draw(raster, draw);
+    return raster;
+}
+
+BBLITE_CANVAS_INLINE std::shared_ptr<const UiElementRecord::CanvasBitmap>
+canvas_snapshot(UiElementRecord::CanvasState& canvas) {
+    if (canvas.draws.empty() && canvas.pixels.empty())
+        return nullptr;
+    if (!canvas.snapshot || canvas.snapshot_revision != canvas.draw_revision) {
+        const auto columns = static_cast<int>(canvas.width);
+        const auto rows = static_cast<int>(canvas.height);
+        canvas.snapshot = std::make_shared<const UiElementRecord::CanvasBitmap>(
+            columns, rows, raster_canvas(canvas, 0, 0, columns, rows).pixels);
+        canvas.snapshot_revision = canvas.draw_revision;
+    }
+    return canvas.snapshot;
+}
+
+BBLITE_CANVAS_INLINE CanvasImageData
+compose_canvas_image_data(const UiElementRecord::CanvasState& canvas, double sx, double sy,
+                          double sw, double sh) {
     // The arguments are WebIDL longs: a non-finite one throws, the rest truncate.
     for (const double value : {sx, sy, sw, sh})
         if (!std::isfinite(value))
@@ -455,227 +678,24 @@ BBLITE_CANVAS_INLINE CanvasImageData compose_canvas_image_data(
                                      "IndexSizeError");
     normalize_extent(x, width);
     normalize_extent(y, height);
-    const auto columns = static_cast<std::size_t>(width);
-    const auto rows = static_cast<std::size_t>(height);
-    const auto backing_width = static_cast<long long>(std::floor(canvas.width));
-    const auto backing_height = static_cast<long long>(std::floor(canvas.height));
-    // Only the requested rectangle within the backing composes: [left, right) x [top, bottom).
+    // Outside the backing store the rectangle is transparent.
+    std::vector<std::uint8_t> pixels(
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4, 0);
     const long long left = std::max(x, 0LL);
     const long long top = std::max(y, 0LL);
-    const long long right = std::min(x + width, backing_width);
-    const long long bottom = std::min(y + height, backing_height);
-    // The pixels from `start` up to `end` along one axis, clamped to [low, high).
-    const auto axis_pixels = [](double start, double end, long long low, long long high) {
-        return std::pair{static_cast<long long>(std::max(start, static_cast<double>(low))),
-                         static_cast<long long>(std::min(end, static_cast<double>(high)))};
-    };
-    // Premultiplied 8-bit RGBA, matching canvas bitmap quantization after every draw.
-    std::vector<std::uint8_t> pixels(columns * rows * 4, 0);
-    const auto at = [&](long long px, long long py) -> std::uint8_t* {
-        return &pixels[(static_cast<std::size_t>(py - y) * columns +
-                        static_cast<std::size_t>(px - x)) *
-                       4];
-    };
-    const auto blend = [&](long long px, long long py, const std::array<float, 4>& source) {
-        std::uint8_t* pixel = at(px, py);
-        const float keep = 1.0f - source[3];
-        for (std::size_t channel = 0; channel < 4; ++channel)
-            pixel[channel] = static_cast<std::uint8_t>(std::round(
-                std::clamp(source[channel] + (pixel[channel] / 255.0f) * keep, 0.0f, 1.0f) *
-                255.0f));
-    };
-    bool canvas_empty = true;
-    if (!canvas.pixels.empty() && left < right && top < bottom && backing_width > 0) {
-        for (long long py = top; py < bottom; ++py) {
-            const std::size_t row_offset =
-                (static_cast<std::size_t>(py) * static_cast<std::size_t>(backing_width) +
-                 static_cast<std::size_t>(left)) *
-                4;
-            if (row_offset >= canvas.pixels.size())
-                continue;
-            const std::size_t available_pixels = (canvas.pixels.size() - row_offset) / 4;
-            const std::size_t copy_pixels =
-                std::min(static_cast<std::size_t>(right - left), available_pixels);
-            if (copy_pixels > 0) {
-                std::memcpy(at(left, py), canvas.pixels.data() + row_offset, copy_pixels * 4);
-                canvas_empty = false;
-            }
-        }
-    }
-    using Kind = UiElementRecord::CanvasDrawCommand::Kind;
-    for (const auto& draw : canvas.draws) {
-        if (draw.kind == Kind::FillRect) {
-            const auto color = canvas_rgba(draw.color);
-            const std::array<float, 4> premultiplied{color.red / 255.0f, color.green / 255.0f,
-                                                     color.blue / 255.0f, color.alpha / 255.0f};
-            const auto xs = canvas_coverage_bands(draw.destination_x,
-                                                  draw.destination_x + draw.destination_width);
-            const auto ys = canvas_coverage_bands(draw.destination_y,
-                                                  draw.destination_y + draw.destination_height);
-            for (const auto& band_y : ys)
-                for (const auto& band_x : xs) {
-                    const auto coverage = static_cast<float>(band_x.coverage * band_y.coverage);
-                    if (coverage <= 0.0f)
-                        continue;
-                    std::array<float, 4> source{};
-                    for (std::size_t channel = 0; channel < 4; ++channel)
-                        source[channel] = premultiplied[channel] * coverage;
-                    const auto [first_row, end_row] =
-                        axis_pixels(band_y.start, band_y.end, top, bottom);
-                    const auto [first_column, end_column] =
-                        axis_pixels(band_x.start, band_x.end, left, right);
-                    for (auto py = first_row; py < end_row; ++py)
-                        for (auto px = first_column; px < end_column; ++px)
-                            blend(px, py, source);
-                    if (first_row < end_row && first_column < end_column)
-                        canvas_empty = false;
-                }
-            continue;
-        }
-        if (draw.kind != Kind::Blit || draw.points.size() != 4)
-            throw std::runtime_error(
-                "Reading back a Canvas2D path, stroke or text draw is not represented.");
-        // The source's premultiplied pixels: an image bitmap, or a pixel-only canvas.
-        int source_width = 0;
-        int source_height = 0;
-        const std::vector<std::uint8_t>* texels = nullptr;
-        if (draw.bitmap) {
-            source_width = draw.bitmap->width;
-            source_height = draw.bitmap->height;
-            texels = &draw.bitmap->pixels;
-        } else {
-            const auto& source = canvas_source(draw.source);
-            if (!source.draws.empty())
-                throw std::runtime_error(
-                    "Reading back a blit of a canvas with retained draws is not represented.");
-            source_width = static_cast<int>(std::floor(source.width));
-            source_height = static_cast<int>(std::floor(source.height));
-            texels = &source.pixels;
-        }
-        if (source_width <= 0 || source_height <= 0 ||
-            texels->size() < static_cast<std::size_t>(source_width) * source_height * 4)
-            continue;
-        // The destination quad maps the unit square: origin, u edge, v edge.
-        const auto origin = draw.points[0];
-        const double ux = draw.points[1].x - origin.x;
-        const double uy = draw.points[1].y - origin.y;
-        const double vx = draw.points[3].x - origin.x;
-        const double vy = draw.points[3].y - origin.y;
-        const double determinant = ux * vy - uy * vx;
-        if (std::abs(determinant) < 1e-12)
-            continue;
-        // Fast path for axis-aligned 1:1 unscaled integer blits within source bounds:
-        // direct row pointers with integer premultiplied source-over (or memcpy onto blank dst).
-        const bool fast_blit =
-            uy == 0.0 && vx == 0.0 && ux > 0.0 && vy > 0.0 && ux == draw.source_width &&
-            vy == draw.source_height && draw.points[2].x == origin.x + ux &&
-            draw.points[2].y == origin.y + vy && std::isfinite(origin.x) &&
-            std::isfinite(origin.y) && std::isfinite(draw.source_x) &&
-            std::isfinite(draw.source_y) && std::floor(origin.x) == origin.x &&
-            std::floor(origin.y) == origin.y && std::floor(draw.source_x) == draw.source_x &&
-            std::floor(draw.source_y) == draw.source_y && std::floor(ux) == ux &&
-            std::floor(vy) == vy && origin.x >= -1e9 && origin.x <= 1e9 && origin.y >= -1e9 &&
-            origin.y <= 1e9 && draw.source_x >= 0.0 && draw.source_y >= 0.0 &&
-            draw.source_x + ux <= static_cast<double>(source_width) &&
-            draw.source_y + vy <= static_cast<double>(source_height);
-        if (fast_blit) {
-            const auto ox = static_cast<long long>(origin.x);
-            const auto oy = static_cast<long long>(origin.y);
-            const auto sx0 = static_cast<long long>(draw.source_x);
-            const auto sy0 = static_cast<long long>(draw.source_y);
-            const auto blit_w = static_cast<long long>(ux);
-            const auto blit_h = static_cast<long long>(vy);
-            const long long first_col = std::max(ox, left);
-            const long long end_col = std::min(ox + blit_w, right);
-            const long long first_row = std::max(oy, top);
-            const long long end_row = std::min(oy + blit_h, bottom);
-            if (first_col < end_col && first_row < end_row) {
-                const std::size_t count = static_cast<std::size_t>(end_col - first_col);
-                for (long long py = first_row; py < end_row; ++py) {
-                    const std::uint8_t* src_row =
-                        texels->data() +
-                        (static_cast<std::size_t>(sy0 + (py - oy)) *
-                             static_cast<std::size_t>(source_width) +
-                         static_cast<std::size_t>(sx0 + (first_col - ox))) *
-                            4;
-                    std::uint8_t* dst_row = at(first_col, py);
-                    if (canvas_empty) {
-                        std::memcpy(dst_row, src_row, count * 4);
-                    } else {
-                        for (std::size_t i = 0; i < count; ++i) {
-                            const std::uint8_t* s = src_row + i * 4;
-                            std::uint8_t* d = dst_row + i * 4;
-                            const std::uint8_t sa = s[3];
-                            if (sa == 255) {
-                                std::memcpy(d, s, 4);
-                            } else if (sa != 0 || s[0] != 0 || s[1] != 0 || s[2] != 0) {
-                                const std::uint32_t inv_a = 255u - sa;
-                                for (std::size_t c = 0; c < 4; ++c) {
-                                    const std::uint32_t blended =
-                                        static_cast<std::uint32_t>(s[c]) +
-                                        (static_cast<std::uint32_t>(d[c]) * inv_a + 127u) / 255u;
-                                    d[c] = static_cast<std::uint8_t>(blended > 255u ? 255u
-                                                                                    : blended);
-                                }
-                            }
-                        }
-                    }
-                }
-                canvas_empty = false;
-            }
-            continue;
-        }
-        const auto texel = [&](int tx, int ty) {
-            tx = std::clamp(tx, 0, source_width - 1);
-            ty = std::clamp(ty, 0, source_height - 1);
-            const std::size_t offset =
-                (static_cast<std::size_t>(ty) * source_width + static_cast<std::size_t>(tx)) * 4;
-            return std::array<float, 4>{(*texels)[offset] / 255.0f, (*texels)[offset + 1] / 255.0f,
-                                        (*texels)[offset + 2] / 255.0f,
-                                        (*texels)[offset + 3] / 255.0f};
-        };
-        const auto bounds = canvas_draw_bounds(draw);
-        if (!bounds)
-            continue;
-        // Pixels whose centres the quad covers, as the UI compositor rasterizes it.
-        const auto [first_row, end_row] =
-            axis_pixels(std::floor(bounds->top), std::ceil(bounds->bottom), top, bottom);
-        const auto [first_column, end_column] =
-            axis_pixels(std::floor(bounds->left), std::ceil(bounds->right), left, right);
-        for (auto py = first_row; py < end_row; ++py)
-            for (auto px = first_column; px < end_column; ++px) {
-                const double dx = px + 0.5 - origin.x;
-                const double dy = py + 0.5 - origin.y;
-                const double u = (dx * vy - dy * vx) / determinant;
-                const double v = (ux * dy - uy * dx) / determinant;
-                if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0)
-                    continue;
-                const double s = draw.source_x + u * draw.source_width;
-                const double t = draw.source_y + v * draw.source_height;
-                if (draw.nearest_sampling) {
-                    blend(px, py,
-                          texel(static_cast<int>(std::floor(s)), static_cast<int>(std::floor(t))));
-                    canvas_empty = false;
-                    continue;
-                }
-                // Bilinear between texel centres, clamped at the texture edge.
-                const double fs = s - 0.5;
-                const double ft = t - 0.5;
-                const auto s0 = static_cast<int>(std::floor(fs));
-                const auto t0 = static_cast<int>(std::floor(ft));
-                const auto ws = static_cast<float>(fs - s0);
-                const auto wt = static_cast<float>(ft - t0);
-                const auto a = texel(s0, t0);
-                const auto b = texel(s0 + 1, t0);
-                const auto c = texel(s0, t0 + 1);
-                const auto d = texel(s0 + 1, t0 + 1);
-                std::array<float, 4> sample{};
-                for (std::size_t channel = 0; channel < 4; ++channel)
-                    sample[channel] = (a[channel] * (1 - ws) + b[channel] * ws) * (1 - wt) +
-                                      (c[channel] * (1 - ws) + d[channel] * ws) * wt;
-                blend(px, py, sample);
-                canvas_empty = false;
-            }
+    const long long right = std::min(x + width, static_cast<long long>(canvas.width));
+    const long long bottom = std::min(y + height, static_cast<long long>(canvas.height));
+    if (left < right && top < bottom) {
+        auto raster = raster_canvas(canvas, left, top, right - left, bottom - top);
+        if (raster.pixels.size() == pixels.size())
+            pixels = std::move(raster.pixels);
+        else
+            for (long long row = top; row < bottom; ++row)
+                std::memcpy(pixels.data() +
+                                static_cast<std::size_t>(((row - y) * width + left - x) * 4),
+                            raster.pixels.data() +
+                                static_cast<std::size_t>((row - top) * raster.columns * 4),
+                            static_cast<std::size_t>(raster.columns * 4));
     }
     // ImageData holds unpremultiplied bytes; convert in-place.
     for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
