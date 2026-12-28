@@ -1,6 +1,8 @@
 #pragma once
 // Included within namespace bbl by runtime.hpp, after the effect records.
 
+#include <bblite/features/shadows_csm.hpp>
+
 /**
  * `setEffectTexture`'s slot, emptied of the source it held, for a source its
  * binding layout admits: a depth layout takes a depth source, and the view
