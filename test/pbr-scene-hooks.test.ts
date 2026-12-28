@@ -9,7 +9,10 @@ import {
     lowerPbrSceneHookRegistry,
     lowerPbrTransmissionSelection,
 } from "../src/lowering/pbr-scene-hooks.js";
-import { lowerGltfMaterialObjectFunction } from "../src/lowering/gltf/material-object-lowerer.js";
+import {
+    gltfMaterialBody,
+    lowerGltfMaterialObjectFunction,
+} from "../src/lowering/gltf/material-object-lowerer.js";
 import {
     transpileCommonJs,
     createJavaScriptFunction,
@@ -376,8 +379,10 @@ test("PBR hook lowering refuses unrepresented activation, material reads and reg
                     module,
                     name,
                     cpp: name,
-                    declaration: context.functionDeclaration(module, name)
-                        .declaration,
+                    ...gltfMaterialBody(
+                        context,
+                        context.functionDeclaration(module, name).declaration,
+                    ),
                 },
                 () => undefined,
             ),

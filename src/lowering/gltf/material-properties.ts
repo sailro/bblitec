@@ -2,10 +2,15 @@ import ts from "typescript";
 import { LoweringContext } from "../context.js";
 import { moduleCppStem } from "../../cpp-literals.js";
 import {
+    gltfMaterialBody,
+    gltfMaterialReturn,
     lowerGltfMaterialObjectFunction,
     type GltfMaterialFunction,
 } from "./material-object-lowerer.js";
-import { gltfFeatureRegistry } from "./feature-registry.js";
+import {
+    gltfFeatureRegistry,
+    gltfTriggerExtension,
+} from "./feature-registry.js";
 import { gltfMaterialValueRuntime } from "./material-value-runtime.js";
 import { gltfCoreMaterialFields } from "./material-assembly.js";
 import { lowerGltfMaterialSetup } from "./material-setup.js";
@@ -32,6 +37,59 @@ const setters = [
     ["set-anisotropy", "setPbrAnisotropy"],
     ["set-subsurface", "setPbrSubsurface"],
 ] as const;
+
+/** `loadGltfFeatures`'s test of a registry row whose trigger names an extension. */
+function extensionMembership(context: LoweringContext, module: string) {
+    const { declaration } = context.functionDeclaration(
+        module,
+        "loadGltfFeatures",
+    );
+    const loader = gltfMaterialBody(context, declaration);
+    const [test] = context.findNodes(
+        declaration,
+        (node): node is ts.ConditionalExpression =>
+            ts.isConditionalExpression(node) &&
+            ts.isBinaryExpression(node.condition) &&
+            ts.isTypeOfExpression(node.condition.left),
+    );
+    const operand =
+        test &&
+        ts.isBinaryExpression(test.condition) &&
+        ts.isTypeOfExpression(test.condition.left)
+            ? test.condition.left.expression
+            : undefined;
+    const used = loader.statements[0];
+    if (!test || !used || !operand || !ts.isIdentifier(operand))
+        return context.contractError(
+            declaration,
+            "Expected the glTF feature trigger test.",
+        );
+    context.assertExpressionShape(
+        test.condition,
+        `typeof ${operand.text} === "string"`,
+        "glTF feature trigger kind",
+    );
+    const call = context.unwrapExpression(test.whenTrue);
+    if (
+        !ts.isCallExpression(call) ||
+        !ts.isPropertyAccessExpression(call.expression) ||
+        !context.expressionMatchesShape(call, `used.includes(${operand.text})`)
+    )
+        return context.contractError(
+            test.whenTrue,
+            "Expected the glTF extension membership test.",
+        );
+    return {
+        trigger: operand.text,
+        test: call,
+        used: call.expression.expression,
+        body: {
+            file: loader.file,
+            parameters: loader.parameters,
+            statements: [used, ...gltfMaterialReturn(test.whenTrue)],
+        },
+    };
+}
 
 /** Property builders and extension setters share one object/array lowering. */
 export function lowerGltfMaterialProperties(context: LoweringContext): {
@@ -89,7 +147,7 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
             module,
             name,
             cpp,
-            declaration,
+            ...gltfMaterialBody(context, declaration),
             ...(contextName ? { contextParameter: contextName.text } : {}),
             ...(moduleConstants.size ? { constants: moduleConstants } : {}),
         });
@@ -128,10 +186,9 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         true,
     );
     for (const target of functions.slice(-2)) {
-        const declaration = target.declaration;
         let sawPrevious = false;
         let sawRegistration = false;
-        const statements = declaration.body!.statements.filter((statement) => {
+        const statements = target.statements.filter((statement) => {
             if (target.name !== "prepareMaterial") return true;
             if (
                 ts.isVariableStatement(statement) &&
@@ -174,29 +231,11 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
             (!sawPrevious || !sawRegistration)
         )
             context.contractError(
-                declaration,
+                target.file,
                 "Expected recorded base-color material registration.",
             );
-        const file = ts.createSourceFile(
-            target.module,
-            `function ${target.name}(${[
-                ...declaration.parameters.map((parameter) =>
-                    parameter.getText(),
-                ),
-                "pointerContext",
-            ].join(
-                ", ",
-            )}) { ${statements.map((statement) => statement.getText()).join("\n")} }`,
-            ts.ScriptTarget.Latest,
-            true,
-        );
-        const lowered = file.statements[0];
-        if (!lowered || !ts.isFunctionDeclaration(lowered))
-            context.contractError(
-                declaration,
-                "Expected a source pointer material function.",
-            );
-        target.declaration = lowered;
+        target.statements = statements;
+        target.parameters = [...target.parameters, { name: "pointerContext" }];
         target.contextParameter = "pointerContext";
     }
     const {
@@ -210,7 +249,8 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         trigger: GltfMaterialFunction;
     }[] = [];
     const textureWrapTriggers: GltfMaterialFunction[] = [];
-    for (const { row, module, trigger: expression } of rows) {
+    const membership = extensionMembership(context, registryModule);
+    for (const { module, trigger: expression } of rows) {
         const handler = functions.find(
             (target) =>
                 target.module === module && target.name === "applyMaterial",
@@ -220,55 +260,49 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                 target.module === module && target.name === "wrapTexture",
         );
         if (!handler && !textureWrap) continue;
-        const name = handler
-            ? `gltf_pbr_feature_${features.length}`
-            : `gltf_pbr_texture_wrap_${textureWrapTriggers.length}`;
-        const parameter = ts.isArrowFunction(expression)
-            ? expression.parameters[0]?.name
-            : undefined;
-        if (parameter && !ts.isIdentifier(parameter))
-            context.contractError(
-                parameter,
-                "Expected a feature document parameter.",
+        // A row names a lowered predicate, spells one, or names an extension.
+        let trigger = functions.find((target) => {
+            const declared = ts.isIdentifier(expression)
+                ? context.declarationOf(expression)
+                : undefined;
+            return (
+                declared !== undefined &&
+                ts.isFunctionDeclaration(declared) &&
+                target.name === declared.name?.text &&
+                target.module === declared.getSourceFile().fileName
             );
-        const declared = ts.isIdentifier(expression)
-            ? context.declarationOf(expression)
-            : undefined;
-        const predicate =
-            declared !== undefined &&
-            ts.isFunctionDeclaration(declared) &&
-            functions.some(
-                (target) =>
-                    target.name === declared.name?.text &&
-                    target.module === declared.getSourceFile().fileName,
+        });
+        if (!trigger) {
+            const extension = gltfTriggerExtension(
+                context,
+                expression,
+                constants,
             );
-        const body = ts.isArrowFunction(expression)
-            ? ts.isBlock(expression.body)
-                ? expression.body.getText()
-                : `{ return ${expression.body.getText()}; }`
-            : predicate
-              ? `{ return ${expression.getText()}(document); }`
-              : `{ return (document.extensionsUsed ?? []).includes(${expression.getText()}); }`;
-        const file = ts.createSourceFile(
-            registryModule,
-            `function ${name}(${parameter?.getText() ?? "document"}) ${body}`,
-            ts.ScriptTarget.Latest,
-            true,
-        );
-        const declaration = file.statements[0];
-        if (!declaration || !ts.isFunctionDeclaration(declaration))
-            context.contractError(
-                row,
-                "Expected a material feature predicate.",
-            );
-        const trigger: GltfMaterialFunction = {
-            module: registryModule,
-            name,
-            cpp: name,
-            declaration,
-            constants,
-        };
-        functions.push(trigger);
+            const name = handler
+                ? `gltf_pbr_feature_${features.length}`
+                : `gltf_pbr_texture_wrap_${textureWrapTriggers.length}`;
+            if (extension === undefined && !ts.isArrowFunction(expression))
+                context.contractError(
+                    expression,
+                    "Expected a material feature predicate.",
+                );
+            trigger = {
+                module: registryModule,
+                name,
+                cpp: name,
+                constants,
+                ...(ts.isArrowFunction(expression)
+                    ? gltfMaterialBody(context, expression)
+                    : {
+                          ...membership.body,
+                          constants: new Map([
+                              ...constants,
+                              [membership.trigger, extension!],
+                          ]),
+                      }),
+            };
+            functions.push(trigger);
+        }
         if (handler) features.push({ handler, trigger });
         if (textureWrap) textureWrapTriggers.push(trigger);
     }
@@ -298,6 +332,9 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                           functions.find((candidate) => candidate.name === name)
                       )?.cpp,
             (call, lowerer) => {
+                const extension = target.constants?.get(membership.trigger);
+                if (extension !== undefined && call === membership.test)
+                    return `gltf_pbr_includes(${lowerer.expression(membership.used)}, GltfPbrValue{${JSON.stringify(extension)}})`;
                 if (
                     target.name === "prepareMaterial" &&
                     context.expressionMatchesShape(
@@ -317,14 +354,15 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                     );
                     // Registration is captured in the loader plan; only the
                     // source membership guard remains in this native body.
+                    const owner = ts.findAncestor(call, ts.isFunctionLike)!;
                     context.expectShapeCount(
-                        target.declaration.body!,
+                        owner,
                         "targets",
                         "Source base-color target membership",
-                        2,
+                        3,
                     );
                     context.expectShapeCount(
-                        target.declaration.body!,
+                        owner,
                         "!targets",
                         "Source base-color target membership guard",
                     );

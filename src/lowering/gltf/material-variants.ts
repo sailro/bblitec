@@ -1,6 +1,9 @@
 import ts from "typescript";
 import { LoweringContext } from "../context.js";
-import type { GltfMaterialFunction } from "./material-object-lowerer.js";
+import {
+    gltfMaterialBody,
+    type GltfMaterialFunction,
+} from "./material-object-lowerer.js";
 import { closedMaterialConstruction } from "./material-construction.js";
 
 /** Separate the variant loader's resource construction from its scheduling AST. */
@@ -49,38 +52,13 @@ export function gltfVariantMaterialSource(context: LoweringContext): {
         context,
         pbr,
     );
-    const buildFile = ts.createSourceFile(
-        module,
-        `async function gltf_pbr_build_variant(gltfMat, exts, extCtx) ${body.getText(file)}`,
-        ts.ScriptTarget.Latest,
-        true,
-    );
-    const build = buildFile.statements[0];
-    if (!build || !ts.isFunctionDeclaration(build))
-        context.contractError(
-            declaration,
-            "Expected variant material function.",
-        );
     const uploadArrow = variable("getCachedTex").initializer!;
     if (!ts.isArrowFunction(uploadArrow) || ts.isBlock(uploadArrow.body))
         context.contractError(
             uploadArrow,
             "Expected a variant texture upload expression.",
         );
-    const uploadFile = ts.createSourceFile(
-        module,
-        `function gltf_pbr_variant_texture(${uploadArrow.parameters.map((parameter) => parameter.getText(file)).join(", ")}, extCtx) {
-        return ${uploadArrow.body.getText(file)};
-    }`,
-        ts.ScriptTarget.Latest,
-        true,
-    );
-    const upload = uploadFile.statements[0];
-    if (!upload || !ts.isFunctionDeclaration(upload))
-        context.contractError(
-            declaration,
-            "Expected variant texture upload function.",
-        );
+    const upload = gltfMaterialBody(context, uploadArrow);
     const start = statements.findIndex(
         (statement) =>
             ts.isVariableStatement(statement) &&
@@ -128,7 +106,13 @@ export function gltfVariantMaterialSource(context: LoweringContext): {
             module,
             name: "gltf_pbr_build_variant",
             cpp: "gltf_pbr_build_variant",
-            declaration: build,
+            file,
+            statements: body.statements,
+            parameters: [
+                { name: "gltfMat" },
+                { name: "exts" },
+                { name: "extCtx" },
+            ],
             contextParameter: "extCtx",
             sourceSymbol: "loadVariantMaterials",
         },
@@ -136,7 +120,8 @@ export function gltfVariantMaterialSource(context: LoweringContext): {
             module,
             name: "gltf_pbr_variant_texture",
             cpp: "gltf_pbr_variant_texture",
-            declaration: upload,
+            ...upload,
+            parameters: [...upload.parameters, { name: "extCtx" }],
             contextParameter: "extCtx",
             sourceSymbol: "loadVariantMaterials",
         },

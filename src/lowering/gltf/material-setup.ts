@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { LoweringContext } from "../context.js";
 import {
+    gltfMaterialReturn,
     lowerGltfMaterialObjectFunction,
     type GltfMaterialFunction,
 } from "./material-object-lowerer.js";
@@ -42,17 +43,25 @@ export function lowerGltfMaterialSetup(
     const { declaration, body: constructionBody } =
         gltfBaseMaterialConstruction(context);
     const statements = declaration.body!.statements;
+    const extended = statements
+        .flatMap((statement) =>
+            ts.isVariableStatement(statement)
+                ? [...statement.declarationList.declarations]
+                : [],
+        )
+        .find(
+            (
+                variable,
+            ): variable is ts.VariableDeclaration & { name: ts.Identifier } =>
+                ts.isIdentifier(variable.name) &&
+                variable.name.text === "_needsPbrExt",
+        );
     const start = statements.findIndex(
-        (statement) =>
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.some(
-                (variable) =>
-                    ts.isIdentifier(variable.name) &&
-                    variable.name.text === "_needsPbrExt",
-            ),
+        (statement) => statement === extended?.parent.parent,
     );
+    const needsExtended = statements[start];
     const guard = statements[start + 1];
-    if (start < 0 || !guard || !ts.isIfStatement(guard))
+    if (!extended || !needsExtended || !guard || !ts.isIfStatement(guard))
         context.contractError(
             declaration,
             "Expected material path initialization and guard.",
@@ -72,71 +81,54 @@ export function lowerGltfMaterialSetup(
         variantDeclaration,
         "Expected variant sampled material path selection.",
     );
-    const functions = [
-        [
+    const setup = (
+        name: string,
+        parameters: readonly string[],
+        body: readonly ts.Statement[],
+        owner = declaration,
+        ownerModule = module,
+    ): GltfMaterialFunction => ({
+        module: ownerModule,
+        name,
+        cpp: name,
+        file: owner.getSourceFile(),
+        statements: body,
+        parameters: parameters.map((parameter) => ({ name: parameter })),
+        sourceSymbol: owner.name!.text,
+    });
+    const targets = [
+        setup(
             "gltf_pbr_needs_extended",
-            "json, wrapTex, identityTexWrap",
-            `${statements[start]!.getText()}\n${guard.getText()}\nreturn _needsPbrExt;`,
-            module,
-            "uploadMeshes",
-        ],
-        [
+            ["json", "wrapTex", "identityTexWrap"],
+            [needsExtended, guard, ...gltfMaterialReturn(extended.name)],
+        ),
+        setup(
             "gltf_pbr_needs_sampler",
-            "json",
-            `return ${samplerGate.expression.getText()};`,
-            module,
-            "uploadMeshes",
-        ],
-        [
+            ["json"],
+            gltfMaterialReturn(samplerGate.expression),
+        ),
+        setup(
             "gltf_pbr_variant_needs_sampler",
-            "json, samplerFor",
-            `return ${variantSamplerGate.expression.getText()};`,
+            ["json", "samplerFor"],
+            gltfMaterialReturn(variantSamplerGate.expression),
+            variantDeclaration,
             variantModule,
-            "loadVariantMaterials",
-        ],
-        [
-            "gltf_pbr_build_material",
-            "mat, matExts, extCtx, _needsPbrExt, buildSampledPbrTextures",
-            constructionBody.statements
-                .map((statement) => statement.getText())
-                .join("\n"),
-            module,
-            "uploadMeshes",
-        ],
-    ] satisfies [string, string, string, string, string][];
-    const targets = functions.map(
-        ([
-            name,
-            parameters,
-            body,
-            ownerModule,
-            sourceSymbol,
-        ]): GltfMaterialFunction => {
-            const async = name === "gltf_pbr_build_material" ? "async " : "";
-            const file = ts.createSourceFile(
-                ownerModule,
-                `${async}function ${name}(${parameters}) { ${body} }`,
-                ts.ScriptTarget.Latest,
-                true,
-            );
-            const selected = file.statements[0];
-            if (!selected || !ts.isFunctionDeclaration(selected))
-                context.contractError(
-                    declaration,
-                    "Expected material setup body.",
-                );
-            return {
-                module: ownerModule,
-                name,
-                cpp: name,
-                declaration: selected,
-                sourceSymbol,
-                ...(name === "gltf_pbr_build_material"
-                    ? { contextParameter: "extCtx" }
-                    : {}),
-            };
+        ),
+        {
+            ...setup(
+                "gltf_pbr_build_material",
+                [
+                    "mat",
+                    "matExts",
+                    "extCtx",
+                    "_needsPbrExt",
+                    "buildSampledPbrTextures",
+                ],
+                constructionBody.statements,
+            ),
+            contextParameter: "extCtx",
         },
-    );
+    ];
     const variant = gltfVariantMaterialSource(context);
     targets.push(variant.upload, variant.build);
     return {
