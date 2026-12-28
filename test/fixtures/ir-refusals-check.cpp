@@ -65,12 +65,34 @@ void check_proxy_traps() {
     }
 }
 
+/** An engine object's member takes a plain value, and no accessor or attribute. */
+void check_engine_definitions() {
+    Engine engine;
+    const auto reads = install_engine_object_reads(engine);
+    MeshRecord record;
+    engine.materials.emplace_back();
+    record.material = MaterialHandle{0, 0};
+    const Value mesh = box_engine(store_mesh_record(engine, std::move(record)));
+    const auto define = [&](std::string_view key, std::string_view field, const Value& value) {
+        const Value descriptor = make_literal();
+        PropertyCache cache;
+        set(descriptor, field, value, cache);
+        static_cast<void>(object_define_property(mesh, text(key), descriptor));
+    };
+    define("name", "value", text("named"));
+    assert(to_string(get(mesh, "name")) == "named");
+    assert(refuses("'name'", [&] { define("name", "get", function_value()); }));
+    assert(refuses("'name'", [&] { define("name", "writable", Value(false)); }));
+    assert(refuses("'unknown'", [&] { define("unknown", "value", Value(1.0)); }));
+}
+
 } // namespace
 
 int main() {
     const js::RealmScope realm;
     check_function_members();
     check_proxy_traps();
+    check_engine_definitions();
     std::cout << "ok\n";
     return 0;
 }

@@ -4902,6 +4902,16 @@ own_property_slot(const Object& target, std::string_view key,
 }
 
 namespace detail {
+/** `object.key = value` of a native object: false where neither it nor the engine takes the write. */
+[[nodiscard]] inline bool write_engine_member(const EngineObject& object, std::string_view key,
+                                              const Value& value) {
+    if (object.set_member(key, value))
+        return true;
+    const auto& reads = engine_object_reads();
+    return (reads.set && reads.set(object, key, value)) ||
+           (reads.worker_set && reads.worker_set(object, key, value));
+}
+
 /** Adds a data property: a capped transition of a shared shape, or in place in a dictionary. */
 inline void add_property(Object& target, std::string_view key, const Value& value, bool accessor,
                          PropertyCache* cache) {
@@ -4969,15 +4979,9 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
     if (const auto* engine_object = object.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
             return set(*view, key, value, cache, strictness);
-        if (engine_object->set_member(key, value))
-            return;
-        if (const auto write = engine_object_reads().set)
-            if (write(*engine_object, key, value))
-                return;
-        if (const auto write = engine_object_reads().worker_set)
-            if (write(*engine_object, key, value))
-                return;
-        detail::dynamic_engine_object("property write of '" + std::string(key) + "'");
+        if (!detail::write_engine_member(*engine_object, key, value))
+            detail::dynamic_engine_object("property write of '" + std::string(key) + "'");
+        return;
     }
     if (is_nullish(object))
         detail::nullish_property(object, key, "set");
@@ -11112,12 +11116,11 @@ inline void define_own_property(const Value& target, const std::string& name,
     if (const auto* engine_object = target.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
             return define_own_property(*view, name, desc);
-        if (desc.value) {
-            if (const auto write = engine_object_reads().set)
-                static_cast<void>(write(*engine_object, name, *desc.value));
-            else if (const auto worker_write = engine_object_reads().worker_set)
-                static_cast<void>(worker_write(*engine_object, name, *desc.value));
-        }
+        // Its members have no attributes: a definition is the write of a plain value.
+        if (desc.accessor() || !desc.value || !desc.writable.value_or(true) ||
+            !desc.enumerable.value_or(true) || !desc.configurable.value_or(true) ||
+            !write_engine_member(*engine_object, name, *desc.value))
+            dynamic_engine_object("Object.defineProperty of '" + name + "'");
         return;
     }
     const auto reject = [&]() {
