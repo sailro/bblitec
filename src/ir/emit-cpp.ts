@@ -19639,7 +19639,7 @@ class ProgramEmitter {
             return this.sequenced(
                 [receiver, ...operands],
                 ([object, ...values]) => ({
-                    cpp: `${this.functionNames.get(method)!}${settledMethod ? "_async" : ""}(${[this.receiverArgument(receiver, object!), ...spell(values)].join(", ")})`,
+                    cpp: `${this.functionNames.get(method)!}${settledMethod ? "_async" : ""}(${[this.receiverArgument(receiver, object), ...spell(values)].join(", ")})`,
                     held: settledMethod
                         ? heldPromise(this.settledHeld(method))
                         : held(this.resultRepresentation(method)),
@@ -20057,7 +20057,7 @@ class ProgramEmitter {
             ([object, ...values]) => ({
                 cpp:
                     members.length === 1
-                        ? `[&](const auto& object) -> ${returned} { ${dispatched(members[0]!, values)} }(${this.receiverArgument(receiver, object!)})`
+                        ? `[&](const auto& object) -> ${returned} { ${dispatched(members[0]!, values)} }(${this.receiverArgument(receiver, object)})`
                         : `std::visit([&](const auto& object) -> ${returned} { using U = std::decay_t<decltype(object)>; ${members
                               .map(
                                   (member) =>
@@ -20065,7 +20065,7 @@ class ProgramEmitter {
                               )
                               .join(
                                   " else ",
-                              )}${absent === "none" ? "" : " else bbl::js::throw_nullish_access();"} }, ${this.receiverArgument(receiver, object!)})`,
+                              )}${absent === "none" ? "" : " else bbl::js::throw_nullish_access();"} }, ${this.receiverArgument(receiver, object)})`,
                 held: result,
             }),
             bindOnce,

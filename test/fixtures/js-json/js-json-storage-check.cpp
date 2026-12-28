@@ -270,8 +270,8 @@ void check_storage() {
                 "a non-ASCII key round-trips");
     const auto keys = bbl::pal::local_storage_keys();
     check(keys.size() == 5, "every entry has its key");
-    for (const std::string& written : {std::string("a/b"), std::string("a_b"),
-                                       std::string("../escape"), std::string(), unicode})
+    for (const std::string& written :
+         {std::string("a/b"), std::string("a_b"), std::string("../escape"), std::string(), unicode})
         check(std::ranges::count(keys, written) == 1, "a stored key decodes: " + written);
     bool refused = false;
     try {
