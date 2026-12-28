@@ -21,7 +21,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { discoverDevelopmentTools } from "./development-tools.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 import { runCaptured } from "./tooling/logged-process.js";
 import { contentDigest, writeJsonRecord } from "./tooling/records.js";
 
@@ -189,28 +189,13 @@ export function publishPackageOutput(plan: PackageOutput): void {
  * bytes and SHA-256 -- and each file of the named tree with the tree's total
  * -- to the platform fields, writes the receipt and publishes the package.
  */
-function main(): void {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        {
-            value: [
-                "--root",
-                "--name",
-                "--staging",
-                "--receipt",
-                "--artifact",
-                "--files",
-            ],
-            positionals: 1,
-        },
-        "package-output",
-    );
+function main(parsed: ParsedFlags): void {
     const action = parsed.positionals[0];
     const root = parsed.values.get("--root");
     const name = parsed.values.get("--name");
     if (!root || !name || (action !== "stage" && action !== "finish"))
         throw new Error(
-            "package-output: stage --root <r> --name <n> | finish --root <r> --name <n> --staging <s> --receipt <fields.json> [--artifact <key>=<path>] [--files <key>=<directory>]",
+            "package-output needs stage|finish, --root and --name; see --help.",
         );
     if (action === "stage") {
         console.log(newPackageOutput(root, name).staging);
@@ -270,11 +255,27 @@ function main(): void {
     console.log(join(plan.root, `${plan.name}.zip`));
 }
 
-if (isMainModule(import.meta.url)) {
-    try {
-        main();
-    } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    }
-}
+runCli(
+    import.meta.url,
+    {
+        name: "package-output",
+        invocation: "node dist/src/package-output.js",
+        argument: "stage|finish",
+        flags: {
+            value: [
+                "--root",
+                "--name",
+                "--staging",
+                "--receipt",
+                "--artifact",
+                "--files",
+            ],
+            positionals: 1,
+        },
+        summary: "stage --root <r> --name <n>: print a new staging directory",
+        notes: [
+            "finish --root <r> --name <n> --staging <s> --receipt <fields.json> [--artifact <key>=<path>] [--files <key>=<directory>]: archive, describe and publish it",
+        ],
+    },
+    main,
+);

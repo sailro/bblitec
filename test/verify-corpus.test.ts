@@ -219,6 +219,62 @@ test("rejects a 200 HTML archive, recovers a poisoned cache entry and still chec
     assert.equal(requests, 2);
 });
 
+test("holds a retired archive's files to their recorded digests without a request", async (t) => {
+    t.mock.method(globalThis, "fetch", () =>
+        assert.fail("a retired origin is never fetched"),
+    );
+    const source = "examples/assets/regression/texture-pack.zip";
+    const url = "https://example.invalid/retired.zip";
+    const file = {
+        upstreamPath: "texture-pack.zip",
+        origin: url,
+        source,
+        sha256: createHash("sha256").update(readFileSync(source)).digest("hex"),
+    };
+    const checks = classifyCorpusChecks(
+        {
+            ...manifest,
+            scenes: [],
+            modules: [],
+            applications: [],
+            staged: [file, { ...file, sha256: "0".repeat(64) }],
+            retiredOrigins: [url],
+        },
+        { sourceVersion: "cafe0123", scenes: [] },
+    );
+    assert.deepEqual(
+        checks.map((check) => check.kind),
+        ["retired-origin", "retired-origin"],
+    );
+    assert.deepEqual(
+        (await verifyChecks(checks, false)).map((row) => row.status),
+        ["match", "mismatch"],
+    );
+});
+
+test("names the page an archive's origin redirects to", async (t) => {
+    const url = `https://example.invalid/${randomUUID()}.zip`;
+    t.mock.method(globalThis, "fetch", () => {
+        const response = new Response("<!doctype html>", {
+            headers: { "content-type": "text/html" },
+        });
+        Object.defineProperties(response, {
+            redirected: { value: true },
+            url: { value: "https://example.invalid/asset-page" },
+        });
+        return Promise.resolve(response);
+    });
+    const [row] = await verifyChecks(
+        [{ kind: "archive-member", label: "member", url, sha256: "aa" }],
+        false,
+    );
+    assert.equal(row?.status, "unverifiable");
+    assert.match(
+        row.detail,
+        /redirects to https:\/\/example\.invalid\/asset-page \(text\/html\): No zip end-of-central-directory/,
+    );
+});
+
 test("refuses a generated row whose upstreamPath names no output file", () => {
     // The generated-file check verifies that the pinned generator's text
     // names the row's output; an empty name would match every generator

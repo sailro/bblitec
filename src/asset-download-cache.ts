@@ -133,7 +133,17 @@ async function fetchAndStore<T>(
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
     const contentType = response.headers.get("content-type")?.split(";", 1)[0];
-    const result = parse({ bytes, ...(contentType ? { contentType } : {}) });
+    let result: T;
+    try {
+        result = parse({ bytes, ...(contentType ? { contentType } : {}) });
+    } catch (error) {
+        // An origin that retires a file often answers with a page instead.
+        if (!response.redirected) throw error;
+        throw new Error(
+            `${url} redirects to ${response.url} (${contentType ?? "no content type"}): ${error instanceof Error ? error.message : String(error)}`,
+            { cause: error },
+        );
+    }
     try {
         mkdirSync(dirname(path), { recursive: true });
         storeAtomically(path, bytes);

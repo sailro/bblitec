@@ -1,6 +1,6 @@
 /**
  * The strict argument parser every scene subcommand and standalone
- * entry point shares, and the main-module guard those entry points use.
+ * entry point shares, and the way those entry points run.
  *
  * Strict because a lenient parser costs afternoons: a mistyped flag that
  * is silently dropped runs the tool with defaults and produces a
@@ -313,4 +313,66 @@ export function isMainModule(moduleUrl: string): boolean {
     return (
         entry !== undefined && pathToFileURL(resolve(entry)).href === moduleUrl
     );
+}
+
+/**
+ * Runs an entry point when Node was asked to run its module: `main` takes
+ * the command line, and an error it throws is printed as its message and
+ * exits 1.
+ */
+export function runMain(
+    moduleUrl: string,
+    main: (args: readonly string[]) => void | Promise<void>,
+): void {
+    if (!isMainModule(moduleUrl)) return;
+    Promise.resolve(process.argv.slice(2))
+        .then(main)
+        .catch((error: unknown) => {
+            console.error(
+                error instanceof Error ? error.message : String(error),
+            );
+            process.exitCode = 1;
+        });
+}
+
+/** An entry point with one flag table, which its help and its parser share. */
+export interface CliSpec {
+    /** What its errors call it; the npm script it is, unless `invocation` says otherwise. */
+    name: string;
+    /** How it is typed. Default `npm run <name> --`. */
+    invocation?: string;
+    /** Its bare arguments, when `flags.positionals` takes some. */
+    argument?: string;
+    flags: FlagSpec;
+    summary: string;
+    /** What the flags alone do not say, one line each. */
+    notes?: readonly string[];
+}
+
+export function cliUsage(spec: CliSpec): string {
+    const usage = [
+        spec.invocation ?? `npm run ${spec.name} --`,
+        spec.argument,
+        usageFromSpec(spec.flags),
+    ].filter((part) => part !== undefined && part !== "");
+    return [
+        `Usage: ${usage.join(" ")}`,
+        `    ${spec.summary}`,
+        ...(spec.notes ?? []).map((note) => `    ${note}`),
+    ].join("\n");
+}
+
+/** `runMain` over `spec`: `--help` prints its usage, anything else is parsed strictly. */
+export function runCli(
+    moduleUrl: string,
+    spec: CliSpec,
+    main: (parsed: ParsedFlags) => void | Promise<void>,
+): void {
+    runMain(moduleUrl, (args) => {
+        if (hasHelpFlag(args, spec.flags)) {
+            console.log(cliUsage(spec));
+            return;
+        }
+        return main(parseFlags(args, spec.flags, spec.name));
+    });
 }

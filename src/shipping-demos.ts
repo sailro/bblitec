@@ -23,7 +23,7 @@ import {
 import { holdDistLock } from "./dist-lock.js";
 import { applicationScenes, type SceneDefinition } from "./scene-registry.js";
 import { compilerProcessBudget, runConcurrently } from "./run-concurrently.js";
-import { flagNumber, isMainModule, parseFlags } from "./tooling/flags.js";
+import { flagNumber, type ParsedFlags, runCli } from "./tooling/flags.js";
 import {
     installVcpkgManifestAsync,
     vcpkgInstallDirectory,
@@ -238,31 +238,7 @@ export function packageSizeReport(
     ].join("\n");
 }
 
-async function main(): Promise<void> {
-    const flags = parseFlags(
-        process.argv.slice(2),
-        {
-            value: [
-                "--scene",
-                "--output",
-                "--workers",
-                "--jobs",
-                "--platform",
-                "--sdk",
-                "--device",
-                "--abi",
-                "--backend",
-            ],
-            boolean: ["--plan", "--help"],
-        },
-        "shipping-demos",
-    );
-    if (flags.flags.has("--help")) {
-        console.log(
-            "npm run demos:release -- [--scene all|id,id] [--output directory] [--workers N] [--jobs N] [--plan]\nAndroid: --platform android --sdk directory --device serial [--abi arm64-v8a|x86_64] [--backend sdl_gpu|dawn].\niOS: --platform ios on macOS with DEVELOPER_DIR selecting Xcode/iOS SDK 16.4+. Produces unsigned, trimmed ARM64 iPhone/iPad SDL_GPU bundles; no device startup qualification.\nMobile packages run sequentially (--workers 1).\n--plan generates the selected scenes (skipped when current) and describes the packages without building dependencies or packaging.",
-        );
-        return;
-    }
+async function main(flags: ParsedFlags): Promise<void> {
     const requestedPlatform = flags.values.get("--platform") ?? "host";
     if (
         requestedPlatform !== "host" &&
@@ -286,7 +262,7 @@ async function main(): Promise<void> {
         );
     const platform = shippingPlatform();
     const positive = (name: string, fallback: number): number => {
-        const value = flagNumber(flags, name, "shipping-demos") ?? fallback;
+        const value = flagNumber(flags, name, "demos:release") ?? fallback;
         if (!Number.isInteger(value) || value < 1)
             throw new Error(`${name} must be a positive integer.`);
         return value;
@@ -715,9 +691,32 @@ async function main(): Promise<void> {
     console.log(`${report}\nLogs: ${logs}\nPackages: ${output}`);
 }
 
-if (isMainModule(import.meta.url)) {
-    main().catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    });
-}
+runCli(
+    import.meta.url,
+    {
+        name: "demos:release",
+        flags: {
+            value: [
+                "--scene",
+                "--output",
+                "--workers",
+                "--jobs",
+                "--platform",
+                "--sdk",
+                "--device",
+                "--abi",
+                "--backend",
+            ],
+            boolean: ["--plan"],
+        },
+        summary:
+            "build and package the application demos (--scene all|id,id; --workers and --jobs take a count)",
+        notes: [
+            "Android: --platform android --sdk <sdk> --device <serial> --abi arm64-v8a|x86_64 --backend sdl_gpu|dawn.",
+            "iOS: --platform ios on macOS with DEVELOPER_DIR selecting Xcode/iOS SDK 16.4+. Produces unsigned, trimmed ARM64 iPhone/iPad SDL_GPU bundles; no device startup qualification.",
+            "Mobile packages run sequentially (--workers 1).",
+            "--plan generates the selected scenes (skipped when current) and describes the packages without building dependencies or packaging.",
+        ],
+    },
+    main,
+);

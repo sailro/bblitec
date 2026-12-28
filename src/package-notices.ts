@@ -15,7 +15,7 @@ import { discoverDevelopmentTools } from "./development-tools.js";
 import { imageCodecs } from "./image-codec-manifest.js";
 import { compilerRepositoryRoot } from "./repository-root.js";
 import { readShippingProfile } from "./shipping-profile.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 
 export type NoticePlatform = "windows" | "linux" | "macos" | "android" | "ios";
 
@@ -362,25 +362,7 @@ export function copyPackageNotices(
         copyFileSync(notice.source, join(directory, notice.name));
 }
 
-/**
- * `node dist/src/package-notices.js --build-directory <dir> --platform <p>
- * --output <licenses> [--ndk <ndk>] [--cmake <cmake>]`: the notices of that
- * build, copied into the licenses directory.
- */
-function main(): void {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        {
-            value: [
-                "--build-directory",
-                "--platform",
-                "--output",
-                "--ndk",
-                "--cmake",
-            ],
-        },
-        "package-notices",
-    );
+function main(parsed: ParsedFlags): void {
     const buildDirectory = parsed.values.get("--build-directory");
     const platform = noticePlatforms.find(
         (candidate) => candidate === parsed.values.get("--platform"),
@@ -388,7 +370,7 @@ function main(): void {
     const output = parsed.values.get("--output");
     if (!buildDirectory || !platform || !output)
         throw new Error(
-            `package-notices: --build-directory <dir> --platform ${noticePlatforms.join("|")} --output <licenses> [--ndk <ndk>] [--cmake <cmake>]`,
+            "package-notices needs --build-directory, --platform and --output; see --help.",
         );
     const cache = readCacheConfiguration(buildDirectory);
     if (!cache)
@@ -417,11 +399,21 @@ function main(): void {
     );
 }
 
-if (isMainModule(import.meta.url)) {
-    try {
-        main();
-    } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    }
-}
+runCli(
+    import.meta.url,
+    {
+        name: "package-notices",
+        invocation: "node dist/src/package-notices.js",
+        flags: {
+            value: [
+                "--build-directory",
+                "--platform",
+                "--output",
+                "--ndk",
+                "--cmake",
+            ],
+        },
+        summary: `copy the notices of a build into a licenses directory; --build-directory, --platform ${noticePlatforms.join("|")} and --output are required`,
+    },
+    main,
+);

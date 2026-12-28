@@ -34,19 +34,19 @@ import {
     runStabilityReport,
 } from "./parity-scene.js";
 import {
-    type FlagSpec,
-    type ParsedFlags,
     AD_HOC_SOURCE_FLAGS,
-    MEASURE_FLAGS,
+    type CommandMode,
     flagNumber,
+    type FlagSpec,
     hasHelpFlag,
-    isMainModule,
+    MEASURE_FLAGS,
+    modeFlags,
+    type ParsedFlags,
     parseFlags,
     parseRgbTriple,
-    usageFromSpec,
-    type CommandMode,
-    modeFlags,
+    runMain,
     selectMode,
+    usageFromSpec,
 } from "./tooling/flags.js";
 import {
     artifactDirectory,
@@ -1732,8 +1732,8 @@ function usage(): string {
     return lines.join("\n");
 }
 
-async function main(): Promise<void> {
-    const [command, ...arguments_] = process.argv.slice(2);
+async function main(args: readonly string[]): Promise<void> {
+    const [command, ...arguments_] = args;
     const find = (name: string): CommandSpec => {
         const found = COMMANDS.find((entry) => entry.name === name);
         if (found === undefined)
@@ -1899,9 +1899,4 @@ async function main(): Promise<void> {
     }
 }
 
-if (isMainModule(import.meta.url)) {
-    main().catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    });
-}
+runMain(import.meta.url, main);

@@ -30,7 +30,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
 import { compilerRepositoryRoot } from "./repository-root.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { runCli } from "./tooling/flags.js";
 import { listFiles } from "./tooling/records.js";
 
 const upstreamStates = [
@@ -504,16 +504,25 @@ export function checkPatchInventory(root = moduleRepositoryRoot()): string[] {
     return problems;
 }
 
-if (isMainModule(import.meta.url)) {
-    parseFlags(process.argv.slice(2), {}, "patches:check");
-    const problems = checkPatchInventory();
-    for (const problem of problems) console.error(`patches:check: ${problem}`);
-    if (problems.length > 0) {
-        process.exitCode = 1;
-    } else {
-        const manifest = readPatchManifest();
-        console.log(
-            `patches:check: ${manifest.patches.length} patches over ${manifest.libraries.size} libraries are consistent.`,
-        );
-    }
-}
+runCli(
+    import.meta.url,
+    {
+        name: "patches:check",
+        flags: {},
+        summary:
+            "check native/patches/manifest.json against the patch files and their consumers",
+    },
+    () => {
+        const problems = checkPatchInventory();
+        for (const problem of problems)
+            console.error(`patches:check: ${problem}`);
+        if (problems.length > 0) {
+            process.exitCode = 1;
+        } else {
+            const manifest = readPatchManifest();
+            console.log(
+                `patches:check: ${manifest.patches.length} patches over ${manifest.libraries.size} libraries are consistent.`,
+            );
+        }
+    },
+);

@@ -40,7 +40,7 @@ const liveTextScenes: ReadonlySet<string> = new Set(
         .filter((scene) => scene.parity?.neutralityPartition)
         .map((scene) => scene.id),
 );
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 import {
     artifactDirectory,
     parityCanvasReportPath,
@@ -528,12 +528,7 @@ export function verifyStatus(options: VerifyStatusOptions = {}): StatusVerdict {
     return { problems, exempt };
 }
 
-function main(): void {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        { value: ["--status", "--artifacts", "--canvas"] },
-        "verify-status",
-    );
+function main(parsed: ParsedFlags): void {
     const artifacts = parsed.values.get("--artifacts");
     const status = parsed.values.get("--status");
     const canvas = parsed.values.get("--canvas");
@@ -569,6 +564,13 @@ function main(): void {
     );
 }
 
-if (isMainModule(import.meta.url)) {
-    main();
-}
+runCli(
+    import.meta.url,
+    {
+        name: "status:verify",
+        flags: { value: ["--status", "--artifacts", "--canvas"] },
+        summary:
+            "check docs/status.md (--status) against the parity reports under artifacts/ (--artifacts, --canvas)",
+    },
+    main,
+);

@@ -53,7 +53,7 @@ import {
     parseBackendName,
     type CompiledNativeBackend,
 } from "./tooling/backends.js";
-import { flagNumber, isMainModule, parseFlags } from "./tooling/flags.js";
+import { flagNumber, type ParsedFlags, runCli } from "./tooling/flags.js";
 import { readCompiledAssetSources } from "./tooling/generated-readers.js";
 import { runCaptured } from "./tooling/logged-process.js";
 import { asObject } from "./json-fields.js";
@@ -880,33 +880,9 @@ function smokeRun(
 }
 
 /** `npm run package:demo`: one desktop package, or a mobile one through its platform script. */
-async function main(): Promise<void> {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        {
-            value: [
-                "--scene",
-                "--build-directory",
-                "--arm64-build-directory",
-                "--backend",
-                "--output",
-                "--receipt",
-                "--platform",
-                "--sdk",
-                "--device",
-                "--abi",
-                "--jobs",
-            ],
-        },
-        "package:demo",
-    );
+async function main(parsed: ParsedFlags): Promise<void> {
     const scene = parsed.values.get("--scene");
-    if (!scene)
-        throw new Error(
-            "package:demo --scene <id> [--build-directory <dir>] [--arm64-build-directory <dir>] [--backend sdl_gpu|dawn] [--output <dir>] [--receipt <file>]\n" +
-                "Android: --platform android --sdk <sdk> --device <serial> [--abi arm64-v8a|x86_64] [--backend sdl_gpu|dawn] [--jobs N]\n" +
-                "iOS: --platform ios [--jobs N]",
-        );
+    if (!scene) throw new Error("package:demo needs --scene <id>; see --help.");
     const platform = parsed.values.get("--platform") ?? "host";
     if (platform === "android" || platform === "ios") {
         if (parsed.values.has("--receipt"))
@@ -965,9 +941,31 @@ async function main(): Promise<void> {
     );
 }
 
-if (isMainModule(import.meta.url)) {
-    main().catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    });
-}
+runCli(
+    import.meta.url,
+    {
+        name: "package:demo",
+        flags: {
+            value: [
+                "--scene",
+                "--build-directory",
+                "--arm64-build-directory",
+                "--backend",
+                "--output",
+                "--receipt",
+                "--platform",
+                "--sdk",
+                "--device",
+                "--abi",
+                "--jobs",
+            ],
+        },
+        summary: "package one built demo (--scene <id> is required)",
+        notes: [
+            "Desktop: --build-directory <dir> --arm64-build-directory <dir> --backend sdl_gpu|dawn --output <dir> --receipt <file>",
+            "Android: --platform android --sdk <sdk> --device <serial> --abi arm64-v8a|x86_64 --backend sdl_gpu|dawn --jobs N",
+            "iOS: --platform ios --jobs N",
+        ],
+    },
+    main,
+);

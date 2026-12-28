@@ -39,10 +39,10 @@ import { sceneAggregateSources } from "./native-scene-sources.js";
 import { applicationScenes, scenes } from "./scene-registry.js";
 import {
     flagNumber,
-    hasHelpFlag,
-    isMainModule,
-    parseFlags,
     type FlagSpec,
+    hasHelpFlag,
+    parseFlags,
+    runMain,
 } from "./tooling/flags.js";
 import { runLoggedProcess } from "./tooling/logged-process.js";
 import { artifactDirectory } from "./tooling/artifacts.js";
@@ -824,9 +824,4 @@ async function main(args: readonly string[]): Promise<void> {
     }
 }
 
-if (isMainModule(import.meta.url)) {
-    main(process.argv.slice(2)).catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    });
-}
+runMain(import.meta.url, main);
