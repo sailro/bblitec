@@ -7,6 +7,7 @@
 #include "pal_ui_font_system.hpp"
 #include "pal_ui_font_effect.hpp"
 #include <bblite/byte_hash.hpp>
+#include <bblite/pal_environment.hpp>
 #include <RmlUi/Core/CallbackTexture.h>
 #include <RmlUi/Core/FontEngineInterface.h>
 #include <RmlUi/Core/FontFaceCache.h>
@@ -55,10 +56,7 @@ public:
     std::size_t shape_cache_max_bytes = 8 * 1024 * 1024;
 
 private:
-    const bool cpu_profile = [] {
-        const char* value = std::getenv("BBLITE_CPU_PROFILE");
-        return value && std::string_view(value) == "1";
-    }();
+    const bool cpu_profile = cpu_profile_enabled();
     mutable CpuSample cpu_sample;
     struct CpuTimer {
         using Clock = std::chrono::steady_clock;

@@ -647,7 +647,7 @@ private:
 #endif
     bool display_paced_ = false;
     SDL_GPUPresentMode present_mode_ = SDL_GPU_PRESENTMODE_VSYNC;
-    const bool cpu_profile_ = environment_variable("BBLITE_CPU_PROFILE") == "1";
+    const bool cpu_profile_ = cpu_profile_enabled();
     std::size_t presented_ = 0;
 };
 #if defined(_WIN32)

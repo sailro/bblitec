@@ -24,11 +24,11 @@
 #include <bblite/features/has_physics_floating_origin.hpp>
 #include <bblite/features/has_physics_trigger.hpp>
 #include <bblite/features/physics_viewer.hpp>
+#include <bblite/pal_environment.hpp>
 #include "pal_physics_bullet_internal.hpp"
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <type_traits>
 
 #include <BulletCollision/Gimpact/btGImpactCollisionAlgorithm.h>
@@ -1137,8 +1137,7 @@ PhysicsWorldHandle physics_world_create() {
                       ProfiledDynamicsWorld<ParallelBodyPassWorld<btDiscreteDynamicsWorld>>>(
                     entry.dispatcher.get(), entry.broadphase.get(), entry.solver.get(),
                     entry.configuration.get()));
-            if (const char* pairs = std::getenv("BBLITE_PHYSICS_PAIR_PROFILE");
-                pairs && pairs[0] == '1' && pairs[1] == '\0') {
+            if (read_environment_variable("BBLITE_PHYSICS_PAIR_PROFILE") == "1") {
                 entry.dispatcher->pair_profile = std::make_unique<CollisionPairProfile>();
                 entry.dispatcher->setNearCallback([](btBroadphasePair& pair,
                                                      btCollisionDispatcher& dispatcher,
@@ -1241,10 +1240,7 @@ void physics_world_release(PhysicsWorldHandle world) {
 }
 
 bool physics_cpu_profile_enabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("BBLITE_CPU_PROFILE");
-        return value && value[0] == '1' && value[1] == '\0';
-    }();
+    static const bool enabled = cpu_profile_enabled();
     return enabled;
 }
 
@@ -1471,8 +1467,8 @@ void physics_world_step(PhysicsWorldHandle world, double seconds) {
         // The trajectory instrument. A substituted solver cannot be gated by
         // MAD against a Havok golden at a moving pose, so what grades it is the
         // pose it produces per step. Read once: this is a per-frame path, and
-        // `getenv` takes a lock and scans the environment block.
-        static const bool trace = std::getenv("BBLITE_PHYSICS_TRACE") != nullptr;
+        // reading the environment takes a lock and scans its block.
+        static const bool trace = !read_environment_variable("BBLITE_PHYSICS_TRACE").empty();
         if (trace) {
             static int step_index = 0;
 #if BBLITE_HAS_PHYSICS_TRIGGER

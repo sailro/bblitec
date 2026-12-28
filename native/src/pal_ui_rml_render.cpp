@@ -2152,13 +2152,14 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     }
     const double canvases_finished = started + runtime.canvas_render_ms;
     const double render_finished = cpu.now();
-    if (const char* trace_mode = std::getenv("BBLITE_UI_STYLE_TRACE");
-        !runtime.style_trace_written && trace_mode && *trace_mode) {
-        const std::string_view mode(trace_mode);
+    if (const std::string mode = runtime.style_trace_written
+                                     ? std::string{}
+                                     : read_environment_variable("BBLITE_UI_STYLE_TRACE");
+        !mode.empty()) {
         const bool trace_all = mode == "all";
         const char* selector = trace_all ? "*"
                                : (mode.starts_with('.') || mode.starts_with('#'))
-                                   ? trace_mode
+                                   ? mode.c_str()
                                    : "button,h1,p,a,div,label,span,input,textarea,bbl-grid-track";
         Rml::ElementList elements;
         runtime.document->QuerySelectorAll(elements, selector);

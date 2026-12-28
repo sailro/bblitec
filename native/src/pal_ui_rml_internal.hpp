@@ -1208,7 +1208,7 @@ struct ProjectedGradientText {
 inline constexpr int ui_initial_font_size = 16;
 
 struct UiCpuProfile {
-    const bool enabled = environment_variable("BBLITE_CPU_PROFILE") == "1";
+    const bool enabled = cpu_profile_enabled();
     std::uint64_t frame = 0;
     struct Sample {
         std::uint32_t updates = 0, changed = 0, text_batches = 0, text_nodes = 0;

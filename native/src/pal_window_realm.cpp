@@ -2577,7 +2577,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             throw std::runtime_error(SDL_GetError());
         const GpuBackend& backend = selected_gpu_backend();
         std::shared_ptr<WindowPresenter> presenter;
-        const bool cpu_profile = environment_variable("BBLITE_CPU_PROFILE") == "1";
+        const bool cpu_profile = cpu_profile_enabled();
         FrameRateProfile ui_frame_rate("ui-fps");
         FrameRateProfile window_frame_rate("window-fps");
         // A frame budget or capture bounds the run: a clock that stops ticking fails it.

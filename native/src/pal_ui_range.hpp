@@ -4,6 +4,7 @@
 // BSD-3-Clause notice: native/notices/Chromium.txt.
 #include "pal_ui_control_scheme.hpp"
 #include "pal_ui_coverage.hpp"
+#include <bblite/pal_environment.hpp>
 #include <RmlUi/Core/ComputedValues.h>
 #include <RmlUi/Core/Context.h>
 #include <RmlUi/Core/Decorator.h>
@@ -15,7 +16,6 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <map>
 #include <memory>
 #include <tuple>
@@ -177,8 +177,7 @@ public:
         const auto key = std::tuple{width, height, thumb, themed_track, themed_thumb};
         if (!data.initialized || key != data.key || !(paint == data.paint)) {
             auto bytes = pixels(width, height, thumb, paint, themed_track, themed_thumb);
-            const char* profile = std::getenv("BBLITE_CPU_PROFILE");
-            if (profile && std::string_view(profile) == "1")
+            if (cpu_profile_enabled())
                 std::fprintf(stderr, "[cpu][range-raster] width=%d height=%d bytes=%zu\n", width,
                              height, bytes.size());
             data.quad.build(element->GetContext()->GetRenderManager(), std::move(bytes), width,

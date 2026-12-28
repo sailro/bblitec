@@ -1,10 +1,10 @@
 #include <bblite/js_url.hpp>
+#include <bblite/pal_environment.hpp>
 #include <bblite/pal_http.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cstdlib>
 #include <mutex>
 #ifdef _WIN32
 #include "pal_win32_text.hpp"
@@ -46,22 +46,9 @@ std::string& stored_document_origin() {
 }
 
 std::string effective_document_origin() {
-#ifdef _WIN32
-    char* raw_override = nullptr;
-    std::size_t raw_size = 0;
-    if (_dupenv_s(&raw_override, &raw_size, "BBLITE_HTTP_ORIGIN") == 0 && raw_override) {
-        std::string override_str(raw_override);
-        std::free(raw_override);
-        if (const std::string parsed = http_origin_of(override_str); !parsed.empty())
-            return parsed;
-    }
-#else
-    if (const char* override_origin = std::getenv("BBLITE_HTTP_ORIGIN");
-        override_origin && *override_origin) {
-        if (const std::string parsed = http_origin_of(override_origin); !parsed.empty())
-            return parsed;
-    }
-#endif
+    if (const std::string origin = http_origin_of(read_environment_variable("BBLITE_HTTP_ORIGIN"));
+        !origin.empty())
+        return origin;
     std::lock_guard<std::mutex> lock(document_origin_mutex());
     return stored_document_origin();
 }

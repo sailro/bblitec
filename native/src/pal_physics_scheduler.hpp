@@ -2,6 +2,7 @@
 
 #include <LinearMath/btThreads.h>
 #include <bblite/joining_thread.hpp>
+#include <bblite/pal_environment.hpp>
 #include <bblite/pal_native_workers.hpp>
 #include <algorithm>
 #include <atomic>
@@ -191,8 +192,8 @@ public:
                 scheduler = std::make_unique<PhysicsWorkerPool>();
                 thread_count_ = std::min(static_cast<int>(default_physics_threads),
                                          scheduler->getMaxNumThreads());
-                if (const char* setting = std::getenv("BBLITE_PHYSICS_THREADS")) {
-                    const std::string_view value(setting);
+                if (const std::string value = read_environment_variable("BBLITE_PHYSICS_THREADS");
+                    !value.empty()) {
                     const auto parsed =
                         std::from_chars(value.data(), value.data() + value.size(), thread_count_);
                     if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
