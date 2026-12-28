@@ -13047,8 +13047,7 @@ void main();
     );
     for (const pattern of [
         /bbl::set_shader_storage_buffer_by_name\(/,
-        /bbl::set_shader_csm_texture\(/,
-        /bbl::shader_texture_slot_by_name\(.*"csmShadow"\), true\)/,
+        /bbl::set_shader_pixels_texture\([^;]*, 0u, [^;]*bbl::get_csm_receiver_texture\(/,
         /bbl::set_shadow_caster_material\(/,
         /bbl::on_csm_receiver_update\(/,
     ])

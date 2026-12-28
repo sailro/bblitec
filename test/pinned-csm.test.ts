@@ -23,8 +23,12 @@ import {
     importPinnedModule,
     importPinnedModuleWithExports,
 } from "../src/pinned-shader-composer.js";
+import { FactoryLowerer } from "../src/lowering/factory/material-factories.js";
+import { lowerShaderTextureNameBinding } from "../src/lowering/shader-texture-bindings.js";
 import {
+    cppFunction,
     optionalNativeFixtureTools,
+    runGeneratedProgram,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
@@ -1044,5 +1048,62 @@ test("CSM static cache emits layer_has_dynamic skip/restore and target-recreatio
     assert.match(
         header,
         /const bool had_dyn = refit->layer_has_dynamic\[cascade\];[\s\S]*?if \(static_rebuilt \|\| dyn \|\| had_dyn\) \{[\s\S]*?cache\.copy_layers\.push_back\(cascade\);[\s\S]*?\}[\s\S]*?cache\.dynamic_due\[cascade\] = dyn;[\s\S]*?refit->layer_has_dynamic\[cascade\] = dyn;/,
+    );
+});
+
+test("a stored texture binds a shader material's slot only where its declaration takes a depth texture as the pin checks", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native compiler required");
+        return;
+    }
+    const code = `
+#include <bblite/runtime.hpp>
+#include <iostream>
+namespace bbl::upstream {
+enum class ShaderSamplerSampleType : std::uint8_t { float_sample, unfilterable_float, depth };
+struct ShaderSamplerShape { ShaderSamplerSampleType sample_type; bool comparison; };
+struct ShaderVariantInfo {
+    std::vector<std::string> samplers;
+    std::uint32_t external_textures;
+    std::vector<ShaderSamplerShape> sampler_shapes;
+};
+const ShaderVariantInfo& shader_variant_info(std::uint32_t) {
+    static const ShaderVariantInfo info{{"color", "shadow", "compared"}, 0,
+        {{ShaderSamplerSampleType::float_sample, false}, {ShaderSamplerSampleType::depth, false},
+         {ShaderSamplerSampleType::float_sample, true}}};
+    return info;
+}
+}
+namespace bbl {
+int bound = 0;
+MaterialRecord& shader_material(Engine&, MaterialHandle) { static MaterialRecord record; return record; }
+void set_shader_texture(Engine&, MaterialHandle, std::uint32_t, FileTexture) { ++bound; }
+void set_shader_pixels_texture(Engine&, MaterialHandle, std::uint32_t, const PixelsTexture&) { ++bound; }
+void set_shader_render_texture(Engine&, MaterialHandle, std::uint32_t, RenderTextureRef) { ++bound; }
+void set_shader_csm_texture(Engine&, MaterialHandle, std::uint32_t, ShadowGeneratorHandle) { ++bound; }
+${lowerShaderTextureNameBinding(context)}
+${cppFunction(
+    new FactoryLowerer(context).lowerShaderMaterialFactory().source,
+    "void set_shader_pixels_texture( Engine& engine, MaterialHandle material, std::uint32_t slot, const StoredTexture& texture)",
+)}
+}
+int main() {
+    bbl::Engine engine;
+    const bbl::StoredTexture color = bbl::FileTexture{}, shadow = bbl::CsmReceiverTexture{};
+    for (const std::uint32_t slot : {0u, 1u, 2u})
+        for (const auto* texture : {&color, &shadow}) {
+            bbl::bound = 0;
+            try { bbl::set_shader_pixels_texture(engine, {}, slot, *texture); std::cout << bbl::bound; }
+            catch (const std::runtime_error& error) { std::cout << error.what(); }
+            std::cout << ' ';
+        }
+}
+`;
+    assert.equal(
+        runGeneratedProgram(tools, "shader-stored-texture-slot", code, {
+            flags: ["/DBBLITE_SHADOWS_CSM=1"],
+        }).trim(),
+        "1 #621 #620 1 #620 1",
     );
 });

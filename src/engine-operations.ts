@@ -13163,7 +13163,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (engine, [material, name, texture]) =>
-            `[&](const bbl::MaterialHandle material, const std::string& name, const bbl::StoredTexture& texture) { const bool is_depth = bbl::stored_csm_receiver_texture(texture) != nullptr || (std::holds_alternative<bbl::RenderTexture>(texture) && std::get<bbl::RenderTexture>(texture).source && std::get<bbl::RenderTexture>(texture).source->reference.depth_only); ${shaderStoredTextureCpp(engine, "material", shaderTextureSlotByNameCpp(engine, "material", "name", "is_depth"), "texture")}; }(${material}, ${name ?? ""}, ${texture ?? ""})`,
+            `[&](const bbl::MaterialHandle material, const std::string& name, const bbl::StoredTexture& texture) { ${shaderStoredTextureCpp(engine, "material", shaderTextureSlotByNameCpp(engine, "material", "name", "bbl::stored_texture_is_depth(texture)"), "texture")}; }(${material}, ${name ?? ""}, ${texture ?? ""})`,
         synchronous: true,
     },
     /** Its slot found by its name at run time (`shaderStorageBufferCpp`). */

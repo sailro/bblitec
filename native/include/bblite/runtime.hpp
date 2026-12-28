@@ -3314,6 +3314,12 @@ stored_csm_receiver_texture(const StoredTexture& texture) {
     return csm ? &csm->generator : nullptr;
 }
 
+/** Whether the pin's `Texture2D._sampleType` of a texture is "depth": a CSM receiver's, or a target's depth. */
+[[nodiscard]] inline bool stored_texture_is_depth(const StoredTexture& texture) {
+    const auto* render = stored_render_texture(texture);
+    return stored_csm_receiver_texture(texture) || (render && render->depth_only);
+}
+
 /** Normalizes a `SolidTexture` to its 1x1 `FileTexture` upload record with identity preserved. */
 [[nodiscard]] inline FileTexture solid_file_texture(const SolidTexture& solid) {
     FileTexture normalized;

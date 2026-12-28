@@ -1175,6 +1175,9 @@ void set_shader_pixels_texture(
     MaterialHandle material,
     std::uint32_t slot,
     const StoredTexture& texture) {
+    // The slot's declaration and the texture agree on depth, or the pin throws.
+    const auto& info = upstream::shader_variant_info(shader_material(engine, material).shader_variant);
+    shader_texture_slot_by_name(engine, material, info.samplers.at(slot), stored_texture_is_depth(texture));
     std::visit(
         [&](const auto& stored) {
             using T = std::decay_t<decltype(stored)>;
