@@ -2,7 +2,6 @@
 #define main generated_main
 #include "../../artifacts/dom-programs/program.hpp"
 #undef main
-#include "../../artifacts/dom-programs/scene.hpp"
 #include "pal_ui_rml.cpp"
 #include "ui-headless-fixture.hpp"
 #include <cassert>

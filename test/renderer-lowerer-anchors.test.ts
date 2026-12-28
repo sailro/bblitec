@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
@@ -321,9 +322,13 @@ test("anchors the draw-list rules to the pinned bucket fork", () => {
     // family's folded descriptor: a left-handed PBR pipeline spreads the
     // mesh's primitive state, so the watcher-resolved mark winds it in
     // either cull mode; the other families state "ccw".
-    assert.doesNotMatch(plan.header, /_clockwise,/);
+    const kinds = readFileSync(
+        "native/include/bblite/render_plan_types.hpp",
+        "utf8",
+    );
+    assert.doesNotMatch(kinds, /_clockwise,/);
     assert.match(
-        plan.header,
+        kinds,
         /struct RenderPipelineKind \{\s*RenderPipelineArm arm = RenderPipelineArm::pbr_opaque_back;\s*bool clockwise_front_face = false;/,
     );
     assert.match(
