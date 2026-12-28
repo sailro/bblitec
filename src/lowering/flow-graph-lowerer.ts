@@ -261,6 +261,7 @@ type Val =
           env: FgEnv;
           file: ts.SourceFile;
           module: string;
+          thisValue: Val | undefined;
       }
     | {
           k: "function";
@@ -1453,6 +1454,7 @@ class Interpreter implements ValueModel<Val, Binding> {
             env: frame.env,
             file: frame.file,
             module: frame.module,
+            thisValue: frame.thisValue,
         };
     }
 
@@ -1464,6 +1466,7 @@ class Interpreter implements ValueModel<Val, Binding> {
                 env: value.env,
                 file: value.file,
                 module: value.module,
+                thisValue: value.thisValue,
             };
         }
         if (value.k === "function") {
@@ -1818,7 +1821,6 @@ class Interpreter implements ValueModel<Val, Binding> {
         method: string,
         args: () => Val[],
         node: ts.CallExpression,
-        frame: Frame<Val, Binding>,
     ): Val | undefined {
         if (owner.k === "opaque" && owner.tag === "math") {
             return this.mathCall(method, args(), node);
@@ -1873,17 +1875,10 @@ class Interpreter implements ValueModel<Val, Binding> {
                 method,
                 args(),
                 node,
-                frame,
             );
         }
         if (owner.k === "array") {
-            return this.arrayMethod(
-                owner.elements,
-                method,
-                args(),
-                node,
-                frame,
-            );
+            return this.arrayMethod(owner.elements, method, args(), node);
         }
         if (owner.k === "record") {
             const member = owner.members.get(method);
@@ -1919,14 +1914,12 @@ class Interpreter implements ValueModel<Val, Binding> {
         method: string,
         args: Val[],
         node: ts.CallExpression,
-        frame: Frame<Val, Binding>,
     ): Val {
         const predicate = (element: Val, index: number): boolean => {
             const result = this.evaluator.invoke(
                 args[0]!,
                 [element, staticNumber(index)],
                 node,
-                frame,
                 method,
             );
             const known = this.evaluator.truthiness(result, node);
@@ -1960,7 +1953,6 @@ class Interpreter implements ValueModel<Val, Binding> {
                         args[0]!,
                         [element, staticNumber(index)],
                         node,
-                        frame,
                         method,
                     ),
                 );
