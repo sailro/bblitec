@@ -15,18 +15,19 @@ anything not listed here must match it.
 | [Native storage](architecture.md#compiler-invariants) | A native class field read before its first store is its type's zero (JavaScript reads `undefined`); storing runtime `undefined` into a native number array or field throws |
 | Strings/ICU | UTF-16 over WTF-8; `Intl.NumberFormat` formats through host ICU/CLDR |
 | Math | `Math.random` is deterministic |
-| Error | `stack` is undefined; `cause`/`errors` reads are unadmitted |
+| Error | `stack` is undefined |
 | Weak collections | Object, array, function, and erased record/callback/DOM keys are weak GC ephemerons; other keys are strong |
 | Retired meshes | Kept while a child, shadow caster array, physics body or gizmo names them; afterwards access throws "Native handle refers to a retired record" |
-| Promises outside a realm | `await` reads the settlement in place; a pending one ends the activation without catch/finally; a later settlement throws. An activation runs to its end and a reaction at once only where the code JavaScript runs first touches other state (`continuation-order.ts`); otherwise the program takes a realm. A library operation's effects show only in its result |
+| Promises outside a realm | `await` reads the settlement in place; a pending one ends the activation without catch/finally; a later settlement throws. Where this order would be observable, the program takes a realm. A library operation's effects show only in its result |
 | Erased browser promises | In a realm an `await` of one takes a turn and reads the erased value; one under an erased browser-only guard refuses |
 | Uncaught callback errors | Reach the entry handler and exit with status 1 (browsers continue) |
 | Files | Atomic replacement; iOS publishes through UIKit/file providers; FileReader loads inside `readAsText` |
 | HTTP | WinHTTP/libcurl, system TLS, no cookies/CORS/HTTP cache; WinHTTP pool 6 per server; 8 MiB queued per transfer; 256 MiB bound on fetched bodies and text/json/arrayBuffer (not streams); `statusText` is empty; a packaged response ignores an abort once its read started |
+| HTTP request body | 32 MiB |
 | HTTP timeout | Windows: 5 s without progress; libcurl: 5 s connect, then under 1 byte/s for 5 s. Realm close and abort cancel transfers; a keepalive one survives realm close (exit waits for it), its body in one 64 KiB quota per process |
 | Byte streams | Packaged responses have no headers; Blob and packaged bodies stream as one chunk (Chromium: 64 KiB chunks); compression is canonical zlib level 6, so deflate data can differ from Chromium's zlib (gzip header equal, OS byte per platform) and decompresses identically |
 | Packaged URL inference | 256 candidates; uncertain mutations, dynamic queries, traversal and encoded separators refuse |
-| Environment | `onLine=true`, secure context, no client hints or deviceMemory; one `performance.timeOrigin` per process |
+| Environment | Secure context; `navigator.onLine` refuses, `deviceMemory` is 8, `userAgentData` is `undefined`; one `performance.timeOrigin` per process |
 | Compute limits | Dawn queries device limits; SDL_GPU uses 256-byte uniform offsets |
 | GPU task timing | Dawn times on passes; SDL_GPU at source pass boundaries; omitted passes are untimed |
 | GPU frame timing | SDL_GPU writes the frame timestamps outside passes; Dawn in empty marker passes (the pin dispatches one workgroup) |
@@ -38,7 +39,7 @@ anything not listed here must match it.
 | Touch | One finger rotates; two-finger span feeds wheel zoom; the primary contact's pointer events drive mouse hooks; a long press ends the tap but fires no contextmenu; the tap slop and long-press time are Chromium desktop's on every platform |
 | Video | No decoder: a `<video>` shows its poster and fails every source as unsupported: an `error` event (MEDIA_ERR_SRC_NOT_SUPPORTED), then `play()` rejects with NotSupportedError (`preload="none"` waits for `play()`); no controls are drawn; without a decodable poster the box has no intrinsic size (a browser keeps 300×150) |
 | Pointer capture | Window applications: a capture a pointermove listener sets targets from a later motion packet; pointer lock does not make `setPointerCapture` throw |
-| Skinning | Eight influences reduced to four |
+| Skinning | GPU picking and skinned shadow bounds use the first four of eight influences |
 | Forms | Forms never submit (no `submit` event or navigation). No autofill, spell checking or constraint validation (`pattern`); a label's own click is not dispatched, only its control's |
 | Video textures | One frame from Chromium's WebGPU import, baked RGBA8, sampled as 2D |
 | Thin-instance culling | May use the pin's all-active fallback |
@@ -55,7 +56,6 @@ anything not listed here must match it.
 
 ## Rendering
 
-- Shaders come from pinned composers; a composition failure never selects a substitute.
 - glTF primitives without NORMAL use the pin's generated smooth normals. Mesh blocks carry `mesh.worldMatrix`
   (eye-relative under floating origin); palettes hold 64 matrices.
 - SDL single-sample image processing samples texel centers; single-sample transmission uses mip-zero loads.
@@ -86,7 +86,7 @@ Bullet substitutes for Havok; physics residuals include solver differences.
 | Contacts | Fitted substeps, speculative contacts, rebound, damping, rest stabilization |
 | Deep overlap | About 5% recovery per 60 Hz frame, capped at 1 m/s |
 | Prestep | TELEPORT keeps zero kinematic velocity; ACTION uses the immediate swept pose |
-| Timing | Frame delta capped at 100 ms; fixed steps once per rendered frame; callback milliseconds are float |
+| Timing | Fixed steps once per rendered frame; callback milliseconds are float |
 | Meshes | Static BVH; dynamic GImpact with approximate inertia; heightfields are static triangle BVHs |
 | Containers | Bullet convex children; container material writes leave leaf materials unchanged |
 | Boxes/hulls | Zero-thickness axes get the ground-plane adaptation; hulls get no Bullet margin |
@@ -104,5 +104,3 @@ Arbitrary async text builders refuse.
 ## Audio contract
 
 - LabSound plays without an autoplay gate.
-- SDL audio initializes once on the main thread (the Window host at realm start); devices never quit it.
-- Topology agreement does not establish PCM fidelity.

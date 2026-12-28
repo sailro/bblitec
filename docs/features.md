@@ -5,66 +5,59 @@ There is no JavaScript interpreter or dynamic module loader.
 
 ## Language
 
-Throws retain `Error` identity and string values through catches, rethrows, and promise reactions; other thrown values are unsupported.
+Any value can be thrown; it and `Error` identity survive catches, rethrows, and promise reactions.
 
 | Area | Admitted | Refuses |
 | --- | --- | --- |
-| Modules | Named/namespace imports, re-exports, local TS/JS, `?raw`, JSON files, literal `import()`, ordered initialization | `namespace` bodies, runtime-selected modules, top-level `await` in lazy modules, read `var` in lazy modules, writes through `N.member`, enum objects as values, dependencies on the entry |
-| Control flow | All statements, labels, `switch` fallthrough, `try`/`catch`/`finally` (including suspending), function-scoped `var`, `for...in`/`for...of` into existing targets and assignment patterns | Cleanup across `startEngine`; labeled jumps out of statically unrolled loops; `var` read while possibly `undefined` when its type excludes `undefined`; `var` redeclaring a parameter |
-| Functions | Generics, defaults, rest, destructuring, recursion, `call`/`apply`/`bind`, function objects with properties, signature-selected function arms in data unions, extra arguments evaluated and ignored, `console` methods as values (output erased) | Unresolved type arguments, stored generic `this`, `arguments` mutation, narrowing a stored function's signature, function unions without matching parameter/result storage, class method values (`c.m`, `c.m.bind(c)`), binding dynamic `this` |
-| Classes | Fields, accessors, private names, generics, local inheritance (`super`, `abstract`, `instanceof`), `Error` subclasses, static fields/blocks, generator methods, `#x in v` | Non-local bases, static accessors, private names redeclared in subclasses, inherited static writes through a subclass, generic or mixed-type fields in a stored hierarchy, observable copy in a record type mixing two classes or a class and a record |
+| Modules | Named/namespace imports, re-exports, local TS/JS, `?raw`, JSON files, literal `import()`, ordered initialization | `namespace` bodies, runtime-selected modules, top-level `await` in lazy modules, read `var` in lazy modules, writes through `N.member`, dependencies on the entry |
+| Control flow | All statements, labels, `switch` fallthrough, `try`/`catch`/`finally` (including suspending), function-scoped `var`, `for...in`/`for...of` into existing targets and assignment patterns | A `try` around `startEngine` that returns or yields a frame after it; labeled jumps out of statically unrolled loops; `var` read while possibly `undefined` when its type excludes `undefined`; `var` redeclaring a parameter |
+| Functions | Generics, defaults, rest, destructuring, recursion, `call`/`apply`/`bind`, function objects with properties, signature-selected function arms in data unions, extra arguments evaluated and ignored, `console` methods as values (output erased) | Unresolved type arguments, stored generic `this`, `arguments` mutation or use without a rest parameter, narrowing a stored function's signature, function unions without matching parameter/result storage, a method called as a member of another object |
+| Classes | Fields, accessors, private names, generics, local inheritance (`super`, `abstract`, `instanceof`), `Error` subclasses, static fields/blocks, generator methods, `#x in v` | Non-local bases, static accessors, computed members, inherited static writes through a subclass |
 | Closures | Shared mutable cells, TDZ, recursive groups, platform events kept past dispatch ([ownership](architecture.md#runtime-and-memory)) | Captures without owned representation |
-| Data | Records, tagged/structural unions (key absent in one member and optional in another is absent in its empty slot, own once written `undefined`), arrays, tuples, dictionaries (fresh one read as key-union record spreads its entries; key-union record stored as struct of its keys becomes that struct), `Map`/`Set`, JSON documents (`Readonly` record alias stored as wrapped record), record accessors, `{}` identity tokens, phantom brands | Record conversions no single layout can hold; key absent in one union member while another may hold `null` or requires it and may hold `undefined`; mutation through erased native views; identity comparison of unnamed literals |
+| Data | Records, tagged/structural unions (key absent in one member and optional in another is absent in its empty slot, own once written `undefined`), arrays, tuples, dictionaries (fresh one read as key-union record spreads its entries; key-union record stored as struct of its keys becomes that struct), `Map`/`Set`, JSON documents (`Readonly` record alias stored as wrapped record), record accessors, `{}` identity tokens, phantom brands | Record conversions no single layout can hold; key absent in one union member while another may hold `null` or requires it and may hold `undefined`; mutation through erased native views |
 | Async | Promises, async functions, `all`/`allSettled`/`race` over tuples and sync iterables | `Promise.any`, custom thenables, async iterables in combinators, runtime-sized resource construction |
-| Generators | Sync generators and generator methods, `for...of`, `yield*` over generators, iterators, and arrays | Async generators, `for await`, `next(value)`, `throw`, return payloads, `yield` in `finally` |
+| Generators | Sync and async generators, generator methods, `for...of`, `for await`, `yield*` over generators, iterators, and arrays | `next(value)`, `throw`, return payloads |
 | Workers | Module workers (`new Worker(new URL(path, import.meta.url), { type: "module" })`), each its own realm; `postMessage`, `message` listeners, `MessageChannel`/`MessagePort`, `transferControlToOffscreen` | Classic scripts, shared memory (`crossOriginIsolated` is false; `SharedArrayBuffer` is absent) |
 
 Rules:
 
-- **Storage & semantics**: representation rules live in [architecture](architecture.md#compiler-invariants); JS differences in [fidelity](fidelity.md#semantic-contract).
-- **Memoization**: pure functions mapping numbers to a string cache recent results.
-- **Evaluation order**: operands evaluate left to right; any operand a later one may mutate spills to a temporary first.
 - **Generation folds**: `const` literals, settled conditionals, inlined helper arguments, and generation-evaluated module constants fold at generation; folds reaching host APIs, clock, `Math.random`, or locale refuse.
 - **Engine expando properties**: properties undeclared by a material, mesh, or transform node's pinned type are stored per object identity in its engine (absent until written; supports read, write, `in`, `delete`).
 - **Module metadata**: `import.meta.url` is the package public root (`new URL(path, import.meta.url)` names a packaged file); `import.meta.env` holds production values (`BASE_URL: "/"`, `MODE: "production"`, `PROD: true`, `DEV: false`, `SSR: false`; other keys `undefined`); `import.meta.hot` is `undefined`.
 - **Scheduling**: without a realm, timers and microtasks need no engine; RAF requires a Window repaint source.
-- **Refusals**: unsupported constructs refuse at their site; list an entry's refusals with [`tools/ir-inventory.mjs`](development.md#sizing-a-capability-before-implementing-it).
 
 ## Standard library
 
 | Area | Admitted |
 | --- | --- |
 | Numbers | `Math`, `Number` predicates, parsing, `toFixed`/`toPrecision`/`toExponential`/`toString`, `parseInt`/`parseFloat`/`isNaN`/`isFinite`, `**`, `BigInt` literals and arithmetic |
-| Arrays | `Array.from`/`isArray`; `at`, `concat`, `entries`, `every`, `fill`, `filter`, `find`/`findIndex`/`findLast`/`findLastIndex`, `flat`/`flatMap`, `forEach`, `includes`, `indexOf`/`lastIndexOf`, `join`, `keys`, `map`, `pop`/`push`/`shift`/`unshift`, `reduce`/`reduceRight`, `reverse`, `slice`, `some`, `sort`, `splice`, `values`; one-argument callbacks |
+| Arrays | `Array.from`/`isArray`; `at`, `concat`, `entries`, `every`, `fill`, `filter`, `find`/`findIndex`/`findLast`/`findLastIndex`, `flat`/`flatMap`, `forEach`, `includes`, `indexOf`/`lastIndexOf`, `join`, `keys`, `map`, `pop`/`push`/`shift`/`unshift`, `reduce`/`reduceRight`, `reverse`, `slice`, `some`, `sort`, `splice`, `values` |
 | Collections | `Map`, `Set`, `WeakMap`, `WeakSet`: construction, `get`/`set`/`add`/`has`/`delete`/`clear`, `forEach`, live `keys`/`values`/`entries` |
 | Strings | `at`, `charAt`, `charCodeAt`, `concat`, `endsWith`/`startsWith`, `includes`, `indexOf`/`lastIndexOf`, `match`/`matchAll`, `padEnd`/`padStart`, `repeat`, `replace`/`replaceAll`, `slice`/`substr`/`substring`, `split`, case conversion, `trim`/`trimEnd`/`trimStart`, `String.fromCharCode`/`fromCodePoint` |
-| RegExp | Literals and `RegExp` construction, `test`, `exec`, `replace` with callbacks, captured `split` |
-| Intl | `Intl.NumberFormat(locale)` `format` |
-| Encoding | UTF-8 `TextDecoder` `decode` |
+| RegExp | Literals and `RegExp` construction, `test`, `exec`, `replace` with callbacks, captured `split`; flags `g`/`i`/`u` only, no match `index`/`groups` |
+| Intl | `Intl.NumberFormat(locale, options)` `format`, `toLocaleString` |
+| Encoding | UTF-8 `TextEncoder`, `TextDecoder` `decode` |
 | Objects | `keys`, `values`, `entries`, `assign`, `fromEntries`, `hasOwn`, `is`, `freeze`/`isFrozen`, spread, rest, `delete`, `in`, `for...in`; `defineProperty`/`defineProperties` on ordinary objects, typed arrays and named array properties; `Object.defineProperty(globalThis, ...)` |
-| JSON | `parse` (no reviver), `stringify` (`toJSON`) |
-| Date | `Date.now`, `Date.UTC`, time-value construction, UTC getters/setters, `setTime`, `toISOString`, `valueOf` |
+| JSON | `parse` (no reviver), `stringify` (`toJSON`, no replacer) |
+| Date | `Date.now`, `Date.UTC`, time-value construction, UTC getters/setters, `setTime`, `toISOString`, `valueOf`; no local getters, component construction, or `Date.parse` |
 | Functions | `call`, `apply`, `bind` |
 | Errors | `Error`, `TypeError`, `RangeError`, `AggregateError`, `DOMException`, `Error` subclasses |
 | URL | `URL`, `URLSearchParams` (`get`/`has`/`set`/`delete`/`toString`), `URL.createObjectURL`/`revokeObjectURL`, `AbortController`, `AbortSignal.throwIfAborted` |
-| Binary | `structuredClone` and message copies preserve cycles, aliases and view ranges; transferring an `ArrayBuffer` detaches the sender and its views. `ArrayBuffer` (`slice`, `isView`, `detached`), `DataView` getters, 8/16/32-bit integer/float/clamped typed arrays (`from`, `of`, `copyWithin`, `fill`, `includes`, `indexOf`, `join`, `reverse`, `set`, `slice`, `subarray`) |
+| Reflection | `Proxy`, `WeakRef` |
+| Binary | `structuredClone` and message copies preserve cycles, aliases and view ranges; transferring an `ArrayBuffer` detaches the sender and its views. `ArrayBuffer` (`slice`, `isView`, `detached`), `DataView`, 8/16/32-bit integer/float/clamped typed arrays (`from`, `of`, array iteration and search methods, `copyWithin`, `fill`, `join`, `reverse`, `set`, `slice`, `sort`, `subarray`) |
 
-- Indexed `??` reads on numeric typed arrays and numeric views preserve missing-slot presence and lazy fallbacks.
-- Typed-array iteration retains its buffer owner and reads live elements on visit.
 - Array methods run on receivers of no static type (`JSON.parse(text).list.push(x)`), without a `thisArg`.
-- `Array.prototype.slice` on parsed documents and native array views copies outer slots and preserves nested identities.
 
 ## Assets and I/O
 
 - **Packaged URLs & inference**: reached URLs and base64 data package as assets ([CLI flags](development.md#core-workflow)). Runtime URLs require a finite inferred set of local files or literal-packaged HTTP(S) URLs; unknown keys and percent-encoded bodies refuse. Inference follows closed local `Map` registries (`set` / constructor entries), member and `push` writes, array callback parameters, awaited values, `Promise.all`, methods of call-built records, and dynamic-import exports.
 - **Packaged JSON & generation-time data**:
-  - Packaged response JSON reads as the packaged document; calls over it (e.g., default merges) run at generation for resulting strings.
-  - Number/boolean document members identical across every source (including error defaults) fold to constants when no write mutates them after record creation.
-  - Unwritten `const x = await f()` binds generation-settled plain data when every fetch of `f` reads a packaged file (the call still runs natively).
+  - Unwritten data read only from packaged JSON folds at generation.
   - Extra generation-known members omitted from a declared record type drop if that type is never enumerated, reflected, cloned, messaged, or passed to `unknown`/`object`/index-signature/external code; otherwise refuse.
 - **`fetch` (application realm)**: absolute HTTP(S), method, string headers, body, static cache mode, `keepalive`, `signal`, streamed `body` reader. Known assets return packaged responses; `typeof fetch` wrappers forward runtime `RequestInit` (`signal`, `headers`). Refuses `Request` objects, teeing, and `Headers` iteration.
 - **Byte streams (application realm)**: response bodies and `blob.stream()` pipe through `CompressionStream`/`DecompressionStream` (`gzip`, `deflate`, `deflate-raw`; zlib linked only when used); `new ReadableStream({ pull, cancel })`; `new Response(stream, { status, statusText, headers })`. Refuses pipe options, `pipeTo`, other transforms, writable sides, `start`/strategy sources, and non-stream `Response` bodies.
-- **Web Storage**: `getItem`/`setItem`/`removeItem`. `localStorage` persists in host preferences; `sessionStorage` lives in process memory (survives realm recreation, no disk/quota, absent in worker realms).
+- **IndexedDB**, clipboard `readText`/`writeText`, and `crypto.subtle.digest` are admitted; WebSocket, `XMLHttpRequest`, and `EventSource` refuse.
+- **Web Storage**: `getItem`/`setItem`/`removeItem` (64 MiB per entry; `clear`/`length` refuse). `localStorage` persists in host preferences; `sessionStorage` lives in process memory (survives realm recreation, no disk/quota, absent in worker realms).
 - **Draco & KTX**:
   - `setDracoBaseUrl` must be generation-known before compressed loads (arguments may spread a closed generation-evaluated tuple).
   - KTX1 picks a device-supported BC/ASTC candidate. `loadKtx2Texture2D` packages pinned-decoder compressed mip chains per known URL (selecting linear/sRGB; unsupported native formats refuse).
@@ -80,11 +73,11 @@ Rules:
 ## Engine and frame loop
 
 - **Engine & surface**: one engine per entry (rebinding an engine alias refuses). `createSurface` takes a retained canvas or a runtime-tag Window document lookup (selects Window realm; throws if not a canvas). `msaaSamples`: `1` or `4` (other constants refuse).
-- **Sizing & DPR**: native loops own extent refresh; `resizeEngine` runs pinned `resizeSurface` on an application realm's DOM canvas. Application realms size the DOM canvas backing store only via `resizeSurface` (client box, `devicePixelRatio` or global getter, `maxDevicePixelRatio`) at `createEngine`, `resizeEngine`, and frame head; windows keep native density and composite scaled. An interactive Window opens at its size in CSS pixels, within nine tenths of the display's usable area; bounded runs keep the requested pixels. Without a realm, a static `maxDevicePixelRatio >= 1` caps the render buffer (desktop stays DPR 1); other caps select a realm.
+- **Sizing & DPR**: native loops own extent refresh; `resizeEngine` runs pinned `resizeSurface` on an application realm's DOM canvas. Application realms size the DOM canvas backing store only via `resizeSurface` (client box, `devicePixelRatio` or global getter, `maxDevicePixelRatio`) at `createEngine`, `resizeEngine`, and frame head; windows keep native density and composite scaled. An interactive Window opens at its size in CSS pixels, within nine tenths of the display's usable area; bounded runs keep the requested pixels. `maxDevicePixelRatio` must be static, and at least 1 without a realm (desktop stays DPR 1).
 - **Window globals**: `Object.defineProperty` getters may redefine `devicePixelRatio`; a `fetch` replacement is erased as loading instrumentation; writing/defining other host properties refuses. Program-declared global members become Window realm state where writable outside ruled-out branches (via the global, a typed alias, or an open type `unknown`/`object`/index-signature once passed as one); deletions write nothing; otherwise absent.
 - **Lifecycle & recovery**:
   - Device recovery rebuilds GPU resources from CPU owners (GPU-only storage buffers lose contents); scene strategy only (sprite, text, effect, and frame-graph contexts refuse with the pin's message). Registers before `startEngine` in entry, or anywhere in an application realm.
-  - `startEngine` inside a block (`catch`, branch, entry rejection handler) selects a realm.
+  - `startEngine` inside a block (`catch`, branch, entry rejection handler) requires an application realm.
   - After `stopEngine`, no frame renders and the canvas retains its last image for pending captures.
 - **Timing, compute & handedness**:
   - GPU task timing refuses TAA, screen-space, and pass-less copy tasks, and on SDL_GPU also colour/post-process tasks in frames containing TAA.
@@ -106,7 +99,7 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
 | Platform | Runtime limits |
 | --- | --- |
 | Android | ARM64/x86_64 APKs, API 28+ (retained UI 29+), landscape immersive fullscreen, Back exits; multiple native windows unsupported |
-| iOS | iOS 16+, SDL UIKit, landscape fullscreen at native density or `maxDevicePixelRatio=1` without a realm (other caps refuse); device bundles are unsigned (no signing or App Store flow) |
+| iOS | iOS 16+, SDL UIKit, landscape fullscreen at native density or `maxDevicePixelRatio=1` without a realm (other caps refuse) |
 
 ## Loading
 
@@ -118,7 +111,7 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
 
 - `enableGltfCameras` and `enableGltfCpuTangents` must precede loading.
 - `updateTexture2DFromPixels` and `queue.writeTexture` write `createTexture2DFromPixels` textures; other sources, fractional/out-of-bounds regions, and sprite-atlas-copied texels throw; other runtime texture uploads are unsupported.
-- `loadGltf(engine, await response.arrayBuffer())` loads the fetched packaged file (GLB or `data:` URIs, including in application realms); bytes held in a binding refuse. `decodeAudioData` on such a read links only that file's decoder.
+- `loadGltf(engine, await response.arrayBuffer())` loads the fetched packaged file (GLB or `data:` URIs, including in application realms); fetched bytes held in a binding refuse; an `exportSceneAsGlb` blob loads at run time. `decodeAudioData` on such a read links only that file's decoder.
 - A function returning `loadGltf(engine, new Blob(...))` over closed data (typed arrays, `JSON.stringify`, `btoa`), with `engine` read nowhere else, executes at generation and packages its document.
 - Runtime-URL, conditional, or repeated out-of-order `loadGltf` profiles its documents (each composes once, rows announced by path; runtime URLs skip documents missing a buffer or image). A cloned glTF root held as `SceneNode` validates at run time for `createHierarchyInstancePool`.
 - `loadTexture2D` accepts runtime string-literal-union address modes. `getOrCreateSampler` keys like the pool (no comparison, LOD floor, or W mode); a render-target texture's `sampler` write binds in shader materials.
@@ -154,7 +147,7 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
   - `attributes`/`samplers` lists may be generation-settled local push lists, closed generation calls, or spreads of a local array-literal function (runtime args read once; defaults read callee params). Static descriptor arrays accept closed ECMAScript calls/callbacks.
   - Pipeline/options: `depthBias`, `depthBiasSlopeScale`, `depthOnlyFragment`, WGSL `@interpolate`, static `blend` (`add`; `zero`, `one`, `src-alpha`, `one-minus-src-alpha`, `dst`, `dst-alpha`), conditional option spreads (≤ 64 static variants; effectful predicates or conflicts refuse), nullish declarations use pinned empty defaults (including absent retained fields/getters), defaultless `mat4x4<f32>` uniform binds the system matrix, `screenSize` uses pass dimensions, reads of `scene.view`/`scene.viewProjection`/`scene.vEyePosition`.
   - Entry/interface/instances: fragment entries may return void; vertex entries may return `@builtin(position) vec4<f32>` directly; interface structs admit 32-bit signed/unsigned scalar/vector fields (incl. flat integer varyings); instance inputs follow mesh buffers and `useThinInstanceColors` (incompatible layouts refuse; unknown material selections validate recorded shader/mesh lanes).
-  - Views, flags & shadows: `createStandardNoColorMaterialView` works in runtime pass loops; depth-only tasks use each material's pipeline (`depthOnlyFragment` discards). Unused scene-local shader materials keep IDs/slots without compiling stages; task overrides join mesh-layout discovery and keep independent texture bindings. `needAlphaBlending`/`depthWrite` read shader factory flags (`undefined` on other families). Alpha-to-coverage works on Standard/PBR/shader (`NodeMaterial` refuses). Storage uploads preserve typed-array/`DataView`/`ArrayBufferView` byte ranges. `setShadowCasterMaterial` binds alternate casters (PCF/CSM caches shader no-color views and follows override chains; shader ESM views unsupported).
+  - Views, flags & shadows: `createStandardNoColorMaterialView` works in runtime pass loops; depth-only tasks use each material's pipeline (`depthOnlyFragment` discards). `needAlphaBlending`/`depthWrite` read shader factory flags (`undefined` on other families). Alpha-to-coverage works on Standard/PBR/shader (`NodeMaterial` refuses). Storage uploads preserve typed-array/`DataView`/`ArrayBufferView` byte ranges. `setShadowCasterMaterial` binds alternate casters (PCF/CSM caches shader no-color views and follows override chains; shader ESM views unsupported).
 - **External video textures**: closed zero-parameter producer before engine start.
 - **Node materials**: closed NME graphs; live scalar input writes; vector writes and topology changes refuse. Geometry MRTs require static packed `FLOAT` attributes.
 - **Material plugins**: explicit enablement and constant priorities; priority mutation and dynamic shader signatures refuse.
@@ -173,7 +166,7 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
 - **Picking**:
   - `createPickingRay` needs no GPU picker; detailed picks skip thin instances, billboards, and splats.
   - `pickAsync`: per-mesh filter predicate; `ignore` skips a mesh, a `thinInstanceIndex`, or a `thinInstanceRange` with `start` and `count`.
-  - `discard` rules: key, WGSL, and storage layout fold at generation (literals, constants, conditionals, or model run with opaque engine values) into pinned pick shaders; writes through aliases to projected metadata and conflicting rules for one key refuse. `disabled` and per-mesh/pick storage `data` stay live (`null` draws unruled). Identical read-only storage bytes share a GPU buffer within one pick. `worldAdjustWgsl`, `vertexData`, or vertex-visible storage selects the advanced pipeline; `vertexData: "uv2"` and rules on skeleton/morph projections refuse.
+  - `discard` rules: key, WGSL, and storage layout fold at generation (literals, constants, conditionals, or model run with opaque engine values) into pinned pick shaders; writes through aliases to projected metadata and conflicting rules for one key refuse. `disabled` and per-mesh/pick storage `data` stay live (`null` draws unruled). `worldAdjustWgsl`, `vertexData`, or vertex-visible storage selects the advanced pipeline; `vertexData: "uv2"` and rules on skeleton/morph projections refuse.
   - Regular and thin VAT meshes pick through their baked pose, including detailed picks and live discard rules. Results expose `thinInstanceIndex`, `faceId`, `distance`, and `pickedMesh` (runtime-checked against the entry engine when stored/awaited).
 - **Flow graphs (`KHR_interactivity`)**: `SceneReadyEvent`, `OnSelect`, `Sequence`, `Get`/`SetVariable`, `Get`/`SetProperty`, arithmetic, `Abs`, `Floor`, `LessThan`, `Clamp`, `Combine`/`ExtractVector2`; others refuse.
 - **Gizmos**: display, bounding boxes, rotation editing; no bounding-box or scale drags.
@@ -188,10 +181,10 @@ Heightfields require square ground grids. Contract: [physics](fidelity.md#physic
 ## Audio
 
 - LabSound/SDL3 via the Lite audio engine (`createAudioEngineAsync`, `unlockAudioEngineAsync`, `disposeAudioEngine`).
-- `audioContext`: buffer source, gain, oscillator, biquad filter, panner, stereo panner nodes; buffers (`createBuffer`, `getChannelData`), `decodeAudioData`, `connect`/`disconnect`, `AudioParam` scheduling (`setValueAtTime`, linear/exponential ramps, `cancelScheduledValues`), `start`/`stop`.
+- `audioContext`: buffer source, gain, oscillator, biquad filter, panner, stereo panner nodes; buffers (`createBuffer`, `getChannelData`), `decodeAudioData`, `connect`/`disconnect`, `AudioParam` scheduling (`setValueAtTime`, linear/exponential ramps, `cancelScheduledValues`), `start`/`stop`. Analyser, delay, compressor, convolver, worklets, `setTargetAtTime`, `setValueCurveAtTime`, and `OfflineAudioContext` refuse.
 - `MediaStream`: canvas capture, audio graph sources and destinations, Lite engine taps, track lists, lookup, cloning, enable and stop. No recording encoder: `MediaRecorder.isTypeSupported` returns false and construction throws `NotSupportedError`.
 - `createSoundSourceAsync`/`disposeSoundSource` route program-built nodes to master output.
-- Limits & refusals: `PannerNode` is equal-power (`"HRTF"` refuses: no HRTF data packaged); buffer sources loop whole buffers only (`loopStart`/`loopEnd` or loop with duration throws at `start`); media elements outside the supported video path refuse. `<video>`: [UI](ui.md#dom-and-events), [fidelity](fidelity.md#semantic-contract).
+- Limits & refusals: `PannerNode` is equal-power (`"HRTF"` refuses: no HRTF data packaged); buffer sources loop whole buffers only (`loopStart`/`loopEnd` or loop with duration throws at `start`); media elements outside the supported video path refuse.
 
 ## Shadows and navigation
 
@@ -201,12 +194,14 @@ Heightfields require square ground grids. Contract: [physics](fidelity.md#physic
 
 ## Frame graph and post-process
 
+- Also: screen-space reflections, volumetric fog and fog volumes, `captureScreenshot`, depth pyramid.
+
 - **Tasks & targets**: ordered targets and tasks (`addTask`, `addTaskAtStart`, `addMeshToTask`), MRTs, blits, MSAA resolve. `RenderTask.enabled` gates execution beside `executionEnabled`; base `Task` is storable and task names accept another task; optional `rst` is absent when unset (other target options refuse it). `RenderTargetTextureResult` is storable and generic-parameterizable (`<T extends RenderTargetTextureResult>`); `??` preserves each operand's engine. Runtime `samples` (1 or 4) and `undefined` (unset) options are admitted; `depthCompare`/`depthClearValue` accept pinned defaults only (explicit `depthCompare` overrides `ShaderMaterial`). `scene.surface` requires a known primary-surface scene; scene-less `FrameGraphContext` refuses in application realms. Private `_width`/`_height` read through a cast returns the live swapchain backing store (other targets refuse).
 - **Overlays**: `createOverlayScene` / `createUtilityLayer` load `rt`, resolve optional `rst`, and clear depth after base frame graph (tasks publish via `config`; default producer `scene.defaultRenderTask`); auxiliary-surface bases and TAA refuse.
-- **Live task builds & `_tasks`**: `buildFrameGraphTask(getFrameGraph(scene), task)` records live render/effect tasks (refuse to execute before recording), SSAO tasks, or copy tasks (source resolves per execute). Private `FrameGraph._tasks` refuses except a `const` view whose `indexOf(task)` is checked `>= 0` and immediately `splice(i, 1)`-removed.
-- **Disposal & effect wrappers**: render/effect `dispose()` releases owned targets (never swapchain); executing a disposed task refuses. Effect `record`/`dispose` wrappers require a sync zero-arg arrow calling a prior `const original = task.record.bind(task)` (or `dispose`) on the same receiver (`try`/`finally` supported; base `Task` checks kind at run time; `record` runs on graph build/resize; scene disposal invokes active `dispose` wrapper; other method writes refuse).
+- **Live task builds & `_tasks`**: `buildFrameGraphTask(getFrameGraph(scene), task)` records live render/effect tasks (refuse to execute before recording), SSAO tasks, or copy tasks (source resolves per execute). Private `FrameGraph._tasks` admits only `indexOf` + `splice(i, 1)` removal of a task.
+- **Disposal & effect wrappers**: render/effect `dispose()` releases owned targets (never swapchain); executing a disposed task refuses. Replacing a task method is admitted only for effect `record`/`dispose`, by a sync zero-argument arrow calling the `bind`-saved original.
 - **TAA & geometry velocity**:
-  - TAA: one scene, explicit Standard color tasks, engine-format color, `depth24plus-stencil8`, single-sample inputs, created before registration (including after prior frames); frames without a TAA task encode normally.
+  - TAA: one scene, explicit Standard color tasks, engine-format color, `depth24plus-stencil8`, single-sample inputs, created before registration .
   - `enableGeometryVelocity(task, { previousDepth })` (unconditional before registration): task PBR views and all Standard `LINEAR_VELOCITY` views write material-point velocity (previous world, bones, morph weights; previous view depth in Z); unchanged packed world moves nothing. Without it, `LINEAR_VELOCITY` preload loads previous bones/morphs once skinned/morphed meshes exist (building a deformed Standard view earlier refuses).
 - **Transmission grabs**: `enableRenderTaskTransmission` (`linear: false`, non-swapchain task) splits before transmissive transparent draws (`copyCount`) to grab `rt` colour and optional `grabDepth` (`depth ?? rt`, incl. geometry/overlay depth; `null` if none; MSAA averages colour and takes depth sample 0). Enable depth/MSAA grabs before recording; `grab.texture`/`depthTexture` read live for `setShaderTexture`. Per-task linear arm refuses; automatic scene transmission cannot retarget shared colour.
 - **Post-process & effects**:

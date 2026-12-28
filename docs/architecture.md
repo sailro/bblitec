@@ -51,17 +51,16 @@ Paths are relative to `generated/<id>/`.
 
 ## Compiler (`src/ir/`)
 
-| Module | Responsibility |
+Stages, in order. Each file states its rule in its header.
+
+| Stage | Modules |
 | --- | --- |
-| `model.ts` | Typed IR: functions, blocks, typed expressions, `IrRepresentation` |
-| `frontend.ts` | Checked TypeScript program to IR |
-| `engine.ts` | Generation folds: helper inlining, generation-time values, the browser host |
-| `engine-reach.ts`, `engine-reach-*.ts`, `engine-dispatch.ts` | Engine reach (features, scene records, assets) across state (`engine-reach-state.ts`), walkers (`engine-reach-walk.ts`), UI/DOM (`engine-reach-ui.ts`), materials/targets (`engine-reach-materials.ts`), member stores (`engine-reach-members.ts`), and render/scene operations (`engine-reach-ops-{render,scene}.ts`), plus typed reach/emission dispatch keys |
-| `specialize.ts`, `copied-rows.ts`, `rest-tuples.ts`, `response-documents.ts`, `iterated-entries.ts`, `dictionary-literals.ts`, `direct-callbacks.ts`, `literal-proxies.ts`, `defined-properties.ts`, `literal-accessors.ts`, `settled-promises.ts` | IR rewrites before storage, in this order: each spells one construct as another storage already knows (its header says which). `created-functions.ts` makes their functions, `tested-reads.ts` types what a test proves |
-| `storage.ts`, `storage-*.ts` | Whole-program storage: flow (`storage-flow.ts`), representations (`storage-representations.ts`), the kinds a value may be of beside its type's (`storage-kinds.ts`), native allocation/field/use analysis (`storage-natives.ts`, `storage-native-fields.ts`, `storage-native-uses.ts`), places holding dynamic values (`storage-opaque.ts`), enumeration order (`storage-key-order.ts`), shared types (`storage-types.ts`) |
-| `emit-cpp.ts`, `emit-engine.ts`, `emit-engine-*.ts`, `emit-dom.ts`, `intrinsics.ts` | C++ emission; coordinated engine args/calls/reads/writes (`emit-engine-{args,calls,reads,writes}.ts`), document, and library operations |
-| `refusal.ts` | Refusals at a construct's site |
-| `compile.ts` | Entry (`compileIrSource`) and compile result |
+| Typed IR | `frontend.ts` builds the model of `model.ts` from the checked program |
+| Engine reach and folds | `engine.ts` (helper inlining, generation-time values, browser host), `engine-reach*.ts` (features, scene records, assets), `engine-dispatch.ts` (dispatch keys shared with emission) |
+| Rewrites | Passes that spell one construct as another storage already knows, run in the order of `compile.ts` |
+| Storage | `storage.ts`, `storage-*.ts` (whole program) |
+| Emission | `emit-cpp.ts`, `emit-engine*.ts` (engine), `emit-dom.ts` (document), `intrinsics.ts` (library) |
+| Entry and refusals | `compile.ts` (`compileIrSource`), `refusal.ts` |
 
 ## Compiler invariants
 

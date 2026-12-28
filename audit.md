@@ -107,6 +107,11 @@ proof are merged; planned work that is not a defect lives in [TODO](TODO.md).
 | IR-8 | P1 | A store past the end of a native array fills the gap with zeros or empty strings |
 | IR-9 | P1 | Volumetric fog has its own evaluator, which skips `if` and reassignment: wrong density shader |
 | IR-10 | P1 | `innerHTML` of a run-time string shows the markup as text |
+| IR-19 | P1 | A `var` read before its assignment answers zero instead of `undefined` |
+| IR-20 | P1 | A method copied to another object runs without its receiver |
+| IR-21 | P1 | Writing an inherited static through a subclass writes the base |
+| IR-22 | P1 | `break` out of `for await` does not run the generator's `finally` |
+| IR-23 | P1 | A write to `arguments` is dropped |
 | COMP-1 | P1 | `mesh.material` null tests fold to a constant and `mesh.material?.x` dereferences an empty handle |
 | COMP-7 | P1 | A second hand-written property table answers the dynamic reads and writes, and differs from the static one |
 | COMP-8 | P1 | Typed engine reads that answer a made-up value instead of refusing |
