@@ -32,11 +32,6 @@ struct SdlLightCookieBlitProgram {
     OwnedSdlPipeline pipeline{};
 };
 
-struct SdlCachedCookieSource {
-    StoredTexture spec{};
-    OwnedSdlTexture texture{};
-};
-
 SdlLightCookieBlitProgram build_sdl_light_cookie_blit(SDL_GPUDevice* device) {
     SdlLightCookieBlitProgram prog{};
     const PinnedStageSlots vertex_slots = read_pinned_stage_slots("light-cookie-blit.vert");
@@ -99,6 +94,8 @@ struct GpuLightCookieScene {
     OwnedSdlTexture array_texture{};
     OwnedSdlBuffer uniform_buffer{};
     std::vector<OwnedSdlTexture> retired_arrays{};
+    /** What the prewarm uploaded, until the first frame's layers hold it. */
+    std::vector<std::shared_ptr<const OwnedSdlTexture>> prewarmed_sources{};
     LightCookieCpuState cpu{};
 };
 
@@ -106,7 +103,7 @@ struct GpuLightCookieState {
     OwnedSdlSampler cookie_sampler{};
     OwnedSdlSampler blit_sampler{};
     std::optional<SdlLightCookieBlitProgram> blit_program{};
-    std::vector<SdlCachedCookieSource> source_cache{};
+    LightCookieSources<OwnedSdlTexture> sources{};
     PassBlocks<GpuLightCookieScene> scenes{};
 };
 
@@ -177,23 +174,27 @@ LightCookieBacking sdl_cookie_backing(const GpuState& state, const StoredTexture
                 target.color_format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB};
 }
 
-SDL_GPUTexture* sdl_cookie_source(GpuState& state, const StoredTexture& source) {
-    if (const auto handle = light_cookie_render_target(source)) {
+std::shared_ptr<const OwnedSdlTexture> sdl_cookie_source(GpuState& state,
+                                                         const StoredTexture& source) {
+    return ensure_light_cookie_state(state).sources.get(source, [&](const TextureData& pixels) {
+        return OwnedSdlTexture{
+            upload_texture(state.device, pixels, pixels.srgb, {255, 255, 255, 255}),
+            {state.device}};
+    });
+}
+
+/** What `layer`'s copy samples: its render target's colour, or its source's upload. */
+SDL_GPUTexture* sdl_cookie_layer_texture(GpuState& state, LightCookieLayer& layer) {
+    if (const auto handle = light_cookie_render_target(layer.texture)) {
         const auto& target = handle_at(state.render_targets, *handle);
         SDL_GPUTexture* const texture = target.sampled_color ? target.sampled_color : target.color;
         if (!texture)
             throw std::runtime_error("A light cookie's render target has no colour texture.");
         return texture;
     }
-    auto& cache = ensure_light_cookie_state(state).source_cache;
-    for (const auto& cached : cache)
-        if (stored_texture_same_source(cached.spec, source))
-            return cached.texture.get();
-    const TextureData pixels = light_cookie_source_pixels(source);
-    cache.push_back({source,
-                     {upload_texture(state.device, pixels, pixels.srgb, {255, 255, 255, 255}),
-                      {state.device}}});
-    return cache.back().texture.get();
+    const auto source = sdl_cookie_source(state, layer.texture);
+    layer.source = source;
+    return source->get();
 }
 
 /** Sizes `cookies`' array for its layers, keeping the one a submitted frame may read. */
@@ -232,7 +233,7 @@ void prewarm_light_cookie_resources(GpuState& state, const Engine& engine, const
         const LightCookieUpdateResult result =
             probe.update(engine, scene, [&](const StoredTexture& source) {
                 if (!light_cookie_render_target(source))
-                    static_cast<void>(sdl_cookie_source(state, source));
+                    cookies.prewarmed_sources.push_back(sdl_cookie_source(state, source));
                 return sdl_cookie_backing(state, source);
             });
         if (!result.needs_realloc)
@@ -280,7 +281,7 @@ void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& s
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass light-cookie-copy");
             SDL_BindGPUGraphicsPipeline(pass, lcs.blit_program->pipeline.get());
-            const SDL_GPUTextureSamplerBinding samp{sdl_cookie_source(state, layer.texture),
+            const SDL_GPUTextureSamplerBinding samp{sdl_cookie_layer_texture(state, layer),
                                                     lcs.blit_sampler.get()};
             SDL_BindGPUFragmentSamplers(pass, 0, &samp, 1);
             SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
@@ -316,6 +317,8 @@ void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& s
             layer.copied = true;
         }
     }
+
+    cookies.prewarmed_sources.clear();
 
     if (upd.ubo_changed) {
         upload_sdl_cookie_ubo(state.device, command, cookies.uniform_buffer.get(),
