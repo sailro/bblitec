@@ -2057,14 +2057,25 @@ struct ProxyState {
     }
 };
 
-using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
-                              IteratorState, js::Promise<Value>, RegExpState, DateState,
-                              SearchParamsState, GeneratorState, AsyncGeneratorState, ProxyState
+/**
+ * A WeakRef: its target, kept while something else keeps it. The target is the one entry of a
+ * weak map, under its own key.
+ */
+struct WeakRefState {
+    js::WeakKey key;
+    js::WeakMap<Value> target;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(target); }
+};
+
+using Internal =
+    std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState,
+                 js::Promise<Value>, RegExpState, DateState, SearchParamsState, GeneratorState,
+                 AsyncGeneratorState, ProxyState, WeakRefState
 #if BBLITE_WEB_OBJECTS
-                              ,
-                              HostObject
+                 ,
+                 HostObject
 #endif
-                              >;
+                 >;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -6675,6 +6686,8 @@ namespace detail {
 [[nodiscard]] inline Value construct_weak_map(Args arguments);
 [[nodiscard]] inline Value construct_weak_set(Args arguments);
 [[nodiscard]] inline Value construct_array_buffer(Args arguments);
+[[nodiscard]] inline Value construct_weak_ref(Args arguments);
+[[nodiscard]] inline Value weak_ref_deref_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value construct_regexp(Args arguments);
 [[nodiscard]] inline Value array_buffer_slice_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value regexp_test_method(const Value& self, Args arguments);
@@ -6754,6 +6767,12 @@ inline const Class weak_set_class{"WeakSet",
                                    {"delete", &detail::collection_delete_method}},
                                   {},
                                   &detail::construct_weak_set,
+                                  {}};
+inline const Class weak_ref_class{"WeakRef",
+                                  nullptr,
+                                  {{"deref", &detail::weak_ref_deref_method}},
+                                  {},
+                                  &detail::construct_weak_ref,
                                   {}};
 inline const Class array_buffer_class{
     "ArrayBuffer",
@@ -10201,20 +10220,30 @@ inline void array_for_each(const Value array, const Value callback) {
     return Value(js::array_slice(detail::readable_array_of(array), begin, end));
 }
 
-/** `new WeakRef(target)`: holds a reference to `target` readable via `deref()`. */
+namespace detail {
+/** `ref.deref()`: its target, undefined once collected. */
+inline Value weak_ref_deref_method(const Value& self, Args) {
+    const auto& state = receiver_of<WeakRefState>(self, "WeakRef.prototype.deref");
+    const auto target = state.target.get(state.key);
+    return target ? *target : Value();
+}
+inline Value construct_weak_ref(Args arguments) {
+    const Value target = argument(arguments, 0);
+    WeakRefState state{weak_key_identity(target), {}};
+    if (!is_object_like(target) || !state.key.valid())
+        throw js::NamedError("TypeError", "WeakRef: invalid target");
+    state.target.set(state.key, target);
+    return make_builtin(weak_ref_class, std::move(state));
+}
+} // namespace detail
+
+/** `new WeakRef(target)`. */
 [[nodiscard]] inline Value make_weak_ref(const Value& target) {
-    static const Shape& shape = Shape::literal({"__target", "deref"});
-    return make_object(shape, {target, Value(Function(js::make_closure(
-                                           std::tuple{target}, [](auto& env, Value, Args) -> Value {
-                                               return std::get<0>(env);
-                                           })))});
+    return detail::construct_weak_ref(Args{target});
 }
 
 [[nodiscard]] inline Value weak_ref_deref(const Value& ref) {
-    if (!ref.is<ObjectRef>())
-        return Value();
-    PropertyCache cache;
-    return get(ref, "__target", cache);
+    return detail::weak_ref_deref_method(ref, {});
 }
 
 /** Runtime AddEventListenerOptions helpers: boolean capture or options object fields. */

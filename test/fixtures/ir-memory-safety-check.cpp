@@ -55,6 +55,51 @@ void check_view_properties() {
     assert(weak.expired());
 }
 
+/** A WeakRef keeps no target alive: an object, a native box, an array or a buffer goes, in a cycle too. */
+void check_weak_references() {
+    const js::RealmScope realm;
+    const auto deref = [](const Value& reference) { return weak_ref_deref(reference); };
+    const auto check = [&](Value target) {
+        const Value reference = make_weak_ref(target);
+        static_cast<void>(js::collect_cycles());
+        assert(deref(reference) == target);
+        const Value other = make_weak_ref(target);
+        target = Value();
+        static_cast<void>(js::collect_cycles());
+        assert(deref(reference).is<Undefined>());
+        assert(deref(other).is<Undefined>());
+    };
+    check(make_literal());
+    check(Value(Array<Value>{Value(1.0)}));
+    check(typed_value_from<float>(Array<double>{2.0}));
+    check(make_array_buffer(8.0));
+    // The native handles made here are gone before the check.
+    const auto boxed = [](const auto& make) { return box_native(make()); };
+    Value numbers = boxed([] { return js::Array<double>{1.0, 2.0}; });
+    check(std::move(numbers));
+    Value lanes = boxed([] { return js::F32Array(3); });
+    static_cast<void>(get(lanes, "buffer"));
+    check(std::move(lanes));
+    const Value cyclic = [] {
+        const Value object = make_literal();
+        PropertyCache cache;
+        set(object, "self", object, cache);
+        return make_weak_ref(object);
+    }();
+    static_cast<void>(js::collect_cycles());
+    assert(deref(cyclic).is<Undefined>());
+    // The reference held by its own target.
+    const Value held = [] {
+        const Value object = make_literal();
+        const Value reference = make_weak_ref(object);
+        PropertyCache cache;
+        set(object, "reference", reference, cache);
+        return reference;
+    }();
+    static_cast<void>(js::collect_cycles());
+    assert(deref(held).is<Undefined>());
+}
+
 /** An ArrayBuffer's weak entry is found through each view of it, apart from a typed array's own, and goes with it. */
 void check_buffer_weak_keys() {
     const js::RealmScope realm;
@@ -1184,6 +1229,7 @@ void check_inconsistent_comparators() {
 } // namespace
 
 int main() {
+    check_weak_references();
     check_buffer_weak_keys();
     check_cpp1_concurrent_realms_and_restarts();
     check_cpp2_ir_weak_collections();

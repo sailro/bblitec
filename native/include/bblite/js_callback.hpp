@@ -574,7 +574,7 @@ template <typename Sig, typename Kind> struct Traceable<FunctionRef<Sig, Kind>> 
 
 /** Native stored functions already own their lexical receiver. A bound function has fresh
  * identity; the caller evaluates thisArg at the bind site, and the target never reads it, so
- * it is not kept (no collection is observable: WeakRef targets are retained strongly). */
+ * it is not kept: nothing reads it through the bound function, so it may be collected first. */
 template <typename R, typename... Args, typename Receiver>
 [[nodiscard]] Callback<R(Args...)> bind_callback(Callback<R(Args...)> target, const Receiver&) {
     return make_closure(std::tuple{std::move(target)}, [](auto& captures, Args... args) -> R {

@@ -16,7 +16,7 @@ anything not listed here must match it.
 | Strings/ICU | UTF-16 over WTF-8; `Intl.NumberFormat` formats through host ICU/CLDR |
 | Math | `Math.random` is deterministic |
 | Error | `stack` is undefined |
-| Weak collections | Object, array, function, and erased record/callback/DOM keys are weak GC ephemerons; other keys are strong |
+| Weak collections | Object, array, function, and erased record/callback/DOM keys are weak GC ephemerons; other keys are strong. A `WeakRef` holds its target as such a key |
 | Retired meshes | Kept while a child, shadow caster array, physics body or gizmo names them; afterwards access throws "Native handle refers to a retired record" |
 | Promises outside a realm | `await` reads the settlement in place; a pending one ends the activation without catch/finally; a later settlement throws. Where this order would be observable, the program takes a realm. A library operation's effects show only in its result |
 | Erased browser promises | In a realm an `await` of one takes a turn and reads the erased value; one under an erased browser-only guard refuses |
