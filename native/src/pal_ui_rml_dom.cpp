@@ -1423,6 +1423,34 @@ void ui_set_declared_attribute(Engine& engine, UiElementHandle element,
     ui_set_attribute(engine, element, std::move(name), std::move(value));
 }
 
+namespace {
+#if BBLITE_WORKERS
+void drop_image_request(UiElementRecord& record) {
+    if (record.image_request)
+        record.image_request->invalidated = true;
+    record.image_request.reset();
+}
+#endif
+
+/** Writing `src` on an image or a video loads it, the value it already had included. */
+void load_written_source(Engine& engine, UiElementHandle element, std::string_view attribute) {
+#if BBLITE_WORKERS
+    UiElementRecord& record = ui_element(engine, element);
+    if (attribute != "src" || record.svg_namespace)
+        return;
+    if (record.tag == "img") {
+        drop_image_request(record);
+        static_cast<void>(image_request(engine, element, true));
+    } else if (record.tag == "video")
+        ui_video_load(engine, element);
+#else
+    static_cast<void>(engine);
+    static_cast<void>(element);
+    static_cast<void>(attribute);
+#endif
+}
+} // namespace
+
 void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
                       std::string value) {
     if (name.empty()) {
@@ -1447,6 +1475,7 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
     if (existing != record.attributes.end() && existing->second == value && !replaces_style) {
         if (engine.ui_attribute_changed)
             engine.ui_attribute_changed(element, name);
+        load_written_source(engine, element, name);
         return;
     }
     static const bool trace = pal::environment_variable("BBLITE_RUNTIME_TRACE") == "1";
@@ -1465,13 +1494,6 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
         record.style_properties.clear();
         record.style_property_order.clear();
     }
-#if BBLITE_WORKERS
-    const bool updates_image = record.tag == "img" && name == "src";
-    if (updates_image && record.image_request) {
-        record.image_request->invalidated = true;
-        record.image_request.reset();
-    }
-#endif
     const bool opens_details =
         record.tag == "details" && name == "open" && existing == record.attributes.end();
     const bool script = record.tag == "script" && !record.svg_namespace;
@@ -1479,8 +1501,6 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
     if (script && name == "async")
         record.script_force_async = false;
     const bool prepares_script = script && name == "src" && existing == record.attributes.end();
-    // Setting a media element's src runs its load algorithm.
-    const bool loads_media = record.tag == "video" && !record.svg_namespace && name == "src";
     const auto updated = record.attributes.insert_or_assign(std::move(name), std::move(value));
     const std::string attr_name = updated.first->first;
     note_attribute_order(record, attr_name);
@@ -1488,14 +1508,7 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
         engine.ui_attribute_changed(element, attr_name);
     if (opens_details)
         queue_details_toggle(engine, element);
-#if BBLITE_WORKERS
-    if (updates_image)
-        static_cast<void>(image_request(engine, element, true));
-    if (loads_media)
-        ui_video_load(engine, element);
-#else
-    static_cast<void>(loads_media);
-#endif
+    load_written_source(engine, element, attr_name);
     mark_ui_records_changed(engine, {element});
     if (prepares_script)
         prepare_script(engine, element);
@@ -1531,10 +1544,8 @@ void ui_remove_attribute(Engine& engine, UiElementHandle element, std::string_vi
     if (changed && normalized == "open" && record.tag == "details")
         queue_details_toggle(engine, element);
 #if BBLITE_WORKERS
-    if (changed && normalized == "src" && record.image_request) {
-        record.image_request->invalidated = true;
-        record.image_request.reset();
-    }
+    if (changed && normalized == "src")
+        drop_image_request(record);
 #endif
     if (normalized == "style") {
         changed = changed || !record.style_properties.empty();
