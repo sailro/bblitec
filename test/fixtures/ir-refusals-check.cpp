@@ -1,0 +1,63 @@
+// What the dynamic runtime refuses by name (`Unsupported`), where JavaScript answers something else.
+#include <bblite/ir_engine.hpp>
+#include <bblite/ir_runtime.hpp>
+#include <bblite/runtime.hpp>
+
+#include <cassert>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+namespace {
+
+using namespace bbl;
+using namespace bbl::ir;
+
+/** Whether `run` refuses with a message naming `construct`. */
+template <typename Run> [[nodiscard]] bool refuses(std::string_view construct, Run&& run) {
+    try {
+        run();
+    } catch (const Unsupported& refusal) {
+        return std::string_view(refusal.what()).find(construct) != std::string_view::npos;
+    }
+    return false;
+}
+
+[[nodiscard]] Value text(std::string_view value) { return Value(std::string(value)); }
+
+[[nodiscard]] Value function_value() {
+    return Value(
+        Function(js::make_closure(std::tuple{}, [](auto&, Value, Args) { return Value(); })));
+}
+
+/** A static member the program reaches by name has no dynamic use, and a function's own ones no delete. */
+void check_function_members() {
+    const Class cls{"Made", nullptr, {}, {}, nullptr, {{"count", nullptr}}};
+    const Class derived{"Derived", &cls, {}, {}, nullptr, {}};
+    for (const Value& made : {class_value(cls), class_value(derived)}) {
+        assert(has_property(made, text("count")));
+        assert(refuses("'count'", [&] { static_cast<void>(get(made, "count")); }));
+        assert(refuses("'count'", [&] {
+            PropertyCache cache;
+            set(made, "count", Value(1.0), cache);
+        }));
+    }
+    assert(refuses("'count'", [&] { static_cast<void>(remove(class_value(cls), "count")); }));
+    const Value function = function_value();
+    assert(refuses("'name'", [&] { static_cast<void>(remove(function, "name")); }));
+    assert(refuses("'prototype'",
+                   [&] { static_cast<void>(has_property(function, text("prototype"))); }));
+    const Value hidden = make_object(Shape::literal({"enumerable"}), {Value(false)});
+    assert(refuses("'length'", [&] {
+        static_cast<void>(object_define_property(function, text("length"), hidden));
+    }));
+}
+
+} // namespace
+
+int main() {
+    const js::RealmScope realm;
+    check_function_members();
+    std::cout << "ok\n";
+    return 0;
+}

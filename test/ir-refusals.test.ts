@@ -1,14 +1,44 @@
 /** What the dynamic runtime refuses at run time, where JavaScript answers something else. */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import { compileIrSource } from "../src/ir/compile.js";
 import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
 const native = optionalNativeFixtureTools(false);
+
+void test(
+    "the runtime names the construct it does not represent",
+    { skip: !native },
+    () => {
+        const directory = resolve("artifacts/ir-refusals-check");
+        mkdirSync(directory, { recursive: true });
+        const executable = resolve(directory, "check.exe");
+        runNativeFixtureCompiler(native!, [
+            "/DBBLITE_WORKERS=1",
+            "/DBBLITE_OFFSCREEN_SURFACES=1",
+            "/DBBLITE_WEB_OBJECTS=1",
+            resolve("test/fixtures/ir-refusals-check.cpp"),
+            `/Fo${directory}/`,
+            `/Fe${executable}`,
+        ]);
+        const result = spawnSync(executable, {
+            encoding: "utf8",
+            timeout: 20000,
+            env: native!.environment,
+        });
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), "ok");
+    },
+);
 
 void test("a write at an index that is no array index throws and leaves the elements", (t) => {
     const { cpp } = compileIrSource(

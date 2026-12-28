@@ -1020,7 +1020,8 @@ template <class T> [[nodiscard]] T read_now(const T& value) { return value; }
 /**
  * A class: its instances' prototype chain, as the methods and accessors
  * each class defines; its construction (none for a class `new` cannot
- * create) and the static methods its value answers. Its lists are the
+ * create) and the static members of its value: a method without a thunk
+ * is one only its uses by name reach. Its lists are the
  * arrays its braced definition holds, as long-lived as the class: a class
  * is constant-initialized, never built at startup.
  */
@@ -1043,6 +1044,15 @@ struct Class {
         for (const auto& accessor : cls->accessors)
             if (accessor.name == key)
                 return &accessor;
+    return nullptr;
+}
+
+/** The static member `key` of a class: its own or the nearest base's. */
+[[nodiscard]] inline const Method* find_static(const Class* cls, std::string_view key) {
+    for (; cls; cls = cls->base)
+        for (const auto& member : cls->statics)
+            if (member.name == key)
+                return &member;
     return nullptr;
 }
 
@@ -4414,6 +4424,10 @@ inline constexpr std::array<std::string_view, 38> array_prototype_members{
     "toSorted",  "toSpliced",  "unshift",        "values",
     "with",      "constructor"};
 
+/** What a function has besides the properties a program gives it: its own, and `Function.prototype`'s. */
+inline constexpr std::array<std::string_view, 8> function_members{
+    "name", "length", "call", "apply", "bind", "toString", "prototype", "constructor"};
+
 /** Whether a property's key is a symbol's: one the program made, or a well-known one as the compiler spells it. */
 [[nodiscard]] inline bool is_symbol_key(std::string_view key) {
     return js::Symbol::is_key(key) || key == "@@iterator" || key == "@@asyncIterator";
@@ -4543,6 +4557,8 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
 [[nodiscard]] inline std::size_t typed_length(const TypedNumbers& numbers);
 /** The class a function value is, if it is one. */
 [[nodiscard]] inline const Class* class_of(const Function& function);
+/** Whether `key` is an own property a function has of itself: its name, its length, a class's prototype and static members. */
+[[nodiscard]] inline bool function_owns(const Function& function, std::string_view key);
 
 } // namespace detail
 
@@ -4728,19 +4744,15 @@ namespace detail {
         // Its own properties, which the program gave it, first.
         const Value own = detail::function_properties(*function);
         if (const auto* properties = own.get_if<ObjectRef>())
-            if ((*properties)->shape->find(key)) {
-                PropertyCache own_cache;
-                return get(own, key, own_cache);
-            }
+            if (const auto slot = (*properties)->shape->find(key))
+                return own_value(object, **properties, *slot);
         // A class's value answers its static methods.
-        if (const Class* cls = detail::class_of(*function))
-            for (const auto& method : cls->statics)
-                if (method.name == key)
-                    return method_value(method);
-        return detail::prototype_read(
-            "a function",
-            {"name", "length", "call", "apply", "bind", "toString", "prototype", "constructor"},
-            key);
+        if (const auto* method = find_static(detail::class_of(*function), key)) {
+            if (!method->thunk)
+                detail::unrepresented_member("a class", key);
+            return method_value(*method);
+        }
+        return detail::prototype_read("a function", detail::function_members, key);
     }
     if (object.is<BigInt>())
         return detail::prototype_read(
@@ -5003,8 +5015,17 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
     }
     // A function is an object: its properties are its own object's.
     if (const auto* function = object.get_if<Function>()) {
+        const Value own = detail::function_properties(*function, true);
+        const Object& properties = **own.get_if<ObjectRef>();
+        const auto slot = properties.shape->find(key);
+        if (slot && properties.shape->properties()[*slot].accessor)
+            return detail::write_accessor(object, key, properties.slots[*slot], value, strictness);
+        if (const auto* member = find_static(detail::class_of(*function), key);
+            member && !member->thunk)
+            throw Unsupported("A write of '" + std::string(key) +
+                              "' on a class is not represented.");
         PropertyCache own_cache;
-        set(detail::function_properties(*function, true), key, value, own_cache, strictness);
+        set(own, key, value, own_cache, strictness);
         return;
     }
     detail::failed_write(strictness, "Cannot create property '" + std::string(key) + "' on " +
@@ -6292,6 +6313,11 @@ template <typename... Arguments>
         if (const auto* properties = own.get_if<ObjectRef>())
             if ((*properties)->shape->find(name))
                 return true;
+        const auto& members = detail::function_members;
+        return detail::function_owns(*function, name) ||
+               find_static(detail::class_of(*function), name) ||
+               std::find(members.begin(), members.end(), name) != members.end() ||
+               js::object_prototype_has_property(name);
     }
     if (const auto* engine_object = object.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
@@ -9513,6 +9539,17 @@ inline bool remove(const Value& object, std::string_view key,
         const Value own = detail::array_properties(*values);
         return !own.is<ObjectRef>() || remove(own, key, strictness);
     }
+    if (const auto* function = object.get_if<Function>()) {
+        const Value own = detail::function_properties(*function);
+        if (key == "prototype" && detail::class_of(*function)) {
+            detail::failed_write(strictness, "Cannot delete property 'prototype' of a class");
+            return false;
+        }
+        if (detail::function_owns(*function, key))
+            throw Unsupported("A delete of a function's '" + std::string(key) +
+                              "' is not represented.");
+        return !own.is<ObjectRef>() || remove(own, key, strictness);
+    }
     if (is_nullish(object))
         throw js::NamedError("TypeError", "Cannot convert undefined or null to object");
     if (const auto* text = object.get_if<std::string>()) {
@@ -9546,6 +9583,15 @@ inline std::map<std::size_t, const Class*>& class_values() {
     return found == class_values().end() ? nullptr : found->second;
 }
 
+[[nodiscard]] inline bool function_owns(const Function& function, std::string_view key) {
+    if (key == "name" || key == "length")
+        return true;
+    const Class* cls = class_of(function);
+    if (key == "prototype" && !cls)
+        throw Unsupported("Whether a function has a 'prototype' is not represented.");
+    return cls && (key == "prototype" ||
+                   std::ranges::find(cls->statics, key, &Method::name) != cls->statics.end());
+}
 } // namespace detail
 
 /**
@@ -11048,6 +11094,19 @@ inline void define_own_property(const Value& target, const std::string& name,
         define_own_property(array_properties(*array, true), name, desc);
         return;
     }
+    if (const auto* function = target.get_if<Function>()) {
+        const Value own = function_properties(*function, true);
+        // What the function has of itself is not stored: only a whole new property replaces it.
+        if (!has_own(own, name) && function_owns(*function, name)) {
+            if ((name != "name" && name != "length") || !(desc.accessor() || desc.value))
+                throw Unsupported("Object.defineProperty of a function's '" + name +
+                                  "' is not represented.");
+            PropertyDescriptor replacing = desc;
+            replacing.configurable = desc.configurable.value_or(true);
+            return define_own_property(own, name, replacing);
+        }
+        return define_own_property(own, name, desc);
+    }
 
     Object& object = **target.get_if<ObjectRef>();
     const auto slot = object.shape->find(name);
@@ -11090,7 +11149,8 @@ inline void define_own_property(const Value& target, const std::string& name,
 }
 
 inline void require_define_target(const Value& target) {
-    if (!target.is<ObjectRef>() && !target.is<EngineObject>() && !target.is<Array<Value>>())
+    if (!target.is<ObjectRef>() && !target.is<EngineObject>() && !target.is<Array<Value>>() &&
+        !target.is<Function>())
         throw js::NamedError("TypeError", "Cannot define property on non-object");
 }
 } // namespace detail
@@ -11147,7 +11207,8 @@ inline Value object_define_properties(Value target, const Value& descriptors) {
     if (const auto* function = value.get_if<Function>()) {
         const Value own = detail::function_properties(*function);
         const auto* properties = own.get_if<ObjectRef>();
-        return properties && (*properties)->shape->find(key).has_value();
+        return (properties && (*properties)->shape->find(key)) ||
+               detail::function_owns(*function, key);
     }
     if (const auto* engine_object = value.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
@@ -11258,8 +11319,7 @@ inline Value object_freeze(const Value value) {
  */
 [[nodiscard]] inline bool still_enumerable(const Value& object, const Value& key) {
     const std::string name = to_string(key);
-    return !(object.is<ObjectRef>() || object.is<Array<Value>>() || object.is<EngineObject>()) ||
-           has_own(object, name);
+    return !is_object_like(object) || has_own(object, name);
 }
 
 // ── JSON.stringify ───────────────────────────────────────────────────

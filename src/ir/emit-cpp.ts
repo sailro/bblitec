@@ -4240,7 +4240,12 @@ class ProgramEmitter {
                     ([name, accessor]) =>
                         `{${stringLiteral(name)}, ${thunk(accessor.get)}, ${thunk(accessor.set)}}`,
                 )
-                .join(", ")}}, &${this.constructorNames.get(cls)!}_new, {}};`,
+                .join(", ")}}, &${this.constructorNames.get(cls)!}_new, {${[
+                // The program reaches them by name; a dynamic use of one refuses.
+                ...cls.statics.keys(),
+            ]
+                .map((name) => `{${stringLiteral(name)}, nullptr}`)
+                .join(", ")}}};`,
             "",
         ];
     }
