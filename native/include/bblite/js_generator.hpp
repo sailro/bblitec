@@ -5,17 +5,6 @@
 
 namespace bbl::js {
 
-template <typename T> Promise<T> generator_yield_value(T value) {
-    return Promise<T>::resolved(std::move(value));
-}
-template <typename T> Promise<T> generator_yield_value(Promise<T> value) { return value; }
-template <typename T, typename U, typename Convert>
-Promise<T> generator_yield_value(PromiseAdoption<U, Convert> value) {
-    Promise<T> result;
-    result.adopt(value.source, std::move(value.convert));
-    return result;
-}
-
 template <typename T> struct AsyncGeneratorPromise;
 template <typename T> struct AsyncGeneratorFrame;
 
