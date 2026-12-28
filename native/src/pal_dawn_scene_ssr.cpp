@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -73,6 +74,9 @@ struct DawnSsrResolveBuffers {
 };
 
 struct DawnSsrTaskEntry {
+    // The task's own block, a reflection task's or a composite's: a queue
+    // write lands before the whole command buffer runs, so two tasks of a
+    // frame cannot share one.
     DawnBuffer uniform{};
     std::optional<DawnSsrResolveBuffers> resolve{};
     DawnTexture reduced{};
@@ -240,9 +244,9 @@ struct DawnSsrState {
     std::optional<DawnSsrProgram> ssr_filter{};
     std::optional<DawnSsrProgram> ssr_upsample{};
     std::optional<DawnSsrProgram> ssr_composite{};
-    std::optional<DawnSsrProgram> tent_single{};
+    // The one-chain downsampling program, by the chain's format.
+    std::map<WGPUTextureFormat, DawnSsrProgram> tent_single_by_format{};
     std::optional<DawnSsrProgram> tent_pair{};
-    DawnBuffer composite_uniform{};
     std::vector<DawnSsrTaskEntry> tasks{};
 #endif
 
@@ -538,6 +542,22 @@ std::array<WGPUBindGroupLayoutEntry, 9> ssr_trace_bgl_entries(bool mipmapped) {
     };
 }
 
+/** The task's entry, its uniform block of `uniform_bytes` created with it. */
+DawnSsrTaskEntry& ssr_task_entry(DawnSsrState& ssr, TaskHandle handle, std::size_t uniform_bytes,
+                                 const char* label) {
+    if (ssr.tasks.size() <= handle.value)
+        ssr.tasks.resize(handle.value + 1u);
+    DawnSsrTaskEntry& entry = ssr.tasks[handle.value];
+    if (!entry.uniform) {
+        WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
+        descriptor.size = uniform_bytes;
+        descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        entry.uniform =
+            DawnBuffer{require_dawn_resource(wgpuDeviceCreateBuffer(ssr.device, &descriptor), label)};
+    }
+    return entry;
+}
+
 } // namespace
 
 void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
@@ -548,9 +568,8 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
     const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
     const SsrTaskOptions& opts = task.ssr;
     DawnSsrState& ssr = ensure_dawn_ssr_state(state);
-    if (ssr.tasks.size() <= handle.value)
-        ssr.tasks.resize(handle.value + 1u);
-    DawnSsrTaskEntry& entry = ssr.tasks[handle.value];
+    DawnSsrTaskEntry& entry =
+        ssr_task_entry(ssr, handle, 72u * sizeof(float), "SSR uniform");
 
     const DawnRenderTarget& output = pal::resolve_gpu_target(
         engine, state.render_targets, opts.output_target, pal::task_target_user(task));
@@ -599,14 +618,6 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
         entry.reduced_view.reset();
         entry.reduced.reset();
         entry.reduced_width = entry.reduced_height = 0;
-    }
-
-    if (!entry.uniform) {
-        WGPUBufferDescriptor bdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
-        bdesc.size = 72u * sizeof(float);
-        bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-        entry.uniform = DawnBuffer{
-            require_dawn_resource(wgpuDeviceCreateBuffer(ssr.device, &bdesc), "SSR uniform")};
     }
 
     WGPUTextureView env_view = nullptr;
@@ -833,24 +844,20 @@ void record_ssr_composite_task(DawnState& state, Engine& engine, TaskHandle hand
         ssr.ssr_composite = build_dawn_ssr_program(ssr.device, "ssr-composite.frag",
                                                    "compositeVertex", "compositeFragment", bgl,
                                                    std::span(&rgba16f, 1), "SSR composite");
-        WGPUBufferDescriptor bdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
-        bdesc.size = 20u * sizeof(float);
-        bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-        ssr.composite_uniform = DawnBuffer{require_dawn_resource(
-            wgpuDeviceCreateBuffer(ssr.device, &bdesc), "SSR composite uniform")};
     }
     const bool has_env =
         ssr_task.ssr.environment_cube.value != invalid_handle ||
         (ssr_task.ssr.use_scene_environment && state.environment_cube_view != nullptr);
     const auto uniforms =
         pack_ssr_composite_uniforms(engine, opts, ssr_task.ssr, width, height, has_env);
-    DawnGpuDevice{ssr.queue}.write_buffer(ssr.composite_uniform, 0, uniforms.data(),
-                                          uniforms.size() * sizeof(float));
+    const WGPUBuffer uniform =
+        ssr_task_entry(ssr, handle, sizeof(uniforms), "SSR composite uniform").uniform;
+    DawnGpuDevice{ssr.queue}.write_buffer(uniform, 0, uniforms.data(), sizeof(uniforms));
 
     const DawnRenderTarget& output = pal::resolve_gpu_target(
         engine, state.render_targets, opts.output_target, pal::task_target_user(task));
     const std::array<WGPUBindGroupEntry, 6> bg_entries{
-        dawn_buffer_entry(0, ssr.composite_uniform, 20u * sizeof(float)),
+        dawn_buffer_entry(0, uniform, sizeof(uniforms)),
         dawn_texture_view_entry(1, color_view),
         dawn_texture_view_entry(2, specular_view),
         dawn_texture_view_entry(3, normal_view),
@@ -880,13 +887,16 @@ void record_generate_mipmaps_task(DawnState& state, Engine& engine, TaskHandle h
     }
     DawnSsrState& ssr = ensure_dawn_ssr_state(state);
     const WGPUTextureFormat fmt = target.color_format;
-    if (!ssr.tent_single) {
+    auto tent = ssr.tent_single_by_format.find(fmt);
+    if (tent == ssr.tent_single_by_format.end()) {
         const std::array<WGPUBindGroupLayoutEntry, 2> bgl{
             bgl_texture(0, WGPUShaderStage_Fragment, WGPUTextureSampleType_Float),
             bgl_sampler(1, WGPUShaderStage_Fragment, WGPUSamplerBindingType_Filtering),
         };
-        ssr.tent_single = build_dawn_ssr_program(ssr.device, "tent-mipmap.frag", "vs", "fs", bgl,
-                                                 std::span(&fmt, 1), "tent mipmap");
+        tent = ssr.tent_single_by_format
+                   .emplace(fmt, build_dawn_ssr_program(ssr.device, "tent-mipmap.frag", "vs", "fs",
+                                                        bgl, std::span(&fmt, 1), "tent mipmap"))
+                   .first;
     }
     for (std::uint32_t mip = 1; mip < mips; ++mip) {
         DawnTextureView src = make_dawn_mip_view(target.color, mip - 1u, 1u, "tent src mip");
@@ -896,9 +906,9 @@ void record_generate_mipmaps_task(DawnState& state, Engine& engine, TaskHandle h
             dawn_sampler_entry(1, ssr.bilinear_sampler),
         };
         DawnBindGroup bg =
-            make_bg(ssr.device, ssr.tent_single->group_layout, bg_entries, "tent mipmap bg");
+            make_bg(ssr.device, tent->second.group_layout, bg_entries, "tent mipmap bg");
         const std::array<WGPURenderPassColorAttachment, 1> atts{clear_attachment(dst)};
-        draw_fullscreen(encoder, atts, ssr.tent_single->pipeline, bg, timing_sequence);
+        draw_fullscreen(encoder, atts, tent->second.pipeline, bg, timing_sequence);
     }
 }
 #endif
