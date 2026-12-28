@@ -588,18 +588,16 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
     return false;
 }
 
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool scene_node_equal(const EngineObject& left,
-                                                            const EngineObject& right) {
+/** The element an event target names, as its own box. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<EngineObject>
+named_element(const EngineObject& object) {
 #if BBLITE_HAS_UI
-    if (const auto a = ui_handle_of(left)) {
-        if (const auto b = ui_handle_of(right))
-            return *a == *b;
-    }
+    if (auto element = HandleUnion<UiElementRef>::widen(object))
+        return EngineObject(*std::move(element));
 #else
-    static_cast<void>(left);
-    static_cast<void>(right);
+    static_cast<void>(object);
 #endif
-    return false;
+    return std::nullopt;
 }
 
 } // namespace bbl::ir::detail

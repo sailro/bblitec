@@ -75,6 +75,8 @@ std::string executable_directory();
 std::optional<std::string> read_local_storage(const std::string& key);
 void write_local_storage(const std::string& key, const std::string& value);
 void remove_local_storage(const std::string& key);
+/** Every stored key, sorted by its encoded file name. */
+std::vector<std::string> local_storage_keys();
 // Synchronous selection and publication; false is cancellation. Validation
 // runs on the caller's realm before committing or handing bytes to a provider.
 // Saved bytes stage beside the destination and replace it atomically.

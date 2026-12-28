@@ -6101,12 +6101,7 @@ struct DomTargetState {
         return *this;
     }
     ObjectIdentityTokens identities;
-    /** Ref/Callback cells root their values until deletion or document teardown. */
-    std::unordered_map<const void*, std::shared_ptr<void>> properties;
-    void clear() {
-        identities.clear();
-        properties.clear();
-    }
+    void clear() { identities.clear(); }
 };
 
 class GpuTransportError : public std::runtime_error {
@@ -6151,7 +6146,12 @@ struct EnvironmentIdentity {
     Engine* engine = nullptr;
     std::shared_ptr<SceneState> scene;
     std::uint64_t value = 0;
-    friend bool operator==(const EnvironmentIdentity&, const EnvironmentIdentity&) = default;
+    /** What a `loadEnvironment` the program holds the result of made (`ir::hold_environment`). */
+    std::shared_ptr<const EnvironmentState> state{};
+    friend bool operator==(const EnvironmentIdentity& left, const EnvironmentIdentity& right) {
+        return left.engine == right.engine && left.scene == right.scene &&
+               left.value == right.value;
+    }
 };
 struct DeviceRecoveryRegistration {
     Engine* engine = nullptr;
@@ -6246,12 +6246,6 @@ struct Engine {
     std::uint64_t frame_encoder_id = 0;
     OwnerLifetime lifetime;
     DomTargetState dom_targets;
-    /** One type-erased property table attached to this engine's objects (`engine_object_property`). */
-    struct ObjectPropertyTable {
-        std::shared_ptr<void> storage;
-        void (*erase)(void*, std::uint64_t) = nullptr;
-    };
-    std::unordered_map<const void*, ObjectPropertyTable> object_properties;
     /** The canvas element a realm engine was created on (`ir::remember_engine_canvas`). */
     mutable std::optional<UiElementRef> ir_realm_canvas;
     /** Per-engine tables owned by `ir_engine.hpp` (data sprite atlases, VAT clips, proxy drag dispatchers). */
@@ -6802,36 +6796,6 @@ inline void ensure_canvas_box(Engine& engine) {
     return static_cast<double>(engine.options.height);
 }
 
-/**
- * One property a program adds to engine objects of one kind, a JavaScript own
- * property the pin's type does not declare: the value each object that has it
- * holds, by the object's identity (`engine_object_identity`). An object with
- * no entry has no such property.
- */
-template <typename Value> using EngineObjectProperty = std::unordered_map<std::uint64_t, Value>;
-
-/** The property a generated accessor names by `key`, made empty on first use. */
-template <typename Value>
-EngineObjectProperty<Value>& engine_object_property(Engine& engine, const void* key) {
-    auto& entry = engine.object_properties[key];
-    if (!entry.storage) {
-        entry.storage = std::make_shared<EngineObjectProperty<Value>>();
-        entry.erase = [](void* table, std::uint64_t object) {
-            static_cast<EngineObjectProperty<Value>*>(table)->erase(object);
-        };
-    }
-    return *static_cast<EngineObjectProperty<Value>*>(entry.storage.get());
-}
-
-/** Evicts every dynamic property entry recorded against a retired engine object identity. */
-inline void evict_engine_object_properties(Engine& engine, std::uint64_t object) noexcept {
-    for (auto& [key, entry] : engine.object_properties) {
-        static_cast<void>(key);
-        if (entry.storage && entry.erase)
-            entry.erase(entry.storage.get(), object);
-    }
-}
-
 /** Per-engine table owned by IR runtime helpers; cleared with the engine. */
 template <typename Table> [[nodiscard]] Table& engine_ir_table(Engine& engine) {
     static const int key = 0;
@@ -6841,24 +6805,6 @@ template <typename Table> [[nodiscard]] Table& engine_ir_table(Engine& engine) {
     return *static_cast<Table*>(storage.get());
 }
 
-/** Clears dynamic per-engine property, identity, and IR caches on engine disposal. */
-inline void evict_engine_disposed_state(Engine& engine) {
-    engine.object_properties.clear();
-    engine.dom_targets.clear();
-    engine.mesh_identities.clear();
-    engine.ir_tables.clear();
-    engine.ir_realm_canvas.reset();
-    engine.ensure_canvas_box = {};
-}
-
-/** The value an object holds, or the absent value where it has no such property. */
-template <typename Value>
-[[nodiscard]] Value engine_object_property_value(const EngineObjectProperty<Value>& values,
-                                                 std::uint64_t object) {
-    const auto found = values.find(object);
-    return found == values.end() ? Value{} : found->second;
-}
-
 /** A reused slot takes the next generation, so the pair names one object. */
 [[nodiscard]] constexpr std::uint64_t engine_object_identity(MaterialHandle material) noexcept {
     return (std::uint64_t{material.generation} << 32) | material.value;
@@ -6866,14 +6812,6 @@ template <typename Value>
 /** A reused slot takes the next generation, so the pair names one object. */
 [[nodiscard]] constexpr std::uint64_t engine_object_identity(MeshHandle mesh) noexcept {
     return (std::uint64_t{mesh.generation} << 32) | mesh.value;
-}
-[[nodiscard]] inline std::uint64_t
-engine_object_identity(const TransformNodeHandle& node) noexcept {
-    return (std::uint64_t{node.generation} << 32) | node.value;
-}
-/** A reused slot takes the next generation, so the pair names one object. */
-[[nodiscard]] constexpr std::uint64_t engine_object_identity(UiElementHandle element) noexcept {
-    return (std::uint64_t{element.generation} << 32) | element.value;
 }
 
 inline void mark_ui_changed(Engine& engine, bool style_changed = false) {
@@ -7066,13 +7004,12 @@ inline MaterialHandle store_material_record(Engine& engine, MaterialRecord recor
     return MaterialHandle{slot.index, slot.generation};
 }
 
-/** Retires a material record, evicting its dynamic properties and offering its slot for reuse. */
+/** Retires a material record and offers its slot for reuse. */
 inline void retire_material_record(Engine& engine, MaterialHandle handle) {
     MaterialRecord* found = handle_find(engine.materials, handle);
     if (!found || found->retired)
         return;
     const std::uint32_t generation = found->generation;
-    evict_engine_object_properties(engine, engine_object_identity(handle));
     *found = MaterialRecord{};
     found->generation = generation;
     found->retired = true;
@@ -7519,25 +7456,6 @@ inline GpuTextureView create_texture_view(Engine& engine, const GpuTextureIdenti
     return {texture, ++engine.published_gpu_objects};
 }
 /**
- * A Texture2D record whose `view` getter returns a render target's live
- * `_colorView`, with its own sampler and `_sampleType`. The pin's
- * `_colorView` is the colour texture's default view, so only a single-sample
- * colour target has one a float texture binding accepts.
- */
-inline RenderTextureRef render_target_color_view(const Engine& engine, RenderTargetHandle target,
-                                                 const GpuSampler& sampler,
-                                                 std::string_view sample_type = "float") {
-    const auto& record = handle_at(engine.render_targets, target);
-    if (!record.has_color || record.samples != 1 || sample_type != "float")
-        throw std::runtime_error("A Texture2D record over a render target's colour view requires "
-                                 "single-sample colour sampled as float.");
-    RenderTextureRef texture;
-    texture.target = target;
-    texture.record_sampler = sampler.state;
-    texture.record_sampler_object = sampler.object;
-    return texture;
-}
-/**
  * `texture.sampler` read off a stored Texture2D: a record over a colour view
  * answers with its own sampler, and a render-target facade answers with its
  * target's sampler (or the default sampler state).
@@ -7727,36 +7645,6 @@ render_target_color_view_object(const Engine& engine, RenderTargetHandle target)
     if (!texture)
         return std::nullopt;
     return GpuTextureView{*texture, texture->object};
-}
-/**
- * A Texture2D record holding a render target's `_colorView` (and optionally
- * its `_colorTexture`) as read at one moment, with its own sampler and
- * `_sampleType`. A fixed eager target keeps that colour until disposal, so
- * the record binds as the target's colour view (`render_target_color_view`);
- * a target whose builds or resizes replace its colour is refused.
- */
-inline RenderTextureRef
-render_target_color_snapshot(const Engine& engine, const js::Nullable<GpuTextureIdentity>& texture,
-                             const js::Nullable<GpuTextureView>& view, const GpuSampler& sampler,
-                             std::string_view sample_type = "float") {
-    if (!view || (texture && !(*texture == view->texture)))
-        throw std::runtime_error("A Texture2D record of a render target's colour states that "
-                                 "colour's view, and its texture when it states one.");
-    for (std::uint32_t index = 0; index < engine.render_targets.size(); ++index) {
-        const RenderTargetHandle target{index};
-        const auto& record = engine.render_targets[index];
-        if (!render_target_color_view_set(engine, target) ||
-            !(record.color_texture == view->texture))
-            continue;
-        if (record.allocation != TargetAllocation::fixed)
-            throw std::runtime_error(
-                "A Texture2D record holding a render target's colour view as read once binds "
-                "only a fixed-size createRenderTargetTexture target: a frame-graph build "
-                "replaces this target's colour.");
-        return render_target_color_view(engine, target, sampler, sample_type);
-    }
-    throw std::runtime_error("A Texture2D record of GPU parts without its size binds a live "
-                             "render target's colour view; this view is of none.");
 }
 /** `texture.sampler = sampler` on a render target's texture or depth facade. */
 inline void set_render_texture_sampler(Engine& engine, const RenderTextureRef& texture,
@@ -8014,7 +7902,6 @@ inline void reclaim_transform_nodes(Engine& engine) {
         record.children = {};
         record.parented_nodes = {};
         std::string().swap(record.name);
-        evict_engine_object_properties(engine, (std::uint64_t{generation} << 32) | slot);
         if (has_next_generation(generation))
             engine.free_transform_node_slots.push_back(slot);
     }
@@ -8086,7 +7973,6 @@ inline void reclaim_ui_elements(Engine& engine) {
         UiElementRecord* found = handle_find(engine.ui_elements, element);
         if (!found || found->retired)
             continue;
-        evict_engine_object_properties(engine, engine_object_identity(element));
         if (engine.element_listeners)
             engine.element_listeners->forget_element(slot);
         if (engine.ui_element_retired)
@@ -8265,7 +8151,6 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
         const std::uint64_t retired_identity =
             (static_cast<std::uint64_t>(retired.generation) << 32) | slot;
         engine.mesh_identities.erase(retired_identity);
-        evict_engine_object_properties(engine, retired_identity);
         record.generation = retired.generation + 1;
         retired = std::move(record);
         engine.mesh_material_scenes.erase(slot);
@@ -8334,20 +8219,6 @@ inline void retire_mesh_record(
 
 inline MaterialHandle render_task_mesh_material(const Engine& engine, const RenderTaskMesh& entry) {
     return entry.follows_material ? handle_at(engine.meshes, entry.mesh).material : entry.material;
-}
-
-/** buildNodeHierarchy's root contributes the glTF registration's meshes in DFS order.
- * Read the live skeleton binding: attaching a VAT can clear it after the load. */
-inline MeshHandle first_skinned_gltf_descendant(const Engine& engine, AssetHandle asset) {
-    const auto& record = handle_at(engine.assets, asset);
-    if (!record.source_mesh_walks || !record.source_mesh_walks->scene)
-        throw std::runtime_error("Missing glTF scene mesh traversal.");
-    for (const auto index : *record.source_mesh_walks->scene) {
-        const auto mesh = record.meshes.at(index);
-        if (handle_at(engine.meshes, mesh).skeleton_attached)
-            return mesh;
-    }
-    return {};
 }
 
 inline std::vector<MeshHandle> asset_mesh_walk(const Engine& engine, AssetHandle asset,
@@ -8619,15 +8490,6 @@ inline void resize_engine(Engine& engine) {
 inline MaterialHandle mark_shader_material_transmissive(Engine& engine, MaterialHandle material) {
     handle_at(engine.materials, material).shader_transmissive = true;
     return material;
-}
-
-/** The shader variant a ShaderMaterial, or a view of one, draws: what a run-time variant split selects on. */
-inline std::uint32_t shader_material_variant(const Engine& engine, MaterialHandle material) {
-    const MaterialRecord& record = handle_at(engine.materials, material);
-    if (!record.shader_material)
-        throw std::runtime_error(
-            "A shader variant split reached a material that is not a ShaderMaterial.");
-    return record.shader_variant;
 }
 
 /** The shader factory's authored alpha flag; other material families omit it. */
@@ -9727,14 +9589,6 @@ template <class Visit> void visit_composited_scenes(const Engine& engine, Visit 
     return static_cast<double>(height ? engine.options.height : engine.options.width);
 }
 
-/** Handle indices are local to their engine, including when stored in an options record. */
-[[nodiscard]] inline RenderTargetHandle
-overlay_target_for_engine(const Engine& base, const Engine& owner, RenderTargetHandle target) {
-    if (&base != &owner)
-        throw std::runtime_error("Overlay color targets must belong to the base scene's engine.");
-    return target;
-}
-
 /** The live public config's color outputs, independent of execution gates. */
 [[nodiscard]] inline OverlayTargets render_task_targets(const Engine& engine, TaskHandle handle) {
     const auto& task = handle_at(engine.frame_tasks, handle);
@@ -9831,41 +9685,6 @@ template <typename T> T& at_grow(std::vector<T>& values, std::size_t index) {
         values.resize(index + 1);
     }
     return values[index];
-}
-
-/**
- * A scene's own row of `{x, y, z}` as the path a builder takes.
- *
- * The data model materializes an annotated `Vec3[]` a scene grew in a loop
- * as its own record type, and the pin's builder wants the record it
- * declares. Templated on the row rather than named per scene, because what
- * makes the two the same is that both spell the pin's three components.
- */
-template <typename Points> std::vector<Vec3d> vec3_path(const Points& points) {
-    std::vector<Vec3d> path;
-    path.reserve(points.size());
-    for (const auto& point : points) {
-        if constexpr (requires {
-                          point.x;
-                          point.y;
-                          point.z;
-                      }) {
-            path.push_back(Vec3d{point.x, point.y, point.z});
-        } else {
-            path.push_back(Vec3d{point->x, point->y, point->z});
-        }
-    }
-    return path;
-}
-
-/** The same, one level up: a scene's rows as a ribbon's path array. */
-template <typename Rows> std::vector<std::vector<Vec3d>> vec3_paths(const Rows& rows) {
-    std::vector<std::vector<Vec3d>> paths;
-    paths.reserve(rows.size());
-    for (const auto& row : rows) {
-        paths.push_back(vec3_path(row));
-    }
-    return paths;
 }
 
 /**
@@ -10354,18 +10173,6 @@ Vec4d node_rotation_quaternion(const Engine& engine, MeshHandle mesh);
 Vec4d node_rotation_quaternion(const Engine& engine, TransformNodeHandle node);
 Vec4d node_rotation_quaternion(const Engine& engine, SplatMeshHandle splat);
 Vec4d node_rotation_quaternion(const Engine& engine, FogVolumeHandle volume);
-
-/** A provider's `worldMatrix` as the pin's Float32Array world storage reads it. */
-template <typename Values>
-[[nodiscard]] std::array<float, 16> provider_world_matrix(const Values& values) {
-    if (values.size() < 16)
-        throw std::runtime_error(
-            "A world-matrix provider's worldMatrix has fewer than 16 elements.");
-    std::array<float, 16> matrix{};
-    for (std::size_t cell = 0; cell < 16; ++cell)
-        matrix[cell] = static_cast<float>(values[cell]);
-    return matrix;
-}
 
 /**
  * The tables `enableRectAreaLights` loaded, for a backend's lazy per-device
@@ -10872,24 +10679,6 @@ void set_material_plugin_signature(Engine& engine, MaterialHandle material,
 [[nodiscard]] inline std::uint8_t material_plugin_signature(const Engine& engine,
                                                             MaterialHandle material) {
     return handle_at(engine.materials, material).plugin_signature_index;
-}
-/**
- * `{ ...material }`: a new material holding the source's values, composed as the source (its
- * original, for a copy of a copy). Array props stay shared, as a shallow copy shares them; the
- * plugin uniform writers become the copy's own list, so a plugin the copy adds reaches no other
- * material, and the per-record upload caches start empty.
- */
-inline MaterialHandle clone_material(Engine& engine, MaterialHandle source) {
-    MaterialRecord copy = handle_at(engine.materials, source);
-    if (copy.composition_source.value == invalid_handle)
-        copy.composition_source = source;
-    if (copy.plugin_uniform_writers)
-        copy.plugin_uniform_writers =
-            std::make_shared<std::vector<MaterialRecord::PluginUniformWriter>>(
-                *copy.plugin_uniform_writers);
-    copy.plugin_uniform_states.clear();
-    copy.shader_uniform_upload.reset();
-    return store_material_record(engine, std::move(copy));
 }
 void add_material_plugin_uniform_writer(Engine& engine, MaterialHandle material,
                                         MaterialRecord::PluginUniformWriter writer);
@@ -11778,12 +11567,6 @@ RenderTargetHandle swapchain_render_target(Engine& engine);
 TaskHandle create_render_task(Engine& engine, Scene& scene, RenderTaskOptions options);
 TaskHandle create_geometry_renderer_task(Engine& engine, Scene& scene, GeometryTaskOptions options);
 TaskHandle create_copy_to_texture_task(Engine& engine, Scene& scene, CopyTaskOptions options);
-/** A render target's run-time `samples`: a render attachment's WebGPU sample counts, 1 or 4. */
-inline std::uint32_t render_target_sample_count(double samples) {
-    if (samples != 1.0 && samples != 4.0)
-        throw std::runtime_error("A render target's sample count is 1 or 4.");
-    return static_cast<std::uint32_t>(samples);
-}
 TaskHandle create_post_process_task(Engine& engine, PostProcessTaskOptions options);
 void update_post_process_uniforms(Engine& engine, TaskHandle task);
 /**
@@ -12006,21 +11789,6 @@ inline AssetHandle cloned_asset_container(const SceneNodeHandle& node) {
     if (const auto* asset = std::get_if<AssetHandle>(&node))
         return *asset;
     throw std::runtime_error("An asset container requires a cloned asset-root hierarchy.");
-}
-
-inline AssetHandle asset_container_root(Engine& engine, AssetHandle asset) {
-    if (!engine.assets.at(asset.value).has_synthetic_root)
-        throw std::runtime_error("This asset container has no represented synthetic root.");
-    return asset;
-}
-
-/** A container whose entities are its synthetic root alone: a glTF load that added no light. */
-inline AssetHandle asset_container_sole_root(Engine& engine, AssetHandle asset) {
-    const AssetRecord& record = engine.assets.at(asset.value);
-    if (!record.has_synthetic_root || !record.lights.empty())
-        throw std::runtime_error(
-            "This asset container's entities are not its synthetic root alone.");
-    return asset;
 }
 
 /** Live ordered view of the concrete node's public traversal list. */
@@ -12653,6 +12421,12 @@ void run_interval_callbacks(Engine& engine);
 template <> struct std::hash<bbl::PickingInfo> {
     [[nodiscard]] std::size_t operator()(const bbl::PickingInfo& info) const noexcept {
         return std::hash<const void*>{}(info.state.get());
+    }
+};
+
+template <> struct std::hash<bbl::UiElementRef> {
+    [[nodiscard]] std::size_t operator()(const bbl::UiElementRef& element) const noexcept {
+        return std::hash<std::uint64_t>{}(std::uint64_t{element.generation} << 32 | element.value);
     }
 };
 

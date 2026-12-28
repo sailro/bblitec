@@ -97,8 +97,9 @@ template <class L, class F> decltype(auto) nullish_assign(L& slot, F make) {
 /** `array.sort(compare)`: the specified sort is stable over the comparator's sign. */
 template <class T, class Compare>
 js::Array<T>& array_sort(js::Array<T>& values, const Compare& compare) {
-    std::stable_sort(values.begin(), values.end(),
-                     [&](const T& a, const T& b) { return compare(a, b) < 0.0; });
+    std::vector<T> items(values.begin(), values.end());
+    js::merge_sort(items, [&](const T& b, const T& a) { return compare(b, a) < 0.0; });
+    std::ranges::move(items, values.begin());
     return values;
 }
 

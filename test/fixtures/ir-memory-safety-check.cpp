@@ -1,9 +1,11 @@
 #include <bblite/ir_clone.hpp>
 #include <bblite/ir_engine.hpp>
+#include <bblite/ir_local_cubemap.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/js_generator.hpp>
 #include <bblite/library_runtime.hpp>
 #include <bblite/pal_event_loop.hpp>
+#include <bblite/pinned_records.hpp>
 #include <bblite/runtime.hpp>
 
 #include "ui-let-go.hpp"
@@ -362,6 +364,122 @@ void check_array_property_cycles() {
     assert(js::gc::registry.nodes.empty());
 }
 
+/** A function's own properties go with it, also where they refer back to it. */
+void check_function_property_lifetime() {
+    {
+        const js::RealmScope realm;
+        const auto held = std::make_shared<int>(0);
+        for (int index = 0; index < 100; ++index) {
+            const Value function(Function(
+                js::make_closure(std::tuple{held}, [](auto&, Value, Args) { return Value(); })));
+            PropertyCache cache;
+            set(function, "self", function, cache);
+            assert(get(function, "self") == function);
+        }
+        static_cast<void>(js::collect_cycles());
+        assert(held.use_count() == 1);
+        assert(js::gc::registry.weak_maps == 0);
+    }
+    assert(js::gc::registry.nodes.empty());
+}
+
+/** A loaded environment lives as long as the program holds the load's result. */
+void check_held_environment_lifetime() {
+    const js::RealmScope realm;
+    Engine engine;
+    Scene scene;
+    scene.engine = &engine;
+    std::weak_ptr<const EnvironmentState> dropped;
+    for (int load = 0; load < 3; ++load) {
+        scene.state->environment_identity = next_scene_uniform_object_identity();
+        auto state = std::make_shared<const EnvironmentState>();
+        const std::weak_ptr<const EnvironmentState> loaded = state;
+        const EnvironmentIdentity environment = hold_environment(scene, std::move(state));
+        assert(dropped.expired());
+        assert(held_environment(environment) == loaded.lock());
+        const EnvironmentIdentity named{scene.engine, scene.state,
+                                        scene.state->environment_identity};
+        assert(environment == named);
+        dropped = loaded;
+    }
+    assert(dropped.expired());
+}
+
+/** A native array holds no hole, which `map` leaves for an element its callback removed. */
+void check_map_over_a_shortened_array() {
+    const js::RealmScope realm;
+    const js::Array<double> values{1.0, 2.0, 3.0};
+    bool refused = false;
+    try {
+        static_cast<void>(native_map(values, [&](double value, double) {
+            js::Array<double>(values).resize(2);
+            return value;
+        }));
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    assert(refused);
+    const auto grown = native_map(values, [&](double value, double) {
+        js::Array<double>(values).push_back(value);
+        return value;
+    });
+    assert(grown.size() == 2 && values.size() == 4);
+}
+
+/** An event a camera predicate keeps answers no method once the predicate returned. */
+void check_event_kept_by_a_predicate() {
+    struct Event {
+        int prevented = 0;
+    };
+    const js::RealmScope realm;
+    const auto kept = std::make_shared<Value>();
+    const auto convert = [](const Event& event) {
+        return event_method(
+            event, +[](const Event& each) { ++const_cast<Event&>(each).prevented; });
+    };
+    const Value function(
+        Function(js::make_closure(std::tuple{kept}, [](auto& held, Value, Args arguments) {
+            *std::get<0>(held) = arguments[0];
+            static_cast<void>(call(arguments[0], Value(), Args{}));
+            return Value(true);
+        })));
+    const auto dynamic = event_predicate<Event>(function, convert);
+    const auto native =
+        native_event_predicate<Event>(js::Callback<bool(Value)>([kept](const Value& event) {
+                                          *kept = event;
+                                          static_cast<void>(call(event, Value(), Args{}));
+                                          return true;
+                                      }),
+                                      convert);
+    for (const auto& predicate : {dynamic, native}) {
+        Event event;
+        assert(predicate(event) && event.prevented == 1);
+        static_cast<void>(call(*kept, Value(), Args{}));
+        assert(event.prevented == 1);
+    }
+}
+
+struct LateScratch {
+    int uses = 0;
+};
+struct ScratchUser {
+    bool armed = false;
+    ~ScratchUser() {
+        if (armed)
+            ++js::realm_scratch<LateScratch>().uses;
+    }
+};
+/** A value made while a realm clears its own is cleared with it. */
+void check_scratch_made_during_teardown() {
+    {
+        const js::RealmScope realm;
+        js::realm_scratch<ScratchUser>().armed = true;
+    }
+    assert(js::realm_state.clear_scratch.empty());
+    const js::RealmScope realm;
+    assert(js::realm_scratch<LateScratch>().uses == 0);
+}
+
 void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
     {
         const js::RealmScope realm;
@@ -504,16 +622,9 @@ void check_cpp6_engine_slot_recycling_and_eviction() {
     }
     assert(stale_buf_threw);
 
-    // MaterialHandle generational recycling + object_properties eviction.
-    auto props = std::make_shared<std::unordered_map<std::uint64_t, int>>();
-    engine.object_properties[props.get()] = Engine::ObjectPropertyTable{
-        props, [](void* table, std::uint64_t key) {
-            static_cast<std::unordered_map<std::uint64_t, int>*>(table)->erase(key);
-        }};
+    // MaterialHandle generational recycling.
     MaterialHandle first_mat = store_material_record(engine, MaterialRecord{});
-    (*props)[engine_object_identity(first_mat)] = 123;
     retire_material_record(engine, first_mat);
-    assert(props->empty());
     for (int i = 0; i < 200; ++i) {
         MaterialHandle h = store_material_record(engine, MaterialRecord{});
         assert(h.value == 0u);
@@ -585,11 +696,9 @@ void check_cpp6_engine_slot_recycling_and_eviction() {
     }
     assert(stale_task_threw);
 
-    // UiElementRecord free-list recycling + property eviction.
+    // UiElementRecord free-list recycling.
     const UiElementRef first_ui = store_ui_element_record(engine, UiElementRecord{});
-    (*props)[engine_object_identity(first_ui)] = 456;
     let_go_of(engine, first_ui);
-    assert(props->empty());
     for (int i = 0; i < 200; ++i) {
         const UiElementRef h = store_ui_element_record(engine, UiElementRecord{});
         assert(h.value == 0u);
@@ -953,12 +1062,33 @@ void check_data_of_several_kinds() {
     assert(refused);
 }
 
+/** A comparator that contradicts itself orders the elements somehow, never out of range. */
+void check_inconsistent_comparators() {
+    js::Array<double> values;
+    for (std::size_t index = 0; index < 64; ++index)
+        values.push_back(static_cast<double>(index));
+    std::size_t calls = 0;
+    static_cast<void>(
+        pinned::array_sort(values, [&](double, double) { return calls++ % 60 == 0 ? 1.0 : -1.0; }));
+    double sum = 0.0;
+    for (const double value : values)
+        sum += value;
+    assert(values.size() == 64 && sum == 2016.0);
+    static_cast<void>(pinned::array_sort(values, [](double a, double b) { return a - b; }));
+    assert(values[0] == 0.0 && values[63] == 63.0);
+}
+
 } // namespace
 
 int main() {
     check_cpp1_concurrent_realms_and_restarts();
     check_cpp2_ir_weak_collections();
     check_array_property_cycles();
+    check_function_property_lifetime();
+    check_held_environment_lifetime();
+    check_scratch_made_during_teardown();
+    check_map_over_a_shortened_array();
+    check_event_kept_by_a_predicate();
     check_cpp4_weak_engine_and_traced_dispatcher_cleanup();
     check_cpp5_bounded_shapes_and_dictionary_mode();
     check_cpp6_engine_slot_recycling_and_eviction();
@@ -969,6 +1099,7 @@ int main() {
     check_mesh_provider_parents();
     check_native_uniform_lists();
     check_data_of_several_kinds();
+    check_inconsistent_comparators();
     std::cout << "ok\n";
     return 0;
 }

@@ -619,67 +619,6 @@ private:
     return BigInt(static_cast<std::int64_t>(view.get_uint64(offset, little_endian)));
 }
 
-/** BigInt64Array and BigUint64Array: 64-bit elements read and written as BigInts. */
-using I64Array = TypedArray<std::int64_t>;
-using U64Array = TypedArray<std::uint64_t>;
-
-template <typename T> [[nodiscard]] BigInt bigint_element(T stored) {
-    if constexpr (std::is_signed_v<T>)
-        return BigInt(stored);
-    else
-        return BigInt::from_uint64(stored);
-}
-
-/** An element of a BigInt typed array as a place: reads a BigInt, stores ToBigInt64. */
-template <typename T> class BigIntArraySlot {
-public:
-    BigIntArraySlot(TypedArray<T> array, std::size_t index)
-        : array_(std::move(array)), index_(index) {}
-    [[nodiscard]] operator BigInt() const { return bigint_element(array_.load(index_)); }
-    BigIntArraySlot& operator=(const BigInt& value) {
-        if constexpr (std::is_signed_v<T>)
-            array_.store(index_, value.to_int64());
-        else
-            array_.store(index_, value.to_uint64());
-        return *this;
-    }
-
-private:
-    TypedArray<T> array_;
-    std::size_t index_;
-};
-
-/** A checked element read, refusing an index outside the array like other typed arrays. */
-template <typename T>
-[[nodiscard]] BigInt bigint_array_load(const TypedArray<T>& array, double index, const char* site) {
-    if (!array_has_index(array, index))
-        throw_index_error(site, "read", index, array.size());
-    return bigint_element(array.load(accepted_index(index)));
-}
-
-/** A checked element store place. */
-template <typename T>
-[[nodiscard]] BigIntArraySlot<T> bigint_array_slot(const TypedArray<T>& array, double index,
-                                                   const char* site) {
-    if (!array_has_index(array, index))
-        throw_index_error(site, "write", index, array.size());
-    return BigIntArraySlot<T>(array, accepted_index(index));
-}
-
-/** A BigInt typed array of the given elements, each stored ToBigInt64/ToBigUint64. */
-template <typename T, typename Source>
-[[nodiscard]] TypedArray<T> bigint_array_from(const Source& values) {
-    TypedArray<T> result(static_cast<std::size_t>(values.size()));
-    std::size_t index = 0;
-    for (const BigInt& value : values) {
-        if constexpr (std::is_signed_v<T>)
-            result.store(index++, value.to_int64());
-        else
-            result.store(index++, value.to_uint64());
-    }
-    return result;
-}
-
 } // namespace bbl::js
 
 template <> struct std::hash<bbl::js::BigInt> {

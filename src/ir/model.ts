@@ -90,6 +90,11 @@ export function fieldNameOf(property: string): string {
     return property.startsWith("__@iterator@") ? ITERATOR_FIELD : property;
 }
 
+/** Whether the checker names a property after a symbol the program makes (`[brand]`): only the run time knows its key. */
+export function isProgramSymbolKey(property: string): boolean {
+    return property.startsWith("__@") && fieldNameOf(property) === property;
+}
+
 /** Whether a field is no string key of the object: its slot alone tells whether the object has it. */
 export function isHiddenField(name: string): boolean {
     return (

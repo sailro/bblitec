@@ -5174,7 +5174,6 @@ console.log(
         fileName: "native-dictionary-missing-keys.ts",
     });
     assert.match(cpp, /bbl::ir::record_find\(/);
-    assert.doesNotMatch(cpp, /bbl::ir::record_get\(/);
     return expectNodeOutput(t, "native-dictionary-missing-keys", cpp, source);
 });
 
@@ -6469,4 +6468,62 @@ console.log(out.join("\\n"));`,
             flags: OBSERVE_CONSOLE_FLAGS,
         });
     });
+});
+
+test("defines no function no call reaches but a dynamic class's, as Node does", (t) => {
+    const source = `class Counter {
+    count = 0;
+    add(by: number): number { this.count += by; return this.count; }
+    reset(): void { this.count = this.start(); }
+    private start(): number { return 0; }
+}
+function makeTimer(ticks: number): { tick(): number; dispose(): void } {
+    return { tick: () => ++ticks, dispose: () => { ticks = unused(ticks); } };
+}
+function unused(value: number): number { return -value; }
+class Shape { area(): number { return 0; } named(): string { return "shape"; } }
+class Square extends Shape { area(): number { return 4; } }
+const counter = new Counter();
+const timer = makeTimer(2);
+const shapes: any[] = [new Square(), new Shape()];
+console.log(counter.add(3), timer.tick());
+for (const shape of shapes) console.log(shape.area(), typeof shape["na" + "med"]);`;
+    const { cpp } = compileIrSource(source, { fileName: "unreached.ts" });
+    assert.doesNotMatch(cpp, /Counter_reset|Counter_start|_unused\(/);
+    return expectNodeOutput(t, "unreached", cpp, source);
+});
+
+test("converts a string to a number, and passes a literal, without a copy of it", (t) => {
+    const source = `let made = "";
+function add(text: string, times: number): number {
+    for (let i = 0; i < times; i++) made += text;
+    return text.length;
+}
+const texts = [" 12 ", "0x1f", "", "1e3", "x", "-Infinity"];
+for (const text of texts) console.log(Number(text), +text, -text.trim());
+console.log(add("ab", 2) + add("c", 1), made);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-operands.ts",
+    });
+    assert.match(cpp, /bbl::js::number_from_string\(/);
+    assert.doesNotMatch(cpp, /to_number\(bbl::ir::box\(/);
+    assert.doesNotMatch(cpp, /std::string\(std::string\(/);
+    return expectNodeOutput(t, "string-operands", cpp, source);
+});
+
+test("defines a literal's shape only where an object literal is made of it", (t) => {
+    const source = `interface Point { x: number; y: number }
+const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
+let sum = 0;
+for (const point of points) sum += point.x * point.y;
+const frozen: any = Object.freeze({ label: "sum", sum });
+console.log(JSON.stringify(frozen), Object.isFrozen(frozen));`;
+    const { cpp } = compileIrSource(source, { fileName: "literal-shapes.ts" });
+    assert.deepEqual(
+        [...cpp.matchAll(/Shape& shape_\d+\(\) \{.*literal\((.*?)\)/g)].map(
+            (match) => match[1],
+        ),
+        ['{"label", "sum"}'],
+    );
+    return expectNodeOutput(t, "literal-shapes", cpp, source);
 });

@@ -972,12 +972,12 @@ if(BBLITE_MINSIZE AND BBLITE_MINSIZE_CODE)
     endif()
 elseif(MSVC)
     # Speed builds keep each function and datum in its own section, so the
-    # linker drops what nothing reaches. It folds nothing: identical
-    # read-only data would share one address, and the one-byte type tags
-    # (engine_object_tag, BaseEventRef::type_tag, a closure's tag) are
-    # identities by address. /DEBUG changes both defaults unless they are
-    # stated, also when the LINK environment variable supplies it; dropping
-    # excludes incremental linking.
+    # linker drops what nothing reaches. Folding identical sections is the
+    # size builds' (/OPT:ICF above): the type tags that are identities by
+    # address (engine_object_tag, BaseEventRef::type_tag, a closure's tag)
+    # are writable, which the linker never folds. /DEBUG changes both
+    # defaults unless they are stated, also when the LINK environment
+    # variable supplies it; dropping excludes incremental linking.
     target_compile_options(bblite_core INTERFACE /Gy /Gw)
     target_link_options(
         bblite_native

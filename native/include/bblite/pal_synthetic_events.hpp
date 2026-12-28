@@ -6,33 +6,6 @@
 
 namespace bbl {
 
-template <typename Event>
-[[nodiscard]] std::shared_ptr<DomEventState> dom_event_identity(const Event& event) {
-    static_cast<void>(dom_event_state(event));
-    return event.dom;
-}
-
-[[nodiscard]] inline js::Nullable<std::string> input_event_data(const PlatformMouseEvent& event) {
-    const auto& data = event.input_payload().input_data;
-    return data ? js::Nullable<std::string>{*data} : js::Nullable<std::string>{};
-}
-
-/**
- * An init holding members its event's dictionary declares but the native event does not
- * represent (`unrepresented`): one present refuses, as generation refuses one it sees.
- */
-[[nodiscard]] inline js::JsonValue
-require_event_options(js::JsonValue options, std::string_view event,
-                      std::initializer_list<std::string_view> unrepresented) {
-    if (options.is_null() || options.is_undefined())
-        return options;
-    for (const auto key : unrepresented)
-        if (!options.get(key).is_undefined())
-            throw std::runtime_error(std::string(event) + " option '" + std::string(key) +
-                                     "' is not represented.");
-    return options;
-}
-
 /** The modifier keys an event's init dictionary gives. */
 inline void read_modifier_keys(PlatformModifierKeys& keys, const js::JsonValue& options) {
     keys.shift_key = options.get("shiftKey").truthy();

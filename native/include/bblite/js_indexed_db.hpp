@@ -424,12 +424,9 @@ public:
 private:
     std::shared_ptr<detail::IdbCursorState<T>> state_;
 };
-using IdbCursor = IdbCursorOf<JsonValue>;
 
 /** `IDBRequest` for get, put and delete: the read value, or the written key. */
 using IdbRequest = IdbRequestOf<JsonValue>;
-/** `IDBRequest` for openCursor: the cursor at a record, or null after the last. */
-using IdbCursorRequest = IdbRequestOf<Nullable<IdbCursor>>;
 
 /** `IDBObjectStore`, reached through its transaction. */
 class IdbObjectStore {

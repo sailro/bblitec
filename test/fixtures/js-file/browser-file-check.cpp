@@ -81,9 +81,9 @@ int main(int argc, char** argv) {
     bytes[1] = 255u;
     const bbl::js::Blob blob(
         {
-            bbl::js::blob_part_string("A"),
-            bbl::js::blob_part_bytes(bytes),
-            bbl::js::blob_part_string("Z"),
+            bbl::js::BlobPart("A"),
+            bbl::js::BlobPart(bytes),
+            bbl::js::BlobPart("Z"),
         },
         "Application/JSON");
     require(blob.size() == 4u, "Blob size");
@@ -116,7 +116,7 @@ int main(int argc, char** argv) {
 
     save_path = "chosen.json";
     save_dialog_hook = [first](bbl::Engine& current) {
-        const bbl::js::Blob extra({bbl::js::blob_part_string("growth")}, "text/plain");
+        const bbl::js::Blob extra({bbl::js::BlobPart("growth")}, "text/plain");
         for (std::size_t index = 0; index < 256u; ++index) {
             static_cast<void>(bbl::js::create_object_url(current, extra));
             current.ui_elements.emplace_back();
@@ -315,13 +315,6 @@ int main(int argc, char** argv) {
             });
         require(bbl::js::file_text(engine, marked) == "a\xef\xbf\xbd",
                 "File.text removes a byte order mark and replaces invalid UTF-8");
-        bbl::js::ArrayBuffer marked_bytes = bbl::js::file_array_buffer(marked);
-        require(std::string(reinterpret_cast<const char*>(marked_bytes.data()),
-                            marked_bytes.byte_length()) == bom_text,
-                "File.arrayBuffer holds every byte, the byte order mark included");
-        marked_bytes.data()[0] = 0u;
-        require(bbl::js::file_array_buffer(marked).data()[0] == 0xefu,
-                "each File.arrayBuffer read is a fresh buffer over the snapshot");
         const std::string utf16 = "\xff\xfe"
                                   "A";
         bbl::BrowserFileHandle wide;

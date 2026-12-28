@@ -110,7 +110,7 @@ int main() {
         ui_on_click(engine, button, [&realm] {
             assert(std::this_thread::get_id() != display_thread);
             auto& owner = window_document_engine();
-            const js::Blob blob({js::blob_part_string("{\"parts\":[]}")}, "application/json");
+            const js::Blob blob({js::BlobPart("{\"parts\":[]}")}, "application/json");
             const auto url = js::create_object_url(owner, blob);
             const auto anchor = ui_create_element(owner, "a");
             ui_set_download_url(owner, anchor, url);

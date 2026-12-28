@@ -36,7 +36,6 @@ export const featureSources: Record<Feature, string[]> = {
     "platform:compression": ["src/pal_compression.cpp"],
     "platform:meshopt": ["src/pal_meshopt.cpp"],
     "platform:web-platform": ["src/pal_web_platform.cpp"],
-    "platform:idle-callbacks": [],
     "platform:media-stream": [],
     "image:runtime-decode": [],
     "browser:image-bitmap": ["src/pal_image.cpp"],
@@ -444,9 +443,6 @@ export const featureSources: Record<Feature, string[]> = {
     // Header-only value families: a scene includes each header only when
     // its lowering reaches the family.
     "data:bigint": [],
-    "data:symbol": [],
-    "data:crypto": [],
-    "data:tagged-template": [],
     // Web Storage's platform half. `localStorage` has no Babylon
     // declaration behind it, so like the frame conductor's timers it is a
     // PAL service -- and its own translation unit, so every other
@@ -703,9 +699,6 @@ function webPlatformHeaders(
         ...(features.includes("platform:media-stream")
             ? ["pal_media_stream"]
             : []),
-        ...(features.includes("platform:idle-callbacks")
-            ? ["pal_idle_callbacks"]
-            : []),
         ...stored,
     ];
     return headers.filter(
@@ -739,7 +732,6 @@ interface MainCppProjection {
     imageDecodeReached: boolean;
     runtimeMeshProfiles?: boolean;
     jsRandomReached: boolean;
-    continuationStorageReached?: boolean;
     throwReached: boolean;
     postProcessCompositeCount: number;
     screenSpaceTaskCount: number;
@@ -759,7 +751,6 @@ export type MainIncludeProjection = Pick<
     | "imageDecodeReached"
     | "runtimeMeshProfiles"
     | "jsRandomReached"
-    | "continuationStorageReached"
     | "throwReached"
     | "postProcessCompositeCount"
     | "screenSpaceTaskCount"
@@ -919,15 +910,6 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
         (features.includes("data:bigint")
             ? "#include <bblite/js_bigint.hpp>\n"
             : "") +
-        (features.includes("data:symbol")
-            ? "#include <bblite/js_symbol.hpp>\n"
-            : "") +
-        (features.includes("data:crypto")
-            ? "#include <bblite/js_crypto.hpp>\n"
-            : "") +
-        (features.includes("data:tagged-template")
-            ? "#include <bblite/js_template.hpp>\n"
-            : "") +
         (features.includes("data:json") && features.includes("input:dom")
             ? "#include <bblite/pal_custom_events.hpp>\n#include <bblite/pal_synthetic_events.hpp>\n"
             : "") +
@@ -1032,7 +1014,7 @@ ${(
     .filter(([feature]) => features.includes(feature))
     .map(([, header]) => `#include <bblite/${header}.hpp>\n`)
     .join("")}\
-${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}#include <bblite/pal.hpp>
+#include <bblite/pal.hpp>
 ${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${vec3Include}${lookDirectionInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
 #include <bblite/uncaught_error.hpp>
 #include <cmath>

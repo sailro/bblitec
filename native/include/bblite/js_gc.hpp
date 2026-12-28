@@ -813,10 +813,6 @@ template <bool Traced, typename T, typename... Args>
                                        std::forward<Args>(args)...);
 }
 
-template <typename T> [[nodiscard]] auto make_gc_cell(T&& value) {
-    return make_gc_shared<std::decay_t<T>>(std::forward<T>(value));
-}
-
 /** Collect unreachable cycles at a control-thread boundary. Acyclic values
  * still die immediately through their existing reference-count operations. */
 BBLITE_GC_INLINE std::size_t collect_cycles();

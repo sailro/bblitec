@@ -55,12 +55,6 @@ inline double date_set_local(const js::Date& date, js::DateField first,
     return *date;
 }
 
-/** `Date.prototype.getTimezoneOffset`: (t - LocalTime(t)) in minutes. */
-[[nodiscard]] inline double date_time_zone_offset(const js::Date& date) {
-    const double time = *date;
-    return std::isnan(time) ? time : (time - (time + local_time_zone_offset(time))) / 60000.0;
-}
-
 [[nodiscard]] inline std::vector<std::string> requested_locales(std::nullopt_t) { return {}; }
 [[nodiscard]] inline std::vector<std::string> requested_locales(const std::string& locale) {
     return {locale};

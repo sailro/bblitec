@@ -791,21 +791,6 @@ const CONSOLE_METHODS = [
     "trace",
 ] as const;
 
-/** Evaluates and discards each operand in `args`, joined by `sep`. */
-function discardedArgs(
-    spelling: IntrinsicSpelling,
-    args: readonly (IntrinsicOperand | undefined)[],
-    sep: "; " | ", ",
-): string {
-    return args
-        .filter((arg): arg is IntrinsicOperand => arg !== undefined)
-        .map(
-            (arg) =>
-                `static_cast<void>(${spelling.convert(arg, "value")})${sep}`,
-        )
-        .join("");
-}
-
 /** The arguments, none spread, between `min` and `max` of them. */
 function plainArguments(
     call: IntrinsicCall,
@@ -3335,6 +3320,20 @@ const typedArrayClasses = typedArrayElementTypes.map(
         [name, `bbl::ir::detail::TypedClass<${element}>::table`] as const,
 );
 
+/** `writeText` of a page realm, on the window's clipboard. */
+const WINDOW_CLIPBOARD_WRITE_CPP =
+    "([](std::string text) { return bbl::ir::promise_void(bbl::pal::window_clipboard_write(std::move(text))); })";
+
+/** `navigator.clipboard`, which a worker has not. */
+function clipboardCpp(spelling: IntrinsicSpelling): string {
+    if (spelling.workerModule()) return "bbl::ir::Value()";
+    return `bbl::ir::clipboard_value(${
+        spelling.realm()
+            ? WINDOW_CLIPBOARD_WRITE_CPP
+            : '[](const std::string&) -> bbl::ir::Value { throw bbl::ir::Unsupported("navigator.clipboard.writeText outside a page realm is not represented."); }'
+    })`;
+}
+
 /**
  * The library globals read as values: the program's engine's document
  * roots (`IR_DOCUMENT_ROOTS`), each a retained UI element, spelled on the
@@ -3489,13 +3488,10 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             (spelling: IntrinsicSpelling) => SpelledIntrinsic | undefined,
         ] => [
             area,
-            () => {
-                const areaCpp = WEB_STORAGE_AREAS[area].cpp;
-                return {
-                    cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"getItem", "setItem", "removeItem", "clear", "key", "length"}); const auto store = ${areaCpp}; return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::ir::Args args) -> bbl::ir::Value { const auto found = std::get<0>(env)->get_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}); return found.has_value() ? bbl::ir::Value(found.value()) : bbl::ir::Value(bbl::js::Null{}); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::ir::Args args) -> bbl::ir::Value { std::get<0>(env)->set_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}, args.size() > 1 ? bbl::ir::to_string(args[1]) : std::string{}); return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple{store}, [](auto& env, bbl::ir::Value, bbl::ir::Args args) -> bbl::ir::Value { std::get<0>(env)->remove_item(args.size() > 0 ? bbl::ir::to_string(args[0]) : std::string{}); return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(bbl::js::Null{}); }))), bbl::ir::Value(0.0)}); }())`,
-                    held: "value",
-                };
-            },
+            () => ({
+                cpp: `bbl::ir::storage_value(${WEB_STORAGE_AREAS[area].cpp})`,
+                held: "value",
+            }),
         ],
     ),
     [
@@ -3601,35 +3597,22 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     ],
     [
         "navigator.clipboard",
-        (spelling) => {
-            const writeBody =
-                spelling.realm() && !spelling.workerModule()
-                    ? `bbl::ir::promise_void(bbl::pal::window_clipboard_write(bbl::ir::to_string(bbl::ir::argument(args, 0))))`
-                    : `bbl::ir::promise_resolve(bbl::ir::Value())`;
-            return {
-                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"writeText", "readText"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); }())`,
-                held: "value",
-            };
-        },
+        (spelling) => ({ cpp: clipboardCpp(spelling), held: "value" }),
     ],
     [
         "navigator",
         (spelling) => {
             const hasPal = Boolean(spelling.engine() || spelling.realm());
-            const platform = hasPal
-                ? "bbl::native_platform()"
-                : 'std::string("Native")';
-            const lang = hasPal
-                ? "bbl::preferred_language()"
-                : 'std::string("en-US")';
-            const cores = hasPal ? "bbl::logical_processor_count()" : "1.0";
-            const touch = hasPal ? "bbl::max_touch_points()" : "0.0";
-            const writeBody =
-                spelling.realm() && !spelling.workerModule()
-                    ? `bbl::ir::promise_void(bbl::pal::window_clipboard_write(bbl::ir::to_string(bbl::ir::argument(args, 0))))`
-                    : `bbl::ir::promise_resolve(bbl::ir::Value())`;
+            const values = hasPal
+                ? [
+                      "bbl::native_platform()",
+                      "bbl::preferred_language()",
+                      "bbl::logical_processor_count()",
+                      "bbl::max_touch_points()",
+                  ]
+                : ['"Native"', '"en-US"', "1.0", "0.0"];
             return {
-                cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& clip_shape = bbl::ir::Shape::literal({"writeText", "readText"}); static const bbl::ir::Shape& nav_shape = bbl::ir::Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency", "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"}); const std::string lang = ${lang}; const auto gpu = bbl::ir::navigator_gpu(); const auto clip = bbl::ir::make_object(clip_shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::ir::Args args) -> bbl::ir::Value { return ${writeBody}; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::promise_resolve(bbl::ir::Value(std::string{})); })))}); return bbl::ir::make_object(nav_shape, {bbl::ir::Value(${platform}), bbl::ir::Value(std::string("Mozilla/5.0 (Native) BabylonLite")), bbl::ir::Value(lang), bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(lang)}), bbl::ir::Value(${cores}), bbl::ir::Value(${touch}), bbl::ir::Value(true), bbl::ir::Value(), gpu, clip}); }())`,
+                cpp: `bbl::ir::navigator_value(${[...values, "bbl::ir::navigator_gpu()", clipboardCpp(spelling)].join(", ")})`,
                 held: "value",
             };
         },
@@ -3706,15 +3689,15 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     ],
     [
         "Object.prototype",
-        () => ({
-            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"hasOwnProperty", "toString", "valueOf", "propertyIsEnumerable"}); return bbl::ir::make_object(shape, {bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::ir::Args args) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::has_own(self, bbl::ir::to_string(args.size() > 0 ? args[0] : bbl::ir::Value()))); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::object_to_string(self)); }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::ir::Args) -> bbl::ir::Value { return self; }))), bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value self, bbl::ir::Args args) -> bbl::ir::Value { return bbl::ir::Value(bbl::ir::has_own(self, bbl::ir::to_string(args.size() > 0 ? args[0] : bbl::ir::Value()))); })))}); }())`,
-            held: "value",
-        }),
+        () => ({ cpp: "bbl::ir::object_prototype()", held: "value" }),
     ],
     ["requestIdleCallback", () => ({ cpp: "bbl::ir::Value()", held: "value" })],
     [
         "Symbol.iterator",
-        () => ({ cpp: 'std::string("@@iterator")', held: "string" }),
+        () => ({
+            cpp: "bbl::ir::Value(bbl::js::Symbol::iterator())",
+            held: "value",
+        }),
     ],
     [
         "AudioContext",
@@ -6362,7 +6345,19 @@ function promiseRows(): [string, Speller][] {
                               },
                           ],
                       ]
-                    : [],
+                    : kind === "idle"
+                      ? [
+                            [
+                                name,
+                                dynamicFunction(
+                                    "request_idle_callback",
+                                    1,
+                                    2,
+                                    "number",
+                                ),
+                            ],
+                        ]
+                      : [],
         ),
         ...[...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
             kind === "timeout" || kind === "interval"
@@ -6379,7 +6374,19 @@ function promiseRows(): [string, Speller][] {
                             ),
                         ],
                     ]
-                  : [],
+                  : kind === "idle"
+                    ? [
+                          [
+                              name,
+                              dynamicFunction(
+                                  "cancel_idle_callback",
+                                  1,
+                                  1,
+                                  "void",
+                              ),
+                          ],
+                      ]
+                    : [],
         ),
         ["close", dynamicFunction("close_realm", 0, 0, "void")],
     ];
@@ -8300,14 +8307,12 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Clipboard.prototype.writeText",
         (call, spelling) => {
             const [text] = plainArguments(call, spelling, 1, 1);
-            if (spelling.realm() && !spelling.workerModule()) {
-                return {
-                    cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), bbl::ir::promise_void(bbl::pal::window_clipboard_write(${spelling.string(text!)})))`,
-                    held: "value",
-                };
-            }
+            if (!spelling.realm() || spelling.workerModule())
+                return spelling.refuse(
+                    "Clipboard.writeText outside a page realm is not spelled yet.",
+                );
             return {
-                cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), static_cast<void>(${spelling.string(text!)}), bbl::ir::promise_resolve(bbl::ir::Value()))`,
+                cpp: `(static_cast<void>(${receiver(call, spelling, "value")}), ${WINDOW_CLIPBOARD_WRITE_CPP}(${spelling.string(text!)}))`,
                 held: "value",
             };
         },
@@ -8670,7 +8675,11 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [value] = plainArguments(call, spelling, 0, 1);
             return {
-                cpp: value ? spelling.string(value) : "std::string()",
+                cpp: !value
+                    ? "std::string()"
+                    : value.held === "value"
+                      ? `bbl::ir::string_call(${value.cpp})`
+                      : spelling.string(value),
                 held: "string",
             };
         },
@@ -8871,6 +8880,11 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 return { cpp: value.cpp, held: "number" };
             if (value.held === "boolean")
                 return { cpp: `((${value.cpp}) ? 1.0 : 0.0)`, held: "number" };
+            if (value.held === "string")
+                return {
+                    cpp: `bbl::js::number_from_string(${value.cpp})`,
+                    held: "number",
+                };
             return {
                 cpp: `bbl::ir::to_number(${spelling.convert(value, "value")})`,
                 held: "number",
@@ -9103,11 +9117,40 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "Symbol",
         (call, spelling) => {
-            const [desc] = plainArguments(call, spelling, 0, 1);
-            const descCpp = desc ? spelling.string(desc) : 'std::string("")';
+            const [description] = plainArguments(call, spelling, 0, 1);
             return {
-                cpp: `[](const std::string& d) -> bbl::ir::Value { static std::uint64_t next_sym = 1; return bbl::ir::Value(std::string("__sym_") + std::to_string(next_sym++) + "_" + d); }(${descCpp})`,
+                cpp: `bbl::ir::make_symbol(${description ? spelling.convert(description, "value") : "bbl::ir::Value()"})`,
                 held: "value",
+            };
+        },
+    ],
+    [
+        "Symbol.for",
+        (call, spelling) => {
+            const [key] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::Value(bbl::js::Symbol::registered(${spelling.string(key!)}))`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Symbol.keyFor",
+        (call, spelling) => {
+            const [symbol] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::symbol_key_for(${spelling.convert(symbol!, "value")})`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Symbol.prototype.toString",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::symbol_of(${receiver(call, spelling, "value")}).to_string()`,
+                held: "string",
             };
         },
     ],
@@ -9123,24 +9166,12 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ],
     ["document.hasFocus", () => ({ cpp: "true", held: "boolean" })],
     [
-        "requestIdleCallback",
-        (call, spelling) => {
-            const [cb, opts] = plainArguments(call, spelling, 1, 2);
-            const discard = discardedArgs(spelling, opts ? [opts] : [], "; ");
-            return {
-                cpp: discard
-                    ? `[&]() -> double { ${discard}return bbl::ir::request_idle_callback(${spelling.convert(cb!, "value")}); }()`
-                    : `bbl::ir::request_idle_callback(${spelling.convert(cb!, "value")})`,
-                held: "number",
-            };
-        },
-    ],
-    [
         "IdleDeadline.prototype.timeRemaining",
         (call, spelling) => {
-            const recv = receiver(call, spelling, "value");
+            plainArguments(call, spelling, 0, 0);
+            const deadline = receiver(call, spelling, "value");
             return {
-                cpp: `(static_cast<void>(${recv}), 16.0)`,
+                cpp: `bbl::ir::to_number(bbl::ir::call(bbl::ir::get(${deadline}, "timeRemaining"), bbl::ir::Value(), bbl::ir::Args{}))`,
                 held: "number",
             };
         },

@@ -947,8 +947,8 @@ scene_node_get(const EngineObject& object, std::string_view key);
 scene_node_keys(const EngineObject& object);
 BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::string_view key,
                                             const Value& value);
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool scene_node_equal(const EngineObject& left,
-                                                            const EngineObject& right);
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<EngineObject>
+named_element(const EngineObject& object);
 } // namespace detail
 
 /**
@@ -993,7 +993,7 @@ install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) 
     reads.has = &detail::scene_node_has;
     reads.keys = &detail::scene_node_keys;
     reads.set = &detail::scene_node_set;
-    reads.equal = &detail::scene_node_equal;
+    reads.named = &detail::named_element;
     return EngineObjectReadsScope(engine, reset_slot);
 }
 

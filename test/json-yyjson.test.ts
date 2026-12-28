@@ -275,7 +275,6 @@ void check_js_json() {
     using bbl::js::JsonValue;
     using bbl::js::NamedError;
     using bbl::js::json_parse;
-    using bbl::js::json_parse_revived;
     using bbl::js::json_stringify;
 
     // -0 and -0.0 sign preservation and large uint64 precision.
@@ -312,17 +311,6 @@ void check_js_json() {
     const auto keys = parsed_big.own_keys();
     assert(keys.size() == 40u);
     assert(keys[0] == "k0" && keys[5] == "k5" && keys[39] == "k39");
-
-    // Reviver support.
-    const auto revived = json_parse_revived(
-        R"({"keep":2,"drop":3})", [](const std::string& key, const JsonValue& value) {
-            if (key == "drop")
-                return JsonValue{};
-            if (key == "keep")
-                return JsonValue::from_number(value.to_number() * 10.0);
-            return value;
-        });
-    assert(json_stringify(revived) == R"({"keep":20})");
 
     // Malformed inputs throw NamedError("SyntaxError", ...).
     for (const std::string& bad :

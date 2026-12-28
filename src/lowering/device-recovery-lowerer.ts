@@ -1073,7 +1073,7 @@ void report_gpu_error(Engine& engine, const std::string& error) {
     for (const auto& listener : listeners) listener(error);
 }
 EnvironmentIdentity environment_identity(const Scene& scene) {
-    return {scene.engine, scene.state, scene.state->environment_identity};
+    return {scene.engine, scene.state, scene.state->environment_identity, nullptr};
 }
 GpuTextureIdentity environment_texture_identity(const EnvironmentIdentity& environment) {
     if (!environment.engine || !environment.engine->device_recovery) throw std::runtime_error("Environment GPU resource has not been published.");

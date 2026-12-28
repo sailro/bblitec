@@ -56,29 +56,11 @@ int main() {
     assert(billboard.instance_version == 0);
     const std::vector<double> values{-1.9, 65537.9, 3.5};
     assert(js::array_length(values) == 3.0);
-    const auto bytes = js::u8_array_from(values);
-    const auto shorts = js::u16_array_from(values);
     const auto words = js::u32_array_from(values);
     const auto floats = js::f32_array_from(values);
-    assert(bytes[0] == 255 && bytes[1] == 1 && bytes[2] == 3);
-    assert(shorts[0] == 65535 && shorts[1] == 1);
     assert(words[0] == 4294967295u && words[1] == 65537u);
     assert(floats[2] == 3.5f);
-    assert(js::array_length(js::u8_array_from(std::vector<double>{})) == 0.0);
-
-    const std::vector<Point> points{{1.25, 2.5, 3.75}, {-4, -5, -6}};
-    std::vector<js::Ref<Point>> references;
-    for (const auto& point : points)
-        references.push_back(js::make_ref<Point>(point));
-    const auto direct = vec3_path(points);
-    const auto indirect = vec3_path(references);
-    assert(direct.size() == 2 && indirect.size() == 2);
-    for (std::size_t i = 0; i < direct.size(); ++i) {
-        assert(direct[i].x == indirect[i].x && direct[i].y == indirect[i].y &&
-               direct[i].z == indirect[i].z);
-    }
-    references[0]->x = 9;
-    assert(vec3_path(references)[0].x == 9 && vec3_path(points)[0].x == 1.25);
+    assert(js::array_length(js::u32_array_from(std::vector<double>{})) == 0.0);
 
     {
         Scene scene;
@@ -215,9 +197,8 @@ int main() {
 
     js::Tuple<3> tuple{1, 2, 3};
     auto alias = tuple;
-    auto clone = js::clone_tuple(tuple);
     alias[1] = 7;
-    assert(tuple[1] == 7 && clone[1] == 2);
+    assert(tuple[1] == 7);
 
     js::Array<double> range{1, 2, 3, 4, 5};
     js::array_fill_range(range, 9.0, -3.8, -1.2);

@@ -15,6 +15,7 @@
 
 #include "pal_storage_root.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <filesystem>
@@ -278,6 +279,11 @@ void check_storage() {
                 "a key keeps its value beside one that differs only in case");
     check_equal(bbl::pal::read_local_storage("case").value_or(""), "lower",
                 "the lower-case neighbour is its own entry");
+    const auto keys = bbl::pal::local_storage_keys();
+    check(keys.size() == 7, "every entry has its key");
+    for (const std::string& written :
+         {std::string("a/b"), std::string("a_b"), std::string("../escape"), std::string(), unicode, std::string("Case"), std::string("case")})
+        check(std::ranges::count(keys, written) == 1, "a stored key decodes: " + written);
     bool refused = false;
     try {
         bbl::pal::write_local_storage(std::string(4096, 'k'), "too long");

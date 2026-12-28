@@ -8,15 +8,6 @@ namespace bbl::js {
 
 /** Source control transfers cross cleanup regions without entering source catch handlers. */
 struct AbruptCompletion {};
-struct LoopCompletion : AbruptCompletion {
-    explicit LoopCompletion(unsigned value) : target(value) {}
-    unsigned target;
-};
-template <typename T> struct ReturnCompletion : AbruptCompletion {
-    explicit ReturnCompletion(T result) : value(std::move(result)) {}
-    T value;
-};
-template <> struct ReturnCompletion<void> : AbruptCompletion {};
 
 /** A JavaScript string crosses native cleanup without becoming an Error object. */
 class ThrownString final : public std::exception {

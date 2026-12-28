@@ -210,6 +210,47 @@ owners[0]!.addEventListener(
     },
     { once: true },
 );
+// An area held as a value reads and clears its own entries.
+const size = (area: Storage): number => area.length;
+const areas: Storage[] = [localStorage, sessionStorage];
+for (const area of areas) {
+    area.clear();
+    area.setItem("b", "2");
+    area.setItem("a", "1");
+    if (size(area) !== 2 || area.getItem("a") !== "1")
+        throw new Error("stored area entries");
+    const keys = [area.key(0), area.key(1), area.key(2)];
+    if (keys.sort().join() !== "a,b," || keys[2] !== null)
+        throw new Error("stored area keys " + keys.join());
+    area.removeItem("a");
+    if (size(area) !== 1) throw new Error("stored area removal");
+    area.clear();
+    if (size(area) !== 0 || area.getItem("b") !== null)
+        throw new Error("stored area clear");
+}
+if (areas[0] !== localStorage || areas[0] === areas[1])
+    throw new Error("stored area identity");
+// An element and the event target naming it are one key.
+const keyed = document.createElement("button");
+panel.appendChild(keyed);
+const counts = new Map<unknown, number>([[keyed, 0]]);
+const marks = new WeakMap<object, string>();
+marks.set(keyed, "marked");
+const onKeyed = (event: Event) => {
+    const target: unknown = event.target;
+    if (target !== keyed) throw new Error("event target identity");
+    counts.set(target, (counts.get(target) ?? 10) + 1);
+    if (new Set<unknown>([keyed, target]).size !== 1)
+        throw new Error("event target set key");
+    if (marks.get(event.target as object) !== "marked")
+        throw new Error("event target weak key");
+};
+panel.addEventListener("click", onKeyed);
+keyed.click();
+panel.removeEventListener("click", onKeyed);
+if (counts.size !== 1 || counts.get(keyed) !== 1)
+    throw new Error("event target map key");
+keyed.remove();
 owners[0]!.addEventListener(
     "pagehide",
     () => panel.setAttribute("data-pagehide", "yes"),

@@ -44,12 +44,6 @@ private:
     std::size_t size_ = 0;
 };
 
-[[nodiscard]] inline BlobPart blob_part_string(const std::string& value) { return BlobPart(value); }
-
-[[nodiscard]] inline BlobPart blob_part_bytes(const U8Array& value) { return BlobPart(value); }
-
-[[nodiscard]] inline BlobPart blob_part_bytes(const ArrayBuffer& value) { return BlobPart(value); }
-
 /**
  * Native Blob value. Construction concatenates in source order and is bounded
  * before every append, so an overflowing part cannot wrap the size check.

@@ -4,15 +4,6 @@
 #include "pal_ui_rml.cpp"
 #include <cassert>
 
-struct WindowCycle {
-    bbl::js::Ref<WindowCycle> self;
-    bbl::js::Callback<void()> callback;
-    void gc_trace(const bbl::js::TraceVisitor& visitor) const {
-        visitor(self);
-        visitor(callback);
-    }
-};
-
 namespace bbl::pal {
 std::string asset_path(std::string_view) { throw std::runtime_error("Unexpected asset read"); }
 std::string environment_variable(const char*) { return {}; }
@@ -25,9 +16,19 @@ const void* window_document_identity() {
     static const int identity = 0;
     return &identity;
 }
-std::optional<std::string> read_local_storage(const std::string&) { return std::nullopt; }
-void write_local_storage(const std::string&, const std::string&) {}
-void remove_local_storage(const std::string&) {}
+static std::map<std::string, std::string> stored;
+std::optional<std::string> read_local_storage(const std::string& key) {
+    const auto found = stored.find(key);
+    return found == stored.end() ? std::nullopt : std::optional(found->second);
+}
+void write_local_storage(const std::string& key, const std::string& value) { stored[key] = value; }
+void remove_local_storage(const std::string& key) { stored.erase(key); }
+std::vector<std::string> local_storage_keys() {
+    std::vector<std::string> keys;
+    for (const auto& entry : stored)
+        keys.push_back(entry.first);
+    return keys;
+}
 } // namespace bbl::pal
 // The host drives the page while its realm lives.
 void drive_page();
@@ -69,10 +70,6 @@ void drive_page() {
     const auto first = dom_target_value(engine, DomEventTarget::window());
     const auto document = dom_target_value(engine, DomEventTarget::document());
     const auto element = dom_target_value(engine, DomEventTarget::node(panel));
-    assert(dom_owner_document(element).has_value() && *dom_owner_document(element) == document);
-    assert(!dom_owner_document(document).has_value());
-    assert(dom_document_window(document) == first);
-    assert(dom_window_document(first) == document);
     const auto key = dom_target_weak_identity(first);
     assert(!key.owner_before(dom_target_weak_identity(first)) &&
            !dom_target_weak_identity(first).owner_before(key));
@@ -86,22 +83,16 @@ void drive_page() {
     const auto replacement_key =
         dom_target_weak_identity(dom_target_value(engine, DomEventTarget::node(replacement)));
     assert(element_key.owner_before(replacement_key) || replacement_key.owner_before(element_key));
-    struct Property {
-        int value = 0;
-    };
-    dom_window_property<Property>(first).value = 42;
     {
         const DomTargetState copied_state = engine.dom_targets;
-        assert(copied_state.identities.empty() && copied_state.properties.empty());
+        assert(copied_state.identities.empty());
         Engine copied;
         const auto copied_target = dom_target_value(copied, DomEventTarget::window());
         const auto copied_key = dom_target_weak_identity(copied_target);
         assert(key.owner_before(copied_key) || copied_key.owner_before(key));
-        assert(dom_window_property<Property>(copied_target).value == 0);
         Engine moved = std::move(copied);
         assert(copied_key.expired() && copied_target.owner_lifetime.expired());
         const auto moved_target = dom_target_value(moved, DomEventTarget::window());
-        assert(dom_window_property<Property>(moved_target).value == 0);
         const auto assigned_key = dom_target_weak_identity(moved_target);
         moved = Engine{};
         assert(assigned_key.expired() && moved_target.owner_lifetime.expired());
@@ -114,9 +105,6 @@ void drive_page() {
         expired_target = second;
         expired = dom_target_weak_identity(second);
         assert(second != first);
-        assert(dom_window_property<Property>(second).value == 0);
-        dom_window_property<Property>(second).value = 7;
-        assert(dom_window_property<Property>(first).value == 42);
         int calls = 0;
         on_dom_pointer(other, DomEventTarget::window(), "resize", 123,
                        [&](const auto&) { ++calls; });
@@ -127,36 +115,13 @@ void drive_page() {
         assert(calls == 1);
     }
     assert(expired.expired());
-    bool expired_refused = false, document_refused = false;
+    bool expired_refused = false;
     try {
         static_cast<void>(dom_target_weak_identity(expired_target));
     } catch (const std::logic_error&) {
         expired_refused = true;
     }
-    try {
-        static_cast<void>(dom_window_property<Property>(document));
-    } catch (const std::runtime_error&) {
-        document_refused = true;
-    }
-    assert(expired_refused && document_refused);
-    struct CycleProperty {
-        js::Ref<WindowCycle> value;
-    };
-    auto cycle = js::make_ref<WindowCycle>();
-    cycle->self = cycle;
-    cycle->callback = js::make_closure(std::tuple{cycle, first}, [](auto& captures) {
-        assert(std::get<0>(captures)->self);
-        static_cast<void>(dom_window_owner(std::get<1>(captures)));
-    });
-    const auto cycle_identity = cycle.weak_identity();
-    dom_window_property<CycleProperty>(first).value = cycle;
-    cycle.reset();
-    js::collect_cycles();
-    assert(!cycle_identity.expired());
-    dom_window_property<CycleProperty>(first).value->callback();
-    dom_window_property<CycleProperty>(first).value.reset();
-    js::collect_cycles();
-    assert(cycle_identity.expired());
+    assert(expired_refused);
 }
 
 int main() try { return generated_main(); } catch (const std::exception& error) {

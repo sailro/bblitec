@@ -71,10 +71,4 @@ inline js::Nullable<StoredTexture> set_node_input_texture(const NodeInputHandle&
     return input->texture;
 }
 
-inline std::string node_input_type(const NodeInputHandle& input) {
-    if (!input)
-        throw std::runtime_error("Node input handle is absent.");
-    return input->type;
-}
-
 } // namespace bbl

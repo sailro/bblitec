@@ -481,10 +481,6 @@ template <typename... Arguments> bool on_dom_touch(Arguments&&... arguments) {
 template <typename... Arguments> void off_dom_touch(Arguments&&... arguments) {
     DomTouchListeners::off(std::forward<Arguments>(arguments)...);
 }
-inline void set_dom_touch_handler(Engine& engine, DomEventTarget target, std::string type,
-                                  DomTouchListeners::Callback callback) {
-    DomTouchListeners::set_handler(engine, target, std::move(type), std::move(callback));
-}
 
 inline bool on_dom_keyboard(Engine& engine, DomEventTarget target, std::string type,
                             std::size_t identity,
@@ -494,16 +490,6 @@ inline bool on_dom_keyboard(Engine& engine, DomEventTarget target, std::string t
     return listen_dom_keyboard(engine, type)
         .keyboard.add(target, std::move(type), identity, std::move(callback), capture, once,
                       passive, std::move(lease));
-}
-
-/** `target.on<type> = callback`; an empty callback removes the handler. */
-inline void set_dom_keyboard_handler(Engine& engine, DomEventTarget target, std::string type,
-                                     DomEventListeners<PlatformKeyboardEvent>::Callback callback) {
-    if (callback)
-        listen_dom_keyboard(engine, type);
-    else if (!engine.dom_input)
-        return;
-    engine.dom_input->keyboard.set_handler(target, std::move(type), std::move(callback));
 }
 
 inline void off_dom_keyboard(Engine& engine, DomEventTarget target, std::string type,
@@ -808,45 +794,6 @@ template <> struct JsonNativeBox<DomEventTargetValue> final : JsonNativeObject {
 }
 } // namespace js
 
-inline Engine& dom_window_owner(DomEventTargetValue value) {
-    auto& engine = dom_target_owner(value);
-    if (value.target.kind != DomEventTargetKind::Window)
-        throw std::runtime_error("This property requires a Window target.");
-    return engine;
-}
-
-template <typename Storage> Storage& dom_window_property(DomEventTargetValue value) {
-    static const int key = 0;
-    auto& storage = dom_window_owner(value).dom_targets.properties[&key];
-    if (!storage)
-        storage = std::make_shared<Storage>();
-    return *static_cast<Storage*>(storage.get());
-}
-
-inline js::Nullable<DomEventTargetValue> dom_owner_document(DomEventTargetValue value) {
-    auto& engine = dom_target_owner(value);
-    if (value.target.kind == DomEventTargetKind::Window)
-        throw std::runtime_error("ownerDocument requires a Node target.");
-    if (value.target.kind == DomEventTargetKind::Document)
-        return {};
-    return dom_target_value(engine, DomEventTarget::document());
-}
-
-inline Engine& dom_document_owner(DomEventTargetValue value) {
-    auto& engine = dom_target_owner(value);
-    if (value.target.kind != DomEventTargetKind::Document)
-        throw std::runtime_error("This property requires a Document target.");
-    return engine;
-}
-
-inline DomEventTargetValue dom_document_window(DomEventTargetValue value) {
-    return dom_target_value(dom_document_owner(value), DomEventTarget::window());
-}
-
-inline DomEventTargetValue dom_window_document(DomEventTargetValue value) {
-    return dom_target_value(dom_window_owner(value), DomEventTarget::document());
-}
-
 /** Event.composedPath(): the dispatch path while listeners run, else empty. */
 template <typename Event>
 [[nodiscard]] js::Array<DomEventTargetValue> dom_event_composed_path(const Event& event) {
@@ -928,20 +875,6 @@ inline bool dom_target_is_content_editable(DomEventTargetValue value) {
     return ui_is_content_editable(dom_target_owner(value), dom_target_element(value));
 }
 
-/**
- * `Node.isConnected`: the Document is; an element is when its tree reaches the document; the
- * page's own canvas, retained by no element, is. The Window is no Node.
- */
-inline bool dom_target_is_connected(DomEventTargetValue value) {
-    if (value.target.kind == DomEventTargetKind::Window)
-        return false;
-    if (value.target.kind == DomEventTargetKind::Document)
-        return true;
-    const auto element = dom_target_retained_element(value);
-    return element.value == invalid_handle ? value.target.kind == DomEventTargetKind::Canvas
-                                           : ui_is_connected(dom_target_owner(value), element);
-}
-
 /** `instanceof Node`: the Document, the canvas and retained elements and text, not the Window. */
 inline bool dom_target_is_node(DomEventTargetValue value) {
     if (value.target.kind != DomEventTargetKind::Element)
@@ -953,13 +886,6 @@ inline bool dom_target_is_node(const js::Nullable<DomEventTargetValue>& value) {
     return value.has_value() && dom_target_is_node(*value);
 }
 
-/** `ancestor.contains(target)`: Document, Window and other documents' nodes are never contained. */
-inline bool dom_target_within(Engine& engine, UiElementHandle ancestor,
-                              const js::Nullable<DomEventTargetValue>& value) {
-    if (!value.has_value() || value->engine != &engine)
-        return false;
-    return ui_contains(engine, ancestor, dom_target_retained_element(*value));
-}
 #endif
 
 inline std::vector<DomEventTarget> dom_ui_path(const Engine& engine, UiElementHandle target) {

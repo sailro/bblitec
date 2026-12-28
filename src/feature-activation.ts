@@ -1992,12 +1992,6 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "MediaStream and MediaStreamTrack objects, canvas capture streams and the encoder-less MediaRecorder",
         consumers: INVENTORY,
     },
-    "platform:idle-callbacks": {
-        provenance:
-            "the HTML requestIdleCallback idle periods and IdleDeadline over the realm event loop",
-        consumers: INVENTORY,
-        applicationRealm: true,
-    },
     "image:runtime-decode": {
         provenance:
             "runtime image decoding reaches the WebP codec (image-codecs.ts)",
@@ -2061,18 +2055,6 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "data:bigint": {
         provenance:
             "the ECMAScript BigInt values and BigInt64Array/BigUint64Array views",
-        consumers: INVENTORY,
-    },
-    "data:symbol": {
-        provenance: "the ECMAScript Symbol values",
-        consumers: INVENTORY,
-    },
-    "data:crypto": {
-        provenance: "the Web Crypto getRandomValues entropy source",
-        consumers: ["fidelity.json"],
-    },
-    "data:tagged-template": {
-        provenance: "the ECMAScript tagged template string arrays",
         consumers: INVENTORY,
     },
     "storage:local": {

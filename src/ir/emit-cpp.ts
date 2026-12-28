@@ -1647,6 +1647,20 @@ function runSummary(
     return { reads, runs, makes, classes, opaque };
 }
 
+/** A class's accessors and private members, which its tables name whatever holds its instances. */
+function listedMembers(cls: IrClass): IrFunction[] {
+    return [
+        ...[...cls.accessors.values()].flatMap(({ get, set }) => [get, set]),
+        ...cls.privates.flatMap(({ member }) =>
+            member.kind === "method"
+                ? [member.function]
+                : member.kind === "accessor"
+                  ? [member.get, member.set]
+                  : [],
+        ),
+    ].filter((fn) => fn !== undefined);
+}
+
 /**
  * The top-level constants (nothing reassigns them) no code reads before
  * their declaration ran: `initialized`, of an initializer of constants and
@@ -1688,19 +1702,8 @@ function initializedConstants(program: IrProgram): {
     for (const cls of program.classes) {
         member(cls, cls.construct);
         for (const method of cls.methods.values()) member(cls, method);
-        for (const accessor of cls.accessors.values()) {
-            member(cls, accessor.get);
-            member(cls, accessor.set);
-        }
         for (const method of cls.keyedMethods) member(cls, method.function);
-        for (const name of cls.privates) {
-            if (name.member.kind === "method")
-                member(cls, name.member.function);
-            else if (name.member.kind === "accessor") {
-                member(cls, name.member.get);
-                member(cls, name.member.set);
-            }
-        }
+        for (const fn of listedMembers(cls)) member(cls, fn);
     }
     const summaries = new Map<IrFunction, RunSummary>();
     const summaryOf = (fn: IrFunction): RunSummary => {
@@ -2082,7 +2085,7 @@ function headerIncludes(headers: readonly string[]): string[] {
 class ProgramEmitter {
     // Collected while spelling, so an inlined operation belongs to its caller's unit.
     private readonly bodyHeaders: string[] = [];
-    private readonly shapeNames = new Map<IrLayout, string>();
+    private readonly shapesByKeys = new Map<string, string>();
     /** The native structs storage holds object literals in, by id. */
     private readonly nativeStructs: ReadonlyMap<number, IrNativeStruct>;
     /** Their fields by name (`structField`). */
@@ -2208,28 +2211,6 @@ class ProgramEmitter {
         this.nativeStructs = new Map(
             storage.nativeStructs().map((struct) => [struct.id, struct]),
         );
-        // Literal layouts of one key list share one shape, as
-        // `Shape::literal` does.
-        const shapesByKeys = new Map<string, string>();
-        for (const layout of program.layouts)
-            if (layout.kind === "literal") {
-                const keys = layout.fields
-                    .map((field) => stringLiteral(field.name))
-                    .join(", ");
-                let name = shapesByKeys.get(keys);
-                if (name === undefined) {
-                    name = `shape_${layout.id}`;
-                    shapesByKeys.set(keys, name);
-                    this.shapeDefinitions.push({
-                        name,
-                        proto: `const bbl::ir::Shape& ${name}();`,
-                        // A function-local static: built at its first use,
-                        // where an allocation failure is the caller's.
-                        body: `const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
-                    });
-                }
-                this.shapeNames.set(layout, name);
-            }
         for (const cls of program.classes) {
             this.classNames.set(cls, `class_${cls.id}_${identifier(cls.name)}`);
             this.constructorNames.set(
@@ -2321,11 +2302,22 @@ class ProgramEmitter {
         const entry = this.program.entry;
         if (entry.parameters.length > 0)
             refuse(entry.declaration, "The entry takes no parameters.");
-        const functions = this.program.functions.filter(
+        const spelled = this.program.functions.filter(
             (fn) =>
                 fn !== entry &&
                 !this.constructors.has(fn) &&
                 !this.engineProgram?.absorbed.has(fn),
+        );
+        const classes = this.classOrder();
+        const dynamicClasses = classes.filter(
+            (cls) => this.nativeClass(cls) === undefined,
+        );
+        const listed = new Set([
+            ...dynamicClasses.flatMap((cls) => [...cls.methods.values()]),
+            ...classes.flatMap(listedMembers),
+        ]);
+        const functions = spelled.filter(
+            (fn) => this.storage.reachable(fn) || listed.has(fn),
         );
         for (const fn of [entry, ...functions, ...this.constructors])
             this.lines(fn, () => {
@@ -2342,10 +2334,6 @@ class ProgramEmitter {
                     );
                 return [];
             });
-        const classes = this.classOrder();
-        const dynamicClasses = classes.filter(
-            (cls) => this.nativeClass(cls) === undefined,
-        );
         interface UnitPiece {
             readonly source: string;
             readonly headers: readonly string[];
@@ -2475,6 +2463,40 @@ class ProgramEmitter {
         // A leaf's definition follows every function's declaration, so one
         // leaf calls another whatever their order.
         const leafDefinitionEntries: typeof forwardDeclEntries = [];
+        const tagLine = (fn: IrFunction): string =>
+            `inline char ${this.functionNames.get(fn)!}_tag = 0;`;
+        // The functions no call reaches, which a stored value's call or a
+        // dispatch may still name: each inline, for the code that does, its
+        // closure's tag apart.
+        const defined = new Set(functions);
+        const uncalledEntries: typeof forwardDeclEntries = [];
+        for (const fn of spelled) {
+            if (defined.has(fn)) continue;
+            const name = this.functionNames.get(fn)!;
+            if (this.isTaggedClosure(fn))
+                forwardDeclEntries.push({
+                    names: [`${name}_tag`],
+                    text: tagLine(fn),
+                });
+            const stack = this.stackStructs.functions.has(fn);
+            const lines = this.lines(fn, () => {
+                const heads = new Set([
+                    `${this.functionHead(fn)} {`,
+                    ...(stack ? [`${this.stackResultHead(fn)} {`] : []),
+                    ...(this.boundDefaults(fn)
+                        ? [`${this.defaultsHead(fn)} {`]
+                        : []),
+                ]);
+                return this.functionDefinition(fn).map((line) =>
+                    heads.has(line) ? `inline ${line}` : line,
+                );
+            });
+            if (lines.length > 0)
+                uncalledEntries.push({
+                    names: [name, ...(stack ? [this.stackResultName(fn)] : [])],
+                    text: lines.join("\n").trimEnd(),
+                });
+        }
         for (const fn of functions) {
             const settled = this.storage.settled(fn);
             const tagged = this.isTaggedClosure(fn);
@@ -2490,7 +2512,7 @@ class ProgramEmitter {
             const lines = this.lines(fn, () => [
                 `${leaf ? "inline " : ""}${settled ? this.coroutineHead(fn) : this.functionHead(fn)};`,
                 ...(overload ? [`${leaf ? "inline " : ""}${overload};`] : []),
-                ...(tagged ? [`inline char ${fnName}_tag = 0;`] : []),
+                ...(tagged ? [tagLine(fn)] : []),
                 ...(stack ? [`${this.stackResultHead(fn)};`] : []),
             ]);
             if (lines.length > 0) {
@@ -2611,7 +2633,7 @@ class ProgramEmitter {
             return block ? [block, ...accessors] : [];
         };
         const buildStandalone = (entryLines: readonly string[]): string => {
-            const bodySections = [
+            const bodyHead = [
                 ...this.recordReaders.values(),
                 ...globalEntries().map((g) => g.standaloneDef),
                 ...(this.engineProgram?.facts.engineLocal
@@ -2624,11 +2646,25 @@ class ProgramEmitter {
                 ...(this.engineProgram?.native.cpp() ?? []),
                 "",
                 ...forwardDeclEntries.map((entry) => entry.text),
+            ];
+            const bodyTail = [
                 ...leafDefinitionEntries.map((entry) => entry.text),
                 "",
                 ...classDefs,
                 ...allUnits.flatMap((u) => u.lines),
                 ...entryLines,
+            ];
+            const named = scanCode(
+                [...bodyHead, ...bodyTail].join("\n"),
+            ).identifiers;
+            const bodySections = [
+                ...bodyHead,
+                ...uncalledEntries
+                    .filter(({ names }) =>
+                        names.some((name) => named.has(name)),
+                    )
+                    .map((entry) => entry.text),
+                ...bodyTail,
             ];
             const structs = this.nativeStructDefinitions(bodySections);
             return [
@@ -3036,8 +3072,8 @@ class ProgramEmitter {
             addDecl(8, entry.names, entry.text);
         }
 
-        // Phase 8.5: the inline leaves' definitions.
-        for (const entry of leafDefinitionEntries) {
+        // Phase 8.5: the inline definitions, the uncalled functions' first.
+        for (const entry of [...uncalledEntries, ...leafDefinitionEntries]) {
             addDecl(8.5, entry.names, entry.text);
         }
 
@@ -3802,7 +3838,7 @@ class ProgramEmitter {
                     reads.push(
                         at(
                             key,
-                            `return ${this.convert(`${this.functionNames.get(accessor.get)!}(object)`, held(this.resultRepresentation(accessor.get)), "value", node)};`,
+                            `return ${this.convert(`${this.functionNames.get(accessor.get)!}(bbl::js::Ref<${name}>(object))`, held(this.resultRepresentation(accessor.get)), "value", node)};`,
                         ),
                     );
             }
@@ -7513,6 +7549,8 @@ class ProgramEmitter {
                 return operand.cpp;
             case "boolean":
                 return `(${asOperand(operand, CPP_PRECEDENCE.logicalOr)} ? 1.0 : 0.0)`;
+            case "string":
+                return `bbl::js::number_from_string(${operand.cpp})`;
             case "json":
                 return `${asOperand(operand, CPP_PRECEDENCE.postfix)}.to_number()`;
             case "bigint":
@@ -9107,17 +9145,37 @@ class ProgramEmitter {
      * read of a global, a cell, or any non-local expression (such as a
      * struct field or array element that the call could overwrite or
      * reallocate) is copied; for an rvalue temporary, C++17 copy elision
-     * makes this free.
+     * makes this free. A literal is one already.
      */
     private referenceArgument(
-        operand: Operand,
+        operand: Pick<Operand, "local" | "cpp" | "simple">,
         cpp: string,
         type: string,
     ): string {
         const local = operand.local;
+        if (operand.simple && operand.cpp === cpp) return cpp;
         return !local || this.globals.has(local) || this.celled(local)
             ? `${type}(${cpp})`
             : cpp;
+    }
+
+    /**
+     * The receiver a method's or an accessor's body takes by reference
+     * (`selfParameter`), `cpp` read off `receiver`: the body may replace
+     * the place holding it (`referenceArgument`), which nothing does to a
+     * name that keeps its value.
+     */
+    private receiverArgument(
+        receiver: Spelled & Pick<Operand, "local">,
+        cpp: string = receiver.cpp,
+    ): string {
+        return this.unchanging.has(cpp)
+            ? cpp
+            : this.referenceArgument(
+                  receiver,
+                  cpp,
+                  this.heldType(receiver.held),
+              );
     }
 
     private parameterName(parameter: IrParameter): string {
@@ -12511,7 +12569,9 @@ class ProgramEmitter {
                 if (kindRead) return kindRead;
                 const object = this.spell(expression.object, scope);
                 return this.propertyRead(
-                    object,
+                    expression.object.kind === "local"
+                        ? { ...object, local: expression.object.local }
+                        : object,
                     expression.name,
                     node,
                     expression,
@@ -13256,7 +13316,7 @@ class ProgramEmitter {
      * direct field access comes here).
      */
     private propertyRead(
-        object: Spelled,
+        object: Spelled & Pick<Operand, "local">,
         name: string,
         node: ts.Node,
         site?: (IrExpression | IrPlace) & { kind: "property" },
@@ -13333,9 +13393,11 @@ class ProgramEmitter {
                     /** Undefined: a field nothing sets. */
                     held: Held | undefined;
                 }
+                let runsGetter = false;
                 const perArm = objVariant.members.map((m): Arm => {
                     const sid = structOf(m)!;
                     const getter = this.nativeAccessor(sid, name)?.get;
+                    runsGetter ||= getter !== undefined;
                     if (getter)
                         return {
                             cppType: this.heldType(m),
@@ -13387,7 +13449,7 @@ class ProgramEmitter {
                         `if constexpr (std::is_same_v<U, ${arm.cppType}>) return ${arm.held ? this.convert(arm.expr, arm.held, resultHeld, node) : this.convert(arm.expr, "value", resultHeld, node, "undefined")};`,
                 );
                 return {
-                    cpp: `std::visit([](const auto& item) -> ${resultType} { using U = std::decay_t<decltype(item)>; ${branches.join(" else ")} }, ${object.cpp})`,
+                    cpp: `std::visit([](const auto& item) -> ${resultType} { using U = std::decay_t<decltype(item)>; ${branches.join(" else ")} }, ${runsGetter ? this.receiverArgument(object) : object.cpp})`,
                     held: resultHeld,
                 };
             }
@@ -13405,7 +13467,7 @@ class ProgramEmitter {
             const getter = this.nativeAccessor(struct, name)?.get;
             if (getter)
                 return {
-                    cpp: `${this.functionNames.get(getter)!}(${object.cpp})`,
+                    cpp: `${this.functionNames.get(getter)!}(${this.receiverArgument(object)})`,
                     held: held(this.resultRepresentation(getter)),
                 };
             // A field read at once reads its object in place.
@@ -13762,6 +13824,30 @@ class ProgramEmitter {
     }
 
     /**
+     * The function giving a literal layout's shape, defined where emission
+     * first reads it; layouts of one key list share one, as `Shape::literal`
+     * does.
+     */
+    private literalShape(layout: IrLayout): string | undefined {
+        if (layout.kind !== "literal") return undefined;
+        const keys = layout.fields
+            .map((field) => stringLiteral(field.name))
+            .join(", ");
+        const defined = this.shapesByKeys.get(keys);
+        if (defined !== undefined) return defined;
+        const name = `shape_${layout.id}`;
+        this.shapesByKeys.set(keys, name);
+        this.shapeDefinitions.push({
+            name,
+            proto: `const bbl::ir::Shape& ${name}();`,
+            // A function-local static: built at its first use, where an
+            // allocation failure is the caller's.
+            body: `const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
+        });
+        return name;
+    }
+
+    /**
      * A property site's field as `shape(), slot` where one layout reaches
      * its object (`IrStorage.field`): a literal's shape, or the shape a
      * class's constructor leaves its fields in.
@@ -13773,7 +13859,7 @@ class ProgramEmitter {
         const field = this.storage.field(site);
         if (!field) return undefined;
         const layout = field.layout;
-        let shape = this.shapeNames.get(layout);
+        let shape = this.literalShape(layout);
         if (!shape && layout.class) {
             const cls = layout.class;
             shape = `class_shape_${cls.id}`;
@@ -17046,7 +17132,7 @@ class ProgramEmitter {
                     name,
                     fields,
                     forward: `struct ${name};`,
-                    body: `struct ${name} { using js_function = void; std::uint8_t empty = 0; };`,
+                    body: `struct ${name} : bbl::js::EmptyEnvironment {};`,
                 };
             return this.structPiece(
                 name,
@@ -17380,7 +17466,7 @@ class ProgramEmitter {
                 expression.layout,
             );
         const layout = expression.layout;
-        const shape = this.shapeNames.get(layout);
+        const shape = this.literalShape(layout);
         if (!shape || expression.fields.length !== layout.fields.length)
             return refuse(
                 expression.node,
@@ -17828,7 +17914,7 @@ class ProgramEmitter {
                 }),
                 ...(structMeta.keyed
                     ? [
-                          `.keys_ = &${(layout && this.shapeNames.get(layout)) ?? refuse(node, "A keyed native struct is made by a literal alone.")}()`,
+                          `.keys_ = &${(layout && this.literalShape(layout)) ?? refuse(node, "A keyed native struct is made by a literal alone.")}()`,
                       ]
                     : []),
             ].join(", ");
@@ -19638,7 +19724,7 @@ class ProgramEmitter {
             return this.sequenced(
                 [receiver, ...operands],
                 ([object, ...values]) => ({
-                    cpp: `${this.functionNames.get(method)!}${settledMethod ? "_async" : ""}(${[object!, ...spell(values)].join(", ")})`,
+                    cpp: `${this.functionNames.get(method)!}${settledMethod ? "_async" : ""}(${[this.receiverArgument(receiver, object), ...spell(values)].join(", ")})`,
                     held: settledMethod
                         ? heldPromise(this.settledHeld(method))
                         : held(this.resultRepresentation(method)),
@@ -20056,7 +20142,7 @@ class ProgramEmitter {
             ([object, ...values]) => ({
                 cpp:
                     members.length === 1
-                        ? `[&](const auto& object) -> ${returned} { ${dispatched(members[0]!, values)} }(${object!})`
+                        ? `[&](const auto& object) -> ${returned} { ${dispatched(members[0]!, values)} }(${this.receiverArgument(receiver, object)})`
                         : `std::visit([&](const auto& object) -> ${returned} { using U = std::decay_t<decltype(object)>; ${members
                               .map(
                                   (member) =>
@@ -20064,7 +20150,7 @@ class ProgramEmitter {
                               )
                               .join(
                                   " else ",
-                              )}${absent === "none" ? "" : " else bbl::js::throw_nullish_access();"} }, ${object!})`,
+                              )}${absent === "none" ? "" : " else bbl::js::throw_nullish_access();"} }, ${this.receiverArgument(receiver, object)})`,
                 held: result,
             }),
             bindOnce,
