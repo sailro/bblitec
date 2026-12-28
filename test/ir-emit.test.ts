@@ -6617,3 +6617,93 @@ console.log(pass(1, 2, 3));`;
     const { cpp } = compileIrSource(source, { fileName: "arguments.ts" });
     return expectNodeOutput(t, "arguments", cpp, source);
 });
+
+test("closes the async generator a `for await` leaves, however it leaves it, as Node does", (t) => {
+    const source = `const log = (...parts: unknown[]): void => { console.log(parts.map(String).join(" ")); };
+async function* ag(name: string, fails = false): AsyncGenerator<number> {
+    try { yield 1; await null; yield 2; yield 3; }
+    catch { log("never", name); }
+    finally { log("closing", name); await Promise.resolve(); log("closed", name); if (fails) throw new Error("close " + name); }
+}
+async function breaks(): Promise<void> { for await (const v of ag("break")) { log(v); if (v === 2) break; } log("after break"); }
+async function returns(): Promise<string> { for await (const v of ag("return")) if (v === 2) return "returned " + v; return "end"; }
+async function throws(): Promise<void> { for await (const v of ag("throw")) if (v === 2) throw new Error("body"); }
+async function throwsBoth(): Promise<void> { for await (const v of ag("both", true)) if (v === 2) throw new Error("body wins"); }
+async function closeFails(): Promise<void> { for await (const v of ag("fails", true)) if (v === 1) break; log("unreached"); }
+async function closeFailsReturn(): Promise<number> { for await (const v of ag("failsReturn", true)) return v; return 0; }
+async function whole(): Promise<void> { for await (const v of ag("whole")) log(v); }
+async function nested(): Promise<void> {
+    outer: for (let i = 0; i < 3; i++) {
+        for await (const a of ag("a" + i)) {
+            for await (const b of ag("b" + i + a)) {
+                if (b === 1) continue;
+                if (i === 0) continue outer;
+                if (a === 2) break outer;
+                break;
+            }
+            log("after inner", i, a);
+        }
+    }
+    log("nested done");
+}
+async function labelled(): Promise<void> {
+    outer: for await (const a of ag("outer")) {
+        for await (const b of ag("inner" + a)) { if (a === 1) continue outer; if (b === 2) break outer; }
+    }
+}
+async function inTry(): Promise<string> {
+    try { for await (const v of ag("try")) { try { if (v === 2) return "try " + v; } finally { log("inner finally", v); await null; } } }
+    finally { log("outer finally"); }
+    return "none";
+}
+async function* relay(): AsyncGenerator<number> { for await (const v of ag("relayed")) { yield v * 10; } }
+async function closesRelay(): Promise<void> { for await (const v of relay()) { log(v); break; } }
+async function nextFails(): Promise<void> {
+    async function* bad(): AsyncGenerator<number> { try { yield 1; throw new Error("next"); } finally { log("bad finally"); } }
+    for await (const v of bad()) log(v);
+}
+async function reported(name: string, run: () => Promise<unknown>): Promise<void> {
+    try { log(name, "=>", await run()); } catch (error) { log(name, "threw", (error as Error).message); }
+}
+async function main(): Promise<void> {
+    await reported("breaks", breaks); await reported("returns", returns); await reported("throws", throws);
+    await reported("throwsBoth", throwsBoth); await reported("closeFails", closeFails); await reported("closeFailsReturn", closeFailsReturn);
+    await reported("whole", whole); await reported("nested", nested); await reported("labelled", labelled);
+    await reported("inTry", inTry); await reported("closesRelay", closesRelay); await reported("nextFails", nextFails);
+}
+void main();`;
+    const { cpp } = compileIrSource(source, { fileName: "async-close.ts" });
+    return expectNodeOutput(t, "async-close", cpp, source, { settled: true });
+});
+
+test("closes the generator a loop leaves, also a `for await` over a synchronous one, as Node does", (t) => {
+    const source = `const log = (...parts: unknown[]): void => { console.log(parts.map(String).join(" ")); };
+function* g(name: string, fails = false): Generator<number> { try { yield 1; yield 2; yield 3; } finally { log("closed", name); if (fails) throw new Error("close " + name); } }
+function breaks(): void { for (const v of g("break")) if (v === 2) break; }
+function returns(): number { for (const v of g("return")) if (v === 2) return v; return 0; }
+function throws(): void { for (const v of g("throw")) if (v === 2) throw new Error("body"); }
+function throwsBoth(): void { for (const v of g("both", true)) if (v === 2) throw new Error("body wins"); }
+function closeFails(): void { for (const v of g("fails", true)) if (v === 2) break; }
+function closeFailsReturn(): number { for (const v of g("failsReturn", true)) return v; return 0; }
+function nested(): void { outer: for (let i = 0; i < 3; i++) for (const a of g("a" + i)) for (const b of g("b" + i + a)) { if (b === 1) continue; if (i === 0) continue outer; if (a === 2) break outer; break; } }
+function* relay(): Generator<number> { for (const v of g("relayed")) yield v * 10; }
+function* delegate(): Generator<number> { yield* g("delegated"); }
+function closesRelay(): void { for (const v of relay()) if (v === 20) break; for (const v of delegate()) if (v === 2) break; }
+function pattern(): number { const [first] = g("pattern"); return first!; }
+function manual(): string { const it = g("manual"); it.next(); const done = it.return(7); return String(done.done); }
+async function overSync(): Promise<void> { for await (const v of g("for await")) if (v === 2) break; for (const v of g("in async")) { await null; if (v === 2) return; } }
+function reported(name: string, run: () => unknown): void { try { log(name, "=>", run()); } catch (error) { log(name, "threw", (error as Error).message); } }
+reported("breaks", breaks); reported("returns", returns); reported("throws", throws); reported("throwsBoth", throwsBoth);
+reported("closeFails", closeFails); reported("closeFailsReturn", closeFailsReturn); reported("nested", nested); reported("closesRelay", closesRelay);
+reported("pattern", pattern); reported("manual", manual);
+void overSync().then(() => log("done"));
+function* rejecting(): Generator<Promise<number>> { try { yield Promise.resolve(1); yield Promise.reject(new Error("element")); } finally { console.log("sync finally"); } }
+async function elements(): Promise<void> {
+    for await (const v of [Promise.resolve(4), 5]) { console.log(v); if (v === 4) continue; break; }
+    for await (const v of new Set([1, 2])) { console.log(v); break; }
+    for await (const v of rejecting()) { console.log(v); break; }
+}
+void elements();`;
+    const { cpp } = compileIrSource(source, { fileName: "sync-close.ts" });
+    return expectNodeOutput(t, "sync-close", cpp, source, { settled: true });
+});

@@ -1320,6 +1320,15 @@ function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
 }
 
+/** The end of a C++ `try` that leaves in `into` whatever its body throws. */
+function catchInto(into: string): string[] {
+    return [
+        "} catch (...) {",
+        `${indentUnit}${into} = std::current_exception();`,
+        "}",
+    ];
+}
+
 /** An engine object kind as an unbox's TypeError names it ("a mesh", "an asset"). */
 function engineObjectLabel(kind: EngineObjectKind): string {
     return `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}`;
@@ -11219,9 +11228,7 @@ class ProgramEmitter {
             `std::exception_ptr ${pending};`,
             "try {",
             ...indent(loop),
-            "} catch (...) {",
-            `${indentUnit}${pending} = std::current_exception();`,
-            "}",
+            ...catchInto(pending),
             `${iteration}.leave(${pending});`,
             `if (${pending}) std::rethrow_exception(${pending});`,
         ];
@@ -11236,33 +11243,60 @@ class ProgramEmitter {
             const iteration = this.temporary();
             const step = this.temporary();
             const local = statement.local;
-            return this.withTarget(scope, "loop", statement.label, (target) => [
-                "{",
+            const loop = (target: JumpTarget): string[] => [
+                "while (true) {",
                 ...indent([
-                    `bbl::ir::AsyncIteration ${iteration}(${this.expression(statement.iterable, "value", scope)});`,
-                    "while (true) {",
-                    ...indent([
-                        `const auto ${step} = co_await ${iteration}.next();`,
-                        `if (${step}.done) break;`,
-                        this.declaration(
-                            local,
-                            this.convert(
-                                `*${step}.value`,
-                                "value",
-                                this.localHeld(local),
-                                local.declaration,
-                            ),
+                    `const auto ${step} = co_await ${iteration}.next();`,
+                    `if (!${iteration}.takes(${step})) break;`,
+                    this.declaration(
+                        local,
+                        this.convert(
+                            `*${step}.value`,
+                            "value",
+                            this.localHeld(local),
+                            local.declaration,
                         ),
-                        ...this.loopBody(
-                            this.block(statement.body, scope),
-                            target,
-                        ),
-                    ]),
-                    "}",
+                    ),
+                    ...this.loopBody(this.block(statement.body, scope), target),
                 ]),
                 "}",
                 ...this.breakLabel(target),
-            ]);
+            ];
+            // Closing awaits, which no destructor can: it is the loop's
+            // finalizer. Its error wins over all but a throw.
+            return [
+                "{",
+                ...indent([
+                    `bbl::ir::AsyncIteration ${iteration}(${this.expression(statement.iterable, "value", scope)});`,
+                    ...this.finalized(
+                        scope,
+                        (pending) => [
+                            "try {",
+                            ...indent(
+                                this.withTarget(
+                                    scope,
+                                    "loop",
+                                    statement.label,
+                                    loop,
+                                ),
+                            ),
+                            ...catchInto(pending),
+                        ],
+                        (pending) => [
+                            `if (${iteration}.open()) {`,
+                            ...indent([
+                                "try {",
+                                `${indentUnit}static_cast<void>(co_await ${iteration}.close());`,
+                                "} catch (...) {",
+                                `${indentUnit}if (!bbl::js::is_throw_completion(${pending})) ${pending} = std::current_exception();`,
+                                "}",
+                            ]),
+                            "}",
+                        ],
+                    ),
+                ]),
+                "}",
+            ];
         }
         const iterable = this.unwrapNativeHeld(this.heldOf(statement.iterable));
         const elements = elementsOf(iterable);
@@ -11651,11 +11685,6 @@ class ProgramEmitter {
         // the handler throws.
         const guarded = (pending?: string): string[] => {
             const body = this.block(statement.body, scope);
-            const catchInto = (into: string): string[] => [
-                "} catch (...) {",
-                `${indentUnit}${into} = std::current_exception();`,
-                "}",
-            ];
             if (!statement.handler)
                 return pending
                     ? ["try {", ...indent(body), ...catchInto(pending)]
@@ -11691,7 +11720,22 @@ class ProgramEmitter {
                 "}",
             ];
         };
-        if (!statement.finalizer) return guarded();
+        const { finalizer } = statement;
+        return finalizer
+            ? this.finalized(scope, guarded, () => this.block(finalizer, scope))
+            : guarded();
+    }
+
+    /**
+     * `body`, its C++ given where to leave what it throws, then the
+     * `finalizer`'s, which runs however the body is left: by a throw, or by
+     * a return, a break or a continue, which each go on after it.
+     */
+    private finalized(
+        scope: Scope,
+        body: (pending: string) => string[],
+        finalizer: (pending: string) => string[],
+    ): string[] {
         const index = `${this.scopePrefix}${++this.labels}`;
         const frame: FinallyFrame = {
             label: `finally_${index}`,
@@ -11704,13 +11748,13 @@ class ProgramEmitter {
         const pending = this.temporary();
         let inner: string[];
         try {
-            inner = guarded(pending);
+            inner = body(pending);
         } finally {
             scope.finallies.pop();
         }
         const kind = this.returnedHeld(scope);
         const completes = frame.returns || frame.jumps.length > 0;
-        const finalizer = this.block(statement.finalizer, scope);
+        const last = finalizer(pending);
         const goesOn = (code: number, lines: readonly string[]): string[] => [
             `if (${frame.completion} == ${code}) {`,
             ...indent(lines),
@@ -11724,7 +11768,7 @@ class ProgramEmitter {
                 : []),
             ...inner,
             ...(completes ? [`${frame.label}:;`] : []),
-            ...finalizer,
+            ...last,
             `if (${pending}) std::rethrow_exception(${pending});`,
             ...(frame.returns
                 ? goesOn(1, this.returnThrough(frame, scope))
