@@ -34,6 +34,7 @@ import {
     declarationOf,
     WRAPPER_CORE,
     WRAPPER_GENERATORS,
+    wrapperClassDeclaration,
     wrapperModule,
     methodAccess,
     provenance,
@@ -71,15 +72,7 @@ const classAccesses = new Map<string, ReadonlyMap<string, RawAccess>>();
 function wrapperClass(className: string): ReadonlyMap<string, RawAccess> {
     const cached = classAccesses.get(className);
     if (cached) return cached;
-    const core = wrapperModule(WRAPPER_CORE);
-    const declaration = core.statements.find(
-        (statement): statement is ts.ClassDeclaration =>
-            ts.isClassDeclaration(statement) &&
-            statement.name?.text === className,
-    );
-    if (!declaration) {
-        throw new Error(`${WRAPPER_CORE} no longer declares ${className}.`);
-    }
+    const declaration = wrapperClassDeclaration(className);
     const accesses = new Map<string, RawAccess>();
     const base = declaration.heritageClauses
         ?.flatMap((clause) => [...clause.types])

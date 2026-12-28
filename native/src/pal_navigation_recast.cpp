@@ -8,10 +8,9 @@
 // normalization, the tile mesh process) is generated as templates this unit
 // instantiates; the build sequence is @recast-navigation/generators'
 // `generateSoloNavMesh` step for step, the query construction is
-// `NavMeshQuery`'s (its node pool and search box from the generated query
-// defaults, include-all filter), the raycast is the pinned `raycast`
-// wrapper, and the tile-cache build
-// is `generateTileCache` with its obstacle entry points. The library
+// `NavMeshQuery`'s (its generated node pool, include-all filter), the
+// queries are its raw Detour calls, which generated code composes, and the
+// tile-cache build is `generateTileCache` with its obstacle entry points. The library
 // underneath is the same recastnavigation commit the wrapper's wasm
 // compiles -- including the two RecastDemo files the tile-cache arm
 // reaches for, which the overlay port installs from that same commit
@@ -168,12 +167,6 @@ struct NavigationMeshState {
     std::unique_ptr<dtNavMeshQuery, void (*)(dtNavMeshQuery*)> query{
         nullptr, [](dtNavMeshQuery* value) { dtFreeNavMeshQuery(value); }};
     dtQueryFilter filter;
-    /** `NavMeshQuery.defaultQueryHalfExtents`, at the width Detour takes. */
-    float query_half_extents[3] = {0.0f, 0.0f, 0.0f};
-    /** `computePath`'s corridor and straight-path capacities and options. */
-    int path_max_polys = 0;
-    int straight_path_max_points = 0;
-    int straight_path_options = 0;
 #if BBLITE_HAS_NAV_TILE_CACHE
     // The cache borrows these three objects; reverse destruction releases it first.
     std::unique_ptr<TileCacheLinearAllocator> allocator;
@@ -333,25 +326,19 @@ RecastInputMesh prepare_input(const NavMeshGeometry& geometry) {
 }
 
 /**
- * `new NavMeshQuery(navMesh)`: its default node pool and search box and the
- * include-all filter, which every arm ends with because the wrapper's
+ * `new NavMeshQuery(navMesh)`: its default node pool and the include-all
+ * filter, which every arm ends with because the wrapper's
  * constructor is what every arm calls. The prefix is the arm's own failure
  * spelling.
  */
-void install_query(NavigationMeshState& state, dtNavMesh* nav_mesh,
-                   const NavQueryDefaults& defaults, const std::string& failure_prefix) {
+void install_query(NavigationMeshState& state, dtNavMesh* nav_mesh, double max_query_nodes,
+                   const std::string& failure_prefix) {
     RecastOwner<dtNavMeshQuery> query{dtAllocNavMeshQuery(), dtFreeNavMeshQuery};
-    if (!query || dtStatusFailed(query->init(nav_mesh, static_cast<int>(defaults.max_nodes)))) {
+    if (!query || dtStatusFailed(query->init(nav_mesh, static_cast<int>(max_query_nodes)))) {
         throw std::runtime_error(failure_prefix + "Failed to initialize navmesh query");
     }
     state.query = std::move(query);
     state.filter = include_all_filter();
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        state.query_half_extents[axis] = static_cast<float>(defaults.half_extents[axis]);
-    }
-    state.path_max_polys = static_cast<int>(defaults.max_path_polys);
-    state.straight_path_max_points = static_cast<int>(defaults.max_straight_path_points);
-    state.straight_path_options = static_cast<int>(defaults.straight_path_options);
 }
 
 #if BBLITE_HAS_NAV_TILE_CACHE
@@ -403,7 +390,7 @@ NavGridSize navigation_grid_size(const NavBounds& bounds, float cs) {
 }
 
 void navigation_create_solo_nav_mesh(NavigationHandle plugin, const NavMeshGeometry& geometry,
-                                     const NavSoloBuild& build, const NavQueryDefaults& defaults) {
+                                     const NavSoloBuild& build, double max_query_nodes) {
     (void)plugin_state(plugin);
     auto built = std::make_shared<NavigationMeshState>();
     NavigationMeshState& state = *built;
@@ -540,7 +527,7 @@ void navigation_create_solo_nav_mesh(NavigationHandle plugin, const NavMeshGeome
         dtFree(nav_data);
         throw std::runtime_error("createNavMesh failed: Failed to initialize solo NavMesh");
     }
-    install_query(state, nav_mesh, defaults, "createNavMesh failed: ");
+    install_query(state, nav_mesh, max_query_nodes, "createNavMesh failed: ");
     plugin.ownership->mesh = std::move(built);
 }
 
@@ -661,8 +648,7 @@ rasterize_tile_layers(rcContext* context, const rcConfig& config, const rcConfig
  * holds.
  */
 void navigation_create_tile_cache_nav_mesh(NavigationHandle plugin, const NavMeshGeometry& geometry,
-                                           const NavTileCacheBuild& build,
-                                           const NavQueryDefaults& defaults) {
+                                           const NavTileCacheBuild& build, double max_query_nodes) {
     (void)plugin_state(plugin);
     auto built = std::make_shared<NavigationMeshState>();
     NavigationMeshState& state = *built;
@@ -742,7 +728,7 @@ void navigation_create_tile_cache_nav_mesh(NavigationHandle plugin, const NavMes
         }
     }
     state.tile_cache = std::move(tile_cache);
-    install_query(state, nav_mesh, defaults, "createNavMesh (tile cache) failed: ");
+    install_query(state, nav_mesh, max_query_nodes, "createNavMesh (tile cache) failed: ");
     plugin.ownership->mesh = std::move(built);
 }
 
@@ -806,50 +792,91 @@ bool navigation_status_succeed(double status) {
     return dtStatusSucceed(static_cast<dtStatus>(status));
 }
 
-double navigation_raw_nearest_poly(NavigationHandle plugin, NavQueryScratch& scratch) {
-    auto& state = plugin_state(plugin);
-    const float position[]{static_cast<float>(scratch.position[0]),
-                           static_cast<float>(scratch.position[1]),
-                           static_cast<float>(scratch.position[2])};
-    const float extents[]{static_cast<float>(scratch.extents[0]),
-                          static_cast<float>(scratch.extents[1]),
-                          static_cast<float>(scratch.extents[2])};
+namespace {
+
+/** A JavaScript position, at the float width the wrapper's glue hands Detour. */
+struct RawPosition {
+    explicit RawPosition(const std::array<double, 3>& value)
+        : lanes{static_cast<float>(value[0]), static_cast<float>(value[1]),
+                static_cast<float>(value[2])} {}
+    float lanes[3];
+};
+
+double raw_nearest_poly(const dtNavMeshQuery& query, const dtQueryFilter& filter,
+                        NavQueryScratch& scratch) {
     dtPolyRef reference = static_cast<dtPolyRef>(scratch.poly_ref);
-    const auto status = state.query->findNearestPoly(position, extents, &state.filter, &reference,
-                                                     &scratch.point.x, &scratch.over_poly);
+    const auto status = query.findNearestPoly(RawPosition(scratch.position).lanes,
+                                              RawPosition(scratch.extents).lanes, &filter,
+                                              &reference, &scratch.point.x, &scratch.over_poly);
     scratch.poly_ref = static_cast<double>(reference);
     return static_cast<double>(status);
 }
 
+} // namespace
+
+double navigation_raw_nearest_poly(NavigationHandle plugin, NavQueryScratch& scratch) {
+    auto& state = plugin_state(plugin);
+    return raw_nearest_poly(*state.query, state.filter, scratch);
+}
+
+double navigation_raw_closest_point_on_poly(NavigationHandle plugin, NavQueryScratch& scratch) {
+    return static_cast<double>(plugin_state(plugin).query->closestPointOnPoly(
+        static_cast<dtPolyRef>(scratch.poly_ref), RawPosition(scratch.position).lanes,
+        &scratch.point.x, &scratch.over_poly));
+}
+
+// The glue's own findClosestPoint: the polygon first, asking for no point,
+// then the point on it.
 double navigation_raw_closest_point(NavigationHandle plugin, NavQueryScratch& scratch) {
     auto& state = plugin_state(plugin);
-    const float position[]{static_cast<float>(scratch.position[0]),
-                           static_cast<float>(scratch.position[1]),
-                           static_cast<float>(scratch.position[2])};
-    const float extents[]{static_cast<float>(scratch.extents[0]),
-                          static_cast<float>(scratch.extents[1]),
-                          static_cast<float>(scratch.extents[2])};
     dtPolyRef reference = static_cast<dtPolyRef>(scratch.poly_ref);
-    const auto status =
-        state.query->findNearestPoly(position, extents, &state.filter, &reference, nullptr);
+    const auto status = state.query->findNearestPoly(RawPosition(scratch.position).lanes,
+                                                     RawPosition(scratch.extents).lanes,
+                                                     &state.filter, &reference, nullptr);
     scratch.poly_ref = static_cast<double>(reference);
-    if (dtStatusFailed(status))
-        return static_cast<double>(status);
-    return static_cast<double>(
-        state.query->closestPointOnPoly(reference, position, &scratch.point.x, &scratch.over_poly));
+    return dtStatusFailed(status) ? static_cast<double>(status)
+                                  : navigation_raw_closest_point_on_poly(plugin, scratch);
 }
 
 double navigation_raw_raycast(NavigationHandle plugin, NavQueryScratch& scratch) {
     auto& state = plugin_state(plugin);
-    const float position[]{static_cast<float>(scratch.position[0]),
-                           static_cast<float>(scratch.position[1]),
-                           static_cast<float>(scratch.position[2])};
-    const float end[]{static_cast<float>(scratch.end[0]), static_cast<float>(scratch.end[1]),
-                      static_cast<float>(scratch.end[2])};
     dtRaycastHit hit{};
-    const auto status = state.query->raycast(static_cast<dtPolyRef>(scratch.poly_ref), position,
-                                             end, &state.filter, 0, &hit, 0);
+    const auto status = state.query->raycast(
+        static_cast<dtPolyRef>(scratch.poly_ref), RawPosition(scratch.position).lanes,
+        RawPosition(scratch.end).lanes, &state.filter, 0, &hit, 0);
     scratch.t = hit.t;
+    return static_cast<double>(status);
+}
+
+double navigation_raw_find_path(NavigationHandle plugin, double start_ref, double end_ref,
+                                const std::array<double, 3>& start,
+                                const std::array<double, 3>& end, double max_polys,
+                                std::vector<std::uint32_t>& polys) {
+    static_assert(std::is_same_v<dtPolyRef, std::uint32_t>);
+    auto& state = plugin_state(plugin);
+    polys.resize(static_cast<std::size_t>(max_polys));
+    int count = 0;
+    const auto status =
+        state.query->findPath(static_cast<dtPolyRef>(start_ref), static_cast<dtPolyRef>(end_ref),
+                              RawPosition(start).lanes, RawPosition(end).lanes, &state.filter,
+                              polys.data(), &count, static_cast<int>(max_polys));
+    polys.resize(static_cast<std::size_t>(count));
+    return static_cast<double>(status);
+}
+
+double navigation_raw_straight_path(NavigationHandle plugin, const std::array<double, 3>& start,
+                                    const std::array<double, 3>& end,
+                                    const std::vector<std::uint32_t>& polys, double max_points,
+                                    double options, std::vector<float>& points, double& count) {
+    points.resize(static_cast<std::size_t>(max_points) * 3);
+    int written = 0;
+    // The flag and polygon outputs are optional to Detour, and the wrapper's
+    // computePath frees both unread.
+    const auto status = plugin_state(plugin).query->findStraightPath(
+        RawPosition(start).lanes, RawPosition(end).lanes, polys.data(),
+        static_cast<int>(polys.size()), points.data(), nullptr, nullptr, &written,
+        static_cast<int>(max_points), static_cast<int>(options));
+    count = written;
     return static_cast<double>(status);
 }
 
@@ -881,125 +908,6 @@ NavMeshPositionsAndIndices navigation_positions_and_indices(NavigationHandle plu
         throw std::runtime_error("No navmesh generated. Call createNavMesh first.");
     }
     return bbl::upstream::get_nav_mesh_positions_and_indices(state.nav_mesh.get());
-}
-
-NavRaycastHit navigation_raycast(NavigationHandle plugin, float start_x, float start_y,
-                                 float start_z, float end_x, float end_y, float end_z) {
-    NavigationMeshState& state = plugin_state(plugin);
-    if (!state.nav_mesh || !state.query) {
-        throw std::runtime_error("No navmesh generated. Call createNavMesh first.");
-    }
-    const float start[3] = {start_x, start_y, start_z};
-    const float end[3] = {end_x, end_y, end_z};
-
-    dtPolyRef nearest_ref = 0;
-    float nearest_point[3] = {0.0f, 0.0f, 0.0f};
-    const dtStatus nearest_status = state.query->findNearestPoly(
-        start, state.query_half_extents, &state.filter, &nearest_ref, nearest_point);
-    if (dtStatusFailed(nearest_status) || nearest_ref == 0) {
-        return NavRaycastHit{};
-    }
-
-    // Zeroed wholesale: a null path buffer with maxPath 0 asks Detour
-    // for the t and normal only, the way the wrapper's raycast does.
-    dtRaycastHit ray_hit{};
-    state.query->raycast(nearest_ref, start, end, &state.filter, 0, &ray_hit, 0);
-    const float t = ray_hit.t;
-    if (!(t > 0.0f && t < 1.0f)) {
-        return NavRaycastHit{};
-    }
-    return NavRaycastHit{true, t};
-}
-
-// NavMeshQuery::findClosestPoint (recast-navigation-js's own glue):
-// resolve the nearest polygon asking for no point, then take the point
-// from closestPointOnPoly. The two-call shape is the contract — the
-// point findNearestPoly would have written is a different value on a
-// query whose position sits off the polygon.
-NavVec3 navigation_closest_point(NavigationHandle plugin, float x, float y, float z) {
-    NavigationMeshState& state = plugin_state(plugin);
-    if (!state.nav_mesh || !state.query) {
-        throw std::runtime_error("No navmesh generated. Call createNavMesh first.");
-    }
-    const float position[3] = {x, y, z};
-    dtPolyRef poly_ref = 0;
-    const dtStatus nearest_status = state.query->findNearestPoly(position, state.query_half_extents,
-                                                                 &state.filter, &poly_ref, nullptr);
-    if (dtStatusFailed(nearest_status)) {
-        return NavVec3{};
-    }
-    NavVec3 point{};
-    bool over_poly = false;
-    state.query->closestPointOnPoly(poly_ref, position, &point.x, &over_poly);
-    return point;
-}
-
-// NavMeshQuery::computePath, whole: the wrapper resolves a polygon for
-// each endpoint, walks the polygon corridor, and only then straightens it.
-//
-// The step that is easy to drop is the fourth. When `findPath` cannot
-// reach the goal it returns a PARTIAL corridor, and the wrapper detects
-// that by comparing the corridor's last polygon against the end polygon;
-// where they differ the straight path must be run to the closest point ON
-// that last polygon, not to the caller's end. Straightening to an
-// unreachable goal instead walks the path off the mesh.
-std::vector<NavVec3> navigation_compute_path(NavigationHandle plugin, NavVec3 start, NavVec3 end) {
-    NavigationMeshState& state = plugin_state(plugin);
-    if (!state.nav_mesh || !state.query) {
-        throw std::runtime_error("No navmesh generated. Call createNavMesh first.");
-    }
-    const float start_position[3] = {start.x, start.y, start.z};
-    const float end_position[3] = {end.x, end.y, end.z};
-
-    dtPolyRef start_ref = 0;
-    dtPolyRef end_ref = 0;
-    if (dtStatusFailed(state.query->findNearestPoly(start_position, state.query_half_extents,
-                                                    &state.filter, &start_ref, nullptr)) ||
-        dtStatusFailed(state.query->findNearestPoly(end_position, state.query_half_extents,
-                                                    &state.filter, &end_ref, nullptr))) {
-        return {};
-    }
-
-    // The capacities `computePath` runs with when handed no options, which
-    // the pinned module's call is.
-    std::vector<dtPolyRef> polys(static_cast<std::size_t>(state.path_max_polys));
-    int poly_count = 0;
-    if (dtStatusFailed(state.query->findPath(start_ref, end_ref, start_position, end_position,
-                                             &state.filter, polys.data(), &poly_count,
-                                             state.path_max_polys)) ||
-        poly_count <= 0) {
-        return {};
-    }
-
-    float straight_end[3] = {end.x, end.y, end.z};
-    const dtPolyRef last_poly = polys[static_cast<std::size_t>(poly_count - 1)];
-    if (last_poly != end_ref) {
-        bool over_poly = false;
-        if (dtStatusFailed(state.query->closestPointOnPoly(last_poly, end_position, straight_end,
-                                                           &over_poly))) {
-            return {};
-        }
-    }
-
-    std::vector<float> straight(static_cast<std::size_t>(state.straight_path_max_points) * 3);
-    int straight_count = 0;
-    // The flag and polygon-reference outputs are `[opt]` in Detour's own
-    // header and nothing here reads them; the wrapper allocates both only
-    // because its binding hands back buffers it then destroys.
-    if (dtStatusFailed(state.query->findStraightPath(
-            start_position, straight_end, polys.data(), poly_count, straight.data(), nullptr,
-            nullptr, &straight_count, state.straight_path_max_points,
-            state.straight_path_options))) {
-        return {};
-    }
-
-    std::vector<NavVec3> path;
-    path.reserve(static_cast<std::size_t>(straight_count));
-    for (int index = 0; index < straight_count; ++index) {
-        const std::size_t base = static_cast<std::size_t>(index) * 3;
-        path.push_back(NavVec3{straight[base], straight[base + 1], straight[base + 2]});
-    }
-    return path;
 }
 
 // new Crowd(navMesh, { maxAgents, maxAgentRadius }): allocCrowd then
@@ -1055,35 +963,16 @@ std::optional<NavVec3> navigation_agent_position(NavCrowdHandle crowd, int index
     return NavVec3{agent->npos[0], agent->npos[1], agent->npos[2]};
 }
 
-// CrowdAgent.requestMoveTarget: the destination is snapped
-// to a polygon FIRST and the crowd is given that polygon's reference
-// alongside the snapped point. Handing dtCrowd the raw world position
-// with a stale reference is what makes an agent refuse to move.
-//
-// The query is the CROWD's own (getNavMeshQuery), which is what the
-// wrapper builds its navMeshQuery from, at the same default half-extents
-// and an include-all filter.
-//
-// Absence is REPORTED, not decided: the pin's `?.` is Babylon behaviour
-// and belongs beside `get_agent_position`'s, in generated code.
-bool navigation_agent_goto(NavCrowdHandle crowd, int index, NavVec3 destination) {
-    NavCrowdState& state = crowd_state(crowd);
-    const dtCrowdAgent* agent = state.crowd->getAgent(index);
-    if (!agent || !agent->active) {
-        return false;
-    }
-    const dtNavMeshQuery* query = state.crowd->getNavMeshQuery();
-    const dtQueryFilter filter = include_all_filter();
-    const float position[3] = {destination.x, destination.y, destination.z};
-    dtPolyRef nearest_ref = 0;
-    float nearest_point[3] = {0.0f, 0.0f, 0.0f};
-    if (dtStatusFailed(query->findNearestPoly(position, state.mesh->query_half_extents, &filter,
-                                              &nearest_ref, nearest_point)) ||
-        nearest_ref == 0) {
-        return true;
-    }
-    state.crowd->requestMoveTarget(index, nearest_ref, nearest_point);
-    return true;
+double navigation_raw_crowd_nearest_poly(NavCrowdHandle crowd, NavQueryScratch& scratch) {
+    // The wrapper builds the crowd's query with its default include-all filter.
+    return raw_nearest_poly(*crowd_state(crowd).crowd->getNavMeshQuery(), include_all_filter(),
+                            scratch);
+}
+
+bool navigation_raw_request_move_target(NavCrowdHandle crowd, int index, double poly_ref,
+                                        const NavVec3& point) {
+    return crowd_state(crowd).crowd->requestMoveTarget(index, static_cast<dtPolyRef>(poly_ref),
+                                                       &point.x);
 }
 
 // updateNavCrowd -> Crowd.update: dtCrowd's own step. The pin passes the
