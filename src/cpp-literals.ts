@@ -335,8 +335,13 @@ export function moduleCppStem(modulePath: string): string {
 export function cppIdentifier(name: string): string {
     const cleaned = sanitizeCppIdentifier(name);
     const prefixed = /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
-    return cppKeywords.has(prefixed) ? `${prefixed}_` : prefixed;
+    return cppKeywords.has(prefixed) || platformMacros.has(prefixed)
+        ? `${prefixed}_`
+        : prefixed;
 }
+
+/** Words `windows.h` defines as macros, in units that include it before generated code. */
+const platformMacros: ReadonlySet<string> = new Set(["far", "near"]);
 
 const cppKeywords: ReadonlySet<string> = new Set([
     "alignas",

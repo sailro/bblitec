@@ -11464,9 +11464,11 @@ inline FogVolumeHandle create_fog_volume(Engine& engine, const FogVolumeOptions&
     rec.has_distance_fade = options.has_distance_fade;
     rec.distance_fade = options.distance_fade;
     if (options.density_mask_texture) {
-        if (const auto* px = std::get_if<PixelsTexture>(&*options.density_mask_texture)) {
-            rec.density_mask_texture = *px;
-        }
+        const auto* const pixels = std::get_if<PixelsTexture>(&*options.density_mask_texture);
+        if (!pixels || !pixels->depth)
+            throw js::NamedError("TypeError", "Fog volume density masks require a 3D texture and "
+                                              "three-component tiling and offset.");
+        rec.density_mask_texture = *pixels;
     }
     rec.density_mask_tiling = options.density_mask_tiling;
     rec.density_mask_offset = options.density_mask_offset;

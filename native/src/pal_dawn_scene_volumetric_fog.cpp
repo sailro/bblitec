@@ -394,12 +394,15 @@ void prepare_volumetric_fog_surfaces_before_opaque(DawnState& state, const Engin
     vfs.active_integrated_view = vfs.fallback_volume.view;
     vfs.active_params_buffer = vfs.fallback_params;
     vfs.active_transfer_control = vfs.fallback_control;
+    release_disposed_volumetric_fogs(vfs.instances, vfs.dust_instances, engine);
     if (!scene.volumetric_fog)
         return;
     const VolumetricFogHandle handle = *scene.volumetric_fog;
     if (handle.value >= engine.volumetric_fogs.size())
         return;
     const VolumetricFogRecord& fog = engine.volumetric_fogs[handle.value];
+    if (fog.disposed)
+        return;
     DawnVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog, std::nullopt);
     if (fog.transparency_enabled) {
         if (!inst.integrated.texture) {
@@ -440,10 +443,7 @@ void prepare_volumetric_fog_surfaces_before_opaque(DawnState& state, const Engin
         return;
     vfs.active_self_shadow_view = inst.self_shadow_volume.view;
     vfs.active_self_shadow_space = inst.self_shadow_surface_space_buffer;
-    const float next_strength = (inst.cpu.self_shadow_surface_ready && fog.enabled &&
-                                 !fog.disposed && fog.self_shadow_strength > 0.0)
-                                    ? static_cast<float>(fog.self_shadow_strength)
-                                    : 0.0f;
+    const float next_strength = fog_self_shadow_surface_strength(inst.cpu, fog, engine);
     if (inst.cpu.self_shadow_surface_strength != next_strength) {
         inst.cpu.self_shadow_surface_strength = next_strength;
         DawnGpuDevice{state.queue}.write_buffer(inst.self_shadow_surface_space_buffer, 60,
@@ -480,8 +480,7 @@ WGPUBuffer volumetric_fog_active_transfer_control(DawnState& state) {
 }
 
 /** The shadow redraws and cookie versions this backend lights the fog of `scene` with. */
-static VolumetricFogFrameInputs volumetric_fog_frame_inputs(DawnState& state,
-                                                            const Scene& scene) {
+static VolumetricFogFrameInputs volumetric_fog_frame_inputs(DawnState& state, const Scene& scene) {
     VolumetricFogFrameInputs inputs{state.shadow_refresh.revisions};
 #if BBLITE_LIGHT_COOKIES
     const LightCookieVersions cookies = light_cookie_versions(state, scene);
@@ -504,10 +503,12 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
     if (handle.value >= engine.volumetric_fogs.size())
         return;
     const VolumetricFogRecord& fog = engine.volumetric_fogs[handle.value];
-    if (!fog.enabled || fog.disposed)
-        return;
-
     DawnVolumetricFogState& vfs = ensure_volumetric_fog_state(state);
+    if (!fog.enabled || fog.disposed) {
+        if (handle.value < vfs.instances.size())
+            interrupt_volumetric_fog(vfs.instances[handle.value].cpu);
+        return;
+    }
     DawnVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog, sample_count);
     const VolumetricFogGrid grid = make_volumetric_fog_grid(fog, camera, width, height);
 
@@ -537,6 +538,8 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
         [&](std::size_t idx, const PixelsTexture& tex) {
             inst.volume_masks[idx] = create_3d_r8unorm(state, tex, "fog-volume-mask");
         });
+    if (!prep.composites)
+        return;
     const auto sun_shadow = prep.sun_shadow;
     const bool reset = prep.reset;
 
@@ -553,7 +556,7 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
             DawnGpuDevice{state.queue}.write_buffer(buffer, 0, data.data(), bytes);
         }
     };
-    if (fog.uses_selected_lights()) {
+    if (prep.injects() && fog.uses_selected_lights()) {
         sync_dynamic_buffer(inst.selected_lights_buffer, inst.selected_lights_buffer_bytes,
                             inst.cpu.selected_lights_data, prep.lights_upload);
     }
@@ -583,13 +586,13 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
         sync_dynamic_buffer(inst.emission_field_buffer, inst.emission_field_buffer_bytes,
                             inst.cpu.emission_field_data, prep.emission_field_changed);
     }
-    if (fog.volumes_enabled) {
+    if (prep.injects() && fog.volumes_enabled) {
         sync_dynamic_buffer(inst.volumes_buffer, inst.volumes_buffer_bytes, inst.cpu.volumes_data,
                             prep.volumes_changed);
     }
 
     if (prep.run_volume) {
-        if (fog.temporal_reprojection) {
+        if (prep.injects() && fog.temporal_reprojection) {
             std::array<float, 32> temporal_data{};
             const std::uint32_t phase = pack_fog_temporal_params(temporal_data, inst.cpu.temporal,
                                                                  fog, camera, grid, reset);
@@ -604,7 +607,7 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
         inst.cpu.params_initialized = true;
 
         // 1. Self-shadow march
-        if (fog.self_shadow_enabled) {
+        if (prep.injects() && fog.self_shadow_enabled) {
             const VolumetricFogSelfShadowPrep ss_prep =
                 prepare_volumetric_fog_self_shadow(inst.cpu, fog, engine, camera);
             const bool mapping_changed = ss_prep.mapping_changed;
@@ -664,7 +667,7 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
         }
 
         // 2. Injection pass
-        {
+        if (prep.injects()) {
             DawnBindGroupLayout inj_layout{
                 wgpuComputePipelineGetBindGroupLayout(inst.inject_pipeline, 0)};
             std::vector<WGPUBindGroupEntry> entries;
@@ -779,7 +782,7 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
 
         // 3. Temporal reprojection pass
         WGPUTextureView integrate_input_view = inst.injected.view;
-        if (fog.temporal_reprojection) {
+        if (prep.injects() && fog.temporal_reprojection) {
             const std::uint32_t read_idx = inst.cpu.temporal.read_index;
             const std::uint32_t write_idx = 1u - read_idx;
             WGPUTextureView read_view = read_idx == 0 ? inst.history_a.view : inst.history_b.view;
@@ -918,21 +921,10 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
             wgpuComputePassEncoderEnd(pass);
             pass.reset();
         }
-    } else if (fog.far_field_enabled) {
-        bool far_changed = false;
-        for (std::size_t i = 56; i < 68; ++i) {
-            if (inst.cpu.params_data[i] != inst.cpu.uploaded_params[i]) {
-                far_changed = true;
-                break;
-            }
-        }
-        if (far_changed) {
-            DawnGpuDevice{state.queue}.write_buffer(inst.params_buffer, 56 * 4,
-                                                    &inst.cpu.params_data[56], 12 * 4);
-            for (std::size_t i = 56; i < 68; ++i) {
-                inst.cpu.uploaded_params[i] = inst.cpu.params_data[i];
-            }
-        }
+    } else if (const auto begin = fog_kept_volume_upload(inst.cpu, fog, prep)) {
+        const auto changed = std::span{inst.cpu.params_data}.subspan(*begin);
+        DawnGpuDevice{state.queue}.write_buffer(inst.params_buffer, *begin * sizeof(float),
+                                                changed.data(), changed.size_bytes());
     }
 
     // 5. Fullscreen composite into HDR scene color
@@ -1003,7 +995,7 @@ void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Sce
     if (dust.fog.value >= vfs.instances.size())
         return;
     const DawnVolumetricFogInstance& fog_inst = vfs.instances[dust.fog.value];
-    if (!fog_inst.integrated.view || !fog_inst.params_buffer)
+    if (!fog_inst.cpu.transfers || !fog_inst.integrated.view || !fog_inst.params_buffer)
         return;
 
     DawnFogDustInstance& dinst = vfs.dust_instances[task_handle.value];
@@ -1074,11 +1066,7 @@ void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Sce
         dinst.depth_format = depth_format;
     }
 
-    constexpr std::uint32_t kMaxDawnVisible = 4u * 1024u * 1024u;
-    const std::uint32_t wanted =
-        (std::min)(((prep.count + kFogDustCapacityStep - 1u) / kFogDustCapacityStep) *
-                       kFogDustCapacityStep,
-                   kMaxDawnVisible);
+    const std::uint32_t wanted = fog_dust_capacity(prep.count, engine);
     if (!dinst.visible || dinst.capacity != wanted) {
         WGPUBufferDescriptor vb = WGPU_BUFFER_DESCRIPTOR_INIT;
         vb.label = string_view("fog-dust-visible");

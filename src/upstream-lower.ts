@@ -62,6 +62,7 @@ import {
     audioLibraryRoots,
     staticSoundLibraryHeader,
 } from "./lowering/static-sound-library.js";
+import { fogVolumeHeader } from "./lowering/fog-volume-lowerer.js";
 import { transparentOrderHeader } from "./lowering/transparent-order-lowerer.js";
 import { assertExternalRenderableContracts } from "./lowering/external-renderable-contract.js";
 import {
@@ -1233,6 +1234,12 @@ class GeneratedSourceWriter {
             this.tree.write(
                 "upstream/include/bblite/upstream/pinned_mat4_invert.hpp",
                 pinnedMat4InvertHeader(context),
+            );
+        }
+        if (features.includes("renderer:volumetric-fog")) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/fog_volume.hpp",
+                fogVolumeHeader(context),
             );
         }
         if (features.includes("picking:ray")) {

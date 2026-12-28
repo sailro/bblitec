@@ -4,7 +4,11 @@
 #pragma once
 
 #include <bblite/features/light_cookies.hpp>
+#include <bblite/gpu.hpp>
+#include <bblite/js_error.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/upstream/fog_volume.hpp>
+#include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 #if BBLITE_LIGHT_COOKIES
@@ -15,9 +19,13 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace bbl::pal {
@@ -31,6 +39,10 @@ struct VolumetricFogGrid {
     std::uint32_t depth = 64;
     double near_depth = 0.1;
     double far_depth = 100.0;
+    VolumetricFogDepthMappingKind depth_mapping_kind = VolumetricFogDepthMappingKind::power;
+    double depth_mapping_offset = 0.0;
+    double depth_mapping_exponent = 2.0;
+    [[nodiscard]] bool operator==(const VolumetricFogGrid&) const = default;
 };
 
 /** The pin's `scene._lightCookies?._lightIndex(light) ?? 0`. */
@@ -45,16 +57,13 @@ struct VolumetricFogGrid {
     return 0.0f;
 }
 
-[[nodiscard]] inline std::array<float, 16> multiply_fog_mat4(const std::array<float, 16>& a,
-                                                             const std::array<float, 16>& b) {
-    std::array<float, 16> out{};
-    for (std::size_t col = 0; col < 4; ++col) {
-        for (std::size_t row = 0; row < 4; ++row) {
-            out[col * 4 + row] = a[0 * 4 + row] * b[col * 4 + 0] + a[1 * 4 + row] * b[col * 4 + 1] +
-                                 a[2 * 4 + row] * b[col * 4 + 2] + a[3 * 4 + row] * b[col * 4 + 3];
-        }
-    }
-    return out;
+/** The pin's `getViewProjectionMatrix` for the fog's own target. */
+[[nodiscard]] inline std::array<float, 16> fog_view_projection(const CameraRecord& camera,
+                                                               const VolumetricFogGrid& grid) {
+    const double aspect = upstream::effective_aspect_ratio(
+        camera, static_cast<double>(grid.target_width), static_cast<double>(grid.target_height));
+    return upstream::matrix_product(upstream::build_scene_projection(camera, aspect),
+                                    upstream::build_camera_view_matrix(camera));
 }
 
 [[nodiscard]] inline double volumetric_fog_far_depth(const VolumetricFogRecord& fog,
@@ -87,6 +96,9 @@ struct VolumetricFogGrid {
     grid.depth = (std::max)(1u, static_cast<std::uint32_t>(std::round(fog.depth_slices)));
     grid.near_depth = camera.near_plane;
     grid.far_depth = volumetric_fog_far_depth(fog, camera, grid.target_width, grid.target_height);
+    grid.depth_mapping_kind = fog.depth_mapping_kind;
+    grid.depth_mapping_offset = fog.depth_mapping_offset;
+    grid.depth_mapping_exponent = fog.depth_mapping_exponent;
     return grid;
 }
 
@@ -294,6 +306,7 @@ struct VolumetricFogTemporalCpuState {
     std::uint32_t frame_index = 0;
     bool previous_shadows_enabled = true;
     std::uint32_t phase_count = 8;
+    const CameraRecord* previous_camera = nullptr;
 
     void reset() {
         read_index = 0;
@@ -315,6 +328,31 @@ struct VolumetricFogLightHistory {
     std::optional<double> cluster_version{};
     std::optional<double> cluster_scale{};
     std::vector<double> clusters;
+};
+
+/** What the pin's volume records hold of one volume between frames. */
+struct FogVolumeHistory {
+    upstream::FogVolumeSpatial spatial{};
+    std::array<double, 11> physical = nan_lanes<11>();
+    std::array<double, 6> mask = nan_lanes<6>();
+    std::vector<float> uniforms;
+    bool active = false;
+
+    template <std::size_t Size> static constexpr std::array<double, Size> nan_lanes() {
+        std::array<double, Size> lanes{};
+        lanes.fill(std::numeric_limits<double>::quiet_NaN());
+        return lanes;
+    }
+};
+
+/** The volumes of one fog between frames, and how many the last packing found in view. */
+struct FogVolumesCpuState {
+    std::vector<FogVolumeHistory> volumes;
+    upstream::FogVolumeCamera camera{};
+    std::uint32_t relevant = 0;
+    std::optional<VolumetricFogGrid> grid{};
+    /** `volumes_data` holds this frame's volumes, packed ahead of the opaque draws. */
+    bool packed_ahead = false;
 };
 
 struct VolumetricFogCpuState {
@@ -355,17 +393,24 @@ struct VolumetricFogCpuState {
     std::optional<double> self_shadow_strength{};
     bool temporal_reset = true;
     std::uint32_t stable_frames = 0;
+    /** The last frame composited an integrated volume, which dust reads. */
+    bool transfers = false;
     VolumetricFogTemporalCpuState temporal{};
+    FogVolumesCpuState volumes{};
     std::vector<float> volumes_data;
     std::vector<float> uploaded_volumes;
     bool volumes_initialized = false;
     std::vector<std::uint64_t> uploaded_volume_mask_ids;
 };
 
+/** The pin's `FogTransferMode`: what the integrated volume holds beside the analytic far field. */
+enum class FogTransferMode : std::uint8_t { medium = 0, none = 1, emission = 2 };
+
 inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogRecord& fog,
                             const Engine& engine, const Scene& scene, const CameraRecord& camera,
                             const VolumetricFogGrid& grid, double radiance_scale,
-                            double previous_radiance_scale, bool has_direct_shadow) {
+                            double previous_radiance_scale, bool has_direct_shadow,
+                            FogTransferMode transfer_mode) {
     const double aspect = upstream::effective_aspect_ratio(
         camera, static_cast<double>(grid.target_width), static_cast<double>(grid.target_height));
     const std::array<float, 16> proj = upstream::build_scene_projection(camera, aspect);
@@ -411,7 +456,8 @@ inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogReco
         data[38] = 0.0f;
         data[39] = data[40] = data[41] = data[42] = 0.0f;
     }
-    data[43] = (!uses_lighting_ext && has_direct_shadow && fog.shadows_enabled && data[39] > 0.0f &&
+    data[43] = (transfer_mode == FogTransferMode::medium && !uses_lighting_ext &&
+                has_direct_shadow && fog.shadows_enabled && data[39] > 0.0f &&
                 (data[40] > 0.0f || data[41] > 0.0f || data[42] > 0.0f))
                    ? 1.0f
                    : 0.0f;
@@ -425,7 +471,7 @@ inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogReco
     data[51] = 0.0f;
     data[52] = static_cast<float>(1.0 / radiance_scale);
     data[53] = static_cast<float>(radiance_scale / previous_radiance_scale);
-    data[54] = 0.0f; // transferMode = 0 (active local transfer)
+    data[54] = static_cast<float>(transfer_mode);
     data[55] = 0.0f;
 
     if (fog.far_field_enabled) {
@@ -475,8 +521,7 @@ fog_light_sources(const VolumetricFogRecord& fog, const Engine& engine) {
     entry.light = *fog.sun;
     entry.radiance_scale = fog.sun_radiance_scale;
     // Shadow controls sample the sun's map themselves over unshadowed lighting.
-    entry.shadows =
-        !fog.shadow_controls_enabled && sun->shadow_generator.value != invalid_handle;
+    entry.shadows = !fog.shadow_controls_enabled && sun->shadow_generator.value != invalid_handle;
     return {entry};
 }
 
@@ -657,7 +702,8 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
     const bool camera_jump = t.history_valid && std::sqrt(dx * dx + dy * dy + dz * dz) >
                                                     (std::max)(1.0, grid.far_depth * 0.5);
     const bool source_changed =
-        t.history_valid && (t.previous_shadows_enabled != fog.shadows_enabled);
+        t.history_valid &&
+        (t.previous_camera != &camera || t.previous_shadows_enabled != fog.shadows_enabled);
     if (!t.initialized) {
         t.initialized = true;
         t.history_valid = false;
@@ -667,6 +713,7 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
         t.frame_index = 0;
     }
     t.previous_shadows_enabled = fog.shadows_enabled;
+    t.previous_camera = &camera;
 
     out.fill(0.0f);
     for (std::size_t i = 0; i < 16; ++i)
@@ -692,12 +739,8 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
         out[31] = 0.0f;
     }
 
-    const double aspect = upstream::effective_aspect_ratio(
-        camera, static_cast<double>(grid.target_width), static_cast<double>(grid.target_height));
-    const std::array<float, 16> proj = upstream::build_scene_projection(camera, aspect);
-    const std::array<float, 16> view = upstream::build_camera_view_matrix(camera);
     t.next = FogTemporalSnapshot{
-        multiply_fog_mat4(proj, view),
+        fog_view_projection(camera, grid),
         grid.near_depth,
         grid.far_depth,
         camera.far_plane,
@@ -732,70 +775,6 @@ inline void advance_fog_temporal_state(VolumetricFogTemporalCpuState& t) {
     return (std::max)(phase_count, decay_u);
 }
 
-[[nodiscard]] inline double view_depth_to_volume_slice(const VolumetricFogRecord& fog,
-                                                       const VolumetricFogGrid& grid,
-                                                       double view_depth) {
-    const double clamped = (std::min)(grid.far_depth, (std::max)(grid.near_depth, view_depth));
-    const double norm = (clamped - grid.near_depth) / (grid.far_depth - grid.near_depth);
-    switch (fog.depth_mapping_kind) {
-    case VolumetricFogDepthMappingKind::linear:
-        return norm * static_cast<double>(grid.depth);
-    case VolumetricFogDepthMappingKind::log:
-        if (fog.depth_mapping_offset > 0.0) {
-            const double base = grid.near_depth + fog.depth_mapping_offset;
-            return (std::log1p((clamped - grid.near_depth) / base) /
-                    std::log1p((grid.far_depth - grid.near_depth) / base)) *
-                   static_cast<double>(grid.depth);
-        }
-        return (std::log(clamped / grid.near_depth) / std::log(grid.far_depth / grid.near_depth)) *
-               static_cast<double>(grid.depth);
-    case VolumetricFogDepthMappingKind::power:
-    default:
-        return std::pow(norm, 1.0 / fog.depth_mapping_exponent) * static_cast<double>(grid.depth);
-    }
-}
-
-[[nodiscard]] inline bool invert_affine_mat4(const std::array<float, 16>& m,
-                                             std::array<float, 16>& inv) {
-    const double a00 = m[0], a01 = m[4], a02 = m[8];
-    const double a10 = m[1], a11 = m[5], a12 = m[9];
-    const double a20 = m[2], a21 = m[6], a22 = m[10];
-    const double c00 = a11 * a22 - a12 * a21;
-    const double c01 = -(a10 * a22 - a12 * a20);
-    const double c02 = a10 * a21 - a11 * a20;
-    const double det = a00 * c00 + a01 * c01 + a02 * c02;
-    if (std::abs(det) < 1e-10)
-        return false;
-    const double idet = 1.0 / det;
-    const double i00 = c00 * idet;
-    const double i01 = -(a01 * a22 - a02 * a21) * idet;
-    const double i02 = (a01 * a12 - a02 * a11) * idet;
-    const double i10 = c01 * idet;
-    const double i11 = (a00 * a22 - a02 * a20) * idet;
-    const double i12 = -(a00 * a12 - a02 * a10) * idet;
-    const double i20 = c02 * idet;
-    const double i21 = -(a00 * a21 - a01 * a20) * idet;
-    const double i22 = (a00 * a11 - a01 * a10) * idet;
-    const double tx = m[12], ty = m[13], tz = m[14];
-    inv[0] = static_cast<float>(i00);
-    inv[1] = static_cast<float>(i10);
-    inv[2] = static_cast<float>(i20);
-    inv[3] = 0.0f;
-    inv[4] = static_cast<float>(i01);
-    inv[5] = static_cast<float>(i11);
-    inv[6] = static_cast<float>(i21);
-    inv[7] = 0.0f;
-    inv[8] = static_cast<float>(i02);
-    inv[9] = static_cast<float>(i12);
-    inv[10] = static_cast<float>(i22);
-    inv[11] = 0.0f;
-    inv[12] = static_cast<float>(-(i00 * tx + i01 * ty + i02 * tz));
-    inv[13] = static_cast<float>(-(i10 * tx + i11 * ty + i12 * tz));
-    inv[14] = static_cast<float>(-(i20 * tx + i21 * ty + i22 * tz));
-    inv[15] = 1.0f;
-    return true;
-}
-
 [[nodiscard]] inline int fog_volume_blend_mode_index(const std::string& mode) {
     if (mode == "multiply")
         return 1;
@@ -808,216 +787,202 @@ inline void advance_fog_temporal_state(VolumetricFogTemporalCpuState& t) {
     return 0; // additive
 }
 
-inline void pack_fog_volumes(std::vector<float>& packed, const VolumetricFogRecord& fog,
-                             const Engine& engine, const CameraRecord& camera,
-                             const VolumetricFogGrid& grid) {
+/** The camera as the volumes' bodies read it, its version advanced when its world matrix changed. */
+inline bool advance_fog_volume_camera(upstream::FogVolumeCamera& held, const CameraRecord& camera,
+                                      const VolumetricFogGrid& grid) {
+    std::array<float, 16> world{};
+    std::ranges::transform(upstream::camera_world_matrix(camera), world.begin(),
+                           [](auto lane) { return static_cast<float>(lane); });
+    const bool moved = held.identity != &camera || held.world != world;
+    if (moved)
+        ++held.world_version;
+    held.identity = &camera;
+    held.world = world;
+    held.orthographic = camera.orthographic;
+    held.view = upstream::build_camera_view_matrix(camera);
+    held.view_projection = fog_view_projection(camera, grid);
+    return moved;
+}
+
+/**
+ * The `refresh` of the pin's `enableVolumetricFogVolumes`: packs the volumes in
+ * view and answers whether the fog's history no longer holds.
+ */
+[[nodiscard]] inline bool pack_fog_volumes(FogVolumesCpuState& state, std::vector<float>& packed,
+                                           const VolumetricFogRecord& fog, const Engine& engine,
+                                           const CameraRecord& camera,
+                                           const VolumetricFogGrid& grid) {
     constexpr std::uint32_t kVectorsPerVolume = 12;
-    const std::uint32_t vectors =
-        (std::max)(fog.volume_uniform_vectors,
-                   1u + static_cast<std::uint32_t>(fog.volumes.size()) * kVectorsPerVolume);
-    packed.assign(static_cast<std::size_t>(vectors) * 4u, 0.0f);
-
-    const auto cam_world_d = upstream::camera_world_matrix(camera);
-    std::array<float, 16> cam_world{};
-    for (std::size_t i = 0; i < 16; ++i)
-        cam_world[i] = static_cast<float>(cam_world_d[i]);
-    const double aspect = upstream::effective_aspect_ratio(
-        camera, static_cast<double>(grid.target_width), static_cast<double>(grid.target_height));
-    const std::array<float, 16> proj = upstream::build_scene_projection(camera, aspect);
-    const std::array<float, 16> view = upstream::build_camera_view_matrix(camera);
-    const std::array<float, 16> vp = multiply_fog_mat4(proj, view);
-
-    std::uint32_t relevant = 0;
-    for (const FogVolumeHandle vh : fog.volumes) {
-        if (vh.value >= engine.fog_volumes.size())
-            continue;
-        const FogVolumeRecord& v = engine.fog_volumes[vh.value];
-        const int blend_idx = fog_volume_blend_mode_index(v.blend_mode);
+    if (fog.density != 0.0 || fog.albedo.r != 1.0f || fog.albedo.g != 1.0f || fog.albedo.b != 1.0f)
+        throw std::runtime_error("Fog volume mode requires legacy density zero and neutral albedo; "
+                                 "set optical properties on FogVolume.");
+    if (!std::isfinite(fog.max_density) || fog.max_density <= 0.0)
+        throw js::NamedError("RangeError",
+                             "Fog volume integration requires a positive finite maxDensity.");
+    packed.assign(static_cast<std::size_t>(fog.volume_uniform_vectors) * 4u, 0.0f);
+    bool reset = state.volumes.size() != fog.volumes.size();
+    state.volumes.resize(fog.volumes.size());
+    const bool camera_moved = advance_fog_volume_camera(state.camera, camera, grid);
+    state.grid = grid;
+    state.relevant = 0;
+    double total_maximum = 0.0;
+    std::optional<std::array<double, 3>> albedo;
+    bool different_albedos = false;
+    bool uniforms_changed = false;
+    for (std::size_t index = 0; index < fog.volumes.size(); ++index) {
+        const FogVolumeRecord& v = handle_at(engine.fog_volumes, fog.volumes[index]);
+        FogVolumeHistory& held = state.volumes[index];
+        const upstream::FogVolumeView view{v};
+        upstream::validate_fog_volume(view);
+        upstream::update_fog_volume_spatial(view, state.camera, held.spatial);
+        const int blend = fog_volume_blend_mode_index(v.blend_mode);
+        const std::array<double, 11> physical{
+            v.density,
+            v.max_density,
+            v.edge_fade,
+            v.height,
+            v.height_falloff,
+            view.albedo[0],
+            view.albedo[1],
+            view.albedo[2],
+            static_cast<double>(blend),
+            v.has_distance_fade ? v.distance_fade[0] : -1.0,
+            v.has_distance_fade ? v.distance_fade[1] : -1.0,
+        };
+        const bool physical_changed = held.spatial.changed || held.physical != physical;
+        held.physical = physical;
+        // Additive media without density add nothing; other blend modes still act at zero.
         const bool enabled =
-            v.enabled && v.visible && (blend_idx != 0 || (v.density > 0.0 && v.max_density > 0.0));
-        if (!enabled)
+            v.enabled && v.visible && (blend != 0 || (v.density > 0.0 && v.max_density > 0.0));
+        if (enabled) {
+            total_maximum += v.max_density;
+            different_albedos = different_albedos || (albedo && *albedo != view.albedo);
+            if (!albedo)
+                albedo = view.albedo;
+        }
+        const bool global = v.shape == "global";
+        const bool active =
+            enabled &&
+            (global || upstream::project_fog_volume(held.spatial, state.camera, grid,
+                                                    fog.ray_distance_sampling, fog.max_distance));
+        reset = reset || physical_changed || active != held.active ||
+                (active && camera_moved && (v.space == "camera" || fog.anisotropy != 0.0));
+        held.active = active;
+        if (!active)
             continue;
 
-        std::array<double, 6> local{};
-        if (v.shape == "custom" && v.has_bounds) {
-            local = {v.bounds_min.x, v.bounds_min.y, v.bounds_min.z,
-                     v.bounds_max.x, v.bounds_max.y, v.bounds_max.z};
-        } else {
-            local = {-0.5 * v.size.x, -0.5 * v.size.y, -0.5 * v.size.z,
-                     0.5 * v.size.x,  0.5 * v.size.y,  0.5 * v.size.z};
+        const std::span<float> block{
+            packed.data() +
+                static_cast<std::size_t>(1u + state.relevant++ * kVectorsPerVolume) * 4u,
+            kVectorsPerVolume * 4u};
+        const upstream::FogVolumeSpatial& spatial = held.spatial;
+        for (std::size_t row = 0; row < 3; ++row)
+            for (std::size_t col = 0; col < 4; ++col)
+                block[row * 4 + col] = spatial.inverse[col * 4 + row];
+        block[12] = static_cast<float>(v.density);
+        block[13] = static_cast<float>(v.max_density);
+        block[14] = static_cast<float>(v.edge_fade);
+        block[15] = v.shape == "box"         ? 0.0f
+                    : v.shape == "ellipsoid" ? 1.0f
+                    : v.shape == "custom"    ? 2.0f
+                                             : 3.0f;
+        for (std::size_t i = 0; i < 3; ++i) {
+            block[16 + i] = static_cast<float>(view.albedo[i]);
+            block[20 + i] = static_cast<float>((spatial.local[i] + spatial.local[i + 3]) / 2.0);
+            block[24 + i] = static_cast<float>((spatial.local[i + 3] - spatial.local[i]) / 2.0);
         }
-
-        const std::array<float, 16> vol_local = upstream::trs_matrix(v);
-        std::array<float, 16> world =
-            (v.space == "camera") ? multiply_fog_mat4(cam_world, vol_local) : vol_local;
-        std::array<float, 16> inv{};
-        if (!invert_affine_mat4(world, inv))
-            continue;
-
-        std::array<double, 6> bounds{};
-        for (int row = 0; row < 3; ++row) {
-            double center = world[12 + row];
-            double extent = 0.0;
-            for (int col = 0; col < 3; ++col) {
-                const double m = world[col * 4 + row];
-                center += m * (local[col] + local[col + 3]) * 0.5;
-                extent += std::abs(m) * (local[col + 3] - local[col]) * 0.5;
-            }
-            bounds[row] = center - extent;
-            bounds[row + 3] = center + extent;
-        }
-
-        const bool is_global = (v.shape == "global");
-        std::uint32_t min_x = 0, min_y = 0, max_x = grid.width, max_y = grid.height;
-        std::uint32_t min_z = 0, max_z = grid.depth;
-        if (!is_global) {
-            int planes = 63;
-            double ndc_min_x = std::numeric_limits<double>::infinity();
-            double ndc_min_y = std::numeric_limits<double>::infinity();
-            double ndc_max_x = -std::numeric_limits<double>::infinity();
-            double ndc_max_y = -std::numeric_limits<double>::infinity();
-            double near_d = std::numeric_limits<double>::infinity();
-            double far_d = -std::numeric_limits<double>::infinity();
-            bool full_screen = false;
-            const bool radial = fog.ray_distance_sampling && !camera.orthographic;
-            for (int corner = 0; corner < 8; ++corner) {
-                const double x = bounds[(corner & 1) ? 3 : 0];
-                const double y = bounds[(corner & 2) ? 4 : 1];
-                const double z = bounds[(corner & 4) ? 5 : 2];
-                const double cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
-                const double cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
-                const double cz = vp[2] * x + vp[6] * y + vp[10] * z + vp[14];
-                const double cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
-                const double eps = 1e-5 * (std::max)(1.0, std::abs(cw));
-                if (cx >= -cw - eps)
-                    planes &= ~1;
-                if (cx <= cw + eps)
-                    planes &= ~2;
-                if (cy >= -cw - eps)
-                    planes &= ~4;
-                if (cy <= cw + eps)
-                    planes &= ~8;
-                if (cz >= -eps)
-                    planes &= ~16;
-                if (cz <= cw + eps)
-                    planes &= ~32;
-                if (cw <= 1e-5) {
-                    full_screen = true;
-                } else {
-                    ndc_min_x = (std::min)(ndc_min_x, cx / cw);
-                    ndc_max_x = (std::max)(ndc_max_x, cx / cw);
-                    ndc_min_y = (std::min)(ndc_min_y, cy / cw);
-                    ndc_max_y = (std::max)(ndc_max_y, cy / cw);
-                }
-                const double depth =
-                    radial ? std::hypot(x - cam_world[12], y - cam_world[13], z - cam_world[14])
-                           : view[2] * x + view[6] * y + view[10] * z + view[14];
-                near_d = (std::min)(near_d, depth);
-                far_d = (std::max)(far_d, depth);
-            }
-            if (planes != 0)
-                continue;
-            if (radial) {
-                double d2 = 0.0;
-                for (int i = 0; i < 3; ++i) {
-                    const double d = (std::max)({bounds[i] - cam_world[12 + i], 0.0,
-                                                 cam_world[12 + i] - bounds[i + 3]});
-                    d2 += d * d;
-                }
-                near_d = std::sqrt(d2);
-            }
-            if (near_d > grid.far_depth + 1e-5 || far_d < grid.near_depth - 1e-5 ||
-                near_d > fog.max_distance + 1e-5) {
-                continue;
-            }
-            const auto clamp_u = [](double val, std::uint32_t hi) -> std::uint32_t {
-                if (val <= 0.0)
-                    return 0u;
-                const auto u = static_cast<std::uint32_t>(val);
-                return (std::min)(u, hi);
-            };
-            min_x = full_screen ? 0u
-                                : clamp_u(std::floor((ndc_min_x + 1.0) * 0.5 * grid.target_width /
-                                                     grid.tile_size) -
-                                              1.0,
-                                          grid.width);
-            max_x = full_screen ? grid.width
-                                : clamp_u(std::ceil((ndc_max_x + 1.0) * 0.5 * grid.target_width /
-                                                    grid.tile_size) +
-                                              1.0,
-                                          grid.width);
-            min_y = full_screen ? 0u
-                                : clamp_u(std::floor((1.0 - ndc_max_y) * 0.5 * grid.target_height /
-                                                     grid.tile_size) -
-                                              1.0,
-                                          grid.height);
-            max_y = full_screen ? grid.height
-                                : clamp_u(std::ceil((1.0 - ndc_min_y) * 0.5 * grid.target_height /
-                                                    grid.tile_size) +
-                                              1.0,
-                                          grid.height);
-            min_z = clamp_u(std::floor(view_depth_to_volume_slice(fog, grid, near_d)) - 1.0,
-                            grid.depth);
-            max_z =
-                clamp_u(std::ceil(view_depth_to_volume_slice(fog, grid, far_d)) + 1.0, grid.depth);
-        }
-
-        const std::size_t start =
-            static_cast<std::size_t>(1u + relevant++ * kVectorsPerVolume) * 4u;
-        for (int row = 0; row < 3; ++row) {
-            for (int col = 0; col < 4; ++col) {
-                packed[start + row * 4 + col] = inv[col * 4 + row];
-            }
-        }
-        packed[start + 12] = static_cast<float>(v.density);
-        packed[start + 13] = static_cast<float>(v.max_density);
-        packed[start + 14] = static_cast<float>(v.edge_fade);
-        packed[start + 15] = v.shape == "box"         ? 0.0f
-                             : v.shape == "ellipsoid" ? 1.0f
-                             : v.shape == "custom"    ? 2.0f
-                                                      : 3.0f;
-        packed[start + 16] = v.albedo.r;
-        packed[start + 17] = v.albedo.g;
-        packed[start + 18] = v.albedo.b;
-        packed[start + 19] = static_cast<float>(v.height);
-        for (int i = 0; i < 3; ++i) {
-            packed[start + 20 + i] = static_cast<float>((local[i] + local[i + 3]) * 0.5);
-            packed[start + 24 + i] = static_cast<float>((local[i + 3] - local[i]) * 0.5);
-        }
-        packed[start + 23] = static_cast<float>(v.height_falloff);
-        packed[start + 27] = static_cast<float>(v.density_source_id);
-        packed[start + 28] = static_cast<float>(min_x);
-        packed[start + 29] = static_cast<float>(min_y);
-        packed[start + 30] = static_cast<float>(max_x);
-        packed[start + 31] = static_cast<float>(max_y);
-        packed[start + 32] = static_cast<float>(v.density_uniform_offset);
-        packed[start + 33] = static_cast<float>(min_z);
-        packed[start + 34] = static_cast<float>(max_z);
+        block[19] = static_cast<float>(v.height);
+        block[23] = static_cast<float>(v.height_falloff);
+        block[27] = static_cast<float>(v.density_source_id);
+        block[28] = static_cast<float>(global ? 0.0 : spatial.min_x);
+        block[29] = static_cast<float>(global ? 0.0 : spatial.min_y);
+        block[30] = static_cast<float>(global ? grid.width : spatial.max_x);
+        block[31] = static_cast<float>(global ? grid.height : spatial.max_y);
+        block[32] = static_cast<float>(v.density_uniform_offset);
+        block[33] = static_cast<float>(global ? 0.0 : spatial.min_z);
+        block[34] = static_cast<float>(global ? grid.depth : spatial.max_z);
         if (v.mask_slot > 0) {
-            packed[start + 36] = v.density_mask_tiling.x;
-            packed[start + 37] = v.density_mask_tiling.y;
-            packed[start + 38] = v.density_mask_tiling.z;
-            packed[start + 39] = static_cast<float>(v.mask_slot);
-            packed[start + 40] = v.density_mask_offset.x;
-            packed[start + 41] = v.density_mask_offset.y;
-            packed[start + 42] = v.density_mask_offset.z;
-        }
-        packed[start + 44] = v.has_distance_fade ? static_cast<float>(v.distance_fade[0]) : 0.0f;
-        packed[start + 45] = v.has_distance_fade ? static_cast<float>(v.distance_fade[1]) : 0.0f;
-        packed[start + 46] = v.has_distance_fade ? 1.0f : 0.0f;
-        packed[start + 47] = static_cast<float>(blend_idx);
-        if (v.density_uniform_float_count > 0 && v.density_write_uniforms) {
-            const std::size_t base = static_cast<std::size_t>(v.density_uniform_offset) * 4u;
-            if (base + v.density_uniform_float_count <= packed.size()) {
-                v.density_write_uniforms(&packed[base], v.density_uniform_float_count);
+            // Mask tiling and offset scroll like density-source uniforms: history blends.
+            for (std::size_t i = 0; i < 3; ++i) {
+                uniforms_changed = uniforms_changed || held.mask[i] != view.mask_tiling[i] ||
+                                   held.mask[i + 3] != view.mask_offset[i];
+                held.mask[i] = view.mask_tiling[i];
+                held.mask[i + 3] = view.mask_offset[i];
+                block[36 + i] = static_cast<float>(view.mask_tiling[i]);
+                block[40 + i] = static_cast<float>(view.mask_offset[i]);
             }
+            block[39] = static_cast<float>(v.mask_slot);
+        }
+        if (v.has_distance_fade) {
+            block[44] = static_cast<float>(v.distance_fade[0]);
+            block[45] = static_cast<float>(v.distance_fade[1]);
+            block[46] = 1.0f;
+        }
+        block[47] = static_cast<float>(blend);
+        if (v.density_uniform_float_count > 0 && v.density_write_uniforms) {
+            std::vector<float> uniforms(v.density_uniform_float_count,
+                                        std::numeric_limits<float>::quiet_NaN());
+            v.density_write_uniforms(uniforms.data(), uniforms.size());
+            if (!std::ranges::all_of(uniforms, [](float value) { return std::isfinite(value); }))
+                throw js::NamedError(
+                    "RangeError",
+                    "Fog volume density uniforms must be completely filled with finite values.");
+            uniforms_changed = uniforms_changed || held.uniforms != uniforms;
+            std::ranges::copy(uniforms, packed.begin() + v.density_uniform_offset * 4);
+            held.uniforms = std::move(uniforms);
         }
     }
+    if (!std::isfinite(total_maximum) || total_maximum > fog.max_density * (1.0 + 1e-12))
+        throw js::NamedError("RangeError",
+                             "Enabled fog volume maxima exceed fog.maxDensity; increase the "
+                             "integration's explicit safety ceiling.");
+    packed[0] = static_cast<float>(state.relevant);
+    // Distance fades measure from the integration camera.
+    std::copy_n(state.camera.world.begin() + 12, 3, packed.begin() + 1);
+    return reset || (uniforms_changed && different_albedos);
+}
 
-    packed[0] = static_cast<float>(relevant);
-    packed[1] = cam_world[12];
-    packed[2] = cam_world[13];
-    packed[3] = cam_world[14];
+/** This frame's volumes, packed once a frame, and what the fog then has to integrate. */
+[[nodiscard]] inline FogTransferMode advance_fog_volumes(VolumetricFogCpuState& cpu,
+                                                         const VolumetricFogRecord& fog,
+                                                         const Engine& engine,
+                                                         const CameraRecord& camera,
+                                                         const VolumetricFogGrid& grid) {
+    if (!fog.volumes_enabled)
+        return FogTransferMode::medium;
+    const bool ready = std::exchange(cpu.volumes.packed_ahead, false) &&
+                       cpu.volumes.camera.identity == &camera && cpu.volumes.grid == grid;
+    if (!ready && pack_fog_volumes(cpu.volumes, cpu.volumes_data, fog, engine, camera, grid))
+        cpu.temporal_reset = true;
+    return cpu.volumes.relevant > 0     ? FogTransferMode::medium
+           : fog.emission_field_enabled ? FogTransferMode::emission
+                                        : FogTransferMode::none;
+}
+
+/** The strength opaque surfaces attenuate the sun by this frame: none before a map, or without a medium. */
+[[nodiscard]] inline float fog_self_shadow_surface_strength(VolumetricFogCpuState& cpu,
+                                                            const VolumetricFogRecord& fog,
+                                                            const Engine& engine) {
+    if (!cpu.self_shadow_surface_ready || !fog.enabled || fog.disposed ||
+        fog.self_shadow_strength == 0.0)
+        return 0.0f;
+    if (fog.volumes_enabled && cpu.volumes.grid) {
+        // The frame that marched the map packed the volumes through this camera and target.
+        const auto& camera = *static_cast<const CameraRecord*>(cpu.volumes.camera.identity);
+        const VolumetricFogGrid grid = make_volumetric_fog_grid(
+            fog, camera, cpu.volumes.grid->target_width, cpu.volumes.grid->target_height);
+        const FogTransferMode mode = advance_fog_volumes(cpu, fog, engine, camera, grid);
+        cpu.volumes.packed_ahead = true;
+        if (mode != FogTransferMode::medium)
+            return 0.0f;
+    }
+    return static_cast<float>(fog.self_shadow_strength);
+}
+
+/** A frame the fog composites nothing: its history is dropped and dust has no volume to read. */
+inline void interrupt_volumetric_fog(VolumetricFogCpuState& cpu) {
+    cpu.temporal_reset = true;
+    cpu.transfers = false;
 }
 
 /** What the volume holds that no uniform of it shows: the redraws of each shadow map, by generator, and the cookies' versions. */
@@ -1028,6 +993,11 @@ struct VolumetricFogFrameInputs {
 };
 
 struct VolumetricFogFramePrep {
+    FogTransferMode transfer_mode = FogTransferMode::medium;
+    /** The fog composites this frame. */
+    bool composites = true;
+    /** The medium is injected, before the volume is integrated. */
+    [[nodiscard]] bool injects() const noexcept { return transfer_mode == FogTransferMode::medium; }
     std::optional<ShadowGeneratorHandle> sun_shadow{};
     bool reset = false;
     /** The selected lights' block differs from the one uploaded. */
@@ -1125,8 +1095,8 @@ advance_fog_lights(VolumetricFogLightHistory& history, std::vector<float>& data,
     pack_fog_light_sources(history.sources, sources, engine, scene);
     const std::vector<double>& raw = history.sources;
     const bool phase_free = fog.phase_free();
-    bool restart = fog.clustered_lights_enabled &&
-                   advance_fog_clustered_lights(history, fog, engine, scene);
+    bool restart =
+        fog.clustered_lights_enabled && advance_fog_clustered_lights(history, fog, engine, scene);
 
     // Moving or recoloured cookies inject again but keep the history; added,
     // removed or copied ones restart it.
@@ -1141,17 +1111,16 @@ advance_fog_lights(VolumetricFogLightHistory& history, std::vector<float>& data,
         const std::size_t lane = i % 16u;
         // Phase-free history holds no direction: the phase is applied at integration.
         const bool blends = phase_free && lane >= 8 && lane <= 10;
-        restart = restart ||
-                  (!blends && (history.raw.size() != raw.size() || history.raw[i] != raw[i]));
+        restart =
+            restart || (!blends && (history.raw.size() != raw.size() || history.raw[i] != raw[i]));
         data[i + 4u] =
             static_cast<float>(raw[i] * (fog_light_radiance_lane(lane) ? radiance_scale : 1.0));
     }
     history.raw = raw;
 
     const std::array<double, 10> medium{
-        fog.anisotropy,         fog.density,  fog.height,
-        fog.height_falloff,     fog.albedo.r, fog.albedo.g,
-        fog.albedo.b,           fog.ambient_radiance.r,
+        fog.anisotropy,         fog.density,           fog.height,   fog.height_falloff,
+        fog.albedo.r,           fog.albedo.g,          fog.albedo.b, fog.ambient_radiance.r,
         fog.ambient_radiance.g, fog.ambient_radiance.b};
     restart = restart || history.medium != medium;
     history.medium = medium;
@@ -1159,8 +1128,8 @@ advance_fog_lights(VolumetricFogLightHistory& history, std::vector<float>& data,
     std::vector<std::uint64_t> revisions(sources.size(), 0u);
     for (std::size_t i = 0; i < sources.size(); ++i) {
         const LightRecord* const light = handle_find(engine.lights, sources[i].light);
-        const bool lit = raw[i * 16u + 4u] > 0.0 || raw[i * 16u + 5u] > 0.0 ||
-                         raw[i * 16u + 6u] > 0.0;
+        const bool lit =
+            raw[i * 16u + 4u] > 0.0 || raw[i * 16u + 5u] > 0.0 || raw[i * 16u + 6u] > 0.0;
         if (light && lit && sources[i].shadows && fog.shadows_enabled &&
             light->shadow_generator.value < inputs.shadow_revisions.size())
             revisions[i] = inputs.shadow_revisions[light->shadow_generator.value];
@@ -1189,19 +1158,26 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
                              const VolumetricFogGrid& grid, const VolumetricFogFrameInputs& inputs,
                              UploadMask&& upload_mask) {
     VolumetricFogFramePrep prep{};
+    prep.transfer_mode = advance_fog_volumes(cpu, fog, engine, camera, grid);
+    if (prep.transfer_mode == FogTransferMode::none && !fog.far_field_enabled) {
+        prep.composites = false;
+        interrupt_volumetric_fog(cpu);
+        return prep;
+    }
+    cpu.transfers = prep.transfer_mode != FogTransferMode::none;
     const double radiance_scale = compute_volumetric_fog_radiance_scale(fog, engine, scene, grid);
     if (fog.temporal_reprojection && radiance_scale > cpu.radiance_scale) {
         cpu.temporal_reset = true;
     }
-    if (fog.uses_selected_lights()) {
+    if (prep.injects() && fog.uses_selected_lights()) {
         const VolumetricFogLightChange lights =
             advance_fog_lights(cpu.lights, cpu.selected_lights_data, fog, engine, scene, camera,
                                radiance_scale, inputs);
         prep.lighting_changed = lights.changed;
         cpu.temporal_reset = cpu.temporal_reset || lights.restart;
     }
-    prep.reset = cpu.temporal_reset;
-    cpu.temporal_reset = false;
+    prep.reset = prep.injects() && cpu.temporal_reset;
+    cpu.temporal_reset = !prep.injects();
 
     if (fog.sun && fog.sun->value < engine.lights.size()) {
         const LightRecord& sun = engine.lights[fog.sun->value];
@@ -1215,7 +1191,7 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
     const double previous_radiance_scale =
         (first_frame && fog.pre_render_frames > 0u) ? radiance_scale : cpu.radiance_scale;
     pack_fog_params(cpu.params_data, fog, engine, scene, camera, grid, radiance_scale,
-                    previous_radiance_scale, prep.sun_shadow.has_value());
+                    previous_radiance_scale, prep.sun_shadow.has_value(), prep.transfer_mode);
     cpu.radiance_scale = radiance_scale;
 
     prep.params_changed = !cpu.params_initialized;
@@ -1246,12 +1222,12 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
     const bool sun_shadow_changed = cpu.shadow_revision != sun_revision;
     cpu.shadow_revision = sun_revision;
     // The strength is applied at injection.
-    const bool transport_changed =
-        fog.self_shadow_enabled && cpu.self_shadow_strength != fog.self_shadow_strength;
-    if (fog.self_shadow_enabled)
+    const bool transport_changed = prep.injects() && fog.self_shadow_enabled &&
+                                   cpu.self_shadow_strength != fog.self_shadow_strength;
+    if (prep.injects() && fog.self_shadow_enabled)
         cpu.self_shadow_strength = fog.self_shadow_strength;
 
-    if (fog.uses_selected_lights()) {
+    if (prep.injects() && fog.uses_selected_lights()) {
         prep.lights_upload = commit_block(cpu.selected_lights_data, cpu.uploaded_selected_lights,
                                           cpu.selected_lights_initialized);
         prep.lighting_changed = prep.lighting_changed || prep.lights_upload;
@@ -1263,11 +1239,16 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
                          cpu.cluster_control_initialized);
     }
     if (!fog.volumes_enabled && fog.density_uniform_float_count > 0) {
-        cpu.density_uniforms_data.assign(fog.density_uniform_float_count, 0.0f);
+        cpu.density_uniforms_data.assign(fog.density_uniform_float_count,
+                                         std::numeric_limits<float>::quiet_NaN());
         if (fog.density_write_uniforms) {
             fog.density_write_uniforms(cpu.density_uniforms_data.data(),
                                        fog.density_uniform_float_count);
         }
+        for (std::size_t i = 0; i < cpu.density_uniforms_data.size(); ++i)
+            if (!std::isfinite(cpu.density_uniforms_data[i]))
+                throw js::NamedError("RangeError", "Volumetric fog: densitySource uniform[" +
+                                                       std::to_string(i) + "] must be finite.");
         prep.density_uniforms_changed =
             commit_block(cpu.density_uniforms_data, cpu.uploaded_density_uniforms,
                          cpu.density_uniforms_initialized);
@@ -1303,7 +1284,7 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
             // Phase-free history blends the map's refreshes through reprojection.
             history_changed = history_changed || !phase_free;
         }
-        prep.reset = prep.reset || history_changed;
+        prep.reset = prep.reset || (prep.injects() && history_changed);
     }
     if (fog.color_field_enabled && fog.color_field_uniform_float_count > 0) {
         cpu.color_field_data.assign(fog.color_field_uniform_float_count, 0.0f);
@@ -1323,8 +1304,7 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
         prep.emission_field_changed = commit_block(
             cpu.emission_field_data, cpu.uploaded_emission_field, cpu.emission_field_initialized);
     }
-    if (fog.volumes_enabled) {
-        pack_fog_volumes(cpu.volumes_data, fog, engine, camera, grid);
+    if (prep.injects() && fog.volumes_enabled) {
         prep.volumes_changed =
             commit_block(cpu.volumes_data, cpu.uploaded_volumes, cpu.volumes_initialized);
         if (sync_volumetric_fog_volume_masks(cpu, fog, engine, upload_mask)) {
@@ -1332,16 +1312,41 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
         }
     }
 
-    const bool changed = prep.params_changed || prep.lighting_changed || prep.clustered_changed ||
-                         prep.density_uniforms_changed || prep.env_sh_changed ||
-                         prep.shadow_controls_changed || prep.color_field_changed ||
-                         prep.emission_field_changed || prep.volumes_changed || prep.reset ||
-                         sun_shadow_changed || transport_changed;
+    // Without a medium the volume holds the emission alone.
+    const bool medium_changed =
+        prep.injects() &&
+        (prep.lighting_changed || prep.clustered_changed || prep.density_uniforms_changed ||
+         prep.env_sh_changed || prep.shadow_controls_changed || prep.color_field_changed ||
+         prep.volumes_changed || prep.reset || transport_changed);
+    const bool changed =
+        prep.params_changed || prep.emission_field_changed || medium_changed || sun_shadow_changed;
     cpu.stable_frames = first_frame ? (radiance_scale != 1.0 ? 0u : fog.pre_render_frames)
                                     : (changed ? 0u : cpu.stable_frames + 1u);
     const std::uint32_t phase_count = fog.ray_distance_sampling ? 7u : 8u;
-    prep.run_volume = changed || cpu.stable_frames < fog_reuse_frames(fog, phase_count);
+    prep.run_volume =
+        prep.transfer_mode != FogTransferMode::none &&
+        (changed || (prep.injects() && cpu.stable_frames < fog_reuse_frames(fog, phase_count)));
     return prep;
+}
+
+/**
+ * The parameters a frame that keeps the volume uploads, from this float on: the
+ * analytic suffix alone, or all of them where nothing local is integrated.
+ */
+[[nodiscard]] inline std::optional<std::size_t>
+fog_kept_volume_upload(VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog,
+                       const VolumetricFogFramePrep& prep) {
+    if (!fog.far_field_enabled)
+        return std::nullopt;
+    const bool local = prep.transfer_mode != FogTransferMode::none;
+    const std::size_t begin = !local && prep.params_changed ? 0u : 56u;
+    const auto packed = std::span{cpu.params_data}.subspan(begin);
+    const auto uploaded = std::span{cpu.uploaded_params}.subspan(begin);
+    if (cpu.params_initialized && std::ranges::equal(packed, uploaded))
+        return std::nullopt;
+    std::ranges::copy(packed, uploaded.begin());
+    cpu.params_initialized = true;
+    return begin;
 }
 
 struct VolumetricFogSelfShadowPrep {
@@ -1376,6 +1381,39 @@ prepare_volumetric_fog_self_shadow(VolumetricFogCpuState& cpu, const VolumetricF
 inline constexpr std::uint32_t kFogDustMaxMotes = 16777216u;
 inline constexpr std::uint32_t kFogDustRow = 65536u;
 inline constexpr std::uint32_t kFogDustCapacityStep = 65536u;
+
+/** The motes the visible buffer holds for `count`: whole steps, up to what one storage binding reaches. */
+[[nodiscard]] inline std::uint32_t fog_dust_capacity(std::uint32_t count, const Engine& engine) {
+    constexpr double kBytesPerMote = 16.0;
+    const GpuSupportedLimits limits = gpu_required_limits(engine.options.required_limits);
+    const double limit = std::floor(
+        (std::min)(limits.max_storage_buffer_binding_size, limits.max_buffer_size) / kBytesPerMote);
+    const double steps = std::ceil(static_cast<double>(count) / kFogDustCapacityStep);
+    return static_cast<std::uint32_t>((std::min)(steps * kFogDustCapacityStep, limit));
+}
+
+/** Drops what the backend holds of the disposed fogs, and of the dust that is retired or reads one. */
+template <class Instances, class DustInstances>
+inline void release_disposed_volumetric_fogs(Instances& instances, DustInstances& dust_instances,
+                                             const Engine& engine) {
+    const auto live = [&](VolumetricFogHandle handle) {
+        const VolumetricFogRecord* const fog = handle_find(engine.volumetric_fogs, handle);
+        return fog && !fog->disposed;
+    };
+    for (std::size_t index = 0; index < instances.size(); ++index) {
+        auto& instance = instances[index];
+        if (instance.program_id != invalid_handle &&
+            !live(VolumetricFogHandle{static_cast<std::uint32_t>(index)}))
+            instance = {};
+    }
+    std::erase_if(dust_instances, [&](const auto& entry) {
+        const FrameTaskRecord* const task =
+            handle_find(engine.frame_tasks, TaskHandle{entry.first});
+        return !task || task->disposed || task->slot_retired ||
+               task->kind != FrameTaskKind::volumetric_fog_dust ||
+               !live(task->volumetric_fog_dust.fog);
+    });
+}
 
 struct VolumetricFogDustCpuState {
     std::array<double, 3> drift_offset{0.0, 0.0, 0.0};
