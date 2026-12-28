@@ -905,9 +905,8 @@ struct DawnShadowGroupKey {
             return left.layout < right.layout;
         return std::lexicographical_compare(
             left.generators.begin(), left.generators.end(), right.generators.begin(),
-            right.generators.end(), [](ShadowGeneratorHandle a, ShadowGeneratorHandle b) {
-                return a.value < b.value;
-            });
+            right.generators.end(),
+            [](ShadowGeneratorHandle a, ShadowGeneratorHandle b) { return a.value < b.value; });
     }
 };
 #endif

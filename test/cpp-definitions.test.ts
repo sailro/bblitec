@@ -173,7 +173,10 @@ test("the compute texture helpers have one definition across the units that call
                     count +
                     [
                         ...text.matchAll(
-                            new RegExp(`\\w (?:sky_)?${helper}\\([^;{]*\\) \\{`, "g"),
+                            new RegExp(
+                                `\\w (?:sky_)?${helper}\\([^;{]*\\) \\{`,
+                                "g",
+                            ),
                         ),
                     ].length,
                 0,
