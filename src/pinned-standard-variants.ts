@@ -2246,10 +2246,7 @@ inline bool standard_variant_skeleton(const StandardVariantEntry& variant) {
     // reads, so a channel and its feature bit cannot disagree about whether
     // the slot carries a texture.
     const uvTransform = options.uvTransform
-        ? lowerStandardUvTransformWriter(context, {
-              presence: standardFeatureRecordSources,
-              coordIndex: standardFeatureRecordSources,
-          })
+        ? lowerStandardUvTransformWriter(context)
         : undefined;
     // Spliced onto the end of the preceding comment line rather than onto a
     // line of its own: an empty branch on its own line still emits the line,
