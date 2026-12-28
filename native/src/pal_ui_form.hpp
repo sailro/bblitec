@@ -315,7 +315,8 @@ private:
     std::vector<Raised> chain_;
 };
 
-class UiControlArrowDecorator final : public Rml::Decorator {
+class UiControlArrowDecorator final : public UiElementDataDecorator<UiControlArrowDecorator> {
+    friend UiElementDataDecorator<UiControlArrowDecorator>;
     bool solid;
     struct Data {
         /** The solid arrow's triangle. */
@@ -348,12 +349,6 @@ class UiControlArrowDecorator final : public Rml::Decorator {
 
 public:
     explicit UiControlArrowDecorator(bool solid) : solid(solid) {}
-    Rml::DecoratorDataHandle GenerateElementData(Rml::Element*, Rml::BoxArea) const override {
-        return reinterpret_cast<Rml::DecoratorDataHandle>(new Data{});
-    }
-    void ReleaseElementData(Rml::DecoratorDataHandle handle) const override {
-        delete reinterpret_cast<Data*>(handle);
-    }
     void RenderElement(Rml::Element* element, Rml::DecoratorDataHandle handle) const override {
         auto& data = *reinterpret_cast<Data*>(handle);
         const auto size = element->GetBox().GetSize(Rml::BoxArea::Content);
@@ -413,7 +408,8 @@ public:
  * its light or dark image, the pressed one while the button is active, drawn over the button's
  * square content box at the pixel grid.
  */
-class UiSearchCancelDecorator final : public Rml::Decorator {
+class UiSearchCancelDecorator final : public UiElementDataDecorator<UiSearchCancelDecorator> {
+    friend UiElementDataDecorator<UiSearchCancelDecorator>;
     const UiControlSchemeProperties& properties;
     struct Data {
         UiPixelQuad quad;
@@ -428,12 +424,6 @@ class UiSearchCancelDecorator final : public Rml::Decorator {
 public:
     explicit UiSearchCancelDecorator(const UiControlSchemeProperties& properties)
         : properties(properties) {}
-    Rml::DecoratorDataHandle GenerateElementData(Rml::Element*, Rml::BoxArea) const override {
-        return reinterpret_cast<Rml::DecoratorDataHandle>(new Data{});
-    }
-    void ReleaseElementData(Rml::DecoratorDataHandle handle) const override {
-        delete reinterpret_cast<Data*>(handle);
-    }
     void RenderElement(Rml::Element* element, Rml::DecoratorDataHandle handle) const override {
         auto& data = *reinterpret_cast<Data*>(handle);
         const auto size = element->GetBox().GetSize(Rml::BoxArea::Content);

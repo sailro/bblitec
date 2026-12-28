@@ -113,12 +113,40 @@ private:
 };
 #endif
 
+#if BBLITE_HAS_AUDIO_MEDIA_STREAM || BBLITE_HAS_AUDIO_ANALYSER
+/** Inserts a node the context pulls on every quantum, connected or not. */
+AudioNodeHandle insert_pulled_node(AudioContextHandle context, ContextRecord& record,
+                                   std::shared_ptr<AudioNodeRecord> value) {
+    const auto node = value->node;
+    auto handle = insert_node(context, record, std::move(value));
+    record.context->addAutomaticPullNode(node);
+    record.graph.at(node.get()).automatic_pull = true;
+    return handle;
+}
+#endif
+
 #if BBLITE_HAS_AUDIO_ANALYSER
 std::shared_ptr<lab::AnalyserNode> require_analyser(AudioNodeHandle node) {
     auto analyser = std::dynamic_pointer_cast<lab::AnalyserNode>(require_node(node));
     if (!analyser)
         throw std::runtime_error("Audio node is not an analyser.");
     return analyser;
+}
+
+/** Fills `out` through `values` with the reader of `data`, as far as the node holds samples. */
+template <typename Values, typename Out, typename Frequency, typename TimeDomain>
+void read_analyser(AudioNodeHandle node, AnalyserData data, Values& values, Out& out,
+                   const Frequency& frequency, const TimeDomain& time_domain) {
+    const auto analyser = require_analyser(node);
+    const bool bins = data == AnalyserData::Frequency;
+    values.assign(std::min(out.size(), bins ? analyser->frequencyBinCount() : analyser->fftSize()),
+                  0);
+    if (bins)
+        frequency(*analyser, values);
+    else
+        time_domain(*analyser, values);
+    for (std::size_t index = 0; index < values.size(); ++index)
+        out.store(index, values[index]);
 }
 #else
 [[noreturn]] void analysers_absent() {
@@ -148,11 +176,7 @@ AudioNodeHandle audio_create_media_stream_destination(AudioContextHandle context
     js::Array<MediaStreamTrackHandle> tracks;
     tracks.push_back(create_media_stream_track("audio", tap));
     value->stream = create_media_stream(tracks);
-    const auto node = value->node;
-    auto handle = insert_node(context, record, std::move(value));
-    record.context->addAutomaticPullNode(node);
-    record.graph.at(node.get()).automatic_pull = true;
-    return handle;
+    return insert_pulled_node(context, record, std::move(value));
 #else
     (void)context;
     throw std::runtime_error("Media stream audio support was not compiled.");
@@ -230,11 +254,7 @@ AudioNodeHandle audio_create_analyser(AudioContextHandle context) {
     // defaults are Web Audio's.
     value->node = std::make_shared<lab::AnalyserNode>(*record.context, 2048);
     value->analyser_scratch = std::make_unique<AudioAnalyserScratch>();
-    const auto node = value->node;
-    auto handle = insert_node(context, record, std::move(value));
-    record.context->addAutomaticPullNode(node);
-    record.graph.at(node.get()).automatic_pull = true;
-    return handle;
+    return insert_pulled_node(context, record, std::move(value));
 #else
     (void)context;
     analysers_absent();
@@ -317,17 +337,10 @@ void audio_set_analyser_property(AudioNodeHandle node, AnalyserProperty property
 void audio_analyser_byte_data(AudioNodeHandle node, AnalyserData data,
                               js::TypedArray<std::uint8_t> out) {
 #if BBLITE_HAS_AUDIO_ANALYSER
-    const auto analyser = require_analyser(node);
-    const std::size_t held =
-        data == AnalyserData::Frequency ? analyser->frequencyBinCount() : analyser->fftSize();
-    auto& values = node.ownership->analyser_scratch->bytes;
-    values.assign(std::min(out.size(), held), 0);
-    if (data == AnalyserData::Frequency)
-        analyser->getByteFrequencyData(values);
-    else
-        analyser->getByteTimeDomainData(values);
-    for (std::size_t index = 0; index < values.size(); ++index)
-        out.store(index, values[index]);
+    read_analyser(
+        node, data, node.ownership->analyser_scratch->bytes, out,
+        [](auto& analyser, auto& values) { analyser.getByteFrequencyData(values); },
+        [](auto& analyser, auto& values) { analyser.getByteTimeDomainData(values); });
 #else
     (void)node;
     (void)data;
@@ -338,17 +351,10 @@ void audio_analyser_byte_data(AudioNodeHandle node, AnalyserData data,
 
 void audio_analyser_float_data(AudioNodeHandle node, AnalyserData data, js::F32Array out) {
 #if BBLITE_HAS_AUDIO_ANALYSER
-    const auto analyser = require_analyser(node);
-    const std::size_t held =
-        data == AnalyserData::Frequency ? analyser->frequencyBinCount() : analyser->fftSize();
-    auto& values = node.ownership->analyser_scratch->floats;
-    values.assign(std::min(out.size(), held), 0.0f);
-    if (data == AnalyserData::Frequency)
-        analyser->getFloatFrequencyData(values);
-    else
-        analyser->getFloatTimeDomainData(values);
-    for (std::size_t index = 0; index < values.size(); ++index)
-        out.store(index, values[index]);
+    read_analyser(
+        node, data, node.ownership->analyser_scratch->floats, out,
+        [](auto& analyser, auto& values) { analyser.getFloatFrequencyData(values); },
+        [](auto& analyser, auto& values) { analyser.getFloatTimeDomainData(values); });
 #else
     (void)node;
     (void)data;

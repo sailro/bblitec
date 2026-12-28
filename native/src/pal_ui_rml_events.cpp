@@ -245,42 +245,15 @@ bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots,
                                        const std::vector<Rml::Element*>* self_elements,
                                        bool include_scheme) {
     bool changed = false;
-    const auto visit = [&](const auto& self, Rml::Element& element) -> void {
+    // Internal controls inherit the variables but are not scroll owners.
+    visit_ui_elements(*document, roots, self_elements, false, [&](Rml::Element& element) {
         if (sync_ui_scrollbar_element(element, scrollbar_properties)) {
             has_styled_scrollbars = true;
             changed = true;
         }
         if (include_scheme)
             changed = sync_ui_control_scheme_element(element, control_scheme_properties) || changed;
-        // Internal controls inherit the variables but are not scroll owners.
-        for (int index = 0; index < element.GetNumChildren(); ++index) {
-            auto* child = element.GetChild(index);
-            if (!rmlui_dynamic_cast<Rml::ElementText*>(child))
-                self(self, *child);
-        }
-    };
-    if (roots || self_elements) {
-        if (roots) {
-            for (Rml::Element* root : *roots)
-                if (root)
-                    visit(visit, *root);
-        }
-        if (self_elements) {
-            for (Rml::Element* element : *self_elements) {
-                if (!element)
-                    continue;
-                if (sync_ui_scrollbar_element(*element, scrollbar_properties)) {
-                    has_styled_scrollbars = true;
-                    changed = true;
-                }
-                if (include_scheme)
-                    changed = sync_ui_control_scheme_element(*element, control_scheme_properties) ||
-                              changed;
-            }
-        }
-    } else {
-        visit(visit, *document);
-    }
+    });
     return changed;
 }
 

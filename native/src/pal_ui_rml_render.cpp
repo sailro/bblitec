@@ -2188,15 +2188,17 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
         return canvas.value < runtime.projected_elements.size() &&
                !runtime.projected_elements[canvas.value].outline.empty();
     };
+    const auto outline_page = [&runtime] {
+        const auto page = runtime.render_interface.frame_bounds();
+        append_canvas_focus_outline(
+            runtime.render_interface.frame,
+            UiClientRect{static_cast<double>(page.Left()), static_cast<double>(page.Top()),
+                         static_cast<double>(page.Width()), static_cast<double>(page.Height())});
+    };
     if (runtime.engine.canvas_focused) {
         const auto& surface = runtime.engine.surface_canvas;
         if (!surface || !author_outline(*surface)) {
-            const auto page = runtime.render_interface.frame_bounds();
-            append_canvas_focus_outline(runtime.render_interface.frame,
-                                        UiClientRect{static_cast<double>(page.Left()),
-                                                     static_cast<double>(page.Top()),
-                                                     static_cast<double>(page.Width()),
-                                                     static_cast<double>(page.Height())});
+            outline_page();
         }
     } else if (runtime.engine.ui_focus_visible) {
         const auto focused = runtime.engine.ui_focused_element;
@@ -2205,12 +2207,7 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
             focused.value < runtime.projected_elements.size() && !author_outline(focused)) {
             const auto& surface = runtime.engine.surface_canvas;
             if (surface && focused == *surface) {
-                const auto page = runtime.render_interface.frame_bounds();
-                append_canvas_focus_outline(runtime.render_interface.frame,
-                                            UiClientRect{static_cast<double>(page.Left()),
-                                                         static_cast<double>(page.Top()),
-                                                         static_cast<double>(page.Width()),
-                                                         static_cast<double>(page.Height())});
+                outline_page();
             } else if (auto* element = runtime.projected_elements[focused.value].element) {
                 const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Content);
                 const auto origin = runtime.render_interface.frame_bounds().Position();

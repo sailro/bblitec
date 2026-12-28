@@ -1845,6 +1845,18 @@ struct UiRmlRuntime {
     std::string projected_attribute_value(std::string_view name,
                                           const std::string& source_value) const;
 
+    /** `visit(index)` for the element record at `index` and every one under it, in tree order. */
+    template <typename Visit>
+    void visit_element_records(std::uint32_t index, const Visit& visit) const {
+        if (index >= engine.ui_elements.size())
+            return;
+        visit(index);
+        for (const UiElementHandle child : engine.ui_elements[index].children)
+            visit_element_records(child.value, visit);
+        for (const UiElementHandle child : engine.ui_elements[index].markup_children)
+            visit_element_records(child.value, visit);
+    }
+
     template <typename Callback> void for_each_active_style_element(Callback&& callback) const {
         const auto visit = [&](auto&& self, UiElementHandle handle) -> void {
             const auto& record = handle_at(engine.ui_elements, handle);
@@ -2073,6 +2085,14 @@ struct UiRmlRuntime {
         return style_rule_selectors.at(rule_order)->matches(element, 0);
     }
 
+    /** Whether a cached rule's media holds and its selector matches `origin`. */
+    template <typename Rule>
+    bool cached_rule_matches(const Rule& rule, Rml::Element& origin) const {
+        return style_media_matches(rule.orientation, rule.viewport, rule.media) &&
+               (rule.simple_match.active ? rule.simple_match.matches(origin)
+                                         : style_rule_matches(&origin, rule.rule_order));
+    }
+
     template <typename Callback>
     std::size_t for_each_matching_style_rule(UiElementHandle handle, Callback&& callback,
                                              bool* external_inputs = nullptr) const {
@@ -2283,6 +2303,9 @@ struct UiRmlRuntime {
                             bool* inherited_decoration_changed = nullptr);
     bool update_element(UiElementHandle handle, bool force_style_recheck = true,
                         bool sync_children = true);
+    /** Projects the children of `handle` in order; whether one of them or their order changed. */
+    bool sync_projected_children(UiElementHandle handle, Rml::Element& raw,
+                                 bool force_style_recheck);
 
     /**
      * A face for SVG text: the file of the face the UI font engine resolves the family list to,

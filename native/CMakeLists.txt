@@ -384,6 +384,19 @@ include("${BBLITE_NATIVE_ROOT}/asset-deployment.cmake")
 
 include("${BBLITE_NATIVE_ROOT}/shader-deployment.cmake")
 
+# Maps every consumer configuration onto the one an install carries, whichever
+# it is, so a multi-config generator can generate all of them.
+function(bblite_map_imported_configurations target)
+    set_target_properties(
+        ${target}
+        PROPERTIES
+        MAP_IMPORTED_CONFIG_RELEASE "Release;MinSizeRel;RelWithDebInfo"
+        MAP_IMPORTED_CONFIG_RELWITHDEBINFO "RelWithDebInfo;Release;MinSizeRel"
+        MAP_IMPORTED_CONFIG_MINSIZEREL "MinSizeRel;Release;RelWithDebInfo"
+        MAP_IMPORTED_CONFIG_DEBUG "Debug;Release;MinSizeRel;RelWithDebInfo"
+    )
+endfunction()
+
 if(BBLITE_SDL_DIR)
     # find_package prefers a cached SDL3_DIR from an earlier
     # configure; pin it to the requested install so switching
@@ -401,18 +414,10 @@ if(BBLITE_SDL_DIR)
     # Not REQUIRED: the shared guard below is the one refusal, and its
     # message names both ways to fix a missing SDL3.
     find_package(SDL3 CONFIG QUIET NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH PATHS "${SDL3_DIR}")
-    # Trimmed installs carry a single configuration (MinSizeRel); map
-    # every consumer configuration onto whichever exists.
+    # Trimmed installs carry a single configuration (MinSizeRel).
     foreach(bblite_sdl_target SDL3::SDL3-static SDL3::SDL3-shared)
         if(TARGET ${bblite_sdl_target})
-            set_target_properties(
-                ${bblite_sdl_target}
-                PROPERTIES
-                MAP_IMPORTED_CONFIG_RELEASE "Release;MinSizeRel;RelWithDebInfo"
-                MAP_IMPORTED_CONFIG_RELWITHDEBINFO "RelWithDebInfo;Release;MinSizeRel"
-                MAP_IMPORTED_CONFIG_MINSIZEREL "MinSizeRel;Release;RelWithDebInfo"
-                MAP_IMPORTED_CONFIG_DEBUG "Debug;Release;MinSizeRel;RelWithDebInfo"
-            )
+            bblite_map_imported_configurations(${bblite_sdl_target})
         endif()
     endforeach()
 else()
@@ -479,16 +484,8 @@ if(BBLITE_DAWN_SOURCES)
     find_package(Threads REQUIRED)
     # Installed Dawn packages carry a single configuration (Release for
     # the shared differential-gate library, MinSizeRel for the minimal
-    # static one); map every consumer configuration onto whichever
-    # exists so multi-config generators can generate all of them.
-    set_target_properties(
-        dawn::webgpu_dawn
-        PROPERTIES
-        MAP_IMPORTED_CONFIG_RELEASE "Release;MinSizeRel;RelWithDebInfo"
-        MAP_IMPORTED_CONFIG_RELWITHDEBINFO "RelWithDebInfo;Release;MinSizeRel"
-        MAP_IMPORTED_CONFIG_MINSIZEREL "MinSizeRel;Release;RelWithDebInfo"
-        MAP_IMPORTED_CONFIG_DEBUG "Debug;Release;MinSizeRel;RelWithDebInfo"
-    )
+    # static one).
+    bblite_map_imported_configurations(dawn::webgpu_dawn)
     # The Dawn twins of the selected SDL_GPU units (derived above).
     target_sources(bblite_native PRIVATE ${BBLITE_DAWN_SOURCES})
     target_link_libraries(bblite_core INTERFACE dawn::webgpu_dawn)

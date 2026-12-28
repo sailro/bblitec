@@ -114,7 +114,15 @@ bool css_box_shadow_valid(std::string_view value) {
     return depth == 0;
 }
 
-std::string with_specified_custom_properties(std::string_view source) {
+/** The text that follows one declaration, or takes its place. */
+struct CssDeclarationRewrite {
+    std::string text;
+    bool replaces = false;
+};
+
+/** A declaration list or sheet with each declaration as `rewrite(name, value)` answers, if it does. */
+template <typename Rewrite>
+std::string rewrite_css_declarations(std::string_view source, const Rewrite& rewrite) {
     std::string result;
     std::size_t copied = 0;
     for_each_css_declaration(
@@ -123,19 +131,31 @@ std::string with_specified_custom_properties(std::string_view source) {
             const std::size_t colon = declaration.find(':');
             if (colon == std::string_view::npos)
                 return;
-            const auto name = trim_css_token(declaration.substr(0, colon));
-            if (!is_authored_custom_property(name))
+            const std::optional<CssDeclarationRewrite> change = rewrite(
+                trim_css_token(declaration.substr(0, colon)), declaration.substr(colon + 1));
+            if (!change)
                 return;
-            result += source.substr(copied, end - copied);
-            result += ';';
-            result += specified_custom_property(name);
-            result += ':';
-            result += specified_custom_value(std::string(declaration.substr(colon + 1)));
+            const std::size_t kept =
+                change->replaces ? static_cast<std::size_t>(declaration.data() - source.data())
+                                 : end;
+            result += source.substr(copied, kept - copied);
+            result += change->text;
             copied = end;
         },
         true);
     result += source.substr(copied);
     return result;
+}
+
+std::string with_specified_custom_properties(std::string_view source) {
+    return rewrite_css_declarations(
+        source,
+        [](std::string_view name, std::string_view value) -> std::optional<CssDeclarationRewrite> {
+            if (!is_authored_custom_property(name))
+                return std::nullopt;
+            return CssDeclarationRewrite{";" + specified_custom_property(name) + ":" +
+                                         specified_custom_value(std::string(value))};
+        });
 }
 
 /** Each background position as the two offsets its longhands take (`ui_background_offsets`). */
@@ -355,32 +375,23 @@ bool is_ui_motion_property(std::string_view name) {
  * 'auto', which keeps the shorthand's times.
  */
 std::string rml_css_time_longhand_resets(std::string_view source) {
-    std::string result;
-    std::size_t copied = 0;
-    for_each_css_declaration(
+    return rewrite_css_declarations(
         source,
-        [&](std::string_view declaration, std::size_t end) {
-            const std::size_t colon = declaration.find(':');
-            if (colon == std::string_view::npos)
-                return;
-            const auto name = trim_css_token(declaration.substr(0, colon));
+        [](std::string_view name, std::string_view value) -> std::optional<CssDeclarationRewrite> {
             const auto resets = ui_time_longhands(name);
             if (resets.empty())
-                return;
-            result.append(source.substr(copied, end - copied));
-            const bool important = split_css_important(declaration.substr(colon + 1)).second;
+                return std::nullopt;
+            CssDeclarationRewrite change;
+            const bool important = split_css_important(value).second;
             for (const std::string_view reset : resets) {
-                result += ';';
-                result += reset;
-                result += ":auto";
+                change.text += ';';
+                change.text += reset;
+                change.text += ":auto";
                 if (important)
-                    result += " !important";
+                    change.text += " !important";
             }
-            copied = end;
-        },
-        true);
-    result.append(source.substr(copied));
-    return result;
+            return change;
+        });
 }
 
 /**
@@ -434,32 +445,18 @@ std::string rml_css_transition_value(std::string_view value) {
 std::string rml_css_transitions(std::string_view source) {
     if (source.find("--") == std::string_view::npos)
         return std::string(source);
-    std::string result;
-    std::size_t copied = 0;
-    for_each_css_declaration(
+    return rewrite_css_declarations(
         source,
-        [&](std::string_view declaration, std::size_t end) {
-            const std::size_t colon = declaration.find(':');
-            if (colon == std::string_view::npos)
-                return;
-            const auto name = trim_css_token(declaration.substr(0, colon));
+        [](std::string_view name, std::string_view value) -> std::optional<CssDeclarationRewrite> {
             if (!ascii_iequals(name, "transition"))
-                return;
-            const auto [declared, important] = split_css_important(declaration.substr(colon + 1));
+                return std::nullopt;
+            const auto [declared, important] = split_css_important(value);
             const std::string rewritten = rml_css_transition_value(trim_css_token(declared));
             if (rewritten == trim_css_token(declared))
-                return;
-            const std::size_t start = static_cast<std::size_t>(declaration.data() - source.data());
-            result.append(source.substr(copied, start - copied));
-            result += "transition:";
-            result += rewritten;
-            if (important)
-                result += " !important";
-            copied = end;
-        },
-        true);
-    result.append(source.substr(copied));
-    return result;
+                return std::nullopt;
+            return CssDeclarationRewrite{
+                "transition:" + rewritten + (important ? " !important" : ""), true};
+        });
 }
 
 std::string rml_css_filter_arguments(std::string value) {
@@ -2501,12 +2498,7 @@ const ResolvedUiStyle& UiRmlRuntime::resolved_style_attribute(UiElementHandle ha
         collect_rule_candidates(private_rule_index, record, *origin, rule_candidates_scratch);
         for (const std::size_t idx : rule_candidates_scratch) {
             const CachedPrivateStyleRule& rule = cached_private_style_rules[idx];
-            if (!style_media_matches(rule.orientation, rule.viewport, rule.media))
-                continue;
-            const bool matched = rule.simple_match.active
-                                     ? rule.simple_match.matches(*origin)
-                                     : style_rule_matches(origin, rule.rule_order);
-            if (!matched)
+            if (!cached_rule_matches(rule, *origin))
                 continue;
             if (!rule.private_declarations.empty())
                 append(rule.private_declarations);

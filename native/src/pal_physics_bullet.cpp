@@ -313,7 +313,7 @@ void collect_trigger_events(PhysicsWorldState& world_entry) {
 #endif
 
 void collect_collision_events(PhysicsWorldState& world_entry) {
-    std::unordered_map<std::uint64_t, ContactSnapshot> current;
+    std::unordered_map<std::uint64_t, PhysicsCollisionEvent> current;
     const int manifold_count = world_entry.dispatcher->getNumManifolds();
     for (int manifold_index = 0; manifold_index < manifold_count; ++manifold_index) {
         const btPersistentManifold* manifold =
@@ -341,7 +341,7 @@ void collect_collision_events(PhysicsWorldState& world_entry) {
             const btVector3 position = point.getPositionWorldOnB();
             const btVector3 other_position = point.getPositionWorldOnA();
             const btVector3 normal = point.m_normalWorldOnB;
-            ContactSnapshot& snapshot = current[key];
+            PhysicsCollisionEvent& snapshot = current[key];
             snapshot.point = {position.x(), position.y(), position.z()};
             snapshot.normal = {normal.x(), normal.y(), normal.z()};
             // Bullet's normal points outward from B, the first event body.
@@ -355,29 +355,17 @@ void collect_collision_events(PhysicsWorldState& world_entry) {
 
     world_entry.collision_events.clear();
     world_entry.collision_events.reserve(current.size() + world_entry.previous_contacts.size());
-    for (const auto& [key, snapshot] : current) {
-        world_entry.collision_events.push_back(PhysicsCollisionEvent{
-            world_entry.previous_contacts.contains(key) ? PhysicsCollisionEventType::continued
-                                                        : PhysicsCollisionEventType::started,
-            snapshot.point,
-            snapshot.normal,
-            snapshot.impulse,
-            snapshot.collider_identity,
-            snapshot.collided_against_identity,
-            snapshot.point_other,
-        });
+    for (auto& [key, contact] : current) {
+        contact.type = world_entry.previous_contacts.contains(key)
+                           ? PhysicsCollisionEventType::continued
+                           : PhysicsCollisionEventType::started;
+        world_entry.collision_events.push_back(contact);
     }
-    for (const auto& [key, snapshot] : world_entry.previous_contacts) {
+    for (auto& [key, contact] : world_entry.previous_contacts) {
         if (!current.contains(key)) {
-            world_entry.collision_events.push_back(PhysicsCollisionEvent{
-                PhysicsCollisionEventType::finished,
-                snapshot.point,
-                snapshot.normal,
-                0.0,
-                snapshot.collider_identity,
-                snapshot.collided_against_identity,
-                snapshot.point_other,
-            });
+            contact.type = PhysicsCollisionEventType::finished;
+            contact.impulse = 0.0;
+            world_entry.collision_events.push_back(contact);
         }
     }
     world_entry.previous_contacts = std::move(current);

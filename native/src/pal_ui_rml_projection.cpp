@@ -144,18 +144,9 @@ bool UiRmlRuntime::sync_text_wrappers(const std::vector<UiElementHandle>* dirty_
         changed = true;
     };
     if (dirty_roots || dirty_self) {
-        const auto visit = [&](const auto& self, std::uint32_t index) -> void {
-            if (index >= engine.ui_elements.size())
-                return;
-            check_one(index);
-            for (const UiElementHandle child : engine.ui_elements[index].children)
-                self(self, child.value);
-            for (const UiElementHandle child : engine.ui_elements[index].markup_children)
-                self(self, child.value);
-        };
         if (dirty_roots) {
             for (const UiElementHandle root : *dirty_roots)
-                visit(visit, root.value);
+                visit_element_records(root.value, check_one);
         }
         if (dirty_self) {
             for (const UiElementHandle handle : *dirty_self) {
@@ -247,13 +238,7 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
             bool absolute_inline = false;
             for (const std::size_t idx : candidates) {
                 const CachedGeneratedRule& rule = cached_generated_rules[idx];
-                if (rule.generated != part ||
-                    !style_media_matches(rule.orientation, rule.viewport, rule.media))
-                    continue;
-                const bool matched = rule.simple_match.active
-                                         ? rule.simple_match.matches(*origin)
-                                         : style_rule_matches(origin, rule.rule_order);
-                if (!matched)
+                if (rule.generated != part || !cached_rule_matches(rule, *origin))
                     continue;
                 if (rule.content && (!selected || rule.specificity >= specificity)) {
                     selected = &rule;
@@ -326,18 +311,9 @@ bool UiRmlRuntime::sync_generated_content(const std::vector<UiElementHandle>* di
         }
     };
     if (dirty_roots || dirty_self) {
-        const auto visit = [&](const auto& self, std::uint32_t index) -> void {
-            if (index >= projected_elements.size() || index >= engine.ui_elements.size())
-                return;
-            process_origin(index);
-            for (const UiElementHandle child : engine.ui_elements[index].children)
-                self(self, child.value);
-            for (const UiElementHandle child : engine.ui_elements[index].markup_children)
-                self(self, child.value);
-        };
         if (dirty_roots) {
             for (const UiElementHandle root : *dirty_roots)
-                visit(visit, root.value);
+                visit_element_records(root.value, process_origin);
         }
         if (dirty_self) {
             for (const UiElementHandle handle : *dirty_self)
@@ -1283,6 +1259,45 @@ template <typename Handle> struct ChildHandleLookup {
 
 } // namespace
 
+bool UiRmlRuntime::sync_projected_children(UiElementHandle handle, Rml::Element& raw,
+                                           bool force_style_recheck) {
+    const UiElementRecord& record = ui_element(engine, handle);
+    const bool order_changed = handle_at(projected_elements, handle).child_order != record.children;
+    bool changed = order_changed;
+    for (const UiElementHandle child : record.children) {
+        const auto& child_record = ui_element(engine, child);
+        if (child_record.tag == "style") {
+            if (child.value < projected_elements.size()) {
+                projected_elements[child.value].parent = handle;
+                projected_elements[child.value].child_order = child_record.children;
+            }
+            continue;
+        }
+        if (sync_element(raw, child, force_style_recheck))
+            changed = true;
+    }
+    for (const UiElementHandle child : record.markup_children) {
+        if (!handle_at(projected_elements, child).element)
+            bind_markup_descendant(handle, raw, child);
+        if (update_element(child, force_style_recheck))
+            changed = true;
+    }
+    if (order_changed) {
+        auto& projected = handle_at(projected_elements, handle);
+        tree_structure_or_selector_changed = true;
+        const auto previous = std::exchange(projected.child_order, record.children);
+        mark_child_order_dirty(handle, previous, projected.child_order);
+        mark_intrinsic_ancestors_dirty(handle);
+        if (record.tag == "select") {
+            auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
+            if (select && select->GetNumOptions() > 0)
+                sync_child_order(*select->GetOption(0)->GetParentNode(), projected.child_order);
+        } else
+            sync_child_order(raw, projected.child_order);
+    }
+    return changed;
+}
+
 bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_recheck,
                                   bool sync_children) {
     UiFlagScope projection_scope(projecting);
@@ -1335,44 +1350,9 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
             sync_svg_element(handle, raw, false, true);
             return false;
         }
-        if (!sync_children)
-            return false;
-        Rml::Element& children_parent = raw;
-        const bool order_changed = projected.child_order != record.children;
         // Selector and order changes are rechecked on the completed tree in sync_tree.
         // Forcing subsequent siblings here would project their entire subtrees twice.
-        bool children_changed = order_changed;
-        for (const UiElementHandle child : record.children) {
-            const auto& child_record = ui_element(engine, child);
-            if (child_record.tag == "style") {
-                if (child.value < projected_elements.size()) {
-                    projected_elements[child.value].parent = handle;
-                    projected_elements[child.value].child_order = child_record.children;
-                }
-                continue;
-            }
-            if (sync_element(children_parent, child, false))
-                children_changed = true;
-        }
-        for (const UiElementHandle child : record.markup_children) {
-            if (!handle_at(projected_elements, child).element)
-                bind_markup_descendant(handle, raw, child);
-            if (update_element(child, false))
-                children_changed = true;
-        }
-        if (order_changed) {
-            tree_structure_or_selector_changed = true;
-            const auto previous = std::exchange(projected.child_order, record.children);
-            mark_child_order_dirty(handle, previous, projected.child_order);
-            mark_intrinsic_ancestors_dirty(handle);
-            if (record.tag == "select") {
-                auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
-                if (select && select->GetNumOptions() > 0)
-                    sync_child_order(*select->GetOption(0)->GetParentNode(), projected.child_order);
-            } else
-                sync_child_order(children_parent, projected.child_order);
-        }
-        if (children_changed && record.tag == "select")
+        if (sync_children && sync_projected_children(handle, raw, false) && record.tag == "select")
             project_select_selection(raw, handle);
         return false;
     }
@@ -1494,37 +1474,8 @@ bool UiRmlRuntime::update_element(UiElementHandle handle, bool force_style_reche
     }
 
     attach_listeners(projected, handle);
-    if (sync_children) {
-        Rml::Element& children_parent = raw;
-        const bool order_changed = projected.child_order != record.children;
-        for (const UiElementHandle child : record.children) {
-            const auto& child_record = ui_element(engine, child);
-            if (child_record.tag == "style") {
-                if (child.value < projected_elements.size()) {
-                    projected_elements[child.value].parent = handle;
-                    projected_elements[child.value].child_order = child_record.children;
-                }
-                continue;
-            }
-            sync_element(children_parent, child, force_style_recheck);
-        }
-        for (const UiElementHandle child : record.markup_children) {
-            if (!handle_at(projected_elements, child).element)
-                bind_markup_descendant(handle, raw, child);
-            update_element(child, force_style_recheck);
-        }
-        if (order_changed) {
-            tree_structure_or_selector_changed = true;
-            const auto previous = std::exchange(projected.child_order, record.children);
-            mark_child_order_dirty(handle, previous, projected.child_order);
-            if (record.tag == "select") {
-                auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(&raw);
-                if (select && select->GetNumOptions() > 0)
-                    sync_child_order(*select->GetOption(0)->GetParentNode(), projected.child_order);
-            } else
-                sync_child_order(children_parent, projected.child_order);
-        }
-    }
+    if (sync_children)
+        static_cast<void>(sync_projected_children(handle, raw, force_style_recheck));
     project_select_selection(raw, handle);
     if (inner_rml_changed || markup_content_changed)
         dirty_decoration_subtree_handles.push_back(handle);
@@ -3100,25 +3051,21 @@ void UiRmlRuntime::sync_tree() {
                 can_incremental = false;
                 return false;
             }
+            // Only an element that left the tree, not one that moved, is handled alone.
+            const auto detach = [&](bool left) {
+                has_structural = true;
+                if (!use_dirty_list || !left) {
+                    can_incremental = false;
+                    return false;
+                }
+                detached_candidates.push_back(index);
+                return true;
+            };
             if (record.tag == "style") {
-                if (record.retired) {
-                    has_structural = true;
-                    if (!use_dirty_list) {
-                        can_incremental = false;
-                        return false;
-                    }
-                    detached_candidates.push_back(index);
-                    return true;
-                }
-                if (projected.parent != record.parent) {
-                    has_structural = true;
-                    if (!use_dirty_list || record.parent.value != invalid_handle) {
-                        can_incremental = false;
-                        return false;
-                    }
-                    detached_candidates.push_back(index);
-                    return true;
-                }
+                if (record.retired)
+                    return detach(true);
+                if (projected.parent != record.parent)
+                    return detach(record.parent.value == invalid_handle);
                 if (projected.child_order != record.children) {
                     can_incremental = false;
                     return false;
@@ -3141,15 +3088,8 @@ void UiRmlRuntime::sync_tree() {
                     return false;
                 }
             }
-            if (record.retired) {
-                has_structural = true;
-                if (!use_dirty_list) {
-                    can_incremental = false;
-                    return false;
-                }
-                detached_candidates.push_back(index);
-                return true;
-            }
+            if (record.retired)
+                return detach(true);
             if (!projected.element) {
                 if (ui_svg_shape(record)) {
                     if (projected.parent != record.parent ||
@@ -3163,15 +3103,8 @@ void UiRmlRuntime::sync_tree() {
                 can_incremental = false;
                 return false;
             }
-            if (projected.parent != record.parent) {
-                has_structural = true;
-                if (!use_dirty_list || record.parent.value != invalid_handle) {
-                    can_incremental = false;
-                    return false;
-                }
-                detached_candidates.push_back(index);
-                return true;
-            }
+            if (projected.parent != record.parent)
+                return detach(record.parent.value == invalid_handle);
             if (projected.child_order != record.children) {
                 has_structural = true;
                 if (!use_dirty_list || record.tag == "select" || record.svg_namespace) {

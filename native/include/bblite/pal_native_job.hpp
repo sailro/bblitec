@@ -53,6 +53,21 @@ template <typename Work, typename Done> void start_native_job_unordered(Work wor
     start_native_job_impl(std::move(work), std::move(done), false);
 }
 
+/** Settles `promise` with `settle(output)`; a throw from the job or from `settle` rejects it. */
+template <typename Output, typename T, typename Settle>
+auto settle_native_job(js::Promise<T> promise, Settle settle) {
+    return [promise = std::move(promise),
+            settle = std::move(settle)](NativeWork<Output>& job) mutable {
+        try {
+            promise.resolve(settle(job.get()));
+        } catch (const WorkerTerminated&) {
+            throw;
+        } catch (...) {
+            promise.reject(std::current_exception());
+        }
+    };
+}
+
 /**
  * Run `work` on the native workers, then settle the returned promise with
  * `settle(output)` on the current realm; a throw from either rejects it.
@@ -71,18 +86,7 @@ js::Promise<T> run_native_job(Work work, Settle settle,
     using Output = std::invoke_result_t<Work&>;
     static_assert(!std::is_void_v<Output>, "A native job returns the data it settles.");
     js::Promise<T> promise;
-    start_native_job(
-        std::move(work),
-        [promise, settle = std::move(settle)](NativeWork<Output>& job) mutable {
-            try {
-                promise.resolve(settle(job.get()));
-            } catch (const WorkerTerminated&) {
-                throw;
-            } catch (...) {
-                promise.reject(std::current_exception());
-            }
-        },
-        lane);
+    start_native_job(std::move(work), settle_native_job<Output>(promise, std::move(settle)), lane);
     return promise;
 }
 
@@ -96,16 +100,8 @@ js::Promise<T> run_native_job_unordered(Work work, Settle settle) {
     using Output = std::invoke_result_t<Work&>;
     static_assert(!std::is_void_v<Output>, "A native job returns the data it settles.");
     js::Promise<T> promise;
-    start_native_job_unordered(
-        std::move(work), [promise, settle = std::move(settle)](NativeWork<Output>& job) mutable {
-            try {
-                promise.resolve(settle(job.get()));
-            } catch (const WorkerTerminated&) {
-                throw;
-            } catch (...) {
-                promise.reject(std::current_exception());
-            }
-        });
+    start_native_job_unordered(std::move(work),
+                               settle_native_job<Output>(promise, std::move(settle)));
     return promise;
 }
 
