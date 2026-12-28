@@ -248,28 +248,6 @@ else()
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/backend-sources.cmake")
 
-# Omit pal_image.cpp when neither image codecs nor any runtime caller reaches
-# decode_image / encode_image / encode_image_data_url.
-set(BBLITE_PAL_IMAGE_ACTIVE OFF)
-if(
-    BBLITE_REQUIRED_IMAGE_CODECS
-    OR BBLITE_SDL_GPU_SOURCES
-    OR BBLITE_DAWN_SOURCES
-    OR "ui:rml" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "canvas:2d" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "image:canvas-encode" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "browser:image-bitmap" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "environment:procedural-sky" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "export:gltf" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "loader:gltf-runtime" IN_LIST BBLITE_RUNTIME_FEATURES
-)
-    set(BBLITE_PAL_IMAGE_ACTIVE ON)
-endif()
-if(NOT BBLITE_PAL_IMAGE_ACTIVE)
-    list(FILTER BBLITE_RUNTIME_SOURCES EXCLUDE REGEX "/src/pal_image\\.cpp$")
-endif()
-
 # The PAL units whose preprocessed text depends on the generated tree only
 # through the activation macros they test (bblite/features/); the two
 # backend families, the window realm, the build stamp and the navigation
@@ -1050,7 +1028,7 @@ if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID MATCH
         <sstream>
         <stdexcept>
     )
-    if(BBLITE_PAL_IMAGE_ACTIVE)
+    if("${BBLITE_NATIVE_ROOT}/src/pal_image.cpp" IN_LIST BBLITE_PAL_COMMON_SOURCES)
         list(PREPEND BBLITE_PCH_HEADERS <bblite/pal_image.hpp>)
     endif()
     if(BBLITE_BACKEND_SDL_GPU)

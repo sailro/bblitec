@@ -14,7 +14,6 @@ test(
             runGeneratedPhysicsFixture(tools!, "physics-viewer-lifecycle", [
                 "physics:world",
                 "physics:viewer",
-                "scene:remove",
             ]),
             /physics-viewer-lifecycle: ok/,
         );

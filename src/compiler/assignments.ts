@@ -312,7 +312,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "meshes",
         field: "pickable",
         value: "boolean",
-        feature: "mesh:pickable",
     },
     {
         kind: "material",

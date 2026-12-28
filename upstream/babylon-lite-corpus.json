@@ -2579,6 +2579,9 @@
       "sha256": "c6eb27c30ea5fc59e764582dc204925fe02c5413d86a881666af70680337db2e"
     }
   ],
+  "retiredOrigins": [
+    "https://kenney.nl/media/pages/assets/voxel-pack/a3a73d0ff7-1677662501/kenney_voxel-pack.zip"
+  ],
   "applications": [
     {
       "id": "tetris",

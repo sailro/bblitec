@@ -98,14 +98,7 @@ test("node-only variant data owns its light declarations in an isolated translat
         standardLightLists: false,
         imageBasedLighting: false,
         gpuInstancing: false,
-        gpuInstanceColors: false,
         punctualLights: false,
-        clearcoat: false,
-        sheen: false,
-        iridescence: false,
-        specularGlossiness: false,
-        dispersion: false,
-        occlusionUv2: false,
         nodeVariants: [{ index: 0, ...nodeVariantStageStems(0), composed }],
     };
     for (const lit of [false, true]) {

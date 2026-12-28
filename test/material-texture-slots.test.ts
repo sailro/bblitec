@@ -16,7 +16,6 @@ import {
     variantBindings,
     type MaterialTextureSlotFeatures,
 } from "../src/pinned-pbr-variant-cpp.js";
-import { metallicReflectanceCapabilityDefines } from "../src/upstream-lower.js";
 
 const noFeatures: MaterialTextureSlotFeatures = {
     transmission: false,
@@ -265,27 +264,6 @@ test("each metallic-reflectance map adds exactly its own slot", () => {
     }
 });
 
-test("each metallic-reflectance map defines only its own native capability", () => {
-    for (const [binding, expected, absent] of [
-        [
-            "metallicReflectanceMap",
-            "BBLITE_MATERIAL_METALLIC_REFLECTANCE_MAP 1",
-            "BBLITE_MATERIAL_REFLECTANCE_MAP 1",
-        ],
-        [
-            "reflectanceMap",
-            "BBLITE_MATERIAL_REFLECTANCE_MAP 1",
-            "BBLITE_MATERIAL_METALLIC_REFLECTANCE_MAP 1",
-        ],
-    ] as const) {
-        const defines = metallicReflectanceCapabilityDefines(
-            new Set([binding]),
-        );
-        assert.match(defines, new RegExp(expected));
-        assert.doesNotMatch(defines, new RegExp(absent));
-    }
-});
-
 test("a translucency-only scene binds the thickness map without the grab", () => {
     // The translucency fragment declares the refraction fragment's
     // thickness pair and nothing else of it, so the slot follows that
@@ -313,11 +291,6 @@ test("a translucency-only scene binds the thickness map without the grab", () =>
     );
     assert.ok(!header.includes(`"refractionMapTexture"`));
     assert.ok(!header.includes(`"refractionTexture"`));
-    const defines = metallicReflectanceCapabilityDefines(
-        new Set(["thicknessTexture_"]),
-    );
-    assert.match(defines, /BBLITE_MATERIAL_THICKNESS_MAP 1/);
-    assert.match(defines, /BBLITE_MATERIAL_TRANSMISSION_MAP 0/);
 });
 
 test("a scene-37-shaped scene appends occlusion straight after the base five", () => {

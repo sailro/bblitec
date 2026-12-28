@@ -71,6 +71,12 @@ export interface BabylonLiteCorpusManifest {
      * them as the pinned modules' own (`upstream-source.ts`).
      */
     packageSources?: CorpusFile[];
+    /**
+     * Archive origins that no longer serve their archive. The digests of
+     * their members, recorded from it, are all that is left to hold the
+     * corpus files to.
+     */
+    retiredOrigins?: string[];
     applications: CorpusApplication[];
 }
 

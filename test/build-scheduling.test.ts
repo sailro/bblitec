@@ -7,6 +7,7 @@ import {
     historicalBuildCostMs,
     ninjaBuildCostMs,
     orderByHistoricalCost,
+    parseNinjaBuildOutputs,
 } from "../src/build-scheduling.js";
 
 function log(rows: readonly string[], version = 7): string {
@@ -159,4 +160,63 @@ test("historical ordering removes a late long-job tail at the same worker limit"
     };
     assert.equal(makespan(items), 13);
     assert.equal(makespan(orderByHistoricalCost(items, (cost) => cost)), 9);
+});
+
+test("build.ninja outputs include implicit ones, escaped spaces and continued lines", () => {
+    const ninja = [
+        "# header",
+        "build a.obj | a.pdb: CXX a.cpp",
+        "build dir/with$ space.obj $",
+        "  dir/second.obj: CXX src.cpp",
+        "build phony_target: phony a.obj",
+    ].join("\n");
+    const outputs = parseNinjaBuildOutputs(ninja);
+    assert.deepEqual([...outputs].sort(), [
+        "a.obj",
+        "a.pdb",
+        "dir/second.obj",
+        "dir/with space.obj",
+        "phony_target",
+    ]);
+});
+
+test("a Ninja cost counts only active outputs, one per content-addressed stem", () => {
+    const log =
+        [
+            "# ninja log v5",
+            "0\t1000\t100\tCMakeFiles/app.dir/foo-0123456789abcdef.cpp.obj\ta1",
+            "0\t250\t200\tCMakeFiles/app.dir/foo-fedcba9876543210.cpp.obj\ta2",
+            "0\t5000\t300\tCMakeFiles/app.dir/stale_removed.cpp.obj\ta3",
+            "0\t400\t150\tCMakeFiles/app.dir/bar.cpp.obj\ta4",
+        ].join("\n") + "\n";
+    // Without activeOutputs: collapses foo-* onto latest mtime (250) + stale (5000) + bar (400) = 5650.
+    assert.equal(ninjaBuildCostMs(log), 5650);
+    // With activeOutputs excluding stale_removed: 250 + 400 = 650.
+    const active = new Set([
+        "CMakeFiles/app.dir/foo-fedcba9876543210.cpp.obj",
+        "CMakeFiles/app.dir/bar.cpp.obj",
+    ]);
+    assert.equal(ninjaBuildCostMs(log, { activeOutputs: active }), 650);
+});
+
+test("a history cost leaves out outputs build.ninja no longer names", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-cost-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "CMakeCache.txt"),
+        "CMAKE_GENERATOR:INTERNAL=Ninja\n",
+    );
+    writeFileSync(
+        join(directory, ".ninja_log"),
+        [
+            "# ninja log v5",
+            "0\t900\t100\tobjects/active.obj\ta1",
+            "0\t4000\t200\torphan.obj\ta2",
+        ].join("\n") + "\n",
+    );
+    writeFileSync(
+        join(directory, "build.ninja"),
+        "build objects\\active.obj: CXX active.cpp\n",
+    );
+    assert.equal(historicalBuildCostMs(directory, "Ninja"), 900);
 });

@@ -16,7 +16,7 @@ import {
 } from "./build-options.js";
 import { discoverDevelopmentTools } from "./development-tools.js";
 import { artifactDirectory } from "./tooling/artifacts.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 import { runChecked, runLoggedProcess } from "./tooling/logged-process.js";
 import {
     contentFingerprint,
@@ -275,18 +275,8 @@ export async function installVcpkgManifestAsync(
     return finalizeVcpkgInstall(install, prepared, shippingToolchain);
 }
 
-/**
- * The PowerShell builders' way to the same keyed installs:
- * `development` prints the development install directory; `install --name
- * <name> --triplet <triplet> [--features a,b]` reconciles that install and
- * prints its directory as the last line.
- */
-function main(): void {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        { value: ["--name", "--triplet", "--features"], positionals: 1 },
-        "vcpkg-install",
-    );
+/** The PowerShell builders' way to the same keyed installs. */
+function main(parsed: ParsedFlags): void {
     const action = parsed.positionals[0];
     if (action === "development") {
         console.log(developmentVcpkgInstall().installedDirectory);
@@ -296,7 +286,7 @@ function main(): void {
     const triplet = parsed.values.get("--triplet");
     if (action !== "install" || !name || !triplet)
         throw new Error(
-            "vcpkg-install: development | install --name <name> --triplet <triplet> [--features a,b]",
+            "vcpkg-install needs development, or install with --name and --triplet; see --help.",
         );
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name))
         throw new Error(`vcpkg-install: invalid install name '${name}'.`);
@@ -318,11 +308,17 @@ function main(): void {
     console.log(install.installedDirectory);
 }
 
-if (isMainModule(import.meta.url)) {
-    try {
-        main();
-    } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    }
-}
+runCli(
+    import.meta.url,
+    {
+        name: "vcpkg-install",
+        invocation: "node dist/src/vcpkg-install.js",
+        argument: "development|install",
+        flags: { value: ["--name", "--triplet", "--features"], positionals: 1 },
+        summary: "development: print the development install directory",
+        notes: [
+            "install --name <name> --triplet <triplet> [--features a,b]: reconcile that install and print its directory as the last line",
+        ],
+    },
+    main,
+);

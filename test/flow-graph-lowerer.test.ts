@@ -15,6 +15,7 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { FlowGraphLowerer } from "../src/lowering/flow-graph-lowerer.js";
 import { parseFlowGraphs } from "../src/pinned-flow-graph.js";
 import type { FlowGraphProgram } from "../src/pinned-flow-graph.js";
+import { doctoredContext } from "./doctored-store.js";
 
 const calculator = resolve(
     "corpus/babylon-lite/lab/lite/src/demos/Calculator.glb",
@@ -179,4 +180,45 @@ test("refuses a block type outside the admitted set", async () => {
     assert.ok(block);
     block.type = "Sine";
     assert.throws(() => lower(graphs), /does not lower the 'Sine' block type/);
+});
+
+test("the pointer button, tap threshold and controller index come from the pinned source", () => {
+    const pointerModule = "src/flow-graph/scene-flow-graph-pointer.ts";
+    const lowerEmpty = (context: LoweringContext) =>
+        new FlowGraphLowerer(context, []).lower();
+
+    const baseline = lowerEmpty(new LoweringContext());
+    assert.match(baseline.header, /double controller_index = 0\.0;/);
+    assert.match(baseline.source, /event\.button == 0\.0/);
+    assert.match(
+        baseline.source,
+        /bbl::js::hypot_js\(\{\(event\.client_x - start->x\), \(event\.client_y - start->y\)\}\) > 5\.0/,
+    );
+
+    const doctoredButton = lowerEmpty(
+        doctoredContext(
+            pointerModule,
+            "if (pointer.button === 0) {",
+            "if (pointer.button === 2) {",
+        ),
+    );
+    assert.match(doctoredButton.source, /event\.button == 2\.0/);
+
+    const doctoredTap = lowerEmpty(
+        doctoredContext(pointerModule, ") > 5)", ") > 12)"),
+    );
+    assert.match(doctoredTap.source, /> 12\.0/);
+
+    const doctoredController = lowerEmpty(
+        doctoredContext(
+            pointerModule,
+            "controllerIndex: 0,",
+            "controllerIndex: 3,",
+        ),
+    );
+    assert.match(doctoredController.header, /double controller_index = 3\.0;/);
+    assert.match(
+        doctoredController.source,
+        /FlowGraphPointerEvent\{static_cast<double>\(owner->node\), 3\.0\}/,
+    );
 });

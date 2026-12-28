@@ -48,7 +48,7 @@ import {
     shaderStageConstants,
     type OfflineShaderStage,
 } from "./shader-composition.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { runCli } from "./tooling/flags.js";
 import { compilerRepositoryRoot } from "./repository-root.js";
 import {
     tintToolBuildCommand,
@@ -869,16 +869,19 @@ export function formatShaderCompilation(
     );
 }
 
-if (isMainModule(import.meta.url)) {
-    try {
-        const flags = parseFlags(
-            process.argv.slice(2),
-            {
-                value: ["--scene", "--target", "--dxc", "--bblite-tint"],
-                boolean: ["--cold"],
-            },
-            "shaders",
-        );
+runCli(
+    import.meta.url,
+    {
+        name: "compile-shaders",
+        invocation: "node dist/src/compile-shaders.js",
+        flags: {
+            value: ["--scene", "--target", "--dxc", "--bblite-tint"],
+            boolean: ["--cold"],
+        },
+        summary:
+            "compile the offline shaders of every generated scene, or of --scene <id>; --target d3d12|vulkan|metal|all|reflection",
+    },
+    async (flags) => {
         const environment = { ...process.env };
         for (const [flag, variable] of [
             ["--dxc", "DXC_PATH"],
@@ -904,8 +907,5 @@ if (isMainModule(import.meta.url)) {
                 }),
             ),
         );
-    } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    }
-}
+    },
+);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import {
     copyFileSync,
     existsSync,
@@ -12,7 +12,7 @@ import {
     writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -154,4 +154,107 @@ test("a failed compiler releases its writer gate without publishing a build stam
     );
     assert.equal(existsSync(join(root, "artifacts/.dist-writer.lock")), false);
     assert.equal(existsSync(join(root, "dist/.build-stamp")), false);
+});
+
+test("an incremental build keeps dist, prunes deleted outputs and supports --src-only", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "bblite-stale-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const write = (rel: string, content: string): void => {
+        mkdirSync(join(root, rel, ".."), { recursive: true });
+        writeFileSync(join(root, rel), content);
+    };
+    mkdirSync(join(root, "tools"), { recursive: true });
+    for (const file of ["build-if-stale.mjs", "dist-access.mjs"])
+        copyFileSync(resolve("tools", file), join(root, "tools", file));
+    write("package.json", '{"name":"fixture"}\n');
+    write("package-lock.json", '{"name":"fixture"}\n');
+    write(
+        "node_modules/@typescript/native/package.json",
+        '{"version":"1.0.0"}\n',
+    );
+    write("node_modules/typescript/package.json", '{"version":"1.0.0"}\n');
+    write("tsconfig.json", '{"compilerOptions":{"outDir":"dist"}}\n');
+    write(
+        "tsconfig.src.json",
+        '{"extends":"./tsconfig.json","include":["src/**/*.ts"]}\n',
+    );
+    write("src/keep.ts", "export const keep = 1;\n");
+    write("src/removed.ts", "export const removed = 1;\n");
+    write("test/sample.test.ts", "export const sample = 1;\n");
+    write(
+        "tools/clean-dist.mjs",
+        `import { appendFileSync, rmSync } from "node:fs";
+appendFileSync("clean.log", "clean\\n");
+rmSync("dist", { recursive: true, force: true });
+`,
+    );
+    write(
+        "node_modules/@typescript/native/bin/tsc",
+        `import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+appendFileSync("tsc.log", args.join(" ") + "\\n");
+const srcOnly = args.includes("tsconfig.src.json");
+const dirs = srcOnly ? ["src"] : ["src", "test"];
+for (const dir of dirs) {
+    mkdirSync(join("dist", dir), { recursive: true });
+    for (const file of readdirSync(dir)) {
+        if (!file.endsWith(".ts")) continue;
+        const base = file.slice(0, -3);
+        writeFileSync(join("dist", dir, base + ".js"), "// " + file + "\\n");
+        writeFileSync(join("dist", dir, base + ".d.ts"), "// dts\\n");
+    }
+}
+`,
+    );
+    const runBuild = (args: string[] = []): string => {
+        const result = spawnSync(
+            process.execPath,
+            [join(root, "tools/build-if-stale.mjs"), ...args],
+            { cwd: root, encoding: "utf8", windowsHide: true },
+        );
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+        return result.stdout;
+    };
+
+    // Cold full build cleans dist once and invokes tsc once.
+    runBuild();
+    assert.equal(
+        readFileSync(join(root, "clean.log"), "utf8").trim().split(/\r?\n/)
+            .length,
+        1,
+    );
+    assert.equal(existsSync(join(root, "dist/src/removed.js")), true);
+
+    // Warm --src-only reuses full build without running tsc.
+    const tscCountAfterCold = readFileSync(join(root, "tsc.log"), "utf8")
+        .trim()
+        .split(/\r?\n/).length;
+    runBuild(["--src-only"]);
+    assert.equal(
+        readFileSync(join(root, "tsc.log"), "utf8").trim().split(/\r?\n/)
+            .length,
+        tscCountAfterCold,
+    );
+
+    // Deleting a source triggers incremental rebuild without clean-dist and prunes stale outputs.
+    rmSync(join(root, "src/removed.ts"));
+    runBuild(["--src-only"]);
+    assert.equal(
+        readFileSync(join(root, "clean.log"), "utf8").trim().split(/\r?\n/)
+            .length,
+        1,
+        "incremental rebuild must not invoke clean-dist.mjs",
+    );
+    assert.equal(existsSync(join(root, "dist/src/removed.js")), false);
+    assert.equal(existsSync(join(root, "dist/src/removed.d.ts")), false);
+    assert.equal(existsSync(join(root, "dist/src/keep.js")), true);
+
+    // Editing a test file leaves dist/src/keep.js untouched when running --src-only.
+    const keepJs = join(root, "dist/src/keep.js");
+    utimesSync(keepJs, 100, 100);
+    const keepMtime = statSync(keepJs).mtimeMs;
+    write("test/sample.test.ts", "export const sample = 2;\n");
+    runBuild(["--src-only"]);
+    assert.equal(statSync(keepJs).mtimeMs, keepMtime);
 });

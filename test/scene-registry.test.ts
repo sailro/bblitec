@@ -852,11 +852,9 @@ test("keeps package scene commands registry-driven", () => {
         "npm run build && node dist/src/verify-status.js",
     );
     const sceneCommand = readFileSync("src/scene-command.ts", "utf8");
-    assert.match(
-        sceneCommand,
-        /process\.env\.BBLITE_CMAKE_GENERATOR \?\? "Ninja"/,
-    );
-    assert.match(sceneCommand, /discoverWindowsBuildTools/);
+    const setup = readFileSync("src/development-setup.ts", "utf8");
+    assert.match(setup, /process\.env\.BBLITE_CMAKE_GENERATOR \?\? "Ninja"/);
+    assert.match(setup, /discoverWindowsBuildTools/);
     assert.match(sceneCommand, /runGeometryOutputDiagnostics/);
     assert.match(
         sceneCommand,
@@ -872,7 +870,7 @@ test("keeps package scene commands registry-driven", () => {
     );
     assert.match(
         sceneCommand,
-        /sceneUsesNativeFeature\(scene, "audio:engine"\)/,
+        /compiledSceneReaches\(scene\.output, "audio:engine"\)/,
     );
     assert.match(sceneCommand, /\[audioScenes, 1\]/);
     // The one measured-run spawn hides the native window and runs a

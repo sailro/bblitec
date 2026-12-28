@@ -38,7 +38,7 @@ test("IR memory safety fixture covers realm isolation, weak collections, weak en
     assert.equal(result.stdout.trim(), "ok");
 });
 
-test("CPP-1 emitted globals, inline caches and lazy globals are realm-isolated and reset on realm exit", () => {
+test("emitted globals, inline caches and lazy globals are realm-isolated and reset on realm exit", () => {
     const source = `
 let count = 0;
 const items: number[] = [];
@@ -59,7 +59,7 @@ console.log(bump(dyn), items.length);
     assert.match(cpp, /bbl::ir::on_realm_exit\(\[\] \{/);
 });
 
-test("CPP-3 non-local Value arguments copy before binding to const Value& when callee mutates source storage", (t) => {
+test("non-local Value arguments copy before binding to const Value& when callee mutates source storage", (t) => {
     const source = `
 interface Holder {
     payload: unknown;
@@ -101,7 +101,7 @@ console.log(b);
     });
 });
 
-test("CPP-7 native/CMakePresets.json defines ASan+UBSan, TSan and Windows ASan presets", () => {
+test("native/CMakePresets.json defines ASan+UBSan, TSan and Windows ASan presets", () => {
     const presets = JSON.parse(
         readFileSync(resolve("native/CMakePresets.json"), "utf8"),
     ) as {

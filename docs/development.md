@@ -86,7 +86,7 @@ emulator -avd bblite-api35 -gpu host -no-snapshot
   Run standalone builds outside an active sweep.
 - Release packaging publishes a ZIP/receipt under `artifacts/releases` (replaced ones move to `.replaced/`).
 - Device-matched Canvas2D atlases: run `node tools/bake-android-sprite-atlas.mjs --adb <adb> --device <serial> --socket
-  <socket> --browser-package org.chromium.chrome --output artifacts/device-atlases.json --module <file#export>`
+<socket> --browser-package org.chromium.chrome --output artifacts/device-atlases.json --module <file#export>`
   (`--module` repeatable) against a running Chromium debug socket, then set `BBLITE_SPRITE_ATLAS_BUNDLE` to the file.
   Unset it to bake on the host. Recreate bundles after source changes; outputs are never overwritten.
 - Visual qualification: [same-device comparisons](debugging.md#same-device-comparisons).
@@ -110,22 +110,22 @@ npm run ios -- -Scene scene1 -Device <simulator-udid> -Install
 
 Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript or HTML paths, or `all`.
 
-| Command | Result |
-| --- | --- |
-| `help [command]`, `list [--json]`, `show <scene>` | Usage and registry data |
-| `show <scene> --activation\|--adaptations\|--provenance` | Feature/evidence inventory |
-| `status <scene> [--run]` | Generation, payload and executable stamps |
-| `compile <scene\|all>` | C++, WGSL, assets, manifests |
-| `build <scene\|all>` | Native build/deployment; no shader compilation |
-| `process <scene\|all> [--cold]` | Generate, compile shaders, build; `--cold` redoes work without deleting caches |
-| `parity <scene\|all> [--backend sdl_gpu\|dawn]` | Measure against the reference ([ladder](debugging.md#the-ladder)) |
-| `check <id> [--observe]` | Interaction check / its browser observation |
-| `validate <scene\|all> [--cold]` | Process, parity, status checks; `npm run sweep` = `validate all` |
-| `survey <entry.ts\|page.html>` | API readiness of an external entry |
+| Command                                                        | Result                                                                                                                                                                                                                                                     |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `help [command]`, `list [--json]`, `show <scene>`              | Usage and registry data                                                                                                                                                                                                                                    |
+| `show <scene> --activation\|--adaptations\|--provenance`       | Feature/evidence inventory                                                                                                                                                                                                                                 |
+| `status <scene> [--run]`                                       | Generation, payload and executable stamps                                                                                                                                                                                                                  |
+| `compile <scene\|all>`                                         | C++, WGSL, assets, manifests                                                                                                                                                                                                                               |
+| `build <scene\|all>`                                           | Native build/deployment; no shader compilation                                                                                                                                                                                                             |
+| `process <scene\|all> [--cold]`                                | Generate, compile shaders, build; `--cold` redoes work without deleting caches                                                                                                                                                                             |
+| `parity <scene\|all> [--backend sdl_gpu\|dawn]`                | Measure against the reference ([ladder](debugging.md#the-ladder))                                                                                                                                                                                          |
+| `check <id> [--observe]`                                       | Interaction check / its browser observation                                                                                                                                                                                                                |
+| `validate <scene\|all> [--cold]`                               | Process, parity, status checks; `npm run sweep` = `validate all`                                                                                                                                                                                           |
+| `survey <entry\|scene\|all> [--previous <inventory.json>]`     | [API readiness and compiler refusals](#sizing-a-capability-before-implementing-it)                                                                                                                                                                         |
 | `clean --report\|--orphans\|--all\|--pch\|--dlls\|--artifacts` | Clean outputs; `--orphans` removes unowned builds, stray `dist-*` directories, and superseded `artifacts/vcpkg-installed/*` installs; orphan/all/artifact prune cache inputs unused for `--cache-days` (30); `process <id> --cold` recreates pruned inputs |
 
 - Build dist once with `npm run build`, then `node dist/src/scene-command.js` is faster. Rebuilds refuse while a
-  consumer runs.
+  consumer runs; `BBLITE_FORCE_CLEAN=1` skips that check when its lock is stale.
 - After restoring source files with preserved size/timestamps, use `npm run build -- --force`; it bypasses the
   metadata reuse check, not the consumer lock.
 - Finish generation before native builds and shared-header edits before concurrent builds. Logs go in `artifacts/`.
@@ -145,28 +145,33 @@ Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript o
 
 ### Sizing a capability before implementing it
 
-`node tools/ir-inventory.mjs [--out <dir>] [--root <dir>] <entry.ts>...` (after `npm run build`; default
-`artifacts/inventory/`) runs each entry through every compiler stage, emission included, with refusals collected
-(`compileIrSource(..., "collect")`, which never yields output from a program it refused). Each refusal skips the
-smallest unit holding it (statement, function body or declaration) and the stages go on. It writes `inventory.json`
-(every refusal, its unit and cascade cause; per-module lines; each compiled entry's `measured.runs[].output`, a digest
-of its C++ files and manifest) and `inventory.md`: classes ranked by weight (the lines of their skipped units, each
-line counted once, a cascade's for its cause), grouped as engine/platform when the engine stage, reach or spelling
-refused, browser/DOM when the document's spelling did (`IrRefusal.origin`), else as language, engine/platform or
-browser/DOM by the declaration of the site's outermost library name. Group by shared capability and probe source shapes
-before implementing. `npm run scene -- survey <entry.ts>` writes the entry's API readiness to
-`artifacts/survey/<directory>-<stem>/api/report.html` (the pinned declarations it references).
+`npm run scene -- survey <entry>` writes to `artifacts/survey/<directory>-<stem>/`:
+
+- `api/report.html`: the pinned declarations the entry references and their readiness.
+- `inventory.json`: what the compiler refuses. The entry runs through every stage, emission included, with refusals
+  collected (`compileIrSource(..., "collect")`, which never yields output from a program it refused). Each refusal skips
+  the smallest unit holding it (statement, function body or declaration) and the stages go on. The file holds every
+  refusal, its unit and cascade cause, per-module lines, and `measured.runs[].output`, a digest of a compiled entry's C++
+  files and manifest.
+- `inventory.md`: refusal classes ranked by weight (the lines of their skipped units, each line counted once, a
+  cascade's for its cause), grouped as engine/platform when the engine stage, reach or spelling refused, browser/DOM when
+  the document's spelling did (`IrRefusal.origin`), else as language, engine/platform or browser/DOM by the declaration
+  of the site's outermost library name.
+
+`survey all` inventories every registered scene and ranks the classes by the scenes they block; `--previous
+<inventory.json>` adds the change since an earlier inventory. Group by shared capability and probe source shapes before
+implementing.
 
 ### Required files
 
-| File | Data |
-| --- | --- |
-| `src/scene-registry.ts` | Source, title, pose, gates, attribution |
-| `upstream/babylon-lite-corpus.json` | Origins/digests |
-| `reference/<id>/babylon-lite-golden.png` | Pinned-browser reference |
-| `reference/exact-corpus-manifest.json` | Source/module/image/query provenance |
+| File                                            | Data                                                        |
+| ----------------------------------------------- | ----------------------------------------------------------- |
+| `src/scene-registry.ts`                         | Source, title, pose, gates, attribution                     |
+| `upstream/babylon-lite-corpus.json`             | Origins/digests                                             |
+| `reference/<id>/babylon-lite-golden.png`        | Pinned-browser reference                                    |
+| `reference/exact-corpus-manifest.json`          | Source/module/image/query provenance                        |
 | `docs/status.md`, `docs/images/scenes/<id>.png` | Measurement and preview (`tools/create-status-preview.mjs`) |
-| `checks/<id>.json` | Interaction checks; plugins in `checks/plugins/` |
+| `checks/<id>.json`                              | Interaction checks; plugins in `checks/plugins/`            |
 
 New scenes need full/foreground MAD below 0.5 on both backends plus interaction checks, and updated registry/corpus
 membership tests. Fixture generators: `tools/fixtures/`. ICU changes: `tools/generate-emoji-presentation.mjs`.
@@ -197,14 +202,13 @@ npm run lint:cpp -- demos --generated --backend both
 
 Run focused checks per unit. Run the full set only for final validation of a compiler PR or on request:
 
-| Test command | Scope |
-| --- | --- |
-| `npm test` | Every test file, including native and shader tests |
-| `npm run test:fast` | Tests whose local test helpers do not launch subprocesses; includes compiler assertions |
-| `npm run test:native` | Tests with subprocess/native helpers, excluding the shader integration suite |
-| `npm run test:shaders` | Refresh all registered scene outputs, then run tool-backed shader integration tests |
+| Test command            | Scope                                                                                           |
+| ----------------------- | ----------------------------------------------------------------------------------------------- |
+| `npm test`              | Every test file, including native and shader tests                                              |
+| `npm run test:fast`     | Tests whose local test helpers do not launch subprocesses; includes compiler assertions         |
+| `npm run test:native`   | Tests with subprocess/native helpers, excluding the shader integration suite                    |
+| `npm run test:shaders`  | Refresh all registered scene outputs, then run tool-backed shader integration tests             |
 | `npm run test:upstream` | API snapshot check (`api check`) plus 10 corpus, pinned-condition/loader, and IR compiler tests |
-| `npm run test:scenes` | Scene sweep; interaction checks remain separate (`scene check <id>`) |
 
 Focused suites accept `-- --list`, `-- --test-concurrency N`, and `-- --test-name-pattern pattern`.
 Their test-file sets partition `npm test`; fast/native selection follows imports through local test helpers.
@@ -223,7 +227,8 @@ npm run lint:cpp -- demos --generated --backend both
 node dist/src/scene-command.js neutrality <saved-baseline-directory>
 ```
 
-- `npm run sweep`: about 20 minutes warm, hours cold. A new worktree starts cold.
+- `npm run sweep`: about 20 minutes warm, hours cold. A new worktree starts cold. Interaction checks are separate
+  (`scene check <id>`).
 - Simplify covers the full diff. Write the record (`npm run simplify:record`, content-hashed in `artifacts/reviews/`)
   after applying findings; source changes invalidate it.
 - `npm run status:verify` checks published values, registry names and canvas-only pairs against saved reports.
@@ -239,7 +244,8 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 
 ## Native builds
 
-- `--backend sdl_gpu|dawn|both` (default both; `BBLITE_BACKEND`), `--compiler auto|clangcl|msvc` (`BBLITE_DEV_COMPILER`),
+- `build`, `process` and `validate` take `--backend sdl_gpu|dawn|both` (default both; `BBLITE_BACKEND`) and
+  `--compiler auto|clangcl|msvc` (`BBLITE_DEV_COMPILER`),
   `BBLITE_CMAKE_GENERATOR`.
 - CMake presets live in [`native/CMakePresets.json`](../native/CMakePresets.json): `dev`/`dev-sdl`/`dev-dawn`,
   minimal-size `min-sdl`/`min-sdl-audio-gamepad`/`min-dawn`, and sanitizer presets `dev-asan-win`,
@@ -263,20 +269,22 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
   (`test/pch-exception-copies.test.ts`). IR tests that compare a program's output with Node's build with
   `OBSERVE_CONSOLE_FLAGS` (`BBL_IR_OBSERVE_CONSOLE=1`): the IR runtime then prints the console calls the product
   erases.
+- `BBLITE_TEST_METAL=1` (macOS) and `BBLITE_TEST_VULKAN=1` (Linux) enable the SDL storage fixtures that need a GPU;
+  `BBLITE_TEST_SDL_DIR` names the SDL package they link.
 - vcpkg installs: `artifacts/vcpkg-installed/development-full-<key>` (`BBLITE_VCPKG_INSTALLED_ROOT` relocates), reconciled
   once per `scene build`; three most recent per name kept.
 - Worktrees: `tools/setup-worktree.ps1 -Path <path> -Branch <branch> [-SharedVcpkg]`; `-Remove` unlinks junctions first.
 
 ### Concurrency and caches
 
-| Variable | Effect |
-| --- | --- |
-| `BBLITE_PARALLEL_COMPILES` | Generation |
-| `BBLITE_PARALLEL_SCENES` | Native scenes |
-| `BBLITE_SCENE_BUILD_JOBS` | Jobs per scene (population default 1) |
-| `BBLITE_PARALLEL_PARITY` | Comparisons (default 8; audio serialized) |
-| `BBLITE_NATIVE_CACHE=0` | Disable ccache (`artifacts/native-cache`, 25 GiB, `BBLITE_NATIVE_CACHE_DIR`) |
-| `BBLITE_BAKE_CACHE=0` | Bypass executed bakes (`artifacts/bake-cache`) |
+| Variable                   | Effect                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------- |
+| `BBLITE_PARALLEL_COMPILES` | Generation                                                                   |
+| `BBLITE_PARALLEL_SCENES`   | Native scenes                                                                |
+| `BBLITE_SCENE_BUILD_JOBS`  | Jobs per scene (population default 1)                                        |
+| `BBLITE_PARALLEL_PARITY`   | Comparisons (default 8; audio serialized)                                    |
+| `BBLITE_NATIVE_CACHE=0`    | Disable ccache (`artifacts/native-cache`, 25 GiB, `BBLITE_NATIVE_CACHE_DIR`) |
+| `BBLITE_BAKE_CACHE=0`      | Bypass executed bakes (`artifacts/bake-cache`)                               |
 
 - Defaults use CPU affinity, RAM and Ninja history (`tools/model-build-scheduling.mjs`).
 - ccache keys are checkout-relative, so worktrees share hits. Units read content-addressed generated-header folders
@@ -289,7 +297,7 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 
 ## Shader compilation
 
-- `process --shader d3d12|vulkan|metal|all|reflection`; default is the host target, or `reflection` for Dawn-only builds.
+- `process` and `validate` take `--shader d3d12|vulkan|metal|all|reflection`; default is the host target, or `reflection` for Dawn-only builds.
   Dawn needs no offline binaries or DXC. Overrides: `BBLITE_SHADER_TARGET`, `BBLITE_TINT_PATH`, `DXC_PATH`.
 - `pwsh -File tools/build-tint.ps1` builds pinned `tint` and bblite-tint into `artifacts/tools/tint/<identity>`.
   `compile-shaders` refuses any tool whose `provenance.json` does not match the checkout's tool sources.
@@ -313,12 +321,12 @@ npm run package:demo -- --platform ios --scene tetris --jobs 3
 - The desktop packager requires a successful GPU-validation startup with a five-frame limit before publishing. Map sizes with
   `node tools/map-size-report.mjs <executable.map>`.
 
-| Platform | Configuration |
-| --- | --- |
-| Windows | MSVC, static CRT, SDL_GPU/D3D12, x64-windows-static |
-| Linux | Clang/LLD (needs `lld`), SDL_GPU/Vulkan, LTO/strip, no Dawn; glibc, fonts, audio stay system dependencies |
-| macOS | Universal x86_64+arm64, SDL_GPU/Metal, LTO/lipo, no Dawn, ad-hoc signing, not notarized; startup runs on the host slice only |
-| iOS | ARM64 iPhone+iPad, SDL_GPU/Metal, unsigned `.app`, startup not run |
+| Platform | Configuration                                                                                                                |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Windows  | MSVC, static CRT, SDL_GPU/D3D12, x64-windows-static                                                                          |
+| Linux    | Clang/LLD (needs `lld`), SDL_GPU/Vulkan, LTO/strip, no Dawn; glibc, fonts, audio stay system dependencies                    |
+| macOS    | Universal x86_64+arm64, SDL_GPU/Metal, LTO/lipo, no Dawn, ad-hoc signing, not notarized; startup runs on the host slice only |
+| iOS      | ARM64 iPhone+iPad, SDL_GPU/Metal, unsigned `.app`, startup not run                                                           |
 
 - Manual builds: `BBLITE_MINSIZE=ON`, matching backend/CRT/triplet, trimmed SDL/Dawn/LabSound/RmlUi artifacts; dependency
   flags `-EnableAudio`, `-EnableGamepad`, `-EnableCodecs`, `-EnableSvg`, `-MinSize`, Windows `-StaticRuntime`. Missing
@@ -370,11 +378,11 @@ npm run api -- snapshot --write
 
 ## Windows troubleshooting
 
-| Failure | Action |
-| --- | --- |
-| Missing tools | `npm run doctor`; check path overrides |
-| LNK1168 | Stop the process holding the executable |
-| Long vcpkg paths | Short `--x-buildtrees-root` |
-| Wrong compiler/generator | Recreate the build tree |
-| Stale binary/payload | `process` the scene |
-| Stale dist writer lock | Confirm the PID stopped, delete `artifacts/.dist-writer.lock`, `npm run build` |
+| Failure                  | Action                                                                         |
+| ------------------------ | ------------------------------------------------------------------------------ |
+| Missing tools            | `npm run doctor`; check path overrides                                         |
+| LNK1168                  | Stop the process holding the executable                                        |
+| Long vcpkg paths         | Short `--x-buildtrees-root`                                                    |
+| Wrong compiler/generator | Recreate the build tree                                                        |
+| Stale binary/payload     | `process` the scene                                                            |
+| Stale dist writer lock   | Confirm the PID stopped, delete `artifacts/.dist-writer.lock`, `npm run build` |

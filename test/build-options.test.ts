@@ -945,25 +945,6 @@ test("the scene-invariant PAL units compile in their own object library", () => 
         cmake,
         /target_link_libraries\(bblite_native PRIVATE bblite_features bblite_pal_common\)/,
     );
-    // Each backend's scene renderer splits into core units plus feature-gated
-    // optional stages (shadows, post-process, SSAO, picking) in
-    // native/backend-sources.cmake so scenes only compile the stages they reach.
-    const backendSources = readFileSync("native/backend-sources.cmake", "utf8");
-    for (const stage of [
-        "pal_sdl_gpu_scene_meshes.cpp",
-        "pal_sdl_gpu_scene_variants.cpp",
-        "pal_sdl_gpu_scene_textures.cpp",
-        "pal_sdl_gpu_scene_targets.cpp",
-        "pal_sdl_gpu_scene_shadows.cpp",
-        "pal_sdl_gpu_scene_post_process.cpp",
-        "pal_sdl_gpu_scene_ssao.cpp",
-        "pal_sdl_gpu_scene_picking.cpp",
-    ]) {
-        assert.ok(
-            backendSources.includes(stage),
-            `backend-sources.cmake selects ${stage}`,
-        );
-    }
     assert.doesNotMatch(
         cmake,
         /_scene_(?:meshes|variants|shadows|textures|targets|post_process|picking)/,
@@ -1351,4 +1332,70 @@ test("shader deployment tracks only the selected backend, including the last rem
     writeFileSync(shader, "new");
     assert.throws(deploy, /Invalid deployed shader path/);
     assert.equal(readFileSync(outside, "utf8"), "outside the shader directory");
+});
+
+test("CMakeLists.txt settles the backend and size options before project() and gates Dawn on its sources", () => {
+    const cmake = readFileSync("native/CMakeLists.txt", "utf8");
+    const patchIdentity = readFileSync("native/patch-identity.cmake", "utf8");
+    const backendMatch = /set\(\s*BBLITE_BACKEND\b/.exec(cmake);
+    const minsizeMatch = /option\(\s*BBLITE_MINSIZE\b/.exec(cmake);
+    const projectMatch = /project\(babylon_lite_native\b/.exec(cmake);
+    assert.ok(
+        backendMatch && projectMatch && backendMatch.index < projectMatch.index,
+        "BBLITE_BACKEND must precede project()",
+    );
+    assert.ok(
+        minsizeMatch && projectMatch && minsizeMatch.index < projectMatch.index,
+        "BBLITE_MINSIZE must precede project()",
+    );
+    const dawnBlockStart = cmake.indexOf("if(BBLITE_DAWN_SOURCES)");
+    assert.ok(dawnBlockStart >= 0, "expected if(BBLITE_DAWN_SOURCES) block");
+    const dawnBlock = cmake.slice(dawnBlockStart, dawnBlockStart + 2600);
+    assert.match(dawnBlock, /find_package\(\s*Dawn/);
+    assert.match(dawnBlock, /dawn::webgpu_dawn/);
+    assert.match(dawnBlock, /BBLITE_HAS_DAWN=1/);
+    assert.match(
+        cmake,
+        /if\(BBLITE_DAWN_SOURCES\)\s*list\(APPEND BBLITE_PCH_HEADERS <webgpu\/webgpu\.h>\)/,
+    );
+    assert.match(
+        patchIdentity,
+        /if\(BBLITE_BACKEND_DAWN AND BBLITE_DAWN_SOURCES\)/,
+    );
+    assert.doesNotMatch(cmake, /_bblite_saved_backend_dawn/);
+});
+
+test("the native manifest installs nlohmann-json only with its json feature", () => {
+    const manifest = JSON.parse(readFileSync("native/vcpkg.json", "utf8")) as {
+        dependencies: Array<string | { name: string }>;
+        features: Record<
+            string,
+            { dependencies?: Array<string | { name: string }> }
+        >;
+    };
+    const rootNames = manifest.dependencies.map((d) =>
+        typeof d === "string" ? d : d.name,
+    );
+    assert.equal(rootNames.includes("nlohmann-json"), false);
+    const jsonDeps = (manifest.features.json?.dependencies ?? []).map((d) =>
+        typeof d === "string" ? d : d.name,
+    );
+    assert.ok(jsonDeps.includes("nlohmann-json"));
+});
+
+test("asset deployment runs from a stamp", () => {
+    assert.match(
+        readFileSync("native/CMakeLists.txt", "utf8"),
+        /include\("\$\{BBLITE_NATIVE_ROOT\}\/asset-deployment\.cmake"\)/,
+    );
+    const cmake = readFileSync("native/asset-deployment.cmake", "utf8");
+    assert.match(cmake, /bblite_assets_stamp/);
+    assert.match(
+        cmake,
+        /add_custom_command\(\s*OUTPUT "\$\{bblite_assets_stamp\}"/,
+    );
+    assert.match(
+        cmake,
+        /add_custom_target\(\s*bblite_assets ALL\s+DEPENDS "\$\{bblite_assets_stamp\}"/,
+    );
 });

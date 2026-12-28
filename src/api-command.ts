@@ -4,11 +4,11 @@ import { dirname, join, resolve } from "node:path";
 import { createCompilerProgram } from "./compiler/program.js";
 import { repositoryRelativePath } from "./upstream-source.js";
 import {
-    hasHelpFlag,
-    isMainModule,
-    parseFlags,
-    usageFromSpec,
     type FlagSpec,
+    hasHelpFlag,
+    parseFlags,
+    runMain,
+    usageFromSpec,
 } from "./tooling/flags.js";
 import {
     diffApi,
@@ -50,9 +50,9 @@ function apiUsage(topic?: string): string {
     if (topic !== undefined) {
         const spec = commands[topic];
         if (!spec) throw new Error(`Unknown API command: ${topic}`);
-        return `npm run api -- ${apiCommandUsage(topic, spec)}`;
+        return `Usage: npm run api -- ${apiCommandUsage(topic, spec)}`;
     }
-    return `npm run api -- ${Object.entries(commands)
+    return `Usage: npm run api -- ${Object.entries(commands)
         .map(([name, spec]) => apiCommandUsage(name, spec))
         .join(" | ")}`;
 }
@@ -319,8 +319,4 @@ async function writeApiReport(request: ApiReportRequest): Promise<void> {
     }
 }
 
-if (isMainModule(import.meta.url))
-    apiCommand(process.argv.slice(2)).catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : error);
-        process.exitCode = 1;
-    });
+runMain(import.meta.url, apiCommand);

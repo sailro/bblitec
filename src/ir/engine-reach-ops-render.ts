@@ -2344,7 +2344,6 @@ export function reachRenderOperation(
                     const known = value ? generationValue(value) : false;
                     if (typeof known !== "boolean")
                         refuse(value?.node ?? object.node, each.refusal);
-                    if (known) reachFeature(state, each.feature, call.node);
                     return known ? [each.name] : [];
                 }),
             );
@@ -2429,9 +2428,6 @@ export function reachRenderOperation(
                 hasTexture: texture !== undefined,
                 switched: (each) => switched.has(each),
             });
-            const switchFeatures = (setter.switches ?? [])
-                .filter((each) => switched.has(each.name))
-                .map((each) => each.feature);
             state.preparedCalls.set(
                 call,
                 preparedCall(
@@ -2476,14 +2472,7 @@ export function reachRenderOperation(
                             ),
                         )}, ${set})`;
                     },
-                    switchFeatures.length > 0 || texture
-                        ? {
-                              ...(switchFeatures.length > 0
-                                  ? { features: switchFeatures }
-                                  : {}),
-                              ...(texture ? { textureStorage: "file" } : {}),
-                          }
-                        : undefined,
+                    texture ? { textureStorage: "file" } : undefined,
                 ),
             );
             return undefined;
@@ -5525,11 +5514,6 @@ export function reachRenderOperation(
         }
         case "enableVolumetricFogSelfShadowing": {
             reachFeature(state, "renderer:volumetric-fog", call.node);
-            reachFeature(
-                state,
-                "renderer:volumetric-fog-self-shadow",
-                call.node,
-            );
             const fogArg = args[0];
             if (fogArg?.kind !== "volumetric-fog") {
                 refuse(
@@ -5583,76 +5567,62 @@ export function reachRenderOperation(
                         return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, ${resCpp}, ${extCpp}, ${strCpp}, ${surfCpp})`;
                     },
                     {
-                        features: [
-                            "renderer:volumetric-fog",
-                            "renderer:volumetric-fog-self-shadow",
-                        ],
+                        features: ["renderer:volumetric-fog"],
                     },
                 ),
             );
             return { kind: "volumetric-fog-self-shadow" };
         }
         case "createFogVolumeNoiseData": {
-            reachFeature(state, "renderer:volumetric-fog-volumes", call.node);
             state.preparedCalls.set(
                 call,
-                preparedCall(
-                    preparedKey(name),
-                    (_engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const bag = at(0);
-                        const optNum = optionalNumbers((field) =>
-                            bag.field?.(field),
-                        );
-                        return (
-                            `bbl::ir::typed_value(bbl::create_fog_volume_noise_data(` +
-                            `static_cast<std::uint32_t>(${optNum("size", "32.0")}), ` +
-                            `static_cast<std::uint32_t>(${optNum("frequency", "4.0")}), ` +
-                            `static_cast<std::uint32_t>(${optNum("octaves", "3.0")}), ` +
-                            `${optNum("contrast", "1.5")}, ` +
-                            `static_cast<std::uint32_t>(${optNum("seed", "1.0")})))`
-                        );
-                    },
-                    { features: ["renderer:volumetric-fog-volumes"] },
-                ),
+                preparedCall(preparedKey(name), (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const bag = at(0);
+                    const optNum = optionalNumbers((field) =>
+                        bag.field?.(field),
+                    );
+                    return (
+                        `bbl::ir::typed_value(bbl::create_fog_volume_noise_data(` +
+                        `static_cast<std::uint32_t>(${optNum("size", "32.0")}), ` +
+                        `static_cast<std::uint32_t>(${optNum("frequency", "4.0")}), ` +
+                        `static_cast<std::uint32_t>(${optNum("octaves", "3.0")}), ` +
+                        `${optNum("contrast", "1.5")}, ` +
+                        `static_cast<std::uint32_t>(${optNum("seed", "1.0")})))`
+                    );
+                }),
             );
             return undefined;
         }
         case "createFogVolumeDensityTexture": {
-            reachFeature(state, "renderer:volumetric-fog-volumes", call.node);
             state.preparedCalls.set(
                 call,
-                preparedCall(
-                    preparedKey(name),
-                    (_engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const engCpp = at(0).cpp;
-                        const bag = at(1);
-                        const w = bag.field?.("width");
-                        const h = bag.field?.("height");
-                        const d = bag.field?.("depth");
-                        const data = bag.field?.("data");
-                        if (!w || !h || !d || !data) {
-                            refuse(
-                                call.node,
-                                "createFogVolumeDensityTexture requires width, height, depth, and data.",
-                            );
-                        }
-                        return (
-                            `bbl::StoredTexture(bbl::create_fog_volume_density_texture(${engCpp}, ` +
-                            `static_cast<std::uint32_t>(${spelledNumber(w, "width")}), ` +
-                            `static_cast<std::uint32_t>(${spelledNumber(h, "height")}), ` +
-                            `static_cast<std::uint32_t>(${spelledNumber(d, "depth")}), ` +
-                            `bbl::ir::u8_array(${data.cpp}, "fog volume density data")))`
+                preparedCall(preparedKey(name), (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const engCpp = at(0).cpp;
+                    const bag = at(1);
+                    const w = bag.field?.("width");
+                    const h = bag.field?.("height");
+                    const d = bag.field?.("depth");
+                    const data = bag.field?.("data");
+                    if (!w || !h || !d || !data) {
+                        refuse(
+                            call.node,
+                            "createFogVolumeDensityTexture requires width, height, depth, and data.",
                         );
-                    },
-                    { features: ["renderer:volumetric-fog-volumes"] },
-                ),
+                    }
+                    return (
+                        `bbl::StoredTexture(bbl::create_fog_volume_density_texture(${engCpp}, ` +
+                        `static_cast<std::uint32_t>(${spelledNumber(w, "width")}), ` +
+                        `static_cast<std::uint32_t>(${spelledNumber(h, "height")}), ` +
+                        `static_cast<std::uint32_t>(${spelledNumber(d, "depth")}), ` +
+                        `bbl::ir::u8_array(${data.cpp}, "fog volume density data")))`
+                    );
+                }),
             );
             return { kind: "texture", storage: "pixels" };
         }
         case "createFogVolume": {
-            reachFeature(state, "renderer:volumetric-fog-volumes", call.node);
             const opts =
                 argument(call, 0) ??
                 refuse(call.node, "createFogVolume takes its options.");
@@ -5849,7 +5819,6 @@ export function reachRenderOperation(
                             `return o; }())`
                         );
                     },
-                    { features: ["renderer:volumetric-fog-volumes"] },
                 ),
             );
             return {
@@ -5860,7 +5829,6 @@ export function reachRenderOperation(
         }
         case "enableVolumetricFogVolumes": {
             reachFeature(state, "renderer:volumetric-fog", call.node);
-            reachFeature(state, "renderer:volumetric-fog-volumes", call.node);
             const fogArg = args[0];
             if (fogArg?.kind !== "volumetric-fog") {
                 refuse(
@@ -5937,10 +5905,7 @@ export function reachRenderOperation(
                         return `[&]() { const auto fog_h = ${fogCpp}; bbl::enable_volumetric_fog_volumes(${engine}, fog_h, bbl::ir::engine_handles<bbl::FogVolumeHandle>(${volsCpp}, "a fog volume")); const auto& fog_rec = bbl::handle_at(${engine}.volumetric_fogs, fog_h); bbl::set_volumetric_fog_program_id(${engine}, fog_h, ${selectVolsCpp}); }()`;
                     },
                     {
-                        features: [
-                            "renderer:volumetric-fog",
-                            "renderer:volumetric-fog-volumes",
-                        ],
+                        features: ["renderer:volumetric-fog"],
                     },
                 ),
             );
@@ -5948,7 +5913,6 @@ export function reachRenderOperation(
         }
         case "enableVolumetricFogLights": {
             reachFeature(state, "renderer:volumetric-fog", call.node);
-            reachFeature(state, "renderer:volumetric-fog-lights", call.node);
             const fogArg = args[0];
             if (fogArg?.kind !== "volumetric-fog") {
                 refuse(
@@ -6061,10 +6025,7 @@ export function reachRenderOperation(
                         );
                     },
                     {
-                        features: [
-                            "renderer:volumetric-fog",
-                            "renderer:volumetric-fog-lights",
-                        ],
+                        features: ["renderer:volumetric-fog"],
                     },
                 ),
             );
@@ -6072,7 +6033,6 @@ export function reachRenderOperation(
         }
         case "enableVolumetricFogClusteredLights": {
             reachFeature(state, "renderer:volumetric-fog", call.node);
-            reachFeature(state, "renderer:volumetric-fog-clustered", call.node);
             reachFeature(state, "light:clustered", call.node);
             const fogArg = args[0];
             const containerArg = args[1];
@@ -6115,7 +6075,6 @@ export function reachRenderOperation(
                     {
                         features: [
                             "renderer:volumetric-fog",
-                            "renderer:volumetric-fog-clustered",
                             "light:clustered",
                         ],
                     },
@@ -6125,11 +6084,6 @@ export function reachRenderOperation(
         }
         case "enableVolumetricFogTransparency": {
             reachFeature(state, "renderer:volumetric-fog", call.node);
-            reachFeature(
-                state,
-                "renderer:volumetric-fog-transparency",
-                call.node,
-            );
             const fogArg = args[0];
             if (fogArg?.kind !== "volumetric-fog") {
                 refuse(
@@ -6142,7 +6096,6 @@ export function reachRenderOperation(
         }
         case "enablePcfReceiverPlaneBias": {
             reachFeature(state, "shadow:pcf", call.node);
-            reachFeature(state, "shadow:pcf-receiver-plane-bias", call.node);
             const genArg = args[0];
             if (genArg?.kind !== "shadow-generator") {
                 refuse(

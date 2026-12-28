@@ -133,11 +133,7 @@ import {
     PARTICLE_SPRITE2D_FEATURES,
 } from "./compiler/intrinsics/particle.js";
 import { isPbrMaterialValue } from "./compiler/values/model.js";
-import {
-    PBR_LAYER_SETTERS,
-    PBR_METALLIC_REFLECTANCE,
-    type PbrLayerSetter,
-} from "./pbr-layer-setters.js";
+import {} from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import { rejectedWhenRefused } from "./compiler/promises.js";
 import {
@@ -1324,7 +1320,6 @@ const MORPH_TARGETS = {
  * transform node or an imported root also reaches the node transforms.
  */
 export const SCENE_REMOVAL = {
-    feature: "scene:remove",
     nodeFeature: "scene:node-transforms",
     /** The node kinds whose removal reaches `nodeFeature`. */
     nodeKinds: ["scene-node", "transform-node", "asset-root"],
@@ -7206,7 +7201,6 @@ const PHYSICS_DEBUG_MESH_FEATURES: readonly Feature[] = [
     "mesh:from-data",
     "material:shader",
     "renderer:scene",
-    "scene:remove",
 ];
 
 /**
@@ -8402,7 +8396,7 @@ export const ENGINE_OPERATIONS = operations({
      * the engine reach's to prepare: the IR's call whole (`PreparedCall`).
      */
     createPhysicsAggregate: {
-        features: ["physics:aggregate"],
+        features: [],
         parameters: [
             handle("physics-world"),
             handle("mesh"),
@@ -9317,7 +9311,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** A body bound to a scene node: a mesh or a transform node (`physicsNodeCpp`). */
     createPhysicsBody: {
-        features: ["physics:aggregate"],
+        features: [],
         parameters: [
             handle("physics-world"),
             {
@@ -9923,7 +9917,7 @@ export const ENGINE_OPERATIONS = operations({
     /** A light's removal and a node's feature are the engine reach's. */
     removeFromScene: {
         ordered: true,
-        features: [SCENE_REMOVAL.feature],
+        features: [],
         parameters: [handle("scene"), handle("scene-node")],
         required: 2,
         spellNoEngine: ([scene, resource]) =>
@@ -10048,7 +10042,7 @@ export const ENGINE_OPERATIONS = operations({
     /** Stamps a created PBR material's composition row with the gamma-decoded albedo (`recordScenePbrGammaAlbedo`). */
     setPbrGammaAlbedo: {
         ordered: true,
-        features: ["material:pbr-gamma-albedo"],
+        features: [],
         parameters: [handle("material")],
         required: 1,
         spell: (engine, [material]) =>
@@ -11262,10 +11256,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     enableVolumetricFogSelfShadowing: {
         ordered: true,
-        features: [
-            "renderer:volumetric-fog",
-            "renderer:volumetric-fog-self-shadow",
-        ],
+        features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 1,
         spellNoEngine: () => "",
@@ -11347,7 +11338,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     createFogVolumeNoiseData: {
         ordered: true,
-        features: ["renderer:volumetric-fog-volumes"],
+        features: [],
         parameters: [{ kind: "prepared" }],
         required: 1,
         spellNoEngine: () => "",
@@ -11356,7 +11347,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     createFogVolumeDensityTexture: {
         ordered: true,
-        features: ["renderer:volumetric-fog-volumes"],
+        features: [],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
         spellNoEngine: () => "",
@@ -11365,7 +11356,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     createFogVolume: {
         ordered: true,
-        features: ["renderer:volumetric-fog-volumes"],
+        features: [],
         parameters: [{ kind: "prepared" }],
         required: 1,
         spellNoEngine: () => "",
@@ -11374,10 +11365,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     enableVolumetricFogVolumes: {
         ordered: true,
-        features: [
-            "renderer:volumetric-fog",
-            "renderer:volumetric-fog-volumes",
-        ],
+        features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 2,
         spellNoEngine: () => "",
@@ -11385,7 +11373,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     enableVolumetricFogLights: {
         ordered: true,
-        features: ["renderer:volumetric-fog", "renderer:volumetric-fog-lights"],
+        features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog"), { kind: "prepared" }],
         required: 2,
         spellNoEngine: () => "",
@@ -11393,11 +11381,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     enableVolumetricFogClusteredLights: {
         ordered: true,
-        features: [
-            "renderer:volumetric-fog",
-            "renderer:volumetric-fog-clustered",
-            "light:clustered",
-        ],
+        features: ["renderer:volumetric-fog", "light:clustered"],
         parameters: [
             handle("volumetric-fog"),
             handle("clustered-light-container"),
@@ -11409,10 +11393,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     enableVolumetricFogTransparency: {
         ordered: true,
-        features: [
-            "renderer:volumetric-fog",
-            "renderer:volumetric-fog-transparency",
-        ],
+        features: ["renderer:volumetric-fog"],
         parameters: [handle("volumetric-fog")],
         required: 1,
         spell: (engine, [fog]) =>
@@ -11421,7 +11402,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     enablePcfReceiverPlaneBias: {
         ordered: true,
-        features: ["shadow:pcf", "shadow:pcf-receiver-plane-bias"],
+        features: ["shadow:pcf"],
         parameters: [handle("shadow-generator")],
         required: 1,
         spell: (engine, [generator]) =>
@@ -11532,7 +11513,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** Its data's typed-array kinds are the engine reach's, which spells it whole from its operands. */
     updateStorageBuffer: {
-        features: ["material:shader-storage"],
+        features: [],
         parameters: [
             handle("engine"),
             handle("storage-buffer"),
@@ -11544,7 +11525,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     disposeStorageBuffer: {
-        features: ["material:shader-storage"],
+        features: [],
         parameters: [handle("storage-buffer")],
         required: 1,
         spell: (engine, [buffer]) =>
@@ -11700,7 +11681,7 @@ export const ENGINE_OPERATIONS = operations({
      * `clone_scene_node` routes it as the pin's `"_gpu" in src` arm does.
      */
     cloneTransformNode: {
-        features: ["mesh:clone", "scene:node-transforms"],
+        features: ["scene:node-transforms"],
         parameters: [handle("scene-node")],
         required: 1,
         spell: (engine, [node]) => `bbl::clone_scene_node(${engine}, ${node})`,
@@ -11887,21 +11868,15 @@ export const ENGINE_OPERATIONS = operations({
      * (`recordScenePbrEmissive`), whose emissive extension detects them.
      */
     setPbrEmissive: {
-        features: ["material:emissive"],
+        features: [],
         parameters: [handle("material"), { kind: "color3" }],
         required: 2,
         spell: (engine, [material, color]) =>
             `bbl::set_pbr_emissive(${engine}, ${material}, ${color})`,
         synchronous: true,
     },
-    setPbrClearCoat: pbrLayerOperation(
-        "bbl::set_pbr_clearcoat",
-        PBR_LAYER_SETTERS.setPbrClearCoat,
-    ),
-    setPbrIridescence: pbrLayerOperation(
-        "bbl::set_pbr_iridescence",
-        PBR_LAYER_SETTERS.setPbrIridescence,
-    ),
+    setPbrClearCoat: pbrLayerOperation("bbl::set_pbr_clearcoat"),
+    setPbrIridescence: pbrLayerOperation("bbl::set_pbr_iridescence"),
     /**
      * src/material/pbr/set-unlit.ts: the flag, the fragment extension and,
      * where the call passes one, the linear-RGB tint the fragment
@@ -11942,16 +11917,13 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** Its call is `PBR_METALLIC_REFLECTANCE`'s, which the engine reach prepares. */
     setPbrMetallicReflectance: {
-        features: [PBR_METALLIC_REFLECTANCE.feature],
+        features: [],
         parameters: [handle("material"), { kind: "prepared" }],
         required: 2,
         spellNoEngine: () => "",
         synchronous: true,
     },
-    setPbrSheen: pbrLayerOperation(
-        "bbl::set_pbr_sheen",
-        PBR_LAYER_SETTERS.setPbrSheen,
-    ),
+    setPbrSheen: pbrLayerOperation("bbl::set_pbr_sheen"),
     /**
      * Its setters' one effect is `markMaterialUboDirty`, which generation
      * settles for every write it knows: a step it consumes whole.
@@ -11964,10 +11936,7 @@ export const ENGINE_OPERATIONS = operations({
         generation: true,
         synchronous: true,
     },
-    setPbrAnisotropy: pbrLayerOperation(
-        "bbl::set_pbr_anisotropy",
-        PBR_LAYER_SETTERS.setPbrAnisotropy,
-    ),
+    setPbrAnisotropy: pbrLayerOperation("bbl::set_pbr_anisotropy"),
     /**
      * The target's spelling (`alphaToCoverageCpp`), which the engine reach
      * prepares for the target it knows: a shader material's call here.
@@ -12685,7 +12654,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     enablePbrLightmap: {
         ...generationStep(0),
-        features: ["material:pbr", "material:lightmap", "renderer:scene"],
+        features: ["material:pbr", "renderer:scene"],
     },
     /** The loader's bone-control chunk, which generation selects: nothing runs (`BONE_CONTROL.order`). */
     enableBoneControl: {
@@ -13103,7 +13072,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** Its slot found by its name at run time (`shaderStorageBufferCpp`). */
     setShaderStorageBuffer: {
-        features: ["material:shader", "material:shader-storage"],
+        features: ["material:shader"],
         parameters: [
             handle("material"),
             {
@@ -14541,9 +14510,8 @@ export const spriteCustomShaderRefusals = (
  * A custom-shader descriptor's program (src/sprite: the pin takes the
  * fragment as an opaque string it splices into its own composer): its
  * one-based index among its family's distinct (fragment, extra texture
- * names) programs, recorded where new, and the feature building it
- * reaches (the factory registers the fx hook). A second distinct billboard
- * program refuses.
+ * names) programs, recorded where new. A second distinct billboard program
+ * refuses.
  */
 export function spriteCustomShaderProgram(
     manifest: Pick<
@@ -14554,7 +14522,7 @@ export function spriteCustomShaderProgram(
     fragment: string,
     extraTextureNames: readonly string[],
     fail: (message: string) => never,
-): { readonly index: number; readonly feature: Feature } {
+): number {
     if (fragment.trim().length === 0)
         fail(spriteCustomShaderRefusals(factory).emptyFragment);
     const family = SPRITE_CUSTOM_SHADER_FAMILIES[factory];
@@ -14574,13 +14542,7 @@ export function spriteCustomShaderProgram(
             fragment,
             extraTextures: [...extraTextureNames],
         });
-    return {
-        index: existing >= 0 ? existing + 1 : shaders.length + 1,
-        feature:
-            family === "sprite"
-                ? "sprite:custom-shader"
-                : "sprite:billboard-custom-shader",
-    };
+    return (existing >= 0 ? existing : shaders.length) + 1;
 }
 
 /** A layer's or a system's `customShader` that is not a descriptor of its family. */
@@ -14711,12 +14673,9 @@ export function recordPbrAlphaCutoff(
  * arguments its options spell (`pbrLayerArguments`), which the engine
  * reach prepares where the call records its material's layer.
  */
-function pbrLayerOperation(
-    native: string,
-    setter: PbrLayerSetter,
-): EngineOperation {
+function pbrLayerOperation(native: string): EngineOperation {
     return {
-        features: setter.features,
+        features: [],
         parameters: [handle("material"), { kind: "prepared" }],
         required: 2,
         spell: (engine, [material, layer]) =>

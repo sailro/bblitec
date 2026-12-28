@@ -89,7 +89,7 @@ test("attribution runs on every measured backend and rejects inputs without inst
     ]) {
         assert.throws(
             () => parseParityArguments(["--attribute", ...companion]),
-            /instrumented twin/,
+            /--attribute does not compose with --(actual|without)/,
         );
     }
     // The executable flag is gone: BBLITE_NATIVE_EXE is the one override.

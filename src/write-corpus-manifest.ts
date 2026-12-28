@@ -12,7 +12,7 @@ import {
     readUpstreamPin,
     repositoryRelativePath,
 } from "./upstream-source.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 
 /**
  * Rewrites `reference/exact-corpus-manifest.json` after an upstream pin bump.
@@ -449,20 +449,7 @@ function previousSource(
     });
 }
 
-async function main(): Promise<void> {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        {
-            value: [
-                "--previous-version",
-                "--previous-commit",
-                "--previous-tree",
-                "--adopt-reference",
-            ],
-            boolean: ["--write"],
-        },
-        "corpus:manifest",
-    );
+async function main(parsed: ParsedFlags): Promise<void> {
     const adopt = parsed.values.get("--adopt-reference");
     const version = parsed.values.get("--previous-version");
     const sourceVersion = parsed.values.get("--previous-commit");
@@ -487,16 +474,9 @@ async function main(): Promise<void> {
         return;
     }
     if (!version || !sourceVersion) {
-        console.error(
-            "usage: corpus:manifest --previous-version <v> --previous-commit <sha> " +
-                "[--previous-tree <git ref, default HEAD>] [--write]\n" +
-                "       corpus:manifest --adopt-reference <id> [--write]\n\n" +
-                "The previous pin and tree are what make a moved module digest\n" +
-                "checkable: composing the previous source and reverting the pin must\n" +
-                "reproduce the committed value, or the move is a finding rather than churn.",
+        throw new Error(
+            "corpus:manifest needs --previous-version and --previous-commit, or --adopt-reference; see --help.",
         );
-        process.exitCode = 1;
-        return;
     }
 
     const root = findRepositoryRoot();
@@ -526,6 +506,24 @@ async function main(): Promise<void> {
     console.log(`Wrote ${MANIFEST_PATH}`);
 }
 
-if (isMainModule(import.meta.url)) {
-    await main();
-}
+runCli(
+    import.meta.url,
+    {
+        name: "corpus:manifest",
+        flags: {
+            value: [
+                "--previous-version",
+                "--previous-commit",
+                "--previous-tree",
+                "--adopt-reference",
+            ],
+            boolean: ["--write"],
+        },
+        summary:
+            "rewrite the exact corpus manifest after a pin bump (--previous-version <v> --previous-commit <sha>, --previous-tree <git ref, default HEAD>) or record one recaptured golden (--adopt-reference <id>); --write writes it",
+        notes: [
+            "The previous pin and tree are what make a moved module digest checkable: composing the previous source and reverting the pin must reproduce the committed value, or the move is a finding rather than churn.",
+        ],
+    },
+    main,
+);

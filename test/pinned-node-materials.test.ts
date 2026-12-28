@@ -170,15 +170,8 @@ test("transcribes MorphTargetsBlock storage bindings structurally", async () => 
         standardLightLists: false,
         imageBasedLighting: false,
         gpuInstancing: false,
-        gpuInstanceColors: false,
         punctualLights: false,
-        clearcoat: false,
-        sheen: false,
         nodeVariants: [variant],
-        iridescence: false,
-        specularGlossiness: false,
-        dispersion: false,
-        occlusionUv2: false,
     };
     try {
         emitUpstreamGenerated(

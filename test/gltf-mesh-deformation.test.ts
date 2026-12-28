@@ -11,6 +11,13 @@ import { gltfRenderables } from "../src/pinned-material-arms.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { doctoredContext } from "./doctored-store.js";
 import { readPackedGltfAttribute } from "./gltf-mesh-fixture.js";
+import { GltfGeometryPacker } from "../src/gltf-mesh-geometry.js";
+import {
+    packageMeshDeformation,
+    type RecordedMeshDeformation,
+    readMeshDeformation,
+} from "../src/gltf-mesh-deformation.js";
+import { RecordedTexture, RecordedBuffer } from "../src/recording-device.js";
 
 function fixture() {
     const binary = new BinaryBuilder(Buffer.alloc(0));
@@ -250,4 +257,160 @@ test("packaged deformation metadata rejects invalid resource indices and mismatc
                 }),
             /Invalid packaged glTF/,
         );
+});
+
+function makeBuffer(data: ArrayBufferView, label: string): RecordedBuffer {
+    const buffer = new RecordedBuffer(
+        { label, size: data.byteLength, usage: 0, mappedAtCreation: true },
+        "skeleton fixture",
+    );
+    new Uint8Array(buffer.getMappedRange()).set(
+        new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+    );
+    buffer.unmap();
+    return buffer;
+}
+
+function makeSkeletonFixture(options: {
+    vertexCount: number;
+    boneCount: number;
+    includeSecondPair: boolean;
+    mismatchedSecondPair?: boolean;
+}): RecordedMeshDeformation {
+    const { vertexCount, boneCount } = options;
+    const joints = new Uint32Array(vertexCount * 4);
+    const weights = new Float32Array(vertexCount * 4);
+    for (let v = 0; v < vertexCount; v++) {
+        joints.set([0, 1, 2, 3], v * 4);
+        weights.set([0.25, 0.2, 0.15, 0.1], v * 4);
+    }
+    const joints1 = new Uint32Array(vertexCount * 4);
+    const weights1 = new Float32Array(vertexCount * 4);
+    for (let v = 0; v < vertexCount; v++) {
+        joints1.set([4, 5, 6, 7], v * 4);
+        weights1.set([0.1, 0.08, 0.07, 0.05], v * 4);
+    }
+    const boneMatrices = new Float32Array(boneCount * 16);
+    for (let b = 0; b < boneCount; b++) {
+        boneMatrices[b * 16 + 0] = 1;
+        boneMatrices[b * 16 + 5] = 1;
+        boneMatrices[b * 16 + 10] = 1;
+        boneMatrices[b * 16 + 15] = 1;
+    }
+    const boneTexture = new RecordedTexture({
+        label: "boneTexture",
+        size: { width: boneCount * 4, height: 1, depthOrArrayLayers: 1 },
+        format: "rgba32float",
+        usage: 0,
+    });
+    boneTexture.uploads.push({
+        kind: "write",
+        mipLevel: 0,
+        origin: { x: 0, y: 0, z: 0 },
+        size: { width: boneCount * 4, height: 1, depthOrArrayLayers: 1 },
+        layout: { bytesPerRow: boneCount * 64, offset: 0 },
+        bytes: new Uint8Array(
+            boneMatrices.buffer.slice(0),
+            0,
+            boneMatrices.byteLength,
+        ),
+    });
+    return {
+        skeleton: {
+            jointsBuffer: makeBuffer(joints, "joints"),
+            weightsBuffer: makeBuffer(weights, "weights"),
+            joints1Buffer:
+                options.includeSecondPair || options.mismatchedSecondPair
+                    ? makeBuffer(joints1, "joints1")
+                    : null,
+            weights1Buffer: options.includeSecondPair
+                ? makeBuffer(weights1, "weights1")
+                : null,
+            boneCount,
+            boneMatrices,
+            boneTexture,
+        },
+    };
+}
+
+test("a second skin influence pair round-trips through the package and a half pair refuses", () => {
+    const packer = new GltfGeometryPacker(
+        { accessors: [], bufferViews: [] },
+        new DataView(new ArrayBuffer(0)),
+    );
+    const eight = packageMeshDeformation(
+        makeSkeletonFixture({
+            vertexCount: 3,
+            boneCount: 8,
+            includeSecondPair: true,
+        }),
+        3,
+        0,
+        packer,
+    );
+    assert.ok(eight.skin);
+    assert.equal(typeof eight.skin.joints1, "number");
+    assert.equal(typeof eight.skin.weights1, "number");
+
+    const parsedEight = readMeshDeformation(
+        { skin: eight.skin },
+        packer.accessors.length,
+        1,
+    );
+    assert.deepEqual(parsedEight.skin, eight.skin);
+
+    const four = packageMeshDeformation(
+        makeSkeletonFixture({
+            vertexCount: 3,
+            boneCount: 8,
+            includeSecondPair: false,
+        }),
+        3,
+        0,
+        packer,
+    );
+    assert.ok(four.skin);
+    assert.equal(four.skin.joints1, undefined);
+    assert.equal(four.skin.weights1, undefined);
+    const parsedFour = readMeshDeformation(
+        { skin: four.skin },
+        packer.accessors.length,
+        1,
+    );
+    assert.equal(parsedFour.skin?.joints1, undefined);
+    assert.equal(parsedFour.skin?.weights1, undefined);
+
+    assert.throws(
+        () =>
+            packageMeshDeformation(
+                makeSkeletonFixture({
+                    vertexCount: 3,
+                    boneCount: 8,
+                    includeSecondPair: false,
+                    mismatchedSecondPair: true,
+                }),
+                3,
+                0,
+                packer,
+            ),
+        /second skin influence pair/,
+    );
+    assert.throws(
+        () =>
+            readMeshDeformation(
+                {
+                    skin: {
+                        index: 0,
+                        joints: 0,
+                        weights: 1,
+                        joints1: 2,
+                        boneCount: 8,
+                        matrices: 4,
+                    },
+                },
+                packer.accessors.length,
+                1,
+            ),
+        /Invalid packaged glTF skeleton/,
+    );
 });

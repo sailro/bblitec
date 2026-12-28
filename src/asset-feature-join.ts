@@ -315,7 +315,7 @@ export async function joinAssetFeatures({
             gpuDeformation: activation([
                 [
                     specialization.gpuDeformation,
-                    "a glTF asset carries animations",
+                    "a glTF asset carries animations, skins or morph targets",
                 ],
                 [
                     has("mesh:morph-targets"),

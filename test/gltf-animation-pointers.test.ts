@@ -5,6 +5,8 @@ import { asRecords, type JsonObject } from "../src/json-fields.js";
 import {
     packageGltfMeshPlan,
     packagedGltfMeshPlan,
+    pinnedGltfFeatureId,
+    gltfFeatureModules,
 } from "../src/gltf-mesh-plan.js";
 import {
     readAnimationReceipt,
@@ -14,6 +16,8 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { doctoredContext } from "./doctored-store.js";
 import { gltfMeshPlan, readPackedGltfAttribute } from "./gltf-mesh-fixture.js";
 import { materialSubjects } from "../src/pinned-material-arms.js";
+import { specializeGltf } from "../src/asset-specializer.js";
+import { GLTF_MESH_PLAN } from "../src/gltf-document.js";
 
 const animationModule = "src/loader-gltf/gltf-animation.ts";
 const pointerModule = "src/loader-gltf/animation-pointer.ts";
@@ -653,4 +657,72 @@ test("each source controller selects only skeletons reached by that clip's joint
         plan.animation!.clips.map((clip) => clip.controller.nodeTrsBindings),
         [[], [{ target: 2, off: 24, mask: 1 }]],
     );
+});
+
+function materialPointerDocument(planFeatures: string[]): JsonObject {
+    return {
+        asset: { version: "2.0" },
+        materials: [{}],
+        animations: [
+            {
+                channels: [
+                    {
+                        sampler: 0,
+                        target: {
+                            path: "pointer",
+                            extensions: {
+                                KHR_animation_pointer: {
+                                    pointer:
+                                        "/materials/0/pbrMetallicRoughness/baseColorFactor",
+                                },
+                            },
+                        },
+                    },
+                ],
+                samplers: [],
+            },
+        ],
+        [GLTF_MESH_PLAN]: {
+            features: planFeatures,
+            eightInfluenceSkinning: false,
+            cores: [0],
+            materials: [0],
+            baseColorDefinitions: [0],
+            baseColorModule: false,
+            nodeVisibility: [],
+            sceneMeshes: [],
+            lights: [],
+            sceneLights: [],
+            lightTargets: [],
+            cameras: [],
+            containerCameras: [],
+            ibl: { textures: [], setup: [] },
+            flowGraphs: [],
+            flowGraphNodes: [],
+            animationBindings: null,
+            animation: null,
+            meshes: [],
+            geometries: [],
+        },
+    };
+}
+
+test("specializeGltf gates animationPointerMaterials on loader.animationPointer", () => {
+    const pointerFeatureId = pinnedGltfFeatureId(
+        new LoweringContext(),
+        gltfFeatureModules.animationPointer,
+    );
+    const inactive = specializeGltf(
+        materialPointerDocument([]),
+        "inactive.glb",
+    );
+    assert.equal(inactive.loader?.animationPointer, false);
+    assert.equal(inactive.features.animationPointerMaterials, false);
+
+    const active = specializeGltf(
+        materialPointerDocument([pointerFeatureId]),
+        "active.glb",
+    );
+    assert.equal(active.loader?.animationPointer, true);
+    assert.equal(active.features.animationPointerMaterials, true);
 });

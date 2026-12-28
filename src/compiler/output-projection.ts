@@ -1,5 +1,8 @@
 import type { Feature } from "./types.js";
-import { reachesShadowGenerator } from "../shadow-capabilities.js";
+import {
+    reachesShadowGenerator,
+    shadowGeneratorFeatures,
+} from "../shadow-capabilities.js";
 import { reachedGeneratedSources } from "../generated-sources.js";
 import { pinnedVec3Include } from "../lowering/pinned-vec3.js";
 
@@ -41,12 +44,18 @@ export const featureSources: Record<Feature, string[]> = {
     "browser:image-bitmap": ["src/pal_image.cpp"],
     "image:packaged-bytes": [],
     "image:canvas-encode": ["src/pal_image.cpp"],
-    "platform:window": ["src/pal_window_realm.cpp", "src/pal_media_query.cpp"],
-    "backend:sdl": ["src/pal_sdl.cpp", "src/pal_image.cpp"],
+    // Each GPU unit is named by its SDL_GPU file; CMake compiles the twin of
+    // every selected backend.
+    "platform:window": [
+        "src/pal_window_realm.cpp",
+        "src/pal_media_query.cpp",
+        "src/pal_sdl_gpu_window_presenter.cpp",
+    ],
+    "backend:sdl": ["src/pal_sdl.cpp"],
     "engine:device-recovery": [],
     "engine:dispose": [],
     "engine:gpu-retirement": [],
-    // Each backend binds the device at createEngine; CMake derives the Dawn twin.
+    // Each backend binds the device at createEngine.
     "engine:webgpu-device": ["src/pal_sdl_gpu_webgpu_device.cpp"],
     "engine:gpu-task-timing": [],
     "engine:screenshot": [],
@@ -86,7 +95,7 @@ export const featureSources: Record<Feature, string[]> = {
     "environment:dds": [],
     "environment:sky-atmosphere": [],
     "light:parameters": [],
-    "environment:procedural-sky": [],
+    "environment:procedural-sky": ["src/pal_image.cpp"],
     "background:ground": [],
     "background:dds-environment": [],
     "background:skybox": [],
@@ -102,10 +111,10 @@ export const featureSources: Record<Feature, string[]> = {
     "light:rect-area-lighting": [],
     "light:hierarchy": [],
     "light:rect-area-emission": [],
-    "export:gltf": [],
+    "export:gltf": ["src/pal_image.cpp"],
     "loader:babylon": [],
-    "loader:gltf": [],
-    "loader:gltf-runtime": [],
+    "loader:gltf": ["src/pal_image.cpp"],
+    "loader:gltf-runtime": ["src/pal_image.cpp"],
     "loader:gltf-variants": [],
     "loader:gltf-cameras": [],
     "loader:gltf-cpu-tangents": [],
@@ -129,21 +138,11 @@ export const featureSources: Record<Feature, string[]> = {
     ],
     "material:pbr": [],
     "material:source-texture-read": [],
-    "material:clearcoat": [],
-    "material:sheen": [],
-    "material:sheen-albedo-scaling": [],
-    "material:clearcoat-f0-remap": [],
-    "material:pbr-gamma-albedo": [],
     "material:pbr-alpha-cutoff": [],
-    "material:iridescence": [],
-    "material:lightmap": [],
     "material:bent-normal": [],
     "material:local-cubemap": [],
     "renderer:surface": [],
-    "material:anisotropy": [],
-    "material:metallic-reflectance": [],
     "material:tracking": [],
-    "material:emissive": [],
     "material:no-color-view": [],
     "material:node": [],
     "material:node-inputs": [],
@@ -153,9 +152,6 @@ export const featureSources: Record<Feature, string[]> = {
     "material:shader-uniform-creation-lanes": [],
     "material:shader-slot-maps": [],
     "material:shader-alpha-to-coverage": [],
-    // Storage buffers are owned by the common runtime record and uploaded by
-    // whichever already-reached scene renderer is selected.
-    "material:shader-storage": [],
     "material:shader-external-texture": [],
     "material:standard": [],
     "material:standard-diffuse-render-texture": [],
@@ -196,7 +192,6 @@ export const featureSources: Record<Feature, string[]> = {
     "mesh:morph-targets": [],
     "mesh:visible": [],
     "mesh:opacity": [],
-    "mesh:pickable": [],
     "mesh:vat": [],
     "mesh:vat-instances": [],
     "mesh:vat-time": [],
@@ -223,7 +218,6 @@ export const featureSources: Record<Feature, string[]> = {
     "mesh:torus-knot": [],
     "mesh:tube": [],
     "mesh:parenting": [],
-    "mesh:clone": [],
     "mesh:geometry-access": [],
     "math:vec3": [],
     "math:quaternion": [],
@@ -245,7 +239,6 @@ export const featureSources: Record<Feature, string[]> = {
     "gizmo:rotation": [],
     "gizmo:scale": [],
     "gizmo:bounding-box": [],
-    "scene:remove": [],
     "scene:node-transforms": [],
     "scene:node-hierarchy": [],
     "scene:overlay": [],
@@ -261,7 +254,6 @@ export const featureSources: Record<Feature, string[]> = {
     "sprite:2d-depth-host": [],
     "sprite:2d-y-sort": [],
     "sprite:uv-scroll": [],
-    "sprite:custom-shader": [],
     "texture:file": [],
     "texture:compressed": [],
     "texture:ktx2": [],
@@ -285,7 +277,6 @@ export const featureSources: Record<Feature, string[]> = {
         "src/pal_physics_bullet_shapes.cpp",
         "src/pal_physics_bullet_bodies.cpp",
     ],
-    "physics:aggregate": [],
     "physics:queries": [],
     "physics:character-controller": [],
     "physics:container": [],
@@ -355,7 +346,6 @@ export const featureSources: Record<Feature, string[]> = {
     "audio:media-element": [],
     "sprite:billboard-axis-locked": [],
     "sprite:billboard-cutout": [],
-    "sprite:billboard-custom-shader": [],
     "renderer:sprite": ["src/pal_sdl_gpu_sprite.cpp"],
     "renderer:canvas": ["src/pal_sdl_gpu_sprite.cpp"],
     // The scene-less fullscreen-effect path: an EffectRenderer is its own
@@ -388,7 +378,13 @@ export const featureSources: Record<Feature, string[]> = {
     "effect:wrapper-disposal": [],
     "effect:task": [],
     "effect:task-scissor": [],
-    "renderer:scene": ["src/pal_sdl_gpu.cpp"],
+    "renderer:scene": [
+        "src/pal_sdl_gpu_scene_meshes.cpp",
+        "src/pal_sdl_gpu_scene_variants.cpp",
+        "src/pal_sdl_gpu_scene_textures.cpp",
+        "src/pal_sdl_gpu_scene_targets.cpp",
+        "src/pal_sdl_gpu.cpp",
+    ],
     "renderer:transmission": [],
     "material:pbr-linear-image-processing": [],
     "renderer:fog": [],
@@ -401,13 +397,7 @@ export const featureSources: Record<Feature, string[]> = {
     "texture:prefilter-cube": [],
     "renderer:ssr": [],
     "renderer:volumetric-fog": [],
-    "renderer:volumetric-fog-self-shadow": [],
-    "renderer:volumetric-fog-volumes": [],
-    "renderer:volumetric-fog-lights": [],
-    "renderer:volumetric-fog-clustered": [],
-    "renderer:volumetric-fog-transparency": [],
     "light:cookie": [],
-    "shadow:pcf-receiver-plane-bias": [],
     "material:standard-linear": [],
     "renderer:geometry-velocity": [],
     "flow-graph:interactivity": [],
@@ -454,6 +444,66 @@ export const featureSources: Record<Feature, string[]> = {
     // IndexedDB's platform half: SQLite, linked only where it is reached.
     "storage:indexeddb": ["src/pal_indexed_db.cpp"],
 };
+
+/**
+ * The scene driver's optional units, each compiled where a program renders a
+ * scene and reaches one of its features.
+ */
+export const optionalSceneSources: readonly {
+    source: string;
+    features: readonly Feature[];
+}[] = [
+    {
+        source: "src/pal_sdl_gpu_scene_shadows.cpp",
+        features: shadowGeneratorFeatures,
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_post_process.cpp",
+        features: ["renderer:post-process", "renderer:screen-space"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_ssao.cpp",
+        features: ["renderer:ssao"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_ssr.cpp",
+        features: [
+            "renderer:depth-pyramid",
+            "texture:prefilter-cube",
+            "renderer:ssr",
+        ],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_volumetric_fog.cpp",
+        features: ["renderer:volumetric-fog"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_light_cookie.cpp",
+        features: ["light:cookie"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_picking.cpp",
+        features: ["picking:gpu"],
+    },
+];
+
+/** The PAL units a feature set compiles, each once. */
+export function reachedRuntimeSources(features: readonly Feature[]): string[] {
+    return [
+        ...new Set([
+            ...features.flatMap((feature) => featureSources[feature]),
+            ...(features.includes("renderer:scene")
+                ? optionalSceneSources
+                      .filter((unit) =>
+                          unit.features.some((feature) =>
+                              features.includes(feature),
+                          ),
+                      )
+                      .map(({ source }) => source)
+                : []),
+        ]),
+    ];
+}
 
 export const featureOrder = Object.keys(featureSources) as Feature[];
 
@@ -631,9 +681,7 @@ export function projectFeatures(
     applicationSources: readonly string[],
     generatedSources = reachedGeneratedSources(features),
 ): { runtimeSources: string[]; generatedSources: string[]; cmake: string } {
-    const runtimeSources = [
-        ...new Set(features.flatMap((feature) => featureSources[feature])),
-    ];
+    const runtimeSources = reachedRuntimeSources(features);
     return {
         runtimeSources,
         generatedSources,

@@ -209,8 +209,8 @@ import {
 
 /**
  * The generation stage of an engine program, between the frontend and
- * storage (`artifacts/refonte/engine-design.md`): what generation knows
- * of the browser host and of the engine, folded into the IR in place.
+ * storage: what generation knows of the browser host and of the engine,
+ * folded into the IR in place.
  *
  * - The entry wrapper: `main().catch(handler)` at the top level, `main`
  *   an async function nothing else calls, each of whose awaits awaits an
