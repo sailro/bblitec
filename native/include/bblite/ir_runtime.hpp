@@ -3412,6 +3412,9 @@ inline std::optional<Value> own_primitive(const Value& value,
     return is_nullish(value) ? std::string() : to_string(value);
 }
 
+/** `Object.prototype.toString.call(value)`. */
+[[nodiscard]] inline std::string object_to_string(const Value& value);
+
 /** ToString. */
 [[nodiscard]] inline std::string to_string(const Value& value) {
     return value.visit([&](const auto& held) -> std::string {
@@ -3442,13 +3445,17 @@ inline std::optional<Value> own_primitive(const Value& value,
             if (std::holds_alternative<DateState>(held->internal))
                 throw Unsupported("A Date's string form is in local time, which this runtime "
                                   "does not represent.");
-            const auto given = detail::own_primitive(value, {"toString", "valueOf"});
-            return given ? to_string(*given) : "[object Object]";
+            if (const auto given = detail::own_primitive(value, {"toString", "valueOf"}))
+                return to_string(*given);
+            return std::holds_alternative<ProxyState>(held->internal) ? "[object Object]"
+                                                                      : object_to_string(value);
         } else if constexpr (std::is_same_v<Held, EngineObject>) {
             if (held.is_array())
                 return to_string(*held.plain());
-            const auto given = detail::own_primitive(value, {"toString", "valueOf"});
-            return given ? to_string(*given) : "[object Object]";
+            if (const auto given = detail::own_primitive(value, {"toString", "valueOf"}))
+                return to_string(*given);
+            return held.kind() == detail::NativeKind::handle ? "[object Object]"
+                                                             : object_to_string(value);
         } else if constexpr (std::is_same_v<Held, Array<Value>>)
             return array_join(held);
         else if constexpr (std::is_same_v<Held, js::Symbol>)
@@ -4380,7 +4387,8 @@ enum class Strictness : bool { sloppy, strict };
     if (object.internal.index() == 0)
         return "[object Object]";
     const Class* cls = object.shape->owner();
-    if (!cls || std::holds_alternative<ProxyState>(object.internal))
+    if (!cls || std::holds_alternative<ProxyState>(object.internal) ||
+        std::holds_alternative<IteratorState>(object.internal))
         throw Unsupported("This object's Object.prototype.toString is not represented.");
     while (cls->base)
         cls = cls->base;
