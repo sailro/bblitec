@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace bbl::pal {
@@ -301,10 +302,26 @@ struct VolumetricFogTemporalCpuState {
     }
 };
 
+/** What the pin's light set (`volumetric-fog-lights.ts`) and its clustered addition last lit with. */
+struct VolumetricFogLightHistory {
+    std::vector<double> sources;
+    std::vector<double> raw;
+    std::vector<std::uint64_t> shadow_revisions;
+    std::optional<std::array<double, 10>> medium{};
+    std::optional<std::array<double, 3>> camera{};
+    std::optional<std::array<double, 3>> orthographic_forward{};
+    std::uint64_t cookie_data = 0;
+    std::uint64_t cookie_structure = 0;
+    std::optional<double> cluster_version{};
+    std::optional<double> cluster_scale{};
+    std::vector<double> clusters;
+};
+
 struct VolumetricFogCpuState {
     std::array<float, 68> params_data{};
     std::array<float, 68> uploaded_params{};
     bool params_initialized = false;
+    VolumetricFogLightHistory lights{};
     std::vector<float> selected_lights_data;
     std::vector<float> uploaded_selected_lights;
     bool selected_lights_initialized = false;
@@ -332,6 +349,10 @@ struct VolumetricFogCpuState {
     bool self_shadow_surface_ready = false;
     float self_shadow_surface_strength = -1.0f;
     double radiance_scale = 1.0;
+    /** What the last frame read of the sun's map and of the medium's own attenuation. */
+    std::uint64_t shadow_revision = 0;
+    std::optional<std::uint64_t> shadow_controls_revision{};
+    std::optional<double> self_shadow_strength{};
     bool temporal_reset = true;
     std::uint32_t stable_frames = 0;
     VolumetricFogTemporalCpuState temporal{};
@@ -374,7 +395,8 @@ inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogReco
     const LightRecord* sun = (fog.sun && fog.sun->value < engine.lights.size())
                                  ? &engine.lights[fog.sun->value]
                                  : nullptr;
-    if (sun) {
+    // Phase-weighted lights carry the sun themselves.
+    if (sun && (!uses_lighting_ext || fog.phase_free())) {
         write_world_light_direction(&data[36], *sun);
         data[39] =
             uses_lighting_ext
@@ -441,73 +463,71 @@ inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogReco
     }
 }
 
-inline void pack_fog_selected_lights(std::vector<float>& data, const VolumetricFogRecord& fog,
-                                     const Engine& engine, const Scene& scene,
-                                     double radiance_scale) {
-    if (fog.selected_lights_enabled) {
-        const std::size_t count = fog.selected_lights.size();
-        const std::size_t slots = (std::max)(std::size_t{1}, count);
-        data.assign(4u + slots * 16u, 0.0f);
-        data[0] = fog.shadows_enabled ? 1.0f : 0.0f;
-        for (std::size_t idx = 0; idx < count; ++idx) {
-            const auto& entry = fog.selected_lights[idx];
-            if (entry.light.value >= engine.lights.size())
-                continue;
-            const LightRecord& light = engine.lights[entry.light.value];
-            const std::size_t o = 4u + idx * 16u;
-            data[o + 3] = fog_light_cookie_index(engine, scene, entry.light);
-            const double intensity = light.intensity * entry.radiance_scale;
-            const std::array<float, 16> world = upstream::light_world_matrix(light);
-            if (light.kind == LightKind::point || light.kind == LightKind::spot) {
-                data[o + 0] = world[12];
-                data[o + 1] = world[13];
-                data[o + 2] = world[14];
-                data[o + 7] = (!entry.falloff_physical && light.range > 0.0)
-                                  ? static_cast<float>(1.0 / light.range)
-                                  : 0.0f;
-            }
-            const double scaled = intensity * radiance_scale;
-            data[o + 4] = static_cast<float>(static_cast<double>(light.diffuse_color.r) * scaled);
-            data[o + 5] = static_cast<float>(static_cast<double>(light.diffuse_color.g) * scaled);
-            data[o + 6] = static_cast<float>(static_cast<double>(light.diffuse_color.b) * scaled);
-            if (light.kind == LightKind::hemispheric) {
-                data[o + 12] =
-                    static_cast<float>(static_cast<double>(light.ground_color.r) * scaled);
-                data[o + 13] =
-                    static_cast<float>(static_cast<double>(light.ground_color.g) * scaled);
-                data[o + 14] =
-                    static_cast<float>(static_cast<double>(light.ground_color.b) * scaled);
-            }
-            if (light.kind != LightKind::point) {
-                write_world_light_direction(&data[o + 8], light);
-                if (light.kind == LightKind::spot) {
-                    const double cos_half = std::cos(light.angle * 0.5);
-                    data[o + 11] = static_cast<float>(cos_half);
-                    data[o + 15] =
-                        entry.falloff_physical
-                            ? static_cast<float>(6.64385618977 / (std::max)(1.0 - cos_half, 1e-4))
-                            : static_cast<float>(light.exponent);
-                }
-            }
-            if (data[o + 4] == 0.0f && data[o + 5] == 0.0f && data[o + 6] == 0.0f &&
-                data[o + 12] == 0.0f && data[o + 13] == 0.0f && data[o + 14] == 0.0f) {
-                for (std::size_t f = 0; f < 16; ++f)
-                    data[o + f] = 0.0f;
+/** The ordinary lights the injection reads: the selected ones, or the fog's sun. */
+[[nodiscard]] inline std::vector<VolumetricFogLightEntry>
+fog_light_sources(const VolumetricFogRecord& fog, const Engine& engine) {
+    if (fog.selected_lights_enabled)
+        return fog.selected_lights;
+    const LightRecord* const sun = fog.sun ? handle_find(engine.lights, *fog.sun) : nullptr;
+    if (!sun)
+        return {};
+    VolumetricFogLightEntry entry{};
+    entry.light = *fog.sun;
+    entry.radiance_scale = fog.sun_radiance_scale;
+    // Shadow controls sample the sun's map themselves over unshadowed lighting.
+    entry.shadows =
+        !fog.shadow_controls_enabled && sun->shadow_generator.value != invalid_handle;
+    return {entry};
+}
+
+/** Sixteen lanes a source, before the radiance scale of the stored volume. */
+inline void pack_fog_light_sources(std::vector<double>& raw,
+                                   const std::vector<VolumetricFogLightEntry>& sources,
+                                   const Engine& engine, const Scene& scene) {
+    raw.assign(sources.size() * 16u, 0.0);
+    for (std::size_t idx = 0; idx < sources.size(); ++idx) {
+        const VolumetricFogLightEntry& entry = sources[idx];
+        const LightRecord* const light = handle_find(engine.lights, entry.light);
+        if (!light)
+            continue;
+        double* const lanes = &raw[idx * 16u];
+        lanes[3] = fog_light_cookie_index(engine, scene, entry.light);
+        const double intensity = light->intensity * entry.radiance_scale;
+        const std::array<float, 16> world = upstream::light_world_matrix(*light);
+        if (light->kind == LightKind::point || light->kind == LightKind::spot) {
+            lanes[0] = world[12];
+            lanes[1] = world[13];
+            lanes[2] = world[14];
+            lanes[7] = (!entry.falloff_physical && light->range > 0.0) ? 1.0 / light->range : 0.0;
+        }
+        lanes[4] = static_cast<double>(light->diffuse_color.r) * intensity;
+        lanes[5] = static_cast<double>(light->diffuse_color.g) * intensity;
+        lanes[6] = static_cast<double>(light->diffuse_color.b) * intensity;
+        if (light->kind == LightKind::hemispheric) {
+            lanes[12] = static_cast<double>(light->ground_color.r) * intensity;
+            lanes[13] = static_cast<double>(light->ground_color.g) * intensity;
+            lanes[14] = static_cast<double>(light->ground_color.b) * intensity;
+        }
+        if (light->kind != LightKind::point) {
+            std::array<float, 3> direction{};
+            write_world_light_direction(direction.data(), *light);
+            std::copy(direction.begin(), direction.end(), lanes + 8);
+            if (light->kind == LightKind::spot) {
+                lanes[11] = std::cos(light->angle * 0.5);
+                lanes[15] = entry.falloff_physical
+                                ? 6.64385618977 / (std::max)(1.0 - lanes[11], 1e-4)
+                                : light->exponent;
             }
         }
-        return;
+        if (lanes[4] == 0.0 && lanes[5] == 0.0 && lanes[6] == 0.0 && lanes[12] == 0.0 &&
+            lanes[13] == 0.0 && lanes[14] == 0.0)
+            std::fill(lanes, lanes + 16, 0.0);
     }
-    data.assign(20u, 0.0f);
-    data[0] = fog.shadows_enabled ? 1.0f : 0.0f;
-    if (fog.sun && fog.sun->value < engine.lights.size()) {
-        const LightRecord& sun = engine.lights[fog.sun->value];
-        data[4 + 3] = fog_light_cookie_index(engine, scene, *fog.sun);
-        const double scale = sun.intensity * fog.sun_radiance_scale * radiance_scale;
-        data[4 + 4] = static_cast<float>(sun.diffuse_color.r * scale);
-        data[4 + 5] = static_cast<float>(sun.diffuse_color.g * scale);
-        data[4 + 6] = static_cast<float>(sun.diffuse_color.b * scale);
-        write_world_light_direction(&data[4 + 8], sun);
-    }
+}
+
+/** Whether a lane of a light source holds a radiance, which the stored volume scales. */
+[[nodiscard]] constexpr bool fog_light_radiance_lane(std::size_t lane) noexcept {
+    return (lane >= 4 && lane <= 6) || (lane >= 12 && lane <= 14);
 }
 
 inline void pack_fog_shadow_controls(std::array<float, 8>& data, const VolumetricFogRecord& fog,
@@ -1000,9 +1020,18 @@ inline void pack_fog_volumes(std::vector<float>& packed, const VolumetricFogReco
     packed[3] = cam_world[14];
 }
 
+/** What the volume holds that no uniform of it shows: the redraws of each shadow map, by generator, and the cookies' versions. */
+struct VolumetricFogFrameInputs {
+    std::span<const std::uint64_t> shadow_revisions{};
+    std::uint64_t cookie_data = 0;
+    std::uint64_t cookie_structure = 0;
+};
+
 struct VolumetricFogFramePrep {
     std::optional<ShadowGeneratorHandle> sun_shadow{};
     bool reset = false;
+    /** The selected lights' block differs from the one uploaded. */
+    bool lights_upload = false;
     bool params_changed = false;
     bool lighting_changed = false;
     bool clustered_changed = false;
@@ -1042,15 +1071,134 @@ inline bool sync_volumetric_fog_volume_masks(VolumetricFogCpuState& cpu,
     return uploaded_any;
 }
 
+/** Whether the scene's clustered lights, or the scale the fog reads them at, moved since the last frame. */
+[[nodiscard]] inline bool advance_fog_clustered_lights(VolumetricFogLightHistory& history,
+                                                       const VolumetricFogRecord& fog,
+                                                       const Engine& engine, const Scene& scene) {
+    const auto* const container =
+        handle_find(engine.clustered_light_containers, scene.clustered_lights);
+    if (!container)
+        return false;
+    const double scale = fog.clustered_radiance_scale;
+    bool changed = false;
+    if (history.cluster_version != container->version) {
+        std::vector<double> clusters;
+        clusters.reserve((container->point_lights.size() + container->spot_lights.size()) * 12u);
+        const auto append = [&](const ClusteredLight& light) {
+            // A light that adds nothing holds nothing.
+            const double on = light.range > 0.0 && light.intensity > 0.0 ? 1.0 : 0.0;
+            for (std::size_t lane = 0; lane < 3; ++lane)
+                clusters.push_back(on * light.position[lane]);
+            clusters.push_back(on * light.range);
+            for (std::size_t lane = 0; lane < 3; ++lane)
+                clusters.push_back(on * light.diffuse[lane]);
+            clusters.push_back(on * light.intensity);
+            for (std::size_t lane = 0; lane < 3; ++lane)
+                clusters.push_back(on * light.direction[lane]);
+            clusters.push_back(on * light.angle);
+        };
+        std::for_each(container->point_lights.begin(), container->point_lights.end(), append);
+        std::for_each(container->spot_lights.begin(), container->spot_lights.end(), append);
+        changed = scale > 0.0 && clusters != history.clusters;
+        history.clusters = std::move(clusters);
+        history.cluster_version = container->version;
+    }
+    changed = changed || history.cluster_scale != scale;
+    history.cluster_scale = scale;
+    return changed;
+}
+
+struct VolumetricFogLightChange {
+    /** The volume has to be injected again. */
+    bool changed = false;
+    /** Its history was lit otherwise, and is dropped. */
+    bool restart = false;
+};
+
+/** The pin's `beginFrame` of the fog's light set, packing the block the injection reads. */
+[[nodiscard]] inline VolumetricFogLightChange
+advance_fog_lights(VolumetricFogLightHistory& history, std::vector<float>& data,
+                   const VolumetricFogRecord& fog, const Engine& engine, const Scene& scene,
+                   const CameraRecord& camera, double radiance_scale,
+                   const VolumetricFogFrameInputs& inputs) {
+    const std::vector<VolumetricFogLightEntry> sources = fog_light_sources(fog, engine);
+    pack_fog_light_sources(history.sources, sources, engine, scene);
+    const std::vector<double>& raw = history.sources;
+    const bool phase_free = fog.phase_free();
+    bool restart = fog.clustered_lights_enabled &&
+                   advance_fog_clustered_lights(history, fog, engine, scene);
+
+    // Moving or recoloured cookies inject again but keep the history; added,
+    // removed or copied ones restart it.
+    const bool cookies_moved = history.cookie_data != inputs.cookie_data;
+    restart = restart || history.cookie_structure != inputs.cookie_structure;
+    history.cookie_data = inputs.cookie_data;
+    history.cookie_structure = inputs.cookie_structure;
+
+    data.assign(4u + (std::max)(std::size_t{16}, raw.size()), 0.0f);
+    data[0] = fog.shadows_enabled ? 1.0f : 0.0f;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const std::size_t lane = i % 16u;
+        // Phase-free history holds no direction: the phase is applied at integration.
+        const bool blends = phase_free && lane >= 8 && lane <= 10;
+        restart = restart ||
+                  (!blends && (history.raw.size() != raw.size() || history.raw[i] != raw[i]));
+        data[i + 4u] =
+            static_cast<float>(raw[i] * (fog_light_radiance_lane(lane) ? radiance_scale : 1.0));
+    }
+    history.raw = raw;
+
+    const std::array<double, 10> medium{
+        fog.anisotropy,         fog.density,  fog.height,
+        fog.height_falloff,     fog.albedo.r, fog.albedo.g,
+        fog.albedo.b,           fog.ambient_radiance.r,
+        fog.ambient_radiance.g, fog.ambient_radiance.b};
+    restart = restart || history.medium != medium;
+    history.medium = medium;
+
+    std::vector<std::uint64_t> revisions(sources.size(), 0u);
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        const LightRecord* const light = handle_find(engine.lights, sources[i].light);
+        const bool lit = raw[i * 16u + 4u] > 0.0 || raw[i * 16u + 5u] > 0.0 ||
+                         raw[i * 16u + 6u] > 0.0;
+        if (light && lit && sources[i].shadows && fog.shadows_enabled &&
+            light->shadow_generator.value < inputs.shadow_revisions.size())
+            revisions[i] = inputs.shadow_revisions[light->shadow_generator.value];
+    }
+    restart = restart || history.shadow_revisions != revisions;
+    history.shadow_revisions = std::move(revisions);
+
+    const auto world = upstream::camera_world_matrix(camera);
+    const std::array<double, 3> position{world[12], world[13], world[14]};
+    if (!phase_free && fog.anisotropy != 0.0) {
+        const std::optional<std::array<double, 3>> forward =
+            camera.orthographic
+                ? std::optional{std::array<double, 3>{world[8], world[9], world[10]}}
+                : std::nullopt;
+        restart = restart || history.orthographic_forward != forward || history.camera != position;
+        history.orthographic_forward = forward;
+    }
+    history.camera = position;
+    return {restart || cookies_moved, restart};
+}
+
 template <class UploadMask>
 [[nodiscard]] inline VolumetricFogFramePrep
 prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog,
                              const Engine& engine, const Scene& scene, const CameraRecord& camera,
-                             const VolumetricFogGrid& grid, UploadMask&& upload_mask) {
+                             const VolumetricFogGrid& grid, const VolumetricFogFrameInputs& inputs,
+                             UploadMask&& upload_mask) {
     VolumetricFogFramePrep prep{};
     const double radiance_scale = compute_volumetric_fog_radiance_scale(fog, engine, scene, grid);
     if (fog.temporal_reprojection && radiance_scale > cpu.radiance_scale) {
         cpu.temporal_reset = true;
+    }
+    if (fog.uses_selected_lights()) {
+        const VolumetricFogLightChange lights =
+            advance_fog_lights(cpu.lights, cpu.selected_lights_data, fog, engine, scene, camera,
+                               radiance_scale, inputs);
+        prep.lighting_changed = lights.changed;
+        cpu.temporal_reset = cpu.temporal_reset || lights.restart;
     }
     prep.reset = cpu.temporal_reset;
     cpu.temporal_reset = false;
@@ -1089,10 +1237,24 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
         return false;
     };
 
+    const auto shadow_revision = [&](bool sampled) -> std::uint64_t {
+        return sampled && prep.sun_shadow && prep.sun_shadow->value < inputs.shadow_revisions.size()
+                   ? inputs.shadow_revisions[prep.sun_shadow->value]
+                   : 0u;
+    };
+    const std::uint64_t sun_revision = shadow_revision(cpu.params_data[43] != 0.0f);
+    const bool sun_shadow_changed = cpu.shadow_revision != sun_revision;
+    cpu.shadow_revision = sun_revision;
+    // The strength is applied at injection.
+    const bool transport_changed =
+        fog.self_shadow_enabled && cpu.self_shadow_strength != fog.self_shadow_strength;
+    if (fog.self_shadow_enabled)
+        cpu.self_shadow_strength = fog.self_shadow_strength;
+
     if (fog.uses_selected_lights()) {
-        pack_fog_selected_lights(cpu.selected_lights_data, fog, engine, scene, radiance_scale);
-        prep.lighting_changed = commit_block(cpu.selected_lights_data, cpu.uploaded_selected_lights,
-                                             cpu.selected_lights_initialized);
+        prep.lights_upload = commit_block(cpu.selected_lights_data, cpu.uploaded_selected_lights,
+                                          cpu.selected_lights_initialized);
+        prep.lighting_changed = prep.lighting_changed || prep.lights_upload;
     }
     if (fog.clustered_lights_enabled) {
         pack_fog_cluster_control(cpu.cluster_control_data, fog, camera, radiance_scale);
@@ -1133,10 +1295,15 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
             cpu.uploaded_shadow_controls = cpu.shadow_controls_data;
             cpu.shadow_controls_initialized = true;
             prep.shadow_controls_changed = true;
-            if (history_changed) {
-                prep.reset = true;
-            }
         }
+        const std::uint64_t revision = shadow_revision(cpu.shadow_controls_data[2] != 0.0f);
+        if (cpu.shadow_controls_revision != revision) {
+            cpu.shadow_controls_revision = revision;
+            prep.lighting_changed = true;
+            // Phase-free history blends the map's refreshes through reprojection.
+            history_changed = history_changed || !phase_free;
+        }
+        prep.reset = prep.reset || history_changed;
     }
     if (fog.color_field_enabled && fog.color_field_uniform_float_count > 0) {
         cpu.color_field_data.assign(fog.color_field_uniform_float_count, 0.0f);
@@ -1168,7 +1335,8 @@ prepare_volumetric_fog_frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
     const bool changed = prep.params_changed || prep.lighting_changed || prep.clustered_changed ||
                          prep.density_uniforms_changed || prep.env_sh_changed ||
                          prep.shadow_controls_changed || prep.color_field_changed ||
-                         prep.emission_field_changed || prep.volumes_changed || prep.reset;
+                         prep.emission_field_changed || prep.volumes_changed || prep.reset ||
+                         sun_shadow_changed || transport_changed;
     cpu.stable_frames = first_frame ? (radiance_scale != 1.0 ? 0u : fog.pre_render_frames)
                                     : (changed ? 0u : cpu.stable_frames + 1u);
     const std::uint32_t phase_count = fog.ray_distance_sampling ? 7u : 8u;

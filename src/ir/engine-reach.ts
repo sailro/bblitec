@@ -881,17 +881,6 @@ function reachOnce(
                 clusteredLights: builder.clusteredLights,
                 samples: builder.samples,
             });
-            const hasMediumTerms = builder.mediumTerms.length > 0;
-            const phaseFree =
-                volumes !== null ||
-                builder.clusteredLights !== null ||
-                (builder.selectedLights !== null &&
-                    (builder.selectedLights.length !== 1 ||
-                        builder.selectedLights[0]!.kind !== "directional"))
-                    ? false
-                    : builder.shadowControls || hasMediumTerms
-                      ? true
-                      : temporalReprojection;
             return state.sceneManifest.recordVolumetricFogProgram({
                 key,
                 depthMapping: builder.depthMapping,
@@ -911,7 +900,6 @@ function reachOnce(
                 volumes,
                 selectedLights: builder.selectedLights,
                 clusteredLights: builder.clusteredLights,
-                phaseFree,
                 samples: builder.samples,
             });
         };

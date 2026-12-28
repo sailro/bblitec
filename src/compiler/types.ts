@@ -447,7 +447,6 @@ export interface VolumetricFogProgramManifest {
         readonly VolumetricFogSelectedLightManifest[] | null;
     readonly volumes?: VolumetricFogVolumesManifest | null;
     readonly clusteredLights?: VolumetricFogClusteredManifest | null;
-    readonly phaseFree: boolean;
     readonly samples: number;
 }
 

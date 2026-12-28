@@ -721,6 +721,8 @@ struct VolumetricFogRecord {
     std::uint32_t volume_mask_count = 0;
     bool selected_lights_enabled = false;
     std::vector<VolumetricFogLightEntry> selected_lights;
+    /** The selection is one directional light, which then is the fog's sun. */
+    bool selected_sun_alone = false;
     bool clustered_lights_enabled = false;
     double clustered_radiance_scale = 1.0;
     bool clustered_falloff_standard = false;
@@ -744,12 +746,13 @@ struct VolumetricFogRecord {
                clustered_lights_enabled || shadow_controls_enabled;
     }
 
+    /** Whether the volume holds light without its phase, applied at integration: its lights are a sun alone. */
     [[nodiscard]] bool phase_free() const noexcept {
-        if (volumes_enabled || clustered_lights_enabled || selected_lights_enabled)
+        if (!uses_selected_lights())
+            return temporal_reprojection;
+        if (volumes_enabled || clustered_lights_enabled)
             return false;
-        if (shadow_controls_enabled)
-            return true;
-        return has_medium_terms() ? true : temporal_reprojection;
+        return selected_lights_enabled ? selected_sun_alone : sun.has_value();
     }
 };
 
@@ -11508,6 +11511,7 @@ inline void enable_volumetric_fog_lights(Engine& engine, VolumetricFogHandle fog
     if (record.selected_lights.size() == 1 &&
         record.selected_lights[0].light.value < engine.lights.size() &&
         engine.lights[record.selected_lights[0].light.value].kind == LightKind::directional) {
+        record.selected_sun_alone = true;
         record.sun = record.selected_lights[0].light;
     }
 }

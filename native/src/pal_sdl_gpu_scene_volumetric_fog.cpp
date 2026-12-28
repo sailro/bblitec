@@ -1001,6 +1001,20 @@ std::span<const std::byte> volumetric_fog_active_transfer_control_bytes(GpuState
     return std::as_bytes(std::span{arr});
 }
 
+/** The shadow redraws and cookie versions this backend lights the fog of `scene` with. */
+static VolumetricFogFrameInputs volumetric_fog_frame_inputs(GpuState& state,
+                                                            const Scene& scene) {
+    VolumetricFogFrameInputs inputs{state.shadow_refresh.revisions};
+#if BBLITE_LIGHT_COOKIES
+    const LightCookieVersions cookies = light_cookie_versions(state, scene);
+    inputs.cookie_data = cookies.data;
+    inputs.cookie_structure = cookies.structure;
+#else
+    static_cast<void>(scene);
+#endif
+    return inputs;
+}
+
 void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Scene& scene,
                                  const CameraRecord& camera, SDL_GPUCommandBuffer* command,
                                  SDL_GPUTexture* color_texture, SDL_GPUTexture* depth_texture,
@@ -1041,7 +1055,8 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
         inst.volume_masks.resize(fog.volume_mask_count);
     }
     const VolumetricFogFramePrep prep = prepare_volumetric_fog_frame(
-        inst.cpu, fog, engine, scene, camera, grid, [&](std::size_t idx, const PixelsTexture& tex) {
+        inst.cpu, fog, engine, scene, camera, grid, volumetric_fog_frame_inputs(state, scene),
+        [&](std::size_t idx, const PixelsTexture& tex) {
             inst.volume_masks[idx] = create_sdl_3d_r8unorm(state.device, command, tex,
                                                            "SDL_CreateGPUTexture fog-volume-mask");
         });

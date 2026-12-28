@@ -479,6 +479,20 @@ WGPUBuffer volumetric_fog_active_transfer_control(DawnState& state) {
     return vfs.active_transfer_control ? vfs.active_transfer_control : vfs.fallback_control;
 }
 
+/** The shadow redraws and cookie versions this backend lights the fog of `scene` with. */
+static VolumetricFogFrameInputs volumetric_fog_frame_inputs(DawnState& state,
+                                                            const Scene& scene) {
+    VolumetricFogFrameInputs inputs{state.shadow_refresh.revisions};
+#if BBLITE_LIGHT_COOKIES
+    const LightCookieVersions cookies = light_cookie_versions(state, scene);
+    inputs.cookie_data = cookies.data;
+    inputs.cookie_structure = cookies.structure;
+#else
+    static_cast<void>(scene);
+#endif
+    return inputs;
+}
+
 void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const Scene& scene,
                                  const CameraRecord& camera, WGPUCommandEncoder encoder,
                                  WGPUTextureView color_view, WGPUTextureView depth_view,
@@ -519,7 +533,8 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
         inst.volume_masks.resize(fog.volume_mask_count);
     }
     const VolumetricFogFramePrep prep = prepare_volumetric_fog_frame(
-        inst.cpu, fog, engine, scene, camera, grid, [&](std::size_t idx, const PixelsTexture& tex) {
+        inst.cpu, fog, engine, scene, camera, grid, volumetric_fog_frame_inputs(state, scene),
+        [&](std::size_t idx, const PixelsTexture& tex) {
             inst.volume_masks[idx] = create_3d_r8unorm(state, tex, "fog-volume-mask");
         });
     const auto sun_shadow = prep.sun_shadow;
@@ -540,7 +555,7 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
     };
     if (fog.uses_selected_lights()) {
         sync_dynamic_buffer(inst.selected_lights_buffer, inst.selected_lights_buffer_bytes,
-                            inst.cpu.selected_lights_data, prep.lighting_changed);
+                            inst.cpu.selected_lights_data, prep.lights_upload);
     }
     if (fog.clustered_lights_enabled && prep.clustered_changed) {
         DawnGpuDevice{state.queue}.write_buffer(inst.cluster_control_buffer, 0,
