@@ -823,7 +823,6 @@ function physicsShapeCall(
         reach("physics:container");
         return (world) => physicsContainerShapeCpp(world);
     }
-    reach("physics:aggregate");
     if (arm === "primitive") {
         const parameters = objectField(options, "parameters");
         const geometry = parameters && unview(parameters);
@@ -3636,11 +3635,10 @@ export function operation(
                 names,
                 (message) => refuse(call.node, message),
             );
-            reachFeature(state, program.feature, call.node);
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, program.index, names),
+                    preparedKey(name, program, names),
                     (_engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const textures =
@@ -3651,7 +3649,7 @@ export function operation(
                                       ?.elements?.() ??
                                   refuse(call.node, refusals.extraTextures));
                         return spriteCustomShaderCpp(
-                            program.index,
+                            program,
                             entries.map((entry, index) =>
                                 entry.spell(
                                     textures[index]?.field?.("texture")?.cpp ??
@@ -3664,12 +3662,9 @@ export function operation(
                             names,
                         );
                     },
-                    {
-                        features: [program.feature],
-                        ...(entries.length > 0
-                            ? { textureStorage: "pixels" as const }
-                            : {}),
-                    },
+                    entries.length > 0
+                        ? { textureStorage: "pixels" }
+                        : undefined,
                 ),
             );
             return {

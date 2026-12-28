@@ -4,7 +4,7 @@
  * (a label and flags), its spelling and refusals.
  */
 export const COMPUTE_STORAGE_BUFFER = {
-    features: ["material:shader-storage", "compute:storage-buffer"] as const,
+    features: ["compute:storage-buffer"] as const,
     /** Its options: `label` a string, each other a flag. */
     optionNames: [
         "label",

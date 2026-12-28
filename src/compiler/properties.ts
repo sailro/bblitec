@@ -1820,7 +1820,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             // The flag the `pickable` assignment writes, undefined until one does.
             owner: "mesh",
             property: "pickable",
-            feature: "mesh:pickable",
             value: "data",
             dataType: {
                 kind: "optional",

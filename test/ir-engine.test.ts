@@ -1353,7 +1353,6 @@ main().catch(console.error);
         /bbl::set_billboard_shader_params\(\w+, \w+, bbl::Vec4\{1\.0f, 0\.5f, 0\.25f, 1\.0f\}\)/,
     ])
         assert.match(cpp, pattern);
-    assert.ok(manifest.features.includes("sprite:billboard-custom-shader"));
     // The drawn atlas is the module's baked sprite atlas, and the folded
     // factory's canvas never runs.
     assert.deepEqual(
@@ -4474,7 +4473,6 @@ await startEngine(engine);
         cpp,
         /std::visit\(\[&\]\(const auto& pushed\) \{[^\n]*bbl::push_transform_node_child\(/,
     );
-    assert.ok(manifest.features.includes("mesh:clone"));
     assert.ok(manifest.features.includes("scene:node-transforms"));
 });
 
@@ -4636,7 +4634,7 @@ await startEngine(engine);
 });
 
 test("clones a mesh into a mesh of its own, its name and material stored on it", () => {
-    const { cpp, manifest } = compileIrSource(
+    const { cpp } = compileIrSource(
         `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
 import type { Mesh } from "babylon-lite";
 const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
@@ -4661,7 +4659,6 @@ await startEngine(engine);
     assert.match(cpp, /bbl::ir::Binding<bbl::MeshHandle> \w+_copy;/);
     assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+_copy\.ref\("copy"\), /);
     assert.match(cpp, /\.name = std::string\("copy"\);/);
-    assert.ok(manifest.features.includes("mesh:clone"));
 });
 
 test("reads a node vector alias in place through a record field, beside a pure helper", () => {
@@ -5037,7 +5034,6 @@ test("builds a ground from a height map, lit by rect area lights parented to a p
         "mesh:ground-heightmap",
         "light:rect-area-lighting",
         "light:hierarchy",
-        "material:pbr-gamma-albedo",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
 });
@@ -11021,7 +11017,6 @@ test("stamps a PBR lightmap on a scene material and on each mesh a scene walk's 
     // The walk's call and the scene material's: each the run's level.
     assert.equal(cpp.match(/bbl::set_pbr_lightmap\(/g)?.length, 2);
     assert.match(cpp, /static_cast<float>\(3\.2\)\)/);
-    assert.ok(manifest.features.includes("material:lightmap"));
     buildIrNative(t, "ir-engine-native/pbr-lightmap", cpp, manifest.features);
     // Without the opt-in no extension detects the stamp.
     assert.throws(
@@ -13101,7 +13096,6 @@ void main();
         /bbl::on_csm_receiver_update\(/,
     ])
         assert.match(cpp, pattern);
-    assert.ok(manifest.features.includes("material:shader-storage"));
     buildIrNative(
         t,
         "ir-engine-native/shader-storage-csm",
@@ -16871,12 +16865,10 @@ await registerScene(scene);
 await startEngine(engine);
 if (Math.random() > 0.5) removeFromScene(scene, box);
 `;
-    const { cpp, manifest } = compileIrSource(
-        source("removeFromScene(scene, light);"),
-        { fileName: "remove.ts" },
-    );
+    const { cpp } = compileIrSource(source("removeFromScene(scene, light);"), {
+        fileName: "remove.ts",
+    });
     assert.equal(cpp.split("bbl::remove_from_scene(").length - 1, 2);
-    assert.ok(manifest.features.includes("scene:remove"));
     assert.throws(
         () =>
             compileIrSource(

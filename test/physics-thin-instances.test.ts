@@ -162,7 +162,6 @@ test(
             "physics-thin-instances",
             [
                 "physics:world",
-                "physics:aggregate",
                 "physics:thin-instances",
                 "physics:floating-origin",
                 "physics:character-controller",

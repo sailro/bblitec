@@ -3054,7 +3054,7 @@ ${wgsl}`,
             );
             if (particlePrograms.sprite2dMultiply && sceneCustoms.length > 0) {
                 refuseGeneration(
-                    "sprite:custom-shader",
+                    "sprite:2d",
                     "A scene-code Sprite2D custom shader and an exact " +
                         "node-particle Multiply bridge both compose the " +
                         "custom sprite program index.",

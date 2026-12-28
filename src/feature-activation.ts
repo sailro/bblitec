@@ -63,7 +63,9 @@ type FeatureActivationMechanism =
  * ("variant table"), the generated loader's lowering flags, the renderer
  * plan/shader lowering options, the vcpkg codec manifest features, the
  * per-scene `fidelity.json` adaptations, the generation-time gates that
- * refuse instead of emitting, and "inventory" for a feature nothing
+ * refuse instead of emitting, "generator" for a feature only the
+ * generation's own TypeScript tests past the compiler's walk (an emit or
+ * compose option, a lowerer, an adaptation), and "inventory" for one nothing
  * beyond the manifest and this table reads -- its code is emitted by the
  * compiler where it is reached, and no build rule tests the name.
  */
@@ -83,6 +85,7 @@ export type FeatureActivationConsumer =
     | "vcpkg manifest"
     | "fidelity.json"
     | "generation gate"
+    | "generator"
     | "inventory";
 
 export interface FeatureActivationRow {
@@ -164,7 +167,10 @@ interface RuntimeFeatureEntry {
     applicationRealm?: true | { readonly except: Feature };
 }
 
+/** A feature a build rule reads: a source list, a CMake test or a feature macro. */
 const CMAKE: readonly FeatureActivationConsumer[] = ["features.cmake"];
+/** A feature no build rule reads, tested by TypeScript past the compiler's walk. */
+const GENERATOR: readonly FeatureActivationConsumer[] = ["generator"];
 /**
  * A feature listed in `features.cmake` that no CMake rule, translation
  * unit, generated source, define or compose/emit option tests: the code it
@@ -175,7 +181,7 @@ const INVENTORY: readonly FeatureActivationConsumer[] = ["inventory"];
 
 /**
  * Every runtime feature the compiler can reach, in the order
- * `featureSources` declares them (compiler.ts), with the pinned module
+ * `featureSources` declares them, with the pinned module
  * each one mirrors. `Record<Feature, …>` makes completeness a compile
  * error: a new `Feature` union member cannot land without a row here.
  */
@@ -208,7 +214,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "text:weight": {
         provenance: "src/text/set-font-weight-offset.ts#setFontWeightOffset",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "animation:gltf-groups": {
         provenance:
@@ -225,29 +231,29 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/animation/weighted-pointer-mixer.ts " +
             "(enablePropertyAnimationBlending installs the manager's " +
             "animation-group category handler) + " +
-            "src/animation/animation-weight.ts (setAnimationWeight)",
-        consumers: CMAKE,
+            "src/animation/animation-weight.ts#setAnimationWeight",
+        consumers: GENERATOR,
     },
     "animation:weight-fades": {
         provenance:
             "src/animation/animation-weight-fade.ts " +
             "(crossFadeAnimationGroups schedules mixer-neutral weight " +
             "jobs in the manager's composable pre-update hook)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "animation:managed-groups": {
         provenance:
             "src/animation/animation-group-task.ts (addAnimationGroups " +
             "attaches a loaded file's clips to a scene-owned manager) + " +
-            "src/animation/animation-manager.ts (updateAnimationManager)",
-        consumers: CMAKE,
+            "src/animation/animation-manager.ts#updateAnimationManager",
+        consumers: GENERATOR,
     },
     "animation:gltf-blending": {
         provenance:
             "src/animation/weighted-gltf-mixer.ts " +
             "(enableAnimationBlending installs the weighted skeleton " +
             "mixer as the manager's animation-group category handler)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "animation:gltf-additive": {
         provenance:
@@ -258,7 +264,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "difference from the reference-time sample, rotations as " +
             "reference^-1 * sample onto the base before the weighted " +
             "slerp)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "animation:gltf-group-time": {
         provenance:
@@ -266,7 +272,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "currentTime is a public mutable field; the direct write " +
             "takes the loader's set_clip_time writer route, and whoever " +
             "drives the group applies the pose on its next tick)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "animation:gltf-group-speed": {
         provenance:
@@ -274,7 +280,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "speedRatio is a public mutable field that " +
             "syncControllerFromGroup pushes onto the controller, whose " +
             "tick advances time += (deltaMs / 1000) * speedRatio)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "animation:gltf-group-mask": {
         provenance:
@@ -282,7 +288,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "(createAnimationGroupMask + animationGroupMaskRetainsTarget) " +
             "+ src/skeleton/skeleton-updater.ts (the controller skips a " +
             "masked node's channels, so it keeps its rest-pose TRS)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     core: {
         provenance:
@@ -447,7 +453,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "camera:world-matrix-version": {
         provenance:
             "src/scene/world-matrix-state.ts (camera worldMatrixVersion)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "camera:view-projection": {
         provenance:
@@ -460,7 +466,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "environment turns IBL on); asset-joined " +
             "via EXT_lights_image_based " +
             "(src/loader-gltf/gltf-ext-lights-image-based.ts)",
-        consumers: ["features.cmake", "variant table"],
+        consumers: ["variant table"],
     },
     "environment:env": {
         provenance: "src/loader-env/load-env.ts + src/loader-env/env-parse.ts",
@@ -474,7 +480,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "light:parameters": {
         provenance:
             "src/light/set-light-intensity.ts + src/light/set-light-diffuse-color.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "environment:procedural-sky": {
         provenance:
@@ -494,7 +500,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "background:ground": {
         provenance: backgroundFactories.ground.modulePath,
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "background:dds-environment": {
         provenance: "src/material/pbr/background-dds-environment.ts",
@@ -502,7 +508,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "background:skybox": {
         provenance: backgroundFactories.ddsSkybox.modulePath,
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "background:image-skybox": {
         provenance:
@@ -512,7 +518,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "background:solid-skybox": {
         provenance: backgroundFactories.solidSkybox.modulePath,
-        consumers: ["features.cmake", "render_capabilities.hpp"],
+        consumers: ["render_capabilities.hpp"],
     },
     "light:hemispheric": {
         provenance: "src/light/hemispheric.ts",
@@ -543,10 +549,10 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "light:included-meshes": {
         provenance:
-            "src/light/types.ts LightBase.includedOnlyMeshIds, read by " +
-            "src/render/mesh-light-selection.ts lightAffectsMesh; the id it joins on is " +
+            "src/light/types.ts#LightBase.includedOnlyMeshIds, read by " +
+            "src/render/mesh-light-selection.ts#lightAffectsMesh; the id it joins on is " +
             "src/mesh/mesh.ts Mesh.id",
-        consumers: ["features.cmake", "variant table"],
+        consumers: ["variant table"],
     },
     "light:clustered": {
         provenance:
@@ -586,11 +592,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "and the textured scene snapshot it installs " +
             "(src/light/area-light-emission.ts#prepareAreaLightEmission, " +
             "src/light/area-light-emission-setup.ts)",
-        consumers: [
-            "features.cmake",
-            "render_capabilities.hpp",
-            "variant table",
-        ],
+        consumers: ["render_capabilities.hpp", "variant table"],
     },
     "export:gltf": {
         provenance: "src/export-gltf/export-gltf.ts",
@@ -621,19 +623,19 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/loader-gltf/gltf-feature-camera.ts#enableGltfCameras + " +
             "src/loader-gltf/gltf-feature-camera.ts#applyAsset",
-        consumers: ["features.cmake", "loader flag"],
+        consumers: ["loader flag"],
     },
     "loader:gltf-bone-control": {
         provenance:
             "src/skeleton/bone-control.ts#enableBoneControl + " +
             "src/skeleton/bone-control.ts#buildSkeletons + " +
             "src/skeleton/skeleton-pose.ts",
-        consumers: ["features.cmake", "loader flag"],
+        consumers: ["loader flag"],
     },
     "loader:gltf-cpu-tangents": {
         provenance:
             "src/loader-gltf/gltf-feature-cpu-tangents.ts#enableGltfCpuTangents",
-        consumers: ["features.cmake", "loader flag"],
+        consumers: ["loader flag"],
     },
     "loader:splat": {
         provenance:
@@ -655,7 +657,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/mesh/GaussianSplatting/gaussian-splatting-mesh.ts" +
             "#createGaussianSplattingMesh (splatsData getter + updateData)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "loader:splat-sog": {
         provenance:
@@ -674,7 +676,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/loader-splat-stream/splat-stream-gpu.ts + " +
             "src/loader-splat-stream/splat-stream-material.ts + " +
             "src/collision/splat-voxel-collision.ts",
-        consumers: ["features.cmake", "deployed shaders"],
+        consumers: ["deployed shaders"],
         applicationRealm: true,
     },
     "loader:mesh-lod": {
@@ -705,42 +707,8 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "material:source-texture-read": {
         provenance:
             "src/material/pbr/pbr-material.ts#createPbrMaterial + " +
-            "src/material/standard/standard-material.ts#diffuseTexture + src/loader-gltf/load-gltf.ts#uploadMeshes",
+            "src/material/standard/create-standard-material.ts#diffuseTexture + src/loader-gltf/load-gltf.ts#uploadMeshes",
         consumers: ["loader flag", "generation gate"],
-    },
-    "material:clearcoat": {
-        provenance: "src/material/pbr/set-clearcoat.ts",
-        // The arm is read off the composed variants, never from this name.
-        consumers: INVENTORY,
-    },
-    "material:sheen": {
-        provenance: "src/material/pbr/set-sheen.ts",
-        // The arm is read off the composed variants, never from this name.
-        consumers: INVENTORY,
-    },
-    "material:sheen-albedo-scaling": {
-        provenance:
-            "src/material/pbr/set-sheen.ts (the albedo-scaling arm; the " +
-            "two pinned sheen models compose distinct fragments)",
-        // The arm is read off the composed variants, never from this name.
-        consumers: INVENTORY,
-    },
-    "material:clearcoat-f0-remap": {
-        provenance:
-            "src/material/pbr/set-clearcoat.ts (useF0Remap; " +
-            "src/loader-gltf/gltf-ext-clearcoat.ts is the single pinned " +
-            "caller passing false)",
-        // The arm is read off the composed variants, never from this name.
-        consumers: INVENTORY,
-    },
-    "material:pbr-gamma-albedo": {
-        provenance:
-            "src/material/pbr/set-gamma-albedo.ts (the ext contributes one " +
-            "feature bit and the base template's sRGB decode block; no " +
-            "fragment slot, UBO field or binding of its own)",
-        // The arm rides the composed variant through the material's own
-        // stamp, not through this name.
-        consumers: INVENTORY,
     },
     "material:pbr-alpha-cutoff": {
         provenance:
@@ -751,23 +719,10 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         // stamp; the name selects the lowered setter in the PBR factory.
         consumers: ["generation gate"],
     },
-    "material:iridescence": {
-        provenance: "src/material/pbr/set-iridescence.ts",
-        // The arm is read off the composed variants, never from this name.
-        consumers: INVENTORY,
-    },
-    "material:lightmap": {
-        provenance:
-            "src/material/pbr/enable-pbr-lightmap.ts (the opt-in that " +
-            "imports and registers the fragment; the always-loaded PBR " +
-            "core scans for no lightmapTexture at all)",
-        // The arm is read off the composed variants, never from this name.
-        consumers: INVENTORY,
-    },
     "material:bent-normal": {
         provenance:
-            "src/material/pbr/fragments/bent-normal-fragment.ts " +
-            "enableBentNormals (installs the bent-normal hooks on the IBL " +
+            "src/material/pbr/fragments/bent-normal-fragment.ts" +
+            "#enableBentNormals (installs the bent-normal hooks on the IBL " +
             "extension)",
         // The arm and its texture slot are read off the composed variants;
         // composition refuses a bent normal texture written without it.
@@ -785,30 +740,14 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "renderer:surface": {
         provenance:
-            "src/engine/surface.ts createSurface; native-architecture: retained canvas presentation in one OS window",
+            "src/engine/surface.ts#createSurface; native-architecture: retained canvas presentation in one OS window",
         consumers: ["fidelity.json"],
-    },
-    "material:anisotropy": {
-        provenance: "src/material/pbr/set-anisotropy.ts",
-        // No capability define: the layer declares no binding and no texture
-        // slot, so its whole arm rides the composed variant through the
-        // material's own stamp.
-        consumers: INVENTORY,
-    },
-    "material:metallic-reflectance": {
-        provenance: "src/material/pbr/set-metallic-reflectance.ts",
-        // The arm is read off the composed variants, never from this name.
-        consumers: INVENTORY,
     },
     "material:tracking": {
         provenance: "src/material/tracking/pbr-tracking.ts",
-        // Nothing is emitted for it, so the only consumer is the record of
-        // what was dropped and why.
-        consumers: CMAKE,
-    },
-    "material:emissive": {
-        provenance: "src/material/pbr/set-emissive.ts",
-        consumers: INVENTORY,
+        // Nothing is emitted for it: its reader is the record of what was
+        // dropped and why.
+        consumers: GENERATOR,
     },
     "material:no-color-view": {
         provenance: "src/material/pbr/no-color-view.ts",
@@ -820,33 +759,25 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "material:shader-uniform-ranges": {
         provenance: "src/material/shader/shader-uniform-range.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "material:shader-declaration-lists": {
         provenance:
-            "src/material/shader/shader-material.ts createShaderMaterial " +
+            "src/material/shader/shader-material.ts#createShaderMaterial " +
             "(uniformDecls, samplerDecls, storageBufferDecls)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "material:shader-uniform-creation-lanes": {
         provenance:
-            "src/material/shader/shader-material.ts createShaderMaterial " +
+            "src/material/shader/shader-material.ts#createShaderMaterial " +
             "(uniformDecls copies each declaration's defaultValue)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "material:shader-slot-maps": {
         provenance:
-            "src/material/shader/shader-material.ts createShaderMaterial " +
+            "src/material/shader/shader-material.ts#createShaderMaterial " +
             "(_uniformValues, _textureSlots, _storageBufferSlots)",
-        consumers: CMAKE,
-    },
-    "material:shader-storage": {
-        provenance:
-            "src/material/shader/storage-buffer.ts + " +
-            "src/material/shader/shader-material.ts storage bindings",
-        // The storage bindings reach the renderer plan and the deployed
-        // program through the compiled program record, not this name.
-        consumers: INVENTORY,
+        consumers: GENERATOR,
     },
     "material:shader-external-texture": {
         provenance:
@@ -870,21 +801,21 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "material:standard-vertex-colors": {
         provenance:
             "src/material/standard/fragments/std-vertex-color-fragment.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "material:standard-skeleton": {
         provenance:
-            "src/material/standard/enable-standard-mesh-features.ts enableStandardSkeleton",
+            "src/material/standard/enable-standard-mesh-features.ts#enableStandardSkeleton",
         consumers: ["variant table"],
     },
     "material:standard-uv-offset": {
         provenance:
-            "src/material/standard/enable-standard-mesh-features.ts enableStandardUvOffset",
+            "src/material/standard/enable-standard-mesh-features.ts#enableStandardUvOffset",
         consumers: ["variant table"],
     },
     "mesh:vertex-alpha": {
         provenance:
-            "src/material/standard/standard-renderable.ts rebuildSingle",
+            "src/material/standard/standard-renderable.ts#rebuildSingle",
         consumers: ["variant table", "renderer plan"],
     },
     "mesh:box": {
@@ -893,11 +824,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "mesh:csg": {
         provenance: "src/mesh/csg.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "mesh:csg2": {
         provenance: "src/mesh/csg2.ts (pinned Manifold WASM)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "mesh:from-data": {
         provenance: "src/mesh/mesh-factories.ts",
@@ -909,7 +840,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         consumers: CMAKE,
     },
     "mesh:render-bundle-invalidation": {
-        provenance: "src/mesh/mesh-factories.ts (invalidateRenderBundles)",
+        provenance: "src/mesh/mesh-factories.ts#invalidateRenderBundles",
         consumers: CMAKE,
     },
     "mesh:update-attributes": {
@@ -918,8 +849,8 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         consumers: CMAKE,
     },
     "mesh:dispose-gpu": {
-        provenance: "src/mesh/mesh-dispose.ts disposeMeshGpu",
-        consumers: CMAKE,
+        provenance: "src/mesh/mesh-dispose.ts#disposeMeshGpu",
+        consumers: GENERATOR,
     },
     "mesh:update-geometry": {
         provenance:
@@ -944,15 +875,15 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "mesh:mirrored": {
         provenance: "src/mesh/enable-mirrored-meshes.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "mesh:world-matrix-provider": {
         provenance: "src/scene/world-matrix-state.ts#pollForeignParent",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "mesh:transform-node": {
         provenance: "src/scene/transform-node.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "mesh:plane": {
         provenance: "src/mesh/create-plane.ts",
@@ -968,11 +899,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "mesh:thin-instance-colors": {
         provenance: "src/mesh/thin-instance.ts",
-        consumers: ["features.cmake", "render_capabilities.hpp"],
+        consumers: ["render_capabilities.hpp"],
     },
     "mesh:thin-instances-dynamic": {
         provenance: "src/mesh/thin-instance.ts",
-        consumers: ["features.cmake", "render_capabilities.hpp"],
+        consumers: ["render_capabilities.hpp"],
     },
     "mesh:thin-instance-gpu-culling": {
         provenance: "src/mesh/thin-instance.ts",
@@ -1014,14 +945,9 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance: "src/scene/set-parent.ts",
         consumers: CMAKE,
     },
-    "mesh:clone": {
-        provenance:
-            "src/scene/transform-node.ts#cloneMeshNode; src/mesh/mesh.ts#initMeshTransform",
-        consumers: INVENTORY,
-    },
     "mesh:geometry-access": {
         provenance: "src/mesh/mesh.ts retained CPU geometry + worldMatrix",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "mesh:opacity": {
         provenance: "src/mesh/opacity/mesh-opacity.ts",
@@ -1029,36 +955,32 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "mesh:visible": {
         provenance: "src/scene/scene-node.ts",
-        consumers: CMAKE,
-    },
-    "mesh:pickable": {
-        provenance: "src/mesh/mesh.ts",
-        consumers: INVENTORY,
+        consumers: GENERATOR,
     },
     "mesh:vat": {
         provenance: "src/vat/vat-baker.ts",
         consumers: ["features.cmake", "render_capabilities.hpp"],
     },
     "mesh:vat-instances": {
-        provenance: "src/vat/vat-baker.ts (setInstances)",
-        consumers: ["features.cmake", "render_capabilities.hpp"],
+        provenance: "src/vat/vat-baker.ts#setInstances",
+        consumers: ["render_capabilities.hpp"],
     },
     "mesh:deformed-position": {
         provenance:
-            "src/picking/deformed-vertex.ts computeDeformedPositionToRef",
-        consumers: CMAKE,
+            "src/picking/deformed-vertex.ts#computeDeformedPositionToRef",
+        consumers: GENERATOR,
     },
     "mesh:vat-time": {
-        provenance: "src/vat/vat-baker.ts setVatTime",
-        consumers: CMAKE,
+        provenance: "src/vat/vat-baker.ts#setVatTime",
+        consumers: GENERATOR,
     },
     "mesh:vat-instance-storage": {
-        provenance: "src/vat/vat-baker.ts setVatInstanceStorage",
-        consumers: CMAKE,
+        provenance: "src/vat/vat-baker.ts#setVatInstanceStorage",
+        consumers: GENERATOR,
     },
     "mesh:vat-prepared": {
-        provenance: "src/vat/vat-baker.ts createVatBakeResults",
-        consumers: CMAKE,
+        provenance: "src/vat/vat-baker.ts#createVatBakeResults",
+        consumers: GENERATOR,
     },
     "mesh:skeleton": {
         provenance:
@@ -1069,30 +991,30 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "math:normalize-vec3": {
         provenance:
             "src/math/normalize-vec3-tuple-or-up.ts + src/math/normalize-vec3.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "math:quaternion": {
         provenance: "src/math/quat-euler.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "math:mat4-invert": {
         provenance: "src/math/invert-mat4.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "math:mat4-create": {
         provenance:
             "src/math/compose-mat4.ts + src/math/create-identity-mat4.ts + src/math/create-translation-mat4.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "math:look-direction": {
         provenance:
             "src/math/create-quat-from-look-direction-rh.ts + " +
             "src/math/create-quat-from-rotation-mat4.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "picking:ray": {
         provenance: "src/picking/ray.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "picking:gpu": {
         provenance: "src/picking/gpu-picker.ts",
@@ -1109,11 +1031,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     // both the pipeline module and the WGSL it deploys.
     "picking:billboard": {
         provenance: "src/picking/billboard-pick-pipeline.ts",
-        consumers: CMAKE,
-    },
-    "scene:remove": {
-        provenance: "src/scene/scene-remove.ts",
-        consumers: INVENTORY,
+        consumers: GENERATOR,
     },
     "scene:node-transforms": {
         provenance: "src/scene/scene-node.ts + src/scene/transform-node.ts",
@@ -1126,7 +1044,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     // Overlay scenes and the registration that keeps each after its base.
     "scene:overlay": {
         provenance: "src/scene/overlay-scene.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     // The display-gizmo family. The layer is an overlay scene of its main
     // scene, and each gizmo adds its own generated builder over it.
@@ -1138,30 +1056,30 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     // and compiled only for a scene that builds that gizmo.
     "gizmo:camera": {
         provenance: "src/gizmo/camera-gizmo.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "gizmo:light": {
         provenance: "src/gizmo/light-gizmo.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     // The four editing widgets, one row per pinned module. Each builds
     // its own geometry over the same layer, follow and material builder,
     // and a scene reaching one reaches none of the others.
     "gizmo:axis-drag": {
         provenance: "src/gizmo/axis-drag-gizmo.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "gizmo:axis-scale": {
         provenance: "src/gizmo/axis-scale-gizmo.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "gizmo:plane-drag": {
         provenance: "src/gizmo/plane-drag-gizmo.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "gizmo:plane-rotation": {
         provenance: "src/gizmo/plane-rotation-gizmo.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     // The three composites, one row per pinned factory in the one module
     // that declares all three. Each row gates only its own assembly: the
@@ -1169,19 +1087,19 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     // body calls them.
     "gizmo:position": {
         provenance: "src/gizmo/composite-gizmos.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "gizmo:pointer-drag": {
         provenance: "src/gizmo/pointer-drag.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "gizmo:rotation": {
         provenance: "src/gizmo/composite-gizmos.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "gizmo:scale": {
         provenance: "src/gizmo/composite-gizmos.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     // The bounding-box gizmo, its own pinned module. It shares the layer
     // and the material builder with the rest of the family and nothing
@@ -1189,7 +1107,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     // every frame, which no other widget reads.
     "gizmo:bounding-box": {
         provenance: "src/gizmo/bounding-box-gizmo.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "shadow:esm": {
         provenance: "src/shadow/esm-directional-shadow-generator.ts",
@@ -1205,7 +1123,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     // with, so this row gates the emitted factory and nothing else.
     "shadow:pcf-directional": {
         provenance: "src/shadow/pcf-directional-shadow-generator.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     // The cascaded generator: a `depth32float` texture_2d_array with one
     // camera-fitted map per cascade, one caster pass per layer, and the
@@ -1219,7 +1137,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "shadow:csm-static-cache": {
         provenance:
-            "src/shadow/enable-csm-static-cache.ts enableCsmStaticCache " +
+            "src/shadow/enable-csm-static-cache.ts#enableCsmStaticCache " +
             "(src/shadow/csm-shadow-cache.ts, src/shadow/csm-refit-gate.ts)",
         consumers: CMAKE,
     },
@@ -1250,21 +1168,21 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/sprite/sprite-scene.ts#addDepthHostedSpriteLayerToScene + " +
             "src/sprite/sprite-renderable.ts#buildSpriteRenderable",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "sprite:uv-scroll": {
         provenance: "src/sprite/sprite-2d-uvscroll.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "sprite:2d-y-sort": {
         provenance:
             "src/sprite/sprite-2d-y-sort.ts + " +
             "src/sprite/sprite-2d-handle-y-sort.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "material:standard-diffuse-render-texture": {
         provenance:
-            "src/material/standard/standard-material.ts diffuseTexture + " +
+            "src/material/standard/create-standard-material.ts#diffuseTexture + " +
             "src/texture/rtt.ts",
         consumers: CMAKE,
     },
@@ -1295,21 +1213,21 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         consumers: ["variant table"],
     },
     "material:ubo-dirty": {
-        provenance: "src/material/material-dirty.ts markMaterialUboDirty",
+        provenance: "src/material/material-dirty.ts#markMaterialUboDirty",
         consumers: CMAKE,
     },
     "material:view-gpu-release": {
         provenance:
-            "src/material/shader/shader-material-view-gpu.ts releaseMaterialViewGpu",
+            "src/material/shader/shader-material-view-gpu.ts#releaseMaterialViewGpu",
         consumers: CMAKE,
     },
     "material:shader-view": {
-        provenance: "src/material/material-view.ts createMaterialView",
+        provenance: "src/material/material-view.ts#createMaterialView",
         consumers: CMAKE,
     },
     "material:runtime-rebuild": {
         provenance:
-            "src/material/material-rebuild.ts rebuildMaterial after startEngine",
+            "src/material/material-rebuild.ts#rebuildMaterial after startEngine",
         consumers: CMAKE,
     },
     "material:parallax-occlusion": {
@@ -1321,19 +1239,19 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "material:standard-diffuse-file-texture": {
         provenance:
-            "src/material/standard/standard-material.ts diffuseTexture + " +
+            "src/material/standard/create-standard-material.ts#diffuseTexture + " +
             "src/texture/texture-2d.ts",
         consumers: CMAKE,
     },
     "material:standard-diffuse-pixels-texture": {
         provenance:
-            "src/material/standard/standard-material.ts diffuseTexture + " +
+            "src/material/standard/create-standard-material.ts#diffuseTexture + " +
             "src/texture/pixels-texture.ts",
         consumers: CMAKE,
     },
     "material:standard-diffuse-solid-texture": {
         provenance:
-            "src/material/standard/standard-material.ts diffuseTexture + " +
+            "src/material/standard/create-standard-material.ts#diffuseTexture + " +
             "src/texture/solid-texture.ts",
         consumers: CMAKE,
     },
@@ -1352,18 +1270,18 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "material:pbr-plugin-vertex-data": {
         provenance:
             "src/material/plugin/enable-pbr-material-plugin-vertex-data.ts + src/material/plugin/pbr-plugin-vertex-bridge.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "material:plugin-index": {
         provenance:
-            "src/material/material.ts plugins + " +
+            "src/material/pbr/pbr-material.ts#plugins + " +
             "src/material/plugin/std-plugin-bridge.ts",
         consumers: CMAKE,
     },
     "material:plugin-textures": {
         provenance:
-            "src/material/plugin/plugin-bridge-shared.ts " +
-            "bindPluginTextures + src/texture/pixels-texture.ts + " +
+            "src/material/plugin/plugin-bridge-shared.ts" +
+            "#bindPluginTextures + src/texture/pixels-texture.ts + " +
             "src/texture/texture-2d.ts",
         consumers: CMAKE,
     },
@@ -1378,7 +1296,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "texture:ktx2": {
         provenance: "src/texture/ktx2-loader.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "texture:pixels": {
         provenance: "src/texture/pixels-texture.ts",
@@ -1390,12 +1308,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         consumers: CMAKE,
     },
     "texture:pixels-3d": {
-        provenance: "src/texture/pixels-texture.ts (createTexture3DFromPixels)",
-        consumers: CMAKE,
-    },
-    "sprite:custom-shader": {
-        provenance:
-            "src/sprite/sprite-custom-shader.ts + src/sprite/custom-shader-core.ts",
+        provenance: "src/texture/pixels-texture.ts#createTexture3DFromPixels",
         consumers: CMAKE,
     },
     "sprite:billboard": {
@@ -1411,15 +1324,15 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "mesh:tube": {
         provenance:
-            "src/mesh/create-tube.ts createTubeData + rodrigues, " +
-            "src/mesh/path3d.ts computePath3D, " +
-            "src/mesh/create-ribbon.ts createRibbonData, " +
-            "src/mesh/compute-normals.ts computeNormals",
+            "src/mesh/create-tube.ts#createTubeData + rodrigues, " +
+            "src/mesh/path3d.ts#computePath3D, " +
+            "src/mesh/create-ribbon.ts#createRibbonData, " +
+            "src/mesh/compute-normals.ts#computeNormals",
         consumers: CMAKE,
     },
     "navigation:recast": {
         provenance:
-            "src/navigation/navigation.ts createNavigationPluginAsync + " +
+            "src/navigation/navigation.ts#createNavigationPluginAsync + " +
             "the @recast-navigation/generators pipeline and the Detour " +
             "crowd its createNavCrowd builds (the wasm the pin loads is " +
             "the same recastnavigation sources the native library links)",
@@ -1427,7 +1340,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "sprite:animation": {
         provenance:
-            "src/sprite/sprite-animation.ts createSpriteAnimationManager + " +
+            "src/sprite/sprite-animation.ts#createSpriteAnimationManager + " +
             "the frame stepper its updateSpriteAnimationManager runs, and " +
             "the two family adapters (sprite-2d-handle-animation.ts, " +
             "billboard-sprite-handle-animation.ts) that name a sprite for it",
@@ -1435,7 +1348,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "navigation:tile-cache": {
         provenance:
-            "src/navigation/navigation.ts createNavMesh with " +
+            "src/navigation/navigation.ts#createNavMesh with " +
             "maxObstacles > 0 + the @recast-navigation/generators " +
             "generateTileCache pipeline and the addBoxObstacle / " +
             "addCylinderObstacle / removeObstacle / " +
@@ -1444,19 +1357,18 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "navigation:arm-dispatch": {
         provenance:
-            "src/navigation/navigation.ts _createNavMeshFromMerged's " +
+            "src/navigation/navigation.ts#_createNavMeshFromMerged's " +
             "maxObstacles / tileSize dispatch, kept at run time where a " +
             "build's parameters are not known at generation",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "navigation:crowd": {
-        provenance:
-            "src/navigation/navigation.ts createNavCrowd reaches DetourCrowd",
+        provenance: "src/navigation/navigation.ts#createNavCrowd",
         consumers: CMAKE,
     },
     "audio:engine": {
         provenance:
-            "src/audio/audio-engine.ts createAudioEngineAsync + bus.ts " +
+            "src/audio/audio-engine.ts#createAudioEngineAsync + bus.ts " +
             "createMainOut/createMainBus (the Web Audio API the pinned " +
             "module reaches is the back end this port supplies from the " +
             "PAL, over LabSound with an SDL3 device)",
@@ -1527,25 +1439,25 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "audio:pinned-engine": {
         provenance:
-            "src/audio/audio-engine.ts createAudioEngineAsync/setMasterVolume/" +
-            "getMasterVolume and src/audio/audio-bus.ts createAudioBusAsync/" +
+            "src/audio/audio-engine.ts#createAudioEngineAsync/setMasterVolume/" +
+            "getMasterVolume and src/audio/audio-bus.ts#createAudioBusAsync/" +
             "setBusVolume/disposeAudioBus with the main output and bus, ramped " +
             "parameters and signals they reach, lowered from the pin over the " +
             "engine's native handle",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "audio:static-sound": {
         provenance:
-            "src/audio/static-sound.ts createSoundAsync/playSound/stopSound/" +
-            "setSoundVolume/disposeSound and src/audio/sound-buffer.ts " +
-            "createSoundBufferAsync with the sound buffer, sub-graph, " +
+            "src/audio/static-sound.ts#createSoundAsync/playSound/stopSound/" +
+            "setSoundVolume/disposeSound and src/audio/sound-buffer.ts" +
+            "#createSoundBufferAsync with the sound buffer, sub-graph, " +
             "ramped parameters, signals and fetch they reach, lowered whole",
         consumers: INVENTORY,
         applicationRealm: true,
     },
     "audio:streaming-sound": {
         provenance:
-            "src/audio/streaming-sound.ts createStreamingSoundAsync and the " +
+            "src/audio/streaming-sound.ts#createStreamingSoundAsync and the " +
             "streaming-sound functions, lowered with the audio family over " +
             "packaged media elements",
         consumers: INVENTORY,
@@ -1564,18 +1476,18 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "audio:analyser": {
         provenance:
             "the reached Web Audio graph constructs an AnalyserNode " +
-            "(src/audio/analyzer.ts createAnalyzerSubNode)",
+            "(src/audio/analyzer.ts#createAnalyzerSubNode)",
         consumers: CMAKE,
     },
     "audio:engine-media-stream": {
         provenance:
-            "src/audio/media-stream-output.ts createAudioEngineMediaStream, " +
+            "src/audio/media-stream-output.ts#createAudioEngineMediaStream, " +
             "lowered with the static-sound family over the engine's main output",
         consumers: INVENTORY,
     },
     "audio:spatial-sound": {
         provenance:
-            "src/audio/spatial.ts enableSpatial/setSpatialPosition/" +
+            "src/audio/spatial.ts#enableSpatial/setSpatialPosition/" +
             "setSpatialListenerPosition with the panner sub-node and " +
             "listener they reach, lowered with the static-sound family",
         consumers: INVENTORY,
@@ -1583,35 +1495,29 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "audio:panner": {
         provenance:
             "the reached Web Audio graph calls AudioContext.createPanner() or " +
-            "constructs a PannerNode (src/audio/spatial.ts createSpatialSubNode)",
+            "constructs a PannerNode (src/audio/spatial.ts#createSpatialSubNode)",
         consumers: CMAKE,
     },
     "physics:world": {
         provenance:
-            "src/physics/havok.ts createHavokWorld + _stepWorld " +
+            "src/physics/havok.ts#createHavokWorld + _stepWorld " +
             "(the pin's own `hknp` parameter is the back end this port " +
             "supplies from the PAL)",
         consumers: CMAKE,
     },
-    "physics:aggregate": {
-        provenance:
-            "src/physics/havok.ts createPhysicsAggregate + " +
-            "createPrimitivePhysicsShapeHandle",
-        consumers: INVENTORY,
-    },
     "physics:queries": {
-        provenance: "src/physics/havok-queries.ts shapeProximity + shapeCast",
+        provenance: "src/physics/havok-queries.ts#shapeProximity + shapeCast",
         consumers: CMAKE,
     },
     "physics:character-controller": {
         provenance:
-            "src/physics/character-controller.ts PhysicsCharacterController over Havok query collectors",
+            "src/physics/character-controller.ts#PhysicsCharacterController over Havok query collectors",
         consumers: CMAKE,
     },
     "physics:container": {
         provenance:
-            "src/physics/havok.ts createPhysicsShape + addPhysicsShapeChildFromParent",
-        consumers: CMAKE,
+            "src/physics/havok.ts#createPhysicsShape + addPhysicsShapeChildFromParent",
+        consumers: GENERATOR,
     },
     "physics:viewer": {
         provenance:
@@ -1620,7 +1526,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "physics:constraints": {
         provenance:
-            "src/physics/havok.ts createPhysicsConstraint HINGE anchors and axis locks",
+            "src/physics/havok.ts#createPhysicsConstraint HINGE anchors and axis locks",
         consumers: CMAKE,
     },
     "physics:heightfield": {
@@ -1630,7 +1536,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "physics:trigger": {
         provenance:
-            "src/physics/havok-trigger.ts setPhysicsShapeIsTrigger + " +
+            "src/physics/havok-trigger.ts#setPhysicsShapeIsTrigger + " +
             "onPhysicsTrigger (upstream keeps the trigger path in its own " +
             "module so a scene that imports neither pays nothing for it)",
         consumers: CMAKE,
@@ -1642,29 +1548,24 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "physics:floating-origin": {
         provenance:
-            "src/physics/havok-floating-origin.ts " +
-            "createHavokFloatingOriginContext, reached through " +
-            "src/physics/havok.ts enableHavokFloatingOrigin (upstream " +
+            "src/physics/havok-floating-origin.ts" +
+            "#createHavokFloatingOriginContext, reached through " +
+            "src/physics/havok.ts#enableHavokFloatingOrigin (upstream " +
             "dynamic-imports the module from that call, so the call IS " +
             "the opt-in)",
         consumers: CMAKE,
-    },
-    "sprite:billboard-custom-shader": {
-        provenance:
-            "src/sprite/billboard-custom-shader.ts + src/sprite/custom-shader-core.ts",
-        consumers: INVENTORY,
     },
     "sprite:billboard-axis-locked": {
         provenance:
             "src/sprite/billboard-sprite.ts#createAxisLockedBillboardSystem " +
             "+ src/sprite/billboard-pipeline.ts#makeBillboardBasisWgsl",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "sprite:billboard-cutout": {
         provenance:
             "src/sprite/billboard-blend.ts#billboardBlendCutout + " +
             "src/sprite/billboard-pipeline.ts#makeBillboardFragmentWgsl",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "renderer:sprite": {
         provenance: "src/sprite/sprite-pipeline.ts",
@@ -1676,183 +1577,153 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "renderer:effect": {
         provenance:
-            "src/effect/effect-renderer.ts createEffectRenderer " +
+            "src/effect/effect-renderer.ts#createEffectRenderer " +
             "(a RenderingContext on the engine, like a SpriteRenderer)",
         consumers: CMAKE,
     },
     "frame-graph:surface-target": {
         provenance:
-            "src/texture/rtt-surface.ts createSurfaceRenderTargetTexture/onRenderTargetTextureResize",
-        consumers: CMAKE,
+            "src/texture/rtt-surface.ts#createSurfaceRenderTargetTexture/onRenderTargetTextureResize",
+        consumers: GENERATOR,
         applicationRealm: true,
     },
     "frame-graph:target-disposal": {
         provenance:
-            "src/texture/rtt.ts disposeRenderTargetTexture " +
-            "(src/engine/render-target.ts disposeRenderTarget)",
+            "src/texture/rtt.ts#disposeRenderTargetTexture " +
+            "(src/engine/render-target.ts#disposeRenderTarget)",
         consumers: CMAKE,
     },
     "frame-graph:color-view-state": {
         provenance:
-            "src/engine/render-target.ts buildRenderTarget/disposeRenderTarget " +
+            "src/engine/render-target.ts#buildRenderTarget/disposeRenderTarget " +
             "(RenderTarget._colorView, read through a cast)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "frame-graph:task-mesh-removal": {
         provenance:
-            "src/frame-graph/render-task.ts removeMeshFromTask " +
-            "(src/frame-graph/render-task-base.ts _removeMeshFromRenderTask)",
-        consumers: CMAKE,
+            "src/frame-graph/render-task.ts#removeMeshFromTask " +
+            "(src/frame-graph/render-task-base.ts#_removeMeshFromRenderTask)",
+        consumers: GENERATOR,
     },
     "frame-graph:task-mesh-refresh": {
         provenance:
-            "src/frame-graph/render-task-mesh-refresh.ts enableRenderTaskMeshRefresh",
+            "src/frame-graph/render-task-mesh-refresh.ts#enableRenderTaskMeshRefresh",
         consumers: CMAKE,
     },
     "frame-graph:render-task-transmission": {
         provenance:
-            "src/frame-graph/transmission.ts enableRenderTaskTransmission " +
+            "src/frame-graph/transmission.ts#enableRenderTaskTransmission " +
             "(executePassWithTransmission, transmission-depth-grab.ts)",
         consumers: CMAKE,
     },
     "frame-graph:multisampled-task-transmission": {
         provenance:
-            "src/frame-graph/transmission.ts createBlitShader (multisampled) " +
+            "src/frame-graph/transmission.ts#createBlitShader (multisampled) " +
             "(transmission-depth-grab.ts DEPTH_GRAB_MSAA_SHADER)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "frame-graph:depth-resolve": {
         provenance:
-            "src/frame-graph/depth-resolve-task.ts createDepthResolveTask",
+            "src/frame-graph/depth-resolve-task.ts#createDepthResolveTask",
         consumers: CMAKE,
     },
     "renderer:depth-pyramid": {
         provenance:
-            "src/frame-graph/depth-pyramid.ts createDepthPyramid/createDepthPyramidTask",
+            "src/frame-graph/depth-pyramid.ts#createDepthPyramid/createDepthPyramidTask",
         consumers: CMAKE,
     },
     "texture:prefilter-cube": {
         provenance:
-            "src/texture/prefilter-cube-texture.ts prefilterCubeTexture",
+            "src/texture/prefilter-cube-texture.ts#prefilterCubeTexture",
         consumers: CMAKE,
     },
     "renderer:ssr": {
         provenance:
-            "src/post-process/screen-space-reflections.ts createScreenSpaceReflectionTask",
+            "src/post-process/screen-space-reflections.ts#createScreenSpaceReflectionTask",
         consumers: CMAKE,
     },
     "renderer:volumetric-fog": {
-        provenance: "src/volumetric-fog/volumetric-fog.ts enableVolumetricFog",
+        provenance: "src/volumetric-fog/volumetric-fog.ts#enableVolumetricFog",
         consumers: ["features.cmake", "render_capabilities.hpp"],
     },
-    "renderer:volumetric-fog-self-shadow": {
-        provenance:
-            "src/volumetric-fog/volumetric-fog-self-shadow.ts enableVolumetricFogSelfShadowing",
-        consumers: INVENTORY,
-    },
-    "renderer:volumetric-fog-volumes": {
-        provenance:
-            "src/volumetric-fog/volumetric-fog-volumes.ts enableVolumetricFogVolumes",
-        consumers: INVENTORY,
-    },
-    "renderer:volumetric-fog-lights": {
-        provenance:
-            "src/volumetric-fog/volumetric-fog-lights.ts enableVolumetricFogLights",
-        consumers: INVENTORY,
-    },
-    "renderer:volumetric-fog-clustered": {
-        provenance:
-            "src/volumetric-fog/volumetric-fog-clustered.ts enableVolumetricFogClusteredLights",
-        consumers: INVENTORY,
-    },
-    "renderer:volumetric-fog-transparency": {
-        provenance:
-            "src/volumetric-fog/volumetric-fog-transparent.ts enableVolumetricFogTransparency",
-        consumers: INVENTORY,
-    },
     "light:cookie": {
-        provenance: "src/light/light-cookie.ts enableLightCookie",
+        provenance: "src/light/light-cookie.ts#enableLightCookie",
         consumers: ["features.cmake", "variant table"],
-    },
-    "shadow:pcf-receiver-plane-bias": {
-        provenance:
-            "src/shadow/pcf-receiver-plane-bias.ts enablePcfReceiverPlaneBias",
-        consumers: INVENTORY,
     },
     "material:standard-linear": {
         provenance:
-            "src/material/standard/std-linear-output.ts enableLinearStandardMaterials",
+            "src/material/standard/std-linear-output.ts#enableLinearStandardMaterials",
         consumers: ["variant table"],
     },
     "frame-graph:color-texture-identity": {
         provenance:
-            "src/engine/render-target.ts buildRenderTarget/disposeRenderTarget " +
+            "src/engine/render-target.ts#buildRenderTarget/disposeRenderTarget " +
             "(RenderTarget._colorTexture, read through a cast; " +
-            "src/engine/surface.ts setSurfaceSize's _resize)",
+            "src/engine/surface.ts#setSurfaceSize's _resize)",
         consumers: CMAKE,
     },
     "frame-graph:task-material-override": {
         provenance:
-            "src/frame-graph/render-task.ts addMeshToTask (opts.material)",
+            "src/frame-graph/render-task.ts#addMeshToTask (opts.material)",
         consumers: CMAKE,
     },
     "frame-graph:task-build": {
-        provenance: "src/frame-graph/frame-graph.ts buildFrameGraphTask",
-        consumers: CMAKE,
+        provenance: "src/frame-graph/frame-graph.ts#buildFrameGraphTask",
+        consumers: GENERATOR,
     },
     "frame-graph:live-task-add": {
         provenance:
-            "src/frame-graph/frame-graph-actions.ts addTask on a built graph " +
-            "(src/frame-graph/frame-graph.ts buildFrameGraphTask)",
+            "src/frame-graph/frame-graph-actions.ts#addTask on a built graph " +
+            "(src/frame-graph/frame-graph.ts#buildFrameGraphTask)",
         consumers: CMAKE,
     },
     "frame-graph:task-removal": {
-        provenance: "src/frame-graph/frame-graph-actions.ts removeTask",
-        consumers: CMAKE,
+        provenance: "src/frame-graph/frame-graph-actions.ts#removeTask",
+        consumers: GENERATOR,
     },
     "frame-graph:task-method-slots": {
         provenance:
-            "src/frame-graph/frame-graph.ts recordTask (task.record()) + " +
+            "src/frame-graph/frame-graph.ts#recordTask (task.record()) + " +
             "EffectRenderTask.dispose read and replaced by scene code",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "frame-graph:task-disposal": {
         provenance:
-            "src/frame-graph/render-task-base.ts RenderTask.dispose + " +
-            "src/effect/effect-renderer.ts EffectRenderTask.dispose",
+            "src/frame-graph/render-task-base.ts#RenderTask.dispose + " +
+            "src/effect/effect-renderer.ts#EffectRenderTask.dispose",
         consumers: CMAKE,
     },
     "frame-graph:resources": {
         provenance:
-            "src/engine/render-target.ts createRenderTarget + " +
-            "src/texture/rtt.ts createRenderTargetTexture",
+            "src/engine/render-target.ts#createRenderTarget + " +
+            "src/texture/rtt.ts#createRenderTargetTexture",
         consumers: CMAKE,
     },
     "renderer:frame-graph": {
         provenance:
-            "src/frame-graph/frame-graph-context.ts " +
-            "createFrameGraphContext/registerFrameGraphContext",
+            "src/frame-graph/frame-graph-context.ts" +
+            "#createFrameGraphContext/registerFrameGraphContext",
         consumers: CMAKE,
     },
     "effect:wrapper": {
         provenance:
-            "src/effect/effect-renderer.ts createEffectWrapper " +
+            "src/effect/effect-renderer.ts#createEffectWrapper " +
             "(DEFAULT_VERTEX_WGSL plus the caller's fragment)",
         consumers: CMAKE,
     },
     "effect:wrapper-disposal": {
-        provenance: "src/effect/effect-renderer.ts disposeEffectWrapper",
+        provenance: "src/effect/effect-renderer.ts#disposeEffectWrapper",
         consumers: CMAKE,
     },
     "effect:task": {
         provenance:
-            "src/effect/effect-renderer.ts createEffectRenderTask " +
+            "src/effect/effect-renderer.ts#createEffectRenderTask " +
             "(the frame-graph pass into a RenderTarget)",
         consumers: CMAKE,
     },
     "effect:task-scissor": {
         provenance:
-            "src/effect/effect-renderer.ts createEffectRenderTask execute " +
+            "src/effect/effect-renderer.ts#createEffectRenderTask execute " +
             "(EffectRenderTask.scissor)",
         consumers: CMAKE,
     },
@@ -1863,12 +1734,8 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         consumers: CMAKE,
     },
     "renderer:transmission": {
-        provenance: "src/frame-graph/transmission.ts (enableSceneTransmission)",
-        consumers: [
-            "features.cmake",
-            "render_capabilities.hpp",
-            "variant table",
-        ],
+        provenance: "src/frame-graph/transmission.ts#enableSceneTransmission",
+        consumers: ["render_capabilities.hpp", "variant table"],
     },
     "material:pbr-linear-image-processing": {
         provenance:
@@ -1878,13 +1745,13 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "renderer:fog": {
         provenance: "src/shader/wgsl-fog.ts (scene fog state in scene-core.ts)",
-        consumers: ["features.cmake", "variant table"],
+        consumers: ["variant table"],
     },
     "renderer:clip-plane": {
         provenance:
             "src/scene/scene-ubo-extras.ts (setClipPlane and its " +
             "writeClipPlaneUbo scene-UBO contributor)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "renderer:geometry-output": {
         provenance: "src/frame-graph/geometry-renderer-task.ts",
@@ -1922,11 +1789,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "renderer:high-precision-matrix": {
         provenance: "src/math/_matrix-allocator.ts",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "renderer:floating-origin": {
         provenance: "src/large-world/floating-origin.ts",
-        consumers: ["features.cmake", "render_capabilities.hpp"],
+        consumers: ["render_capabilities.hpp"],
     },
     "browser:file": {
         provenance:
@@ -1986,7 +1853,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "image:runtime-decode": {
         provenance:
             "runtime image decoding reaches the WebP codec (image-codecs.ts)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
         applicationRealm: true,
     },
     "browser:image-bitmap": {
@@ -1998,7 +1865,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "image:packaged-bytes": {
         provenance:
             "texture-2d.ts loadTexture2D of an object URL, whose bytes the program holds; generation links the codecs of the images its packaged files and their archive members hold (image-codecs.ts)",
-        consumers: CMAKE,
+        consumers: GENERATOR,
     },
     "image:canvas-encode": {
         provenance:
@@ -2480,8 +2347,8 @@ function emitOptionRows(
             emit.standardLightLists
                 ? "a .babylon point light names included/excluded meshes"
                 : "no .babylon light names the meshes it applies to",
-            "src/loader-babylon/load-babylon.ts " +
-                "includedOnlyMeshesIds/excludedMeshesIds; the pinned engine " +
+            "src/loader-babylon/load-babylon.ts" +
+                "#includedOnlyMeshesIds/excludedMeshesIds; the pinned engine " +
                 "keeps a per-mesh light set (src/render/lights-ubo.ts) the " +
                 "Standard uniform block expresses only when an asset " +
                 "declares one",
@@ -2526,9 +2393,9 @@ function emitOptionRows(
                       "fragment(s) composed into the pin's own builder(s): " +
                       customShaderFamilies
                 : "no scene-code sprite-family custom shaders",
-            "src/sprite/sprite-custom-shader.ts makeCustomSpriteWgsl + " +
-                "src/sprite/billboard-custom-shader.ts " +
-                "makeCustomBillboardWgsl: the pin composes one custom " +
+            "src/sprite/sprite-custom-shader.ts#makeCustomSpriteWgsl + " +
+                "src/sprite/billboard-custom-shader.ts" +
+                "#makeCustomBillboardWgsl: the pin composes one custom " +
                 "module per family from the same prologue with the " +
                 "caller's fragment spliced in",
             ["deployed shaders"],
@@ -2543,7 +2410,7 @@ function emitOptionRows(
                       "fullscreen vertex stage plus the caller's fragment " +
                       "and deployed under both entry points"
                 : "no effect wrappers",
-            "src/effect/effect-renderer.ts createEffectWrapper " +
+            "src/effect/effect-renderer.ts#createEffectWrapper " +
                 "(DEFAULT_VERTEX_WGSL plus the caller's fragment); the " +
                 "emitted effect_variants.hpp carries each descriptor's " +
                 "uniform layout",
@@ -2559,7 +2426,7 @@ function emitOptionRows(
                       "the stock program deploys only if a node-particle " +
                       "bridge needs it (the bridges answer for their own " +
                       "layers from the pin's pass table)",
-            "src/sprite/sprite-pipeline.ts makeSpriteWgsl: the stock " +
+            "src/sprite/sprite-pipeline.ts#makeSpriteWgsl: the stock " +
                 "program deploys only where a plain layer draws with it; " +
                 "upstream-lower.ts ORs this option with the " +
                 "node-particle-derived plain half",
@@ -2575,7 +2442,7 @@ function emitOptionRows(
                       "the stock program deploys only if a node-particle " +
                       "system needs it (mode 4's second pass draws the " +
                       "stock program over the same instances)",
-            "src/sprite/billboard-pipeline.ts makeBillboardWgsl: the " +
+            "src/sprite/billboard-pipeline.ts#makeBillboardWgsl: the " +
                 "stock program deploys only where a plain system draws with " +
                 "it; upstream-lower.ts ORs this option with the " +
                 "node-particle-derived plain half",
@@ -2629,7 +2496,7 @@ function compositionRows(
             toneMapped.length > 0
                 ? toneMapped.map(({ reason }) => reason).join("; ")
                 : "the reached loaders leave tone mapping off",
-            "src/material/pbr/tone-mapping.ts (StandardToneMapping) via " +
+            "src/material/pbr/tone-mapping.ts#StandardToneMapping via " +
                 "src/scene/scene-image-processing.ts",
             ["variant table"],
         ),
@@ -2655,7 +2522,7 @@ function compositionRows(
                       "in one resolves the pin's own MRT arm for that task's " +
                       "attachment list"
                 : "no geometry-output tasks",
-            "src/material/pbr/pbr-geometry-output-shader.ts (attachmentExpr)",
+            "src/material/pbr/pbr-geometry-output-shader.ts#attachmentExpr",
             ["variant table"],
         ),
         row(
@@ -2672,7 +2539,7 @@ function compositionRows(
                           ),
                       ].join(", ")}`
                 : "no post-process passes",
-            "src/frame-graph/post-process-task.ts getShaderModule, over " +
+            "src/frame-graph/post-process-task.ts#getShaderModule, over " +
                 "each effect module's own _shader record",
             ["deployed shaders"],
         ),
@@ -2701,8 +2568,8 @@ function compositionRows(
                       "graph deployed under both entry points beside " +
                       "node_variants.hpp"
                 : "no node materials compile graphs",
-            "src/material/node/node-material.ts " +
-                "parseNodeMaterialFromSnippet + the pin's own " +
+            "src/material/node/node-material.ts" +
+                "#parseNodeMaterialFromSnippet + the pin's own " +
                 "node-material emitter; each module keeps the pin's own " +
                 "group scheme under the node- stems",
             ["variant table", "deployed shaders"],
@@ -2729,8 +2596,8 @@ function compositionRows(
                       "GsShaderFragment plugins into the splat module and " +
                       "ran its field-name mangler over the result"
                 : "no loadSplat call passed shader fragments",
-            "src/mesh/GaussianSplatting/gaussian-splatting-pipeline.ts " +
-                "applyGsFragments: upstream inlines its mangling table so " +
+            "src/mesh/GaussianSplatting/gaussian-splatting-pipeline.ts" +
+                "#applyGsFragments: upstream inlines its mangling table so " +
                 "a plugin-free scene tree-shakes it away, and the call " +
                 "site passing the list is the opt-in",
             ["deployed shaders"],
@@ -2761,8 +2628,8 @@ function compositionRows(
                           ", ",
                       )})`
                 : "no sprite or billboard renderer",
-            "src/sprite/sprite-pipeline.ts makeSpriteWgsl + " +
-                "src/sprite/billboard-pipeline.ts makeBillboardWgsl: the " +
+            "src/sprite/sprite-pipeline.ts#makeSpriteWgsl + " +
+                "src/sprite/billboard-pipeline.ts#makeBillboardWgsl: the " +
                 "pin's own builders, evaluated per reached " +
                 "permutation (stock, custom, uv-scroll, cutout, " +
                 "axis-locked, particle Multiply) and deployed whole; " +
@@ -2778,7 +2645,7 @@ function compositionRows(
                       "pin's fullscreen vertex stage concatenated with each " +
                       "caller's fragment, one module per descriptor"
                 : "no effect wrappers compose stages",
-            "src/effect/effect-renderer.ts createEffectWrapper: " +
+            "src/effect/effect-renderer.ts#createEffectWrapper: " +
                 "DEFAULT_VERTEX_WGSL plus the caller's fragment, in one " +
                 "module carrying both entry points",
             ["deployed shaders"],
@@ -2865,13 +2732,10 @@ function refusalRows(inputs: FeatureActivationInputs): FeatureActivationRow[] {
             `${checkedAssets}: every declared extension is either lowered ` +
                 "end to end or ignored identically by both sides",
             "src/loader-gltf/gltf-feature-registry.ts extension->module " +
-                "rows, parsed from the pin's own AST, plus the named " +
-                "pin-only loader extensions (spec-gloss, anisotropy, " +
-                "diffuse-transmission, variants -- basisu left that list " +
-                "when packaging began resolving it away); an extension the " +
-                "pinned loader implements and this port does not would " +
-                "silently render a different image, so it refuses at " +
-                "generation",
+                "rows, parsed from the pin's own AST: an extension the pinned " +
+                "loader implements and src/asset-specializer.ts does not " +
+                "support would silently render a different image, so it " +
+                "refuses at generation",
             gate,
         ),
         row(
@@ -2892,8 +2756,8 @@ function refusalRows(inputs: FeatureActivationInputs): FeatureActivationRow[] {
             `${checkedAssets}: no un-lowered occlusion/metallic-roughness ` +
                 "shape (occlusion on TEXCOORD_1 beside metallic-roughness, " +
                 "occlusion past uv2, or distinct ORM images)",
-            "src/loader-gltf/gltf-ext-orm.ts (needsOrmComposite in the " +
-                "registry): upstream composites occlusion and " +
+            "src/loader-gltf/gltf-parser.ts#needsOrmComposite selects " +
+                "src/loader-gltf/gltf-ext-orm.ts: upstream composites occlusion and " +
                 "metallic-roughness images on a canvas; the shapes this " +
                 "port does not lower refuse at generation",
             gate,
@@ -2911,7 +2775,7 @@ function refusalRows(inputs: FeatureActivationInputs): FeatureActivationRow[] {
                       (inputs.pinnedMaxLights !== undefined
                           ? ` (frozen pinned MAX_LIGHTS${maxLightsSuffix})`
                           : ""),
-            "src/loader-gltf/gltf-feature-lights-punctual.ts setMaxLights: " +
+            "src/loader-gltf/gltf-feature-lights-punctual.ts#setMaxLights: " +
                 "the pin grows MAX_LIGHTS (src/light/types.ts) at run time; " +
                 "this port freezes the constant and the native writers stop " +
                 "at it, so an asset exceeding it refuses at generation " +
@@ -2955,17 +2819,14 @@ function refusalRows(inputs: FeatureActivationInputs): FeatureActivationRow[] {
             "refusal:physics-shapes",
             "generation-refusal",
             false,
-            features.includes("physics:aggregate")
-                ? "checked: every reached physics shape names one of the " +
-                      "primitive shapes createPrimitivePhysicsShapeHandle " +
-                      "builds, or one of the two createPhysicsShape derives " +
-                      "from a mesh"
-                : "no physics shapes to check",
-            "src/physics/havok.ts createPhysicsShape: the reached slice is " +
-                "the four mesh-free primitives plus the mesh-derived " +
-                "CONVEX_HULL and MESH; CONTAINER and HEIGHTFIELD refuse at " +
-                "the intrinsic (src/compiler/intrinsics/physics.ts) rather " +
-                "than at the pin's own throw inside createPhysicsShape",
+            features.includes("physics:world")
+                ? "checked: every createPhysicsShape call names a type and " +
+                      "only the options its arm reads"
+                : "no physics world to check",
+            "src/physics/havok.ts#createPhysicsShape: a primitive takes " +
+                "parameters, CONVEX_HULL and MESH take a mesh, CONTAINER " +
+                "takes neither; an option the arm would not read refuses at " +
+                "the intrinsic (src/compiler/intrinsics/physics.ts)",
             gate,
         ),
         row(
@@ -3015,13 +2876,13 @@ function refusalRows(inputs: FeatureActivationInputs): FeatureActivationRow[] {
                       "updateSpeed 0 with a further step measured as the " +
                       "identity, and every one carries an unflipped texture"
                 : "no frozen node-particle systems to check",
-            "src/particle/particle-scene.ts registerNodeParticleSet " +
+            "src/particle/particle-scene.ts#registerNodeParticleSet " +
                 "installs the pin's per-frame animate+sync callback, which " +
                 "one frozen state answers only when a further step is the " +
                 "identity; a live set (updateSpeed != 0 or a step that " +
                 "moves particles), a texture-less system, or a " +
                 "flipped-upload texture block refuses at generation " +
-                "(src/lowering/node-particle-lowerer.ts assertBakeable)",
+                "(src/lowering/node-particle-lowerer.ts#assertBakeable)",
             gate,
         ),
         row(

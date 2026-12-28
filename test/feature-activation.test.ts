@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import type { AssetSpecializationFeatures } from "../src/asset-specializer.js";
@@ -29,6 +29,7 @@ import {
     type FeatureActivationInputs,
     type FeatureActivationRow,
 } from "../src/feature-activation.js";
+import { sharedUpstreamStore } from "../src/upstream-source.js";
 
 function specialization(
     overrides: Partial<AssetSpecializationFeatures> = {},
@@ -138,7 +139,7 @@ function metallicReflectanceMapInputs(
 ): FeatureActivationInputs {
     const sampler = `${binding}Sampler`;
     return {
-        features: ["material:metallic-reflectance"],
+        features: ["material:pbr"],
         assetJoinedFeatures: new Map(),
         specialization: specialization(),
         activation: activationPlan(),
@@ -298,7 +299,9 @@ function everythingOnInputs(): FeatureActivationInputs {
             eightInfluenceSkinning: true,
         }),
         activation: activationPlan({
-            gpuDeformation: decided("a glTF asset carries animations"),
+            gpuDeformation: decided(
+                "a glTF asset carries animations, skins or morph targets",
+            ),
             morphStorage: decided("a glTF asset runs the pinned morph feature"),
             gpuInstancing: decided("an asset uses EXT_mesh_gpu_instancing"),
             nodeVisibility: decided("an asset uses KHR_node_visibility"),
@@ -454,10 +457,8 @@ function familyInputs(): FeatureActivationInputs {
             "renderer:sprite",
             "sprite:2d",
             "sprite:billboard",
-            "sprite:custom-shader",
             "particle:node",
             "physics:world",
-            "physics:aggregate",
             "texture:compressed",
             "loader:splat",
             "material:shader",
@@ -1062,7 +1063,10 @@ test("the new families' generation refusals are inventoried", () => {
     const physics = named(rows, "refusal:physics-shapes");
     assert.equal(physics.active, false);
     assert.equal(physics.mechanism, "generation-refusal");
-    assert.match(physics.activatedBy, /^checked: every reached physics shape/);
+    assert.match(
+        physics.activatedBy,
+        /^checked: every createPhysicsShape call/,
+    );
     assert.match(physics.upstreamProvenance, /havok\.ts/);
 
     assert.match(
@@ -1074,14 +1078,14 @@ test("the new families' generation refusals are inventoried", () => {
     assert.match(liveSet.activatedBy, /^checked 1 frozen/);
     assert.match(
         liveSet.upstreamProvenance,
-        /particle-scene\.ts registerNodeParticleSet/,
+        /particle-scene\.ts#registerNodeParticleSet/,
     );
 
     // The nothing-to-check arms.
     const off = featureActivationRows(scene33Inputs());
     assert.equal(
         named(off, "refusal:physics-shapes").activatedBy,
-        "no physics shapes to check",
+        "no physics world to check",
     );
     assert.equal(
         named(off, "refusal:ktx-format").activatedBy,
@@ -1202,24 +1206,22 @@ test("every claimed reader of a runtime feature reads it", () => {
     const wrong: string[] = [];
     for (const row of rows) {
         const quoted = `"${row.name}"`;
-        // Every reached feature is listed in features.cmake; claiming it as
-        // the consumer means something past the walk tests the name.
-        const read =
-            buildReads(row.name) ||
-            readers.includes(quoted) ||
-            adaptations.includes(quoted);
+        const built = buildReads(row.name);
+        const generated =
+            readers.includes(quoted) || adaptations.includes(quoted);
         for (const consumer of row.consumers) {
             const reads =
                 consumer === "inventory"
-                    ? !read
+                    ? !built && !generated
                     : consumer === "feature macros"
                       ? featureMacrosOf(row.name).length > 0
-                      : consumer === "features.cmake" ||
-                          consumer === "vcpkg manifest"
-                        ? read
-                        : consumer === "fidelity.json"
-                          ? adaptations.includes(quoted)
-                          : readers.includes(quoted);
+                      : consumer === "features.cmake"
+                        ? built
+                        : consumer === "generator"
+                          ? generated && !built
+                          : consumer === "fidelity.json"
+                            ? adaptations.includes(quoted)
+                            : readers.includes(quoted);
             if (!reads) wrong.push(`${row.name} claims '${consumer}'`);
         }
     }
@@ -1228,6 +1230,42 @@ test("every claimed reader of a runtime feature reads it", () => {
         [],
         "name the reader that tests each feature, or label it inventory",
     );
+});
+
+test("every provenance names files and symbols that exist", () => {
+    const store = sharedUpstreamStore();
+    const sources = new Map<string, string | undefined>();
+    // A pinned file, or one of this repository's the text names beside it.
+    const sourceOf = (path: string): string | undefined => {
+        if (!sources.has(path))
+            sources.set(
+                path,
+                store.hasSource(path)
+                    ? store.getSource(path)
+                    : existsSync(path)
+                      ? readFileSync(path, "utf8")
+                      : undefined,
+            );
+        return sources.get(path);
+    };
+    const wrong: string[] = [];
+    for (const { name, upstreamProvenance } of featureActivationRows(
+        everythingOnInputs(),
+    ))
+        // `path#symbol`, or a camel-case name right after the path.
+        for (const [, path, mark, symbol] of upstreamProvenance.matchAll(
+            /(src\/[\w./-]+?\.ts)(?:(#| \(?)([A-Za-z_$][\w$]*))?/g,
+        )) {
+            const source = sourceOf(path!);
+            if (source === undefined) wrong.push(`${name}: no file ${path}`);
+            else if (
+                symbol !== undefined &&
+                (mark === "#" || /[a-z0-9][A-Z]/.test(symbol)) &&
+                !source.split(/[^\w$]+/).includes(symbol)
+            )
+                wrong.push(`${name}: no ${symbol} in ${path}`);
+        }
+    assert.deepEqual(wrong, []);
 });
 
 test("tone-mapping states are the ones the pinned loaders write", () => {

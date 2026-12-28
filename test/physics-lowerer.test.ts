@@ -24,7 +24,7 @@ import { pinnedError } from "./pinned-errors.js";
  * declaration and hands back a plausible number.
  */
 
-/** The plain tree: `physics:world` and `physics:aggregate` alone. */
+/** The plain tree: `physics:world` alone. */
 const lowered = new PhysicsLowerer(new LoweringContext()).lowerPhysics();
 
 /**

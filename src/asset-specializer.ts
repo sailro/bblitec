@@ -210,8 +210,8 @@ function renderItemSpecializations(
  * implements that is absent here must fail generation, because the pin would
  * change the material or geometry it builds and ignoring the extension
  * renders a plausible wrong image rather than an error —
- * `KHR_materials_pbrSpecularGlossiness` composes a spec-gloss fragment
- * upstream and the metallic-roughness one here. An extension NEITHER side
+ * a missing `KHR_materials_pbrSpecularGlossiness` would compose the
+ * metallic-roughness fragment. An extension NEITHER side
  * implements passes: both ignore it identically, so rendering agrees.
  */
 const supportedExtensions = new Set<string>([
@@ -274,7 +274,7 @@ const metadataExtensions = new Set<string>(["KHR_xmp", "KHR_xmp_json_ld"]);
 /**
  * Fails generation for asset content the pinned loader implements and this
  * port does not, instead of shipping a binary that renders a plausible wrong
- * image (unhandled extensions, eight-influence skinning) or throws while
+ * image (unhandled extensions) or throws while
  * loading (an unresolved sparse accessor, the un-lowered ORM shapes; packaging
  * refuses the images `gltf-ext-orm.ts` composites, as it runs that module). The load-time
  * checks stay in the generated loader as defense for `BBLITE_ASSET_DIR`
@@ -318,9 +318,7 @@ function refuseUnsupportedGltf(
     // the pinned loader also ignores (TEXCOORD_2 and above — `wrapTexCoord`
     // stamps only `_texCoord: 1` — or a vendor-custom name) is ignored by
     // both sides identically, so rendering agrees. Scene 176's asset carries
-    // a TEXCOORD_2 nothing samples on either side. The one attribute pair
-    // the pin reads and this port does not — JOINTS_1/WEIGHTS_1 — is
-    // recorded by the packaged skeleton when the pin creates both extra buffers.
+    // a TEXCOORD_2 nothing samples on either side.
 
     // Packaging runs the pin's own `gltf-feature-sparse` preParse over every
     // asset (compressed-geometry.ts), which materializes each sparse accessor
@@ -614,7 +612,7 @@ export interface AssetSpecializationFeatures {
     animationPointerMaterials: boolean;
     assetTransmission: boolean;
     gpuInstancing: boolean;
-    /** Any asset carries JOINTS_1/WEIGHTS_1 the pin would skin and this port truncates. */
+    /** Any asset carries JOINTS_1/WEIGHTS_1: all eight influences skin, and GPU picking reads the first four. */
     eightInfluenceSkinning: boolean;
     /** Any asset carries transcoded KHR_texture_basisu images. */
     compressedImages: boolean;

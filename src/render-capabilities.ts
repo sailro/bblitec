@@ -147,9 +147,9 @@ export function renderCapabilities(
             inactive:
                 "no scene transmission and no composed refraction fragment",
             provenance:
-                "src/frame-graph/transmission.ts enableSceneTransmission, which " +
-                "src/material/pbr/pbr-transmission-ext.ts " +
-                "registerPbrTransmission also reaches for a material " +
+                "src/frame-graph/transmission.ts#enableSceneTransmission, which " +
+                "src/material/pbr/pbr-transmission-ext.ts" +
+                "#registerPbrTransmission also reaches for a material " +
                 "setPbrTransmission made transmissive (the glTF " +
                 "KHR_materials_transmission handler calls the same setter); " +
                 "the refraction fragment it registers is read off the " +
@@ -305,7 +305,7 @@ export function renderCapabilities(
             ],
             inactive: "no thin-instance colour stream",
             provenance:
-                "src/mesh/thin-instance.ts setThinInstanceColors: the pin " +
+                "src/mesh/thin-instance.ts#setThinInstanceColors: the pin " +
                 "appends its own per-instance colour lane to the instance " +
                 "layout when a material reads it",
         }),
@@ -343,7 +343,7 @@ export function renderCapabilities(
             ],
             inactive: "no baked mesh carries per-instance params",
             provenance:
-                "src/vat/vat-baker.ts setInstances: the per-instance params " +
+                "src/vat/vat-baker.ts#setInstances: the per-instance params " +
                 "texture the instanced VAT vertex variant reads. The " +
                 "variant itself is selected by MSH_HAS_THIN_INSTANCES, " +
                 "which vat-fragment.ts tests -- this gate is the texture, " +
@@ -493,9 +493,9 @@ export function renderCapabilities(
             provenance:
                 "src/loader-gltf/gltf-ext-spec-gloss.ts (registry row " +
                 "KHR_materials_pbrSpecularGlossiness) stamps " +
-                "specGlossTexture; src/material/pbr/pbr-material.ts " +
-                "_computePbrMaterialFeatures sets PBR_HAS_SPEC_GLOSS from it, " +
-                "pbr-compose.ts _pbrLazyWgslNeeds supplies the spec-gloss " +
+                "specGlossTexture; src/material/pbr/pbr-flags.ts" +
+                "#_computePbrMaterialFeatures sets PBR_HAS_SPEC_GLOSS from it, " +
+                "src/material/pbr/pbr-compose.ts#_pbrLazyWgslNeeds supplies the spec-gloss " +
                 "WGSL for that bit and pbr-template.ts binds the pair; the " +
                 "workflow replacement has no scene half",
             readers: ["material_texture_slots.hpp", "variant table"],
@@ -515,8 +515,8 @@ export function renderCapabilities(
                 "src/material/pbr/pbr-template-ext.ts: a dedicated occlusion " +
                 "texture pair sampled at uv2 when the uv2 mask carries " +
                 "_hasOcclusionUv2 (occlusionTexture.texCoord === 1, " +
-                "stamped by src/loader-gltf/gltf-material.ts " +
-                "assemblePbrPropsExt)",
+                "stamped by src/loader-gltf/gltf-pbr-builder-ext.ts" +
+                "#assemblePbrPropsExt)",
             readers: ["material_texture_slots.hpp", "variant table"],
         }),
         capability({
@@ -570,8 +570,8 @@ export function renderCapabilities(
             ],
             inactive: "no composed variant composes parallax occlusion",
             provenance:
-                "src/material/pbr/fragments/parallax-occlusion-fragment.ts " +
-                "pbrParallaxOcclusionExt and src/material/standard/fragments/" +
+                "src/material/pbr/fragments/parallax-occlusion-fragment.ts" +
+                "#pbrParallaxOcclusionExt and src/material/standard/fragments/" +
                 "std-parallax-occlusion-fragment.ts stdParallaxOcclusionExt " +
                 "compose the marching for a material whose " +
                 "src/material/parallax/parallax-occlusion.ts props name a " +
@@ -741,7 +741,7 @@ export function renderCapabilities(
                 ? "reached post-process but no composite is the TAA task"
                 : "not reached",
             provenance:
-                "src/frame-graph/taa-post-process.ts createTaaPostProcessTask: " +
+                "src/post-process/taa.ts#createTaaPostProcessTask: " +
                 "the lowered post-process header carries the jitter, " +
                 "history and scene-UBO blocks only for a scene composing " +
                 "the TAA composite",
@@ -914,10 +914,10 @@ export function renderCapabilities(
                 ? "reached enableStandardSkeleton but composes no Standard variant"
                 : "not reached",
             provenance:
-                "src/material/standard/fragments/std-skeleton-fragment.ts " +
-                "stdSkeletonExt, registered by " +
-                "src/material/standard/enable-standard-mesh-features.ts " +
-                "enableStandardSkeleton",
+                "src/material/standard/fragments/std-skeleton-fragment.ts" +
+                "#stdSkeletonExt, registered by " +
+                "src/material/standard/enable-standard-mesh-features.ts" +
+                "#enableStandardSkeleton",
             readers: ["standard_variants.hpp"],
         }),
         capability({
@@ -930,8 +930,8 @@ export function renderCapabilities(
             ],
             inactive: "not reached",
             provenance:
-                "src/material/standard/standard-renderable.ts " +
-                "buildStandardMeshRenderables colour alpha: hasVertexAlpha " +
+                "src/material/standard/standard-renderable.ts" +
+                "#buildStandardMeshRenderables colour alpha: hasVertexAlpha " +
                 "adds VERTEX_ALPHA | MATERIAL_ALPHA_BLEND to the feature " +
                 "word",
             readers: ["renderer_plan.hpp"],
@@ -951,8 +951,8 @@ export function renderCapabilities(
             inactive: "no node materials compile graphs",
             provenance:
                 "the pin's own node-material emitter " +
-                "(src/material/node/node-material.ts " +
-                "parseNodeMaterialFromSnippet), one module per graph, " +
+                "(src/material/node/node-material.ts" +
+                "#parseNodeMaterialFromSnippet), one module per graph, " +
                 "emitted as node_variants.hpp beside the two stages each " +
                 "deploys",
             readers: ["variant table"],
@@ -980,8 +980,8 @@ export function renderCapabilities(
                     : "no node materials compile graphs",
             provenance:
                 "the pin's own node geometry view " +
-                "(src/material/node/node-geometry-view.ts " +
-                "createNodeGeometryMaterialView, and " +
+                "(src/material/node/node-geometry-view.ts" +
+                "#createNodeGeometryMaterialView, and " +
                 "node-geometry-renderable.ts ensureGeometryResources / " +
                 "ensureGeometryCompile), one module per (graph, task), " +
                 "emitted into node_variants.hpp beside the colour view",
