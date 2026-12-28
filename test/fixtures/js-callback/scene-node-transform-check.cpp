@@ -7,7 +7,9 @@ namespace bbl {
 static int mesh_dirty = 0, node_dirty = 0, asset_writes = 0;
 static AssetRecord asset_root;
 void node_trs_written(Engine&, MeshHandle) { ++mesh_dirty; }
-Vec3d node_rotation(const Engine& e, MeshHandle h) { return upstream::rotation_of(e.meshes[h.value]); }
+Vec3d node_rotation(const Engine& e, MeshHandle h) {
+    return upstream::rotation_of(e.meshes[h.value]);
+}
 Vec3d node_rotation(const Engine& e, TransformNodeHandle h) {
     return upstream::rotation_of(e.transform_nodes[h.value]);
 }
