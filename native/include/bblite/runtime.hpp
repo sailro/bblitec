@@ -3408,19 +3408,6 @@ struct ModelVertex {
     Vec4 weights1{};
 };
 
-// The flattened line-system geometry `createLineSystemData` produces: the
-// concatenated points, one zero normal triple per vertex (the shared mesh
-// uploader requires the buffer; the line shader binds no normal), the
-// segment index pairs, the optional per-point RGBA, and the per-polyline
-// point counts a later `updateLineSystem` validates against.
-struct LineSystemData {
-    std::vector<float> positions;
-    std::vector<float> normals;
-    std::vector<std::uint32_t> indices;
-    std::vector<float> colors;
-    std::vector<std::uint32_t> line_point_counts;
-};
-
 /**
  * A primitive's own topology, as the pin's own index
  * (`pbr-primitive-topology.ts`: 1 points, 2 lines, 3 line-strip).
@@ -4009,13 +3996,8 @@ struct MeshRecord {
     // over every instance. `enableThinInstanceWorldBounds` installs it, which
     // only the glTF GPU-instancing feature calls, on every mesh it instances.
     bool thin_instance_world_bounds = false;
-    // `Mesh._linePointCounts`: the polyline sizes a line system was built
-    // from, kept because `updateLineSystem` refuses a changed connectivity
-    // rather than rewriting a mesh whose segments moved. The flag beside it
-    // is the pin's own `mesh._gpu.colorBuffer` test: an update cannot give
-    // a line system colours it was not created with.
-    std::vector<std::uint32_t> line_point_counts;
-    bool line_has_colors = false;
+    /** `Mesh._linePointCounts`: the polyline sizes a line system was built from. */
+    js::Nullable<js::U32Array> line_point_counts;
     std::array<float, 4> morph_weights{};
     // Uncapped weights for the storage-buffer morph path; versioned so
     // PAL re-uploads only when the animation evaluator writes them.
@@ -10406,20 +10388,13 @@ inline void refresh_world_matrix_providers(Engine& engine) {
 }
 /** Install a mesh quaternion as its rotation source of truth. */
 void set_mesh_rotation_quaternion(Engine& engine, MeshHandle mesh, Vec4 quaternion);
-void flatten_line_attributes(const std::vector<std::vector<Vec3>>& lines,
-                             const std::vector<std::vector<Vec4>>& colors, std::size_t vertex_count,
-                             std::vector<float>& positions, std::vector<float>& out_colors,
-                             std::vector<std::uint32_t>* line_point_counts,
-                             std::vector<std::uint32_t>* indices);
-LineSystemData create_line_system_data(const std::vector<std::vector<Vec3>>& lines,
-                                       const std::vector<std::vector<Vec4>>& colors);
 MeshHandle create_line_system(Engine& engine, const std::string& name,
                               const std::vector<std::vector<Vec3>>& lines,
-                              const std::vector<std::vector<Vec4>>& colors,
+                              const std::optional<std::vector<std::vector<Vec4>>>& colors,
                               MaterialHandle material);
 void update_line_system(Engine& engine, MeshHandle mesh,
                         const std::vector<std::vector<Vec3>>& lines,
-                        const std::vector<std::vector<Vec4>>& colors);
+                        const std::optional<std::vector<std::vector<Vec4>>>& colors);
 /**
  * One glTF file, defined by the generated loader: `read_gltf` reads and parses
  * it and `prepare_gltf` decodes ahead what writes no engine record, neither

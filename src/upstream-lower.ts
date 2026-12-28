@@ -2246,7 +2246,9 @@ ${lowerThinInstanceSync(context)}
         );
         this.emitMeshFactories(features, factories, generated);
         emitReached("upstream/src/mesh_lines.cpp", () =>
-            new LineLowerer(context).lowerLineSystem(),
+            new LineLowerer(context).lowerLineSystem({
+                update: features.includes("mesh:update-attributes"),
+            }),
         );
         // The rigid-body family. Everything emitted is `havok.ts`'s own
         // semantics; the solver behind it is the PAL's, which is the seam

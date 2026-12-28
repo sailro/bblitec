@@ -8774,7 +8774,12 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** Its rows, which generation knows, are the engine reach's (`lineSystemUpdateCpp`). */
     updateLineSystem: {
-        features: ["mesh:lines", "material:shader", "renderer:scene"],
+        features: [
+            "mesh:lines",
+            "mesh:update-attributes",
+            "material:shader",
+            "renderer:scene",
+        ],
         parameters: [handle("engine"), handle("mesh"), { kind: "absorbed" }],
         required: 3,
         spellNoEngine: () => "",
