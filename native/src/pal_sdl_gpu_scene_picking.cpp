@@ -476,13 +476,8 @@ void record_pick_program(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPU
 #endif
 #if BBLITE_VAT_PICKING
         if (candidate.vat >= 0 && name == "vatInstanceStorage" && record.vat.instance_storage) {
-            const StorageBufferHandle handle = *record.vat.instance_storage;
-            if (handle.value >= state.storage_buffers.size())
-                return nullptr;
-            if (handle_at(state.storage_buffers, handle).lost &&
-                engine.assert_storage_buffer_handle)
-                engine.assert_storage_buffer_handle(engine, handle.value);
-            return handle_at(state.storage_buffers, handle).buffer;
+            return bound_storage_buffer(engine, state.storage_buffers,
+                                        *record.vat.instance_storage);
         }
 #endif
         return rule_buffer(name, slot);

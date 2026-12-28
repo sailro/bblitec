@@ -243,6 +243,26 @@ Shared* retain_composed_material_textures(std::vector<std::unique_ptr<Shared>>& 
 }
 
 /**
+ * `handle`'s buffer in a backend's `stored` records, or null when it has none
+ * yet. A handle whose allocation a device loss dropped, or whose slot holds a
+ * later buffer, reports the pin's `_getStorageBufferHandle` error.
+ */
+template <class Stored>
+[[nodiscard]] auto bound_storage_buffer(const Engine& engine, const std::vector<Stored>& stored,
+                                        const StorageBufferHandle& handle)
+    -> decltype(Stored::buffer) {
+    if (handle.value >= stored.size())
+        return nullptr;
+    const Stored& entry = stored[handle.value];
+    const bool live = handle_find(engine.storage_buffers, handle) != nullptr;
+    if ((entry.lost || !live) && engine.assert_storage_buffer_handle)
+        engine.assert_storage_buffer_handle(engine, handle);
+    if (!live)
+        throw std::runtime_error("Cannot bind a disposed storage buffer.");
+    return entry.buffer;
+}
+
+/**
  * The table row serving one of the pin's own binding names, or nullptr.
  *
  * The names are Babylon's, the rows are generated, and this is where the

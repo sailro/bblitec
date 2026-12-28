@@ -699,13 +699,8 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
                     }
 #endif
                     if (name == "vatInstanceStorage" && record.vat.instance_storage) {
-                        const StorageBufferHandle handle = *record.vat.instance_storage;
-                        if (handle.value >= state.shader_storage_buffers.size())
-                            return false;
-                        if (handle_at(state.shader_storage_buffers, handle).lost &&
-                            engine.assert_storage_buffer_handle)
-                            engine.assert_storage_buffer_handle(engine, handle.value);
-                        entry.buffer = handle_at(state.shader_storage_buffers, handle).buffer;
+                        entry.buffer = bound_storage_buffer(engine, state.shader_storage_buffers,
+                                                            *record.vat.instance_storage);
                         entry.size = WGPU_WHOLE_SIZE;
                         return entry.buffer != nullptr;
                     }

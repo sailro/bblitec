@@ -339,18 +339,15 @@ DawnShaderBindings& shader_bindings_for(DawnState& state, [[maybe_unused]] const
                         info.name + "'.")
                            .c_str());
         }
-        const StorageBufferHandle handle = owner.material.shader_storage_buffers[owner.slot];
-        if (handle.value < state.shader_storage_buffers.size() &&
-            handle_at(state.shader_storage_buffers, handle).lost &&
-            engine.assert_storage_buffer_handle)
-            engine.assert_storage_buffer_handle(engine, handle.value);
-        if (handle.value >= state.shader_storage_buffers.size() ||
-            !handle_at(state.shader_storage_buffers, handle).buffer) {
+        const WGPUBuffer buffer =
+            bound_storage_buffer(engine, state.shader_storage_buffers,
+                                 owner.material.shader_storage_buffers[owner.slot]);
+        if (!buffer) {
             dawn_error((std::string("Shader material storage buffer '") +
                         info.storage_buffers[declared_slot].name + "' is not ready.")
                            .c_str());
         }
-        return handle_at(state.shader_storage_buffers, handle).buffer;
+        return buffer;
     };
 
     if (info.vertex.present && !bindings.scene) {

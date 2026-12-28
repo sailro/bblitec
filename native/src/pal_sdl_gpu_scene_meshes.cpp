@@ -270,13 +270,8 @@ SDL_GPUBuffer* shader_storage_buffer_at(GpuState& state, const Engine& engine,
                                          static_cast<std::uint32_t>(declared_slot));
     if (owner.slot >= owner.material.shader_storage_buffers.size())
         return nullptr;
-    const StorageBufferHandle handle = owner.material.shader_storage_buffers[owner.slot];
-    if (handle.value < state.storage_buffers.size() &&
-        handle_at(state.storage_buffers, handle).lost && engine.assert_storage_buffer_handle)
-        engine.assert_storage_buffer_handle(engine, handle.value);
-    return handle.value < state.storage_buffers.size()
-               ? handle_at(state.storage_buffers, handle).buffer
-               : nullptr;
+    return bound_storage_buffer(engine, state.storage_buffers,
+                                owner.material.shader_storage_buffers[owner.slot]);
 }
 
 SDL_GPUBuffer* shader_storage_buffer(GpuState& state, const Engine& engine,
