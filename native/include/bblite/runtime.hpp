@@ -10583,12 +10583,8 @@ ShaderSlotOwner<Record> shader_slot_owner(EngineRef& engine, Record& material,
 inline bool shader_slot_binds_per_draw(const MaterialRecord& owner, std::size_t slot) {
     if (slot < owner.shader_render_textures.size() && owner.shader_render_textures[slot])
         return true;
-#if BBLITE_SHADOWS_CSM
     return slot < owner.shader_csm_textures.size() &&
            owner.shader_csm_textures[slot].value != invalid_handle;
-#else
-    return false;
-#endif
 }
 
 /**
