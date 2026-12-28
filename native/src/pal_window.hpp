@@ -55,6 +55,15 @@ inline double dom_wheel_delta(const SDL_MouseWheelEvent& event, DomWheelAxis axi
            browser_pixels_per_scroll_increment;
 }
 
+/** Translate SDL's button masks to PointerEvent.buttons. */
+inline double dom_mouse_buttons(SDL_MouseButtonFlags pressed) {
+    return ((pressed & SDL_BUTTON_LMASK) != 0 ? 1.0 : 0.0) +
+           ((pressed & SDL_BUTTON_RMASK) != 0 ? 2.0 : 0.0) +
+           ((pressed & SDL_BUTTON_MMASK) != 0 ? 4.0 : 0.0) +
+           ((pressed & SDL_BUTTON_X1MASK) != 0 ? 8.0 : 0.0) +
+           ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0);
+}
+
 class SdlWindowRun;
 // SDL rendering is thread-affine. Keep this PAL-only context off the public,
 // backend-neutral Engine record; nested runs restore their caller's context.

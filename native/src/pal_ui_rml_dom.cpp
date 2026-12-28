@@ -2,6 +2,7 @@
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
 #include "pal_ui_rml_internal.hpp"
+#include "pal_html_fragment.hpp"
 #include "pal_input_focus.hpp"
 
 namespace bbl {
@@ -220,10 +221,16 @@ UiElementRef ui_create_compiled_script(Engine& engine) {
     return handle;
 }
 
+namespace {
+bool is_retained_svg_tag(std::string_view tag) {
+    return tag == "svg" || tag == "path" || tag == "rect" || tag == "circle" || tag == "line" ||
+           tag == "ellipse" || tag == "polyline" || tag == "polygon" || tag == "text" ||
+           tag == "textPath" || tag == "image";
+}
+} // namespace
+
 UiElementRef ui_create_svg_element(Engine& engine, std::string_view tag) {
-    if (tag != "svg" && tag != "path" && tag != "rect" && tag != "circle" && tag != "line" &&
-        tag != "ellipse" && tag != "polyline" && tag != "polygon" && tag != "text" &&
-        tag != "textPath" && tag != "image")
+    if (!is_retained_svg_tag(tag))
         throw std::runtime_error("Unsupported retained SVG tag.");
     const auto handle = ui_create_element(engine, tag);
     ui_element(engine, handle).svg_namespace = true;
@@ -748,8 +755,6 @@ void normalize_select_selection(Engine& engine, UiElementHandle parent, UiElemen
     UiElementHandle first;
     for (const auto& child : ui_element(engine, parent).children) {
         const auto& option = ui_element(engine, child);
-        if (option.tag != "option")
-            throw std::runtime_error("Native select supports direct option children.");
         if (first.value == invalid_handle && !option.attributes.contains("disabled"))
             first = child;
         if (ui_get_selected(engine, child) && preferred.value == invalid_handle)
@@ -852,90 +857,10 @@ void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string marku
     mark_ui_record_changed(engine, element);
 }
 
-namespace {
-
-std::string decode_html_entities(std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (std::size_t i = 0; i < input.size();) {
-        if (input[i] != '&') {
-            out.push_back(input[i++]);
-            continue;
-        }
-        const auto semi = input.find(';', i + 1);
-        if (semi == std::string_view::npos || semi - i > 12) {
-            out.push_back(input[i++]);
-            continue;
-        }
-        const std::string_view ent = input.substr(i + 1, semi - i - 1);
-        if (ent == "amp") {
-            out.push_back('&');
-        } else if (ent == "lt") {
-            out.push_back('<');
-        } else if (ent == "gt") {
-            out.push_back('>');
-        } else if (ent == "quot") {
-            out.push_back('"');
-        } else if (ent == "apos") {
-            out.push_back('\'');
-        } else if (const std::string_view named = pal::ui_named_html_entity(ent); !named.empty()) {
-            out.append(named);
-        } else if (ent.size() >= 2 && ent[0] == '#') {
-            std::uint32_t cp = 0;
-            bool ok = false;
-            if (ent[1] == 'x' || ent[1] == 'X') {
-                ok = ent.size() > 2;
-                for (std::size_t k = 2; ok && k < ent.size(); ++k) {
-                    const char c = ent[k];
-                    if (c >= '0' && c <= '9')
-                        cp = (cp << 4) | static_cast<std::uint32_t>(c - '0');
-                    else if (c >= 'a' && c <= 'f')
-                        cp = (cp << 4) | static_cast<std::uint32_t>(10 + c - 'a');
-                    else if (c >= 'A' && c <= 'F')
-                        cp = (cp << 4) | static_cast<std::uint32_t>(10 + c - 'A');
-                    else
-                        ok = false;
-                }
-            } else {
-                ok = true;
-                for (std::size_t k = 1; ok && k < ent.size(); ++k) {
-                    const char c = ent[k];
-                    if (c >= '0' && c <= '9')
-                        cp = cp * 10u + static_cast<std::uint32_t>(c - '0');
-                    else
-                        ok = false;
-                }
-            }
-            if (ok && cp > 0 && cp <= 0x10FFFFu) {
-                js::unicode_case::append_utf8(out, static_cast<char32_t>(cp));
-            } else {
-                out.append(input.substr(i, semi - i + 1));
-            }
-        } else {
-            out.append(input.substr(i, semi - i + 1));
-        }
-        i = semi + 1;
-    }
-    return out;
-}
-
-bool is_html_void_tag(std::string_view lower_tag) {
-    return lower_tag == "area" || lower_tag == "base" || lower_tag == "br" || lower_tag == "col" ||
-           lower_tag == "embed" || lower_tag == "hr" || lower_tag == "img" ||
-           lower_tag == "input" || lower_tag == "link" || lower_tag == "meta" ||
-           lower_tag == "param" || lower_tag == "source" || lower_tag == "track" ||
-           lower_tag == "wbr";
-}
-
-bool is_retained_svg_tag(std::string_view tag) {
-    return tag == "svg" || tag == "path" || tag == "rect" || tag == "circle" || tag == "line" ||
-           tag == "ellipse" || tag == "polyline" || tag == "polygon" || tag == "text" ||
-           tag == "textPath" || tag == "image";
-}
-
-} // namespace
-
 void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view html) {
+    const auto& host = ui_element(engine, element);
+    const auto nodes =
+        pal::HtmlFragmentParser::parse(html, host.tag, host.svg_namespace || host.tag == "svg");
     {
         UiElementRecord& record = ui_element(engine, element);
         (void)ui_prepare_content_replacement(engine, record);
@@ -945,145 +870,37 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
         record.text.clear();
         mark_ui_record_changed(engine, element);
     }
-    if (html.empty())
-        return;
-
-    struct Frame {
-        UiElementHandle handle;
-        std::string lower_tag;
-        bool svg = false;
-    };
-    const auto& root_rec = ui_element(engine, element);
-    std::vector<Frame> stack;
-    stack.push_back(
-        {element, js::string_lower(root_rec.tag), root_rec.svg_namespace || root_rec.tag == "svg"});
-
-    std::size_t pos = 0;
-    const std::size_t n = html.size();
-    while (pos < n) {
-        const auto lt = html.find('<', pos);
-        if (lt == std::string_view::npos) {
-            const std::string text = decode_html_entities(html.substr(pos));
-            if (!text.empty())
-                ui_append_text(engine, stack.back().handle, text);
-            break;
-        }
-        if (lt > pos) {
-            const std::string text = decode_html_entities(html.substr(pos, lt - pos));
-            if (!text.empty())
-                ui_append_text(engine, stack.back().handle, text);
-        }
-        if (html.substr(lt).starts_with("<!--")) {
-            const auto end = html.find("-->", lt + 4);
-            ui_element(engine, stack.back().handle).omits_comments = true;
-            pos = end == std::string_view::npos ? n : end + 3;
-            continue;
-        }
-        if (lt + 1 < n && html[lt + 1] == '/') {
-            const auto gt = html.find('>', lt + 2);
-            if (gt == std::string_view::npos)
-                break;
-            std::string_view raw_close = html.substr(lt + 2, gt - (lt + 2));
-            while (!raw_close.empty() && (raw_close.back() == ' ' || raw_close.back() == '\t' ||
-                                          raw_close.back() == '\n' || raw_close.back() == '\r'))
-                raw_close.remove_suffix(1);
-            const std::string close_tag = js::string_lower(std::string(raw_close));
-            for (std::size_t k = stack.size(); k > 1; --k) {
-                if (stack[k - 1].lower_tag == close_tag) {
-                    stack.resize(k - 1);
-                    break;
-                }
-            }
-            pos = gt + 1;
-            continue;
-        }
-        // Opening tag
-        std::size_t cur = lt + 1;
-        while (cur < n &&
-               (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' || html[cur] == '\r'))
-            ++cur;
-        const std::size_t name_start = cur;
-        while (cur < n && html[cur] != ' ' && html[cur] != '\t' && html[cur] != '\n' &&
-               html[cur] != '\r' && html[cur] != '/' && html[cur] != '>')
-            ++cur;
-        if (cur == name_start) {
-            pos = lt + 1;
-            continue;
-        }
-        const std::string_view raw_tag = html.substr(name_start, cur - name_start);
-        const std::string lower_tag = js::string_lower(std::string(raw_tag));
-        const bool child_svg = stack.back().svg || lower_tag == "svg";
-        std::string svg_tag = lower_tag == "textpath" ? std::string("textPath") : lower_tag;
-        UiElementRef child;
-        if (child_svg && is_retained_svg_tag(svg_tag)) {
-#if !BBLITE_UI_INLINE_SVG
-            throw std::runtime_error("innerHTML holds SVG no markup text of the program writes.");
-#endif
-            child = ui_create_svg_element(engine, svg_tag);
-        } else {
-            child = ui_create_element(engine, lower_tag);
-            if (child_svg)
-                ui_element(engine, child).svg_namespace = true;
-        }
-        bool self_closing = false;
-        while (cur < n) {
-            while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
-                               html[cur] == '\r'))
-                ++cur;
-            if (cur >= n)
-                break;
-            if (html[cur] == '>') {
-                ++cur;
-                break;
-            }
-            if (html[cur] == '/' && cur + 1 < n && html[cur + 1] == '>') {
-                self_closing = true;
-                cur += 2;
-                break;
-            }
-            const std::size_t a_start = cur;
-            while (cur < n && html[cur] != '=' && html[cur] != ' ' && html[cur] != '\t' &&
-                   html[cur] != '\n' && html[cur] != '\r' && html[cur] != '/' && html[cur] != '>')
-                ++cur;
-            if (cur == a_start) {
-                ++cur;
+    const auto fill = [&](const auto& self, UiElementHandle parent,
+                          const pal::HtmlNode& node) -> void {
+        if (node.comments)
+            ui_element(engine, parent).omits_comments = true;
+        for (const std::size_t index : node.children) {
+            const pal::HtmlNode& source = nodes[index];
+            if (source.tag.empty()) {
+                ui_append_text(engine, parent, source.text);
                 continue;
             }
-            const std::string_view raw_attr = html.substr(a_start, cur - a_start);
-            const std::string attr_name =
-                child_svg ? std::string(raw_attr) : js::string_lower(std::string(raw_attr));
-            std::string attr_val;
-            while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
-                               html[cur] == '\r'))
-                ++cur;
-            if (cur < n && html[cur] == '=') {
-                ++cur;
-                while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
-                                   html[cur] == '\r'))
-                    ++cur;
-                if (cur < n && (html[cur] == '"' || html[cur] == '\'')) {
-                    const char quote = html[cur++];
-                    const std::size_t v_start = cur;
-                    while (cur < n && html[cur] != quote)
-                        ++cur;
-                    attr_val = decode_html_entities(html.substr(v_start, cur - v_start));
-                    if (cur < n)
-                        ++cur;
-                } else {
-                    const std::size_t v_start = cur;
-                    while (cur < n && html[cur] != ' ' && html[cur] != '\t' && html[cur] != '\n' &&
-                           html[cur] != '\r' && html[cur] != '>')
-                        ++cur;
-                    attr_val = decode_html_entities(html.substr(v_start, cur - v_start));
-                }
+            UiElementRef child;
+            if (source.svg && is_retained_svg_tag(source.tag)) {
+#if !BBLITE_UI_INLINE_SVG
+                throw std::runtime_error(
+                    "innerHTML holds SVG no markup text of the program writes.");
+#endif
+                child = ui_create_svg_element(engine, source.tag);
+            } else {
+                child = ui_create_element(engine, source.tag);
+                ui_element(engine, child).svg_namespace = source.svg;
             }
-            ui_set_attribute(engine, child, attr_name, std::move(attr_val));
+            // The scripts of parsed markup never run.
+            if (source.tag == "script")
+                ui_element(engine, child).script_started = true;
+            for (const auto& [name, value] : source.attributes)
+                ui_set_attribute(engine, child, name, value);
+            static_cast<void>(ui_append_child(engine, parent, child));
+            self(self, child, source);
         }
-        (void)ui_append_child(engine, stack.back().handle, child);
-        if (!self_closing && (child_svg || !is_html_void_tag(lower_tag)))
-            stack.push_back({child, lower_tag, child_svg});
-        pos = cur;
-    }
+    };
+    fill(fill, element, nodes.front());
 }
 
 namespace {
@@ -1582,6 +1399,16 @@ std::string ui_tag_name(Engine& engine, UiElementHandle element) {
     return ui_element(engine, element).tag;
 }
 
+std::string ui_upper_tag_name(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    std::string name = record.tag;
+    if (!record.svg_namespace && name != "#text")
+        for (char& character : name)
+            if (character >= 'a' && character <= 'z')
+                character = static_cast<char>(character - 'a' + 'A');
+    return name;
+}
+
 void ui_set_declared_attribute(Engine& engine, UiElementHandle element,
                                std::initializer_list<std::string_view> tags,
                                std::string_view property, std::string name, std::string value) {
@@ -1593,6 +1420,34 @@ void ui_set_declared_attribute(Engine& engine, UiElementHandle element,
                                      "NotSupportedError");
     ui_set_attribute(engine, element, std::move(name), std::move(value));
 }
+
+namespace {
+#if BBLITE_WORKERS
+void drop_image_request(UiElementRecord& record) {
+    if (record.image_request)
+        record.image_request->invalidated = true;
+    record.image_request.reset();
+}
+#endif
+
+/** Writing `src` on an image or a video loads it, the value it already had included. */
+void load_written_source(Engine& engine, UiElementHandle element, std::string_view attribute) {
+#if BBLITE_WORKERS
+    UiElementRecord& record = ui_element(engine, element);
+    if (attribute != "src" || record.svg_namespace)
+        return;
+    if (record.tag == "img") {
+        drop_image_request(record);
+        static_cast<void>(image_request(engine, element, true));
+    } else if (record.tag == "video")
+        ui_video_load(engine, element);
+#else
+    static_cast<void>(engine);
+    static_cast<void>(element);
+    static_cast<void>(attribute);
+#endif
+}
+} // namespace
 
 void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
                       std::string value) {
@@ -1618,10 +1473,10 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
     if (existing != record.attributes.end() && existing->second == value && !replaces_style) {
         if (engine.ui_attribute_changed)
             engine.ui_attribute_changed(element, name);
+        load_written_source(engine, element, name);
         return;
     }
-    static const bool trace = pal::environment_variable("BBLITE_RUNTIME_TRACE") == "1";
-    if (trace && record.tag == "canvas" && name.starts_with("data-")) {
+    if (record.tag == "canvas" && name.starts_with("data-") && pal::runtime_trace_enabled()) {
         std::string key;
         for (std::size_t index = 5; index < name.size(); ++index) {
             if (name[index] == '-' && index + 1 < name.size() && name[index + 1] >= 'a' &&
@@ -1636,13 +1491,6 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
         record.style_properties.clear();
         record.style_property_order.clear();
     }
-#if BBLITE_WORKERS
-    const bool updates_image = record.tag == "img" && name == "src";
-    if (updates_image && record.image_request) {
-        record.image_request->invalidated = true;
-        record.image_request.reset();
-    }
-#endif
     const bool opens_details =
         record.tag == "details" && name == "open" && existing == record.attributes.end();
     const bool script = record.tag == "script" && !record.svg_namespace;
@@ -1650,8 +1498,6 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
     if (script && name == "async")
         record.script_force_async = false;
     const bool prepares_script = script && name == "src" && existing == record.attributes.end();
-    // Setting a media element's src runs its load algorithm.
-    const bool loads_media = record.tag == "video" && !record.svg_namespace && name == "src";
     const auto updated = record.attributes.insert_or_assign(std::move(name), std::move(value));
     const std::string attr_name = updated.first->first;
     note_attribute_order(record, attr_name);
@@ -1659,14 +1505,7 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
         engine.ui_attribute_changed(element, attr_name);
     if (opens_details)
         queue_details_toggle(engine, element);
-#if BBLITE_WORKERS
-    if (updates_image)
-        static_cast<void>(image_request(engine, element, true));
-    if (loads_media)
-        ui_video_load(engine, element);
-#else
-    static_cast<void>(loads_media);
-#endif
+    load_written_source(engine, element, attr_name);
     mark_ui_records_changed(engine, {element});
     if (prepares_script)
         prepare_script(engine, element);
@@ -1702,10 +1541,8 @@ void ui_remove_attribute(Engine& engine, UiElementHandle element, std::string_vi
     if (changed && normalized == "open" && record.tag == "details")
         queue_details_toggle(engine, element);
 #if BBLITE_WORKERS
-    if (changed && normalized == "src" && record.image_request) {
-        record.image_request->invalidated = true;
-        record.image_request.reset();
-    }
+    if (changed && normalized == "src")
+        drop_image_request(record);
 #endif
     if (normalized == "style") {
         changed = changed || !record.style_properties.empty();
@@ -2001,6 +1838,8 @@ void require_insertable(Engine& engine, UiElementHandle parent, UiElementHandle 
         (node == engine.ui_document_roots.html || node == engine.ui_document_roots.head ||
          node == engine.ui_document_roots.body))
         throw std::runtime_error("Reparenting document roots is not supported.");
+    if (record.tag != "option" && ui_element(engine, parent).tag == "select")
+        throw std::runtime_error("Native select supports direct option children.");
 }
 bool ui_subtree_has_style(const Engine& engine, UiElementHandle handle) {
     if (handle.value >= engine.ui_elements.size())
@@ -2143,9 +1982,6 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
     const bool replaces_markup = ui_prepare_content_replacement(engine, record);
     bool style_changed = false;
     for (const UiElementHandle child : record.children) {
-#if BBLITE_HAS_BROWSER_FILE
-        release_browser_file_subtree(engine, child);
-#endif
         if (!style_changed && ui_subtree_has_style(engine, child))
             style_changed = true;
         ui_element(engine, child).parent = {};
@@ -2185,9 +2021,6 @@ void ui_remove(Engine& engine, UiElementHandle element) {
     const bool changed = record.parent.value != invalid_handle || record.attached_to_root;
     if (!changed)
         return;
-#if BBLITE_HAS_BROWSER_FILE
-    release_browser_file_subtree(engine, element);
-#endif
     bool style_changed = ui_subtree_has_style(engine, element);
     const auto previous_parent = record.parent;
     if (previous_parent.value != invalid_handle) {
@@ -2359,6 +2192,18 @@ void ui_scroll_into_view(Engine& engine, UiElementHandle element, bool align_to_
     ui_scroll_into_view(engine, element, request);
 }
 
+/** A details' first summary, which takes focus and opens it. */
+static bool ui_opens_details(Engine& engine, UiElementHandle element) {
+    const UiElementRecord& record = ui_element(engine, element);
+    if (record.tag != "summary" || record.parent.value == invalid_handle ||
+        ui_element(engine, record.parent).tag != "details")
+        return false;
+    const auto& siblings = ui_element(engine, record.parent).children;
+    return *std::find_if(siblings.begin(), siblings.end(), [&](UiElementHandle child) {
+        return ui_element(engine, child).tag == "summary";
+    }) == element;
+}
+
 double ui_tab_index(Engine& engine, UiElementHandle element) {
     const UiElementRecord& record = ui_element(engine, element);
     // The canvas keeps the SDL surface's focus order.
@@ -2371,17 +2216,7 @@ double ui_tab_index(Engine& engine, UiElementHandle element) {
     if (!record.svg_namespace &&
         std::find(std::begin(controls), std::end(controls), record.tag) != std::end(controls))
         return 0;
-    // A summary is focusable as its details' first summary.
-    if (record.tag == "summary" && record.parent.value != invalid_handle &&
-        ui_element(engine, record.parent).tag == "details") {
-        const auto& siblings = ui_element(engine, record.parent).children;
-        const auto first = std::find_if(siblings.begin(), siblings.end(), [&](auto child) {
-            return ui_element(engine, child).tag == "summary";
-        });
-        if (first != siblings.end() && *first == element)
-            return 0;
-    }
-    return -1;
+    return ui_opens_details(engine, element) ? 0 : -1;
 }
 
 void ui_set_tab_index(Engine& engine, UiElementHandle element, double value) {
@@ -2395,14 +2230,6 @@ void ui_set_tab_index(Engine& engine, UiElementHandle element, double value) {
     }
     require_tree_tab_order(order);
     ui_set_attribute(engine, element, "tabindex", std::to_string(order));
-}
-
-void ui_on_click(Engine& engine, UiElementHandle element, js::Callback<void()> callback) {
-    if (!callback) {
-        throw std::runtime_error("Native UI click callback is empty.");
-    }
-    ui_element(engine, element).click_callbacks.push_back(std::move(callback));
-    mark_ui_records_changed(engine, {element});
 }
 
 /** A link: an anchor with a string href (a download anchor's object URL is no attribute). */
@@ -2439,6 +2266,31 @@ bool ui_activates_link(const UiElementRecord& record) {
     return ui_is_link(record) && ui_link_targets_this_context(record);
 }
 
+static bool ui_is_hidden_input(const UiElementRecord& record) {
+    const auto type = record.attributes.find("type");
+    return record.tag == "input" && type != record.attributes.end() &&
+           ascii_iequals(type->second, "hidden");
+}
+
+static bool ui_is_labelable(const UiElementRecord& record) {
+    return !record.svg_namespace && !ui_is_hidden_input(record) &&
+           (record.tag == "input" || record.tag == "button" || record.tag == "select" ||
+            record.tag == "textarea" || record.tag == "output" || record.tag == "progress" ||
+            record.tag == "meter");
+}
+
+/** The first of HTML's labelable elements among `node`'s descendants, in tree order. */
+static UiElementHandle ui_first_labelable(const Engine& engine, const UiElementRecord& node) {
+    for (const UiElementHandle child : node.children) {
+        const auto& record = handle_at(engine.ui_elements, child);
+        if (ui_is_labelable(record))
+            return child;
+        if (const auto found = ui_first_labelable(engine, record); found.value != invalid_handle)
+            return found;
+    }
+    return {};
+}
+
 /**
  * A label naming a control (`for`) or holding one activates it (RmlUi's label element): clicks
  * reach it as they reach a listener.
@@ -2448,15 +2300,7 @@ bool ui_activates_label(const Engine& engine, const UiElementRecord& record) {
         return false;
     if (record.attributes.contains("for"))
         return true;
-    const auto holds_control = [&engine](const auto& self, const UiElementRecord& node) -> bool {
-        return std::any_of(node.children.begin(), node.children.end(), [&](UiElementHandle child) {
-            const auto& descendant = handle_at(engine.ui_elements, child);
-            return descendant.tag == "input" || descendant.tag == "textarea" ||
-                   descendant.tag == "select" || descendant.tag == "button" ||
-                   self(self, descendant);
-        });
-    };
-    return holds_control(holds_control, record);
+    return ui_first_labelable(engine, record).value != invalid_handle;
 }
 
 bool ui_needs_click_listener(const Engine& engine, const UiElementRecord& record) {
@@ -2483,17 +2327,10 @@ bool dispatch_ui_click(Engine& engine, UiElementHandle element, bool trusted, bo
     }
     for (const auto& callback : callbacks)
         callback();
-    const auto parent = ui_element(engine, element).parent;
-    if (ui_element(engine, element).tag == "summary" && parent.value != invalid_handle &&
-        ui_element(engine, parent).tag == "details") {
-        const auto& children = ui_element(engine, parent).children;
-        const auto first_summary = std::find_if(children.begin(), children.end(), [&](auto child) {
-            return ui_element(engine, child).tag == "summary";
-        });
-        if (first_summary != children.end() && *first_summary == element) {
-            ui_set_boolean_attribute(engine, parent, "open",
-                                     !ui_has_attribute(engine, parent, "open"));
-        }
+    if (ui_opens_details(engine, element)) {
+        const auto details = ui_element(engine, element).parent;
+        ui_set_boolean_attribute(engine, details, "open",
+                                 !ui_has_attribute(engine, details, "open"));
     }
     // Default actions carry the stable handle because opening a dialog can
     // synchronously release pointer lock and run callbacks that grow this arena.
@@ -2508,8 +2345,69 @@ bool dispatch_ui_click(Engine& engine, UiElementHandle element, bool trusted, bo
     return true;
 }
 
+namespace {
+/** HTML's interactive content: a click on it does not activate the label around it. */
+bool ui_is_interactive(const UiElementRecord& record) {
+    if (record.svg_namespace || ui_is_hidden_input(record))
+        return false;
+    return ui_is_link(record) || record.tag == "button" || record.tag == "details" ||
+           record.tag == "iframe" || record.tag == "input" || record.tag == "select" ||
+           record.tag == "textarea" ||
+           (record.tag == "video" && record.attributes.contains("controls"));
+}
+
+/** Activates the control of the label a click on `target` reaches: it takes focus and a click. */
+void activate_ui_label(Engine& engine, UiElementHandle target) {
+    for (auto node = target; node.value != invalid_handle; node = ui_element(engine, node).parent) {
+        const auto& record = ui_element(engine, node);
+        if (record.tag == "label" && !record.svg_namespace) {
+            UiElementRef control;
+            if (const auto name = record.attributes.find("for"); name != record.attributes.end()) {
+                if (const auto named = ui_find_element_by_id(engine, name->second);
+                    named && ui_is_labelable(ui_element(engine, *named)))
+                    control = *named;
+            } else
+                control = ui_element_ref(engine, ui_first_labelable(engine, record));
+            if (control.value == invalid_handle ||
+                ui_activation_disabled(ui_element(engine, control)))
+                return;
+            ui_focus(engine, control);
+            ui_click(engine, control, true);
+            return;
+        }
+        if (ui_is_interactive(record))
+            return;
+    }
+}
+} // namespace
+
 void ui_click(Engine& engine, UiElementHandle element, bool trusted) {
-    static_cast<void>(dispatch_ui_click(engine, element, trusted, true));
+    // A listener may take the element out of its last place.
+    const UiElementRef kept = ui_element_ref(engine, element);
+    if (ui_activation_disabled(ui_element(engine, element)))
+        return;
+    const std::string type =
+        ui_element(engine, element).tag == "input" ? ui_element_type(engine, element) : "";
+    if (type == "radio" || type == "color")
+        throw std::runtime_error("click() on an <input type=\"" + type +
+                                 "\"> has no native activation.");
+    // The listeners of the click read the state it gives; canceling it takes the state back.
+    const bool checkbox = type == "checkbox";
+    const bool checked = checkbox && ui_get_checked(engine, element);
+    if (checkbox)
+        ui_set_checked(engine, element, !checked);
+    if (!dispatch_ui_click(engine, element, trusted, true)) {
+        if (checkbox)
+            ui_set_checked(engine, element, checked);
+        return;
+    }
+    if (checkbox) {
+        if (ui_is_connected(engine, element))
+            for (const char* name : {"input", "change"})
+                pal::UiEventListener::dispatch_form_event(engine, element, name);
+        return;
+    }
+    activate_ui_label(engine, element);
 }
 
 void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& url)) {
@@ -2518,8 +2416,13 @@ void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& 
 
 bool ui_is_focus_target(Engine& engine, UiElementHandle element) {
     const auto& record = ui_element(engine, element);
-    return ui_tab_order(record) || ui_is_content_editable(engine, element) ||
-           (record.tag == "a" ? ui_is_link(record) : ui_tab_index(engine, element) >= 0);
+    if (ui_tab_order(record) || ui_is_content_editable(engine, element))
+        return true;
+    if (record.tag == "a")
+        return ui_is_link(record);
+    // A video's controls take focus, though its tabIndex reads -1.
+    return (record.tag == "video" && record.attributes.contains("controls")) ||
+           ui_tab_index(engine, element) >= 0;
 }
 
 bool ui_focusable(Engine& engine, UiElementHandle element) {
@@ -2653,7 +2556,7 @@ bool ui_element_prefers_visible_focus(Engine& engine, UiElementHandle element) {
 } // namespace
 
 void ui_focus(Engine& engine, UiElementHandle element, std::optional<bool> visible) {
-    if (!ui_focusable(engine, element))
+    if (!ui_focusable(engine, element) || !ui_is_focus_target(engine, element))
         return;
     // A Window must reject a hidden target before changing focus or dispatching events.
     // The next display update can be too late: the caller may already have revealed it.

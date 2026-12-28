@@ -1069,7 +1069,6 @@ inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source
         }
     }
 #endif
-    names.click = !source.click_callbacks.empty();
     for (const auto& [name, callbacks] : source.event_callbacks)
         if (!callbacks->empty())
             names.events.push_back(name);
@@ -1081,7 +1080,7 @@ inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source
 #if BBLITE_HAS_BROWSER_FILE
     // File callbacks, selections and object URLs belong to the application, not its
     // display snapshot. A visible control forwards activation to that same owner.
-    names.click = names.click || source.file_input || !source.download_name.empty();
+    names.click = source.file_input || !source.download_name.empty();
 #endif
     return native;
 }
@@ -1468,9 +1467,10 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
     if (!engine)
         return;
     const auto& event = packet.pointer;
-    if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
-        // The document's listeners already had the key; the display forwards it to the canvas
-        // holding keyboard focus only when neither they nor the retained UI consumed it.
+    if (is_key_event(event)) {
+        // The document's listeners already had the key. The display forwards it to the canvas
+        // holding keyboard focus unless the retained UI consumed it: the pinned controls read a
+        // key whether or not a listener canceled it.
 #if BBLITE_HAS_PBR_RENDERER
         dispatch_camera_controls(*engine, event, packet.element);
 #endif
@@ -2345,18 +2345,18 @@ const LayoutSnapshot& window_measure_element_layout(UiElementHandle element,
         throw std::out_of_range("Window element has no layout box.");
     return *layout;
 }
-UiClientRect measure_window_element(UiElementHandle element,
-                                    std::span<const UiElementHandle> batch = {}) {
+UiContentBox measure_content_box(UiElementHandle element,
+                                 std::span<const UiElementHandle> batch = {}) {
     const auto& layout = window_measure_element_layout(element, batch);
-    return handle_at(layout.elements, element).rectangle.scaled(1.0 / layout.pixel_ratio);
+    return handle_at(layout.elements, element).content_box.scaled(1.0 / layout.pixel_ratio);
 }
 } // namespace
 UiClientRect window_element_size(UiElementHandle element) {
-    return measure_window_element(element);
+    const auto& layout = window_measure_element_layout(element);
+    return handle_at(layout.elements, element).rectangle.scaled(1.0 / layout.pixel_ratio);
 }
 UiContentBox window_element_content_box(UiElementHandle element) {
-    const auto& layout = window_measure_element_layout(element);
-    return handle_at(layout.elements, element).content_box.scaled(1.0 / layout.pixel_ratio);
+    return measure_content_box(element);
 }
 std::shared_ptr<CanvasElement> window_canvas(UiElementHandle element) {
     auto& doc = current_document();
@@ -2395,9 +2395,9 @@ void ResizeObserver::observe(UiElementHandle element) {
             throw std::logic_error("ResizeObserver must be created by its Window realm.");
         current_document().observers.push_back(std::move(owner));
     }
-    if (std::ranges::find(observed_, element, &std::pair<UiElementHandle, UiClientRect>::first) ==
+    if (std::ranges::find(observed_, element, &std::pair<UiElementHandle, UiContentBox>::first) ==
         observed_.end())
-        observed_.emplace_back(element, UiClientRect{-1, -1, -1, -1});
+        observed_.emplace_back(element, UiContentBox{-1, -1, -1, -1});
 }
 void ResizeObserver::unobserve(UiElementHandle element) {
     if (std::erase_if(observed_, [&](const auto& entry) { return entry.first == element; }) &&
@@ -2447,7 +2447,7 @@ void ResizeObserver::deliver() {
                 ++run;
         }
         const auto batch = std::span<const UiElementHandle>(upcoming).subspan(position + 1, run);
-        const auto next = measure_window_element(element, batch);
+        const auto next = measure_content_box(element, batch);
         changed |= prior.width != next.width || prior.height != next.height;
         prior = next;
         ++position;
@@ -2816,17 +2816,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                 &engine);
                             return;
                         }
-                        const auto& record = handle_at(engine.ui_elements, event->element);
-                        if (event->type == "click") {
-                            const auto callbacks = record.click_callbacks;
-                            for (const auto& callback : callbacks)
-                                EventLoop::current().dispatch_callback(callback);
 #if BBLITE_HAS_BROWSER_FILE
+                        if (event->type == "click") {
                             EventLoop::current().dispatch_callback(
                                 [&] { js::activate_file_element(engine, event->element); });
+                            return;
+                        }
 #endif
-                        } else if (const auto found = record.event_callbacks.find(event->type);
-                                   found != record.event_callbacks.end()) {
+                        const auto& record = handle_at(engine.ui_elements, event->element);
+                        if (const auto found = record.event_callbacks.find(event->type);
+                            found != record.event_callbacks.end()) {
                             const auto listeners = found->second;
                             listeners->dispatch_with(
                                 [](auto& callback, const PlatformMouseEvent& pointer) {
@@ -2946,24 +2945,31 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::vector<std::uint8_t> next_pointer_states;
             std::vector<std::uint32_t> active_pointer_indices;
             std::shared_ptr<const std::vector<std::uint8_t>> pointer_states;
-            const auto canvas_at = [&](double x, double y) -> UiElementHandle {
-                for (std::size_t index = 0;
-                     index < display.ui_elements.size() && index < layout->elements.size();
-                     ++index) {
-                    const auto& box = layout->elements[index].rectangle;
-                    if (display.ui_elements[index].external_gpu_canvas && x >= box.left &&
-                        y >= box.top && x < box.left + box.width && y < box.top + box.height)
-                        return {static_cast<std::uint32_t>(index),
-                                display.ui_elements[index].generation};
-                }
-                return {};
-            };
             UiElementHandle pointer_capture{};
             // The canvas a primary press last reached holds keyboard focus, as the pinned
             // controls' tabindex lets a pressed canvas take it; a press elsewhere takes it
             // away. A released key goes where its press went.
             UiElementHandle keyboard_canvas{};
             std::map<SDL_Scancode, UiElementHandle> held_keys;
+            const auto forward_canvas_key = [&](const SDL_Event& event, bool reaches_canvas) {
+                UiElementHandle target{};
+                if (event.type == SDL_EVENT_KEY_UP) {
+                    if (const auto held = held_keys.find(event.key.scancode);
+                        held != held_keys.end()) {
+                        target = held->second;
+                        held_keys.erase(held);
+                    }
+                } else if (reaches_canvas && keyboard_canvas.value != invalid_handle) {
+                    target = keyboard_canvas;
+                    held_keys.insert_or_assign(event.key.scancode, target);
+                }
+                if (target.value == invalid_handle)
+                    return;
+                auto packet = std::make_unique<WindowPointerEvent>();
+                packet->element = target;
+                packet->pointer = event;
+                services->inbox->post(std::move(packet));
+            };
             std::map<std::pair<std::uint64_t, std::uint64_t>, UiElementHandle> touch_captures;
             SDL_MouseButtonFlags pointer_buttons = 0;
             int width = 0, height = 0;
@@ -3390,6 +3396,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     // browser lays out before it fires `resize`.
                     if (is_window_resize_event(event))
                         update_layout();
+                    // A key goes to what had focus before its listeners ran, which may move it.
+                    const UiElementHandle key_target = display.ui_focused_element;
                     const bool key_visibility = display.ui_focus_visible;
                     const bool key_modality = display.ui_focus_modality_keyboard;
                     if (auto batch = prepare_dom_platform_input(display, event)) {
@@ -3408,6 +3416,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             break;
                         if (!move && batch->default_prevented) {
                             end_withheld_ui_press(display, event);
+                            // The retained UI alone loses a canceled key.
+                            if (is_key_event(event))
+                                forward_canvas_key(event, key_target.value == invalid_handle ||
+                                                              key_target == keyboard_canvas);
                             if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                                 if (event.button.button == SDL_BUTTON_LEFT)
                                     ui_mutated_since_present = true;
@@ -3461,8 +3473,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         const auto key = std::pair{event.tfinger.touchID, event.tfinger.fingerID};
                         auto found = touch_captures.find(key);
                         if (event.type == SDL_EVENT_FINGER_DOWN && reaches_canvas) {
-                            const auto target = canvas_at(event.tfinger.x * layout->width,
-                                                          event.tfinger.y * layout->height);
+                            const auto target = ui_rml_hit_canvas(*ui);
                             if (target.value != invalid_handle)
                                 found = touch_captures.insert_or_assign(key, target).first;
                         }
@@ -3490,24 +3501,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         services->inbox->post(std::move(packet));
                         continue;
                     }
-                    if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
-                        UiElementHandle target{};
-                        if (event.type == SDL_EVENT_KEY_UP) {
-                            if (const auto held = held_keys.find(event.key.scancode);
-                                held != held_keys.end()) {
-                                target = held->second;
-                                held_keys.erase(held);
-                            }
-                        } else if (reaches_canvas && keyboard_canvas.value != invalid_handle) {
-                            target = keyboard_canvas;
-                            held_keys.insert_or_assign(event.key.scancode, target);
-                        }
-                        if (target.value != invalid_handle) {
-                            auto packet = std::make_unique<WindowPointerEvent>();
-                            packet->element = target;
-                            packet->pointer = event;
-                            services->inbox->post(std::move(packet));
-                        }
+                    if (is_key_event(event)) {
+                        forward_canvas_key(event, reaches_canvas || key_target == keyboard_canvas);
                         continue;
                     }
                     const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
@@ -3527,13 +3522,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (!layout)
                         continue;
                     auto target = display.pointer_lock_canvas.value_or(pointer_capture);
-                    if (target.value == invalid_handle) {
-                        // Layout boxes are in the drawable's pixels.
-                        const double to_drawable =
-                            display.canvas_window_to_client_scale * layout->pixel_ratio;
-                        const auto [x, y] = mouse_position(event);
-                        target = canvas_at(x * to_drawable, y * to_drawable);
-                    }
+                    if (target.value == invalid_handle)
+                        target = ui_rml_hit_canvas(*ui);
                     if (target.value == invalid_handle || target.value >= layout->elements.size())
                         continue;
                     if (down) {

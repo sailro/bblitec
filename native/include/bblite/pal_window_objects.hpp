@@ -21,8 +21,8 @@ private:
     // cannot discover their control block. The factory supplies this weak identity.
     std::weak_ptr<ResizeObserver> self_;
     Callback callback_;
-    /** In the order observed, which `deliver` reads them in. */
-    std::vector<std::pair<UiElementHandle, UiClientRect>> observed_;
+    /** The content box last delivered of each, in the order observed, which `deliver` reads. */
+    std::vector<std::pair<UiElementHandle, UiContentBox>> observed_;
 };
 
 class MediaQueryList {

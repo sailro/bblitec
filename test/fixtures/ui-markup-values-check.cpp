@@ -79,12 +79,15 @@ int run() {
         int text_clicks = 0;
         int sibling_clicks = 0;
         int replacement_clicks = 0;
-        ui_on_click(engine, text_markup, [&] { ++text_clicks; });
-        ui_on_click(engine, sibling, [&] { ++sibling_clicks; });
+        on_dom_pointer(engine, DomEventTarget::node(text_markup), "click", 1,
+                       [&](const PlatformMouseEvent&) { ++text_clicks; });
+        on_dom_pointer(engine, DomEventTarget::node(sibling), "click", 1,
+                       [&](const PlatformMouseEvent&) { ++sibling_clicks; });
         ui_set_inner_rml(engine, empty_markup,
                          "<b data-bbl-node=\"7\" id=\"replacement-child\">new</b>");
         const auto replacement_child = ui_query_markup(engine, empty_markup, 7, "b");
-        ui_on_click(engine, replacement_child, [&] { ++replacement_clicks; });
+        on_dom_pointer(engine, DomEventTarget::node(replacement_child), "click", 1,
+                       [&](const PlatformMouseEvent&) { ++replacement_clicks; });
         ui_set_text(engine, text_markup, "replacement");
         ui_set_text(engine, empty_text, "");
         ui_replace_children(engine, empty_children);
@@ -152,7 +155,8 @@ int run() {
         const auto late_child = ui_query_markup(engine, text_markup, 10, "span");
         const auto late_sibling = ui_query_markup(engine, replacements, 10, "button");
         int late_clicks = 0;
-        ui_on_click(engine, late_child, [&] { ++late_clicks; });
+        on_dom_pointer(engine, DomEventTarget::node(late_child), "click", 1,
+                       [&](const PlatformMouseEvent&) { ++late_clicks; });
         ui_set_text(engine, late_child, "late child");
         ui_set_text(engine, late_sibling, "late sibling");
         pal::update_ui_rml_runtime(runtime, 640, 480);

@@ -257,10 +257,70 @@ std::string quote_css_font_family(std::string family) {
     return quoted + "\"";
 }
 
-std::string rml_css_font_families(std::string value, std::string_view property) {
-    if (property == "font-family")
+std::string UiRmlRuntime::project_generic_families(std::string_view value,
+                                                   std::string_view property) const {
+    const auto family = [&](std::string_view name) -> const std::string* {
+        if (ascii_iequals(name, "system-ui"))
+            return &css_font_family;
+        if (ascii_iequals(name, "sans-serif"))
+            return &css_sans_family;
+        if (ascii_iequals(name, "ui-monospace") || ascii_iequals(name, "monospace"))
+            return &css_monospace_family;
+        return nullptr;
+    };
+    // `My sans-serif` names one family. A shorthand's keywords stand before its list.
+    const bool list = css_property_name_equals(property, "font-family");
+    std::string projected;
+    projected.reserve(value.size());
+    char quote = 0;
+    char before = 0;
+    for (std::size_t at = 0; at < value.size();) {
+        const char token = value[at];
+        std::size_t end = at + 1;
+        if (token == '\\')
+            end = std::min(at + 2, value.size());
+        else if (quote) {
+            if (token == quote)
+                quote = 0;
+        } else if (token == '\'' || token == '"')
+            quote = token;
+        else if (css_identifier_character(token)) {
+            while (end < value.size() && css_identifier_character(value[end]))
+                ++end;
+            const auto next = value.find_first_not_of(" \t\r\n\f", end);
+            const bool alone =
+                !css_identifier_character(before) &&
+                (next == std::string_view::npos || !css_identifier_character(value[next]));
+            const auto* installed =
+                before == '\\' || (list && !alone) ? nullptr : family(value.substr(at, end - at));
+            if (installed) {
+                projected += *installed;
+                before = value[end - 1];
+                at = end;
+                continue;
+            }
+        }
+        projected += value.substr(at, end - at);
+        if (token == '\\')
+            before = token;
+        else if (std::string_view(" \t\r\n\f").find(token) == std::string_view::npos)
+            before = value[end - 1];
+        at = end;
+    }
+    return projected;
+}
+
+std::string UiRmlRuntime::project_font_families(std::string value,
+                                                std::string_view property) const {
+    if (property == "font")
+        return project_generic_families(value, property);
+    if (property == "font-family") {
+        value = project_generic_families(value, property);
         return value.find(',') == std::string::npos ? value
                                                     : quote_css_font_family(std::move(value));
+    }
+    if (!property.empty())
+        return value;
     char quote = 0;
     for (std::size_t index = 0; index < value.size(); ++index) {
         const char token = value[index];
@@ -288,9 +348,9 @@ std::string rml_css_font_families(std::string value, std::string_view property) 
             continue;
         const auto boundary = value.find_last_of(";{}", index);
         const auto begin = boundary == std::string::npos ? 0 : boundary + 1;
-        if (!css_property_name_equals(
-                trim_css_token(std::string_view(value).substr(begin, index - begin)),
-                "font-family"))
+        const auto name = trim_css_token(std::string_view(value).substr(begin, index - begin));
+        const bool list = css_property_name_equals(name, "font-family");
+        if (!list && !css_property_name_equals(name, "font"))
             continue;
         const auto start = index + 1;
         auto end = start;
@@ -307,15 +367,14 @@ std::string rml_css_font_families(std::string value, std::string_view property) 
             else if (character == ';' || character == '}')
                 break;
         }
-        const auto [family, important] =
+        const auto [declared, important] =
             split_css_important(std::string_view(value).substr(start, end - start));
-        if (family.find(',') != std::string_view::npos) {
-            // RmlUi parses a string property as one token; our font engine owns the CSS list.
-            const auto quoted =
-                quote_css_font_family(std::string(family)) + (important ? " !important" : "");
-            value.replace(start, end - start, quoted);
-            end = start + quoted.size();
-        }
+        // RmlUi parses a string property as one token; our font engine owns the CSS list.
+        const auto projected =
+            project_font_families(std::string(declared), list ? "font-family" : "font") +
+            (important ? " !important" : "");
+        value.replace(start, end - start, projected);
+        end = start + projected.size();
         index = end ? end - 1 : end;
     }
     return value;
@@ -1184,11 +1243,7 @@ std::string rml_css_scale_percentages(std::string value, std::string_view proper
 
 std::string UiRmlRuntime::project_css_fragment(std::string value, std::string_view property) const {
     replace_all(value, "--bbl-text-gradient", "bbl-text-gradient");
-    replace_all(value, "system-ui", css_font_family);
-    replace_all(value, "sans-serif", css_sans_family);
-    replace_all(value, "ui-monospace", css_monospace_family);
-    replace_all(value, "monospace", css_monospace_family);
-    value = rml_css_font_families(std::move(value), property);
+    value = project_font_families(std::move(value), property);
     value = rml_css_filter_arguments(std::move(value));
     value = project_css_math(std::move(value), property);
     value = rml_css_scale_percentages(std::move(value), property);
@@ -1202,13 +1257,10 @@ std::string UiRmlRuntime::project_substituted_css(std::string value,
     // Filter arguments resolve their own arithmetic (UiResolvedFilter).
     if (property == "filter" || property == "backdrop-filter")
         return value;
-    if (property == "font-family") {
-        replace_all(value, "system-ui", css_font_family);
-        replace_all(value, "sans-serif", css_sans_family);
-        replace_all(value, "ui-monospace", css_monospace_family);
-        replace_all(value, "monospace", css_monospace_family);
-        return value;
-    }
+    if (property == "font-family")
+        return project_generic_families(value, property);
+    if (property == "font")
+        value = project_generic_families(value, property);
     value = project_css_math(std::move(value), property);
     value = rml_css_scale_percentages(std::move(value), property);
     return rml_css_resolve_variable_colors(rml_css_density_units(std::move(value)));

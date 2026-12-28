@@ -488,16 +488,6 @@ inline void mark_ui_changed(Engine& engine, const UiElementRecord& record) {
     mark_ui_changed(engine, record.tag == "style");
 }
 
-#if BBLITE_HAS_BROWSER_FILE
-inline void release_browser_file_subtree(Engine& engine, UiElementHandle element) {
-    UiElementRecord& record = ui_element(engine, element);
-    record.selected_file = {};
-    for (const UiElementHandle child : record.children) {
-        release_browser_file_subtree(engine, child);
-    }
-}
-#endif
-
 /** Invoke `callback(token)` for each ASCII whitespace-delimited token in `text`. */
 template <typename Callback>
 inline void for_each_whitespace_token(std::string_view text, Callback&& callback) {
@@ -686,12 +676,12 @@ public:
     void OnDetach(Rml::Element*) override { detached = true; }
     bool unused() const { return detached && !dispatching; }
 
+    /** A bubbling, non-cancelable event an edit fires at the control. */
+    static void dispatch_form_event(Engine& engine, UiElementHandle element, const char* name);
+
 private:
     bool detached = false;
     bool dispatching = false;
-
-    /** A bubbling, non-cancelable event a native edit fires at the control. */
-    static void dispatch_form_event(Engine& engine, UiElementHandle element, const char* name);
 
     Engine& engine;
     UiElementHandle element;
@@ -800,7 +790,6 @@ private:
 };
 
 std::string quote_css_font_family(std::string family);
-std::string rml_css_font_families(std::string value, std::string_view property);
 void replace_css_identifier(std::string& text, std::string_view identifier,
                             std::string_view replacement);
 std::span<const std::string_view> ui_time_longhands(std::string_view shorthand);
@@ -1012,32 +1001,6 @@ inline bool ascii_istarts_with(std::string_view text, std::string_view prefix) {
             return false;
     }
     return true;
-}
-
-/** Shared non-XML HTML named entities (entity name without `&` / `;` -> UTF-8 bytes). */
-inline constexpr std::array<std::pair<std::string_view, std::string_view>, 13>
-    ui_html_named_entities{{
-        {"nbsp", "\xC2\xA0"},
-        {"ndash", "\xE2\x80\x93"},
-        {"mdash", "\xE2\x80\x94"},
-        {"lsquo", "\xE2\x80\x98"},
-        {"rsquo", "\xE2\x80\x99"},
-        {"ldquo", "\xE2\x80\x9C"},
-        {"rdquo", "\xE2\x80\x9D"},
-        {"hellip", "\xE2\x80\xA6"},
-        {"bull", "\xE2\x80\xA2"},
-        {"middot", "\xC2\xB7"},
-        {"copy", "\xC2\xA9"},
-        {"reg", "\xC2\xAE"},
-        {"times", "\xC3\x97"},
-    }};
-
-inline std::string_view ui_named_html_entity(std::string_view name) {
-    for (const auto& [entity, utf8] : ui_html_named_entities) {
-        if (entity == name)
-            return utf8;
-    }
-    return {};
 }
 
 struct ProjectedUiStyleSource {
@@ -1770,7 +1733,13 @@ struct UiRmlRuntime {
 
     void ensure_projection_size();
 
+    /** An event's path from `element` up. */
     std::vector<DomEventTarget> event_path(Rml::Element* element) const;
+    /**
+     * The path of a pointer event over `hit`, the element a hit test just found: the SVG shape
+     * that test found in a root and its ancestors below the root come first.
+     */
+    std::vector<DomEventTarget> pointer_path(Rml::Element* hit) const;
 
     /**
      * One walk per update syncs the cascaded state the user-agent sheet reads:
@@ -1809,6 +1778,12 @@ struct UiRmlRuntime {
     std::string project_css(std::string value, std::string_view property = {}) const;
 
     std::string project_css_fragment(std::string value, std::string_view property) const;
+
+    /** A font list or `font` value with the installed family of each generic keyword it names. */
+    std::string project_generic_families(std::string_view value, std::string_view property) const;
+
+    /** The font lists of a sheet, of a style's declarations or of one property, as RmlUi's. */
+    std::string project_font_families(std::string value, std::string_view property) const;
 
     /** Completes the math and colours the projection left over var() once it is substituted. */
     std::string project_substituted_css(std::string value, std::string_view property) const;
@@ -2228,6 +2203,9 @@ struct UiRmlRuntime {
     void sync_projected_root_order();
 
     bool has_pointer_listeners(UiElementHandle handle, const UiElementRecord& record) const;
+    /** Whether the record listens to an event its projected element does not report. */
+    bool needs_listeners(UiElementHandle handle, const UiElementRecord& record,
+                         const ProjectedUiElement& projected) const;
 
     void set_projected_element(UiElementHandle handle, Rml::Element* raw, std::string_view tag) {
         auto& projected = projected_elements[handle.value];
@@ -3251,6 +3229,8 @@ struct UiRmlRuntime {
     bool media_themes_changed = false;
     UiMediaDevice media_device{};
     bool default_prevented = false;
+    /** The GPU canvas under the pointer of the event last handled. */
+    UiElementHandle hit_canvas;
     bool projecting = false;
     bool native_focus_pending = false;
     // Focus only signals a pending chain change; click resolves its target dynamically via event_targets.

@@ -203,7 +203,9 @@ template <typename Driver> void exercise(int index) {
     prevent_key = true;
     queue_key(SDL_SCANCODE_F3, true);
     assert(driver.prepare() == FramePreparation::ready);
-    assert(calls == std::vector<std::string>{"key"});
+    // The retained UI alone loses a canceled key.
+    assert(calls ==
+           (scene ? std::vector<std::string>{"key", "camera"} : std::vector<std::string>{"key"}));
     assert(keys.back() == "F3:F3");
     prevent_key = false;
     calls.clear();

@@ -129,11 +129,7 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
             .button = source_button == 1   ? 2.0
                       : source_button == 2 ? 1.0
                                            : static_cast<double>(source_button),
-            .buttons = ((pressed & SDL_BUTTON_LMASK) != 0 ? 1.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_RMASK) != 0 ? 2.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_MMASK) != 0 ? 4.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_X1MASK) != 0 ? 8.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0),
+            .buttons = dom_mouse_buttons(pressed),
             .client_x = client("mouse_x", fallback_x),
             .client_y = client("mouse_y", fallback_y),
         };
@@ -224,20 +220,27 @@ UiTextInputProperties ui_text_input_properties(const Rml::Element& control) {
 
 std::vector<DomEventTarget> UiRmlRuntime::event_path(Rml::Element* element) const {
     std::vector<DomEventTarget> path;
-#if BBLITE_UI_INLINE_SVG
-    // An SVG child the hit test found, and its SVG ancestors below the root.
-    if (auto* svg = dynamic_cast<UiSvgRootElement*>(element); svg && svg->hit_child)
-        if (const auto root = event_targets.find(element); root != event_targets.end())
-            for (auto node = *svg->hit_child; node.value != root->second.element;
-                 node = ui_element(engine, node).parent)
-                path.push_back(DomEventTarget::node(node));
-#endif
     for (auto* cursor = element; cursor; cursor = cursor->GetParentNode()) {
         if (const auto found = event_targets.find(cursor); found != event_targets.end())
             path.push_back(found->second);
     }
     path.push_back(DomEventTarget::document());
     path.push_back(DomEventTarget::window());
+    return path;
+}
+
+std::vector<DomEventTarget> UiRmlRuntime::pointer_path(Rml::Element* hit) const {
+    auto path = event_path(hit);
+#if BBLITE_UI_INLINE_SVG
+    if (auto* svg = dynamic_cast<UiSvgRootElement*>(hit); svg && svg->hit_child)
+        if (const auto root = event_targets.find(hit); root != event_targets.end()) {
+            std::vector<DomEventTarget> shapes;
+            for (auto node = *svg->hit_child; node.value != root->second.element;
+                 node = ui_element(engine, node).parent)
+                shapes.push_back(DomEventTarget::node(node));
+            path.insert(path.begin(), shapes.begin(), shapes.end());
+        }
+#endif
     return path;
 }
 
@@ -750,7 +753,10 @@ static bool process_ui_wheel(UiRmlRuntime& runtime, Rml::Element* hover,
                                               RmlSDL::GetKeyModifierState());
 }
 
+UiElementHandle ui_rml_hit_canvas(const UiRmlRuntime& runtime) { return runtime.hit_canvas; }
+
 bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
+    runtime.hit_canvas = {};
     if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
         runtime.update_density_ratio();
         return true;
@@ -862,14 +868,16 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     }();
     auto* pointer_target =
         pointer_position ? runtime.context->GetElementAtPoint(*pointer_position) : nullptr;
-    const auto is_canvas_target = [&](Rml::Element* candidate) {
-        const auto target = runtime.event_targets.find(candidate);
-        return target != runtime.event_targets.end() &&
-               target->second.kind == DomEventTargetKind::Element &&
-               target->second.element < runtime.engine.ui_elements.size() &&
-               runtime.engine.ui_elements[target->second.element].external_gpu_canvas;
+    const auto find_hit_canvas = [&]() -> UiElementHandle {
+        const auto target = runtime.event_targets.find(pointer_target);
+        if (target == runtime.event_targets.end() ||
+            target->second.kind != DomEventTargetKind::Element ||
+            target->second.element >= runtime.engine.ui_elements.size() ||
+            !runtime.engine.ui_elements[target->second.element].external_gpu_canvas)
+            return {};
+        return ui_element_handle_at(runtime.engine, target->second.element);
     };
-    bool canvas_target = is_canvas_target(pointer_target);
+    runtime.hit_canvas = find_hit_canvas();
     runtime.default_prevented = false;
     Rml::Element* previous_focus = runtime.context->GetFocusElement();
     const bool replay_key = (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
@@ -904,7 +912,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
                                           static_cast<int>(std::lround(pointer_position->y)),
                                           RmlSDL::GetKeyModifierState());
         pointer_target = runtime.context->GetElementAtPoint(*pointer_position);
-        canvas_target = is_canvas_target(pointer_target);
+        runtime.hit_canvas = find_hit_canvas();
     }
     // A press of any button moves focus. RmlUi moves it for the primary one alone.
     if (runtime.pressing && event.button.button != SDL_BUTTON_LEFT) {
@@ -942,6 +950,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     // the scene's camera input. Its canceled defaults still remain canceled.
     // Conversely, a non-canvas UI overlay element (excluding root html/body) occludes
     // the canvas behind it even when RmlUi itself did not stop propagation (e.g. a <div>).
+    const bool canvas_target = runtime.hit_canvas.value != invalid_handle;
     if (pointer_position && pointer_target && !canvas_target) {
         const auto& tag = pointer_target->GetTagName();
         if (tag != "html" && tag != "body" && tag != "#root")

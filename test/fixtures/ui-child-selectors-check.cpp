@@ -93,14 +93,15 @@ int main() {
         // The script keeps a detached button alive, not its old native listeners.
         const auto button = ui_create_element(engine, "button");
         int calls = 0;
-        ui_on_click(engine, button, [&] {
-            if (++calls == 1) {
-                ui_remove(engine, button);
-                pal::update_ui_rml_runtime(runtime, 640, 480);
-                ui_append_child(engine, parent, button);
-                pal::update_ui_rml_runtime(runtime, 640, 480);
-            }
-        });
+        on_dom_pointer(engine, DomEventTarget::node(button), "click", 1,
+                       [&](const PlatformMouseEvent&) {
+                           if (++calls == 1) {
+                               ui_remove(engine, button);
+                               pal::update_ui_rml_runtime(runtime, 640, 480);
+                               ui_append_child(engine, parent, button);
+                               pal::update_ui_rml_runtime(runtime, 640, 480);
+                           }
+                       });
         const auto retained = runtime.listeners.size();
         for (int i = 0; i < 4; ++i) {
             ui_append_child(engine, parent, button);

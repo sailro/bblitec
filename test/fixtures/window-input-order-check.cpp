@@ -364,7 +364,8 @@ int main() {
         assert(!handle_ui_rml_event(runtime, event));
         // A canceled DOM click withholds the native activation, not the end of :active.
         int clicks = 0, activations = 0;
-        ui_on_click(engine, button, [&] { ++activations; });
+        // What the display of a Window adds for the activation the realm runs.
+        ui_element(engine, button).click_callbacks.push_back([&] { ++activations; });
         on_dom_pointer(engine, DomEventTarget::node(button), "click", 903,
                        [&](const PlatformMouseEvent& click) {
                            if (++clicks == 1)
@@ -559,7 +560,7 @@ int main() {
         ui_append_to_root(engine, port);
         std::string events;
         int port_activations = 0;
-        ui_on_click(engine, port, [&] { ++port_activations; });
+        ui_element(engine, port).click_callbacks.push_back([&] { ++port_activations; });
         const auto owner = DomEventTarget::node(port);
         for (const auto* name :
              {"pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"})
@@ -792,7 +793,7 @@ int main() {
         const auto label = ui_create_element(source, "span");
         ui_set_text(source, label, "First");
         ui_append_to_root(source, label);
-        ui_element(source, label).click_callbacks.push_back([] {});
+        ui_set_event_handler(source, label, "mouseup", [](const PlatformMouseEvent&) {});
         apply_document(display, std::move(*snapshot_document(source)), {});
         const auto since = source.ui_text_revision;
         const auto revision = source.ui_revision;
@@ -804,7 +805,7 @@ int main() {
         assert(snapshot->elements.empty() && snapshot->listeners.empty());
         apply_document(display, std::move(*snapshot), {});
         assert(ui_element(display, label).text == "Latest");
-        assert(ui_element(display, label).click_callbacks.size() == 1);
+        assert(ui_element(display, label).event_callbacks.contains("mouseup"));
         assert(display.ui_text_revision == 1);
         ui_set_attribute(source, label, "class", "changed");
         assert(!source.ui_only_text_changed_since(revision, since));
@@ -875,7 +876,7 @@ int main() {
         ui_append_child(source, second, child);
         ui_set_text(source, child, "moved");
         ui_set_attribute(source, child, "title", "test");
-        ui_on_click(source, child, [] {});
+        ui_set_event_handler(source, child, "mouseup", [](const PlatformMouseEvent&) {});
         auto update = snapshot_document(source, std::nullopt, 0, since);
         assert(update->slot_count == source.ui_elements.size() && update->elements.size() == 3);
         ui_set_text(source, child, "later");
@@ -884,7 +885,7 @@ int main() {
         assert(ui_element(display, second).children.at(0) == child);
         const auto& moved = ui_element(display, child);
         assert(moved.parent == second && moved.text == "moved");
-        assert(moved.click_callbacks.size() == 1 && moved.attributes.at("title") == "test");
+        assert(moved.event_callbacks.contains("mouseup") && moved.attributes.at("title") == "test");
         const auto next = source.ui_record_revision;
         ui_remove(source, child);
         let_go_of(source, child);
@@ -901,7 +902,8 @@ int main() {
         assert(ui_element(display, second).children.empty());
         const auto& fresh = ui_element(display, replacement);
         assert(fresh.tag == "b" && fresh.attributes.at("class") == "current");
-        assert(fresh.click_callbacks.empty() && fresh.event_callbacks.contains("mousedown"));
+        assert(!fresh.event_callbacks.contains("mouseup") &&
+               fresh.event_callbacks.contains("mousedown"));
         const auto last = source.ui_record_revision;
         ui_set_event_handler(source, replacement, "mousedown", {});
         ui_remove_attribute(source, replacement, "class");
@@ -966,11 +968,13 @@ int main() {
     }
     const auto initialize = [](WorkerRealm& realm) {
         auto& engine = window_document_engine();
-        const auto button = ui_create_element(engine, "button");
+        const auto button = ui_create_element(engine, "summary");
         ui_set_attribute(engine, button, "style",
                          "position:absolute;left:20px;top:20px;width:80px;height:30px;");
         ui_set_text(engine, button, "Click");
-        ui_append_to_root(engine, button);
+        const auto details = ui_create_element(engine, "details");
+        ui_append_child(engine, details, button);
+        ui_append_to_root(engine, details);
         const auto canvas = ui_create_element(engine, "canvas");
         ui_set_attribute(engine, canvas, "style",
                          "position:absolute;left:150px;top:20px;width:40px;height:60px;");
@@ -1107,20 +1111,23 @@ int main() {
                            assert(native_pointer_down.load() == (prevent_down ? 0 : 1));
                            assert(!dom_clicked);
                            dom_clicked = true;
-                           // A prevented pointerdown never reaches the native button,
+                           // A prevented pointerdown never reaches the native summary,
                            // so its default action (below) does not run.
                            if (prevent_down)
                                finish();
                        });
-        // The button's native default runs its click callbacks after the DOM
-        // click. A slow realm widens the window in which a display that did not
-        // wait for them would present or advance repaint.
-        ui_on_click(engine, button, [finish] {
+        // The summary's native default opens its details after the DOM click. A slow realm
+        // widens the window in which a display that did not wait for it would present or
+        // advance repaint.
+        engine.ui_attribute_changed = [finish, details](UiElementHandle changed,
+                                                        std::string_view name) {
+            if (changed != details || name != "open")
+                return;
             assert(!prevent_down && dom_clicked);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             assert(input_phase.load() == 1 && animation_count == animation_at_down);
             finish();
-        });
+        };
     };
     EngineOptions options;
     options.width = 320;

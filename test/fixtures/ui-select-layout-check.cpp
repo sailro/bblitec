@@ -192,6 +192,22 @@ int main() try {
         render();
         assert(raw->GetValue() == "g");
         assert(raw->GetSelection() == 6);
+        // A node the native list cannot show is refused before the tree changes.
+        const auto stray = ui_create_text_node(engine, "stray");
+        const auto count = ui_element(engine, select).children.size();
+        for (const auto& insert : std::array<std::function<void()>, 2>{
+                 [&] { ui_append_child(engine, select, stray); },
+                 [&] { ui_insert_child(engine, select, stray, extra_option); }}) {
+            bool refused = false;
+            try {
+                insert();
+            } catch (const std::runtime_error& error) {
+                refused = std::string_view(error.what()).find("option") != std::string_view::npos;
+            }
+            assert(refused && ui_element(engine, select).children.size() == count);
+        }
+        render();
+        assert(ui_get_form_value(engine, select) == "g");
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

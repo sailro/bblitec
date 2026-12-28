@@ -437,7 +437,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 return {dom_canvas_path()};
             auto* hit = context->GetElementAtPoint(Rml::Vector2f{
                 static_cast<float>(x) * density_ratio, static_cast<float>(y) * density_ratio});
-            auto path = event_path(hit);
+            auto path = pointer_path(hit);
             if (ui_scene_overlay(this->engine) &&
                 (!hit || hit == document || hit == document_body ||
                  hit == context->GetRootElement()))
@@ -453,7 +453,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             // A Window page needs no synthetic override. Use the same stacking
             // order, transformed bounds and clipping as actual pointer input.
             if (!ui_scene_overlay(this->engine))
-                return event_path(context->GetElementAtPoint(point)).front();
+                return pointer_path(context->GetElementAtPoint(point)).front();
             // Pure-read CSS hit test lifting the root document's synthetic
             // `pointer-events:none` without mutating document style or running
             // `context->Update()`.
@@ -464,8 +464,9 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 bool effective_pe = true;
             };
             const auto walk = [&](const auto& self, Rml::Element* el, bool inherited_pe,
-                                  bool is_root,
-                                  std::vector<HitCandidate>& escaped_negative) -> Rml::Element* {
+                                  std::vector<HitCandidate>* escaped_negative) -> Rml::Element* {
+                // The root alone has no ancestor to hand its negative children to.
+                const bool is_root = !escaped_negative;
                 const auto& style = el->GetComputedValues();
                 if (style.display() == Rml::Style::Display::None)
                     return nullptr;
@@ -497,7 +498,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                     std::vector<HitCandidate> local_negative;
                     auto& negative_sink = is_root || ui_element_creates_stacking_context(*el)
                                               ? local_negative
-                                              : escaped_negative;
+                                              : *escaped_negative;
                     std::vector<HitCandidate> children;
                     children.reserve(static_cast<std::size_t>(count));
                     for (int i = 0; i < count; ++i) {
@@ -523,7 +524,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                             continue;
                         }
                         if (Rml::Element* hit =
-                                self(self, candidate.element, effective_pe, false, negative_sink))
+                                self(self, candidate.element, effective_pe, &negative_sink))
                             return hit;
                     }
                     std::stable_sort(local_negative.begin(), local_negative.end(),
@@ -532,9 +533,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                                      });
                     for (const auto& candidate : local_negative) {
                         std::vector<HitCandidate> unused_negative;
-                        if (Rml::Element* hit =
-                                self(self, candidate.element, candidate.effective_pe, false,
-                                     unused_negative))
+                        if (Rml::Element* hit = self(self, candidate.element,
+                                                     candidate.effective_pe, &unused_negative))
                             return hit;
                     }
                 }
@@ -543,14 +543,12 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                     return el;
                 return nullptr;
             };
-            std::vector<HitCandidate> root_negative;
-            Rml::Element* hit =
-                document ? walk(walk, document, true, true, root_negative) : nullptr;
+            Rml::Element* hit = document ? walk(walk, document, true, nullptr) : nullptr;
             std::optional<DomEventTarget> found = DomEventTarget::document();
             if (!hit || hit == document || hit == document_body || hit == context->GetRootElement())
                 found = DomEventTarget::canvas();
             else
-                for (const auto target : event_path(hit))
+                for (const auto target : pointer_path(hit))
                     if (target.kind == DomEventTargetKind::Element) {
                         found = target;
                         break;
@@ -710,11 +708,7 @@ void substitute_css(const Rml::String& property, Rml::String& value) {
     constexpr std::string_view pending[] = {"calc(", "min(", "max(", "clamp(", "bbl-css-color("};
     const bool has_scale_percent =
         (property == "transform" || property == "scale") && value.find('%') != Rml::String::npos;
-    const bool has_font_family =
-        property == "font-family" &&
-        (value.find(',') != Rml::String::npos || value.find("system-ui") != Rml::String::npos ||
-         value.find("sans-serif") != Rml::String::npos ||
-         value.find("monospace") != Rml::String::npos);
+    const bool has_font_family = property == "font-family" || property == "font";
     if (!has_scale_percent && !has_font_family &&
         std::none_of(std::begin(pending), std::end(pending), [&](std::string_view token) {
             return value.find(token) != Rml::String::npos;

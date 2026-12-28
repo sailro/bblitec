@@ -52,6 +52,10 @@ inline bool is_touch_event(const SDL_Event& event) {
            event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED;
 }
 
+inline bool is_key_event(const SDL_Event& event) {
+    return event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
+}
+
 inline bool is_emulated_touch_mouse(const SDL_Event& event) {
     return (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.which == SDL_TOUCH_MOUSEID) ||
            ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
@@ -1226,15 +1230,6 @@ inline bool sync_engine_canvas_size(SDL_Window* window, Engine& engine) {
 #endif
 }
 
-/** Translate SDL's button masks to PointerEvent.buttons. */
-inline double dom_mouse_buttons(SDL_MouseButtonFlags pressed) {
-    return ((pressed & SDL_BUTTON_LMASK) != 0 ? 1.0 : 0.0) +
-           ((pressed & SDL_BUTTON_RMASK) != 0 ? 2.0 : 0.0) +
-           ((pressed & SDL_BUTTON_MMASK) != 0 ? 4.0 : 0.0) +
-           ((pressed & SDL_BUTTON_X1MASK) != 0 ? 8.0 : 0.0) +
-           ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0);
-}
-
 inline PlatformMouseEvent platform_mouse_button(const SDL_MouseButtonEvent& button,
                                                 SDL_MouseButtonFlags pressed, double scale) {
     return {.button = static_cast<double>(button.button - 1),
@@ -1943,6 +1938,9 @@ inline void poll_platform_events(Engine& engine, bool& running, bool test_pass,
             continue;
         end_press_mouse_capture(event);
         const auto batch = prepare_dom_platform_input(engine, event);
+        bool prevented = false;
+        const bool control_focused =
+            !engine.canvas_focused && engine.ui_focused_element.value != invalid_handle;
         if (batch) {
             dispatch_dom_batch(engine, batch);
             if (!batch->ready())
@@ -1952,26 +1950,31 @@ inline void poll_platform_events(Engine& engine, bool& running, bool test_pass,
             sync_pointer_lock(SDL_GetWindowFromEvent(&event), engine);
             if (is_touch_event(event))
                 dispatch_touch_defaults(engine, *batch);
-            if (batch->default_prevented) {
+            prevented = batch->default_prevented;
+            if (prevented && !is_key_event(event)) {
                 if (event.type == SDL_EVENT_MOUSE_BUTTON_UP)
                     engine.canvas_click_armed = false;
                 end_withheld_ui_press(engine, event);
                 continue;
             }
         }
-        if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
+        if (is_key_event(event)) {
             // Window listeners receive keyboard events bubbling from focused
             // controls too. Run them before RmlUi's default actions so a
             // source preventDefault suppresses scrolling/activation, not the
-            // application listener itself. Camera controls still yield to UI.
+            // application listener itself.
+            const bool down = event.type == SDL_EVENT_KEY_DOWN;
             const auto code = keyboard_event_code(event.key.scancode);
-            const bool prevented =
-                !code.empty() &&
-                dispatch_platform_keyboard_event(engine, code, event.type == SDL_EVENT_KEY_DOWN,
-                                                 event.key.repeat, dom_modifiers(event.key.mod));
+            if (!code.empty() &&
+                dispatch_platform_keyboard_event(engine, code, down, event.key.repeat,
+                                                 dom_modifiers(event.key.mod)))
+                prevented = true;
             release_pointer_lock_on_escape(SDL_GetWindowFromID(event.key.windowID), engine, code,
-                                           event.type == SDL_EVENT_KEY_DOWN);
-            if (!prevented && ui_filter(event))
+                                           down);
+            // Camera controls yield to the UI, not to preventDefault, which the pinned ones do
+            // not read: a canceled press is theirs unless a control has focus, and a canceled
+            // release always is.
+            if (prevented ? !down || !control_focused : ui_filter(event))
                 dispatched(event);
             continue;
         }
