@@ -435,6 +435,21 @@ bool is_one_by_one(const TextureData& tex) {
     return pixels && pixels->width == 1 && pixels->height == 1;
 }
 
+/**
+ * A PBR slot's texture: its image, or the 1x1 texel a solid or factor-baked
+ * texture left in the slot's fallback. A white texel is also what an empty
+ * slot holds, and both leave the factors as they are.
+ */
+TextureData pbr_slot_texture(const TextureData& image, const std::array<std::uint8_t, 4>& texel, bool srgb) {
+    if (image.has_image() || texel == std::array<std::uint8_t, 4>{255, 255, 255, 255})
+        return image;
+    TextureData solid;
+    solid.bytes.assign(texel.begin(), texel.end());
+    solid.rgba_width = solid.rgba_height = 1;
+    solid.srgb = srgb;
+    return solid;
+}
+
 std::optional<std::size_t> export_material(ExportContext& ctx, MaterialHandle handle,
                                            std::uint8_t uv_state) {
     if (handle.value == invalid_handle || handle.value >= ctx.engine.materials.size())
@@ -576,6 +591,8 @@ std::optional<std::size_t> export_material(ExportContext& ctx, MaterialHandle ha
             out["doubleSided"] = true;
     } else if (!mat.shader_material && !mat.node_material) {
         json pmr = json::object();
+        const TextureData base_color = pbr_slot_texture(mat.base_color_texture, mat.base_color_fallback, mat.base_color_srgb);
+        const TextureData orm = pbr_slot_texture(mat.metallic_roughness_texture, mat.orm_fallback, false);
         const double alpha = static_cast<double>(mat.alpha);
         const std::array<double, 4> base_factor = {
             static_cast<double>(mat.base_color_factor.r),
@@ -586,10 +603,10 @@ std::optional<std::size_t> export_material(ExportContext& ctx, MaterialHandle ha
         const bool is_mask = mat.has_alpha_cutoff && mat.alpha_cutoff > 0.0f;
         const bool is_blend = !is_mask && (mat.alpha_mode == MaterialAlphaMode::blend || alpha < 1.0);
 
-        if (is_one_by_one(mat.base_color_texture)) {
-            const auto pixels = read_texture_pixels(mat.base_color_texture);
+        if (is_one_by_one(base_color)) {
+            const auto pixels = read_texture_pixels(base_color);
             const auto decode = [&](std::uint8_t byte) -> double {
-                if (mat.base_color_texture.srgb)
+                if (base_color.srgb)
                     return srgb_byte_to_linear(byte);
                 if (mat.source_gamma_albedo)
                     return gamma_to_linear(static_cast<double>(byte) / 255.0);
@@ -604,17 +621,17 @@ std::optional<std::size_t> export_material(ExportContext& ctx, MaterialHandle ha
                                      : (static_cast<double>(pixels->rgba[3]) / 255.0) * base_factor[3];
             write_base_color_factor(pmr, {snap_rgb(0), snap_rgb(1), snap_rgb(2), out_a});
         } else {
-            if (mat.base_color_texture.has_image()) {
+            if (base_color.has_image()) {
                 TextureSlotMapping mapping;
                 mapping.tex_coord = 0;
                 if (mat.has_uv_transform) {
                     mapping.transform = slot_transform_of(mat.base_color_transform);
                     if (!mapping.transform)
-                        mapping.transform = texture_transform_of(mat.base_color_texture.uv_transform);
+                        mapping.transform = texture_transform_of(base_color.uv_transform);
                 }
-                if (!mat.base_color_texture.srgb)
+                if (!base_color.srgb)
                     mapping.color_decode = mat.source_gamma_albedo ? 2u : 1u;
-                if (attach_texture_slot(ctx, pmr, "baseColorTexture", mat.base_color_texture,
+                if (attach_texture_slot(ctx, pmr, "baseColorTexture", base_color,
                                         mapping))
                     uses_uv0 = true;
             }
@@ -623,27 +640,32 @@ std::optional<std::size_t> export_material(ExportContext& ctx, MaterialHandle ha
 
         const double metallic = static_cast<double>(mat.metallic_factor);
         const double roughness = static_cast<double>(mat.roughness_factor);
-        if (is_one_by_one(mat.metallic_roughness_texture)) {
-            const auto pixels = read_texture_pixels(mat.metallic_roughness_texture);
+        const auto attach_orm = [&](json& owner, const char* key, const TextureTransform& transform,
+                                    const json& extra = json()) {
+            TextureSlotMapping mapping;
+            mapping.srgb_data = orm.srgb;
+            if (mat.has_uv_transform)
+                mapping.transform = slot_transform_of(transform);
+            if (attach_texture_slot(ctx, owner, key, orm, mapping, extra.is_object() ? &extra : nullptr))
+                uses_uv0 = true;
+        };
+        // A 1x1 ORM folds into the factors unless occlusion reads its R channel,
+        // which no glTF factor can express.
+        const bool occlusion_reads_orm = mat.occlusion_strength != 0.0f && !mat.occlusion_texture.has_image();
+        const auto orm_texel = is_one_by_one(orm) ? read_texture_pixels(orm) : std::nullopt;
+        const bool folds_orm = orm_texel && !(occlusion_reads_orm && !mat.has_occlusion_transform && orm_texel->rgba[0] != 255);
+        if (folds_orm) {
             const auto decode = [&](std::uint8_t byte) -> double {
-                return mat.metallic_roughness_texture.srgb ? srgb_byte_to_linear(byte)
-                                                           : static_cast<double>(byte) / 255.0;
+                return orm.srgb ? srgb_byte_to_linear(byte) : static_cast<double>(byte) / 255.0;
             };
             const auto snap_byte = [](double v) -> double {
                 return (v >= 0.0 && v <= 1.0) ? std::round(v * 255.0) / 255.0 : v;
             };
-            write_metallic_roughness(pmr, snap_byte(metallic * decode(pixels->rgba[2])),
-                                     snap_byte(roughness * decode(pixels->rgba[1])));
+            write_metallic_roughness(pmr, snap_byte(metallic * decode(orm_texel->rgba[2])),
+                                     snap_byte(roughness * decode(orm_texel->rgba[1])));
         } else {
-            if (mat.metallic_roughness_texture.has_image()) {
-                TextureSlotMapping mapping;
-                mapping.srgb_data = mat.metallic_roughness_texture.srgb;
-                if (mat.has_uv_transform)
-                    mapping.transform = slot_transform_of(mat.orm_transform);
-                if (attach_texture_slot(ctx, pmr, "metallicRoughnessTexture",
-                                        mat.metallic_roughness_texture, mapping))
-                    uses_uv0 = true;
-            }
+            if (orm.has_image())
+                attach_orm(pmr, "metallicRoughnessTexture", mat.orm_transform);
             write_metallic_roughness(pmr, metallic, roughness);
         }
         out["pbrMetallicRoughness"] = std::move(pmr);
@@ -672,16 +694,9 @@ std::optional<std::size_t> export_material(ExportContext& ctx, MaterialHandle ha
                 if (attach_texture_slot(ctx, out, "occlusionTexture", mat.occlusion_texture,
                                         mapping, extra.is_object() ? &extra : nullptr))
                     uses_uv0 = true;
-            } else if (mat.metallic_roughness_texture.has_image() &&
-                       !is_one_by_one(mat.metallic_roughness_texture)) {
-                TextureSlotMapping mapping;
-                mapping.srgb_data = mat.metallic_roughness_texture.srgb;
-                if (mat.has_uv_transform)
-                    mapping.transform = slot_transform_of(mat.orm_transform);
-                if (attach_texture_slot(ctx, out, "occlusionTexture",
-                                        mat.metallic_roughness_texture, mapping,
-                                        extra.is_object() ? &extra : nullptr))
-                    uses_uv0 = true;
+            } else if (orm.has_image() && (!folds_orm || mat.has_occlusion_transform)) {
+                attach_orm(out, "occlusionTexture",
+                           mat.has_occlusion_transform ? mat.occlusion_transform : mat.orm_transform, extra);
             }
         }
         bool has_emissive_tex = false;
@@ -985,8 +1000,6 @@ std::optional<ExportedPrimitive> export_primitive(ExportContext& ctx, MeshHandle
                     weights[ti] = static_cast<double>(mesh.morph_storage_weights[ti]);
                 else if (mesh.morph_targets && ti < mesh.morph_targets->weights.size())
                     weights[ti] = static_cast<double>(mesh.morph_targets->weights[ti]);
-                else if (ti < mesh.morph_weights.size())
-                    weights[ti] = static_cast<double>(mesh.morph_weights[ti]);
             }
         }
     }

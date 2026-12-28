@@ -497,6 +497,7 @@ ${usesJsData ? "#include <bblite/js_data.hpp>\n" : ""}\
 #include <bblite/pal_mesh_attributes.hpp>
 ${features.includes("mesh:update-geometry") ? "#include <bblite/pal_mesh_geometry.hpp>\n" : ""}\
 #include <bblite/mesh_vertex_packing.hpp>
+#include <bblite/upstream/pinned_morph_weights.hpp>
 ${
     heightMapGround
         ? `\
@@ -1929,16 +1930,7 @@ ${
         std::vector<Vec3>(count, Vec3{}));
     record.gpu_deformation = true;
     record.scene_morph_targets = true;
-    record.morph_weights = {};
-    record.morph_storage_weights.assign(targets.size(), 0.0f);
-    for (std::size_t index = 0; index < targets.size(); ++index) {
-        const float w = index < weights.size() ? weights[index] : 0.0f;
-        if (index < record.morph_weights.size()) {
-            record.morph_weights[index] = w;
-        }
-        record.morph_storage_weights[index] = w;
-    }
-    ++record.morph_weights_version;
+    upstream::store_morph_target_weights(record, targets.size(), weights);
     ++record.transform_version;
 }
 
@@ -1975,16 +1967,7 @@ void set_morph_target_weights(
                 !engine.geometries[record.geometry].morph_positions.empty()
             ? engine.geometries[record.geometry].morph_positions.size()
             : std::max<std::size_t>(weights.size(), 1u);
-    record.morph_weights = {};
-    record.morph_storage_weights.assign(target_count, 0.0f);
-    for (std::size_t index = 0; index < target_count; ++index) {
-        const float w = index < weights.size() ? weights[index] : 0.0f;
-        if (index < record.morph_weights.size()) {
-            record.morph_weights[index] = w;
-        }
-        record.morph_storage_weights[index] = w;
-    }
-    ++record.morph_weights_version;
+    upstream::store_morph_target_weights(record, target_count, weights);
 }
 
 ${

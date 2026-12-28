@@ -118,7 +118,8 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
 
 - `enableGltfCameras` and `enableGltfCpuTangents` must precede loading.
 - `updateTexture2DFromPixels` and `queue.writeTexture` write `createTexture2DFromPixels` textures; other sources, fractional/out-of-bounds regions, and sprite-atlas-copied texels throw; other runtime texture uploads are unsupported.
-- `loadGltf(engine, await response.arrayBuffer())` loads the fetched packaged file (GLB or `data:` URIs, including in application realms); bytes held in a binding refuse. `decodeAudioData` on such a read links only that file's decoder.
+- `loadGltf(engine, await response.arrayBuffer())` loads the fetched packaged file (GLB or `data:` URIs, including in application realms). `decodeAudioData` on such a read links only that file's decoder.
+- Other `Blob`/`ArrayBuffer` bytes load at run time (`gltf-runtime-loader.ts`): self-contained GLB, triangle lists with NORMAL, core and unlit materials, texture transforms, emissive strength, quantization, morph targets, extras. Every other entry of the pinned feature registry (skins, animations, sparse accessors, compression, material layers, lights, variants), second-UV textures and a load after `enableGltfCameras` throw by name.
 - A function returning `loadGltf(engine, new Blob(...))` over closed data (typed arrays, `JSON.stringify`, `btoa`), with `engine` read nowhere else, executes at generation and packages its document.
 - Runtime-URL, conditional, or repeated out-of-order `loadGltf` profiles its documents (each composes once, rows announced by path; runtime URLs skip documents missing a buffer or image). A cloned glTF root held as `SceneNode` validates at run time for `createHierarchyInstancePool`.
 - `loadTexture2D` accepts runtime string-literal-union address modes. `getOrCreateSampler` keys like the pool (no comparison, LOD floor, or W mode); a render-target texture's `sampler` write binds in shader materials.

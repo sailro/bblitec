@@ -802,7 +802,6 @@ inline void write_mesh(JsonWriter& json, std::size_t index, const MeshRecord& me
             },
             mesh.thin_instances->matrices);
     }
-    json.field("morphWeights", mesh.morph_weights.data(), 4);
     if (!mesh.morph_storage_weights.empty()) {
         json.field("morphStorageWeights", mesh.morph_storage_weights.data(),
                    mesh.morph_storage_weights.size());

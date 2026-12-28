@@ -1654,22 +1654,9 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
             // or it bounds a scrambled mesh by its unmorphed box.
             if (morph_bounded) {
                 upstream::ensure_morph_target_ranges(geometry);
-                // The two weight lanes handed over as a pointer and a
-                // count rather than selected with a ternary. There is no
-                // common type between a vector and an array, so the arm
-                // this replaced had to build a vector from the array
-                // explicitly -- which made the conditional's result a
-                // vector PRVALUE and copied the storage lane whole, for
-                // every caster of every refreshed generator, on a path
-                // that runs each frame. Pointers have a common type and
-                // copy nothing.
-                const std::vector<float>& storage_weights = record.morph_storage_weights;
-                const bool uncapped = !storage_weights.empty();
                 upstream::expand_morph_caster_bounds(
-                    geometry.morph_bounds,
-                    uncapped ? storage_weights.data() : record.morph_weights.data(),
-                    uncapped ? storage_weights.size() : record.morph_weights.size(), local_min,
-                    local_max);
+                    geometry.morph_bounds, record.morph_storage_weights.data(),
+                    record.morph_storage_weights.size(), local_min, local_max);
             }
 #endif
 #if BBLITE_SHADOW_SKELETON_BOUNDS

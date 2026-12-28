@@ -277,6 +277,7 @@ import {
 import type { RuntimeGltfPbrProfile } from "./runtime-gltf-pbr-profiles.js";
 import { lowerExportGltf } from "./lowering/export-gltf.js";
 import { lowerGltfRuntimeLoader } from "./lowering/gltf-runtime-loader.js";
+import { pinnedMorphWeightsHeader } from "./lowering/pinned-morph-weights.js";
 import { composedMaterialCapabilities } from "./composed-material-capabilities.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import {
@@ -1174,6 +1175,10 @@ class GeneratedSourceWriter {
         this.tree.write(
             "upstream/include/bblite/upstream/pinned_matrix.hpp",
             pinnedMatrixHeader(context),
+        );
+        this.tree.write(
+            "upstream/include/bblite/upstream/pinned_morph_weights.hpp",
+            pinnedMorphWeightsHeader(context),
         );
         this.tree.write(
             "upstream/include/bblite/upstream/pinned_texture.hpp",
@@ -3067,7 +3072,9 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
         if (this.reaches("upstream/src/gltf_runtime_loader.cpp")) {
             this.writeSource(
                 "upstream/src/gltf_runtime_loader.cpp",
-                lowerGltfRuntimeLoader(context),
+                lowerGltfRuntimeLoader(context, {
+                    cameras: features.includes("loader:gltf-cameras"),
+                }),
                 generated,
             );
         }
