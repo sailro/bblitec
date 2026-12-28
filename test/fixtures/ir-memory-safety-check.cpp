@@ -4,6 +4,7 @@
 #include <bblite/js_generator.hpp>
 #include <bblite/library_runtime.hpp>
 #include <bblite/pal_event_loop.hpp>
+#include <bblite/pinned_records.hpp>
 #include <bblite/runtime.hpp>
 
 #include "ui-let-go.hpp"
@@ -953,6 +954,22 @@ void check_data_of_several_kinds() {
     assert(refused);
 }
 
+/** A comparator that contradicts itself orders the elements somehow, never out of range. */
+void check_inconsistent_comparators() {
+    js::Array<double> values;
+    for (std::size_t index = 0; index < 64; ++index)
+        values.push_back(static_cast<double>(index));
+    std::size_t calls = 0;
+    static_cast<void>(pinned::array_sort(
+        values, [&](double, double) { return calls++ % 60 == 0 ? 1.0 : -1.0; }));
+    double sum = 0.0;
+    for (const double value : values)
+        sum += value;
+    assert(values.size() == 64 && sum == 2016.0);
+    static_cast<void>(pinned::array_sort(values, [](double a, double b) { return a - b; }));
+    assert(values[0] == 0.0 && values[63] == 63.0);
+}
+
 } // namespace
 
 int main() {
@@ -969,6 +986,7 @@ int main() {
     check_mesh_provider_parents();
     check_native_uniform_lists();
     check_data_of_several_kinds();
+    check_inconsistent_comparators();
     std::cout << "ok\n";
     return 0;
 }

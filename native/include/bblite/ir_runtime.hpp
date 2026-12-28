@@ -5382,28 +5382,6 @@ template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values
     return native_filter<js::Array<T>>(std::move(values), std::identity{}, callback);
 }
 namespace detail {
-/**
- * A stable merge sort asking only whether `b` goes before `a`: a
- * comparator need not be consistent (std::stable_sort's would be undefined).
- */
-template <typename T, typename Before> void merge_sort(std::vector<T>& values, Before before) {
-    std::vector<T> merged(values.size());
-    for (std::size_t width = 1; width < values.size(); width *= 2) {
-        for (std::size_t low = 0; low < values.size(); low += 2 * width) {
-            const std::size_t middle = std::min(low + width, values.size());
-            const std::size_t high = std::min(low + 2 * width, values.size());
-            std::size_t left = low, right = middle, out = low;
-            while (left < middle && right < high)
-                merged[out++] =
-                    before(values[right], values[left]) ? values[right++] : values[left++];
-            while (left < middle)
-                merged[out++] = values[left++];
-            while (right < high)
-                merged[out++] = values[right++];
-        }
-        std::swap(values, merged);
-    }
-}
 /** Whether a sort puts an element last, never comparing it: an undefined one. */
 template <bool AbsentIsUndefined, typename T> bool sorts_last([[maybe_unused]] const T& element) {
     if constexpr (js::is_alternative_v<Undefined, T>)
@@ -5440,7 +5418,7 @@ template <typename T> std::string sorted_text(const T& element) {
 template <bool UndefinedLast = false, typename T, typename F>
 js::Array<T> native_sort(js::Array<T> values, F&& compare) {
     std::vector<T> items(values.begin(), values.end());
-    detail::merge_sort(items, [&](const T& b, const T& a) {
+    js::merge_sort(items, [&](const T& b, const T& a) {
         return detail::goes_before<UndefinedLast>(b, a, [&] { return compare(b, a) < 0; });
     });
     for (std::size_t index = 0; index < items.size() && index < values.size(); ++index)
@@ -5453,14 +5431,14 @@ template <bool UndefinedLast = false, typename T>
 js::Array<T> native_sort_text(js::Array<T> values) {
     if constexpr (std::is_convertible_v<const T&, std::string_view>) {
         std::vector<T> items(values.begin(), values.end());
-        detail::merge_sort(items, [](const T& b, const T& a) { return string_less(b, a); });
+        js::merge_sort(items, [](const T& b, const T& a) { return string_less(b, a); });
         std::ranges::move(items, values.begin());
     } else {
         std::vector<std::pair<std::string, T>> items;
         items.reserve(values.size());
         for (const auto& value : values)
             items.emplace_back(detail::sorted_text(value), value);
-        detail::merge_sort(items, [](const auto& b, const auto& a) {
+        js::merge_sort(items, [](const auto& b, const auto& a) {
             return detail::goes_before<UndefinedLast>(
                 b.second, a.second, [&] { return string_less(b.first, a.first); });
         });
@@ -10110,7 +10088,7 @@ template <typename Before> Value sort_present(const Value& array, Before&& befor
             else
                 present.push_back(values[index]);
         }
-        merge_sort(present, before);
+        js::merge_sort(present, before);
         // Written back as JavaScript sets each index: a receiver the comparator
         // shrank grows again; past the values, the old indices become holes.
         std::size_t index = 0;
@@ -13345,8 +13323,9 @@ inline Value typed_sort(const Value& receiver, const Value& compare_fn) {
                 js::typed_array_sort(typed);
                 return;
             }
-            auto numbers = js::typed_array_number_list(typed);
-            std::stable_sort(numbers.begin(), numbers.end(), [&](double left, double right) {
+            const auto list = js::typed_array_number_list(typed);
+            std::vector<double> numbers(list.begin(), list.end());
+            js::merge_sort(numbers, [&](double left, double right) {
                 const std::array<Value, 2> packed{Value(left), Value(right)};
                 return to_number(call(compare_fn, Value(), packed)) < 0.0;
             });

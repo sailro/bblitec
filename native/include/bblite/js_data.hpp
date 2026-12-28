@@ -5963,6 +5963,29 @@ template <typename Range>
     return array_join(values, separator, [](const auto& value) -> const auto& { return value; });
 }
 
+/**
+ * A stable merge sort asking only whether `b` goes before `a`: a
+ * comparator need not be consistent (std::stable_sort's would be undefined).
+ */
+template <typename T, typename Before> void merge_sort(std::vector<T>& values, Before before) {
+    std::vector<T> merged(values.size());
+    for (std::size_t width = 1; width < values.size(); width *= 2) {
+        for (std::size_t low = 0; low < values.size(); low += 2 * width) {
+            const std::size_t middle = std::min(low + width, values.size());
+            const std::size_t high = std::min(low + 2 * width, values.size());
+            std::size_t left = low, right = middle, out = low;
+            while (left < middle && right < high)
+                merged[out++] =
+                    before(values[right], values[left]) ? values[right++] : values[left++];
+            while (left < middle)
+                merged[out++] = values[left++];
+            while (right < high)
+                merged[out++] = values[right++];
+        }
+        std::swap(values, merged);
+    }
+}
+
 /** `Array.prototype.sort()` with no comparator over strings: stable, ascending UTF-16
  * code units. An `Array` shares its storage, so the caller's array is the one sorted. */
 template <typename Strings> [[nodiscard]] inline Strings string_array_sort(Strings values) {
