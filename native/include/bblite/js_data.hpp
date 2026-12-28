@@ -6193,6 +6193,134 @@ template <typename T> inline Array<T> array_reverse(Array<T>&& values) {
     return std::move(values);
 }
 
+// The callback methods: `callback(element, index)` over the length the call
+// starts with, skipping an index the callback removed. Each element is copied
+// before the call, which may rewrite its slot or resize the array, and the
+// array itself is held, as the callback may reassign what it was read from.
+// `Values` is an array or a typed array, both handles on shared elements.
+
+/** Calls `visit(element, index)` from `first` on until one answers true; whether one did. */
+template <typename Values, typename Visit>
+bool array_visit(const Values& values, Visit&& visit, std::size_t first = 0) {
+    const std::size_t length = values.size();
+    for (std::size_t index = first; index < length && index < values.size(); ++index) {
+        auto element = values[index];
+        if (visit(element, static_cast<double>(index)))
+            return true;
+    }
+    return false;
+}
+
+template <typename Values, typename F> void array_for_each(Values values, F&& callback) {
+    array_visit(values, [&](const auto& element, double index) {
+        callback(element, index);
+        return false;
+    });
+}
+
+template <typename Values, typename F>
+[[nodiscard]] bool array_some(Values values, F&& callback) {
+    return array_visit(values, [&](const auto& element, double index) {
+        return static_cast<bool>(callback(element, index));
+    });
+}
+
+template <typename Values, typename F>
+[[nodiscard]] bool array_every(Values values, F&& callback) {
+    return !array_visit(values, [&](const auto& element, double index) {
+        return !static_cast<bool>(callback(element, index));
+    });
+}
+
+/** `find`: the first element the callback accepts, as `R`, whose default is none. */
+template <typename R, typename T, typename F>
+[[nodiscard]] R array_find(Array<T> values, F&& callback) {
+    R found{};
+    array_visit(values, [&](T& element, double index) {
+        if (!callback(std::as_const(element), index))
+            return false;
+        found = R(std::move(element));
+        return true;
+    });
+    return found;
+}
+
+template <typename T, typename F>
+[[nodiscard]] double array_find_index(Array<T> values, F&& callback) {
+    double found = -1.0;
+    array_visit(values, [&](const T& element, double index) {
+        if (!callback(element, index))
+            return false;
+        found = index;
+        return true;
+    });
+    return found;
+}
+
+/** `filter`, as an `Out` of what `project` makes of each element kept. */
+template <typename Out, typename T, typename Project, typename F>
+[[nodiscard]] Out array_filter(Array<T> values, Project&& project, F&& callback) {
+    Out kept;
+    array_visit(values, [&](T& element, double index) {
+        if (callback(std::as_const(element), index))
+            kept.push_back(project(std::move(element)));
+        return false;
+    });
+    return kept;
+}
+
+/** `map`, of `R` elements, or of what the callback returns. */
+template <typename R = void, typename T, typename F>
+[[nodiscard]] auto array_map(Array<T> values, F&& callback) {
+    using Item =
+        std::conditional_t<std::is_void_v<R>,
+                           std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>, R>;
+    const std::size_t length = values.size();
+    Array<Item> mapped;
+    mapped.reserve(length);
+    array_visit(values, [&](const T& element, double index) {
+        mapped.push_back(callback(element, index));
+        return false;
+    });
+    if (mapped.size() != length)
+        throw std::runtime_error(
+            "An array shrank under Array.prototype.map; its holes are not represented.");
+    return mapped;
+}
+
+/** `reduce(callback, initial)`, from the element at `first`. */
+template <typename A, typename T, typename F>
+[[nodiscard]] A array_reduce(Array<T> values, F&& callback, A accumulator, std::size_t first = 0) {
+    array_visit(
+        values,
+        [&](const T& element, double index) {
+            accumulator = callback(std::move(accumulator), element, index);
+            return false;
+        },
+        first);
+    return accumulator;
+}
+
+/** `reduce(callback)`: the first element seeds it; an empty array is a TypeError. */
+template <typename A, typename T, typename F>
+[[nodiscard]] A array_reduce_first(Array<T> values, F&& callback) {
+    if (values.empty())
+        throw NamedError("TypeError", "Reduce of empty array with no initial value");
+    return array_reduce(values, std::forward<F>(callback), A(values[0]), 1);
+}
+
+/** `reduceRight(callback, initial)`. */
+template <typename A, typename T, typename F>
+[[nodiscard]] A array_reduce_right(Array<T> values, F&& callback, A accumulator) {
+    for (std::size_t index = values.size(); index-- > 0;) {
+        if (index >= values.size())
+            continue;
+        const T element = values[index];
+        accumulator = callback(std::move(accumulator), element, static_cast<double>(index));
+    }
+    return accumulator;
+}
+
 /** `array.toReversed()`: a fresh array of the receiver's elements in reverse order. */
 template <typename Values>
 [[nodiscard]] inline Array<std::remove_cv_t<typename Values::value_type>>

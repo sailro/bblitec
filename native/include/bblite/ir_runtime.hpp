@@ -5301,66 +5301,30 @@ js::Array<T> native_slice(const js::Array<T>& values, std::optional<double> star
                            end.value_or(std::numeric_limits<double>::infinity()));
 }
 
-// The callback methods of a native array: `callback(element, index)` over
-// the length the call starts with, each element copied before the call (a
-// callback may grow the array).
+// The callback methods of a native array (`js::array_visit`).
 template <typename T, typename F> void native_for_each(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        callback(element, static_cast<double>(index));
-    }
+    js::array_for_each(std::move(values), callback);
 }
 template <typename T, typename F> bool native_some(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        if (callback(element, static_cast<double>(index)))
-            return true;
-    }
-    return false;
+    return js::array_some(std::move(values), callback);
 }
 template <typename T, typename F> bool native_every(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        if (!callback(element, static_cast<double>(index)))
-            return false;
-    }
-    return true;
+    return js::array_every(std::move(values), callback);
 }
 template <typename T, typename F> double native_find_index(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        if (callback(element, static_cast<double>(index)))
-            return static_cast<double>(index);
-    }
-    return -1.0;
+    return js::array_find_index(std::move(values), callback);
 }
 template <typename T, typename F> T native_find(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        T element = values[index];
-        if (callback(element, static_cast<double>(index)))
-            return element;
-    }
-    return T();
+    return js::array_find<T>(std::move(values), callback);
 }
 template <bool NullIsHole = false, typename T, typename F>
 std::optional<T> native_find_optional(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        T element = values[index];
-        if (callback(element, static_cast<double>(index))) {
-            if constexpr (NullIsHole) {
-                if (!element)
-                    return std::nullopt;
-            }
-            return element;
-        }
+    auto found = js::array_find<std::optional<T>>(std::move(values), callback);
+    if constexpr (NullIsHole) {
+        if (found && !*found)
+            return std::nullopt;
     }
-    return std::nullopt;
+    return found;
 }
 template <typename T, typename F> Value native_find_value(js::Array<T> values, F&& callback) {
     const auto found = native_find_optional(std::move(values), std::forward<F>(callback));
@@ -5369,14 +5333,7 @@ template <typename T, typename F> Value native_find_value(js::Array<T> values, F
 /** `values.filter(callback)` as an `Out`, another native array, of what `project` makes of each element kept. */
 template <typename Out, typename T, typename Project, typename F>
 Out native_filter(js::Array<T> values, Project&& project, F&& callback) {
-    Out kept;
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        T element = values[index];
-        if (callback(element, static_cast<double>(index)))
-            kept.push_back(project(std::move(element)));
-    }
-    return kept;
+    return js::array_filter<Out>(std::move(values), project, callback);
 }
 template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values, F&& callback) {
     return native_filter<js::Array<T>>(std::move(values), std::identity{}, callback);
@@ -5474,13 +5431,7 @@ js::Array<T> native_sort_text(js::Array<T> values) {
 template <typename F> auto native_map(const Value& array, F&& callback);
 
 template <typename T, typename F> auto native_map(js::Array<T> values, F&& callback) {
-    js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>> mapped;
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        mapped.push_back(callback(element, static_cast<double>(index)));
-    }
-    return mapped;
+    return js::array_map(std::move(values), callback);
 }
 
 /** `Array.from({ length }, callback)`: the callback's result for each index. */
@@ -5539,11 +5490,9 @@ template <typename T, typename Range, typename Project>
 template <typename Out, typename T, typename F, typename Append>
 Out native_flat_map(js::Array<T> values, F&& callback, Append&& append) {
     Out out;
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        append(out, callback(element, static_cast<double>(index)));
-    }
+    js::array_for_each(std::move(values), [&](const T& element, double index) {
+        append(out, callback(element, index));
+    });
     return out;
 }
 
@@ -5556,24 +5505,13 @@ template <typename T, typename F> auto native_flat_map(js::Array<T> values, F&& 
 /** `values.reduce(callback, initial)` over a native array. */
 template <typename T, typename Acc, typename F>
 Acc native_reduce(js::Array<T> values, F&& callback, Acc acc) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        acc = callback(acc, element, static_cast<double>(index));
-    }
-    return acc;
+    return js::array_reduce(std::move(values), callback, std::move(acc));
 }
 
 /** `values.reduceRight(callback, initial)` over a native array. */
 template <typename T, typename Acc, typename F>
 Acc native_reduce_right(js::Array<T> values, F&& callback, Acc acc) {
-    for (std::size_t index = values.size(); index-- > 0;) {
-        if (index >= values.size())
-            continue;
-        const T element = read_now(values[index]);
-        acc = callback(acc, element, static_cast<double>(index));
-    }
-    return acc;
+    return js::array_reduce_right(std::move(values), callback, std::move(acc));
 }
 
 /** A native primitive or engine-handle array's `values[index]` as a value: undefined out of range. */
@@ -9813,7 +9751,7 @@ namespace detail {
  * The elements a callback visits, bounded by the length the iteration
  * started with; a hole, and an index the array no longer has, are skipped.
  */
-template <typename Visit> void each_element_direct(const ListView& values, Visit&& visit) {
+template <typename Visit> void each_element(const ListView& values, Visit&& visit) {
     const std::size_t length = values.size();
     for (std::size_t index = 0; index < length; ++index)
         // The element as read: the callback may rewrite its slot.
@@ -9821,46 +9759,43 @@ template <typename Visit> void each_element_direct(const ListView& values, Visit
             visit(index, *element);
 }
 
-template <typename Visit>
-void each_element_in(const Value& array, const ListView& values, Visit visit) {
-    each_element_direct(values, [&](std::size_t index, const Value& element) {
-        const std::array<Value, 3> packed{element, Value(static_cast<double>(index)), array};
-        visit(index, element, Args(packed));
-    });
+/** A callback held as a value, as a lambda taking an element and its index; the array is its third argument. */
+[[nodiscard]] inline auto called_in(const Value& array, const Value& callback) {
+    return [&array, &callback](const Value& element, double index) {
+        const std::array<Value, 3> packed{element, Value(index), array};
+        return call(callback, Value(), packed);
+    };
 }
-
-template <typename Visit> void each_element(const Value& array, Visit visit) {
-    each_element_in(array, list_view(array), std::move(visit));
+/** `called_in`, answering with the result's truthiness. */
+[[nodiscard]] inline auto answered_in(const Value& array, const Value& callback) {
+    return [called = called_in(array, callback)](const Value& element, double index) {
+        return truthy(called(element, index));
+    };
 }
 } // namespace detail
 
 // The array and the callback are the call's arguments, held as they were passed:
 // the callback may reassign the bindings they were read from.
 /** `map`: the result has the array's length, a hole where the array has one. */
-[[nodiscard]] inline Value array_map(const Value array, const Value callback) {
-    const auto values = detail::list_view(array);
-    Array<Value> result(values.size(), Value(Hole{}));
-    detail::each_element_in(array, values, [&](std::size_t index, const Value&, Args arguments) {
-        result[index] = call(callback, Value(), arguments);
-    });
-    return Value(std::move(result));
-}
-
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_map(const Value array, Fn&& callback) {
     const auto values = detail::list_view(array);
     Array<Value> result(values.size(), Value(Hole{}));
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         result[index] = callback(element, static_cast<double>(index));
     });
     return Value(std::move(result));
 }
 
+[[nodiscard]] inline Value array_map(const Value array, const Value callback) {
+    return array_map(array, detail::called_in(array, callback));
+}
+
 template <typename F> auto native_map(const Value& array, F&& callback) {
     const auto values = detail::list_view(array);
     js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const Value&, double>>> mapped;
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         if (mapped.size() != index)
             throw Unsupported("A native array has no hole a `map` skips.");
         mapped.push_back(callback(element, static_cast<double>(index)));
@@ -9870,40 +9805,33 @@ template <typename F> auto native_map(const Value& array, F&& callback) {
     return mapped;
 }
 
-[[nodiscard]] inline Value array_filter(const Value array, const Value callback) {
-    Array<Value> result;
-    detail::each_element(array, [&](std::size_t, const Value& element, Args arguments) {
-        if (truthy(call(callback, Value(), arguments)))
-            result.push_back(element);
-    });
-    return Value(std::move(result));
-}
-
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_filter(const Value array, Fn&& callback) {
     const auto values = detail::list_view(array);
     Array<Value> result;
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         if (callback(element, static_cast<double>(index)))
             result.push_back(element);
     });
     return Value(std::move(result));
 }
 
-inline void array_for_each(const Value array, const Value callback) {
-    detail::each_element(array, [&](std::size_t, const Value&, Args arguments) {
-        static_cast<void>(call(callback, Value(), arguments));
-    });
+[[nodiscard]] inline Value array_filter(const Value array, const Value callback) {
+    return array_filter(array, detail::answered_in(array, callback));
 }
 
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 inline void array_for_each(const Value array, Fn&& callback) {
     const auto values = detail::list_view(array);
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         callback(element, static_cast<double>(index));
     });
+}
+
+inline void array_for_each(const Value array, const Value callback) {
+    array_for_each(array, detail::called_in(array, callback));
 }
 
 [[nodiscard]] inline double array_index_of(const Value& array, const Value& search) {
@@ -10161,20 +10089,6 @@ inline Value array_to_sorted(const Value& array, const Value& compare) {
 }
 
 /** `find`, `findIndex`, `findLast`, `findLastIndex`: every index (a hole reads undefined). */
-[[nodiscard]] inline Value array_find(const Value array, const Value callback, bool last,
-                                      bool index_of) {
-    const auto values = detail::list_view(array);
-    const std::size_t length = values.size();
-    for (std::size_t step = 0; step < length; ++step) {
-        const std::size_t index = last ? length - 1 - step : step;
-        Value element = values.at(index);
-        const std::array<Value, 3> packed{element, Value(static_cast<double>(index)), array};
-        if (truthy(call(callback, Value(), packed)))
-            return index_of ? Value(static_cast<double>(index)) : element;
-    }
-    return index_of ? Value(-1.0) : Value();
-}
-
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_find(const Value array, Fn&& callback, bool last, bool index_of) {
@@ -10189,22 +10103,12 @@ template <typename Fn>
     return index_of ? Value(-1.0) : Value();
 }
 
-/** `some` (`every` with `all`): the elements present, until one answers. */
-[[nodiscard]] inline bool array_some(const Value array, const Value callback, bool all = false) {
-    bool answer = all;
-    const auto values = detail::list_view(array);
-    const std::size_t length = values.size();
-    for (std::size_t index = 0; index < length && answer == all; ++index) {
-        const auto element = values.present(index);
-        if (!element)
-            continue;
-        const std::array<Value, 3> packed{*element, Value(static_cast<double>(index)), array};
-        if (truthy(call(callback, Value(), packed)) != all)
-            answer = !all;
-    }
-    return answer;
+[[nodiscard]] inline Value array_find(const Value array, const Value callback, bool last,
+                                      bool index_of) {
+    return array_find(array, detail::answered_in(array, callback), last, index_of);
 }
 
+/** `some` (`every` with `all`): the elements present, until one answers. */
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline bool array_some(const Value array, Fn&& callback, bool all = false) {
@@ -10221,30 +10125,11 @@ template <typename Fn>
     return answer;
 }
 
-/** `reduce` and `reduceRight` (`right`): over the elements present; `initial` absent takes the first. */
-[[nodiscard]] inline Value array_reduce(const Value array, const Value callback, bool right,
-                                        std::optional<Value> initial) {
-    const auto values = detail::list_view(array);
-    const std::size_t length = values.size();
-    std::optional<Value> accumulator = std::move(initial);
-    for (std::size_t step = 0; step < length; ++step) {
-        const std::size_t index = right ? length - 1 - step : step;
-        const auto element = values.present(index);
-        if (!element)
-            continue;
-        if (!accumulator) {
-            accumulator = *element;
-            continue;
-        }
-        const std::array<Value, 4> packed{*accumulator, *element, Value(static_cast<double>(index)),
-                                          array};
-        accumulator = call(callback, Value(), packed);
-    }
-    if (!accumulator)
-        throw js::NamedError("TypeError", "Reduce of empty array with no initial value");
-    return *accumulator;
+[[nodiscard]] inline bool array_some(const Value array, const Value callback, bool all = false) {
+    return array_some(array, detail::answered_in(array, callback), all);
 }
 
+/** `reduce` and `reduceRight` (`right`): over the elements present; `initial` absent takes the first. */
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_reduce(const Value array, Fn&& callback, bool right,
@@ -10266,6 +10151,17 @@ template <typename Fn>
     if (!accumulator)
         throw js::NamedError("TypeError", "Reduce of empty array with no initial value");
     return *accumulator;
+}
+
+[[nodiscard]] inline Value array_reduce(const Value array, const Value callback, bool right,
+                                        std::optional<Value> initial) {
+    return array_reduce(
+        array,
+        [&](const Value& accumulator, const Value& element, double index) {
+            const std::array<Value, 4> packed{accumulator, element, Value(index), array};
+            return call(callback, Value(), packed);
+        },
+        right, std::move(initial));
 }
 
 /** `includes(search, from)`: SameValueZero, a hole reading undefined. */
@@ -10365,20 +10261,12 @@ inline void flatten_into(Array<Value>& target, const Value& given, double depth)
 }
 
 /** `flatMap(callback)`: each result, an array's elements present spread one level, a native one's boxed. */
-[[nodiscard]] inline Value array_flat_map(const Value array, const Value callback) {
-    Array<Value> result;
-    detail::each_element(array, [&](std::size_t, const Value&, Args arguments) {
-        detail::flatten_into(result, call(callback, Value(), arguments), 1.0);
-    });
-    return Value(std::move(result));
-}
-
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_flat_map(const Value array, Fn&& callback) {
     const auto values = detail::list_view(array);
     Array<Value> result;
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         auto chunk = callback(element, static_cast<double>(index));
         if constexpr (detail::is_native_array<decltype(chunk)>)
             for (const auto& item : chunk)
@@ -10387,6 +10275,10 @@ template <typename Fn>
             detail::flatten_into(result, chunk, 1.0);
     });
     return Value(std::move(result));
+}
+
+[[nodiscard]] inline Value array_flat_map(const Value array, const Value callback) {
+    return array_flat_map(array, detail::called_in(array, callback));
 }
 
 /** `concat(...items)`: a new array; an array item's elements (holes kept), another item itself. */

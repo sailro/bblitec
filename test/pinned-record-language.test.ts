@@ -285,7 +285,7 @@ const DOCUMENT = JSON.stringify({
 test("the record model lowers dynamic values, views, spreads, iteration and literal methods as the pin runs them", async (t) => {
     const header = lowered(SOURCE);
     // Callbacks are inline lambdas; a literal's method closes over `this`.
-    assert.match(header, /bbl::pinned::array_map<double>\([^]*\[&\]\(/);
+    assert.match(header, /bbl::js::array_map<double>\([^]*\[&\]\(/);
     assert.match(header, /->self->retired/);
     const javascript = ts.transpileModule(SOURCE, {
         compilerOptions: {

@@ -9541,7 +9541,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         : jsArrayFromIterable(this.cpp(items), collection);
                 return finish(
                     mapper
-                        ? `bbl::pinned::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
+                        ? `bbl::js::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
                         : this.coerce(
                               values,
                               { kind: "array", element: items },
@@ -9578,7 +9578,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     );
         return finish(
             mapper
-                ? `bbl::pinned::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
+                ? `bbl::js::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
                 : this.coerce(
                       values,
                       { kind: "array", element: items },
@@ -10138,10 +10138,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 const produced = to ?? stripOptional(this.shapeAt(node));
                 if (produced.kind !== "array")
                     return this.refuse(node, "Pinned map into a non-array.");
-                return `${prefix}map<${this.cpp(produced.element)}>(${receiver()}, ${callback([element, number], produced.element)})`;
+                return `${json ? "bbl::pinned::json_" : "bbl::js::array_"}map<${this.cpp(produced.element)}>(${receiver()}, ${callback([element, number], produced.element)})`;
             }
             case "forEach":
-                return `${prefix}for_each(${receiver()}, ${callback([element, number], { kind: "void" })})`;
+                return `${json ? "bbl::pinned::json_" : "bbl::js::array_"}for_each(${receiver()}, ${callback([element, number], { kind: "void" })})`;
             case "some":
             case "every":
                 return `${prefix}${name}(${receiver()}, ${callback([element, number], this.callbackResult(first))})`;
@@ -10163,8 +10163,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     accumulator,
                 );
                 return second
-                    ? `bbl::pinned::array_reduce<${this.cpp(accumulator)}>(${receiver()}, ${reducer}, ${this.convert(second, accumulator)})`
-                    : `bbl::pinned::array_reduce_first<${this.cpp(accumulator)}>(${receiver()}, ${reducer})`;
+                    ? `bbl::js::array_reduce<${this.cpp(accumulator)}>(${receiver()}, ${reducer}, ${this.convert(second, accumulator)})`
+                    : `bbl::js::array_reduce_first<${this.cpp(accumulator)}>(${receiver()}, ${reducer})`;
             }
             case "sort": {
                 // A named comparator is a function value (below); a literal
