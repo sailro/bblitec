@@ -29,11 +29,11 @@ struct UiUploadedGeometry {
     /** Whether `frame`'s geometry has to be uploaded, which it is then held as. */
     [[nodiscard]] bool advance(const UiRenderFrame& frame, bool buffers_replaced) {
         static_assert(std::is_trivially_copyable_v<UiRenderVertex>);
-        const bool held = !buffers_replaced && vertices.size() == frame.vertices.size() &&
-                          indices == frame.indices &&
-                          (vertices.empty() ||
-                           std::memcmp(vertices.data(), frame.vertices.data(),
-                                       vertices.size() * sizeof(UiRenderVertex)) == 0);
+        const bool held =
+            !buffers_replaced && vertices.size() == frame.vertices.size() &&
+            indices == frame.indices &&
+            (vertices.empty() || std::memcmp(vertices.data(), frame.vertices.data(),
+                                             vertices.size() * sizeof(UiRenderVertex)) == 0);
         if (held)
             return false;
         vertices = frame.vertices;
@@ -196,8 +196,8 @@ struct SpriteUiOverlaySnapshot {
     void clear() { *this = {}; }
 
     /** Holds `frame`, drawn from `overlay_prefix_end` on, over its hashes and boxes. */
-    void retain(const UiRenderFrame& frame, std::size_t overlay_prefix_end,
-                bool backdrops_skipped, UiOverlayFrameMeta&& frame_meta,
+    void retain(const UiRenderFrame& frame, std::size_t overlay_prefix_end, bool backdrops_skipped,
+                UiOverlayFrameMeta&& frame_meta,
                 std::optional<detail::UiOverlayLayerSummary>&& summary) {
         valid = true;
         width = frame.width;
@@ -229,7 +229,7 @@ inline std::uint64_t ui_overlay_hash_vertex(std::uint64_t h, const UiRenderVerte
 }
 
 inline UiOverlayFrameMeta::Draw ui_overlay_draw_meta(const UiRenderFrame& frame,
-                                                              const UiRenderDraw& draw) noexcept {
+                                                     const UiRenderDraw& draw) noexcept {
     UiOverlayFrameMeta::Draw meta{};
     std::uint64_t h = fnv1a_64_basis;
     // Omit draw.layer so non-zero layer draws match across layer-id shifts when another layer is
@@ -515,9 +515,11 @@ build_ui_overlay_layer_summary(std::uint32_t width, std::uint32_t height, std::u
     return sum;
 }
 
-inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(
-    SpriteUiOverlaySnapshot& prev, const UiRenderFrame& frame, std::size_t prefix_end,
-    bool skip_backdrops, const UiOverlayFrameMeta& meta) {
+inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(SpriteUiOverlaySnapshot& prev,
+                                                            const UiRenderFrame& frame,
+                                                            std::size_t prefix_end,
+                                                            bool skip_backdrops,
+                                                            const UiOverlayFrameMeta& meta) {
     UiOverlayPartialPlan plan{};
     if (!prev.valid || prev.width != frame.width || prev.height != frame.height ||
         prev.prefix_end != prefix_end || prev.skip_backdrops != skip_backdrops ||
@@ -533,8 +535,8 @@ inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(
     }
     const UiOverlayLayerSummary& prev_sum = *prev.layer_summary;
     plan.layer_summary = build_ui_overlay_layer_summary(
-        frame.width, frame.height, frame.layer_count, prefix_end, frame.draws, meta, frame.composites,
-        frame.operations, frame.bounded_layers);
+        frame.width, frame.height, frame.layer_count, prefix_end, frame.draws, meta,
+        frame.composites, frame.operations, frame.bounded_layers);
     const UiOverlayLayerSummary& curr_sum = *plan.layer_summary;
     if (!prev_sum.valid || !curr_sum.valid)
         return plan;

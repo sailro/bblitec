@@ -369,9 +369,8 @@ inline void render_sprite_ui_dawn_frame(DawnDevice& state, WGPUCommandEncoder en
     // geometry uploads verbatim -- no per-frame copy on this side.
     const std::uint64_t vertex_bytes = frame.vertices.size() * sizeof(UiRenderVertex);
     const std::uint64_t index_bytes = frame.indices.size() * sizeof(std::uint32_t);
-    const bool vertices_replaced =
-        ensure_sprite_ui_dawn_buffer(state.device, ui.vertices, ui.vertex_capacity, vertex_bytes,
-                                     WGPUBufferUsage_Vertex);
+    const bool vertices_replaced = ensure_sprite_ui_dawn_buffer(
+        state.device, ui.vertices, ui.vertex_capacity, vertex_bytes, WGPUBufferUsage_Vertex);
     const bool indices_replaced = ensure_sprite_ui_dawn_buffer(
         state.device, ui.indices, ui.index_capacity, index_bytes, WGPUBufferUsage_Index);
     if (ui.geometry.advance(frame, vertices_replaced || indices_replaced)) {
