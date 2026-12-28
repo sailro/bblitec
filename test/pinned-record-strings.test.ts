@@ -46,12 +46,18 @@ export function summarize(text: string, tabSize: number): number[] {
     return out;
 }
 
+function before(left: string, right: string): number {
+    return (left < right ? 1 : 0) + (left <= right ? 2 : 0) + (left > right ? 4 : 0) + (left >= right ? 8 : 0);
+}
+
 export function run(): number[] {
     const out = summarize("a\\tb  c\\n  x-y \\n\\u00a0z\\u3000\\n\\u{1F600}", 2);
     const again = summarize("q-", 4);
     for (let i = 0; i < again.length; i++) {
         out.push(again[i]!);
     }
+    // UTF-16 orders a surrogate pair before U+FFFD; its UTF-8 bytes do not.
+    out.push(before("\\u{1F600}", "\\uFFFD"), before("b", "a"), before("a", "a"));
     return out;
 }
 `;

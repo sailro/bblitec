@@ -634,6 +634,8 @@ interface OrderedSlot {
     name?: string;
     /** Its native value, rendered where the form first reads it. */
     init?: string;
+    /** The awaits `init` holds, which run where it is evaluated. */
+    awaits?: number;
     /** The native type of `init`, for a temporary declared ahead. */
     type?: () => string;
     /** The representation it was rendered in (a natural value or a sink's). */
@@ -3567,6 +3569,8 @@ interface Frame {
     readonly inline?: true;
     /** An async function or closure: a coroutine over `js::Promise`. */
     readonly async?: true;
+    /** The awaits lowered in this frame so far (`inLambda`). */
+    awaits: number;
     /** An object literal's method: the environment holding its `this`. */
     readonly literalThis?: Environment;
     /**
@@ -3667,6 +3671,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             node: entry.declaration,
             returns: model.returnShapeOf(entry),
             scopes: [],
+            awaits: 0,
             ...(self || constructs ? { self: "self" } : {}),
             ...(!ts.isClassDeclaration(entry.declaration) &&
             isAsyncFunction(entry.declaration)
@@ -4920,6 +4925,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             node,
             returns: to.result,
             scopes: [],
+            awaits: 0,
             ...(received ? { received } : {}),
             ...(thisEnvironment ? { literalThis: thisEnvironment } : {}),
             ...(async ? { async: true as const } : {}),
@@ -5006,6 +5012,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             node,
             returns: result,
             scopes: [],
+            awaits: 0,
             inline: true,
             ...(visible && visibleVariable
                 ? {
@@ -6861,8 +6868,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (isTypeOnlyWrapper(node) && this.jsonSource(node.expression))
             return this.renderExpression(node).text;
         if (ts.isIdentifier(node)) return this.identifier(node);
-        if (ts.isAwaitExpression(node))
+        if (ts.isAwaitExpression(node)) {
+            this.frame.awaits += 1;
             return `(co_await ${this.awaited(node.expression)})`;
+        }
         if (node.kind === ts.SyntaxKind.ThisKeyword) {
             // An object literal's method: the object its environment holds.
             const method = this.objectMethodThis(node);
@@ -7381,7 +7390,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     const type = this.cpp(place.storage);
                     const result = this.shapeAt(node);
                     const assigned = this.temporary("assigned");
-                    return `[&]() -> ${this.cpp(result)} { ${type} ${assigned} = ${this.convert(node.right, place.storage)}; ${place.store(assigned)}; return ${this.coerce(assigned, place.storage, result, node)}; }()`;
+                    return this.inLambda(
+                        node,
+                        () =>
+                            `[&]() -> ${this.cpp(result)} { ${type} ${assigned} = ${this.convert(node.right, place.storage)}; ${place.store(assigned)}; return ${this.coerce(assigned, place.storage, result, node)}; }()`,
+                    );
                 },
             );
         if (kind === ts.SyntaxKind.QuestionQuestionToken)
@@ -7405,7 +7418,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 !PRIMITIVE_FALSY_KINDS.has(stripOptional(leftShape).kind)
                     ? this.model.absent(result, node)
                     : this.coerce(left, leftShape, result, node.left);
-            return `[&]() -> ${type} { ${this.readInPlace(node.left) ? "const auto&" : "auto"} ${left} = ${this.value(node.left)}; if (${keep}) return ${kept}; return ${this.convert(node.right, result)}; }()`;
+            return this.inLambda(
+                node,
+                () =>
+                    `[&]() -> ${type} { ${this.readInPlace(node.left) ? "const auto&" : "auto"} ${left} = ${this.value(node.left)}; if (${keep}) return ${kept}; return ${this.convert(node.right, result)}; }()`,
+            );
         }
         if (classifyEqualityOperator(kind) !== undefined)
             return this.equality(node);
@@ -7428,6 +7445,30 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 () =>
                     `(${this.value(node.left)} ${ordering} ${this.value(node.right)})`,
             );
+        // Two strings order by UTF-16 code units, as JavaScript compares them.
+        if (
+            ordering &&
+            [node.left, node.right].some(
+                (side) => stripOptional(this.shapeAt(side)).kind === "string",
+            )
+        ) {
+            if (
+                [node.left, node.right].some(
+                    (side) => this.shapeAt(side).kind !== "string",
+                )
+            )
+                return this.refuse(
+                    node,
+                    "Pinned ordering of a string against another value.",
+                );
+            const units = (side: ts.Expression): string =>
+                `bbl::js::string_code_units(${this.convert(side, { kind: "string" })})`;
+            return this.sequenced(
+                node,
+                [node.left, node.right],
+                () => `(${units(node.left)} ${ordering} ${units(node.right)})`,
+            );
+        }
         if (
             kind === ts.SyntaxKind.PlusToken &&
             this.shapeAt(node).kind === "string"
@@ -7469,14 +7510,25 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             const test = this.jsonEquality(node, left, right);
             return negated ? `!${test}` : test;
         }
+        // `null` and `undefined` are one absence in this model, which a
+        // strict comparison tells apart.
+        const [one, other] = [left, right].map((side) =>
+            nullability(this.checker.getTypeAtLocation(side)),
+        );
+        if (
+            !equality?.loose &&
+            ((one!.null && other!.undefined) || (one!.undefined && other!.null))
+        )
+            return this.refuse(
+                node,
+                "Pinned strict comparison where one side may be null and the other undefined.",
+            );
         const absentSide = this.isAbsentLiteral(right)
             ? left
             : this.isAbsentLiteral(left)
               ? right
               : undefined;
         if (absentSide) {
-            // `null` and `undefined` are one absence in this model; the
-            // pin's strict comparison against one of them is the same test.
             const shape = this.shapeAt(absentSide);
             const test =
                 shape.kind === "optional" ||
@@ -7824,7 +7876,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             !this.model.representations.nullable(leftShape)
         )
             return this.convert(node.left, to);
-        const left = this.optionalValue(node.left);
+        const left = (): string => this.optionalValue(node.left);
         const result = this.cpp(to);
         const list = stripOptional(leftShape);
         const elements =
@@ -7833,7 +7885,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 : undefined;
         if (elements) {
             const held = this.temporary("list");
-            return `[&]() -> ${result} { auto ${held} = ${left}; if (bbl::pinned::truthy_object(${held})) return ${elements.cpp(held)}; return ${this.convert(node.right, to)}; }()`;
+            return this.inLambda(
+                node,
+                () =>
+                    `[&]() -> ${result} { auto ${held} = ${left()}; if (bbl::pinned::truthy_object(${held})) return ${elements.cpp(held)}; return ${this.convert(node.right, to)}; }()`,
+            );
         }
         if (
             to.kind === "promise" &&
@@ -7847,9 +7903,13 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 to,
                 node,
             );
-            return `[&]() -> ${result} { auto ${held} = ${left}; if (bbl::pinned::truthy_object(${held})) return ${present}; return ${this.convert(node.right, to)}; }()`;
+            return this.inLambda(
+                node,
+                () =>
+                    `[&]() -> ${result} { auto ${held} = ${left()}; if (bbl::pinned::truthy_object(${held})) return ${present}; return ${this.convert(node.right, to)}; }()`,
+            );
         }
-        return `bbl::pinned::nullish<${result}>(${left}, [&]() -> ${result} { return ${this.convert(node.right, to)}; })`;
+        return `bbl::pinned::nullish<${result}>(${left()}, [&]() -> ${result} { return ${this.inLambda(node, () => this.convert(node.right, to))}; })`;
     }
 
     /** Whether a seeded member's read is a `??`'s left side or asserted present (`member!`). */
@@ -8037,12 +8097,16 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     );
                 });
                 const last = reads.pop()!;
-                return `[&]() -> ${this.cpp(result)} { const auto& ${held} = ${value()}; ${reads
-                    .map(
-                        (read, index) =>
-                            `if (${held}.index() == ${index}) return ${read}; `,
-                    )
-                    .join("")}return ${last}; }()`;
+                return this.inLambda(
+                    node,
+                    () =>
+                        `[&]() -> ${this.cpp(result)} { const auto& ${held} = ${value()}; ${reads
+                            .map(
+                                (read, index) =>
+                                    `if (${held}.index() == ${index}) return ${read}; `,
+                            )
+                            .join("")}return ${last}; }()`,
+                );
             }
             case "module": {
                 // `fog.PBR_FOG_HELPER`: the constant the module exports.
@@ -8146,6 +8210,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (frozen !== undefined)
             return this.convert(frozen, this.shapeAt(node));
         const shape = this.ownerShape(node.expression);
+        const awaits = this.frame.awaits;
         const owner = this.presentValue(node.expression);
         const index = this.value(node.argumentExpression);
         switch (shape.kind) {
@@ -8190,6 +8255,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 );
             }
             case "record":
+                this.refuseAwaitsSince(node, awaits);
                 return this.keyedMemberRead(node, shape.name, owner);
             case "map":
                 // A dictionary's entry, absent for a missing key.
@@ -8209,8 +8275,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             case "variant":
                 // A union of number sequences (`Uint32Array | number[]`):
                 // the element of whichever it holds.
-                if (shape.members.every(isNumberSequence))
+                if (shape.members.every(isNumberSequence)) {
+                    this.refuseAwaitsSince(node, awaits);
                     return `std::visit([&](const auto& values) { return ${jsNumberAt("values", index)}; }, ${owner})`;
+                }
                 return this.refuse(
                     node,
                     "Pinned element read of a union holding a non-sequence.",
@@ -8356,6 +8424,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         }
         // An effectful head (`list.find(f)?.id`) is evaluated once.
         if (!this.pure(head)) {
+            const awaits = this.frame.awaits;
             const held = this.temporary("chain");
             const evaluated = ts.isOptionalChain(head)
                 ? this.optionalChain(head)
@@ -8371,6 +8440,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             } finally {
                 this.substitutions.delete(head);
             }
+            this.refuseAwaitsSince(node, awaits);
             if (result.kind === "void")
                 return `[&] { auto ${held} = ${evaluated}; if (bbl::pinned::truthy_object(${held})) ${inner}; }()`;
             return `[&]() -> ${this.cpp(result)} { auto ${held} = ${evaluated}; if (!bbl::pinned::truthy_object(${held})) return ${this.model.absent(result, node)}; return ${this.coerce(inner, this.chainShape(node), result, node)}; }()`;
@@ -8536,6 +8606,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             },
         );
         this.sequencing.add(form);
+        const awaits = this.frame.awaits;
         let text: string;
         try {
             text = render();
@@ -8546,6 +8617,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     this.slots.delete(unwrapTypePreserving(operand));
             });
         }
+        for (const slot of slots) this.frame.awaits += slot?.awaits ?? 0;
         const used = slots.filter(
             (
                 slot,
@@ -8574,10 +8646,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             used.shift();
         }
         if (used.length === 0) return text;
-        if (
-            !used.some((slot) => slot.init.includes("co_await")) &&
-            !text.includes("co_await")
-        )
+        if (this.frame.awaits === awaits)
             return `[&] { ${used.map((slot) => `auto ${slot.name} = ${slot.init};`).join(" ")} return ${text}; }()`;
         const prelude = this.preludes[this.preludes.length - 1];
         if (!prelude)
@@ -8626,11 +8695,14 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (!slot) return undefined;
         if (slot.name === undefined) {
             this.slots.delete(key);
+            const before = this.frame.awaits;
             try {
                 slot.init = render();
             } finally {
                 this.slots.set(key, slot);
             }
+            slot.awaits = this.frame.awaits - before;
+            this.frame.awaits = before;
             slot.type = type;
             slot.via = via();
             // Its own counter: a slot the form puts back leaves every other
@@ -8656,7 +8728,6 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         } finally {
             this.preludes.pop();
         }
-        this.refuseAwaitInLambda(this.frame.node, [line]);
         return [
             ...prelude.map((declaration) => `${indent}${declaration}`),
             line,
@@ -9326,7 +9397,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                                 member.call
                                     ? member.call(receiver(), values)
                                     : `${member.access(receiver())}(${values.join(", ")})`,
-                            args(parameters, node.arguments.length - 1),
+                            () => args(parameters, node.arguments.length - 1),
                         );
                     const trailing = node.arguments.slice(parameters.length);
                     if (trailing.length > 0 && !member.rest)
@@ -9534,9 +9605,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             seed.arguments.length !== 1
         )
             return undefined;
-        const receiver = stripOptional(
-            this.shapeAt(seed.expression.expression),
-        );
+        const list = seed.expression.expression;
+        const receiver = stripOptional(this.shapeAt(list));
         const mapper = unwrapTypePreserving(seed.arguments[0]!);
         if (
             receiver.kind !== "array" ||
@@ -9562,7 +9632,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const items = this.temporary("items");
         const mapped = this.temporary("mapper");
         const map = this.temporary("map");
-        return `[&] { const auto ${items} = ${this.presentValue(seed.expression.expression)}; const auto ${mapped} = ${lambda}; ${this.cpp(shape)} ${map}{}; for (std::size_t index = 0; index < ${items}.size(); ++index) { auto entry = ${mapped}(${items}[index], static_cast<double>(index)); ${map}.set(entry.first, ${isRecordScalar(shape.value) ? "entry.second" : "std::move(entry.second)"}); } return ${map}; }()`;
+        return this.inLambda(
+            seed,
+            () =>
+                `[&] { const auto ${items} = ${this.presentValue(list)}; const auto ${mapped} = ${lambda}; ${this.cpp(shape)} ${map}{}; for (std::size_t index = 0; index < ${items}.size(); ++index) { auto entry = ${mapped}(${items}[index], static_cast<double>(index)); ${map}.set(entry.first, ${isRecordScalar(shape.value) ? "entry.second" : "std::move(entry.second)"}); } return ${map}; }()`,
+        );
     }
 
     /** A WeakMap or WeakSet key: `bbl::pinned::weak_key` of the value. */
@@ -9781,8 +9855,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         spread: ts.SpreadElement,
         parameters: readonly RecordShape[],
         call: (values: readonly string[]) => string,
-        leading: readonly string[],
+        leadingValues: () => readonly string[],
     ): string {
+        const awaits = this.frame.awaits;
+        const leading = leadingValues();
         const rest = this.restSpread(spread.expression);
         if (rest) {
             if (leading.length + rest.values.length > parameters.length)
@@ -9820,7 +9896,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 spread,
             ),
         );
-        return `[&](const ${this.cpp(tuple)}& ${held}) { return ${call([...leading, ...elements])}; }(${this.convert(spread.expression, tuple)})`;
+        const called = call([...leading, ...elements]);
+        this.refuseAwaitsSince(node, awaits);
+        return `[&](const ${this.cpp(tuple)}& ${held}) { return ${called}; }(${this.convert(spread.expression, tuple)})`;
     }
 
     /** Arguments and spreads collected in order into one fresh array (or tuple). */
@@ -9956,7 +10034,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     const whenAbsent = absent.null
                         ? "0.0"
                         : "std::numeric_limits<double>::quiet_NaN()";
-                    return `[&] { const auto ${value} = ${this.value(first)}; return ${value} ? bbl::pinned::number_of(*${value}) : ${whenAbsent}; }()`;
+                    return this.inLambda(
+                        node,
+                        () =>
+                            `[&] { const auto ${value} = ${this.value(first)}; return ${value} ? bbl::pinned::number_of(*${value}) : ${whenAbsent}; }()`,
+                    );
                 }
                 break;
             }
@@ -10605,7 +10687,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 "Pinned Object.assign onto a non-reference record.",
             );
         const name = this.temporary("assigned");
-        return `[&] { auto ${name} = ${this.value(target)}; ${this.spreadWrites(source, shape.name, name)} return ${name}; }()`;
+        return this.inLambda(
+            node,
+            () =>
+                `[&] { auto ${name} = ${this.value(target)}; ${this.spreadWrites(source, shape.name, name)} return ${name}; }()`,
+        );
     }
 
     private propertyWrites(
@@ -10833,6 +10919,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (stripOptional(shape.key).kind !== "string")
             return this.refuse(node, "Pinned dictionary keyed by non-strings.");
         const map = this.temporary("dictionary");
+        const awaits = this.frame.awaits;
         const entries = node.properties.map((property) => {
             const key = ts.isPropertyAssignment(property)
                 ? propertyKey(property.name)
@@ -10844,6 +10931,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 );
             return `${map}.set(std::string(${stringLiteral(key)}), ${this.convert(property.initializer, shape.value)});`;
         });
+        this.refuseAwaitsSince(node, awaits);
         return `[&] { ${this.cpp(shape)} ${map}{}; ${entries.join(" ")} return ${map}; }()`;
     }
 
@@ -10903,7 +10991,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             );
         const spec = this.model.record(shape.name).spec;
         const name = this.temporary("record");
-        const writes = this.propertyWrites(node, shape.name, name);
+        const writes = this.inLambda(node, () =>
+            this.propertyWrites(node, shape.name, name),
+        );
         // A record that can close a cycle joins cycle collection; any
         // other `make_gc_shared` releases by reference counting alone.
         const created = spec.reference
@@ -10991,7 +11081,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         order[index]!,
                         element,
                     );
-                    return `${member.access(value)} = ${this.convert(element, member.shape)};`;
+                    return `${member.access(value)} = ${this.inLambda(element, () => this.convert(element, member.shape))};`;
                 });
                 const built = `[&]() -> ${type} { ${type} ${value}{}; ${stores.join(" ")} return ${value}; }()`;
                 return to.kind === "optional" &&
@@ -11021,7 +11111,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (rest.length > 0)
             return this.refuse(node, "Pinned new Error takes one message.");
         const message = argument
-            ? this.convert(argument, { kind: "string" })
+            ? this.inLambda(node, () =>
+                  this.convert(argument, { kind: "string" }),
+              )
             : 'std::string("")';
         const name = this.temporary("error");
         return `[&] { auto ${name} = ${jsMakeGcShared(`bbl::${this.model.record(record).spec.cpp}`)}; ${name}->name = "Error"; ${name}->message = ${message}; return ${name}; }()`;
@@ -11191,7 +11283,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const held = `${scope.variable}->${scope.fields[0]!.field}`;
         const lines = [
             ...prolog,
-            `${held} = ${this.convert(targetNode, target)};`,
+            `${held} = ${this.inLambda(node, () => this.convert(targetNode, target))};`,
             `auto ${proxy} = std::make_shared<${record.spec.proxy}>(${held});`,
         ];
         try {
@@ -11466,18 +11558,26 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     const seed = unwrapTypePreserving(args[0]!);
                     const set = this.temporary("set");
                     if (ts.isArrayLiteralExpression(seed))
-                        return `[&] { ${this.cpp(shape)} ${set}; ${seed.elements
-                            .map(
-                                (element) =>
-                                    `${set}.add(${this.convert(element, shape.element)});`,
-                            )
-                            .join(" ")} return ${set}; }()`;
+                        return this.inLambda(
+                            node,
+                            () =>
+                                `[&] { ${this.cpp(shape)} ${set}; ${seed.elements
+                                    .map(
+                                        (element) =>
+                                            `${set}.add(${this.convert(element, shape.element)});`,
+                                    )
+                                    .join(" ")} return ${set}; }()`,
+                        );
                     const source = stripOptional(this.shapeAt(seed));
                     if (
                         (source.kind === "array" || source.kind === "set") &&
                         this.same(source.element, shape.element)
                     )
-                        return `[&] { ${this.cpp(shape)} ${set}; const auto& values = ${this.presentValue(seed)}; for (const auto& value : values) ${set}.add(value); return ${set}; }()`;
+                        return this.inLambda(
+                            node,
+                            () =>
+                                `[&] { ${this.cpp(shape)} ${set}; const auto& values = ${this.presentValue(seed)}; for (const auto& value : values) ${set}.add(value); return ${set}; }()`,
+                        );
                 }
                 return this.refuse(node, `Pinned seeded ${name}.`);
             case "Array":
@@ -11652,8 +11752,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         }
         if (ts.isElementAccessExpression(node)) {
             const shape = this.ownerShape(node.expression);
+            const awaits = this.frame.awaits;
             const owner = this.presentValue(node.expression);
             const index = this.value(node.argumentExpression);
+            const awaited = this.frame.awaits !== awaits;
             if (shape.kind === "array")
                 return {
                     storage: shape.element,
@@ -11666,6 +11768,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     store: (value) =>
                         `bbl::js::typed_array_write(${owner}, ${index}, ${value})`,
                     update: (combine) => {
+                        if (awaited) this.refuseAwaitsSince(node, awaits);
                         const held = this.temporary("typed");
                         const key = this.temporary("key");
                         return `[&] { auto&& ${held} = ${owner}; const double ${key} = ${index}; bbl::js::typed_array_write(${held}, ${key}, ${combine(`bbl::pinned::typed_get(${held}, ${key})`)}); }()`;
@@ -11742,7 +11845,6 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         } finally {
             this.preludes.pop();
         }
-        this.refuseAwaitInLambda(statement, lines);
         return [
             ...prelude.map((declaration) => `${indent}${declaration}`),
             ...lines,
@@ -11750,41 +11852,24 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
     }
 
     /**
-     * A `co_await` lowered inside an immediately invoked `[&]` lambda (a
-     * value-selecting `||`, a `??` fallback, an optional chain held once):
-     * the lambda is not a coroutine. Refused where it arises, before C++
-     * would.
+     * What `render` lowers into a lambda (a value-selecting `||`, a `??`
+     * fallback, an optional chain held once): the lambda is no coroutine,
+     * so an await lowered into it is refused.
      */
-    private refuseAwaitInLambda(node: ts.Node, lines: readonly string[]): void {
-        if (!this.frame.async) return;
-        const text = lines.join("\n");
-        for (
-            let start = text.indexOf("[&]");
-            start >= 0;
-            start = text.indexOf("[&]", start + 3)
-        ) {
-            const open = text.indexOf("{", start);
-            if (open < 0) return;
-            let depth = 0;
-            let end = open;
-            for (; end < text.length; end += 1) {
-                const character = text[end];
-                if (character === '"') {
-                    for (
-                        end += 1;
-                        end < text.length && text[end] !== '"';
-                        end += 1
-                    )
-                        if (text[end] === "\\") end += 1;
-                } else if (character === "{") depth += 1;
-                else if (character === "}" && --depth === 0) break;
-            }
-            if (text.slice(open, end).includes("co_await"))
-                this.refuse(
-                    node,
-                    "A pinned await inside an expression lowered as a lambda (a value-selecting operator, a `??` fallback, an optional chain).",
-                );
-        }
+    private inLambda<T>(node: ts.Node, render: () => T): T {
+        const before = this.frame.awaits;
+        const rendered = render();
+        this.refuseAwaitsSince(node, before);
+        return rendered;
+    }
+
+    /** Refuse an await lowered since the frame counted `before` of them. */
+    private refuseAwaitsSince(node: ts.Node, before: number): void {
+        if (this.frame.awaits !== before)
+            this.refuse(
+                node,
+                "A pinned await inside an expression lowered as a lambda (a value-selecting operator, a `??` fallback, an optional chain).",
+            );
     }
 
     private statementLines(statement: ts.Statement, indent: string): string[] {
@@ -12467,15 +12552,19 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             ) {
                 const place = this.place(expression.left);
                 // A typed element's update reads, combines and stores it.
-                if (place.cpp === undefined && place.update)
-                    return place.update(
-                        (current) =>
-                            compoundAssignmentValue(
-                                ASSIGNMENT_OPERATORS.get(kind)!,
-                                current,
-                                this.value(expression.right),
-                                undefined,
-                            ).cpp,
+                const update =
+                    place.cpp === undefined ? place.update : undefined;
+                if (update)
+                    return this.inLambda(expression, () =>
+                        update(
+                            (current) =>
+                                compoundAssignmentValue(
+                                    ASSIGNMENT_OPERATORS.get(kind)!,
+                                    current,
+                                    this.value(expression.right),
+                                    undefined,
+                                ).cpp,
+                        ),
                     );
                 return compoundAssignmentStore(
                     kind,
@@ -12601,6 +12690,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 targets,
                 "Pinned destructuring assignment needs an array literal of as many elements.",
             );
+        const awaits = this.frame.awaits;
         const places = targets.elements.map((target) => this.place(target));
         const temporaries = places.map(() => this.temporary("assigned"));
         const reads = values.elements.map(
@@ -12610,6 +12700,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const stores = places.map(
             (place, index) => `${place.store(temporaries[index]!)};`,
         );
+        this.refuseAwaitsSince(targets, awaits);
         return `[&] { ${[...reads, ...stores].join(" ")} }()`;
     }
 
@@ -12769,8 +12860,13 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         };
         if (!statement.finallyBlock) return guarded(indent);
         const cleanup = this.temporary("finally");
-        const finallyBody = this.withBindings(() =>
-            this.statements(statement.finallyBlock!.statements, `${inner}    `),
+        const finallyBody = this.inLambda(statement.finallyBlock, () =>
+            this.withBindings(() =>
+                this.statements(
+                    statement.finallyBlock!.statements,
+                    `${inner}    `,
+                ),
+            ),
         );
         const guard = this.frame.async
             ? "bbl::pinned::async_finally"
