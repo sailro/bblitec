@@ -1988,12 +1988,6 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "MediaStream and MediaStreamTrack objects, canvas capture streams and the encoder-less MediaRecorder",
         consumers: INVENTORY,
     },
-    "platform:idle-callbacks": {
-        provenance:
-            "the HTML requestIdleCallback idle periods and IdleDeadline over the realm event loop",
-        consumers: INVENTORY,
-        applicationRealm: true,
-    },
     "image:runtime-decode": {
         provenance:
             "runtime image decoding reaches the WebP codec (image-codecs.ts)",

@@ -810,21 +810,6 @@ const CONSOLE_METHODS = [
     "trace",
 ] as const;
 
-/** Evaluates and discards each operand in `args`, joined by `sep`. */
-function discardedArgs(
-    spelling: IntrinsicSpelling,
-    args: readonly (IntrinsicOperand | undefined)[],
-    sep: "; " | ", ",
-): string {
-    return args
-        .filter((arg): arg is IntrinsicOperand => arg !== undefined)
-        .map(
-            (arg) =>
-                `static_cast<void>(${spelling.convert(arg, "value")})${sep}`,
-        )
-        .join("");
-}
-
 /** The arguments, none spread, between `min` and `max` of them. */
 function plainArguments(
     call: IntrinsicCall,
@@ -6509,7 +6494,19 @@ function promiseRows(): [string, Speller][] {
                               },
                           ],
                       ]
-                    : [],
+                    : kind === "idle"
+                      ? [
+                            [
+                                name,
+                                dynamicFunction(
+                                    "request_idle_callback",
+                                    1,
+                                    2,
+                                    "number",
+                                ),
+                            ],
+                        ]
+                      : [],
         ),
         ...[...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
             kind === "timeout" || kind === "interval"
@@ -6526,7 +6523,19 @@ function promiseRows(): [string, Speller][] {
                             ),
                         ],
                     ]
-                  : [],
+                  : kind === "idle"
+                    ? [
+                          [
+                              name,
+                              dynamicFunction(
+                                  "cancel_idle_callback",
+                                  1,
+                                  1,
+                                  "void",
+                              ),
+                          ],
+                      ]
+                    : [],
         ),
         ["close", dynamicFunction("close_realm", 0, 0, "void")],
     ];
@@ -9292,24 +9301,12 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ],
     ["document.hasFocus", () => ({ cpp: "true", held: "boolean" })],
     [
-        "requestIdleCallback",
-        (call, spelling) => {
-            const [cb, opts] = plainArguments(call, spelling, 1, 2);
-            const discard = discardedArgs(spelling, opts ? [opts] : [], "; ");
-            return {
-                cpp: discard
-                    ? `[&]() -> double { ${discard}return bbl::ir::request_idle_callback(${spelling.convert(cb!, "value")}); }()`
-                    : `bbl::ir::request_idle_callback(${spelling.convert(cb!, "value")})`,
-                held: "number",
-            };
-        },
-    ],
-    [
         "IdleDeadline.prototype.timeRemaining",
         (call, spelling) => {
-            const recv = receiver(call, spelling, "value");
+            plainArguments(call, spelling, 0, 0);
+            const deadline = receiver(call, spelling, "value");
             return {
-                cpp: `(static_cast<void>(${recv}), 16.0)`,
+                cpp: `bbl::ir::to_number(bbl::ir::call(bbl::ir::get(${deadline}, "timeRemaining"), bbl::ir::Value(), bbl::ir::Args{}))`,
                 held: "number",
             };
         },

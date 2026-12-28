@@ -1745,7 +1745,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                 schedKind === "interval"
                                     ? 2
                                     : 1;
+                            // An idle callback's deadline is a dynamic object.
                             if (
+                                schedKind !== "idle" &&
                                 value.arguments.length >= 1 &&
                                 value.arguments.length <= maxArgs
                             )

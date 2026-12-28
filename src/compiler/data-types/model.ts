@@ -178,8 +178,6 @@ interface DataKinds {
     gpu: { kind: "gpu" };
     "gpu-adapter": { kind: "gpu-adapter" };
     "gpu-adapter-info": { kind: "gpu-adapter-info" };
-    /** A requestIdleCallback callback's IdleDeadline (`bblite/pal_idle_callbacks.hpp`). */
-    "idle-deadline": { kind: "idle-deadline" };
     /** `indexedDB` (`bblite/js_indexed_db.hpp`). */
     "idb-factory": { kind: "idb-factory" };
     /** An `IDBOpenDBRequest`. */

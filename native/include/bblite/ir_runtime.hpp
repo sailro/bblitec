@@ -13195,6 +13195,33 @@ inline void cancel_animation_frame(const Value& id = Value()) {
             static_cast<pal::EventLoop::AnimationFrameId>(*number));
 }
 
+/**
+ * `requestIdleCallback(callback, { timeout })`: the callback runs in an idle period, or once
+ * `timeout` ms (> 0) passed, with an IdleDeadline of its own; the request's id.
+ */
+inline double request_idle_callback(const Value& callback, const Value& options = Value()) {
+    if (!callback.is<Function>())
+        throw js::NamedError("TypeError", "The \"callback\" argument must be of type function.");
+    const Value timeout = is_nullish(options) ? Value() : get(options, "timeout");
+    return static_cast<double>(pal::EventLoop::current().request_idle_callback(
+        [callback](const pal::IdleDeadline& deadline) {
+            static const Shape& shape = Shape::literal({"didTimeout", "timeRemaining"});
+            const Value given = make_object(
+                shape, {Value(deadline.did_timeout),
+                        Value(Function(js::make_closure(
+                            std::tuple{deadline}, [](auto& environment, Value, Args) -> Value {
+                                return Value(std::get<0>(environment).time_remaining());
+                            })))});
+            static_cast<void>(call(callback, Value(), Args{given}));
+        },
+        timeout.is<Undefined>() ? 0u : js::to_uint32(to_number(timeout))));
+}
+
+/** `cancelIdleCallback(id)`: an id that names no request does nothing. */
+inline void cancel_idle_callback(const Value& id) {
+    pal::EventLoop::current().cancel_idle_callback(js::to_uint32(to_number(id)));
+}
+
 /** `queueMicrotask(callback)`. */
 inline void queue_microtask(const Value& callback) {
     if (!callback.is<Function>())
@@ -13421,23 +13448,6 @@ inline Value make_proxy(Value target, Value handler) {
     static const Class proxy_class{"Proxy", nullptr, {}, {}, nullptr, {}};
     return detail::make_builtin(proxy_class, ProxyState{std::make_shared<std::pair<Value, Value>>(
                                                  std::move(target), std::move(handler))});
-}
-
-/** `requestIdleCallback(cb)`: schedules `cb` on a zero-delay timer with an `IdleDeadline`. */
-inline double request_idle_callback(const Value& cb) {
-    return set_timer(
-        Value(Function(js::make_closure(
-            std::tuple{cb},
-            [](auto& env, Value, Args) -> Value {
-                static const Shape& dl = Shape::literal({"didTimeout", "timeRemaining"});
-                auto tr = Value(Function(js::make_closure(
-                    std::tuple<>{}, [](auto&, Value, Args) -> Value { return Value(16.0); })));
-                auto deadline = make_object(dl, {Value(false), tr});
-                if (std::get<0>(env).template is<Function>())
-                    static_cast<void>(call(std::get<0>(env), Value(), Args{deadline}));
-                return Value();
-            }))),
-        Value(0.0), {}, false);
 }
 
 } // namespace bbl::ir

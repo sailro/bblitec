@@ -35,7 +35,6 @@ export const featureSources: Record<Feature, string[]> = {
     "platform:compression": ["src/pal_compression.cpp"],
     "platform:meshopt": ["src/pal_meshopt.cpp"],
     "platform:web-platform": ["src/pal_web_platform.cpp"],
-    "platform:idle-callbacks": [],
     "platform:media-stream": [],
     "image:runtime-decode": [],
     "browser:image-bitmap": ["src/pal_image.cpp"],
@@ -691,9 +690,6 @@ function webPlatformHeaders(
     const headers = [
         ...(features.includes("platform:media-stream")
             ? ["pal_media_stream"]
-            : []),
-        ...(features.includes("platform:idle-callbacks")
-            ? ["pal_idle_callbacks"]
             : []),
         ...stored,
     ];

@@ -87,10 +87,28 @@ button.addEventListener("click", () => {
     if (show(`Delete rule ${index + 1} (${rule.do.action})?`)) deleted++;
     void fullscreen();
 });
+cancelIdleCallback(
+    requestIdleCallback(() => fail("a cancelled idle callback")),
+);
+// The task outlasts the timeout: the callback comes before any idle period.
+let timedOut = false;
+requestIdleCallback(
+    (deadline) => {
+        timedOut = deadline.didTimeout && deadline.timeRemaining() === 0;
+    },
+    { timeout: 1 },
+);
+const requested = Date.now();
+while (Date.now() - requested < 20);
 requestIdleCallback((deadline) => {
     const left = deadline.timeRemaining();
     if (deadline.didTimeout || !(left > 0 && left <= 50))
         fail("idle deadline " + left);
+    if (!timedOut) fail("a timed-out idle callback");
+    const started = Date.now();
+    while (deadline.timeRemaining() > 0)
+        if (Date.now() - started > 1000)
+            fail("an idle period that never ends");
     // The click lands on the button once it is laid out.
     if (button.getBoundingClientRect().width !== 80) fail("button layout");
     show("click");

@@ -2302,7 +2302,6 @@ export type Feature =
     | "platform:compression"
     | "platform:meshopt"
     | "platform:web-platform"
-    | "platform:idle-callbacks"
     | "platform:media-stream"
     | "image:runtime-decode"
     | "browser:image-bitmap"
