@@ -388,9 +388,7 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
     // The shared collector owns the plan walk, the generated pick
     // predicate and the id/range assignment; only "does this row have
     // GPU buffers" is answered here. Candidate rows carry plan-item
-    // indices rather than pointers: the same function pushes into
-    // `state.splat_passes` below, and a raw pointer into a growing
-    // vector is the shape of the bloom-composite crash.
+    // indices, which hold when the plan's storage moves.
     const std::vector<PickMeshCandidate> candidates = collect_pick_mesh_candidates(
         engine, scene, render_plan, pick_meshes.size(),
         [&](std::size_t item_index) {
@@ -539,64 +537,59 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
 #endif
 
 #if BBLITE_HAS_SPLATS
-    // The clouds and their sorted order buffers are the frame loop's:
-    // its upload phase creates each pass and brings the sort current
-    // before the drain a pick can arrive on, and a scene that picks
-    // sooner than one elapsed frame yields sooner than the pin's own
-    // `firstSortReady` scene does. The pick only reads.
-    if (!state.splat_passes.empty() && !state.pick_cloud_pipeline) {
-        // Group 2 of the pin's cloud pick module: the id colour block.
-        constexpr std::array<DawnLayoutStage, 2> cloud_stages{{
-            {"picking-splat.vert", WGPUShaderStage_Vertex},
-            {"picking-splat.frag", WGPUShaderStage_Fragment},
-        }};
-        state.pick_cloud_color_layout = create_dawn_reflected_layout(state.device, cloud_stages, 2);
-        state.pick_cloud_pipeline = create_dawn_pick_cloud_pipeline(
-            state.device, state.pick_scene_layout, state.splat_passes[0].layout,
-            state.pick_cloud_color_layout);
-        const auto uniform_pair = [&](std::uint64_t size, WGPUBindGroupLayout layout,
-                                      WGPUBuffer& buffer, WGPUBindGroup& group) {
-            WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
-            descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-            descriptor.size = size;
-            buffer = wgpuDeviceCreateBuffer(state.device, &descriptor);
+    // Each attached cloud, with the order the last frame sorted.
+    std::span<DawnSplatPass> clouds;
+    if (pick_sources)
+        clouds = state.splats.scene(scene).attached(scene, splat_pass_builder(state, engine));
+    if (!clouds.empty()) {
+        const auto uniform_block = [&](std::uint64_t size, WGPUBindGroupLayout layout) {
+            DawnSplatBlock block{create_dawn_splat_uniforms(state.device, size), {}};
             WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
             entry.binding = 0;
-            entry.buffer = buffer;
+            entry.buffer = block.buffer;
             entry.size = size;
-            WGPUBindGroupDescriptor descriptor_group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-            descriptor_group.layout = layout;
-            descriptor_group.entryCount = 1;
-            descriptor_group.entries = &entry;
-            group = wgpuDeviceCreateBindGroup(state.device, &descriptor_group);
+            WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            descriptor.layout = layout;
+            descriptor.entryCount = 1;
+            descriptor.entries = &entry;
+            block.group = DawnBindGroup{wgpuDeviceCreateBindGroup(state.device, &descriptor)};
+            if (!block.group)
+                dawn_error("cloud pick bind group");
+            return block;
         };
-        uniform_pair(64, state.pick_scene_layout, state.pick_cloud_shear,
-                     state.pick_cloud_shear_group);
-        uniform_pair(16, state.pick_cloud_color_layout, state.pick_cloud_color,
-                     state.pick_cloud_color_group);
-    }
-    // One cloud per pick: the shear and the id colour are single
-    // buffers, so a second cloud would need the same dynamic-offset
-    // treatment the mesh blocks get. No reached scene loads two.
-    if (pick_sources && state.splat_passes.size() > 1) {
-        throw std::runtime_error("Picking more than one Gaussian cloud needs a per-cloud "
-                                 "id buffer; the reached slice loads one.");
-    }
-    for (DawnSplatPass& splat : state.splat_passes) {
-        if (!pick_sources)
-            break;
-        // Refresh data before encoding, retaining the last frame's order.
-        sync_dawn_splat_data(state.queue, handle_at(engine.splat_meshes, splat.mesh), splat);
         std::array<float, 16> shear{};
+        if (!state.pick_cloud_pipeline) {
+            // Group 2 of the pin's cloud pick module: the id colour block.
+            constexpr std::array<DawnLayoutStage, 2> cloud_stages{{
+                {"picking-splat.vert", WGPUShaderStage_Vertex},
+                {"picking-splat.frag", WGPUShaderStage_Fragment},
+            }};
+            state.pick_cloud_color_layout =
+                create_dawn_reflected_layout(state.device, cloud_stages, 2);
+            state.pick_cloud_pipeline = create_dawn_pick_cloud_pipeline(
+                state.device, state.pick_scene_layout, state.splat_programs.layout,
+                state.pick_cloud_color_layout);
+            state.pick_cloud_shear = uniform_block(sizeof(shear), state.pick_scene_layout);
+        }
         compute_cloud_pick_matrix(shear, pointer.sample_x, pointer.sample_y, pointer.w, pointer.h);
-        DawnGpuDevice{state.queue}.write_buffer(state.pick_cloud_shear, 0, shear.data(),
-                                                shear.size() * sizeof(float));
-        const std::array<float, 3> color = encode_pick_id_to_color(next_id);
-        const std::array<float, 4> picking_block{color[0], color[1], color[2], 0.0f};
-        DawnGpuDevice{state.queue}.write_buffer(state.pick_cloud_color, 0, picking_block.data(),
-                                                picking_block.size() * sizeof(float));
-        ranges.push_back({next_id, PickedNodeKind::splat_mesh, splat.mesh.value});
-        ++next_id;
+        DawnGpuDevice{state.queue}.write_buffer(state.pick_cloud_shear.buffer, 0, shear.data(),
+                                                sizeof(shear));
+        const DawnSplatWriter writer{state.queue};
+        for (DawnSplatPass& splat : clouds) {
+            const SplatMeshRecord& record = handle_at(engine.splat_meshes, splat.mesh);
+            sync_splat_data(record, splat, writer);
+            if (!splat.pick.group) {
+                splat.pick =
+                    create_dawn_splat_block(state.device, state.splat_programs.layout, splat);
+                splat.pick_color =
+                    uniform_block(sizeof(std::array<float, 4>), state.pick_cloud_color_layout);
+            }
+            writer.write_pick(splat,
+                              splat_uniforms(scene, engine, camera, record, pointer.w, pointer.h),
+                              cloud_pick_color(next_id));
+            ranges.push_back({next_id, PickedNodeKind::splat_mesh, splat.mesh.value});
+            ++next_id;
+        }
     }
 #endif
 #if BBLITE_HAS_BILLBOARDS
@@ -862,22 +855,14 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
         draw_pick_candidate(pass, mesh, candidates[index]);
     }
 #if BBLITE_HAS_SPLATS
-    for (const DawnSplatPass& splat : state.splat_passes) {
-        if (!pick_sources)
-            break;
+    for (const DawnSplatPass& splat : clouds) {
         if (splat.vertex_count == 0)
             continue;
         wgpuRenderPassEncoderSetPipeline(pass, state.pick_cloud_pipeline);
-        wgpuRenderPassEncoderSetBindGroup(pass, 0, state.pick_cloud_shear_group, 0, nullptr);
-        wgpuRenderPassEncoderSetBindGroup(pass, 1, splat.group, 0, nullptr);
-        wgpuRenderPassEncoderSetBindGroup(pass, 2, state.pick_cloud_color_group, 0, nullptr);
-        wgpuRenderPassEncoderSetVertexBuffer(pass, 0, splat.quad, 0, WGPU_WHOLE_SIZE);
-        wgpuRenderPassEncoderSetVertexBuffer(pass, 1, splat.order, 0, WGPU_WHOLE_SIZE);
-        wgpuRenderPassEncoderSetIndexBuffer(pass, splat.indices, WGPUIndexFormat_Uint16, 0,
-                                            WGPU_WHOLE_SIZE);
-        count_gpu_draw(wgpuRenderPassEncoderDrawIndexed, pass,
-                       static_cast<std::uint32_t>(upstream::splat_quad_indices.size()),
-                       splat.vertex_count, 0, 0, 0);
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, state.pick_cloud_shear.group, 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(pass, 1, splat.pick.group, 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(pass, 2, splat.pick_color.group, 0, nullptr);
+        draw_dawn_splat_quads(pass, splat);
     }
 #endif
 #if BBLITE_HAS_BILLBOARDS

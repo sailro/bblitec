@@ -1057,7 +1057,8 @@ struct DawnState : DawnDevice {
     std::uint64_t scene_sprite_renderable_version = 0;
 #endif
 #if BBLITE_HAS_SPLATS
-    std::vector<DawnSplatPass> splat_passes;
+    DawnSplatPrograms splat_programs;
+    SplatScenes<DawnSplatPass> splats;
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
     /** Lowered renderables drawn in the scene's own pass and each task's (pal_external_renderables.hpp). */
@@ -1129,10 +1130,7 @@ struct DawnState : DawnDevice {
 #if BBLITE_HAS_SPLATS
     WGPURenderPipeline pick_cloud_pipeline = nullptr;
     WGPUBindGroupLayout pick_cloud_color_layout = nullptr;
-    WGPUBuffer pick_cloud_shear = nullptr;
-    WGPUBindGroup pick_cloud_shear_group = nullptr;
-    WGPUBuffer pick_cloud_color = nullptr;
-    WGPUBindGroup pick_cloud_color_group = nullptr;
+    DawnSplatBlock pick_cloud_shear;
 #endif
 #endif
 
@@ -1949,16 +1947,7 @@ struct DawnState : DawnDevice {
         if (pick_cloud_color_layout) {
             wgpuBindGroupLayoutRelease(pick_cloud_color_layout);
         }
-        if (pick_cloud_shear_group) {
-            wgpuBindGroupRelease(pick_cloud_shear_group);
-        }
-        if (pick_cloud_shear)
-            wgpuBufferRelease(pick_cloud_shear);
-        if (pick_cloud_color_group) {
-            wgpuBindGroupRelease(pick_cloud_color_group);
-        }
-        if (pick_cloud_color)
-            wgpuBufferRelease(pick_cloud_color);
+        pick_cloud_shear = {};
 #endif
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
@@ -2225,10 +2214,8 @@ struct DawnState : DawnDevice {
                 wgpuShaderModuleRelease(module);
         }
 #if BBLITE_HAS_SPLATS
-        for (DawnSplatPass& splat : splat_passes) {
-            release_dawn_splat_pass(splat);
-        }
-        splat_passes.clear();
+        splats = {};
+        splat_programs = {};
 #endif
 #if BBLITE_HAS_BILLBOARDS
         for (DawnBillboardPass& billboard : billboard_passes) {
@@ -4037,6 +4024,16 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
                             DawnBillboardPickContributor& billboard_pick
 #endif
 );
+#endif
+
+#if BBLITE_HAS_SPLATS
+/** Builds the pass of a cloud its scene has none for yet. */
+inline auto splat_pass_builder(DawnState& state, Engine& engine) {
+    return [&](SplatMeshHandle handle) {
+        return create_dawn_splat_pass(state.device, state.queue, state.splat_programs, engine,
+                                      handle);
+    };
+}
 #endif
 
 } // namespace bbl::pal

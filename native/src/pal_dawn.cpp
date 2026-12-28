@@ -1875,30 +1875,13 @@ public:
 #endif
         }
 
-        void upload_splats([[maybe_unused]] const SceneSyncOutcome& outcome) {
+        void upload_splats(const SceneSyncOutcome&) {
 #if BBLITE_HAS_SPLATS
-            Engine& engine = rows.engine;
             DawnState& state = rows.state;
-            const Scene& scene = run.data_.scene;
-            const CameraPassMatrices& matrices = outcome.pass.matrices;
-            const std::uint32_t width = run.data_.width, height = run.data_.height;
-            // Lazily built: the clouds are known only once the scene has run.
-            // Each update returns on the renderable's own test without a
-            // camera -- which tests `scene.camera`, not the pass's -- and the
-            // sort then follows the camera with the pin's own epsilon.
-            if (state.splat_passes.empty()) {
-                for (const SplatMeshHandle splat : scene.splat_meshes) {
-                    state.splat_passes.push_back(create_dawn_splat_pass(
-                        state.device, state.queue, state.frame_color_format,
-                        WGPUTextureFormat_Depth24PlusStencil8, state.sample_count, engine, splat));
-                }
-            }
-            const CameraRecord* const camera = scene_camera(engine, scene);
-            for (DawnSplatPass& splat : state.splat_passes) {
-                upload_dawn_splat_pass(state.queue, engine, splat, camera, matrices.view,
-                                       matrices.projection, matrices.camera_position,
-                                       static_cast<float>(width), static_cast<float>(height));
-            }
+            update_splat_scenes(state.splats, run.data_.active_registered_scenes, rows.engine,
+                                run.data_.width, run.data_.height,
+                                splat_pass_builder(state, rows.engine),
+                                DawnSplatWriter{state.queue});
 #endif
         }
 
@@ -2855,9 +2838,11 @@ public:
                     // renderable beside one, so it draws at the end of the
                     // bucket and a scene that mixed the two would need the
                     // pin's own `_sortDistance` before this is right.
-                    for (const DawnSplatPass& splat : state.splat_passes) {
-                        record_dawn_splat_pass(pass, splat);
-                    }
+                    record_dawn_splat_passes(state.device, pass, state.splat_programs,
+                                             {state.frame_color_format,
+                                              WGPUTextureFormat_Depth24PlusStencil8,
+                                              state.sample_count},
+                                             state.splats.scene(scene).bound());
 #endif
                     break;
                 case upstream::RenderStage::ground:
@@ -3051,6 +3036,11 @@ public:
                                 refuse_external_renderables(graph_scene,
                                                             "a temporal anti-aliasing source pass");
 #endif
+#if BBLITE_HAS_SPLATS
+                                if (task.render.auto_mirror)
+                                    refuse_splats(graph_scene,
+                                                  "a temporal anti-aliasing source pass");
+#endif
                                 // `validate_temporal_source` refuses a task
                                 // without a camera.
                                 CameraRecord* const source_camera = pass_camera;
@@ -3235,6 +3225,10 @@ public:
                                 if (task.render.auto_mirror)
                                     refuse_external_renderables(graph_scene,
                                                                 "a depth-only render task");
+#endif
+#if BBLITE_HAS_SPLATS
+                                if (task.render.auto_mirror)
+                                    refuse_splats(graph_scene, "a depth-only render task");
 #endif
                                 WGPURenderPassDepthStencilAttachment depth_attachment{};
                                 depth_attachment.view =
@@ -3500,6 +3494,10 @@ public:
                             }
 #endif
                             if (task.render.split_linear_opaque) {
+#if BBLITE_HAS_SPLATS
+                                if (task.render.auto_mirror)
+                                    refuse_splats(graph_scene, "a split linear scene pass");
+#endif
                                 wgpuRenderPassEncoderEnd(task_pass);
                                 task_pass.reset();
                                 continue;
@@ -3594,6 +3592,20 @@ public:
                                 state.text->scene.draw(state.text->borrow_pass(task_pass),
                                                        bbl::text_surface(engine));
                             }
+#endif
+#if BBLITE_HAS_SPLATS
+                            // A task mirroring its scene draws the scene's clouds
+                            // where the scene's own pass does.
+                            if (task.render.auto_mirror)
+                                record_dawn_splat_passes(
+                                    state.device, task_pass, state.splat_programs,
+                                    {target.color_format,
+                                     pass_has_depth ? pass_depth_format
+                                                    : WGPUTextureFormat_Undefined,
+                                     samples,
+                                     target_record.depth_compare.value_or(
+                                         upstream::pinned_depth_compare)},
+                                    state.splats.scene(graph_scene).bound());
 #endif
 #if BBLITE_PINNED_BACKGROUNDS
                             // Ground is the final scene stage, after transparent

@@ -64,6 +64,7 @@ Rules:
   - Object URLs (`URL.createObjectURL(blob)`): `loadTexture2D` decodes blob bytes; `loadKtx2Texture2D` matches packaged KTX2 bytes from a fetched file or zip member (rejects others). Realms settle both as promises.
 - **Splatting & MeshLoD**:
   - `loadGaussianSplatStream` runs the lowered pinned streaming library on the WebGPU-subset device (numeric budgets, `signal`; `enableGaussianPointSplatting`/`disableGaussianPointSplatting`; `splatsData`/`updateData` require equal counts).
+  - Splat clouds of every registered scene draw and pick; a depth-only, temporal anti-aliasing source or split-linear pass of a scene with clouds refuses.
   - `loadMeshLoD` (instances, scene, setters, diagnostics) runs the lowered pinned library over packaged `.mlod` or HTTP(S) range requests (meshopt pages, GPU selection, pinned PBR over `PbrMaterialProps`, `request.fetch` as `typeof fetch`; in-memory sources refuse).
 - **Environments, baking & particles**:
   - HDR (pinned GGX prefilter), DDS, `.env`, baked BRDF LUT, static local probes, procedural sky; live probe rebuilding refuses.

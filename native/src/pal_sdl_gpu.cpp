@@ -541,10 +541,8 @@ void release(GpuState& state) {
 #endif
 #endif
 #if BBLITE_HAS_SPLATS
-    for (SplatPass& splat : state.splat_passes) {
-        release_splat_pass(state.device, splat);
-    }
-    state.splat_passes.clear();
+    state.splats = {};
+    state.splat_pipelines.clear();
 #endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
     release_clustered_lights(state.device, state.clustered);
@@ -3221,15 +3219,6 @@ public:
 #endif
         // Every material family and scene stage targets this frame attachment.
         state.frame_color_format = color_target.format;
-#if BBLITE_HAS_SPLATS
-        // One pass per cloud the scene registered, against the same
-        // attachment and depth the scene's own draws use.
-        for (const SplatMeshHandle splat : scene.splat_meshes) {
-            state.splat_passes.push_back(create_splat_pass(state.device, engine, splat,
-                                                           color_target.format, state.depth_format,
-                                                           state.sample_count));
-        }
-#endif
 
         // Shared scene graphics pipeline base with no shaders bound: composed
         // material/shader/background pipelines set their own vertex and
@@ -4254,18 +4243,13 @@ public:
 #endif
         }
 
-        void upload_splats([[maybe_unused]] const SceneSyncOutcome& outcome) {
+        void upload_splats(const SceneSyncOutcome&) {
 #if BBLITE_HAS_SPLATS
-            // The sort runs on this thread before the draw that reads it,
-            // which is the state `firstSortReady` waits for. The renderable
-            // tests `scene.camera`, not the pass's.
-            Engine& engine = run.data_.engine;
             GpuState& state = rows.state;
-            const CameraPassMatrices& matrices = outcome.pass.matrices;
-            const CameraRecord* const camera = scene_camera(engine, run.data_.scene);
-            for (SplatPass& splat : state.splat_passes) {
-                upload_splat_pass(engine, splat, camera, matrices.view, rows.uploads);
-            }
+            update_splat_scenes(state.splats, run.data_.active_registered_scenes, run.data_.engine,
+                                run.current_frame().width, run.current_frame().height,
+                                splat_pass_builder(state, run.data_.engine),
+                                SdlSplatWriter{rows.uploads});
 #endif
         }
 
@@ -5655,6 +5639,11 @@ public:
                                     refuse_external_renderables(
                                         graph_scene, "a temporal anti-aliasing source pass");
 #endif
+#if BBLITE_HAS_SPLATS
+                                    if (task.render.auto_mirror)
+                                        refuse_splats(graph_scene,
+                                                      "a temporal anti-aliasing source pass");
+#endif
                                     PreparedSdlScenePass prepared;
                                     prepared.target = color;
                                     if (depth)
@@ -5686,6 +5675,10 @@ public:
                                 if (task.render.auto_mirror)
                                     refuse_external_renderables(graph_scene,
                                                                 "a depth-only render task");
+#endif
+#if BBLITE_HAS_SPLATS
+                                if (task.render.auto_mirror)
+                                    refuse_splats(graph_scene, "a depth-only render task");
 #endif
                                 SDL_GPUDepthStencilTargetInfo task_depth{};
                                 task_depth.texture = target.depth;
@@ -6131,15 +6124,32 @@ public:
 #endif
                                        ,
                                        transparent_bindings_synced);
-                            if (task.render.scene_stages && !task.render.split_linear_opaque) {
+                            const bool closing_scene_stages =
+                                task.render.scene_stages && !task.render.split_linear_opaque;
 #if BBLITE_HAS_TEXT
-                                // The scene's text, bound for this pass's
-                                // attachments (`validate_text_scene`).
-                                if (graph_layer == 0)
-                                    state.text->scene.draw(
-                                        state.text->borrow_pass(command, task_pass),
-                                        bbl::text_surface(engine));
+                            // The scene's text, bound for this pass's
+                            // attachments (`validate_text_scene`).
+                            if (closing_scene_stages && graph_layer == 0)
+                                state.text->scene.draw(state.text->borrow_pass(command, task_pass),
+                                                       bbl::text_surface(engine));
 #endif
+#if BBLITE_HAS_SPLATS
+                            // A task mirroring its scene draws the scene's clouds
+                            // where the scene's own pass does.
+                            if (task.render.auto_mirror) {
+                                if (task.render.split_linear_opaque)
+                                    refuse_splats(graph_scene, "a split linear scene pass");
+                                record_splat_passes(
+                                    state.device, command, task_pass, state.splat_pipelines,
+                                    {task_shader_target.color, task_shader_target.depth,
+                                     task_shader_target.samples,
+                                     task_shader_target.depth_compare.value_or(
+                                         upstream::pinned_depth_compare)},
+                                    state.splats.scene(graph_scene).bound());
+                                state.pass_uniforms.reset();
+                            }
+#endif
+                            if (closing_scene_stages) {
 #if BBLITE_PINNED_BACKGROUNDS
                                 draw_task_background(task_pass, handle, task_matrix, task_camera,
                                                      state.background_draws.ground);
@@ -7606,12 +7616,11 @@ public:
                     // `isTransparent: true` on the pinned renderable, so
                     // a cloud belongs to this bucket. The Dawn sibling
                     // states the ordering caveat.
-                    for (const SplatPass& splat : state.splat_passes) {
-                        record_splat_pass(command, pass, engine, splat, frame_view,
-                                          frame_projection, frame_camera_position,
-                                          static_cast<double>(width), static_cast<double>(height));
-                        state.pass_uniforms.reset();
-                    }
+                    record_splat_passes(
+                        state.device, command, pass, state.splat_pipelines,
+                        {state.frame_color_format, state.depth_format, state.sample_count},
+                        state.splats.scene(scene).bound());
+                    state.pass_uniforms.reset();
 #endif
                     break;
                 case upstream::RenderStage::ground:

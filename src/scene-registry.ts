@@ -5289,6 +5289,19 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "regression-splat-scenes",
+        name: "Regression - Gaussian Clouds in Layered Scenes",
+        source: "examples/regression-splat-scenes.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Gaussian Clouds in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 10,
+        },
+    },
+    {
         // A layered scene over another, a shadow light in each: receivers of
         // one material variant sample their own scene's map.
         id: "regression-two-shadows",

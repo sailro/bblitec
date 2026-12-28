@@ -1980,10 +1980,10 @@ void validate_pick_contributors([[maybe_unused]] const Engine& engine,
 #endif
 
 #if BBLITE_HAS_PICKING && BBLITE_HAS_SPLATS
-std::array<float, 3> encode_pick_id_to_color(std::uint32_t id) {
+std::array<float, 4> cloud_pick_color(std::uint32_t id) {
     const std::array<double, 3> color = upstream::encode_id_to_color(static_cast<double>(id));
     return {static_cast<float>(color[0]), static_cast<float>(color[1]),
-            static_cast<float>(color[2])};
+            static_cast<float>(color[2]), 0.0f};
 }
 #endif
 

@@ -406,6 +406,7 @@ Repository fixtures against pinned Babylon Lite.
 | two-ssr | <img src="images/scenes/regression-two-ssr.png" alt="Two reflecting scenes rendering" width="160"> | 0.045/0.065 | pixel‑perfect | Two Reflecting Scenes |
 | cookies | <img src="images/scenes/regression-cookies.png" alt="Two scenes with cookies rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Scenes With Cookies |
 | two-shadows | <img src="images/scenes/regression-two-shadows.png" alt="Two scenes with shadows rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Scenes With Shadows |
+| splat-scenes | <img src="images/scenes/regression-splat-scenes.png" alt="Gaussian clouds in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Gaussian Clouds in Layered Scenes |
 | node-local-attributes | <img src="images/scenes/regression-node-local-attributes.png" alt="Node local attributes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Node Local Attributes |
 | morph-ground | <img src="images/scenes/regression-morph-ground.png" alt="Morph storage ground rendering" width="160"> | pixel‑perfect | pixel‑perfect | Morph Storage Ground |
 | timer-callback-cells | <img src="images/scenes/regression-timer-callback-cells.png" alt="Timer callback cells rendering" width="160"> | pixel‑perfect | pixel‑perfect | Timer Callback Cells |

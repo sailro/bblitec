@@ -4,6 +4,8 @@
 #include <bblite/upstream/splat_sort.hpp>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <numeric>
 #include <string>
 #include <span>
 
@@ -17,7 +19,8 @@ struct Texture {
     std::size_t slot;
 };
 struct Buffer {
-    bool order;
+    std::string name;
+    std::vector<float> floats{};
 };
 struct Recorder {
     std::vector<std::string> events;
@@ -57,7 +60,9 @@ struct GpuBufferUploadBatch {
         require(cycle, "splat texture write stopped cycling");
         recorder->texture(texture, bytes, size, width, height);
     }
-    void update(Buffer*, const void*, std::size_t) { recorder->events.push_back("order"); }
+    void update(Buffer* buffer, const void*, std::size_t) {
+        recorder->events.push_back(buffer->name);
+    }
 };
 static void wgpuQueueWriteTexture(Recorder* recorder, const WGPUTexelCopyTextureInfo* texture,
                                   const void* bytes, std::size_t size,
@@ -69,41 +74,35 @@ static void wgpuQueueWriteTexture(Recorder* recorder, const WGPUTexelCopyTexture
     require(extent->depthOrArrayLayers == 1, "Dawn texture depth changed");
     recorder->texture(texture->texture, bytes, size, extent->width, extent->height);
 }
-static void wgpuQueueWriteBuffer(Recorder* recorder, Buffer* buffer, std::uint64_t, const void*,
-                                 std::size_t) {
-    recorder->events.push_back(buffer->order ? "order" : "uniforms");
+static void wgpuQueueWriteBuffer(Recorder* recorder, Buffer* buffer, std::uint64_t,
+                                 const void* bytes, std::size_t size) {
+    recorder->events.push_back(buffer->name);
+    const auto* floats = static_cast<const float*>(bytes);
+    buffer->floats.assign(floats, floats + size / sizeof(float));
 }
 
+// The camera arithmetic the generated renderer owns: a view that slides the
+// world by the camera's radius, and a projection that keeps the aspect.
+namespace bbl::upstream {
+static std::array<float, 16> build_camera_view_matrix(const CameraRecord& camera) {
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, static_cast<float>(camera.radius), 0, 0, 1};
+}
+static std::array<float, 16> build_scene_projection(const CameraRecord&, double aspect) {
+    return {static_cast<float>(aspect), 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+}
+} // namespace bbl::upstream
+
 namespace bbl::pal {
-struct PassState {
-    SplatMeshHandle mesh{};
-    std::uint64_t data_version = 0;
-    upstream::SplatSortScratch scratch = upstream::create_splat_sort_scratch(3);
-    std::vector<std::uint32_t> cpu_order = std::vector<std::uint32_t>(3);
-    std::vector<float> order_floats = std::vector<float>(3);
-    std::array<float, 4> depth_transform{};
-    Buffer* order = nullptr;
-};
-struct SplatPass : PassState {
-    struct Binding {
-        Texture* texture;
-    };
-    std::array<Binding, 7> textures{};
-    std::array<float, 16> world{};
-};
-struct DawnSplatPass : PassState {
-    std::array<Texture*, 7> textures{};
-    Buffer* uniforms = nullptr;
-};
-// The render capability the extracted upload functions test: the
-// fixture payload carries no spherical-harmonic textures.
-#define BBLITE_SPLAT_SH 0
+static CameraRecord* scene_camera(Engine& engine, const Scene& scene) {
+    return handle_find(engine.cameras, scene.camera);
+}
 #include "pal_update.hpp"
-#include "frame_uploads.hpp"
 } // namespace bbl::pal
 
-template <typename Pass, typename Sync, typename Frame> static void check(Sync sync, Frame frame) {
+template <typename Pass, typename MakeWriter> static void check(MakeWriter make_writer) {
     bbl::Engine engine;
+    bbl::Scene scene;
+    engine.cameras.emplace_back();
     engine.splat_meshes.emplace_back();
     auto& record = engine.splat_meshes.front();
     record.vertex_count = 3;
@@ -114,12 +113,18 @@ template <typename Pass, typename Sync, typename Frame> static void check(Sync s
     record.cov_a_rgba.assign(16, 2.0f);
     record.cov_b_rgba.assign(16, 3.0f);
     record.colors_rgba.assign(16, 4.0f);
-    Buffer order{true}, uniforms{false};
+    Buffer order{"order"}, uniforms{"uniforms"}, pick{"pick"}, pick_color{"pick color"};
     Pass pass;
-    pass.mesh = bbl::SplatMeshHandle{0};
+    static_cast<bbl::pal::SplatPassState&>(pass) =
+        bbl::pal::create_splat_pass_state(record, bbl::SplatMeshHandle{0});
+    require(pass.order_floats == std::vector<float>({0, 1, 2}),
+            "the order does not start as the identity");
     pass.order = &order;
-    if constexpr (std::is_same_v<Pass, bbl::pal::DawnSplatPass>)
-        pass.uniforms = &uniforms;
+    if constexpr (std::is_same_v<Pass, bbl::pal::DawnSplatPass>) {
+        pass.draw.buffer = &uniforms;
+        pass.pick.buffer = &pick;
+        pass.pick_color.buffer = &pick_color;
+    }
     std::array<Texture, 7> textures{};
     for (std::size_t slot = 0; slot < textures.size(); ++slot) {
         textures[slot].slot = slot;
@@ -129,18 +134,24 @@ template <typename Pass, typename Sync, typename Frame> static void check(Sync s
         else
             pass.textures[slot] = &textures[slot];
     }
+    const auto frame = [&](Recorder& recorder) {
+        bbl::pal::update_splat_pass(scene, engine, pass, 1280, 720, make_writer(recorder));
+    };
+    const auto sync = [&](Recorder& recorder) {
+        bbl::pal::sync_splat_data(record, pass, make_writer(recorder));
+    };
     Recorder recorder;
     // A scene without a camera leaves the cloud untouched: the renderable's
     // update returns on its own test before any upload or sort.
-    frame(recorder, engine, pass, nullptr);
+    frame(recorder);
     require(recorder.events.empty() && pass.data_version == 0 &&
                 pass.cpu_order == std::vector<std::uint32_t>(3, 0u),
             "camera-less frame updated the cloud");
-    const bbl::CameraRecord camera{};
-    frame(recorder, engine, pass, &camera);
+    scene.camera = bbl::CameraHandle{0};
+    frame(recorder);
     require(pass.cpu_order == std::vector<std::uint32_t>({0, 2, 1}), "initial order");
     recorder.events.clear();
-    frame(recorder, engine, pass, &camera);
+    frame(recorder);
     require(std::count(recorder.events.begin(), recorder.events.end(), "order") == 0,
             "stationary frame sorted again");
 
@@ -148,10 +159,10 @@ template <typename Pass, typename Sync, typename Frame> static void check(Sync s
     record.positions = {0, 0, 0, 0, 0, 4, 0, 0, 2};
     record.centers_rgba[0] = 17;
     recorder.events.clear();
-    sync(recorder, record, pass);
+    sync(recorder);
     require(recorder.events.empty(), "uncommitted data uploaded");
     ++record.data_version;
-    sync(recorder, record, pass);
+    sync(recorder);
     require(recorder.events ==
                 std::vector<std::string>({"texture0", "texture1", "texture2", "texture3"}),
             "payload order/count");
@@ -169,7 +180,7 @@ template <typename Pass, typename Sync, typename Frame> static void check(Sync s
         require(textures[slot].bytes == std::vector<std::uint8_t>(64, 0x7d), "SH changed");
     }
     recorder.events.clear();
-    frame(recorder, engine, pass, &camera);
+    frame(recorder);
     require(pass.cpu_order == std::vector<std::uint32_t>({1, 2, 0}),
             "updated positions not sorted");
     require(std::count(recorder.events.begin(), recorder.events.end(), "order") == 1,
@@ -184,7 +195,7 @@ template <typename Pass, typename Sync, typename Frame> static void check(Sync s
     recorder.fail_slot = 2;
     bool failed = false;
     try {
-        sync(recorder, record, pass);
+        sync(recorder);
     } catch (const std::runtime_error&) {
         failed = true;
     }
@@ -193,41 +204,75 @@ template <typename Pass, typename Sync, typename Frame> static void check(Sync s
             "failed upload consumed version");
     recorder.fail_slot = 99;
     recorder.events.clear();
-    frame(recorder, engine, pass, &camera);
+    frame(recorder);
     require(recorder.events.size() >= 5 && recorder.events[0] == "texture0" &&
                 recorder.events[3] == "texture3" && recorder.events[4] == "order",
             "frame upload precedes order");
     const auto depth = pass.depth_transform;
     recorder.events.clear();
-    sync(recorder, record, pass);
+    sync(recorder);
     require(recorder.events.empty() && pass.depth_transform == depth,
             "idle refresh invalidated sort");
     // Keep the pin's zero-kernel/epsilon decision, even after a data update.
     record.scaling = bbl::Vec3{0, 0, 0};
     ++record.data_version;
     recorder.events.clear();
-    frame(recorder, engine, pass, &camera);
+    frame(recorder);
     require(std::count(recorder.events.begin(), recorder.events.end(), "order") == 0,
             "data version bypassed the pinned zero-kernel gate");
+
+    // A pick writes the matrices of its own turn and leaves the frame's block.
+    if constexpr (std::is_same_v<Pass, bbl::pal::DawnSplatPass>) {
+        const auto drawn = uniforms.floats;
+        engine.cameras.front().radius = 5;
+        recorder.events.clear();
+        make_writer(recorder).write_pick(
+            pass, bbl::pal::splat_uniforms(scene, engine, engine.cameras.front(), record, 640, 320),
+            {0.25f, 0.5f, 0.75f, 0.0f});
+        require(recorder.events == std::vector<std::string>({"pick", "pick color"}),
+                "a pick wrote another block");
+        // The view follows the world, and its translation the camera.
+        require(pick.floats[16 + 12] == 5.0f && pick.floats[32] == 2.0f, "a pick's matrices");
+        require(uniforms.floats == drawn && drawn[16 + 12] == 0.0f, "a pick moved the draw");
+    }
+}
+
+/** A late cloud has a pass at once, and is drawn once the scene publishes its renderables. */
+static void check_scene_clouds() {
+    bbl::Scene scene;
+    std::vector<std::uint32_t> built;
+    const auto create = [&](bbl::SplatMeshHandle handle) {
+        built.push_back(handle.value);
+        bbl::pal::SplatPassState pass;
+        pass.mesh = handle;
+        return pass;
+    };
+    bbl::pal::SceneSplats<bbl::pal::SplatPassState> clouds;
+    scene.splat_meshes.push_back(bbl::SplatMeshHandle{3});
+    require(clouds.bind(scene, create).size() == 1, "the first frame's cloud");
+    scene.splat_meshes.push_back(bbl::SplatMeshHandle{5});
+    require(clouds.attached(scene, create).size() == 2, "a pick's clouds");
+    require(clouds.bind(scene, create).size() == 1, "a cloud drawn before it was published");
+    ++scene.state->renderable_version;
+    require(clouds.bind(scene, create).size() == 2, "a published cloud");
+    // A removed mesh binds the scene's renderables again too.
+    scene.splat_meshes.push_back(bbl::SplatMeshHandle{7});
+    require(clouds.bind(scene, create).size() == 2, "a second late cloud before a rebind");
+    ++scene.state->render_topology_version;
+    require(clouds.bind(scene, create).size() == 3, "a cloud after a mesh change");
+    require(built == std::vector<std::uint32_t>({3, 5, 7}), "each cloud's pass is built once");
 }
 
 int main() try {
-    const std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    check<bbl::pal::SplatPass>(
-        [](auto& recorder, const auto& record, auto& pass) {
-            GpuBufferUploadBatch uploads{&recorder};
-            bbl::pal::sync_splat_data(record, pass, uploads);
-        },
-        [&](auto& recorder, const auto& engine, auto& pass, const bbl::CameraRecord* camera) {
-            bbl::pal::frame_sdl_gpu(recorder, engine, pass, identity, camera);
-        });
+    // The SDL frame stages into its upload batch, the Dawn one writes its queue.
+    std::vector<std::unique_ptr<GpuBufferUploadBatch>> batches;
+    check<bbl::pal::SplatPass>([&](Recorder& recorder) {
+        batches.push_back(std::make_unique<GpuBufferUploadBatch>(GpuBufferUploadBatch{&recorder}));
+        return bbl::pal::SdlSplatWriter{*batches.back()};
+    });
     check<bbl::pal::DawnSplatPass>(
-        [](auto& recorder, const auto& record, auto& pass) {
-            bbl::pal::sync_dawn_splat_data(&recorder, record, pass);
-        },
-        [&](auto& recorder, const auto& engine, auto& pass, const bbl::CameraRecord* camera) {
-            bbl::pal::frame_dawn(recorder, engine, pass, identity, camera);
-        });
+        [](Recorder& recorder) { return bbl::pal::DawnSplatWriter{&recorder}; });
+    check_scene_clouds();
     std::cout << "splat-pal-update: ok\n";
 } catch (const std::exception& error) {
     std::cerr << error.what() << "\n";

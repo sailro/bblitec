@@ -219,7 +219,7 @@ void validate_pick_contributors([[maybe_unused]] const Engine& engine,
 
 #if BBLITE_HAS_SPLATS
 /** `encodeIdToColor`, stored through the cloud's F32 picking block. */
-std::array<float, 3> encode_pick_id_to_color(std::uint32_t id);
+std::array<float, 4> cloud_pick_color(std::uint32_t id);
 #endif
 
 /**

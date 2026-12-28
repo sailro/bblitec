@@ -1727,7 +1727,8 @@ struct GpuState : SdlGpuDevice {
     std::uint64_t billboard_renderable_version = 0;
 #endif
 #if BBLITE_HAS_SPLATS
-    std::vector<SplatPass> splat_passes;
+    SdlSplatPipelines splat_pipelines;
+    SplatScenes<SplatPass> splats;
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
     /** Lowered renderables drawn in the scene's own pass and each task's (pal_external_renderables.hpp). */
@@ -3352,9 +3353,9 @@ void ensure_pick_pipelines(GpuState& state);
  * after its clip position and the pick colour in place of the blended one.
  */
 void record_cloud_pick_draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
-                            const GpuState& state, const Engine& engine, const SplatPass& splat,
-                            const CameraRecord& camera, std::uint32_t pick_id, double sample_x,
-                            double sample_y, double width, double height);
+                            const GpuState& state, const SplatPass& splat,
+                            const upstream::SplatUniforms& uniforms,
+                            const upstream::PickPointer& pointer, std::uint32_t pick_id);
 #endif
 #endif
 
@@ -3380,6 +3381,13 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
                                BillboardPickContributor& billboard_pick
 #endif
 );
+#endif
+
+#if BBLITE_HAS_SPLATS
+/** Builds the pass of a cloud its scene has none for yet. */
+inline auto splat_pass_builder(GpuState& state, Engine& engine) {
+    return [&](SplatMeshHandle handle) { return create_splat_pass(state.device, engine, handle); };
+}
 #endif
 
 } // namespace bbl::pal
