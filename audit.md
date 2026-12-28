@@ -217,12 +217,9 @@ proof are merged; planned work that is not a defect lives in [TODO](TODO.md).
 | TOOL-8 | P3 | tests named after an audit |
 | TOOL-9 | P3 | runtime switches read but undocumented |
 | TOOL-10 | P3 | validate cannot select a compiler or shader target, process can |
-| TOOL-11 | P3 | docs/backends.md code layout is stale |
-| TOOL-12 | P3 | docs/architecture.md restates file lists of src/ir that drift |
-| TOOL-13 | P3 | audit.md is a log of done work |
 
 ## Documentation
 
 | Finding | Priority | What is wrong |
 | --- | --- | --- |
-| DOC | P2 | [features](docs/features.md), [ui](docs/ui.md) and [fidelity](docs/fidelity.md) hold 25 false, 15 missing, 8 duplicate and 23 verbose statements |
+| DOC | P2 | [features](docs/features.md), [ui](docs/ui.md) and [fidelity](docs/fidelity.md) still describe host-property writes, stream start callbacks, innerHTML reads and holes in number arrays as the compiler treats them today; settle each with its fix |
