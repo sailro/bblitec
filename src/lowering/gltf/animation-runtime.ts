@@ -409,9 +409,9 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
         asset.set_clip_time=[animation_runtime](std::size_t index,double value){animation_runtime->clips.at(index).time=value;};
         asset.set_clip_loop=[animation_runtime](std::size_t index,bool value){animation_runtime->clips.at(index).loop=value;};
         asset.set_clip_speed_ratio=[animation_runtime](std::size_t index,double value){animation_runtime->clips.at(index).speed_ratio=value;};
-        asset.apply_clip_pose=[animation_runtime](std::size_t index,bool with_engine) {
+        asset.animation_go_to_frame=[animation_runtime](std::size_t index,double frame,bool with_engine) {
             auto& clip=animation_runtime->clips.at(index);
-            gltf_animation_go_to_frame(clip,clip.time*clip.frame_rate,clip.frame_rate,clip.speed_ratio,with_engine,
+            gltf_animation_go_to_frame(clip,frame,clip.frame_rate,clip.speed_ratio,with_engine,
                 clip.pose->requires_engine,true,[&](){${syncMask}},
                 [&](double time,bool active_engine){animation_runtime->evaluate_pose(index,time,active_engine);});
         };
@@ -424,7 +424,7 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
                 animation_runtime->tick_group(index,0,true);
             }
         };
-        asset.animation_tick=[animation_runtime,&engine](float delta_ms) {
+        asset.animation_tick=[animation_runtime,&engine](double delta_ms) {
             if(animation_runtime->paused)return;
             const auto& groups=engine.assets.at(animation_runtime->asset_index).animation_groups;
             for(std::size_t index=0;index<animation_runtime->clips.size();++index) {

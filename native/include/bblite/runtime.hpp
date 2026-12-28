@@ -5121,7 +5121,7 @@ struct AssetRecord {
     Color4 clear_color{};
     bool has_camera = false;
     bool has_clear_color = false;
-    std::function<void(float)> animation_tick;
+    std::function<void(double)> animation_tick;
     std::function<void(double)> animation_seek;
     std::shared_ptr<GltfAnimationRuntimeState> source_animation;
     std::function<void(std::size_t, double, bool)> animation_tick_group;
@@ -5177,11 +5177,11 @@ struct AssetRecord {
     /** Sets one clip's currentTime in seconds. */
     std::function<void(std::size_t, double)> set_clip_time;
     /**
-     * Applies one clip at its stored time. The boolean is the pin's own
-     * `engine` argument to `goToFrame`: without it a stopped glTF group's
-     * controller is not ticked, with it the pose lands anyway.
+     * The pin's `goToFrame` on one clip: the frame, and whether the caller
+     * passed `engine`. Without it a stopped glTF group's controller is not
+     * ticked, with it the pose lands anyway.
      */
-    std::function<void(std::size_t, bool)> apply_clip_pose;
+    std::function<void(std::size_t, double, bool)> animation_go_to_frame;
     /** VAT binding lookup over the group's shared glTF skeleton bindings. */
     std::function<bool(MeshHandle)> animation_has_skeleton;
     /** Source goToFrameCpu, which seeks without publishing GPU palettes. */

@@ -1,6 +1,9 @@
-// Loads the GLB named on the command line, ticks its first clip by each
-// further argument in milliseconds, and prints the lights' kind, position and
-// direction after every tick, one JSON line each.
+// Runs the commands of the command line, and prints the lights' position and
+// direction after each `tick` and `frame`, one JSON line each:
+//   load <glb>      loads a file and starts its first clip
+//   tick <ms>       advances the file by one delta
+//   tick60 <count>  advances it by that many deltas of 1000 / 60 ms
+//   frame <frame>   seeks the clip
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
 #include <cstdlib>
@@ -14,15 +17,31 @@ const char* bbl::pal::bblite_build_stamp() { return ""; }
 
 int main(int argc, char** argv) {
     bbl::Engine engine;
-    const bbl::AssetHandle handle = bbl::load_gltf(engine, std::string{argv[1]});
-    const bbl::AssetRecord& asset = engine.assets.at(handle.value);
-    asset.set_clip_stopped(0, false);
-    asset.set_clip_playing(0, true);
+    bbl::AssetHandle handle;
     const auto vec3 = [](const bbl::Vec3& value) {
         return nlohmann::json{value.x, value.y, value.z};
     };
-    for (int index = 2; index < argc; ++index) {
-        asset.animation_tick(std::strtod(argv[index], nullptr));
+    for (int index = 1; index + 1 < argc; index += 2) {
+        const std::string command{argv[index]};
+        const char* const value = argv[index + 1];
+        if (command == "load") {
+            handle = bbl::load_gltf(engine, std::string{value});
+            engine.assets.at(handle.value).set_clip_stopped(0, false);
+            engine.assets.at(handle.value).set_clip_playing(0, true);
+            continue;
+        }
+        const bbl::AssetRecord& asset = engine.assets.at(handle.value);
+        if (command == "tick") {
+            asset.animation_tick(std::strtod(value, nullptr));
+        } else if (command == "tick60") {
+            for (long count = std::strtol(value, nullptr, 10); count > 0; --count)
+                asset.animation_tick(1000.0 / 60.0);
+        } else if (command == "frame") {
+            bbl::go_to_frame(engine, asset.animation_groups.at(0), std::strtod(value, nullptr),
+                             true);
+        } else {
+            return 1;
+        }
         nlohmann::json line = nlohmann::json::array();
         for (const bbl::LightHandle light_handle : asset.lights) {
             const bbl::LightRecord& light = engine.lights.at(light_handle.value);

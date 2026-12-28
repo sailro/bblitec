@@ -99,9 +99,8 @@ export class AnimationLowerer {
      * it — isPlaying to set_clip_playing, _stopped to set_clip_stopped,
      * currentTime to set_clip_time — so the emitted body IS the pin's
      * statement list, and a pin that grows an operation a new write refuses
-     * generation instead of keeping a stale transcription. goToFrame keeps
-     * the pin's frame-rate conversion and applies exactly the selected clip's
-     * pose through the owning asset runtime.
+     * generation instead of keeping a stale transcription. goToFrame is
+     * the loader's own lowering of it, through `animation_go_to_frame`.
      */
     public lowerGroupOperations(
         options: {
@@ -277,52 +276,6 @@ export class AnimationLowerer {
                 );
             }
         }
-        const { declaration: goToFrame } = this.context.functionDeclaration(
-            groupModule,
-            "goToFrame",
-        );
-        const seekAssignments = this.context
-            .findNodes(
-                goToFrame,
-                (node): node is ts.BinaryExpression =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind === ts.SyntaxKind.EqualsToken,
-            )
-            .filter(
-                (expression) =>
-                    this.context.propertyPath(expression.left)?.join(".") ===
-                        "group.currentTime" &&
-                    this.context.expressionMatchesShape(
-                        expression.right,
-                        "frame / (group.frameRate || DEFAULT_FRAME_RATE)",
-                    ),
-            );
-        if (seekAssignments.length !== 1) {
-            this.context.contractError(
-                goToFrame,
-                "Expected one glTF frame-to-time seek conversion.",
-            );
-        }
-        this.context.assertExpressionShape(
-            seekAssignments[0]!.right,
-            "frame / (group.frameRate || DEFAULT_FRAME_RATE)",
-            "glTF animation seek conversion",
-        );
-        const seekGuards = this.context.findNodes(
-            goToFrame,
-            (node): node is ts.IfStatement => ts.isIfStatement(node),
-        );
-        if (seekGuards.length !== 3) {
-            this.context.contractError(
-                goToFrame,
-                "Expected the controller and stopped-group goToFrame guards.",
-            );
-        }
-        this.context.assertExpressionShape(
-            seekGuards[2]!.expression,
-            "engine || !group._stopped || !group._gltfMixer",
-            "glTF stopped-group seek guard",
-        );
         const defaultFrameRate = this.context.pinnedNumber(
             groupFile,
             "DEFAULT_FRAME_RATE",
@@ -346,16 +299,8 @@ export class AnimationLowerer {
     const AnimationGroupRecord& record =
         group_record(engine, group);
     AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_time) {
-        asset.set_clip_time(
-            record.clip,
-            frame / ${this.context.doubleLiteral(defaultFrameRate)});
-    }
-    if (asset.set_clip_playing) {
-        asset.set_clip_playing(record.clip, false);
-    }
-    if (asset.apply_clip_pose) {
-        asset.apply_clip_pose(record.clip, with_engine);
+    if (asset.animation_go_to_frame) {
+        asset.animation_go_to_frame(record.clip, frame, with_engine);
     }
 }`;
         // `group.currentTime` is a public mutable field upstream, so the
