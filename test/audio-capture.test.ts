@@ -16,15 +16,16 @@ import {
 
 const skip = !optionalNativeFixtureTools() || !nativeFixtureLibrary("labsound");
 
-/** A mono 16-bit WAVE file at 48 kHz, of one level or a function of time. */
+/** A mono 16-bit WAVE file, of one level or a function of time. */
 function wave(
     seconds: number,
     level: number | ((time: number) => number),
+    rate = 48000,
 ): Buffer {
-    const frames = Math.round(seconds * 48000);
+    const frames = Math.round(seconds * rate);
     const data = Buffer.alloc(frames * 2);
     for (let index = 0; index < frames; index++) {
-        const value = typeof level === "number" ? level : level(index / 48000);
+        const value = typeof level === "number" ? level : level(index / rate);
         data.writeInt16LE(Math.round(value * 32767), index * 2);
     }
     const header = Buffer.alloc(44);
@@ -35,8 +36,8 @@ function wave(
     header.writeUInt32LE(16, 16);
     header.writeUInt16LE(1, 20);
     header.writeUInt16LE(1, 22);
-    header.writeUInt32LE(48000, 24);
-    header.writeUInt32LE(96000, 28);
+    header.writeUInt32LE(rate, 24);
+    header.writeUInt32LE(rate * 2, 28);
     header.writeUInt16LE(2, 32);
     header.writeUInt16LE(16, 34);
     header.write("data", 36);
@@ -110,6 +111,30 @@ test(
             graphFixture("audio-graph-edits-check", []),
             /audio-graph-edits-check: ok/,
         );
+    },
+);
+
+test(
+    "decoding a source above the context rate keeps only what that rate can hold",
+    { skip },
+    () => {
+        const tone = (frequency: number) => (time: number) =>
+            0.5 * Math.sin(2 * Math.PI * frequency * time);
+        const lines = capture("audio-decode-rate", {
+            // 30 kHz would fold to 18 kHz; 1 kHz passes whole.
+            "tone-30k.wav": wave(0.5, tone(30000), 96000),
+            "tone-1k.wav": wave(0.5, tone(1000), 96000),
+            "tone-1k-low.wav": wave(0.5, tone(1000), 44100),
+        });
+        const [folded, passed, raised] = lines.map((line) =>
+            printed(line, "decoded"),
+        );
+        assert.equal(folded![0], 24000);
+        assert.ok(folded![1]! < 0.001, `a 30 kHz tone left ${folded![1]}`);
+        assert.equal(passed![0], 24000);
+        assert.ok(Math.abs(passed![1]! - 0.5) < 0.002, `${passed![1]}`);
+        assert.equal(raised![0], 24000);
+        assert.ok(Math.abs(raised![1]! - 0.5) < 0.002, `${raised![1]}`);
     },
 );
 

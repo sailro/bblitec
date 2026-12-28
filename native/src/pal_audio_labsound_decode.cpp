@@ -80,11 +80,23 @@ AudioBufferHandle make_audio_buffer(AudioContextHandle context, std::uint32_t ch
 #endif
 
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
+/** A bus over `decoded`'s channels, which must outlive it. */
+std::unique_ptr<lab::AudioBus> channel_bus(DecodedAudioChannels& decoded) {
+    const auto channel_count = static_cast<int>(decoded.channels.size());
+    const auto frame_count = static_cast<int>(decoded.channels[0].size());
+    auto bus = std::make_unique<lab::AudioBus>(channel_count, frame_count, false);
+    bus->setSampleRate(decoded.sample_rate);
+    for (int ch = 0; ch < channel_count; ++ch)
+        bus->setChannelMemory(ch, decoded.channels[static_cast<std::size_t>(ch)].data(),
+                              frame_count);
+    return bus;
+}
+
 /**
- * Resample `source` (`decode_audio_pcm`) to `target_rate` using 4-point Catmull-Rom cubic interpolation,
- * bypassing conversion when the rates already match. Targets the common 44.1 kHz -> 48 kHz
- * upsampling path (no anti-aliasing pre-filter for high-ratio downsampling) and avoids
- * libsamplerate's high-tap sinc converter (~85% of worker CPU during startup MP3 decoding).
+ * `source` (`decode_audio_pcm`) at `target_rate`. A lower rate needs the low-pass filter of
+ * libsamplerate's sinc converter, which LabSound applies. A higher one interpolates by 4-point
+ * Catmull-Rom instead: the sinc converter takes ~85% of the worker CPU when a 44.1 kHz MP3 decodes
+ * at startup.
  */
 std::unique_ptr<DecodedAudioChannels>
 resample_audio_channels(std::unique_ptr<DecodedAudioChannels> source, float target_rate) {
@@ -96,6 +108,19 @@ resample_audio_channels(std::unique_ptr<DecodedAudioChannels> source, float targ
         if (target_rate > 0.0f)
             source->sample_rate = target_rate;
         return source;
+    }
+    if (source_rate > target_rate) {
+        const auto converted = lab::AudioBus::createBySampleRateConverting(
+            channel_bus(*source).get(), false, target_rate);
+        if (!converted || converted->length() <= 0)
+            return nullptr;
+        auto out = std::make_unique<DecodedAudioChannels>();
+        out->sample_rate = target_rate;
+        for (std::size_t ch = 0; ch < channel_count; ++ch) {
+            const float* samples = converted->channel(static_cast<int>(ch))->data();
+            out->channels.emplace_back(samples, samples + converted->length());
+        }
+        return out;
     }
     const double ratio = static_cast<double>(source_rate) / static_cast<double>(target_rate);
     const double scaled_len =
@@ -204,16 +229,10 @@ audio_decode_samples([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
         auto pcm = audio_decode_channels(bytes, sample_rate);
         if (!pcm || pcm->channels.empty() || pcm->channels[0].empty())
             return nullptr;
-        const auto channel_count = static_cast<int>(pcm->channels.size());
-        const auto frame_count = static_cast<int>(pcm->channels[0].size());
         auto decoded = std::make_shared<DecodedAudio>();
+        decoded->bus = channel_bus(*pcm);
+        // The bus keeps the channels' addresses, which moving the vectors preserves.
         decoded->channels = std::move(pcm->channels);
-        decoded->bus = std::make_unique<lab::AudioBus>(channel_count, frame_count, false);
-        decoded->bus->setSampleRate(pcm->sample_rate);
-        for (int ch = 0; ch < channel_count; ++ch) {
-            decoded->bus->setChannelMemory(
-                ch, decoded->channels[static_cast<std::size_t>(ch)].data(), frame_count);
-        }
         return decoded;
     } catch (...) {
         return nullptr;

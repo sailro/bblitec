@@ -106,3 +106,5 @@ Arbitrary async text builders refuse.
 - LabSound plays without an autoplay gate.
 - SDL audio initializes once on the main thread (the Window host at realm start); devices never quit it.
 - Topology agreement does not establish PCM fidelity.
+- A sound file below the context rate (48 kHz) is resampled by cubic interpolation, not a sinc filter, so its highest
+  frequencies differ from the browser's.
