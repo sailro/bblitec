@@ -5,9 +5,15 @@ import {
     wgslVector,
     type WgslTypeShape,
 } from "./wgsl-layout.js";
+import { pinnedShaderPreludeText } from "./lowering/pinned-shader-prelude.js";
 import {
+    pinnedSystemUniformType,
     shaderSamplerDeclarations,
+    shaderSamplerName,
+    shaderUniformDeclaration,
+    shaderVertexInputStruct,
     typeComponents,
+    type ShaderTextureBinding,
     type ShaderMaterialProgramSource,
 } from "./shader-material-programs.js";
 import type {
@@ -273,7 +279,18 @@ export interface ShaderIrProgram {
     name: string;
     vertex: ShaderModule;
     fragment: ShaderModule;
+    prelude: ShaderPrelude;
     reflection: ShaderProgramReflection;
+}
+
+/** What the pin's prelude declares for a program, beside its uniform blocks. */
+interface ShaderPrelude {
+    /** The texture/sampler pairs in binding order, external textures last. */
+    readonly textures: readonly ShaderTextureBinding[];
+    /** The `defines` as the pin writes them: one run of `const` declarations. */
+    readonly defineText: string;
+    /** The `VertexInput` members, thin-instance lanes included. */
+    readonly attributes: ReadonlyArray<{ name: string; type: string }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2859,48 +2876,18 @@ export function statementUsesPath(
  * generated variant table names it by. Declaration order here IS the
  * emitted `enum class ShaderSystemMatrix` order, so the two cannot drift.
  *
- * `shader-material.ts#isSystemUniform` names nine; alphaCutoff remains
- * unsupported. Each stage keeps the caller's declaration order.
+ * Each stage keeps the caller's declaration order. The pin's `alphaCutoff`
+ * is not filled, and a program declaring it refuses.
  */
 export const shaderSystemMatrixTable = [
-    { name: "world", enumerator: "world", type: "mat4x4<f32>", floatSize: 16 },
-    {
-        name: "worldView",
-        enumerator: "world_view",
-        type: "mat4x4<f32>",
-        floatSize: 16,
-    },
-    { name: "view", enumerator: "view", type: "mat4x4<f32>", floatSize: 16 },
-    {
-        name: "projection",
-        enumerator: "projection",
-        type: "mat4x4<f32>",
-        floatSize: 16,
-    },
-    {
-        name: "viewProjection",
-        enumerator: "view_projection",
-        type: "mat4x4<f32>",
-        floatSize: 16,
-    },
-    {
-        name: "worldViewProjection",
-        enumerator: "world_view_projection",
-        type: "mat4x4<f32>",
-        floatSize: 16,
-    },
-    {
-        name: "cameraPosition",
-        enumerator: "camera_position",
-        type: "vec3<f32>",
-        floatSize: 3,
-    },
-    {
-        name: "screenSize",
-        enumerator: "screen_size",
-        type: "vec2<f32>",
-        floatSize: 2,
-    },
+    { name: "world", enumerator: "world" },
+    { name: "worldView", enumerator: "world_view" },
+    { name: "view", enumerator: "view" },
+    { name: "projection", enumerator: "projection" },
+    { name: "viewProjection", enumerator: "view_projection" },
+    { name: "worldViewProjection", enumerator: "world_view_projection" },
+    { name: "cameraPosition", enumerator: "camera_position" },
+    { name: "screenSize", enumerator: "screen_size" },
 ] as const;
 
 export type ShaderSystemMatrix =
@@ -2929,33 +2916,29 @@ export function shaderSystemMatrixEnumerator(name: ShaderSystemMatrix): string {
     return shaderSystemUniformRow(name).enumerator;
 }
 
+/** The WGSL type the pin declares a system uniform with. */
 export function shaderSystemUniformType(name: ShaderSystemMatrix): ShaderType {
-    return shaderSystemUniformRow(name).type;
+    return admittedUniformType(pinnedSystemUniformType(name) ?? "", name);
 }
 
-function shaderSystemUniformFloatSize(name: ShaderSystemMatrix): number {
-    return shaderSystemUniformRow(name).floatSize;
+function admittedUniformType(type: string, signature: string): ShaderType {
+    const admitted = [...shaderTypes].find((candidate) => candidate === type);
+    if (!admitted)
+        throw new Error(
+            `Shader uniform '${signature}' has the unsupported type '${type}'.`,
+        );
+    return admitted;
 }
 
-function parseUniformSignature(signature: string): {
+/** A program's `uniforms` entry, refused where no native stage fills it. */
+function admittedUniform(signature: string): {
     name: string;
     type: ShaderType;
 } {
-    if (isShaderSystemMatrix(signature)) {
-        return {
-            name: signature,
-            type: shaderSystemUniformType(signature),
-        };
-    }
-    const separator = signature.indexOf(":");
-    if (separator < 1)
-        throw new Error(`Invalid shader uniform '${signature}'.`);
-    const name = signature.slice(0, separator);
-    const type = signature.slice(separator + 1);
-    if (!shaderTypes.has(type as ShaderType)) {
-        throw new Error(`Unsupported shader uniform type '${type}'.`);
-    }
-    return { name, type: type as ShaderType };
+    const { name, type, system } = shaderUniformDeclaration(signature);
+    if (system && !isShaderSystemMatrix(name))
+        throw new Error(`Shader system uniform '${name}' is not lowered.`);
+    return { name, type: admittedUniformType(type, signature) };
 }
 
 /** Every statement list a module's functions state, entry point included. */
@@ -3045,7 +3028,7 @@ function reflectUniformBlock(
             byteOffset,
         );
         const offset = byteOffset;
-        byteOffset += shaderSystemUniformFloatSize(name) * 4;
+        byteOffset += typeComponents(shaderSystemUniformType(name)) * 4;
         return offset;
     });
     const members: ShaderUniformMemberReflection[] = [];
@@ -3072,6 +3055,57 @@ function reflectUniformBlock(
         systemMatrices,
         systemOffsets,
         members,
+    };
+}
+
+/** Reads the prelude the pin builds for a program (`buildShaderPrelude`). */
+function shaderPrelude(source: ShaderMaterialProgramSource): ShaderPrelude {
+    const text = pinnedShaderPreludeText(source);
+    const changed = (what: string): never => {
+        throw new Error(
+            `Pinned buildShaderPrelude no longer declares ${what} for shader '${source.name}'.`,
+        );
+    };
+    const bindings = new Map(
+        reflectWgslBindings(text).map((binding) => [
+            binding.name,
+            binding.type?.text,
+        ]),
+    );
+    const textures = shaderSamplerDeclarations(source).map(({ name }) => ({
+        name,
+        textureType: bindings.get(name) ?? changed(`texture '${name}'`),
+        samplerType:
+            bindings.get(shaderSamplerName(name)) ??
+            changed(`sampler '${shaderSamplerName(name)}'`),
+    }));
+    // The pin appends each define's text with no separator, in the order
+    // `createShaderMaterial` sorted them: one contiguous run, kept whole.
+    const defines = source.defines ?? [];
+    const constants = reflectWgslModule(text).declarations.filter(
+        ({ kind }) => kind === "const",
+    );
+    if (
+        constants.length !== defines.length ||
+        constants.some(
+            (constant, index) =>
+                constant.kind !== "const" ||
+                constant.name !== defines[index]!.name ||
+                (index > 0 && constants[index - 1]!.end !== constant.start),
+        )
+    )
+        changed("one const per define, in order, as one run");
+    const input = reflectWgslStruct(text, shaderVertexInputStruct);
+    if (!input) return changed(`struct ${shaderVertexInputStruct}`);
+    return {
+        textures,
+        defineText: constants.length
+            ? text.slice(constants[0]!.start, constants.at(-1)!.end)
+            : "",
+        attributes: input.members.map(({ name, type }) => ({
+            name,
+            type: type.text,
+        })),
     };
 }
 
@@ -3143,19 +3177,9 @@ export function lowerWgslShaderProgram(
     };
     const vertex = lowerModule(source.vertexSource, "vertex");
     const fragment = lowerModule(source.fragmentSource, "fragment");
-    const attributes = source.attributes.flatMap((name) => {
-        const attribute = attributeTypes[name];
-        if (!attribute)
-            throw new Error(`Unsupported vertex attribute '${name}'.`);
-        return [{ name, ...attribute }];
-    });
-    if (source.useThinInstances === true) {
-        attributes.push(...instanceAttributes);
-        if (source.useThinInstanceColors === true) {
-            attributes.push(instanceColorAttribute);
-        }
-    }
-    const uniforms = source.uniforms.map(parseUniformSignature);
+    const prelude = shaderPrelude(source);
+    const attributes = prelude.attributes.map(nativeAttribute);
+    const uniforms = source.uniforms.map(admittedUniform);
     for (const name of sceneSystemUniforms)
         if (!uniforms.some((uniform) => uniform.name === name))
             uniforms.push({ name, type: shaderSystemUniformType(name) });
@@ -3184,6 +3208,7 @@ export function lowerWgslShaderProgram(
         name: source.name,
         vertex,
         fragment,
+        prelude,
         reflection: {
             name: source.name,
             entryPoints: [
@@ -3202,13 +3227,28 @@ export function lowerWgslShaderProgram(
     };
 }
 
-// Native attribute locations follow the shared `VertexInput` layout both
-// render backends bind from GpuVertex; the browser-composed twin assigns
-// locations by declaration order against its own buffers, so only the native
-// map has to match the native vertex table.
-const attributeTypes: Readonly<
-    Record<string, { location: number; type: ShaderAttributeType }>
-> = GPU_VERTEX_ATTRIBUTES;
+/**
+ * A prelude attribute at the location both render backends bind it from: the
+ * shared `GpuVertex` layout, or a thin-instance lane. The pin numbers
+ * locations by declaration order against its own buffers.
+ */
+function nativeAttribute(attribute: {
+    name: string;
+    type: string;
+}): ShaderProgramReflection["attributes"][number] {
+    const { name, type } = attribute;
+    const vertexAttributes: Readonly<
+        Record<string, { location: number; type: ShaderAttributeType }>
+    > = GPU_VERTEX_ATTRIBUTES;
+    const native = Object.hasOwn(vertexAttributes, name)
+        ? vertexAttributes[name]
+        : shaderInstanceLanes.find((lane) => lane.name === name);
+    if (!native || native.type !== type)
+        throw new Error(
+            `Unsupported vertex attribute '${name}' of type '${type}'.`,
+        );
+    return { name, location: native.location, type: native.type };
+}
 
 /** Whether a program reads the skinning lanes, which only deformed geometry carries. */
 export function readsSkinningAttributes(
@@ -3225,51 +3265,34 @@ export function readsSkinningAttributes(
 
 /**
  * The instance lanes the pin's own thin-instance module appends to a
- * material's `VertexInput`, at this port's locations rather than at the
- * declaration-order ones the pin uses: the matrix columns ride the shared
- * instance vertex buffer both backends already bind at 16-19, and the
- * per-instance colour a material that declares it takes the lane after.
- * The same numbers are stated once natively as
+ * material's `VertexInput`, each with the thin-instance record its value is
+ * one part of (a matrix column, or the colour), at this port's locations
+ * rather than at the declaration-order ones the pin uses: the matrix columns
+ * ride the shared instance vertex buffer both backends already bind at 16-19,
+ * and the per-instance colour a material that declares it takes the lane
+ * after. The same numbers are stated once natively as
  * `instance_matrix_first_location` / `instance_color_location`
  * (`native/src/pal_gpu_vertex.hpp`), which is what the specialized WGSL
  * these produce is bound against.
  */
-const instanceAttributes: ReadonlyArray<{
-    name: string;
-    location: number;
-    type: ShaderType;
-}> = [
-    { name: "world0", location: 16, type: "vec4<f32>" },
-    { name: "world1", location: 17, type: "vec4<f32>" },
-    { name: "world2", location: 18, type: "vec4<f32>" },
-    { name: "world3", location: 19, type: "vec4<f32>" },
-];
-
-const instanceColorAttribute: {
-    name: string;
-    location: number;
-    type: ShaderType;
-} = { name: "instanceColor", location: 20, type: "vec4<f32>" };
-
-/**
- * Every instance lane with the thin-instance record its value is one part
- * of: a matrix column, or the colour.
- */
 export const shaderInstanceLanes: ReadonlyArray<{
     name: string;
     location: number;
+    type: ShaderType;
     record: "matrix" | "color";
     column: number;
 }> = [
-    ...instanceAttributes.map(({ name, location }, column) => ({
-        name,
-        location,
+    ...[0, 1, 2, 3].map((column) => ({
+        name: `world${column}`,
+        location: 16 + column,
+        type: "vec4<f32>" as const,
         record: "matrix" as const,
         column,
     })),
     {
-        name: instanceColorAttribute.name,
-        location: instanceColorAttribute.location,
+        name: "instanceColor",
+        location: 20,
+        type: "vec4<f32>",
         record: "color",
         column: 0,
     },

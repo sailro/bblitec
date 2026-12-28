@@ -10,6 +10,7 @@ import {
     isShaderSystemMatrix,
     shaderSystemMatrixEnumerator,
     shaderSystemMatrixTable,
+    shaderSystemUniformType,
 } from "../shader-ir.js";
 import { sameSource, propertyPath } from "../compiler/syntax.js";
 
@@ -134,7 +135,7 @@ export function lowerShaderSystemMatrixRouting(
     const table = pinnedDependencyTable(context);
     const routed = new Set<number>();
     const routes = shaderSystemMatrixTable
-        .filter(({ type }) => type === "mat4x4<f32>")
+        .filter(({ name }) => shaderSystemUniformType(name) === "mat4x4<f32>")
         .map(({ name, enumerator }) => {
             const bits = table.get(name);
             // A store finds its matrix by its bits alone.

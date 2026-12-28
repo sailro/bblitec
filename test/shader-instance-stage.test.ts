@@ -128,7 +128,6 @@ function split(
 ): NativeInstanceStage | { refusal: string } {
     return emitNativeInstanceStage(
         lowerWgslShaderProgram(source(shape)),
-        "",
         triangleList,
         (colors) => (colors ? cullColor : cullNoColor),
     );
@@ -868,7 +867,6 @@ fn compact(i: u32) -> u32 {
             lowerWgslShaderProgram(
                 source({ body: instanceWork + vertexWork, colors }),
             ),
-            "",
             true,
             (hasColors) => (hasColors ? compactColor : compactNoColor),
         );
@@ -912,7 +910,6 @@ fn compact(idx: u32) -> u32 {
             lowerWgslShaderProgram(
                 source({ body: instanceWork + vertexWork, colors: false }),
             ),
-            "",
             true,
             () => compactWithLoop(counter),
         );

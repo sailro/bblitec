@@ -324,6 +324,11 @@ export function reachSceneShaderProgram(
                 `Reached scene-local shader materials support the ${shaderSystemMatrices.join("/")} system uniforms, received '${signature}'.`,
             );
     }
+    try {
+        shaderUniformValueLayout(program.uniforms);
+    } catch (error: unknown) {
+        fail.uniforms(error instanceof Error ? error.message : String(error));
+    }
     for (const entry of program.uniformDefaults) {
         const declared = program.uniforms.find((signature) =>
             signature.startsWith(`${entry.name}:`),
