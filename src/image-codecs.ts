@@ -61,11 +61,11 @@ export function reachedImageCodecs(
         reached.add("png");
         reached.add("jpeg");
     }
-    if (
-        features.includes("export:gltf") ||
-        features.includes("loader:gltf-runtime")
-    ) {
+    if (features.includes("export:gltf")) reached.add("png");
+    if (features.includes("loader:gltf-runtime")) {
+        // The two image types a glTF 2.0 file may hold.
         reached.add("png");
+        reached.add("jpeg");
     }
     for (const asset of assets) {
         const materialized = resolve(outputPath, "assets", asset.output);

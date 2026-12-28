@@ -1030,26 +1030,19 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
         return row;
     }
     if (drawn.runtime_gltf_material) {
-        const bool has_base_color_factor = drawn.base_color_factor_written;
-        const bool has_uv_transform = drawn.has_uv_transform;
-        const bool has_normal = drawn.normal_texture.has_image();
-        const bool has_occlusion = drawn.has_occlusion_texture;
-        const bool has_emissive = drawn.emissive_texture.has_image();
-        const bool has_alpha_blend = upstream::pbr_material_blends(drawn);
-        const bool has_alpha_cutoff = drawn.has_alpha_cutoff;
-        const bool is_double_sided = drawn.double_sided;
-        const bool is_unlit = drawn.unlit;
+        const bool lit = !drawn.unlit;
+        const bool has_normal = lit && drawn.normal_texture.has_image();
+        const bool has_occlusion = lit && drawn.has_occlusion_texture;
+        const bool has_emissive = lit && drawn.emissive_texture.has_image();
+        const bool blends = upstream::pbr_material_blends(drawn);
         const auto matched = std::find_if(
             upstream::pbr_runtime_gltf_profiles.begin(), upstream::pbr_runtime_gltf_profiles.end(),
             [&](const upstream::RuntimeGltfPbrProfile& profile) {
-                return profile.base_color_factor == has_base_color_factor &&
-                       profile.uv_transform == has_uv_transform &&
-                       profile.normal_texture == has_normal &&
+                return profile.normal_texture == has_normal &&
                        profile.occlusion_texture == has_occlusion &&
-                       profile.emissive_texture == has_emissive &&
-                       profile.alpha_blend == has_alpha_blend &&
-                       profile.alpha_cutoff == has_alpha_cutoff &&
-                       profile.double_sided == is_double_sided && profile.unlit == is_unlit;
+                       profile.emissive_texture == has_emissive && profile.alpha_blend == blends &&
+                       profile.alpha_cutoff == drawn.has_alpha_cutoff &&
+                       profile.unlit == drawn.unlit;
             });
         if (matched == upstream::pbr_runtime_gltf_profiles.end()) {
             row.refusal =
@@ -1661,22 +1654,9 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
             // or it bounds a scrambled mesh by its unmorphed box.
             if (morph_bounded) {
                 upstream::ensure_morph_target_ranges(geometry);
-                // The two weight lanes handed over as a pointer and a
-                // count rather than selected with a ternary. There is no
-                // common type between a vector and an array, so the arm
-                // this replaced had to build a vector from the array
-                // explicitly -- which made the conditional's result a
-                // vector PRVALUE and copied the storage lane whole, for
-                // every caster of every refreshed generator, on a path
-                // that runs each frame. Pointers have a common type and
-                // copy nothing.
-                const std::vector<float>& storage_weights = record.morph_storage_weights;
-                const bool uncapped = !storage_weights.empty();
                 upstream::expand_morph_caster_bounds(
-                    geometry.morph_bounds,
-                    uncapped ? storage_weights.data() : record.morph_weights.data(),
-                    uncapped ? storage_weights.size() : record.morph_weights.size(), local_min,
-                    local_max);
+                    geometry.morph_bounds, record.morph_storage_weights.data(),
+                    record.morph_storage_weights.size(), local_min, local_max);
             }
 #endif
 #if BBLITE_SHADOW_SKELETON_BOUNDS

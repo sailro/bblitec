@@ -77,13 +77,6 @@ using ArrayBuffer = js::ArrayBuffer;
 using Uint8Array = js::U8Array;
 using DataView = js::DataView;
 
-class TextDecoder {
-public:
-    [[nodiscard]] std::string decode(const Uint8Array& bytes) const {
-        return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.length());
-    }
-};
-
 class JsonValue {
 public:
     using Array = std::vector<JsonValue>;
@@ -1112,6 +1105,10 @@ private:
 } // namespace detail
 
 inline JsonValue json_parse(std::string_view text) {
+    // The library's lexer ends its input at a NUL, which JSON has nowhere.
+    if (const auto nul = text.find('\0'); nul != std::string_view::npos)
+        throw std::runtime_error("JSON parse error: unexpected character at position " +
+                                 std::to_string(nul) + ".");
     detail::JsonValueSaxConsumer consumer;
     nlohmann::json::sax_parse(text, &consumer);
     return consumer.take_root();

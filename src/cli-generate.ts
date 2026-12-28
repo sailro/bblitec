@@ -294,6 +294,9 @@ async function materializeAsset(
                 source,
                 {
                     cameras: asset.gltfCameras === true,
+                    ...(asset.selectedVariant !== undefined
+                        ? { selectedVariant: asset.selectedVariant }
+                        : {}),
                     nodeTransforms: nodes.nodeTransforms,
                     nodeHierarchy: nodes.nodeHierarchy,
                     boneControl,
@@ -418,6 +421,9 @@ async function materializeAsset(
                     source,
                     {
                         cameras: asset.gltfCameras === true,
+                        ...(asset.selectedVariant !== undefined
+                            ? { selectedVariant: asset.selectedVariant }
+                            : {}),
                         nodeTransforms: nodes.nodeTransforms,
                         nodeHierarchy: nodes.nodeHierarchy,
                         boneControl,
@@ -1597,13 +1603,6 @@ export async function generate(
         animationPointerMaterials:
             specializationFeatures.animationPointerMaterials,
         transmission: activationPlan.transmission.value,
-        // The one static `selectVariant` a scene reaches: the loader reads
-        // the variant order and the per-primitive mappings out of the
-        // document, so only the chosen name is compiled in.
-        selectedMaterialVariant:
-            result.manifest.assets.find(
-                (asset) => asset.selectedVariant !== undefined,
-            )?.selectedVariant ?? "",
         imageBasedLighting: assetJoin.imageBasedLight,
         gpuInstancing,
         gpuInstanceColors: result.manifest.features.includes(

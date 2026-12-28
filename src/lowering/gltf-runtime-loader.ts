@@ -1,22 +1,242 @@
 /**
  * Runtime binary GLB loader (`loadGltf(engine, blob | arrayBuffer)`).
  *
- * Reuses the pinned GLB container parser (`upstream::parse_glb_container`) and
- * pinned PBR material defaults (`pbrMaterialRecordSeedCpp`) to load standard
- * self-contained glTF 2.0 GLB assets produced at runtime (such as by
- * `exportSceneAsGlb`).
+ * A file a program holds never passed packaging, so no plan names what the
+ * pinned loader reaches in it. This loader walks the document itself over the
+ * packaged loader's own document stages (`gltf-document-cpp.ts`), and refuses
+ * by name every capability of the pin's feature table it does not carry.
  */
+import ts from "typescript";
 import type { LoweredSource, LoweringContext } from "./context.js";
+import { lowerComputeAabb, positionsView } from "./pinned-compute-aabb.js";
+import { lowerAccessorNormalizationCpp } from "./gltf/accessor-normalization.js";
+import { lowerGltfAccessorShape } from "./gltf/accessor-shape.js";
 import { lowerGltfFactorBake } from "./gltf/factor-bake.js";
-import { pbrMaterialRecordSeedCpp } from "./pinned-material-defaults.js";
+import {
+    gltfFeatureRegistry,
+    gltfTriggerExtension,
+} from "./gltf/feature-registry.js";
+import { lowerGltfHierarchy } from "./gltf/hierarchy.js";
+import { gltfMatrixReaderCpp } from "./gltf/local-matrix.js";
+import { lowerGltfMaterialAssembly } from "./gltf/material-assembly.js";
+import { lowerGltfMaterialProperties } from "./gltf/material-properties.js";
+import { lowerGltfMaterialTextures } from "./gltf/material-textures.js";
+import { lowerRootedWorldCpp } from "./gltf/matrix-leaves.js";
+import { lowerGltfParserJson } from "./gltf/parser-json.js";
+import { pinnedRootScaling } from "./gltf/shared.js";
+import {
+    gltfAccessorReadersCpp,
+    gltfAccessorTypesCpp,
+    gltfBitmapDecodeCpp,
+    type GltfDocumentLoweredSegments,
+    gltfImageDataCpp,
+    gltfJsonReadersCpp,
+    gltfMaterialStagesCpp,
+    gltfMaterialStagingCpp,
+    gltfPrimitiveDecodeCpp,
+    gltfTablesCpp,
+} from "./templates/gltf-document-cpp.js";
+
+interface GltfRuntimeLoaderOptions {
+    /** The program called `enableGltfCameras`. */
+    readonly cameras?: boolean;
+}
+
+const registryPath = (name: string): string => `src/loader-gltf/${name}.ts`;
+
+/** The registry modules whose content this loader carries. */
+const carriedModules: ReadonlySet<string> = new Set(
+    [
+        "gltf-ext-quantization",
+        "gltf-ext-emissive-strength",
+        "gltf-ext-unlit",
+        "gltf-ext-uv-transform",
+        "gltf-ext-orm",
+        "gltf-feature-morph",
+        "gltf-feature-primitive",
+        "gltf-feature-extras",
+    ].map(registryPath),
+);
+
+/** A predicate row's pinned trigger, its native form and what a refusal names. */
+const refusedPredicates: ReadonlyMap<
+    string,
+    { trigger: string; cpp: string; names: string }
+> = new Map(
+    (
+        [
+            [
+                "gltf-feature-sparse",
+                "(j) => !!(j.accessors as any[] | undefined)?.some((a) => a.sparse)",
+                'gltf_array_any(document, "accessors", [](const ts::JsonValue& a) { return a.has_member("sparse"); })',
+                "sparse accessors",
+            ],
+            [
+                "gltf-feature-skeleton",
+                "(j) => !!j.skins?.length && anyPrimitive(j, (p) => p.attributes?.JOINTS_0 !== undefined)",
+                'gltf_has_entries(document, "skins") && gltf_primitive_any(document, [](const ts::JsonValue& p) { return gltf_json_path(p, {"attributes", "JOINTS_0"}).has_value(); })',
+                "skinned meshes",
+            ],
+            [
+                "gltf-feature-animations",
+                "(j) => !!j.animations?.length",
+                'gltf_has_entries(document, "animations")',
+                "animations",
+            ],
+            [
+                "gltf-feature-interactivity",
+                "(j) => !!(j.extensions?.KHR_interactivity || j.extensions?.BABYLON_flow_graph)",
+                'gltf_json_path(document, {"extensions", "KHR_interactivity"}) || gltf_json_path(document, {"extensions", "BABYLON_flow_graph"})',
+                "interactivity graphs",
+            ],
+        ] as const
+    ).map(([name, trigger, cpp, names]) => [
+        registryPath(name),
+        { trigger, cpp, names },
+    ]),
+);
+
+/** The checks a document fails when it reaches a capability this loader lacks. */
+function lowerRuntimeGltfRefusals(
+    context: LoweringContext,
+    features: ReturnType<typeof lowerGltfMaterialProperties>["features"],
+    options: GltfRuntimeLoaderOptions,
+): string {
+    const { constants, rows } = gltfFeatureRegistry(context);
+    const checks: string[] = [];
+    const refuse = (condition: string, names: string): void => {
+        checks.push(
+            `    if (${condition}) refuse_runtime_gltf(${JSON.stringify(names)});`,
+        );
+    };
+    const unread = new Set([...carriedModules, ...refusedPredicates.keys()]);
+    for (const { row, module, trigger } of rows) {
+        unread.delete(module);
+        if (carriedModules.has(module)) continue;
+        const extension = gltfTriggerExtension(context, trigger, constants);
+        const predicate = refusedPredicates.get(module);
+        const material = features.find(
+            (feature) => feature.handler.module === module,
+        );
+        if (extension !== undefined) {
+            refuse(
+                `gltf_document_uses(document, ${JSON.stringify(extension)})`,
+                `the extension ${extension}`,
+            );
+        } else if (predicate) {
+            context.assertExpressionShape(
+                trigger,
+                predicate.trigger,
+                "glTF feature trigger",
+            );
+            refuse(predicate.cpp, predicate.names);
+        } else if (material) {
+            // A cluster's predicate names its members by their short names.
+            const members = context
+                .findNodes(trigger, ts.isStringLiteralLike)
+                .map((name) => `KHR_materials_${name.text}`);
+            refuse(
+                `${material.trigger.cpp}(GltfPbrValue{document}).truthy()`,
+                `the extensions ${members.join(", ")}`,
+            );
+        } else if (
+            module !== registryPath("gltf-sampler-denorm") ||
+            !context.expressionMatchesShape(trigger, "hasNonFloatAnimSampler")
+        ) {
+            // The denormalizer reads animation samplers alone, and an
+            // animated document is refused above.
+            context.contractError(
+                row,
+                "A glTF feature has no runtime loader decision.",
+            );
+        }
+    }
+    if (unread.size > 0)
+        context.contractError(
+            context.sourceFile(registryPath("gltf-feature-registry")),
+            `The glTF feature registry no longer loads ${[...unread].join(", ")}.`,
+        );
+    if (options.cameras)
+        refuse('gltf_has_entries(document, "cameras")', "imported cameras");
+    return `[[noreturn]] void refuse_runtime_gltf(const std::string& what) {
+    throw std::runtime_error("loadGltf from bytes does not support " + what + ".");
+}
+
+bool gltf_has_entries(const ts::JsonValue& document, std::string_view key) {
+    return !gltf_array_or_empty(document, key).empty();
+}
+
+template <typename Predicate>
+bool gltf_array_any(const ts::JsonValue& owner, std::string_view key, const Predicate& predicate) {
+    const JsonArray entries = gltf_array_or_empty(owner, key);
+    return std::any_of(entries.begin(), entries.end(), predicate);
+}
+
+template <typename Predicate>
+bool gltf_primitive_any(const ts::JsonValue& document, const Predicate& predicate) {
+    return gltf_array_any(document, "meshes", [&](const ts::JsonValue& mesh) {
+        return gltf_array_any(mesh, "primitives", predicate);
+    });
+}
+
+bool gltf_document_uses(const ts::JsonValue& document, std::string_view extension) {
+    return gltf_array_any(document, "extensionsUsed", [&](const ts::JsonValue& used) {
+        return used.as_string_view() == extension;
+    });
+}
+
+/** Every capability of the pin's feature table this loader lacks, then its own limits. */
+void refuse_unsupported_runtime_gltf(const ts::JsonValue& document) {
+${checks.join("\n")}
+    if (gltf_primitive_any(document, [](const ts::JsonValue& primitive) {
+            return unsigned_or(primitive, "mode", 4) != 4;
+        }))
+        refuse_runtime_gltf("a primitive that is not a triangle list");
+    if (gltf_primitive_any(document, [](const ts::JsonValue& primitive) {
+            return !gltf_json_path(primitive, {"attributes", "NORMAL"});
+        }))
+        refuse_runtime_gltf("a primitive without NORMAL");
+    const JsonArray buffers = gltf_array_or_empty(document, "buffers");
+    if (buffers.size() > 1 || (!buffers.empty() && buffers.front().has_member("uri")))
+        refuse_runtime_gltf("a buffer outside the binary chunk");
+    if (gltf_array_any(document, "images", [](const ts::JsonValue& image) { return image.has_member("uri"); }))
+        refuse_runtime_gltf("an image outside the binary chunk");
+    const auto second_uv = [](const ts::JsonValue& material, std::initializer_list<const char*> path) {
+        const auto info = gltf_json_path(material, path);
+        if (!info) return false;
+        const auto transform = gltf_json_path(*info, {"extensions", "KHR_texture_transform"});
+        return unsigned_or(*info, "texCoord", 0) != 0 || (transform && unsigned_or(*transform, "texCoord", 0) != 0);
+    };
+    if (gltf_array_any(document, "materials", [&](const ts::JsonValue& material) {
+            return second_uv(material, {"pbrMetallicRoughness", "baseColorTexture"}) ||
+                second_uv(material, {"pbrMetallicRoughness", "metallicRoughnessTexture"}) ||
+                second_uv(material, {"normalTexture"}) || second_uv(material, {"occlusionTexture"}) ||
+                second_uv(material, {"emissiveTexture"});
+        }))
+        refuse_runtime_gltf("a material texture on a second UV set");
+}`;
+}
 
 export function lowerGltfRuntimeLoader(
     context: LoweringContext,
+    options: GltfRuntimeLoaderOptions = {},
 ): LoweredSource {
-    const rightHanded = context.store.rightHanded();
-    const factorBake = lowerGltfFactorBake(
-        context.sourceFile("src/math/color.ts"),
-    );
+    const parserFile = context.sourceFile("src/loader-gltf/gltf-parser.ts");
+    const rootScaling = pinnedRootScaling(parserFile);
+    const materialProperties = lowerGltfMaterialProperties(context);
+    const lowered: GltfDocumentLoweredSegments = {
+        parserJson: lowerGltfParserJson(context),
+        accessorNormalization: lowerAccessorNormalizationCpp(
+            context.sourceFile("src/loader-gltf/gltf-ext-quantization.ts"),
+        ),
+        accessorShape: lowerGltfAccessorShape(context),
+        materialAssembly: lowerGltfMaterialAssembly(context),
+        materialTextures: lowerGltfMaterialTextures(context),
+        materialProperties: materialProperties.source,
+        factorBake: lowerGltfFactorBake(
+            context.sourceFile("src/math/color.ts"),
+        ),
+    };
     const provenance = context.provenance(
         "src/loader-gltf/load-gltf.ts",
         "loadGltf (runtime Blob/ArrayBuffer)",
@@ -24,844 +244,306 @@ export function lowerGltfRuntimeLoader(
             "src/loader-gltf/gltf-glb-parser.ts",
             "src/loader-gltf/gltf-parser.ts",
             "src/loader-gltf/gltf-pbr-builder.ts",
+            "src/loader-gltf/gltf-feature-registry.ts",
+            "src/loader-gltf/gltf-feature-morph.ts",
             "src/loader-gltf/gltf-feature-primitive.ts",
-            "src/loader-gltf/gltf-ext-uv-transform.ts",
+            "src/math/compute-aabb.ts",
         ].join(", "),
     );
-    const seed = pbrMaterialRecordSeedCpp("material", "        ");
     const source = `// ${provenance}
 #include <bblite/pal_image.hpp>
+#include <bblite/pal_image_canvas.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/js_data.hpp>
+#include <bblite/ts_runtime.hpp>
 #include <bblite/upstream/gltf_glb_parser.hpp>
-#include <nlohmann/json.hpp>
+#include <bblite/upstream/pinned_matrix.hpp>
+#include <bblite/upstream/pinned_morph_weights.hpp>
+#include <bblite/upstream/pinned_world_transform.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <initializer_list>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace bbl {
 namespace {
 
-constexpr bool kRightHanded = ${rightHanded ? "true" : "false"};
-using json = nlohmann::json;
-using Mat4 = std::array<float, 16>;
+${gltfJsonReadersCpp(lowered.parserJson)}
 
-${factorBake}
+${gltfAccessorTypesCpp}
 
-Mat4 identity_mat4() {
-    return {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+${gltfAccessorReadersCpp(lowered)}
+
+${gltfMatrixReaderCpp()}
+
+${lowerRootedWorldCpp(parserFile)}
+
+${lowerGltfHierarchy(context)}
+
+${gltfImageDataCpp(false)}
+
+${gltfMaterialStagesCpp(lowered, false)}
+
+${gltfTablesCpp}
+
+${gltfPrimitiveDecodeCpp(false)}
+
+${gltfBitmapDecodeCpp}
+
+${gltfMaterialStagingCpp(false)}
+
+${lowerRuntimeGltfRefusals(context, materialProperties.features, options)}
+
+${positionsView({
+    name: "GltfPositionsView",
+    element: "ModelVertex",
+    member: "vertices",
+    local: "vertex",
+    position: "vertex.position",
+})}
+
+${lowerComputeAabb(context, {
+    arm: "local",
+    cppName: "gltf_compute_aabb",
+    positionsType: "GltfPositionsView",
+})}
+
+template <std::size_t Lanes>
+std::array<double, Lanes> gltf_lanes(const ts::JsonValue& node, std::string_view key, std::array<double, Lanes> lanes) {
+    const auto value = optional(node, key);
+    if (!value) return lanes;
+    if (value->array_size() != Lanes) throw std::runtime_error("Invalid glTF node transform.");
+    for (std::size_t lane = 0; lane < Lanes; ++lane) lanes[lane] = value->array_at(lane).as_number();
+    return lanes;
 }
 
-Mat4 compose_trs(const Vec3d& t, const Vec4& q, const Vec3& s) {
-    const float x = q.x;
-    const float y = q.y;
-    const float z = q.z;
-    const float w = q.w;
-    const float x2 = x + x;
-    const float y2 = y + y;
-    const float z2 = z + z;
-    const float xx = x * x2;
-    const float xy = x * y2;
-    const float xz = x * z2;
-    const float yy = y * y2;
-    const float yz = y * z2;
-    const float zz = z * z2;
-    const float wx = w * x2;
-    const float wy = w * y2;
-    const float wz = w * z2;
-    return {
-        (1.0f - (yy + zz)) * s.x,
-        (xy + wz) * s.x,
-        (xz - wy) * s.x,
-        0.0f,
-        (xy - wz) * s.y,
-        (1.0f - (xx + zz)) * s.y,
-        (yz + wx) * s.y,
-        0.0f,
-        (xz + wy) * s.z,
-        (yz - wx) * s.z,
-        (1.0f - (xx + yy)) * s.z,
-        0.0f,
-        static_cast<float>(t.x),
-        static_cast<float>(t.y),
-        static_cast<float>(t.z),
-        1.0f,
+GltfPrimitiveStreams runtime_primitive_streams(
+    const std::vector<AccessorInfo>& accessors,
+    const ts::JsonValue& primitive) {
+    const ts::JsonValue attributes = required(primitive, "attributes");
+    const auto stream = [&](const ts::JsonValue& owner, const char* name) -> const AccessorInfo* {
+        const auto index = optional(owner, name);
+        return index ? &accessors.at(unsigned_value(*index)) : nullptr;
     };
+    GltfPrimitiveStreams streams;
+    streams.positions = &accessors.at(unsigned_value(required(attributes, "POSITION")));
+    streams.normals = &accessors.at(unsigned_value(required(attributes, "NORMAL")));
+    streams.tangents = stream(attributes, "TANGENT");
+    streams.texcoords = stream(attributes, "TEXCOORD_0");
+    streams.texcoords1 = stream(attributes, "TEXCOORD_1");
+    streams.colors = stream(attributes, "COLOR_0");
+    streams.indices = stream(primitive, "indices");
+    for (const ts::JsonValue& target : gltf_array_or_empty(primitive, "targets")) {
+        streams.morph_positions.push_back(stream(target, "POSITION"));
+        streams.morph_normals.push_back(stream(target, "NORMAL"));
+    }
+    return streams;
 }
 
-Mat4 multiply_mat4(const Mat4& a, const Mat4& b) {
-    Mat4 out{};
-    for (std::size_t col = 0; col < 4; ++col) {
-        for (std::size_t row = 0; row < 4; ++row) {
-            float sum = 0.0f;
-            for (std::size_t k = 0; k < 4; ++k)
-                sum += a[k * 4u + row] * b[col * 4u + k];
-            out[col * 4u + row] = sum;
+/** The one runtime record per material the primitives name, as the pin's material cache keeps it. */
+class RuntimeGltfMaterials {
+    std::map<std::size_t, std::size_t> slots_;
+    GltfMaterialSelection selection_;
+    std::vector<MaterialHandle> handles_;
+
+    static std::size_t source(const ts::JsonValue& primitive) {
+        return unsigned_or(primitive, "material", std::numeric_limits<std::size_t>::max());
+    }
+
+public:
+    void select(const ts::JsonValue& primitive) {
+        if (!slots_.try_emplace(source(primitive), selection_.cores.size()).second) return;
+        selection_.materials.push_back(selection_.cores.size());
+        selection_.cores.push_back(source(primitive));
+    }
+    void build(Engine& engine, const ts::ArrayBuffer& buffer, const upstream::ParsedGlbContainer& container,
+        const std::vector<BufferViewInfo>& views) {
+        const ts::JsonValue& document = container.json;
+        GltfPreparedMaterials prepared;
+        stage_gltf_materials(prepared, buffer, container, views, gltf_array_or_empty(document, "images"),
+            gltf_array_or_empty(document, "textures"), gltf_array_or_empty(document, "samplers"),
+            gltf_array_or_empty(document, "materials"), selection_);
+        for (auto& staged : prepared.staged_materials) {
+            MaterialRecord material = staged.take().record;
+            material.runtime_gltf_material = true;
+            // The composed rows sample occlusion through its own transform and
+            // scale an emissive texture by the emissive colour, which the pin
+            // leaves out where the file declares neither.
+            if (!material.has_occlusion_transform) material.occlusion_transform = material.orm_transform;
+            if (!material.has_emissive_color && material.emissive_texture.has_image())
+                material.emissive_factor = Color3{1.0f, 1.0f, 1.0f};
+            handles_.push_back(store_material_record(engine, std::move(material)));
         }
+        if (!prepared.scene_hooks.empty()) refuse_runtime_gltf("a material that installs a scene hook");
     }
-    return out;
-}
-
-double mat4_determinant3(const Mat4& m) {
-    const double m00 = static_cast<double>(m[0]);
-    const double m10 = static_cast<double>(m[1]);
-    const double m20 = static_cast<double>(m[2]);
-    const double m01 = static_cast<double>(m[4]);
-    const double m11 = static_cast<double>(m[5]);
-    const double m21 = static_cast<double>(m[6]);
-    const double m02 = static_cast<double>(m[8]);
-    const double m12 = static_cast<double>(m[9]);
-    const double m22 = static_cast<double>(m[10]);
-    return m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20) +
-           m02 * (m10 * m21 - m11 * m20);
-}
-
-struct BufferViewInfo {
-    std::size_t offset = 0;
-    std::size_t length = 0;
-    std::size_t stride = 0;
+    MaterialHandle of(const ts::JsonValue& primitive) const {
+        return handles_.at(slots_.at(source(primitive)));
+    }
 };
-
-struct AccessorInfo {
-    std::size_t buffer_view = 0;
-    bool has_buffer_view = false;
-    std::size_t byte_offset = 0;
-    std::uint32_t component_type = 5126;
-    std::size_t count = 0;
-    std::size_t components = 1;
-    bool normalized = false;
-};
-
-std::size_t component_size(std::uint32_t component_type) {
-    switch (component_type) {
-    case 5120:
-    case 5121:
-        return 1;
-    case 5122:
-    case 5123:
-        return 2;
-    case 5125:
-    case 5126:
-        return 4;
-    default:
-        throw std::runtime_error("Unsupported glTF accessor componentType.");
-    }
-}
-
-std::size_t type_components(const std::string& type) {
-    if (type == "SCALAR")
-        return 1;
-    if (type == "VEC2")
-        return 2;
-    if (type == "VEC3")
-        return 3;
-    if (type == "VEC4" || type == "MAT2")
-        return 4;
-    if (type == "MAT3")
-        return 9;
-    if (type == "MAT4")
-        return 16;
-    throw std::runtime_error("Unsupported glTF accessor type: " + type);
-}
-
-float read_accessor_float(const std::uint8_t* bin, std::size_t bin_len,
-                          const std::vector<BufferViewInfo>& views, const AccessorInfo& acc,
-                          std::size_t index, std::size_t comp) {
-    if (!acc.has_buffer_view)
-        return 0.0f;
-    const BufferViewInfo& bv = views.at(acc.buffer_view);
-    const std::size_t csize = component_size(acc.component_type);
-    const std::size_t stride = bv.stride != 0 ? bv.stride : (csize * acc.components);
-    const std::size_t offset = bv.offset + acc.byte_offset + index * stride + comp * csize;
-    if (offset + csize > bin_len)
-        throw std::runtime_error("glTF accessor out of BIN chunk bounds.");
-    const std::uint8_t* ptr = bin + offset;
-    switch (acc.component_type) {
-    case 5126: {
-        float v = 0.0f;
-        std::memcpy(&v, ptr, sizeof(float));
-        return v;
-    }
-    case 5121: {
-        const std::uint8_t v = *ptr;
-        return acc.normalized ? static_cast<float>(v) / 255.0f : static_cast<float>(v);
-    }
-    case 5120: {
-        std::int8_t v = 0;
-        std::memcpy(&v, ptr, 1);
-        return acc.normalized ? std::max(static_cast<float>(v) / 127.0f, -1.0f)
-                              : static_cast<float>(v);
-    }
-    case 5123: {
-        std::uint16_t v = 0;
-        std::memcpy(&v, ptr, sizeof(std::uint16_t));
-        return acc.normalized ? static_cast<float>(v) / 65535.0f : static_cast<float>(v);
-    }
-    case 5122: {
-        std::int16_t v = 0;
-        std::memcpy(&v, ptr, sizeof(std::int16_t));
-        return acc.normalized ? std::max(static_cast<float>(v) / 32767.0f, -1.0f)
-                              : static_cast<float>(v);
-    }
-    case 5125: {
-        std::uint32_t v = 0;
-        std::memcpy(&v, ptr, sizeof(std::uint32_t));
-        return static_cast<float>(v);
-    }
-    default:
-        throw std::runtime_error("Unsupported glTF componentType.");
-    }
-}
-
-std::uint32_t read_accessor_u32(const std::uint8_t* bin, std::size_t bin_len,
-                                const std::vector<BufferViewInfo>& views, const AccessorInfo& acc,
-                                std::size_t index) {
-    if (!acc.has_buffer_view)
-        return 0u;
-    const BufferViewInfo& bv = views.at(acc.buffer_view);
-    const std::size_t csize = component_size(acc.component_type);
-    const std::size_t stride = bv.stride != 0 ? bv.stride : csize;
-    const std::size_t offset = bv.offset + acc.byte_offset + index * stride;
-    if (offset + csize > bin_len)
-        throw std::runtime_error("glTF index accessor out of BIN chunk bounds.");
-    const std::uint8_t* ptr = bin + offset;
-    switch (acc.component_type) {
-    case 5121:
-        return static_cast<std::uint32_t>(*ptr);
-    case 5123: {
-        std::uint16_t v = 0;
-        std::memcpy(&v, ptr, sizeof(std::uint16_t));
-        return static_cast<std::uint32_t>(v);
-    }
-    case 5125: {
-        std::uint32_t v = 0;
-        std::memcpy(&v, ptr, sizeof(std::uint32_t));
-        return v;
-    }
-    default:
-        throw std::runtime_error("Unsupported glTF index componentType.");
-    }
-}
-
-TextureSamplerState parse_sampler(const json& doc, const json& tex_obj) {
-    TextureSamplerState sampler{};
-    sampler.max_anisotropy = 4.0f;
-    if (!tex_obj.contains("sampler") || !doc.contains("samplers"))
-        return sampler;
-    const auto idx = tex_obj["sampler"].get<std::size_t>();
-    const auto& samplers = doc["samplers"];
-    if (idx >= samplers.size())
-        return sampler;
-    const auto& s = samplers[idx];
-    const auto wrap = [](int mode) {
-        if (mode == 33071)
-            return TextureAddressMode::clamp;
-        if (mode == 33648)
-            return TextureAddressMode::mirror;
-        return TextureAddressMode::repeat;
-    };
-    if (s.contains("wrapS"))
-        sampler.address_u = wrap(s["wrapS"].get<int>());
-    if (s.contains("wrapT"))
-        sampler.address_v = wrap(s["wrapT"].get<int>());
-    const bool mag_linear = !s.contains("magFilter") || s["magFilter"].get<int>() != 9728;
-    sampler.mag_filter = mag_linear ? TextureFilter::linear : TextureFilter::nearest;
-    bool min_nearest = false;
-    bool mip_nearest = false;
-    bool no_mip = false;
-    if (s.contains("minFilter")) {
-        const int mf = s["minFilter"].get<int>();
-        min_nearest = (mf % 2) == 0;
-        mip_nearest = (mf == 9984 || mf == 9985);
-        no_mip = (mf == 9728 || mf == 9729);
-    }
-    sampler.min_filter = min_nearest ? TextureFilter::nearest : TextureFilter::linear;
-    sampler.mipmap_mode = mip_nearest ? TextureMipmapMode::nearest : TextureMipmapMode::linear;
-    if (no_mip)
-        sampler.max_lod = 0.0f;
-    sampler.max_anisotropy = (mag_linear && !min_nearest && !mip_nearest && !no_mip) ? 4.0f : 1.0f;
-    return sampler;
-}
-
-bool apply_texture_transform(const json& tex_info, TextureTransform& out) {
-    if (!tex_info.contains("extensions"))
-        return false;
-    const auto& exts = tex_info["extensions"];
-    if (!exts.contains("KHR_texture_transform"))
-        return false;
-    const auto& kt = exts["KHR_texture_transform"];
-    bool any = false;
-    if (kt.contains("scale") && kt["scale"].is_array() && kt["scale"].size() >= 2) {
-        out.u_scale = kt["scale"][0].get<float>();
-        out.v_scale = kt["scale"][1].get<float>();
-        any = true;
-    }
-    if (kt.contains("offset") && kt["offset"].is_array() && kt["offset"].size() >= 2) {
-        out.u_offset = kt["offset"][0].get<float>();
-        out.v_offset = kt["offset"][1].get<float>();
-        any = true;
-    }
-    if (kt.contains("rotation")) {
-        out.rotation = kt["rotation"].get<float>();
-        any = true;
-    }
-    return any;
-}
-
-TextureData make_1x1_texture(std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a,
-                             bool srgb) {
-    TextureData tex;
-    tex.rgba_width = 1;
-    tex.rgba_height = 1;
-    tex.bytes = {r, g, b, a};
-    tex.srgb = srgb;
-    tex.sampler.max_anisotropy = 4.0f;
-    return tex;
-}
 
 } // namespace
 
 AssetHandle load_gltf_bytes(Engine& engine, std::span<const std::uint8_t> bytes) {
-    js::ArrayBuffer buffer(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
-    const upstream::ParsedGlbContainer parsed = upstream::parse_glb_container(buffer);
-    const std::string_view json_view(
-        reinterpret_cast<const char*>(buffer.data() + parsed.json_offset), parsed.json_length);
-    const json doc = json::parse(json_view);
+    const ts::ArrayBuffer buffer(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+    const upstream::ParsedGlbContainer container = upstream::parse_glb_container(buffer);
+    const ts::JsonValue& document = container.json;
+    refuse_unsupported_runtime_gltf(document);
+    const GltfTables tables = gltf_tables(document, container);
+    const JsonArray nodes = gltf_array_or_empty(document, "nodes");
+    const JsonArray meshes = gltf_array_or_empty(document, "meshes");
 
-    const std::uint8_t* bin =
-        parsed.bin_length > 0 ? (buffer.data() + parsed.bin_offset) : nullptr;
-    const std::size_t bin_len = parsed.bin_length;
-
-    std::vector<BufferViewInfo> views;
-    if (doc.contains("bufferViews") && doc["bufferViews"].is_array()) {
-        for (const auto& bv : doc["bufferViews"]) {
-            BufferViewInfo info;
-            info.offset = bv.value("byteOffset", std::size_t{0});
-            info.length = bv.at("byteLength").get<std::size_t>();
-            info.stride = bv.value("byteStride", std::size_t{0});
-            views.push_back(info);
-        }
-    }
-
-    std::vector<AccessorInfo> accessors;
-    if (doc.contains("accessors") && doc["accessors"].is_array()) {
-        for (const auto& acc : doc["accessors"]) {
-            AccessorInfo info;
-            if (acc.contains("bufferView")) {
-                info.has_buffer_view = true;
-                info.buffer_view = acc["bufferView"].get<std::size_t>();
-            }
-            info.byte_offset = acc.value("byteOffset", std::size_t{0});
-            info.component_type = acc.at("componentType").get<std::uint32_t>();
-            info.count = acc.at("count").get<std::size_t>();
-            info.components = type_components(acc.at("type").get<std::string>());
-            info.normalized = acc.value("normalized", false);
-            accessors.push_back(info);
-        }
-    }
-
-    // Decode embedded images on demand and cache RGBA pixels.
-    std::vector<std::optional<pal::DecodedImage>> decoded_images;
-    if (doc.contains("images") && doc["images"].is_array())
-        decoded_images.resize(doc["images"].size());
-
-    const auto load_texture_from_info = [&](const json& tex_info, bool srgb) -> TextureData {
-        const auto tex_idx = tex_info.at("index").get<std::size_t>();
-        const auto& tex_obj = doc.at("textures").at(tex_idx);
-        const auto img_idx = tex_obj.at("source").get<std::size_t>();
-        if (!decoded_images.at(img_idx)) {
-            const auto& img_obj = doc.at("images").at(img_idx);
-            if (!img_obj.contains("bufferView"))
-                throw std::runtime_error("Runtime glTF load requires embedded bufferView images.");
-            const BufferViewInfo& bv = views.at(img_obj["bufferView"].get<std::size_t>());
-            if (!bin || bv.offset + bv.length > bin_len)
-                throw std::runtime_error("glTF image bufferView out of BIN chunk bounds.");
-            decoded_images[img_idx] =
-                pal::decode_image(std::span<const std::uint8_t>{bin + bv.offset, bv.length});
-        }
-        const pal::DecodedImage& img = *decoded_images[img_idx];
-        TextureData tex;
-        tex.rgba_width = static_cast<std::uint32_t>(img.width);
-        tex.rgba_height = static_cast<std::uint32_t>(img.height);
-        tex.bytes = img.rgba;
-        tex.srgb = srgb;
-        tex.sampler = parse_sampler(doc, tex_obj);
-        return tex;
-    };
-
-    // Build PBR materials matching gltf-pbr-builder.ts (always providing baseColor & ORM
-    // textures — 1x1 factor-baked fallbacks when untextured — and specularAA = true).
-    const auto build_material = [&](const json* mat_def) -> MaterialHandle {
-        MaterialRecord material{};
-${seed}
-        material.standard_material = false;
-        material.shader_material = false;
-        material.node_material = false;
-        material.runtime_gltf_material = true;
-        material.specular_aa = true;
-        material.occlusion_strength = 0.0f;
-
-        std::array<double, 4> base_factor{1.0, 1.0, 1.0, 1.0};
-        double metallic = 1.0;
-        double roughness = 1.0;
-        bool has_base_image = false;
-        bool has_mr_image = false;
-
-        if (mat_def) {
-            if (mat_def->contains("name") && (*mat_def)["name"].is_string())
-                material.name = (*mat_def)["name"].get<std::string>();
-            if (mat_def->contains("pbrMetallicRoughness") &&
-                (*mat_def)["pbrMetallicRoughness"].is_object()) {
-                const auto& pmr = (*mat_def)["pbrMetallicRoughness"];
-                if (pmr.contains("baseColorFactor") && pmr["baseColorFactor"].is_array() &&
-                    pmr["baseColorFactor"].size() >= 4) {
-                    for (std::size_t i = 0; i < 4; ++i)
-                        base_factor[i] = pmr["baseColorFactor"][i].get<double>();
-                }
-                metallic = pmr.value("metallicFactor", 1.0);
-                roughness = pmr.value("roughnessFactor", 1.0);
-                if (pmr.contains("baseColorTexture") && pmr["baseColorTexture"].is_object()) {
-                    has_base_image = true;
-                    material.base_color_texture =
-                        load_texture_from_info(pmr["baseColorTexture"], true);
-                    if (apply_texture_transform(pmr["baseColorTexture"],
-                                                material.base_color_transform)) {
-                        material.has_uv_transform = true;
-                    }
-                }
-                if (pmr.contains("metallicRoughnessTexture") &&
-                    pmr["metallicRoughnessTexture"].is_object()) {
-                    has_mr_image = true;
-                    material.metallic_roughness_texture =
-                        load_texture_from_info(pmr["metallicRoughnessTexture"], false);
-                    if (apply_texture_transform(pmr["metallicRoughnessTexture"],
-                                                material.orm_transform)) {
-                        material.has_uv_transform = true;
-                    }
-                }
-            }
-            if (mat_def->contains("normalTexture") && (*mat_def)["normalTexture"].is_object()) {
-                const auto& nt = (*mat_def)["normalTexture"];
-                material.normal_texture = load_texture_from_info(nt, false);
-                material.normal_texture_scale = nt.value("scale", 1.0f);
-                if (apply_texture_transform(nt, material.normal_transform))
-                    material.has_uv_transform = true;
-            }
-            if (mat_def->contains("occlusionTexture") &&
-                (*mat_def)["occlusionTexture"].is_object()) {
-                const auto& ot = (*mat_def)["occlusionTexture"];
-                material.has_occlusion_texture = true;
-                material.occlusion_strength = ot.value("strength", 1.0f);
-                material.occlusion_texture = load_texture_from_info(ot, false);
-                if (apply_texture_transform(ot, material.occlusion_transform)) {
-                    material.has_uv_transform = true;
-                    material.has_occlusion_transform = true;
-                }
-            }
-            if (mat_def->contains("emissiveTexture") && (*mat_def)["emissiveTexture"].is_object()) {
-                const auto& et = (*mat_def)["emissiveTexture"];
-                material.emissive_texture = load_texture_from_info(et, true);
-                if (apply_texture_transform(et, material.emissive_transform))
-                    material.has_uv_transform = true;
-            }
-            if (mat_def->contains("emissiveFactor") && (*mat_def)["emissiveFactor"].is_array() &&
-                (*mat_def)["emissiveFactor"].size() >= 3) {
-                material.emissive_factor = Color3{
-                    (*mat_def)["emissiveFactor"][0].get<float>(),
-                    (*mat_def)["emissiveFactor"][1].get<float>(),
-                    (*mat_def)["emissiveFactor"][2].get<float>(),
-                };
-                if (material.emissive_factor.r != 0.0f || material.emissive_factor.g != 0.0f ||
-                    material.emissive_factor.b != 0.0f)
-                    material.has_emissive_color = true;
-            }
-            const std::string alpha_mode = mat_def->value("alphaMode", std::string("OPAQUE"));
-            if (alpha_mode == "BLEND") {
-                material.alpha_mode = MaterialAlphaMode::blend;
-                material.alpha = static_cast<float>(base_factor[3]);
-            } else if (alpha_mode == "MASK") {
-                material.alpha_mode = MaterialAlphaMode::mask;
-                material.has_alpha_cutoff = true;
-                material.alpha_cutoff = mat_def->value("alphaCutoff", 0.5f);
-                material.alpha = static_cast<float>(base_factor[3]);
-            }
-            material.double_sided = mat_def->value("doubleSided", false);
-            material.source_double_sided = material.double_sided;
-            if (mat_def->contains("extensions") &&
-                (*mat_def)["extensions"].contains("KHR_materials_unlit")) {
-                material.unlit = true;
-            }
-        }
-
-        if (has_base_image) {
-            if (base_factor[0] != 1.0 || base_factor[1] != 1.0 || base_factor[2] != 1.0) {
-                material.base_color_factor = Color4{static_cast<float>(base_factor[0]),
-                                                    static_cast<float>(base_factor[1]),
-                                                    static_cast<float>(base_factor[2]), 1.0f};
-                material.source_base_color_factor = std::make_shared<std::vector<double>>(
-                    std::initializer_list<double>{base_factor[0], base_factor[1], base_factor[2],
-                                                  1.0});
-                material.base_color_factor_written = true;
-            }
-        } else {
-            material.base_color_texture = make_1x1_texture(
-                linear_to_srgb_byte(base_factor[0]), linear_to_srgb_byte(base_factor[1]),
-                linear_to_srgb_byte(base_factor[2]), 255u, true);
-        }
-
-        if (has_mr_image) {
-            material.metallic_factor = static_cast<float>(metallic);
-            material.roughness_factor = static_cast<float>(roughness);
-        } else {
-            const auto clamp_byte = [](double v) -> std::uint8_t {
-                return static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.0, 1.0) * 255.0));
-            };
-            material.metallic_roughness_texture =
-                make_1x1_texture(255u, clamp_byte(roughness), clamp_byte(metallic), 255u, false);
-            material.metallic_factor = 1.0f;
-            material.roughness_factor = 1.0f;
-        }
-
-        const MaterialHandle handle{static_cast<std::uint32_t>(engine.materials.size())};
-        engine.materials.push_back(std::move(material));
-        return handle;
-    };
-
-    std::vector<MaterialHandle> materials;
-    if (doc.contains("materials") && doc["materials"].is_array()) {
-        materials.reserve(doc["materials"].size());
-        for (const auto& mat_def : doc["materials"])
-            materials.push_back(build_material(&mat_def));
-    }
-    std::optional<MaterialHandle> default_material;
-    const auto material_for = [&](const json& primitive) -> MaterialHandle {
-        if (primitive.contains("material"))
-            return materials.at(primitive["material"].get<std::size_t>());
-        if (!default_material)
-            default_material = build_material(nullptr);
-        return *default_material;
-    };
-
+    // load-gltf.ts#buildNodeHierarchy: the synthetic root, one node per glTF
+    // node, linked and listed in the file's order.
     AssetRecord asset{};
     asset.has_synthetic_root = true;
-    asset.root_scaling = Vec3d{kRightHanded ? 1.0 : -1.0, 1.0, 1.0};
-    asset.root_node = create_transform_node(
-        engine, "__root__", Vec3d{0.0, 0.0, 0.0}, Vec4{0.0f, 0.0f, 0.0f, 1.0f},
-        Vec3{kRightHanded ? 1.0f : -1.0f, 1.0f, 1.0f});
+    asset.root_scaling = Vec3d{${rootScaling.join(", ")}};
+    asset.root_node = create_transform_node(engine, "__root__", Vec3d{}, Vec4{0.0f, 0.0f, 0.0f, 1.0f},
+        Vec3{static_cast<float>(asset.root_scaling.x), static_cast<float>(asset.root_scaling.y),
+            static_cast<float>(asset.root_scaling.z)});
     engine.transform_nodes[asset.root_node.value].gltf_scaffolding_root = true;
-    if (doc.contains("asset") && doc["asset"].is_object() && doc["asset"].contains("extras"))
-        engine.transform_nodes[asset.root_node.value].gltf_extras_json = doc["asset"]["extras"].dump();
-
-    const std::size_t node_count =
-        (doc.contains("nodes") && doc["nodes"].is_array()) ? doc["nodes"].size() : 0;
-    asset.nodes.resize(node_count);
-    std::vector<Mat4> local_matrices(node_count, identity_mat4());
-    std::vector<int> parent_indices(node_count, -1);
-
-    for (std::size_t ni = 0; ni < node_count; ++ni) {
-        const auto& node = doc["nodes"][ni];
-        const std::string name = node.contains("name") && node["name"].is_string()
-                                     ? node["name"].get<std::string>()
-                                     : ("node_" + std::to_string(ni));
-        Vec3d t{0.0, 0.0, 0.0};
-        Vec4 q{0.0f, 0.0f, 0.0f, 1.0f};
-        Vec3 s{1.0f, 1.0f, 1.0f};
-        if (node.contains("translation") && node["translation"].is_array() &&
-            node["translation"].size() >= 3) {
-            t = Vec3d{node["translation"][0].get<double>(), node["translation"][1].get<double>(),
-                      node["translation"][2].get<double>()};
-        }
-        if (node.contains("rotation") && node["rotation"].is_array() &&
-            node["rotation"].size() >= 4) {
-            q = Vec4{node["rotation"][0].get<float>(), node["rotation"][1].get<float>(),
-                     node["rotation"][2].get<float>(), node["rotation"][3].get<float>()};
-        }
-        if (node.contains("scale") && node["scale"].is_array() && node["scale"].size() >= 3) {
-            s = Vec3{node["scale"][0].get<float>(), node["scale"][1].get<float>(),
-                     node["scale"][2].get<float>()};
-        }
-        const TransformNodeHandle tn = create_transform_node(engine, name, t, q, s);
-        if (node.contains("extras"))
-            engine.transform_nodes[tn.value].gltf_extras_json = node["extras"].dump();
-        if (node.contains("matrix") && node["matrix"].is_array() && node["matrix"].size() == 16) {
-            js::F32Array mat_arr(16);
-            for (std::size_t k = 0; k < 16; ++k) {
-                const float v = node["matrix"][k].get<float>();
-                mat_arr[k] = v;
-                local_matrices[ni][k] = v;
-            }
-            engine.transform_nodes[tn.value].local_matrix = std::move(mat_arr);
+    if (const auto extras = gltf_json_path(document, {"asset", "extras"}))
+        engine.transform_nodes[asset.root_node.value].gltf_extras_json = extras->stringify();
+    const std::vector<int> parents = build_gltf_parents(nodes);
+    validate_gltf_parents(parents);
+    std::vector<Matrix> worlds(nodes.size());
+    std::vector<Matrix> locals;
+    locals.reserve(nodes.size());
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+        const ts::JsonValue& node = nodes[index];
+        const auto name = optional(node, "name");
+        const auto translation = gltf_lanes<3>(node, "translation", {0.0, 0.0, 0.0});
+        const auto rotation = gltf_lanes<4>(node, "rotation", {0.0, 0.0, 0.0, 1.0});
+        const auto scale = gltf_lanes<3>(node, "scale", {1.0, 1.0, 1.0});
+        const Vec3d position{translation[0], translation[1], translation[2]};
+        const TransformNodeHandle handle = create_transform_node(engine,
+            name && !name->is_null() ? std::string(name->as_string_view()) : "node_" + std::to_string(index), position,
+            Vec4{static_cast<float>(rotation[0]), static_cast<float>(rotation[1]), static_cast<float>(rotation[2]),
+                static_cast<float>(rotation[3])},
+            Vec3{static_cast<float>(scale[0]), static_cast<float>(scale[1]), static_cast<float>(scale[2])});
+        asset.nodes.push_back(handle);
+        TransformNodeRecord& record = engine.transform_nodes[handle.value];
+        if (const auto extras = optional(node, "extras")) record.gltf_extras_json = extras->stringify();
+        if (const auto matrix = optional(node, "matrix")) {
+            locals.push_back(gltf_matrix_from_json(&*matrix));
+            record.local_matrix.emplace(locals.back().begin(), locals.back().end());
         } else {
-            local_matrices[ni] = compose_trs(t, q, s);
-        }
-        asset.nodes[ni] = tn;
-        if (node.contains("children") && node["children"].is_array()) {
-            for (const auto& ch : node["children"])
-                parent_indices.at(ch.get<std::size_t>()) = static_cast<int>(ni);
+            locals.push_back(upstream::compose_trs(position, Vec4d{rotation[0], rotation[1], rotation[2], rotation[3]},
+                Vec3d{scale[0], scale[1], scale[2]}));
         }
     }
-
-    // Wire parent/children hierarchy matching load-gltf.ts#buildNodeHierarchy.
-    std::vector<std::size_t> root_node_indices;
-    if (doc.contains("scenes") && doc["scenes"].is_array() && !doc["scenes"].empty()) {
-        const std::size_t scene_idx = doc.value("scene", std::size_t{0});
-        const auto& sc = doc["scenes"].at(scene_idx);
-        if (sc.contains("nodes") && sc["nodes"].is_array()) {
-            for (const auto& rn : sc["nodes"])
-                root_node_indices.push_back(rn.get<std::size_t>());
-        }
-    }
-    for (const std::size_t rn : root_node_indices) {
-        set_transform_node_parent(engine, asset.nodes[rn], asset.root_node);
-        push_transform_node_child(engine, asset.root_node, asset.nodes[rn]);
-    }
-    for (std::size_t ni = 0; ni < node_count; ++ni) {
-        const auto& node = doc["nodes"][ni];
-        if (node.contains("children") && node["children"].is_array()) {
-            for (const auto& ch : node["children"]) {
-                const std::size_t ci = ch.get<std::size_t>();
-                set_transform_node_parent(engine, asset.nodes[ci], asset.nodes[ni]);
-                push_transform_node_child(engine, asset.nodes[ni], asset.nodes[ci]);
-            }
-        }
-    }
-
-    // Compute world matrices under GLTF_ROOT for load-time front-face winding.
-    const Mat4 root_mat =
-        compose_trs(Vec3d{0.0, 0.0, 0.0}, Vec4{0.0f, 0.0f, 0.0f, 1.0f},
-                    Vec3{kRightHanded ? 1.0f : -1.0f, 1.0f, 1.0f});
-    std::vector<Mat4> world_matrices(node_count, identity_mat4());
-    std::vector<bool> world_ready(node_count, false);
-    const auto compute_world = [&](auto&& self, std::size_t ni) -> Mat4 {
-        if (world_ready[ni])
-            return world_matrices[ni];
-        const Mat4 parent_w =
-            parent_indices[ni] >= 0 ? self(self, static_cast<std::size_t>(parent_indices[ni]))
-                                    : root_mat;
-        world_matrices[ni] = multiply_mat4(parent_w, local_matrices[ni]);
-        world_ready[ni] = true;
-        return world_matrices[ni];
+    std::vector<bool> in_scene(nodes.size(), false);
+    const auto link = [&](auto&& self, std::size_t index, TransformNodeHandle parent, const Matrix* parent_world) -> void {
+        in_scene.at(index) = true;
+        worlds[index] = parent_world ? upstream::matrix_product(*parent_world, locals[index]) : gltf_rooted_world(locals[index]);
+        set_transform_node_parent(engine, asset.nodes[index], parent);
+        push_transform_node_child(engine, parent, asset.nodes[index]);
+        for (const ts::JsonValue& child : gltf_array_or_empty(nodes[index], "children"))
+            self(self, unsigned_value(child), asset.nodes[index], &worlds[index]);
     };
-
-    std::size_t mesh_counter = 0;
-    for (std::size_t ni = 0; ni < node_count; ++ni) {
-        const auto& node = doc["nodes"][ni];
-        if (!node.contains("mesh"))
-            continue;
-        const std::size_t mesh_idx = node["mesh"].get<std::size_t>();
-        const auto& mesh_def = doc.at("meshes").at(mesh_idx);
-        const Mat4 mesh_world = compute_world(compute_world, ni);
-        const double det = mat4_determinant3(mesh_world);
-        const bool source_clockwise = det > 0.0;
-        const bool mirrored_world = det < 0.0;
-
-        for (const auto& prim : mesh_def.at("primitives")) {
-            const auto& attrs = prim.at("attributes");
-            const AccessorInfo& pos_acc = accessors.at(attrs.at("POSITION").get<std::size_t>());
-            const std::size_t vcount = pos_acc.count;
-
-            ModelGeometry geometry{};
-            geometry.owned_packed_geometry = true;
-            geometry.vertices.resize(vcount);
-            Vec3 bmin{std::numeric_limits<float>::infinity(),
-                      std::numeric_limits<float>::infinity(),
-                      std::numeric_limits<float>::infinity()};
-            Vec3 bmax{-std::numeric_limits<float>::infinity(),
-                      -std::numeric_limits<float>::infinity(),
-                      -std::numeric_limits<float>::infinity()};
-            for (std::size_t i = 0; i < vcount; ++i) {
-                const float x = read_accessor_float(bin, bin_len, views, pos_acc, i, 0);
-                const float y = read_accessor_float(bin, bin_len, views, pos_acc, i, 1);
-                const float z = read_accessor_float(bin, bin_len, views, pos_acc, i, 2);
-                geometry.vertices[i].position = Vec3{x, y, z};
-                bmin.x = std::min(bmin.x, x);
-                bmin.y = std::min(bmin.y, y);
-                bmin.z = std::min(bmin.z, z);
-                bmax.x = std::max(bmax.x, x);
-                bmax.y = std::max(bmax.y, y);
-                bmax.z = std::max(bmax.z, z);
-            }
-            if (vcount > 0) {
-                geometry.bounds_min = bmin;
-                geometry.bounds_max = bmax;
-            }
-
-            if (attrs.contains("NORMAL")) {
-                const AccessorInfo& acc = accessors.at(attrs.at("NORMAL").get<std::size_t>());
-                for (std::size_t i = 0; i < vcount; ++i) {
-                    geometry.vertices[i].normal = Vec3{
-                        read_accessor_float(bin, bin_len, views, acc, i, 0),
-                        read_accessor_float(bin, bin_len, views, acc, i, 1),
-                        read_accessor_float(bin, bin_len, views, acc, i, 2),
-                    };
-                }
-            }
-            if (attrs.contains("TANGENT")) {
-                const AccessorInfo& acc = accessors.at(attrs.at("TANGENT").get<std::size_t>());
-                geometry.has_tangents = true;
-                geometry.cpu_tangents = engine.device_recovery != nullptr;
-                for (std::size_t i = 0; i < vcount; ++i) {
-                    geometry.vertices[i].tangent = Vec4{
-                        read_accessor_float(bin, bin_len, views, acc, i, 0),
-                        read_accessor_float(bin, bin_len, views, acc, i, 1),
-                        read_accessor_float(bin, bin_len, views, acc, i, 2),
-                        read_accessor_float(bin, bin_len, views, acc, i, 3),
-                    };
-                }
-            }
-            geometry.has_uvs = attrs.contains("TEXCOORD_0");
-            if (geometry.has_uvs) {
-                const AccessorInfo& acc = accessors.at(attrs.at("TEXCOORD_0").get<std::size_t>());
-                for (std::size_t i = 0; i < vcount; ++i) {
-                    geometry.vertices[i].uv = Vec2{
-                        read_accessor_float(bin, bin_len, views, acc, i, 0),
-                        read_accessor_float(bin, bin_len, views, acc, i, 1),
-                    };
-                }
-            }
-            if (attrs.contains("TEXCOORD_1")) {
-                const AccessorInfo& acc = accessors.at(attrs.at("TEXCOORD_1").get<std::size_t>());
-                geometry.cpu_uv2s = true;
-                for (std::size_t i = 0; i < vcount; ++i) {
-                    geometry.vertices[i].uv2 = Vec2{
-                        read_accessor_float(bin, bin_len, views, acc, i, 0),
-                        read_accessor_float(bin, bin_len, views, acc, i, 1),
-                    };
-                }
-            }
-            if (attrs.contains("COLOR_0")) {
-                const AccessorInfo& acc = accessors.at(attrs.at("COLOR_0").get<std::size_t>());
-                geometry.has_vertex_colors = true;
-                geometry.cpu_colors = engine.device_recovery != nullptr;
-                for (std::size_t i = 0; i < vcount; ++i) {
-                    geometry.vertices[i].color = Vec4{
-                        read_accessor_float(bin, bin_len, views, acc, i, 0),
-                        read_accessor_float(bin, bin_len, views, acc, i, 1),
-                        read_accessor_float(bin, bin_len, views, acc, i, 2),
-                        acc.components >= 4
-                            ? read_accessor_float(bin, bin_len, views, acc, i, 3)
-                            : 1.0f,
-                    };
-                }
-            }
-
-            if (prim.contains("indices")) {
-                const AccessorInfo& idx_acc =
-                    accessors.at(prim.at("indices").get<std::size_t>());
-                geometry.indices.resize(idx_acc.count);
-                for (std::size_t i = 0; i < idx_acc.count; ++i)
-                    geometry.indices[i] = read_accessor_u32(bin, bin_len, views, idx_acc, i);
-            } else {
-                geometry.indices.resize(vcount);
-                for (std::size_t i = 0; i < vcount; ++i)
-                    geometry.indices[i] = static_cast<std::uint32_t>(i);
-            }
-
-            // Morph targets
-            std::vector<float> morph_weights;
-            if (prim.contains("targets") && prim["targets"].is_array() &&
-                !prim["targets"].empty()) {
-                const auto& targets = prim["targets"];
-                for (const auto& t : targets) {
-                    auto& mp = geometry.morph_positions.emplace_back(vcount);
-                    if (t.contains("POSITION")) {
-                        const AccessorInfo& acc =
-                            accessors.at(t.at("POSITION").get<std::size_t>());
-                        for (std::size_t i = 0; i < vcount; ++i) {
-                            mp[i] = Vec3{
-                                read_accessor_float(bin, bin_len, views, acc, i, 0),
-                                read_accessor_float(bin, bin_len, views, acc, i, 1),
-                                read_accessor_float(bin, bin_len, views, acc, i, 2),
-                            };
-                        }
-                    }
-                    auto& mn = geometry.morph_normals.emplace_back(vcount);
-                    if (t.contains("NORMAL")) {
-                        const AccessorInfo& acc = accessors.at(t.at("NORMAL").get<std::size_t>());
-                        for (std::size_t i = 0; i < vcount; ++i) {
-                            mn[i] = Vec3{
-                                read_accessor_float(bin, bin_len, views, acc, i, 0),
-                                read_accessor_float(bin, bin_len, views, acc, i, 1),
-                                read_accessor_float(bin, bin_len, views, acc, i, 2),
-                            };
-                        }
-                    }
-                }
-                morph_weights.assign(targets.size(), 0.0f);
-                const json* w_src =
-                    (node.contains("weights") && node["weights"].is_array())
-                        ? &node["weights"]
-                        : ((mesh_def.contains("weights") && mesh_def["weights"].is_array())
-                               ? &mesh_def["weights"]
-                               : nullptr);
-                if (w_src) {
-                    for (std::size_t ti = 0; ti < morph_weights.size() && ti < w_src->size(); ++ti)
-                        morph_weights[ti] = (*w_src)[ti].get<float>();
-                }
-            }
-
-            const std::uint32_t geometry_slot = store_geometry_record(engine, std::move(geometry));
-            MeshRecord record{};
-            record.name = mesh_def.contains("name") && mesh_def["name"].is_string() &&
-                                  !mesh_def["name"].get<std::string>().empty()
-                              ? mesh_def["name"].get<std::string>()
-                              : ("gltf_mesh_" + std::to_string(mesh_counter));
-            record.scene_node_name = engine.transform_nodes[asset.nodes[ni].value].name;
-            record.geometry = geometry_slot;
-            record.has_bounds = true;
-            record.material = material_for(prim);
-            record.authored_sign = -1;
-            record.gltf_cpu_colors_retained = engine.device_recovery != nullptr;
-            record.runtime_attribute_features = true;
-            record.authored_clockwise_front_face = (source_clockwise != mirrored_world);
-            record.clockwise_front_face = source_clockwise;
-            if (prim.contains("extras"))
-                record.gltf_extras_json = prim["extras"].dump();
-            else if (mesh_def.contains("extras"))
-                record.gltf_extras_json = mesh_def["extras"].dump();
-            else if (node.contains("extras"))
-                record.gltf_extras_json = node["extras"].dump();
-
-            if (!morph_weights.empty()) {
-                record.morph_targets_attached = true;
-                record.gpu_deformation = true;
-                record.morph_storage_weights = morph_weights;
-                for (std::size_t ti = 0; ti < morph_weights.size() && ti < 4u; ++ti)
-                    record.morph_weights[ti] = morph_weights[ti];
-                ++record.morph_weights_version;
-            }
-
-            const MeshHandle mesh_handle = store_mesh_record(engine, std::move(record));
-            if (!morph_weights.empty()) {
-                auto morph = std::make_shared<MorphTargetData>();
-                morph->vertex_count = static_cast<double>(vcount);
-                morph->weights = morph_weights;
-                morph->meshes.push_back(mesh_handle);
-                engine.meshes[mesh_handle.value].morph_targets = std::move(morph);
-            }
-            set_mesh_transform_parent(engine, mesh_handle, asset.nodes[ni]);
-            push_transform_node_child(engine, asset.nodes[ni], mesh_handle);
-            asset.meshes.push_back(mesh_handle);
-            ++mesh_counter;
+    const JsonArray scenes = gltf_array_or_empty(document, "scenes");
+    if (const std::size_t scene = unsigned_or(document, "scene", 0); scene < scenes.size())
+        for (const ts::JsonValue& root : gltf_array_or_empty(scenes[scene], "nodes")) {
+            const std::size_t index = unsigned_value(root);
+            if (find_gltf_parent(parents, static_cast<double>(index)) >= 0.0)
+                refuse_runtime_gltf("a scene root that is another node's child");
+            link(link, index, asset.root_node, nullptr);
         }
-    }
+
+    RuntimeGltfMaterials materials;
+    const auto each_primitive = [&](const auto& visit) {
+        for (std::size_t index = 0; index < nodes.size(); ++index) {
+            const auto mesh = optional(nodes[index], "mesh");
+            if (!mesh) continue;
+            if (!in_scene[index]) refuse_runtime_gltf("a mesh outside the default scene");
+            const ts::JsonValue& definition = meshes.at(unsigned_value(*mesh));
+            for (const ts::JsonValue& primitive : json_array(required(definition, "primitives")))
+                visit(index, definition, primitive);
+        }
+    };
+    each_primitive([&](std::size_t, const ts::JsonValue&, const ts::JsonValue& primitive) { materials.select(primitive); });
+    materials.build(engine, buffer, container, tables.views);
+    each_primitive([&](std::size_t index, const ts::JsonValue& definition, const ts::JsonValue& primitive) {
+        const GltfPrimitiveStreams streams = runtime_primitive_streams(tables.accessors, primitive);
+        ModelGeometry geometry = decode_gltf_primitive(buffer, container, tables.views, streams, "triangle-list");
+        geometry.owned_packed_geometry = true;
+        geometry.cpu_uv2s = streams.texcoords1 != nullptr;
+        geometry.cpu_tangents = geometry.has_tangents && engine.device_recovery != nullptr;
+        geometry.cpu_colors = geometry.has_vertex_colors && engine.device_recovery != nullptr;
+        if (!geometry.vertices.empty()) {
+            const auto bounds = gltf_compute_aabb(GltfPositionsView{&geometry.vertices});
+            const auto corner = [&](std::size_t end) {
+                return Vec3{static_cast<float>(bounds[end][0]), static_cast<float>(bounds[end][1]),
+                    static_cast<float>(bounds[end][2])};
+            };
+            geometry.bounds_min = corner(0);
+            geometry.bounds_max = corner(1);
+        }
+        const std::size_t target_count = geometry.morph_positions.size();
+        const double vertex_count = static_cast<double>(geometry.vertices.size());
+        MeshRecord record{};
+        const std::string mesh_name = string_or(definition, "name");
+        record.name = mesh_name.empty() ? "gltf_mesh_" + std::to_string(asset.meshes.size()) : mesh_name;
+        record.scene_node_name = engine.transform_nodes[asset.nodes[index].value].name;
+        record.geometry = store_geometry_record(engine, std::move(geometry));
+        record.has_bounds = true;
+        record.material = materials.of(primitive);
+        record.authored_sign = -1;
+        record.gltf_cpu_colors_retained = engine.device_recovery != nullptr;
+        record.runtime_attribute_features = true;
+        // gltf-feature-primitive.ts winds a primitive under a positive world
+        // determinant the other way; the authored mark is that one with the
+        // loaded world's handedness taken back out.
+        const double determinant = upstream::pinned_mat4_determinant3(worlds[index]);
+        record.clockwise_front_face = determinant > 0.0;
+        record.authored_clockwise_front_face = record.clockwise_front_face != (determinant < 0.0);
+        // gltf-feature-extras.ts#applyMesh: primitive.extras ?? gltfMesh.extras ?? node.extras.
+        for (const ts::JsonValue* owner : {&primitive, &definition, &nodes[index]})
+            if (const auto extras = optional(*owner, "extras")) {
+                record.gltf_extras_json = extras->stringify();
+                break;
+            }
+        record.morph_targets_attached = record.gpu_deformation = target_count > 0;
+        const MeshHandle handle = store_mesh_record(engine, std::move(record));
+        if (target_count > 0) {
+            auto morph = std::make_shared<MorphTargetData>();
+            morph->vertex_count = vertex_count;
+            std::vector<float> weights;
+            for (const double weight : double_array(optional(definition, "weights")))
+                weights.push_back(static_cast<float>(weight));
+            MeshRecord& stored = engine.meshes[handle.value];
+            upstream::store_morph_target_weights(stored, target_count, weights);
+            morph->weights = stored.morph_storage_weights;
+            morph->meshes.push_back(handle);
+            stored.morph_targets = std::move(morph);
+        }
+        set_mesh_transform_parent(engine, handle, asset.nodes[index]);
+        push_transform_node_child(engine, asset.nodes[index], handle);
+        asset.meshes.push_back(handle);
+    });
 
     const AssetHandle asset_handle{static_cast<std::uint32_t>(engine.assets.size())};
     engine.transform_nodes[asset.root_node.value].import_owner = asset_handle;
-    for (const TransformNodeHandle& tn : asset.nodes)
-        engine.transform_nodes[tn.value].import_owner = asset_handle;
-    for (const MeshHandle& mh : asset.meshes)
-        engine.meshes[mh.value].import_owner = asset_handle;
+    for (const TransformNodeHandle& node : asset.nodes)
+        engine.transform_nodes[node.value].import_owner = asset_handle;
+    for (const MeshHandle& mesh : asset.meshes)
+        engine.meshes[mesh.value].import_owner = asset_handle;
     engine.assets.push_back(std::move(asset));
     return asset_handle;
 }

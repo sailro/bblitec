@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
+import { CppDefinitions } from "../src/cpp-definitions.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { materialShadowReceiverCpp } from "../src/lowering/material-shadow-receiver.js";
 import { lowerMeshFeatures } from "../src/lowering/mesh-attribute-features.js";
@@ -13,6 +14,10 @@ import {
     rightHandedProbes,
 } from "./right-handed-process.js";
 import { pbrMaterialBlendsCpp } from "../src/pinned-pbr-variant-cpp.js";
+import {
+    runtimeGltfPbrProfiles,
+    runtimeGltfPbrProfilesCpp,
+} from "../src/runtime-gltf-pbr-profiles.js";
 import {
     cppFunction,
     cppRecord,
@@ -71,6 +76,11 @@ test(
             assert.ok(Number.isInteger(bits[name]), name);
         const output = resolve("artifacts/material-variant-keys");
         mkdirSync(output, { recursive: true });
+        const definitions = new CppDefinitions();
+        const profiles = runtimeGltfPbrProfiles(100);
+        const runtimeGltfProfiles = definitions.finish(
+            runtimeGltfPbrProfilesCpp(definitions, profiles),
+        );
         const source = sharedGpuSource().replaceAll("\r\n", "\n");
         const file = join(output, "check.cpp"),
             executable = join(output, "check.exe");
@@ -83,7 +93,9 @@ test(
 #define BBLITE_RECT_AREA_LIGHTS 0
 #define BBLITE_MATERIAL_PARALLAX_OCCLUSION 0
 #include <bblite/runtime.hpp>
+#include <bblite/table_view.hpp>
 #include <cassert>
+#include <set>
 namespace bbl::upstream {
 ${materialShadowReceiverCpp(new LoweringContext())}
 ${lowerMeshFeatures(new LoweringContext())}
@@ -107,8 +119,7 @@ constexpr std::size_t pinned_msh_has_skeleton = ${bits.MSH_HAS_SKELETON};
 constexpr std::size_t pinned_msh_vat = ${bits.MSH_VAT};
 constexpr std::size_t pinned_msh_has_thin_instances = ${bits.MSH_HAS_THIN_INSTANCES};
 constexpr std::size_t pinned_msh_has_instance_color = ${bits.MSH_HAS_INSTANCE_COLOR};
-struct RuntimeGltfPbrProfile { bool base_color_factor; bool uv_transform; bool normal_texture; bool occlusion_texture; bool emissive_texture; bool alpha_blend; bool alpha_cutoff; bool double_sided; bool unlit; std::uint32_t row; };
-constexpr std::array<RuntimeGltfPbrProfile, 0> pbr_runtime_gltf_profiles{};
+${runtimeGltfProfiles.header}
 constexpr std::size_t pinned_msh_has_morph_targets = ${bits.MSH_HAS_MORPH_TARGETS};
 constexpr std::size_t std_msh_has_morph_targets = ${bits.MSH_HAS_MORPH_TARGETS};
 constexpr std::size_t base = 1u << 20;
@@ -123,6 +134,7 @@ struct MeshLightSelection { std::uint32_t count = 0; std::string_view single_typ
 MeshLightSelection mesh_light_selection(const Engine&, const Scene&, MeshHandle) { return {}; }
 unsigned pinned_pbr_light_mode(unsigned, bool) { return 0; }
 }
+${runtimeGltfProfiles.definitions}
 namespace bbl::pal {
 constexpr auto npos = std::size_t(-1);
 ${["PinnedVariantKey", "PinnedSceneVariantContext", "StandardVariantKey", "PinnedPbrMaterialRow"].map((name) => cppRecord(source, `struct ${name} {`)).join("\n")}
@@ -233,6 +245,34 @@ int main() {
     engine.materials[13].composition_source = {0};
     engine.materials[13].bent_normal_texture.bytes = SharedTextureBytes::Storage{0};
     assert(row_of(13).material_index == 3);
+    // Whatever a core glTF material declares, a runtime-loaded one has a row,
+    // and materials the composed shader tells apart have rows of their own.
+    std::set<std::uint32_t> gltf_rows;
+    for (unsigned bits = 0; bits < 512u; ++bits) {
+        const auto on = [&](unsigned bit) { return (bits & (1u << bit)) != 0; };
+        const auto physical = static_cast<unsigned>(engine.materials.size());
+        auto& gltf = engine.materials.emplace_back();
+        gltf.runtime_gltf_material = true;
+        if (on(0)) gltf.normal_texture.bytes = SharedTextureBytes::Storage{0};
+        gltf.has_occlusion_texture = on(1);
+        if (on(2)) gltf.emissive_texture.bytes = SharedTextureBytes::Storage{0};
+        if (on(3)) gltf.alpha_mode = MaterialAlphaMode::blend;
+        if (on(4)) {
+            // The pin blends a masked material only at a zero cutoff.
+            gltf.alpha_mode = MaterialAlphaMode::mask;
+            gltf.has_alpha_cutoff = true;
+            gltf.alpha_cutoff = on(3) ? 0.0f : 0.5f;
+        }
+        if (on(3)) gltf.alpha = 0.5f;
+        gltf.base_color_factor_written = on(5);
+        gltf.has_uv_transform = on(6);
+        gltf.double_sided = on(7);
+        gltf.unlit = on(8);
+        const auto key = row_of(physical);
+        assert(key.resolved);
+        gltf_rows.insert(static_cast<std::uint32_t>(key.material_index));
+    }
+    assert(gltf_rows.size() == ${profiles.length});
 }
 `,
         );

@@ -5,6 +5,7 @@ import {
     lowerGltfMaterialObjectFunction,
     type GltfMaterialFunction,
 } from "./material-object-lowerer.js";
+import { gltfFeatureRegistry } from "./feature-registry.js";
 import { gltfMaterialValueRuntime } from "./material-value-runtime.js";
 import { gltfCoreMaterialFields } from "./material-assembly.js";
 import { lowerGltfMaterialSetup } from "./material-setup.js";
@@ -198,64 +199,18 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         target.declaration = lowered;
         target.contextParameter = "pointerContext";
     }
-    const registryModule = "src/loader-gltf/gltf-feature-registry.ts";
-    const registry = context.sourceFile(registryModule);
-    const constants = new Map<string, string>();
-    for (const statement of registry.statements)
-        if (ts.isVariableStatement(statement))
-            for (const variable of statement.declarationList.declarations)
-                if (
-                    ts.isIdentifier(variable.name) &&
-                    variable.initializer &&
-                    ts.isStringLiteralLike(variable.initializer)
-                )
-                    constants.set(
-                        variable.name.text,
-                        variable.initializer.text,
-                    );
-    const table = context.findNodes(
-        registry,
-        (node): node is ts.VariableDeclaration =>
-            ts.isVariableDeclaration(node) &&
-            ts.isIdentifier(node.name) &&
-            node.name.text === "_features",
-    )[0];
-    if (!table?.initializer || !ts.isArrayLiteralExpression(table.initializer))
-        context.contractError(registry, "Expected a glTF feature registry.");
+    const {
+        module: registryModule,
+        file: registry,
+        constants,
+        rows,
+    } = gltfFeatureRegistry(context);
     const features: {
         handler: GltfMaterialFunction;
         trigger: GltfMaterialFunction;
     }[] = [];
     const textureWrapTriggers: GltfMaterialFunction[] = [];
-    for (const row of table.initializer.elements) {
-        if (!ts.isArrayLiteralExpression(row) || row.elements.length !== 2)
-            context.contractError(row, "Expected a glTF feature row.");
-        const imports = context.findNodes(
-            row.elements[1]!,
-            (node): node is ts.CallExpression =>
-                ts.isCallExpression(node) &&
-                node.expression.kind === ts.SyntaxKind.ImportKeyword,
-        );
-        let importPath: string;
-        if (
-            imports.length === 1 &&
-            imports[0]!.arguments.length === 1 &&
-            ts.isStringLiteralLike(imports[0]!.arguments[0]!)
-        ) {
-            importPath = imports[0]!.arguments[0].text;
-        } else if (imports.length === 2) {
-            context.assertExpressionShape(
-                row.elements[1]!,
-                '(used) => (used.includes(BASISU) ? import("./gltf-ext-spec-gloss-ktx2.js") : import("./gltf-ext-spec-gloss.js"))',
-                "glTF spec-gloss BasisU feature selector",
-            );
-            // Packaging already transcoded BasisU images, so native material
-            // lowering routes the shared spec-gloss handler.
-            importPath = "./gltf-ext-spec-gloss.js";
-        } else {
-            context.contractError(row, "Expected one glTF feature import.");
-        }
-        const module = `src/loader-gltf/${importPath.replace(/^\.\//, "").replace(/\.js$/, ".ts")}`;
+    for (const { row, module, trigger: expression } of rows) {
         const handler = functions.find(
             (target) =>
                 target.module === module && target.name === "applyMaterial",
@@ -265,7 +220,6 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                 target.module === module && target.name === "wrapTexture",
         );
         if (!handler && !textureWrap) continue;
-        const expression = row.elements[0]!;
         const name = handler
             ? `gltf_pbr_feature_${features.length}`
             : `gltf_pbr_texture_wrap_${textureWrapTriggers.length}`;

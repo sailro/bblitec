@@ -24,7 +24,6 @@ export function pinnedWorldTransformHeader(context: LoweringContext): string {
         "pinned_mat4_determinant3",
         true,
     );
-    const trs = pinnedTrsComposition(context);
     const multiply = lowerMat4MultiplyWriterCpp(context, "f64");
     return `#pragma once
 
@@ -39,6 +38,8 @@ export function pinnedWorldTransformHeader(context: LoweringContext): string {
 namespace bbl::upstream {
 
 ${multiply}
+
+${pinnedTrsComposition(context)}
 
 // The lanes src/scene/world-matrix-state.ts composeTrsLocalMatrix reads off
 // a SceneNode, for a transform that is not a record's own: an imported
@@ -68,7 +69,20 @@ struct TrsLanes64 {
 // fit a shadow volume before narrowing.
 template <typename Record>
 std::array<double, 16> trs_local_matrix(const Record& mesh) {
-${trs.composeLocalBody}    return local;
+    Vec4d rotation{0, 0, 0, 1};
+    if (mesh.has_rotation_quaternion) {
+        rotation = {mesh.rotation_quaternion.x, mesh.rotation_quaternion.y,
+            mesh.rotation_quaternion.z, mesh.rotation_quaternion.w};
+    } else if (mesh.rotation.x != 0 || mesh.rotation.y != 0 || mesh.rotation.z != 0) {
+        const auto quaternion = pinned_trs::euler_to_quat(
+            mesh.rotation.x, mesh.rotation.y, mesh.rotation.z);
+        rotation = {quaternion[0], quaternion[1], quaternion[2], quaternion[3]};
+    }
+    std::array<double, 16> local{};
+    pinned_trs::compose_trs_local_matrix_into_buffer(local,
+        {mesh.position.x, mesh.position.y, mesh.position.z}, rotation,
+        {mesh.scaling.x, mesh.scaling.y, mesh.scaling.z});
+    return local;
 }
 
 // The allocateMat4() Float32Array store: the composition narrowed once,
@@ -90,6 +104,16 @@ inline std::array<float, 16> narrow_mat4(
 template <typename Record>
 std::array<float, 16> trs_matrix(const Record& mesh) {
     return narrow_mat4(trs_local_matrix(mesh));
+}
+
+// src/math/compose-mat4.ts composeMat4: a glTF node's or an animated node's
+// own TRS, stored once into an allocateMat4() Float32Array.
+inline std::array<float, 16> compose_trs(
+    const Vec3d& translation, const Vec4d& rotation, const Vec3d& scale) {
+    std::array<double, 16> local{};
+    pinned_trs::compose_mat4_into_buffer(local, 0, translation.x, translation.y, translation.z,
+        rotation.x, rotation.y, rotation.z, rotation.w, scale.x, scale.y, scale.z);
+    return narrow_mat4(local);
 }
 
 ${lowerTransformNodeWorldView(context)}

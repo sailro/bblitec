@@ -52,61 +52,101 @@ struct GltfAnimationPoseState {
     bool mask_active=false,mask_resolver=false,has_bone_overrides=false,requires_engine=false;
     double bone_override_count=0;
 };
-template<class ReadFloats,class BindPointer>
-std::shared_ptr<GltfAnimationPoseState> read_gltf_animation_pose(const ts::JsonValue& clip,
-    const std::vector<GltfAnimationPoseNode>& nodes,
-    const GltfAnimationObjectRows<GltfAnimationPoseSkeleton>& skeletons,
-    const GltfAnimationObjectRows<GltfAnimationPoseMorph>& morphs,
-    ReadFloats read_floats,BindPointer bind_pointer,const GltfAnimationFloats& root_flip) {
-    auto result=std::make_shared<GltfAnimationPoseState>();
-    result->nodes=nodes;
-    result->ROOT_TRANSFORM=root_flip;
+// One clip as its file states it, before the load's skeletons, morphs and
+// pointer writers join it.
+struct PreparedGltfClipChannel {
+    GltfAnimationPoseChannel channel;
+    std::optional<ts::JsonValue> writer;
+};
+struct PreparedGltfClipPose {
+    std::vector<GltfAnimationPoseSampler> samplers;
+    std::vector<PreparedGltfClipChannel> channels;
+    std::vector<GltfAnimationPoseBinding> node_trs_bindings;
+    std::vector<double> topo_order;
+    std::vector<std::size_t> skeletons;
+    std::vector<std::optional<std::vector<std::size_t>>> morphs_by_node;
+    std::size_t trs=0,local_mat=0,world_mat=0,pointer=0;
+    bool requires_engine=false;
+};
+template<class ReadFloats>
+PreparedGltfClipPose prepare_gltf_clip_pose(const ts::JsonValue& clip,std::size_t node_count,ReadFloats read_floats) {
+    PreparedGltfClipPose result;
     // The clip's members are read in place: one read from a value comes back
     // by value, so it is named before a second read, or visited where read.
     required(clip,"samplers").for_each_element([&](const ts::JsonValue& sampler) {
-        result->samplers.push_back({read_floats(unsigned_value(required(sampler,"input"))),
+        result.samplers.push_back({read_floats(unsigned_value(required(sampler,"input"))),
             read_floats(unsigned_value(required(sampler,"output"))),required(sampler,"interpolation").as_number()});
     });
     required(clip,"channels").for_each_element([&](const ts::JsonValue& channel) {
-        GltfAnimationPoseChannel target;
+        PreparedGltfClipChannel prepared;
+        auto& target=prepared.channel;
         target.nodeIdx=required(channel,"nodeIdx").as_number();
         target.samplerIdx=required(channel,"samplerIdx").as_number();
         target.path=required(channel,"path").as_number();
-        if(unsigned_value(required(channel,"samplerIdx"))>=result->samplers.size())
+        if(unsigned_value(required(channel,"samplerIdx"))>=result.samplers.size())
             throw std::runtime_error("Invalid source animation sampler identity.");
         if(const auto arity=optional(channel,"pointerArity"))target.pointerArity=arity->as_number();
         if(const auto quaternion=optional(channel,"pointerQuaternion"))target.pointerQuaternion=quaternion->as_boolean();
-        if(const auto writer=optional(channel,"writer"))target.pointer_writer=bind_pointer(*writer);
-        result->channels.push_back(std::move(target));
+        prepared.writer=optional(channel,"writer");
+        result.channels.push_back(std::move(prepared));
     });
     const ts::JsonValue controller=required(clip,"controller");
-    result->requires_engine=required(controller,"requiresEngine").as_boolean();
+    result.requires_engine=required(controller,"requiresEngine").as_boolean();
     required(controller,"clipSkeletons").for_each_element([&](const ts::JsonValue& index) {
-        const auto& skeleton=skeletons.entries.at(unsigned_value(index));
-        result->skeletons.entries.push_back(skeleton);
-        result->bone_scratch.entries.push_back(skeleton->boneMatrices);
+        result.skeletons.push_back(unsigned_value(index));
     });
     required(controller,"nodeTrsBindings").for_each_element([&](const ts::JsonValue& binding) {
         const auto target=unsigned_value(required(binding,"target"));
-        if(target>=nodes.size())throw std::runtime_error("Invalid source animation node target.");
-        result->node_trs_bindings.push_back({target,required(binding,"off").as_number(),required(binding,"mask").as_number()});
+        if(target>=node_count)throw std::runtime_error("Invalid source animation node target.");
+        result.node_trs_bindings.push_back({target,required(binding,"off").as_number(),required(binding,"mask").as_number()});
     });
     required(controller,"topoOrder").for_each_element([&](const ts::JsonValue& value) {
-        result->topo_order.push_back(value.as_number());
+        result.topo_order.push_back(value.as_number());
     });
     required(controller,"morphBindingsByNode").for_each_element([&](const ts::JsonValue& value) {
-        if(value.is_null()){result->morphs_by_node.emplace_back();return;}
-        GltfAnimationObjectRows<GltfAnimationPoseMorph> bindings;
-        value.for_each_element([&](const ts::JsonValue& index) {
-            bindings.entries.push_back(morphs.entries.at(unsigned_value(index)));
-        });
-        result->morphs_by_node.emplace_back(std::move(bindings));
+        if(value.is_null()){result.morphs_by_node.emplace_back();return;}
+        auto& entries=result.morphs_by_node.emplace_back(std::in_place).value();
+        value.for_each_element([&](const ts::JsonValue& index){entries.push_back(unsigned_value(index));});
     });
     const ts::JsonValue scratch=required(controller,"scratch");
-    result->currentTRS.resize(unsigned_value(required(scratch,"trs")));
-    result->localMat.resize(unsigned_value(required(scratch,"localMat")));
-    result->worldMat.resize(unsigned_value(required(scratch,"worldMat")));
-    result->pointerScratch=std::make_shared<GltfAnimationFloats>(unsigned_value(required(scratch,"pointer")));
+    result.trs=unsigned_value(required(scratch,"trs"));
+    result.local_mat=unsigned_value(required(scratch,"localMat"));
+    result.world_mat=unsigned_value(required(scratch,"worldMat"));
+    result.pointer=unsigned_value(required(scratch,"pointer"));
+    return result;
+}
+template<class BindPointer>
+std::shared_ptr<GltfAnimationPoseState> build_gltf_animation_pose(PreparedGltfClipPose clip,
+    const std::vector<GltfAnimationPoseNode>& nodes,
+    const GltfAnimationObjectRows<GltfAnimationPoseSkeleton>& skeletons,
+    const GltfAnimationObjectRows<GltfAnimationPoseMorph>& morphs,
+    BindPointer bind_pointer,const GltfAnimationFloats& root_flip) {
+    auto result=std::make_shared<GltfAnimationPoseState>();
+    result->nodes=nodes;
+    result->ROOT_TRANSFORM=root_flip;
+    result->samplers=std::move(clip.samplers);
+    for(auto& [channel,writer]:clip.channels) {
+        if(writer)channel.pointer_writer=bind_pointer(*writer);
+        result->channels.push_back(std::move(channel));
+    }
+    result->requires_engine=clip.requires_engine;
+    for(const auto index:clip.skeletons) {
+        const auto& skeleton=skeletons.entries.at(index);
+        result->skeletons.entries.push_back(skeleton);
+        result->bone_scratch.entries.push_back(skeleton->boneMatrices);
+    }
+    result->node_trs_bindings=std::move(clip.node_trs_bindings);
+    result->topo_order=std::move(clip.topo_order);
+    for(const auto& entry:clip.morphs_by_node) {
+        auto& bindings=result->morphs_by_node.emplace_back();
+        if(!entry)continue;
+        bindings.emplace();
+        for(const auto index:*entry)bindings->entries.push_back(morphs.entries.at(index));
+    }
+    result->currentTRS.resize(clip.trs);
+    result->localMat.resize(clip.local_mat);
+    result->worldMat.resize(clip.world_mat);
+    result->pointerScratch=std::make_shared<GltfAnimationFloats>(clip.pointer);
     result->morphUploadF32=result->pointerScratch;
     result->masked_nodes.resize(nodes.size());
     return result;

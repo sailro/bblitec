@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { GLTF_SOURCE_ALBEDO_IDENTITIES } from "../src/gltf-document.js";
 import { recordAt } from "../src/compiler/record-access.js";
+import { gltfJsonReadersCpp } from "../src/lowering/templates/gltf-document-cpp.js";
 import {
     cppFunction,
     optionalNativeFixtureTools,
@@ -52,7 +53,7 @@ test(
             "std::optional<ts::JsonValue> optional(",
             "std::size_t unsigned_value(",
         ]
-            .map((signature) => cppFunction(template, signature))
+            .map((signature) => cppFunction(gltfJsonReadersCpp(""), signature))
             .join("\n");
         const directory = resolve("artifacts/test-gltf-albedo-hydration");
         mkdirSync(directory, { recursive: true });

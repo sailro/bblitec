@@ -5,6 +5,7 @@ import { lowerBabylonCamera } from "./babylon-camera.js";
 import { lowerBabylonMaterialProperties } from "./babylon-material.js";
 import { lowerBabylonTextureSlots } from "./babylon-textures.js";
 import { lowerBabylonCubeTexture } from "./babylon-cube-texture.js";
+import { defaultCubeFaceExtension } from "./cube-face-extension.js";
 import { lowerBabylonSubmeshDefaults } from "./babylon-submesh-indices.js";
 import { lowerBabylonHierarchy } from "./babylon-hierarchy.js";
 import { lowerBabylonMeshConstruction } from "./babylon-mesh-construction.js";
@@ -99,6 +100,7 @@ export class BabylonLowerer {
                     ),
                     textureSlots: lowerBabylonTextureSlots(this.context),
                     cubeTexture: lowerBabylonCubeTexture(this.context),
+                    cubeFaceExtension: defaultCubeFaceExtension(this.context),
                     submeshDefaults: lowerBabylonSubmeshDefaults(this.context),
                     hierarchy: lowerBabylonHierarchy(this.context),
                     meshConstruction: lowerBabylonMeshConstruction(

@@ -1330,9 +1330,9 @@ export interface CompileAsset {
     readonly faceSize?: number;
     /**
      * The `KHR_materials_variants` name a scene's `selectVariant` chose on
-     * this asset. One static selection is the reached shape, so generation
-     * resolves which material each mapped primitive draws with instead of
-     * carrying the pin's run-time variant table.
+     * this asset. One static selection is the reached shape, so the packaged
+     * document names it and the loader resolves which material each mapped
+     * primitive draws with, without the pin's run-time variant table.
      */
     readonly selectedVariant?: string;
     /**

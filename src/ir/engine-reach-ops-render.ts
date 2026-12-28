@@ -193,6 +193,7 @@ import {
     typedArrayElementNamed,
 } from "../engine-operations.js";
 import { imageCodecForFileName } from "../image-codec-manifest.js";
+import { defaultCubeFaceExtension } from "../lowering/cube-face-extension.js";
 import { gpuSamplerDescriptorMembers } from "../lowering/gpu-schema.js";
 import {
     PBR_LAYER_SETTERS,
@@ -4964,7 +4965,7 @@ export function reachRenderOperation(
             const extArg = argument(call, 2);
             const extension = extArg
                 ? knownString(state, call, 2, name).url
-                : ".jpg";
+                : defaultCubeFaceExtension();
             const facesCpp = imageSkyboxFacesCpp(
                 state.assetRegistry,
                 base,

@@ -268,15 +268,16 @@ import {
     lightUniformsBlock,
     pinnedPbrVariantsHeader,
     type PbrMaterialStateRow,
-    type RuntimeGltfPbrProfile,
     pinnedSharedVariantDecls,
     lightKindsHeader,
     pinnedStandardVariantsHeader,
     sceneUniformsStruct,
     widestMeshUniformsFragment,
 } from "./pinned-pbr-variant-cpp.js";
+import type { RuntimeGltfPbrProfile } from "./runtime-gltf-pbr-profiles.js";
 import { lowerExportGltf } from "./lowering/export-gltf.js";
 import { lowerGltfRuntimeLoader } from "./lowering/gltf-runtime-loader.js";
+import { pinnedMorphWeightsHeader } from "./lowering/pinned-morph-weights.js";
 import { composedMaterialCapabilities } from "./composed-material-capabilities.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import {
@@ -645,8 +646,6 @@ export interface UpstreamEmitOptions {
      * refraction fragment -- `sceneTransmission` in asset-feature-join.ts.
      */
     transmission: boolean;
-    /** The `KHR_materials_variants` a scene selected, or "" when unreached. */
-    selectedMaterialVariant: string;
     standardLightLists: boolean;
     imageBasedLighting: boolean;
     gpuInstancing: boolean;
@@ -1174,6 +1173,10 @@ class GeneratedSourceWriter {
         this.tree.write(
             "upstream/include/bblite/upstream/pinned_matrix.hpp",
             pinnedMatrixHeader(context),
+        );
+        this.tree.write(
+            "upstream/include/bblite/upstream/pinned_morph_weights.hpp",
+            pinnedMorphWeightsHeader(context),
         );
         this.tree.write(
             "upstream/include/bblite/upstream/pinned_texture.hpp",
@@ -2936,7 +2939,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                     animationPointer: options.animationPointer,
                     animationPointerMaterials:
                         options.animationPointerMaterials,
-                    selectedMaterialVariant: options.selectedMaterialVariant,
+                    materialVariants: features.includes("loader:gltf-variants"),
                     gltfCameras: features.includes("loader:gltf-cameras"),
                     cpuTangents: features.includes("loader:gltf-cpu-tangents"),
                     cpuGeometry: features.includes("mesh:geometry-access"),
@@ -3067,14 +3070,18 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
         if (this.reaches("upstream/src/gltf_runtime_loader.cpp")) {
             this.writeSource(
                 "upstream/src/gltf_runtime_loader.cpp",
-                lowerGltfRuntimeLoader(context),
+                lowerGltfRuntimeLoader(context, {
+                    cameras: features.includes("loader:gltf-cameras"),
+                }),
                 generated,
             );
         }
         if (this.reaches("upstream/src/export_gltf.cpp")) {
             this.writeSource(
                 "upstream/src/export_gltf.cpp",
-                lowerExportGltf(context),
+                lowerExportGltf(context, {
+                    cameras: features.includes("renderer:scene"),
+                }),
                 generated,
             );
         }
@@ -4870,7 +4877,6 @@ export const DEFAULT_UPSTREAM_EMIT_OPTIONS: UpstreamEmitOptions = {
     animationPointer: false,
     animationPointerMaterials: false,
     transmission: false,
-    selectedMaterialVariant: "",
     standardLightLists: false,
     imageBasedLighting: false,
     gpuInstancing: false,

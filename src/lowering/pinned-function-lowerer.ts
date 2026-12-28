@@ -799,7 +799,8 @@ export function lowerPinnedFunctionParts(
             : undefined;
         const defaultAnnotation = !defaulted
             ? undefined
-            : ts.isNumericLiteral(defaulted)
+            : ts.isNumericLiteral(defaulted) ||
+                (ts.isIdentifier(defaulted) && context.constantOf(defaulted))
               ? "number"
               : defaulted.kind === ts.SyntaxKind.TrueKeyword ||
                   defaulted.kind === ts.SyntaxKind.FalseKeyword

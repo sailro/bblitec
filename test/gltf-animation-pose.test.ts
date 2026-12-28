@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerGltfAnimationPose } from "../src/lowering/gltf/animation-pose.js";
-import { lowerMatrixComposeCpp } from "../src/lowering/gltf/matrix-leaves.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import {
     transpileCommonJs,
@@ -412,6 +412,10 @@ test("native live pose follows the complete source tick with exact float stores 
     mkdirSync(directory, { recursive: true });
     writeFileSync(resolve(directory, "cases.json"), JSON.stringify(cases));
     writeFileSync(
+        resolve(directory, "pinned_world_transform.hpp"),
+        pinnedWorldTransformHeader(variants[0]!),
+    );
+    writeFileSync(
         resolve(directory, "pinned_matrix.hpp"),
         pinnedMatrixHeader(variants[0]!),
     );
@@ -425,12 +429,10 @@ test("native live pose follows the complete source tick with exact float stores 
 #include <bit>
 #include <fstream>
 #include "pinned_matrix.hpp"
+#include "pinned_world_transform.hpp"
 using Json=nlohmann::json;
 using Floats=std::vector<float>;
 using Matrix=std::array<float,16>;
-using bbl::Vec3;using bbl::Vec4;
-Matrix identity_matrix(){return {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};}
-${lowerMatrixComposeCpp(variants[0]!.sourceFile("src/math/compose-mat4-into-buffer.ts"))}
 Json bits(const Floats& values){Json result=Json::array();for(float v:values)result.push_back(std::bit_cast<std::uint32_t>(v));return result;}
 struct Node{double tx,ty,tz,rx,ry,rz,rw,sx,sy,sz,parentIdx;std::optional<Floats> matrix;};
 struct Channel{double nodeIdx,samplerIdx,path,pointerArity;bool pointerQuaternion,pointer_writer;};
@@ -450,7 +452,7 @@ for(const auto& m:input.at("morphs"))state.morphs.push_back({m.at("targetCount")
 state.samplers=input.at("samplers").get<std::vector<double>>();state.topo_order=input.at("topo").get<std::vector<double>>();state.currentTRS.resize(state.nodes.size()*12);state.localMat.resize(state.nodes.size()*16);state.worldMat.resize(state.nodes.size()*16);state.masked_nodes.resize(state.nodes.size());state.masked_nodes[2]=input.at("masked").get<bool>()?1:0;
 Json events=Json::array();
 auto sample=[&](double factor,double time,double arity,bool quaternion,Floats& out,double offset){events.push_back({"sample",factor,time,arity,quaternion});for(std::size_t i=0;i<static_cast<std::size_t>(arity);++i)out.at(static_cast<std::size_t>(offset)+i)=static_cast<float>(factor+time+static_cast<double>(i)+.123456789);};
-auto compose=[](Floats& out,double offset,double tx,double ty,double tz,double rx,double ry,double rz,double rw,double sx,double sy,double sz){auto m=trs_matrix({float(tx),float(ty),float(tz)},{float(rx),float(ry),float(rz),float(rw)},{float(sx),float(sy),float(sz)});std::copy(m.begin(),m.end(),out.begin()+static_cast<std::size_t>(offset));};
+auto compose=[](Floats& out,double offset,double tx,double ty,double tz,double rx,double ry,double rz,double rw,double sx,double sy,double sz){auto m=bbl::upstream::compose_trs({tx,ty,tz},{rx,ry,rz,rw},{sx,sy,sz});std::copy(m.begin(),m.end(),out.begin()+static_cast<std::size_t>(offset));};
 auto multiply=[](Floats& out,double offset,const Floats& a,double ao,const Floats& b,double bo){Matrix result{};bbl::upstream::mat4_multiply_into(result,0,a,static_cast<std::int64_t>(ao),b,static_cast<std::int64_t>(bo));std::copy(result.begin(),result.end(),out.begin()+static_cast<std::size_t>(offset));};
 auto morph=[&](double node)->std::vector<Morph>*{return node==2?&state.morphs:nullptr;};
 auto overrides=[&](Floats& trs,double,bool visibility){events.push_back({"override",visibility});trs[visibility?7:0]=visibility?0.0f:42.0f;};

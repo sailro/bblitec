@@ -49,6 +49,10 @@ import {
     type UboFieldSlot,
 } from "./lowering/pinned-ubo-writer-lowerer.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
+import {
+    runtimeGltfPbrProfilesCpp,
+    type RuntimeGltfPbrProfile,
+} from "./runtime-gltf-pbr-profiles.js";
 import type {
     PinnedStandardExtensionWriter,
     PinnedStandardVariantManifestEntry,
@@ -1597,19 +1601,6 @@ export function pbrMaterialBlendsCpp(context: LoweringContext): string {
 }`;
 }
 
-export interface RuntimeGltfPbrProfile {
-    readonly baseColorFactor: boolean;
-    readonly uvTransform: boolean;
-    readonly normalTexture: boolean;
-    readonly occlusionTexture: boolean;
-    readonly emissiveTexture: boolean;
-    readonly alphaBlend: boolean;
-    readonly alphaCutoff: boolean;
-    readonly doubleSided: boolean;
-    readonly unlit: boolean;
-    readonly row: number;
-}
-
 export function pinnedPbrVariantsHeader(
     context: LoweringContext,
     sceneUniformsWgsl: string,
@@ -2317,20 +2308,7 @@ struct PbrMaterialStateRow {
 };
 ${cpp.table("PbrMaterialStateRow", "pbr_material_state_rows", materialStateRows.length, materialStateRows.map((state) => `    {${state.sourceRow}u, ${state.blend}, ${state.pluginSignature}u, ${state.baseColorFactorWritten}, ${state.bentNormalTexture ?? "std::nullopt"}, ${state.parallaxOcclusion ?? "std::nullopt"}, ${state.row}u},`).join("\n"))}
 
-/** Composed PBR rows for runtime-loaded glTF materials (\`loader:gltf-runtime\`). */
-struct RuntimeGltfPbrProfile {
-    bool base_color_factor = false;
-    bool uv_transform = false;
-    bool normal_texture = false;
-    bool occlusion_texture = false;
-    bool emissive_texture = false;
-    bool alpha_blend = false;
-    bool alpha_cutoff = false;
-    bool double_sided = false;
-    bool unlit = false;
-    std::uint32_t row = 0;
-};
-${cpp.table("RuntimeGltfPbrProfile", "pbr_runtime_gltf_profiles", runtimeGltfProfiles.length, runtimeGltfProfiles.map((profile) => `    {${profile.baseColorFactor}, ${profile.uvTransform}, ${profile.normalTexture}, ${profile.occlusionTexture}, ${profile.emissiveTexture}, ${profile.alphaBlend}, ${profile.alphaCutoff}, ${profile.doubleSided}, ${profile.unlit}, ${profile.row}u},`).join("\n"))}
+${runtimeGltfPbrProfilesCpp(cpp, runtimeGltfProfiles)}
 
 ${pbrMaterialBlendsCpp(context)}
 

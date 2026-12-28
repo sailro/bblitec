@@ -3548,6 +3548,10 @@ struct ModelGeometry {
      * present, which is what every procedural factory produces.
      */
     bool has_uvs = true;
+    /** `mesh._flatNormal`: a glTF primitive without NORMAL, whose lane holds generated normals. */
+    bool gltf_flat_normals = false;
+    /** A glTF primitive's TEXCOORD_1 stream, whether or not the CPU keeps it (`cpu_uv2s`). */
+    bool gltf_uv2s = false;
     bool has_vertex_colors = false;
     /** The object-local box `Mesh.boundMin`/`boundMax` hold. */
     Vec3 bounds_min{};
@@ -4016,9 +4020,8 @@ struct MeshRecord {
     // a line system colours it was not created with.
     std::vector<std::uint32_t> line_point_counts;
     bool line_has_colors = false;
-    std::array<float, 4> morph_weights{};
-    // Uncapped weights for the storage-buffer morph path; versioned so
-    // PAL re-uploads only when the animation evaluator writes them.
+    // One weight per morph target, versioned so PAL re-uploads only when
+    // they change.
     std::vector<float> morph_storage_weights;
     std::uint64_t morph_weights_version = 0;
     /** Handedness sign the mesh's geometry was authored in (+1 native, -1 glTF-loaded). */

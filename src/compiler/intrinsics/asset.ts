@@ -510,7 +510,10 @@ export function registerGltfContainer(
     source: string,
 ): Pick<Value, "asset" | "assetContainer"> & { asset: CompileAsset } {
     const asset = context.assetRegistry.registerAsset(source, "gltf");
-    const container = context.assetRegistry.recordGltfContainerLoad(asset);
+    const container = context.assetRegistry.recordGltfContainerLoad(
+        asset,
+        call,
+    );
     const identity = {
         asset,
         ...(container !== undefined ? { assetContainer: container } : {}),

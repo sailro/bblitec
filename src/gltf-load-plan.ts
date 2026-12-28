@@ -72,7 +72,15 @@ export async function packageGltfLoadPlan(
         undefined,
         features,
     );
-    await packageVariantPlan(glb.json);
-    await packageGltfTransmissionPlan(glb.json);
+    await packageVariantPlan(glb.json, features.selectedVariant);
+    try {
+        await packageGltfTransmissionPlan(glb.json);
+    } catch (error) {
+        // The pinned material modules refuse without knowing the asset.
+        throw new Error(
+            `${label}: ${error instanceof Error ? error.message : String(error)}`,
+            { cause: error },
+        );
+    }
     return writeGlb(glb.json, glb.binary);
 }
