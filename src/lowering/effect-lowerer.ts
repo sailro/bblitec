@@ -449,115 +449,6 @@ void set_effect_uniforms(
 }
 
 ${this.lowerTextureSlotLookup()}
-// The layout's view dimension: \`"3d"\` exactly for a Texture3D, whose view is
-// \`dimension: "3d"\`, and \`"2d-array"\` exactly for a CSM receiver texture.
-static void require_effect_view_dimension(const EffectTextureSlot& slot,
-                                          EffectViewDimension dimension) {
-    if (slot.view_dimension != dimension)
-        throw std::runtime_error("Effect texture view dimension does not match its binding layout.");
-}
-
-// setEffectTexture: the slot findTextureSlot matches, by name or binding.
-void set_effect_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    SolidTexture texture) {
-    EffectTextureSlot& slot =
-        find_effect_texture_slot(${recordAt("engine.effect_wrappers", "effect")}, key);
-    if (slot.depth_texture)
-        throw std::runtime_error("Effect depth bindings require a depth texture.");
-    require_effect_view_dimension(slot, EffectViewDimension::texture_2d);
-    slot.texture = texture;
-    slot.pixels_texture.reset();
-    slot.render_texture.reset();
-    slot.csm_texture.reset();
-    slot.set = true;
-}
-
-void set_effect_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    PixelsTexture texture) {
-    EffectTextureSlot& slot =
-        find_effect_texture_slot(${recordAt("engine.effect_wrappers", "effect")}, key);
-    if (slot.depth_texture)
-        throw std::runtime_error("Effect depth bindings require a depth texture.");
-    require_effect_view_dimension(slot, texture.depth ? EffectViewDimension::texture_3d
-                                                      : EffectViewDimension::texture_2d);
-    slot.pixels_texture = std::move(texture);
-    slot.render_texture.reset();
-    slot.csm_texture.reset();
-    slot.set = true;
-}
-
-void set_effect_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    const StoredTexture& texture) {
-    // A render-target or solid texture facade that passed through plain
-    // data keeps its source.
-    if (const auto* target = stored_render_texture(texture)) {
-        set_effect_texture(engine, effect, key, *target);
-        return;
-    }
-    if (const auto* solid = stored_solid_texture(texture)) {
-        set_effect_texture(engine, effect, key, *solid);
-        return;
-    }
-#if BBLITE_SHADOWS_CSM
-    if (const auto* csm = stored_csm_receiver_texture(texture)) {
-        set_effect_csm_texture(engine, effect, key, *csm);
-        return;
-    }
-#endif
-    const auto* pixels = std::get_if<PixelsTexture>(&texture);
-    if (!pixels)
-        throw std::runtime_error("Effect file-texture bindings are not represented.");
-    set_effect_texture(engine, effect, key, *pixels);
-}
-
-void set_effect_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    RenderTextureRef texture) {
-    EffectTextureSlot& slot =
-        find_effect_texture_slot(${recordAt("engine.effect_wrappers", "effect")}, key);
-    if (texture.source != RenderTextureSource::render_target)
-        throw std::runtime_error("setEffectTexture requires a render-target texture.");
-    if (texture.depth_only != slot.depth_texture)
-        throw std::runtime_error("Effect texture sample type does not match its binding layout.");
-    require_effect_view_dimension(slot, EffectViewDimension::texture_2d);
-    slot.render_texture = texture;
-    slot.pixels_texture.reset();
-    slot.csm_texture.reset();
-    slot.set = true;
-}
-
-#if BBLITE_SHADOWS_CSM
-// A CSM receiver texture: the generator's depth array (\`dimension: "2d-array"\`)
-// with its comparison sampler, which the pass binds when the scene records it.
-void set_effect_csm_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    ShadowGeneratorHandle generator) {
-    EffectTextureSlot& slot =
-        find_effect_texture_slot(${recordAt("engine.effect_wrappers", "effect")}, key);
-    require_csm_receiver_generator(engine, generator);
-    if (!slot.depth_texture)
-        throw std::runtime_error("Effect texture sample type does not match its binding layout.");
-    require_effect_view_dimension(slot, EffectViewDimension::texture_2d_array);
-    slot.csm_texture = generator;
-    slot.pixels_texture.reset();
-    slot.render_texture.reset();
-    slot.set = true;
-}
-#endif
-
 EffectRendererHandle create_effect_renderer(
     Engine& engine,
     EffectWrapperHandle effect,
@@ -652,11 +543,12 @@ ${taskScissor ? `\n${lowerEffectTaskScissor(this.context)}` : ""}${disposal || t
             [{ cpp: "key_text" }],
         );
         return `// ${this.context.provenance(effectModule, "setEffectTexture, findTextureSlot, matchesBinding")}
-static EffectTextureSlot& find_effect_texture_slot(
-    EffectWrapperRecord& wrapper,
+EffectTextureSlot& find_effect_texture_slot(
+    Engine& engine,
+    EffectWrapperHandle effect,
     const EffectBindingKey& key) {
     const double* index = std::get_if<double>(&key);
-    for (EffectTextureSlot& slot : wrapper.textures) {
+    for (EffectTextureSlot& slot : ${recordAt("engine.effect_wrappers", "effect")}.textures) {
         if (index ? static_cast<double>(slot.binding) == *index
                   : slot.name == std::get<std::string>(key) ||
                         std::to_string(slot.binding) == std::get<std::string>(key))

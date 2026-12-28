@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bblite/little_endian.hpp>
 #include <bblite/js_data.hpp>
 
 #include <algorithm>
@@ -44,15 +45,6 @@ inline constexpr std::uint32_t max_header_image_side = 65536;
                                                    std::size_t at, std::size_t count) {
     std::uint32_t value = 0;
     for (std::size_t index = 0; index < count; ++index)
-        value = (value << 8) | static_cast<std::uint32_t>(bytes[at + index]);
-    return value;
-}
-
-/** `count` bytes at `at`, least significant first; the caller checked the range. */
-[[nodiscard]] inline std::uint32_t read_little_endian(std::span<const std::uint8_t> bytes,
-                                                      std::size_t at, std::size_t count) {
-    std::uint32_t value = 0;
-    for (std::size_t index = count; index-- > 0;)
         value = (value << 8) | static_cast<std::uint32_t>(bytes[at + index]);
     return value;
 }

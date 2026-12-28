@@ -11904,46 +11904,7 @@ void scene_list_splice(List& list, double start, double count, const Inserted& i
     list.insert(list.begin() + static_cast<std::ptrdiff_t>(start), inserted.begin(),
                 inserted.end());
 }
-void on_key_down(Engine& engine, std::size_t identity,
-                 js::Callback<void(const PlatformKeyboardEvent&)> callback, bool once = false);
-void off_key_down(Engine& engine, std::size_t identity);
-void on_key_up(Engine& engine, std::size_t identity,
-               js::Callback<void(const PlatformKeyboardEvent&)> callback, bool once = false);
-void off_key_up(Engine& engine, std::size_t identity);
-void on_pointer_down(Engine& engine, std::size_t identity, js::Callback<void()> callback,
-                     bool once = false);
-void off_pointer_down(Engine& engine, std::size_t identity);
-void on_canvas_click(Engine& engine, std::size_t identity, js::Callback<void()> callback,
-                     bool once = false);
-void off_canvas_click(Engine& engine, std::size_t identity);
-void on_mouse_down(Engine& engine, std::size_t identity,
-                   js::Callback<void(const PlatformMouseEvent&)> callback, bool once = false);
-void off_mouse_down(Engine& engine, std::size_t identity);
-void on_mouse_up(Engine& engine, std::size_t identity,
-                 js::Callback<void(const PlatformMouseEvent&)> callback, bool once = false);
-void off_mouse_up(Engine& engine, std::size_t identity);
-void on_mouse_move(Engine& engine, std::size_t identity,
-                   js::Callback<void(const PlatformMouseEvent&)> callback, bool once = false);
-void off_mouse_move(Engine& engine, std::size_t identity);
-void on_mouse_wheel(Engine& engine, std::size_t identity,
-                    js::Callback<void(const PlatformMouseEvent&)> callback, bool once = false);
-void off_mouse_wheel(Engine& engine, std::size_t identity);
-void on_mouse_cancel(Engine& engine, std::size_t identity,
-                     js::Callback<void(const PlatformMouseEvent&)> callback, bool once = false);
-void off_mouse_cancel(Engine& engine, std::size_t identity);
-void on_window_resize(Engine& engine, std::size_t identity, js::Callback<void()> callback,
-                      bool once = false);
-void off_window_resize(Engine& engine, std::size_t identity);
-void on_pointer_lock_change(Engine& engine, std::size_t identity, js::Callback<void()> callback,
-                            bool once = false);
-void off_pointer_lock_change(Engine& engine, std::size_t identity);
-void set_canvas_cursor(Engine& engine, std::string cursor);
-void focus_canvas(Engine& engine);
-void request_pointer_lock(Engine& engine);
-void exit_pointer_lock(Engine& engine);
-void on_visibility_change(Engine& engine, std::size_t identity, js::Callback<void(bool)> callback,
-                          bool once = false);
-void off_visibility_change(Engine& engine, std::size_t identity);
+#include <bblite/runtime/platform-events.hpp>
 #include <bblite/runtime/animation-api.hpp>
 void set_animation_weight(Engine& engine, AnimationGroupHandle group, double weight);
 void go_to_frame(Engine& engine, AnimationGroupHandle group, double frame, bool with_engine);
@@ -12126,17 +12087,10 @@ void set_effect_uniforms(Engine& engine, EffectWrapperHandle effect,
                          const std::vector<float>& values);
 /** `setEffectTexture`'s binding: a number, or a name or number as a string. */
 using EffectBindingKey = std::variant<std::string, double>;
-void set_effect_texture(Engine& engine, EffectWrapperHandle effect, const EffectBindingKey& key,
-                        SolidTexture texture);
-void set_effect_texture(Engine& engine, EffectWrapperHandle effect, const EffectBindingKey& key,
-                        PixelsTexture texture);
-void set_effect_texture(Engine& engine, EffectWrapperHandle effect, const EffectBindingKey& key,
-                        const StoredTexture& texture);
-void set_effect_texture(Engine& engine, EffectWrapperHandle effect, const EffectBindingKey& key,
-                        RenderTextureRef texture);
-/** `setEffectTexture` with a CSM receiver texture, whose native value is its generator. */
-void set_effect_csm_texture(Engine& engine, EffectWrapperHandle effect, const EffectBindingKey& key,
-                            ShadowGeneratorHandle generator);
+/** The slot `setEffectTexture`'s key matches (`findTextureSlot`); an unknown key refuses. */
+EffectTextureSlot& find_effect_texture_slot(Engine& engine, EffectWrapperHandle effect,
+                                            const EffectBindingKey& key);
+#include <bblite/runtime/effect-textures.hpp>
 void dispose_effect_wrapper(Engine& engine, EffectWrapperHandle effect);
 /** The pin's bind-group build for the wrapper's declared bindings; refuses a released slot. */
 void require_effect_bind_group(const Engine& engine, EffectWrapperHandle effect);

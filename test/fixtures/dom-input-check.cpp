@@ -1,7 +1,6 @@
 #define main generated_main
 #include "../../artifacts/dom-input/program.hpp"
 #undef main
-#include "../../artifacts/dom-input/scene.hpp"
 #include "pal_ui_rml.cpp"
 #include "pal_platform_events.hpp"
 #include "finger-events.hpp"
