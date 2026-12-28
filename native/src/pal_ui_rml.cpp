@@ -708,11 +708,7 @@ void substitute_css(const Rml::String& property, Rml::String& value) {
     constexpr std::string_view pending[] = {"calc(", "min(", "max(", "clamp(", "bbl-css-color("};
     const bool has_scale_percent =
         (property == "transform" || property == "scale") && value.find('%') != Rml::String::npos;
-    const bool has_font_family =
-        property == "font-family" &&
-        (value.find(',') != Rml::String::npos || value.find("system-ui") != Rml::String::npos ||
-         value.find("sans-serif") != Rml::String::npos ||
-         value.find("monospace") != Rml::String::npos);
+    const bool has_font_family = property == "font-family" || property == "font";
     if (!has_scale_percent && !has_font_family &&
         std::none_of(std::begin(pending), std::end(pending), [&](std::string_view token) {
             return value.find(token) != Rml::String::npos;

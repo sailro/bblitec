@@ -790,7 +790,6 @@ private:
 };
 
 std::string quote_css_font_family(std::string family);
-std::string rml_css_font_families(std::string value, std::string_view property);
 void replace_css_identifier(std::string& text, std::string_view identifier,
                             std::string_view replacement);
 std::span<const std::string_view> ui_time_longhands(std::string_view shorthand);
@@ -1789,6 +1788,12 @@ struct UiRmlRuntime {
     std::string project_css(std::string value, std::string_view property = {}) const;
 
     std::string project_css_fragment(std::string value, std::string_view property) const;
+
+    /** A font list or `font` value with the installed family of each generic keyword it names. */
+    std::string project_generic_families(std::string_view value, std::string_view property) const;
+
+    /** The font lists of a sheet, of a style's declarations or of one property, as RmlUi's. */
+    std::string project_font_families(std::string value, std::string_view property) const;
 
     /** Completes the math and colours the projection left over var() once it is substituted. */
     std::string project_substituted_css(std::string value, std::string_view property) const;
