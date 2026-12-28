@@ -106,6 +106,99 @@ export const LIBRARY_CALL_FACTS: ReadonlyMap<string, LibraryCallFacts> =
         ["structuredClone", reads("computed")],
     ]);
 
+/** What a library container's method does to the container, and to what it is given. */
+export interface ContainerMethodFacts {
+    /** Whether it leaves the elements as they are, adds what it is given, takes some away or moves them. */
+    readonly receiver: "reads" | "stores" | "removes" | "moves";
+    /** Its answer is a boolean, a number, a string or none: neither the container, an element nor an iterator of them. */
+    readonly computed?: true;
+    /** It calls a function it is given. */
+    readonly calls?: true;
+}
+
+const CONTAINER_READ: ContainerMethodFacts = { receiver: "reads" };
+const CONTAINER_TEST: ContainerMethodFacts = {
+    receiver: "reads",
+    computed: true,
+};
+const CONTAINER_WALK: ContainerMethodFacts = { receiver: "reads", calls: true };
+const CONTAINER_STORE: ContainerMethodFacts = { receiver: "stores" };
+const CONTAINER_REMOVAL: ContainerMethodFacts = {
+    receiver: "removes",
+    computed: true,
+};
+
+/**
+ * The methods of the library's containers, by the intrinsic's name: the one
+ * table for which of them change an array's slots, store what they are given
+ * or keep nothing of it (ir/storage-flow.ts, ir/case-split.ts).
+ */
+export const CONTAINER_METHOD_FACTS: ReadonlyMap<string, ContainerMethodFacts> =
+    new Map<string, ContainerMethodFacts>([
+        ["Array.prototype.at", CONTAINER_READ],
+        ["Array.prototype.concat", CONTAINER_READ],
+        ["Array.prototype.copyWithin", { receiver: "moves" }],
+        ["Array.prototype.entries", CONTAINER_READ],
+        ["Array.prototype.every", CONTAINER_WALK],
+        ["Array.prototype.fill", CONTAINER_STORE],
+        ["Array.prototype.filter", CONTAINER_WALK],
+        ["Array.prototype.find", CONTAINER_WALK],
+        ["Array.prototype.findIndex", CONTAINER_WALK],
+        ["Array.prototype.findLast", CONTAINER_WALK],
+        ["Array.prototype.findLastIndex", CONTAINER_WALK],
+        ["Array.prototype.flat", CONTAINER_READ],
+        ["Array.prototype.flatMap", CONTAINER_WALK],
+        ["Array.prototype.forEach", CONTAINER_WALK],
+        ["Array.prototype.includes", CONTAINER_TEST],
+        ["Array.prototype.indexOf", CONTAINER_TEST],
+        ["Array.prototype.join", CONTAINER_TEST],
+        ["Array.prototype.keys", CONTAINER_READ],
+        ["Array.prototype.lastIndexOf", CONTAINER_TEST],
+        ["Array.prototype.map", CONTAINER_WALK],
+        ["Array.prototype.pop", { receiver: "removes" }],
+        ["Array.prototype.push", CONTAINER_STORE],
+        ["Array.prototype.reduce", CONTAINER_WALK],
+        ["Array.prototype.reduceRight", CONTAINER_WALK],
+        ["Array.prototype.reverse", { receiver: "moves" }],
+        ["Array.prototype.shift", { receiver: "removes" }],
+        ["Array.prototype.slice", CONTAINER_READ],
+        ["Array.prototype.some", CONTAINER_WALK],
+        ["Array.prototype.sort", { receiver: "moves", calls: true }],
+        ["Array.prototype.splice", CONTAINER_STORE],
+        ["Array.prototype.toLocaleString", CONTAINER_TEST],
+        ["Array.prototype.toReversed", CONTAINER_READ],
+        ["Array.prototype.toSorted", CONTAINER_WALK],
+        ["Array.prototype.toSpliced", CONTAINER_READ],
+        ["Array.prototype.toString", CONTAINER_TEST],
+        ["Array.prototype.unshift", CONTAINER_STORE],
+        ["Array.prototype.values", CONTAINER_READ],
+        ["Array.prototype.with", CONTAINER_READ],
+        ["Map.prototype.clear", CONTAINER_REMOVAL],
+        ["Map.prototype.delete", CONTAINER_REMOVAL],
+        ["Map.prototype.entries", CONTAINER_READ],
+        ["Map.prototype.forEach", CONTAINER_WALK],
+        ["Map.prototype.get", CONTAINER_READ],
+        ["Map.prototype.has", CONTAINER_TEST],
+        ["Map.prototype.keys", CONTAINER_READ],
+        ["Map.prototype.set", CONTAINER_STORE],
+        ["Map.prototype.values", CONTAINER_READ],
+        ["Set.prototype.add", CONTAINER_STORE],
+        ["Set.prototype.clear", CONTAINER_REMOVAL],
+        ["Set.prototype.delete", CONTAINER_REMOVAL],
+        ["Set.prototype.entries", CONTAINER_READ],
+        ["Set.prototype.forEach", CONTAINER_WALK],
+        ["Set.prototype.has", CONTAINER_TEST],
+        ["Set.prototype.keys", CONTAINER_READ],
+        ["Set.prototype.values", CONTAINER_READ],
+        ["WeakMap.prototype.delete", CONTAINER_REMOVAL],
+        ["WeakMap.prototype.get", CONTAINER_READ],
+        ["WeakMap.prototype.has", CONTAINER_TEST],
+        ["WeakMap.prototype.set", CONTAINER_STORE],
+        ["WeakSet.prototype.add", CONTAINER_STORE],
+        ["WeakSet.prototype.delete", CONTAINER_REMOVAL],
+        ["WeakSet.prototype.has", CONTAINER_TEST],
+    ]);
+
 /**
  * Library methods whose result holds an argument: a new array or
  * collection holding it, or the receiver it was stored into. Any other

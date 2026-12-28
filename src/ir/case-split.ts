@@ -21,6 +21,7 @@
  *   image baked from a load's file).
  */
 import ts from "typescript";
+import { CONTAINER_METHOD_FACTS } from "../compiler/library-call-facts.js";
 import { engineOperation } from "../engine-operations.js";
 import {
     finiteScalarValues,
@@ -6313,13 +6314,6 @@ function weakMapLookupOf(
         : undefined;
 }
 
-/** The `WeakMap` methods that set no key. */
-const WEAK_MAP_READS: ReadonlySet<string> = new Set([
-    "WeakMap.prototype.get",
-    "WeakMap.prototype.has",
-    "WeakMap.prototype.delete",
-]);
-
 /**
  * Specializes `createShaderMaterial` creations whose options come from a
  * module-scope `WeakMap` recipe registry populated exclusively inside a
@@ -6345,7 +6339,9 @@ function splitWeakMapRecipeCreations(
                 expression.kind === "call" &&
                 expression.callee.kind === "intrinsic" &&
                 expression.callee.receiver &&
-                (WEAK_MAP_READS.has(expression.callee.name) ||
+                ((expression.callee.name.startsWith("WeakMap.prototype.") &&
+                    CONTAINER_METHOD_FACTS.get(expression.callee.name)
+                        ?.receiver !== "stores") ||
                     setCalls.has(expression))
             )
                 receivers.add(unview(expression.callee.receiver));
