@@ -965,6 +965,21 @@ struct SceneSyncOutcome {
     PassCamera pass{};
 };
 
+/** A scene layered over the root draws its meshes and splats; what only the root's pass draws refuses. */
+inline void require_drawn_layers(const std::vector<std::shared_ptr<Scene>>& scenes) {
+    for (std::size_t layer = 1; layer < scenes.size(); ++layer) {
+        const Scene& scene = *scenes[layer];
+        const char* const undrawn = !scene.state->billboard_renderables.empty() ? "billboards"
+                                    : !scene.state->depth_hosted_sprite_layers.empty()
+                                        ? "depth-hosted sprite layers"
+                                    : !scene.state->text_renderables.empty() ? "text renderables"
+                                                                             : nullptr;
+        if (undrawn)
+            throw std::runtime_error("The " + std::string(undrawn) +
+                                     " of a scene layered over another are not drawn natively.");
+    }
+}
+
 /**
  * Synchronize one scene frame, in the one order both backends run.
  *
@@ -987,6 +1002,7 @@ template <class Mesh, class Backend>
 SceneSyncOutcome synchronize_scene(SceneSyncState<Mesh>& sync, Backend& backend) {
     Engine& engine = sync.engine;
     Scene& scene = *sync.scenes.front();
+    require_drawn_layers(sync.scenes);
     SceneSyncOutcome outcome;
     trace_dynamic_frame(engine, sync.delta_ms, sync.frame);
     // The renderables' own clocks -- the sprite renderer's hooks, the sprite

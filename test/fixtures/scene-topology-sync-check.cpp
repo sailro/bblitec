@@ -722,7 +722,34 @@ void check_native_preparation() {
 
 } // namespace
 
+/** What only the root scene's pass draws refuses in a scene layered over it. */
+void check_layered_renderables() {
+    const auto refusal = [](auto&& add) -> std::string {
+        std::vector<std::shared_ptr<Scene>> scenes{std::make_shared<Scene>(),
+                                                   std::make_shared<Scene>()};
+        add(*scenes.front()->state);
+        require_drawn_layers(scenes);
+        add(*scenes.back()->state);
+        try {
+            require_drawn_layers(scenes);
+        } catch (const std::runtime_error& error) {
+            return error.what();
+        }
+        return "";
+    };
+    assert(refusal([](auto& state) {
+               state.billboard_renderables.push_back({0});
+           }).starts_with("The billboards"));
+    assert(refusal([](auto& state) {
+               state.depth_hosted_sprite_layers.push_back({0});
+           }).starts_with("The depth-hosted sprite layers"));
+    assert(refusal([](auto& state) {
+               state.text_renderables.emplace_back();
+           }).starts_with("The text renderables"));
+}
+
 int main() {
+    check_layered_renderables();
     check_mutable_index_rows();
     check_pass_resolution();
     check_retained_blocks();
