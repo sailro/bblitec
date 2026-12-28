@@ -692,7 +692,7 @@ export function renderCapabilities(
 // than three derivations happening to agree -- and a family added above
 // joins by appearing here.
 `,
-            value: `\\\n    (${["BBLITE_STANDARD_SHADOWS", "BBLITE_PBR_SHADOWS", "BBLITE_NODE_SHADOWS"].join(" || ")})`,
+            value: "    (BBLITE_STANDARD_SHADOWS || BBLITE_PBR_SHADOWS || BBLITE_NODE_SHADOWS)",
             reasons: [
                 [
                     shadows.standard || shadows.pbr,
